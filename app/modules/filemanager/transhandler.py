@@ -1,4 +1,5 @@
 import re
+import uuid
 from pathlib import Path
 from typing import Optional, List, Tuple
 
@@ -1053,6 +1054,7 @@ class TransHandler:
                     f"Reason: {event_data.reason}"
                 )
                 return None, event_data.reason
+        overwrite_backup_path: Optional[Path] = None
         if target_storage == "local" and (
             target_file.exists() or target_file.is_symlink()
         ):
@@ -1068,6 +1070,21 @@ class TransHandler:
                 if not over_flag:
                     logger.warn(f"文件已存在：【{target_storage}】{target_file}")
                     return None, f"【{target_storage}】{target_file} 已存在"
+                can_rename_move = (
+                    transfer_type == "move"
+                    and fileitem.storage == target_storage
+                    and bool(fileitem.path)
+                    and Path(fileitem.path) != target_file
+                    and target_oper.supports_rename_move(Path(fileitem.path), target_file)
+                )
+                if can_rename_move:
+                    backup_name = f".{target_file.name}.mp_overwrite_{uuid.uuid4().hex[:8]}.bak"
+                    logger.info(
+                        f"正在备份已存在的文件以执行同共享改名覆盖：【{target_storage}】{target_file} -> {backup_name}"
+                    )
+                    if not target_oper.rename(exists_item, backup_name):
+                        return None, f"【{target_storage}】{target_file} 覆盖前备份失败"
+                    overwrite_backup_path = target_file.parent / backup_name
                 else:
                     logger.info(
                         f"正在删除已存在的文件：【{target_storage}】{target_file}"
@@ -1083,6 +1100,10 @@ class TransHandler:
             transfer_type=transfer_type,
         )
         if new_item:
+            if overwrite_backup_path is not None:
+                backup_item = target_oper.get_item(overwrite_backup_path)
+                if backup_item:
+                    target_oper.delete(backup_item)
             self.__update_result(
                 result=result,
                 file_list=[fileitem.path],
@@ -1092,6 +1113,10 @@ class TransHandler:
             )
             return new_item, errmsg
 
+        if overwrite_backup_path is not None:
+            logger.warn(
+                f"【{target_storage}】同共享改名覆盖失败，已保留源文件与旧目标备份：{overwrite_backup_path}"
+            )
         return None, errmsg
 
     @staticmethod

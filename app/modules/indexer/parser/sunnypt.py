@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import json
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Optional, Tuple
 from urllib.parse import urlencode, urljoin
 
@@ -78,7 +79,12 @@ class SunnyPTSiteUserInfo(SiteParserBase):
         self.join_at = StringUtils.unify_datetime_str(user_info.get("registered_at"))
         self.upload = int(user_info.get("uploaded") or 0)
         self.download = int(user_info.get("downloaded") or 0)
-        self.ratio = float(user_info.get("ratio") or 0)
+        ratio = user_info.get("ratio") or 0
+        self.ratio = float(ratio)
+        decimal_ratio = Decimal(str(self.ratio))
+        # 整数和非有限值无需舍入，避免大整数在量化时超过默认精度。
+        if decimal_ratio.is_finite() and not self.ratio.is_integer():
+            self.ratio = float(decimal_ratio.quantize(Decimal("0.001"), rounding=ROUND_HALF_UP))
         self.bonus = float(user_info.get("bonus") or 0)
         self.seeding = int(user_info.get("seeding_count") or 0)
         self.seeding_size = int(user_info.get("seeding_size") or 0)

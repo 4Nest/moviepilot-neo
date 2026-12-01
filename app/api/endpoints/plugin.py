@@ -707,8 +707,10 @@ def plugin_sidebar_nav(
     return [
         item
         for item in items
-        if getattr(item, "permission", None) not in {"admin", "manage"}
-        and getattr(item, "section", None) != "system"
+        if (item.get("permission") if isinstance(item, dict) else getattr(item, "permission", None))
+        not in {"admin", "manage"}
+        and (item.get("section") if isinstance(item, dict) else getattr(item, "section", None))
+        != "system"
     ]
 
 

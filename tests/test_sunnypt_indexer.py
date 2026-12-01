@@ -473,3 +473,36 @@ def test_indirect_download_does_not_log_or_cache_temporary_url(monkeypatch):
     )
     assert not any("sunny-secret" in message for message in log_messages)
     assert not any("temporary-credential" in message for message in log_messages)
+
+
+def test_sunnypt_ratio_rounds_to_three_decimal_places_and_handles_edge_values():
+    """SunnyPT 分享率应保留 3 位小数，整数与非有限值保持安全。"""
+    parser = SunnyPTSiteUserInfo(
+        site_name="Sunny",
+        url="https://sunnypt.top/",
+        site_cookie="",
+        apikey="sunny-secret",
+        token=None,
+    )
+
+    def parse_ratio(raw_ratio):
+        payload = {
+            "code": 0,
+            "msg": "ok",
+            "data": {
+                "id": 1,
+                "username": "sunny",
+                "level": "User",
+                "uploaded": 100,
+                "downloaded": 10,
+                "ratio": raw_ratio,
+                "bonus": 0,
+            },
+        }
+        parser._parse_user_base_info(json.dumps(payload))
+        return parser.ratio
+
+    assert parse_ratio(2.3455) == 2.346
+    assert parse_ratio(1.2345) == 1.235
+    assert parse_ratio(1000000000000000000000000000000.0) == 1e30
+    assert parse_ratio("inf") == float("inf")

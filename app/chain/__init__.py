@@ -584,6 +584,26 @@ class ChainBase(metaclass=ABCMeta):
         )
 
     @staticmethod
+    def _can_report_media_recognize_share(
+            share_meta: Optional[MetaBase],
+            mediaid: Optional[str],
+            tmdbid: Optional[int],
+            doubanid: Optional[str],
+            bangumiid: Optional[int],
+            anilistid: Optional[int],
+    ) -> bool:
+        """
+        仅在未携带媒体标识的名称识别场景下允许上报共享结果。
+
+        订阅刷新、订阅匹配和逐集刮削会显式传入已知媒体标识，文件名自带身份时同样属于
+        按 ID 查详情，均不再向中心端重复上报；仅限定数据源而未提供标识的名称识别仍允许上报。
+        """
+        return bool(
+            share_meta
+            and not any([mediaid, tmdbid, doubanid, bangumiid, anilistid])
+        )
+
+    @staticmethod
     def _snapshot_recognize_cache_meta(meta: Optional[MetaBase]) -> Optional[MetaBase]:
         """
         保存共享识别前的本地缓存关键元数据，用于共享成功后回填正缓存覆盖负缓存。
@@ -755,7 +775,17 @@ class ChainBase(metaclass=ABCMeta):
                 **module_kwargs,
             )
         if mediainfo:
-            if not mediainfo.recognize_cache_hit:
+            if (
+                    not mediainfo.recognize_cache_hit
+                    and self._can_report_media_recognize_share(
+                        share_query_meta,
+                        requested_mediaid,
+                        tmdbid,
+                        doubanid,
+                        bangumiid,
+                        anilistid,
+                    )
+            ):
                 MoviePilotServerHelper.report_recognize_share(
                     meta=meta,
                     mediainfo=mediainfo,
@@ -865,7 +895,17 @@ class ChainBase(metaclass=ABCMeta):
                 **module_kwargs,
             )
         if mediainfo:
-            if not mediainfo.recognize_cache_hit:
+            if (
+                    not mediainfo.recognize_cache_hit
+                    and self._can_report_media_recognize_share(
+                        share_query_meta,
+                        requested_mediaid,
+                        tmdbid,
+                        doubanid,
+                        bangumiid,
+                        anilistid,
+                    )
+            ):
                 await MoviePilotServerHelper.async_report_recognize_share(
                     meta=meta,
                     mediainfo=mediainfo,

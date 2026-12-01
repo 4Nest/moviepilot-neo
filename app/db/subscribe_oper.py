@@ -1,19 +1,24 @@
 import time
 from typing import Tuple, List, Optional
 
+from sqlalchemy import delete as sqlalchemy_delete, select, update
+from sqlalchemy.orm import Session
+
 from app.core.context import MediaInfo
-from app.db import DbOper
+from app.db import DbOper, db_update
 from app.db.models.subscribe import Subscribe
 from app.db.models.subscribehistory import SubscribeHistory
+from app.helper.torrent import normalize_filter_payload
 from app.utils.media import resolve_media_identity
 
 INTEGER_FLAG_FIELDS = ("best_version", "best_version_full", "search_imdbid", "manual_total_episode", "skip_library_check")
 
 def _normalize_integer_flags(payload: dict, fields: Tuple[str, ...] = INTEGER_FLAG_FIELDS) -> dict:
     """
-    将历史兼容的布尔开关转换为整型值，避免 PostgreSQL 严格类型检查失败。
+    将历史兼容的布尔开关转换为整型值，避免 PostgreSQL 严格类型检查失败，
+    并展开质量/分辨率/特效枚举短标签。
     """
-    normalized_payload = dict(payload)
+    normalized_payload = normalize_filter_payload(payload)
     for field in fields:
         if isinstance(normalized_payload.get(field), bool):
             normalized_payload[field] = int(normalized_payload[field])
@@ -304,6 +309,55 @@ class SubscribeOper(DbOper):
             kwargs.pop("id")
         subscribe = SubscribeHistory(**kwargs)
         subscribe.create(self._db)
+
+    @staticmethod
+    @db_update
+    def _complete_in_session(db: Session, sid: int, history_payload: dict) -> bool:
+        """
+        在同一事务中锁定并校验订阅存在后写入完成历史并删除原订阅，防止与删除并发竞态。
+        """
+        bind = db.get_bind()
+        if bind is not None and bind.dialect.name == "sqlite":
+            db.flush()
+            locked = db.execute(
+                update(Subscribe)
+                .where(Subscribe.id == sid)
+                .values(state=Subscribe.state)
+                .returning(Subscribe.id)
+                .execution_options(synchronize_session=False)
+            ).scalar_one_or_none()
+            if locked is None:
+                return False
+        else:
+            db.flush()
+            record = db.execute(
+                select(Subscribe)
+                .where(Subscribe.id == sid)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).scalar_one_or_none()
+            if record is None:
+                return False
+
+        kwargs = {k: v for k, v in history_payload.items() if hasattr(SubscribeHistory, k)}
+        kwargs = _normalize_integer_flags(kwargs)
+        kwargs["date"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+        kwargs.pop("id", None)
+        db.add(SubscribeHistory(**kwargs))
+        db.execute(
+            sqlalchemy_delete(Subscribe).where(Subscribe.id == sid)
+        )
+        return True
+
+    def complete(self, sid: int, history_payload: dict) -> bool:
+        """
+        原子完成订阅：锁定并确认订阅仍存在后，在同一事务内写入订阅历史并删除活动订阅。
+
+        :param sid: 活动订阅主键
+        :param history_payload: 订阅完成快照字典
+        :return: 实际完成并归档返回 True；订阅已删除或已被其他流程完成时返回 False
+        """
+        return self._complete_in_session(self._db, sid, history_payload)
 
     def exist_history(
             self, tmdbid: Optional[int] = None, doubanid: Optional[str] = None,

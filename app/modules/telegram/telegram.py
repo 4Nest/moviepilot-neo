@@ -42,6 +42,7 @@ from app.core.metainfo import MetaInfo  # noqa: E402
 from app.helper.image import ImageHelper  # noqa: E402
 from app.helper.thread import ThreadHelper  # noqa: E402
 from app.log import logger  # noqa: E402
+from app.schemas import ImmediateException  # noqa: E402
 from app.utils.common import retry  # noqa: E402
 from app.utils.http import RequestUtils  # noqa: E402
 from app.utils.string import StringUtils  # noqa: E402
@@ -54,6 +55,15 @@ TELEGRAM_PARSE_MODE_ALIASES = {
     "mdv2": TELEGRAM_PARSE_MODE_MARKDOWN,
     "html": TELEGRAM_PARSE_MODE_HTML,
 }
+# 服务端未给出重试时间时使用的默认冷却秒数
+TELEGRAM_RATE_LIMIT_DEFAULT_SECONDS = 60.0
+# 最终发送与编辑在 429 冷却期内允许等待的累计上限，单位为秒；超过上限直接失败，避免无界阻塞
+TELEGRAM_RATE_LIMIT_MAX_WAIT_SECONDS = 60.0
+# 单次发送或编辑在等待预算内最多因 429 重试的次数
+TELEGRAM_RATE_LIMIT_MAX_RETRIES = 2
+# 持续限流期间日志输出间隔，单位为秒
+TELEGRAM_RATE_LIMIT_LOG_INTERVAL_SECONDS = 60.0
+_TELEGRAM_RETRY_AFTER_PATTERN = re.compile(r"retry\s+after\s+(\d+)", re.IGNORECASE)
 
 
 class RetryException(Exception):
@@ -64,8 +74,79 @@ class RetryException(Exception):
     pass
 
 
+class _TelegramRateLimitError(ImmediateException):
+    """
+    Telegram 返回 429 限流响应，须立即终止通用重试并交由有界冷却等待策略处理。
+    """
+
+    def __init__(self, message: str, retry_after: Optional[float] = None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
 class _PhotoUploadFailed(Exception):
     """图片被 Telegram 明确拒绝，调用方应立即回退而不重试上传。"""
+
+
+def _is_rate_limit_error(err: Exception) -> bool:
+    """
+    判断异常是否为 Telegram HTTP 429 Too Many Requests 限流错误。
+    """
+    if isinstance(err, _TelegramRateLimitError):
+        return True
+    if getattr(err, "error_code", None) == 429:
+        return True
+    response = getattr(err, "response", None)
+    if response is not None and getattr(response, "status_code", None) == 429:
+        return True
+    result_json = getattr(err, "result_json", None)
+    if isinstance(result_json, dict) and result_json.get("error_code") == 429:
+        return True
+    message = str(err)
+    lowered = message.lower()
+    return (
+        "too many requests" in lowered
+        or "error code: 429" in lowered
+        or ("429" in lowered and "retry after" in lowered)
+    )
+
+
+def _extract_retry_after_seconds(err: Exception) -> float:
+    """
+    从 Telegram 429 异常中提取 retry_after 冷却秒数，缺失或无效时回退默认值。
+    """
+    if isinstance(err, _TelegramRateLimitError) and err.retry_after and err.retry_after > 0:
+        return float(err.retry_after)
+    result_json = getattr(err, "result_json", None)
+    if isinstance(result_json, dict):
+        params = result_json.get("parameters")
+        if isinstance(params, dict):
+            raw = params.get("retry_after")
+            try:
+                value = float(raw)
+                if value > 0:
+                    return value
+            except (TypeError, ValueError):
+                pass
+    response = getattr(err, "response", None)
+    headers = getattr(response, "headers", None) if response is not None else None
+    if headers:
+        raw = headers.get("Retry-After") or headers.get("retry-after")
+        try:
+            value = float(raw)
+            if value > 0:
+                return value
+        except (TypeError, ValueError):
+            pass
+    match = _TELEGRAM_RETRY_AFTER_PATTERN.search(str(err))
+    if match:
+        try:
+            value = float(match.group(1))
+            if value > 0:
+                return value
+        except (TypeError, ValueError):
+            pass
+    return TELEGRAM_RATE_LIMIT_DEFAULT_SECONDS
 
 
 class Telegram:
@@ -103,6 +184,10 @@ class Telegram:
         self._typing_tasks: Dict[str, threading.Thread] = {}
         self._typing_stop_flags: Dict[str, threading.Event] = {}
         self._typing_lock = threading.RLock()
+        self._rate_limit_lock = threading.RLock()
+        self._chat_rate_limit_until: Dict[str, float] = {}
+        self._chat_rate_limit_skipped: Dict[str, int] = {}
+        self._chat_rate_limit_last_log: Dict[str, float] = {}
         if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
             logger.error("Telegram配置不完整！")
             return
@@ -1237,6 +1322,121 @@ class Telegram:
                 raise
         return True
 
+    def _ensure_rate_limit_state(self) -> None:
+        """
+        确保 429 冷却状态已初始化，兼容测试中绕过 __init__ 构造的实例。
+        """
+        if not hasattr(self, "_rate_limit_lock"):
+            self._rate_limit_lock = threading.RLock()
+        if not hasattr(self, "_chat_rate_limit_until"):
+            self._chat_rate_limit_until = {}
+        if not hasattr(self, "_chat_rate_limit_skipped"):
+            self._chat_rate_limit_skipped = {}
+        if not hasattr(self, "_chat_rate_limit_last_log"):
+            self._chat_rate_limit_last_log = {}
+
+    def _record_chat_rate_limit(self, chat_id: Union[str, int], err: Exception) -> float:
+        """
+        记录会话的 429 冷却截止时间，返回本次解析得到的 retry_after 秒数。
+        """
+        self._ensure_rate_limit_state()
+        retry_after = _extract_retry_after_seconds(err)
+        chat_key = str(chat_id)
+        until = time.monotonic() + retry_after
+        with self._rate_limit_lock:
+            existing = self._chat_rate_limit_until.get(chat_key, 0.0)
+            self._chat_rate_limit_until[chat_key] = max(existing, until)
+        return retry_after
+
+    def _is_chat_rate_limited(self, chat_id: Union[str, int], operation: str = "发送") -> bool:
+        """
+        检查会话是否仍处于 429 冷却期；冷却结束后清理状态并汇报期间跳过次数。
+        """
+        self._ensure_rate_limit_state()
+        chat_key = str(chat_id)
+        now = time.monotonic()
+        with self._rate_limit_lock:
+            cooldown_until = self._chat_rate_limit_until.get(chat_key, 0.0)
+            if cooldown_until <= now:
+                if chat_key in self._chat_rate_limit_until:
+                    skipped = self._chat_rate_limit_skipped.pop(chat_key, 0)
+                    self._chat_rate_limit_until.pop(chat_key, None)
+                    self._chat_rate_limit_last_log.pop(chat_key, None)
+                    if skipped:
+                        logger.info(
+                            f"Telegram{operation}限流冷却结束，chat_id={chat_id}，期间跳过{skipped}次请求"
+                        )
+                return False
+            self._chat_rate_limit_skipped[chat_key] = (
+                self._chat_rate_limit_skipped.get(chat_key, 0) + 1
+            )
+            last_log = self._chat_rate_limit_last_log.get(chat_key, 0.0)
+            if now - last_log >= TELEGRAM_RATE_LIMIT_LOG_INTERVAL_SECONDS:
+                self._chat_rate_limit_last_log[chat_key] = now
+                logger.warning(
+                    f"Telegram{operation}处于429冷却期，跳过请求：chat_id={chat_id}，剩余约{max(1, int(cooldown_until - now))}秒"
+                )
+            return True
+
+    def _wait_for_rate_limit(
+            self,
+            chat_id: Union[str, int],
+            *,
+            operation: str = "发送",
+            remaining_budget: float = 0.0,
+    ) -> tuple[bool, float]:
+        """
+        在剩余预算内等待会话 429 冷却结束；超预算或达到等待重试上限时立即放弃。
+
+        等待在锁外执行，醒来后重新核对冷却状态和客户端存活状态，避免并发请求延长冷却
+        或客户端已停止后继续外发。
+        """
+        self._ensure_rate_limit_state()
+        budget = max(0.0, float(remaining_budget))
+        if budget <= 0:
+            return (not self._is_chat_rate_limited(chat_id, operation=operation)), 0.0
+
+        chat_key = str(chat_id)
+        had_bot = getattr(self, "_bot", None) is not None
+        waits = 0
+        while True:
+            now = time.monotonic()
+            with self._rate_limit_lock:
+                cooldown_until = self._chat_rate_limit_until.get(chat_key, 0.0)
+                if cooldown_until <= now:
+                    if chat_key in self._chat_rate_limit_until:
+                        skipped = self._chat_rate_limit_skipped.pop(chat_key, 0)
+                        self._chat_rate_limit_until.pop(chat_key, None)
+                        self._chat_rate_limit_last_log.pop(chat_key, None)
+                        if skipped:
+                            logger.info(
+                                f"Telegram{operation}限流冷却结束，chat_id={chat_id}，期间跳过{skipped}次请求"
+                            )
+                    return True, budget
+                remaining = cooldown_until - now
+
+            if remaining > budget:
+                logger.warning(
+                    f"Telegram{operation}处于429冷却，剩余约{max(1, int(remaining))}秒超出等待上限（剩余预算{budget:.1f}秒），放弃补发：chat_id={chat_id}"
+                )
+                self._is_chat_rate_limited(chat_id, operation=operation)
+                return False, budget
+            if waits >= TELEGRAM_RATE_LIMIT_MAX_RETRIES:
+                logger.warning(
+                    f"Telegram{operation}持续处于429冷却，已达单次等待重试上限（剩余约{max(1, int(remaining))}秒），放弃补发：chat_id={chat_id}"
+                )
+                self._is_chat_rate_limited(chat_id, operation=operation)
+                return False, budget
+
+            logger.info(
+                f"Telegram{operation}处于429冷却，等待{remaining:.1f}秒后继续投递：chat_id={chat_id}"
+            )
+            time.sleep(remaining)
+            budget = max(0.0, budget - remaining)
+            waits += 1
+            if had_bot and getattr(self, "_bot", None) is None:
+                return False, budget
+
     def __edit_message(
             self,
             chat_id: str,
@@ -1262,45 +1462,35 @@ class Telegram:
             return None
 
         parse_mode = self._normalize_parse_mode(parse_mode)
-        try:
-            # 创建按钮键盘
-            reply_markup = None
-            if buttons:
-                reply_markup = self._create_inline_keyboard(buttons)
+        reply_markup = self._create_inline_keyboard(buttons) if buttons else None
+        remaining_budget = TELEGRAM_RATE_LIMIT_MAX_WAIT_SECONDS
+        rate_limit_retries = 0
 
-            if image:
-                # 如果有图片，使用edit_message_media
-                media = InputMediaPhoto(
-                    media=image,
-                    caption=self._prepare_text(text, parse_mode),
-                    parse_mode=parse_mode,
-                )
-                self._bot.edit_message_media(
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    media=media,
-                    reply_markup=reply_markup,
-                )
-            else:
-                # 如果没有图片，使用edit_message_text
-                return self.__edit_message_text_or_caption(
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    text=text,
-                    reply_markup=reply_markup,
-                    disable_web_page_preview=disable_web_page_preview,
-                    parse_mode=parse_mode,
-                )
-            return True
-        except Exception as e:
-            if self.__is_message_not_modified_error(e):
-                logger.debug(f"Telegram消息内容未变化，跳过编辑：{str(e)}")
-                return True
-            if image and self.__is_http_url_content_error(e):
-                logger.warning(
-                    f"Telegram图片编辑失败，降级为文本编辑：{str(e)}"
-                )
-                try:
+        while True:
+            allowed, remaining_budget = self._wait_for_rate_limit(
+                chat_id,
+                operation="编辑",
+                remaining_budget=remaining_budget,
+            )
+            if not allowed:
+                return False
+
+            try:
+                if image:
+                    # 如果有图片，使用edit_message_media
+                    media = InputMediaPhoto(
+                        media=image,
+                        caption=self._prepare_text(text, parse_mode),
+                        parse_mode=parse_mode,
+                    )
+                    self._bot.edit_message_media(
+                        chat_id=chat_id,
+                        message_id=message_id,
+                        media=media,
+                        reply_markup=reply_markup,
+                    )
+                else:
+                    # 如果没有图片，使用edit_message_text
                     return self.__edit_message_text_or_caption(
                         chat_id=chat_id,
                         message_id=message_id,
@@ -1309,10 +1499,41 @@ class Telegram:
                         disable_web_page_preview=disable_web_page_preview,
                         parse_mode=parse_mode,
                     )
-                except Exception as fallback_err:
-                    e = fallback_err
-            logger.error(f"编辑消息失败：{str(e)}")
-            return False
+                return True
+            except Exception as e:
+                if self.__is_message_not_modified_error(e):
+                    logger.debug(f"Telegram消息内容未变化，跳过编辑：{str(e)}")
+                    return True
+                if _is_rate_limit_error(e):
+                    self._record_chat_rate_limit(chat_id, e)
+                    if rate_limit_retries >= TELEGRAM_RATE_LIMIT_MAX_RETRIES:
+                        logger.error(f"编辑消息触发429且已达重试上限：{str(e)}")
+                        return False
+                    rate_limit_retries += 1
+                    continue
+                if image and self.__is_http_url_content_error(e):
+                    logger.warning(
+                        f"Telegram图片编辑失败，降级为文本编辑：{str(e)}"
+                    )
+                    try:
+                        return self.__edit_message_text_or_caption(
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            text=text,
+                            reply_markup=reply_markup,
+                            disable_web_page_preview=disable_web_page_preview,
+                            parse_mode=parse_mode,
+                        )
+                    except Exception as fallback_err:
+                        if _is_rate_limit_error(fallback_err):
+                            self._record_chat_rate_limit(chat_id, fallback_err)
+                            if rate_limit_retries < TELEGRAM_RATE_LIMIT_MAX_RETRIES:
+                                rate_limit_retries += 1
+                                image = None
+                                continue
+                        e = fallback_err
+                logger.error(f"编辑消息失败：{str(e)}")
+                return False
 
     def __send_request(
             self,
@@ -1333,8 +1554,9 @@ class Telegram:
         :return: 发送成功返回消息对象，失败返回None
         """
         parse_mode = self._normalize_parse_mode(parse_mode)
+        chat_id = userid or self._telegram_chat_id
         kwargs = {
-            "chat_id": userid or self._telegram_chat_id,
+            "chat_id": chat_id,
             "parse_mode": parse_mode,
             "reply_markup": reply_markup,
         }
@@ -1342,32 +1564,49 @@ class Telegram:
             kwargs["reply_to_message_id"] = reply_to_message_id
         # 处理图片
         image = self.__process_image(image)
+        caption_limit = 1024 if image else 4096
+        sent_idx: set[int] = set()
+        remaining_budget = TELEGRAM_RATE_LIMIT_MAX_WAIT_SECONDS
+        rate_limit_retries = 0
 
-        try:
-            # 图片消息的标题长度限制为1024，文本消息为4096
-            caption_limit = 1024 if image else 4096
-            if len(caption) < caption_limit:
-                ret = self.__send_short_message(image, caption,
-                                                disable_web_page_preview=disable_web_page_preview,
-                                                **kwargs)
-            elif self._is_html_parse_mode(parse_mode):
-                ret = self.__send_long_plain_message(
-                    image,
-                    caption,
-                    caption_limit,
-                    disable_web_page_preview=disable_web_page_preview,
-                    **kwargs,
-                )
-            else:
-                sent_idx = set()
-                ret = self.__send_long_message(image, caption, sent_idx,
-                                               disable_web_page_preview=disable_web_page_preview,
-                                               **kwargs)
+        while True:
+            allowed, remaining_budget = self._wait_for_rate_limit(
+                chat_id,
+                operation="发送",
+                remaining_budget=remaining_budget,
+            )
+            if not allowed:
+                return None
 
-            return ret
-        except Exception as e:
-            logger.error(f"发送Telegram消息失败: {e}")
-            return None
+            try:
+                if len(caption) < caption_limit:
+                    ret = self.__send_short_message(image, caption,
+                                                    disable_web_page_preview=disable_web_page_preview,
+                                                    **kwargs)
+                elif self._is_html_parse_mode(parse_mode):
+                    ret = self.__send_long_plain_message(
+                        image,
+                        caption,
+                        caption_limit,
+                        sent_idx=sent_idx,
+                        disable_web_page_preview=disable_web_page_preview,
+                        **kwargs,
+                    )
+                else:
+                    ret = self.__send_long_message(image, caption, sent_idx,
+                                                   disable_web_page_preview=disable_web_page_preview,
+                                                   **kwargs)
+
+                return ret
+            except _TelegramRateLimitError as rate_err:
+                self._record_chat_rate_limit(chat_id, rate_err)
+                if rate_limit_retries >= TELEGRAM_RATE_LIMIT_MAX_RETRIES:
+                    logger.error(f"发送Telegram消息触发429且已达重试上限: {rate_err}")
+                    return None
+                rate_limit_retries += 1
+            except Exception as e:
+                logger.error(f"发送Telegram消息失败: {e}")
+                return None
 
     @staticmethod
     def __process_image(image_url: Optional[str]) -> Optional[bytes]:
@@ -1386,16 +1625,23 @@ class Telegram:
         """
         仅对网络、连接和超时异常重试图片上传，最多共发送三次。
 
-        API 拒绝、参数错误及 HTTP 429 使用独立异常退出重试，由调用方立即回退文本。
+        HTTP 429 立即退出通用重试交由有界冷却恢复；其他 API 拒绝及参数错误立即回退文本。
         """
         try:
             return self._bot.send_photo(photo=photo, caption=caption, **kwargs)
         except RequestException as err:
-            response = getattr(err, "response", None)
-            if response is not None and getattr(response, "status_code", None) == 429:
-                raise _PhotoUploadFailed(f"Telegram 图片上传触发 HTTP 429：{err}") from err
+            if _is_rate_limit_error(err):
+                raise _TelegramRateLimitError(
+                    f"Telegram 图片上传触发 HTTP 429：{err}",
+                    retry_after=_extract_retry_after_seconds(err),
+                ) from err
             raise RetryException(f"发送图片消息网络失败：{err}") from err
         except Exception as err:
+            if _is_rate_limit_error(err):
+                raise _TelegramRateLimitError(
+                    f"Telegram 图片上传触发 HTTP 429：{err}",
+                    retry_after=_extract_retry_after_seconds(err),
+                ) from err
             # 兼容旧客户端只给出通用异常、但明确报告网络故障的情形。
             if re.search(r"network|connection|timeout|timed out|网络|连接|超时", str(err), re.IGNORECASE):
                 raise RetryException(f"发送图片消息网络失败：{err}") from err
@@ -1429,9 +1675,14 @@ class Telegram:
                     disable_web_page_preview=disable_web_page_preview,
                     **kwargs
                 )
-        except RetryException:
+        except (_TelegramRateLimitError, RetryException):
             raise
         except Exception as err:
+            if _is_rate_limit_error(err):
+                raise _TelegramRateLimitError(
+                    f"发送{'图片' if image else '文本'}消息触发 429：{err}",
+                    retry_after=_extract_retry_after_seconds(err),
+                ) from err
             raise RetryException(f"发送{'图片' if image else '文本'}消息失败") from err
 
     @retry(RetryException, logger=logger)
@@ -1440,17 +1691,22 @@ class Telegram:
             image: Optional[bytes],
             caption: str,
             caption_limit: int,
+            sent_idx: Optional[set] = None,
             disable_web_page_preview: Optional[bool] = None,
             **kwargs,
     ):
         """
-        按 Telegram 长度限制发送长文本。
+        按 Telegram 长度限制发送长文本，通过 sent_idx 在 429 或重试恢复时仅续发未发送分块。
         """
         reply_markup = kwargs.pop("reply_markup", None)
         chunks = self._split_plain_text(caption, caption_limit)
+        if sent_idx is None:
+            sent_idx = set()
         ret = None
         try:
             for index, chunk in enumerate(chunks):
+                if index in sent_idx:
+                    continue
                 current_reply_markup = reply_markup if index == 0 else None
                 if image and index == 0:
                     try:
@@ -1470,6 +1726,7 @@ class Telegram:
                             text=chunk,
                             reply_markup=current_reply_markup,
                         )
+                    sent_idx.add(index)
                     continue
                 msg_kwargs = dict(**kwargs)
                 if disable_web_page_preview is not None:
@@ -1479,8 +1736,16 @@ class Telegram:
                     text=chunk,
                     reply_markup=current_reply_markup,
                 )
+                sent_idx.add(index)
             return ret
+        except _TelegramRateLimitError:
+            raise
         except Exception as err:
+            if _is_rate_limit_error(err):
+                raise _TelegramRateLimitError(
+                    f"长消息发送触发 429：{err}",
+                    retry_after=_extract_retry_after_seconds(err),
+                ) from err
             raise RetryException("长消息发送失败") from err
 
     @retry(RetryException, logger=logger)
@@ -1551,7 +1816,14 @@ class Telegram:
 
                 sent_idx.add(i)
 
+            except _TelegramRateLimitError:
+                raise
             except Exception as e:
+                if _is_rate_limit_error(e):
+                    raise _TelegramRateLimitError(
+                        f"消息 [{i + 1}/{len(boxs)}] 触发 429：{e}",
+                        retry_after=_extract_retry_after_seconds(e),
+                    ) from e
                 try:
                     raise RetryException(f"消息 [{i + 1}/{len(boxs)}] 发送失败") from e
                 except NameError:

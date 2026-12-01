@@ -1,8 +1,8 @@
 import asyncio
 import sys
 import unittest
-from types import ModuleType
-from unittest.mock import AsyncMock, patch
+from types import ModuleType, SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 sys.modules.setdefault("qbittorrentapi", ModuleType("qbittorrentapi"))
 setattr(sys.modules["qbittorrentapi"], "TorrentFilesList", list)
@@ -24,6 +24,12 @@ class TestMediaRecognizeShare(unittest.TestCase):
     def setUpClass(cls):
         cls.chain = ChainBase()
         cls.media_chain = MediaChain()
+
+    def setUp(self):
+        MoviePilotServerHelper.clear_recognize_share_state()
+
+    def tearDown(self):
+        MoviePilotServerHelper.clear_recognize_share_state()
 
     @staticmethod
     def _build_meta(name: str, media_type: MediaType = MediaType.UNKNOWN) -> MetaBase:
@@ -474,3 +480,215 @@ class TestMediaRecognizeShare(unittest.TestCase):
         self.assertIs(result, mediainfo)
         recognize_mock.assert_awaited_once()
         obtain_images_mock.assert_not_awaited()
+
+    def test_skip_report_for_explicit_identity_recognition_sync_and_async(self):
+        """
+        订阅刷新与逐集刮削等携带显式媒体身份的调用，即使 cache=False 也不得上报共享识别。
+        """
+        meta = self._build_meta("连载剧集", MediaType.TV)
+        mediainfo = MediaInfo(title="连载剧集", year="2024", tmdb_id=1434, type=MediaType.TV)
+
+        with patch.object(self.chain, "run_module", return_value=mediainfo), patch(
+            "app.chain.MoviePilotServerHelper.report_recognize_share",
+            return_value=True,
+        ) as sync_report:
+            sync_result = self.chain.recognize_media(
+                meta=meta,
+                mtype=MediaType.TV,
+                tmdbid=1434,
+                cache=False,
+            )
+
+        self.assertIs(sync_result, mediainfo)
+        sync_report.assert_not_called()
+
+        async def run_async():
+            with patch.object(
+                self.chain,
+                "async_run_module",
+                AsyncMock(return_value=mediainfo),
+            ), patch(
+                "app.chain.MoviePilotServerHelper.async_report_recognize_share",
+                AsyncMock(return_value=True),
+            ) as async_report:
+                result = await self.chain.async_recognize_media(
+                    meta=meta,
+                    mtype=MediaType.TV,
+                    source="themoviedb",
+                    mediaid="1434",
+                    cache=False,
+                )
+            return result, async_report
+
+        async_result, async_report = asyncio.run(run_async())
+        self.assertIs(async_result, mediainfo)
+        async_report.assert_not_awaited()
+
+    def test_source_only_name_recognition_still_reports_shared_result(self):
+        """
+        仅限定数据源但未提供媒体标识的名称识别仍应上报共享结果。
+        """
+        meta = self._build_meta("指定来源测试电影", MediaType.MOVIE)
+        mediainfo = MediaInfo(title="指定来源测试电影", year="2025", tmdb_id=2434, type=MediaType.MOVIE)
+
+        with patch.object(self.chain, "run_module", return_value=mediainfo), patch(
+            "app.chain.MoviePilotServerHelper.report_recognize_share",
+            return_value=True,
+        ) as report_mock:
+            result = self.chain.recognize_media(
+                meta=meta,
+                mtype=MediaType.MOVIE,
+                source="themoviedb",
+                cache=False,
+            )
+
+        self.assertIs(result, mediainfo)
+        report_mock.assert_called_once_with(
+            meta=meta,
+            mediainfo=mediainfo,
+            keyword_meta=meta,
+        )
+
+    def test_query_params_skip_unknown_media_type_without_season_clue(self):
+        """
+        媒体类型未知且无季集线索时应跳过构建共享识别查询，避免发送必败的无 type 请求。
+        """
+        unknown_meta = self._build_meta("未知资源名", MediaType.UNKNOWN)
+        self.assertIsNone(MoviePilotServerHelper._build_recognize_query_params(meta=unknown_meta))
+
+        episode_meta = self._build_meta("未知剧集名", MediaType.UNKNOWN)
+        episode_meta.begin_season = 1
+        params = MoviePilotServerHelper._build_recognize_query_params(meta=episode_meta)
+        self.assertEqual(params, {"keyword": "未知剧集名", "type": "tv", "season": 1})
+
+    def test_report_deduplicates_identical_identity_and_allows_corrections(self):
+        """
+        同实例 24 小时内相同媒体身份只上报一次，忽略大小写空白与标题差异；身份修正时重新上报。
+        """
+        ok_response = SimpleNamespace(
+            status_code=200,
+            headers={},
+            json=Mock(return_value={"code": 0, "message": "success"}),
+        )
+        with patch("app.helper.server.settings.MEDIA_RECOGNIZE_SHARE", True), patch.object(
+            MoviePilotServerHelper, "recognize_report", Mock(return_value=ok_response)
+        ) as report_mock:
+            meta1 = self._build_meta("Family Guy", MediaType.TV)
+            meta1.begin_season = 1
+            media1 = MediaInfo(title="恶搞之家", tmdb_id=1434, type=MediaType.TV, season=1)
+            self.assertTrue(MoviePilotServerHelper.report_recognize_share(meta1, media1))
+            self.assertEqual(report_mock.call_count, 1)
+
+            meta2 = self._build_meta("family  guy", MediaType.TV)
+            meta2.begin_season = 1
+            media2 = MediaInfo(title="Family Guy", tmdb_id=1434, type=MediaType.TV, season=1)
+            self.assertTrue(MoviePilotServerHelper.report_recognize_share(meta2, media2))
+            self.assertEqual(report_mock.call_count, 1)
+
+            media3 = MediaInfo(title="Family Guy", tmdb_id=9999, type=MediaType.TV, season=1)
+            self.assertTrue(MoviePilotServerHelper.report_recognize_share(meta2, media3))
+            self.assertEqual(report_mock.call_count, 2)
+
+    def test_query_hit_prevents_subsequent_redundant_report(self):
+        """
+        共享识别查询命中后应记住该指纹，后续不再向中心端重复回传同一映射。
+        """
+        query_response = SimpleNamespace(
+            status_code=200,
+            headers={},
+            json=Mock(return_value={
+                "code": 0,
+                "data": {
+                    "item": {
+                        "keyword": "Demo Show",
+                        "type": "tv",
+                        "season": 1,
+                        "media_source": "themoviedb",
+                        "media_id": "2026",
+                    }
+                },
+            }),
+        )
+        with patch("app.helper.server.settings.MEDIA_RECOGNIZE_SHARE", True), patch.object(
+            MoviePilotServerHelper, "recognize_query", Mock(return_value=query_response)
+        ), patch.object(
+            MoviePilotServerHelper, "recognize_report", Mock()
+        ) as report_mock:
+            meta = self._build_meta("Demo Show", MediaType.TV)
+            meta.begin_season = 1
+            hit = MoviePilotServerHelper.query_recognize_share(meta=meta)
+            self.assertIsNotNone(hit)
+
+            media = MediaInfo(title="示例剧集", tmdb_id=2026, type=MediaType.TV, season=1)
+            self.assertTrue(MoviePilotServerHelper.report_recognize_share(meta=meta, mediainfo=media))
+            report_mock.assert_not_called()
+
+    def test_report_backs_off_after_429_and_handles_non_finite_retry_after(self):
+        """
+        中心端返回 429/503 时应按 Retry-After 进入退避冷却窗口，非有限值回退默认 300 秒。
+        """
+        clock = {"now": 1000.0}
+        limited_response = SimpleNamespace(
+            status_code=429,
+            headers={"Retry-After": "120"},
+            json=Mock(return_value={"message": "too many requests"}),
+        )
+        bad_retry_response = SimpleNamespace(
+            status_code=503,
+            headers={"Retry-After": "nan"},
+            json=Mock(return_value={"detail": "Service temporarily unavailable"}),
+        )
+        ok_response = SimpleNamespace(
+            status_code=200,
+            headers={},
+            json=Mock(return_value={"code": 0}),
+        )
+        with patch("app.helper.server.settings.MEDIA_RECOGNIZE_SHARE", True), patch(
+            "app.helper.server.time.monotonic", side_effect=lambda: clock["now"]
+        ), patch.object(
+            MoviePilotServerHelper,
+            "recognize_report",
+            Mock(side_effect=[limited_response, bad_retry_response, ok_response]),
+        ) as report_mock:
+            meta = self._build_meta("退避测试电影", MediaType.MOVIE)
+            media = MediaInfo(title="退避测试电影", tmdb_id=701, type=MediaType.MOVIE)
+
+            self.assertFalse(MoviePilotServerHelper.report_recognize_share(meta, media))
+            self.assertEqual(report_mock.call_count, 1)
+
+            clock["now"] = 1050.0
+            self.assertFalse(MoviePilotServerHelper.report_recognize_share(meta, media))
+            self.assertEqual(report_mock.call_count, 1)
+
+            clock["now"] = 1121.0
+            self.assertFalse(MoviePilotServerHelper.report_recognize_share(meta, media))
+            self.assertEqual(report_mock.call_count, 2)
+
+            clock["now"] = 1420.0
+            self.assertFalse(MoviePilotServerHelper.report_recognize_share(meta, media))
+            self.assertEqual(report_mock.call_count, 2)
+
+            clock["now"] = 1422.0
+            self.assertTrue(MoviePilotServerHelper.report_recognize_share(meta, media))
+            self.assertEqual(report_mock.call_count, 3)
+
+    def test_recognize_report_uses_2s_timeout(self):
+        """
+        共享识别上报应使用 2 秒短超时，避免阻塞识别链路。
+        """
+        with patch.object(
+            MoviePilotServerHelper, "recognize_share_url", return_value="https://example.test/recognize/share"
+        ), patch.object(
+            MoviePilotServerHelper, "_post_json", return_value=None
+        ) as post_mock, patch.object(
+            MoviePilotServerHelper, "_async_post_json", AsyncMock(return_value=None)
+        ) as async_post_mock:
+            MoviePilotServerHelper.recognize_report({"keyword": "demo"})
+            asyncio.run(MoviePilotServerHelper.async_recognize_report({"keyword": "demo"}))
+
+        post_mock.assert_called_once_with(
+            "https://example.test/recognize/share", {"keyword": "demo"}, timeout=2
+        )
+        async_post_mock.assert_awaited_once_with(
+            "https://example.test/recognize/share", {"keyword": "demo"}, timeout=2
+        )

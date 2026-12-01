@@ -40,7 +40,7 @@ from app.helper.interaction import (
 from app.helper.discover_helper import async_resolve_external_media, resolve_external_media
 from app.helper.mediaserver import MediaServerHelper
 from app.helper.server import MoviePilotServerHelper
-from app.helper.torrent import TorrentHelper
+from app.helper.torrent import TorrentHelper, normalize_filter_pattern
 from app.log import logger
 from app.schemas import (MediaRecognizeConvertEventData, MediaServerQueryError,
                          SubscribeEpisodesRefreshEventData,
@@ -3908,14 +3908,13 @@ class SubscribeChain(ChainBase):
             if completion_data.cancel:
                 logger.info(f'{mediainfo.title_year} 完成被 [{completion_data.source}] 否决：{completion_data.reason}')
                 return False
-        # 完成订阅
+        # 完成订阅（锁定并校验订阅仍存在，原子写入完成历史并删除原订阅，防止旧快照在删除后重建历史）
         msgstr = "订阅" if not subscribe.best_version else "洗版"
-        logger.info(f'{mediainfo.title_year} 完成{msgstr}')
-        # 新增订阅历史
         subscribeoper = SubscribeOper()
-        subscribeoper.add_history(**subscribe.to_dict())
-        # 删除订阅
-        subscribeoper.delete(subscribe.id)
+        if not subscribeoper.complete(subscribe.id, subscribe.to_dict()):
+            logger.info(f'{mediainfo.title_year} 订阅（ID={subscribe.id}）已不存在或已被处理，跳过完成归档')
+            return False
+        logger.info(f'{mediainfo.title_year} 完成{msgstr}')
         # 发送通知
         if mediainfo.type == MediaType.TV:
             link = settings.MP_DOMAIN('#/subscribe/tv?tab=mysub')
@@ -4920,7 +4919,7 @@ class SubscribeChain(ChainBase):
     @staticmethod
     def get_params(subscribe: Subscribe):
         """
-        获取订阅默认参数
+        获取订阅默认参数，并将存量或默认配置中的枚举短标签规范化为等价正则。
         """
         # 默认过滤规则
         default_rule = SystemConfigOper().get(SystemConfigKey.SubscribeDefaultParams) or {}
@@ -4928,9 +4927,9 @@ class SubscribeChain(ChainBase):
             key: value for key, value in {
                 "include": subscribe.include or default_rule.get("include"),
                 "exclude": subscribe.exclude or default_rule.get("exclude"),
-                "quality": subscribe.quality or default_rule.get("quality"),
-                "resolution": subscribe.resolution or default_rule.get("resolution"),
-                "effect": subscribe.effect or default_rule.get("effect"),
+                "quality": normalize_filter_pattern("quality", subscribe.quality or default_rule.get("quality")),
+                "resolution": normalize_filter_pattern("resolution", subscribe.resolution or default_rule.get("resolution")),
+                "effect": normalize_filter_pattern("effect", subscribe.effect or default_rule.get("effect")),
                 "tv_size": default_rule.get("tv_size"),
                 "movie_size": default_rule.get("movie_size"),
                 "min_seeders": default_rule.get("min_seeders"),

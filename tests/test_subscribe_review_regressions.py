@@ -80,12 +80,11 @@ def test_legacy_library_result_preserves_completion_contract(monkeypatch, entryp
         downloader.get_no_exists_info.assert_called_once()
         request.get_res.assert_not_called()
     if library_state == 'complete':
-        oper.delete.assert_called_once_with(parent.id)
-        oper.add_history.assert_called_once()
+        oper.complete.assert_called_once()
+        assert oper.complete.call_args.args[0] == parent.id
     else:
-        oper.delete.assert_not_called()
+        oper.complete.assert_not_called()
         assert parent.lack_episode == 11
-        oper.add_history.assert_not_called()
 
 
 def test_long_version_does_not_finish_with_short_version_range(monkeypatch):
@@ -341,9 +340,9 @@ def test_completed_version_precheck_archives_parent_once(monkeypatch, entrypoint
         chain.match({'example.test': []})
 
     if archived:
-        oper.add_history.assert_called_once()
-        oper.delete.assert_called_once_with(parent.id)
-        history = oper.add_history.call_args.kwargs
+        oper.complete.assert_called_once()
+        assert oper.complete.call_args.args[0] == parent.id
+        history = oper.complete.call_args.args[1]
         assert history['version_progress']['adweb']['completed'] is True
         chain.post_message.assert_called_once()
         statistics.assert_called_once()
@@ -357,7 +356,7 @@ def test_completed_version_precheck_archives_parent_once(monkeypatch, entrypoint
         elif mode == 'new':
             assert not any(call.args[1].get('state') == 'R' for call in oper.update.call_args_list)
     else:
-        oper.add_history.assert_not_called()
+        oper.complete.assert_not_called()
         oper.delete.assert_not_called()
         chain.post_message.assert_not_called()
         statistics.assert_not_called()

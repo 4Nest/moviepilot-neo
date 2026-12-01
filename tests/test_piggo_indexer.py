@@ -284,3 +284,29 @@ def test_piggo_connection_test_and_registrations(monkeypatch):
         url="https://api.piggo.me/v1/api/me", json={}, allow_redirects=False,
     )
     assert response.closed
+
+
+def test_piggo_ratio_rounds_to_three_decimal_places():
+    """猪猪分享率应按十进制四舍五入保留 3 位小数，下载为 0 时返回 0.0。"""
+    parser = object.__new__(PiggoSiteUserInfo)
+    parser._profile = {
+        "userid": 1,
+        "username": "demo",
+        "user_level": "User",
+        "upload": 12345,
+        "download": 10000,
+        "bonus": 1.0,
+        "message_unread": 0,
+    }
+    parser._read_torrents = lambda _kind: []
+    parser._parse_seeding_pages()
+    assert parser.ratio == 1.235
+
+    parser._profile["upload"] = 1000
+    parser._profile["download"] = 3000
+    parser._parse_seeding_pages()
+    assert parser.ratio == 0.333
+
+    parser._profile["download"] = 0
+    parser._parse_seeding_pages()
+    assert parser.ratio == 0.0

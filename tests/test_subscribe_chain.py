@@ -291,6 +291,8 @@ def _load_subscribe_chain_class():
 
     helper_torrent_module = ensure_module("app.helper.torrent", types.ModuleType("app.helper.torrent"))
     helper_torrent_module.TorrentHelper = type("TorrentHelper", (), {})
+    if not hasattr(helper_torrent_module, "normalize_filter_pattern"):
+        helper_torrent_module.normalize_filter_pattern = lambda field, pattern: pattern
 
     db_model_module = ensure_module("app.db.models.subscribe", types.ModuleType("app.db.models.subscribe"))
 
@@ -329,6 +331,11 @@ def _load_subscribe_chain_class():
 
         def add_history(self, *args, **kwargs):
             return None
+
+        def complete(self, sid, payload):
+            self.add_history(**payload)
+            self.delete(sid)
+            return True
 
     subscribe_oper_module.SubscribeOper = _SubscribeOper
 

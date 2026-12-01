@@ -336,8 +336,8 @@ def test_plugin_sidebar_nav_hides_admin_items_for_non_superuser(monkeypatch):
             nav_key="discover",
             title="公共发现",
             icon="mdi-compass-outline",
-            section="discover",
-            permission=None,
+            section="discovery",
+            permission="discovery",
             order=20,
         ),
     ]

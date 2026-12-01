@@ -804,3 +804,96 @@ def test_send_long_msg_photo_failure_falls_back_without_losing_text(telegram, pa
     assert all(
         call.kwargs["text"] for call in telegram.bot.send_message.call_args_list
     )
+
+
+def test_send_msg_recovers_after_bounded_429_cooldown(telegram):
+    """最终发送遇到预算内的 Telegram 429 时，应按 retry_after 冷却等待并恢复投递。"""
+    rate_limit_err = RuntimeError("Error code: 429. Description: Too Many Requests: retry after 5")
+    telegram.bot.send_message.side_effect = [
+        rate_limit_err,
+        SimpleNamespace(message_id=31, chat=SimpleNamespace(id="fake_chat_id")),
+    ]
+    now = [100.0]
+    slept = []
+
+    def fake_sleep(seconds):
+        slept.append(seconds)
+        now[0] += seconds
+
+    with patch("app.modules.telegram.telegram.time.monotonic", side_effect=lambda: now[0]), \
+            patch("app.modules.telegram.telegram.time.sleep", side_effect=fake_sleep):
+        result = telegram.send_msg(title="标题", text="最终回复内容")
+
+    assert result == {"success": True, "message_id": 31, "chat_id": "fake_chat_id"}
+    assert telegram.bot.send_message.call_count == 2
+    assert slept == [5.0]
+
+
+def test_send_msg_aborts_when_429_retry_after_exceeds_budget(telegram):
+    """Telegram 429 的 retry_after 超出有界等待上限时，必须立即放弃而不得无界阻塞。"""
+    rate_limit_err = RuntimeError("Error code: 429. Description: Too Many Requests: retry after 120")
+    telegram.bot.send_message.side_effect = rate_limit_err
+    slept = []
+
+    with patch("app.modules.telegram.telegram.time.monotonic", return_value=100.0), \
+            patch("app.modules.telegram.telegram.time.sleep", side_effect=slept.append):
+        result = telegram.send_msg(title="标题", text="超长冷却不阻塞")
+
+    assert result == {"success": False}
+    assert telegram.bot.send_message.call_count == 1
+    assert slept == []
+
+
+def test_send_long_html_msg_resumes_only_unsent_chunks_after_429(telegram):
+    """长消息分块发送中途遇到 429 冷却恢复后，仅续发未发送分块，不得重发已成功分块。"""
+    rate_limit_err = RuntimeError("Error code: 429. Description: Too Many Requests: retry after 3")
+    sent_texts = []
+
+    def fake_send_message(**kwargs):
+        if len(sent_texts) == 1 and not getattr(fake_send_message, "failed_once", False):
+            fake_send_message.failed_once = True
+            raise rate_limit_err
+        sent_texts.append(kwargs["text"])
+        return SimpleNamespace(message_id=40 + len(sent_texts), chat=SimpleNamespace(id="fake_chat_id"))
+
+    telegram.bot.send_message.side_effect = fake_send_message
+    now = [200.0]
+    slept = []
+
+    def fake_sleep(seconds):
+        slept.append(seconds)
+        now[0] += seconds
+
+    long_html = ("A" * 3000) + "\n" + ("B" * 3000)
+    with patch("app.modules.telegram.telegram.time.monotonic", side_effect=lambda: now[0]), \
+            patch("app.modules.telegram.telegram.time.sleep", side_effect=fake_sleep):
+        result = telegram.send_msg(title="", text=long_html, parse_mode="HTML")
+
+    assert result["success"] is True
+    assert len(sent_texts) == 2
+    assert slept == [3.0]
+
+
+def test_edit_msg_recovers_after_bounded_429_cooldown(telegram):
+    """编辑消息遇到预算内 429 冷却时，应等待冷却结束并恢复编辑成功。"""
+    rate_limit_err = RuntimeError("Error code: 429. Description: Too Many Requests: retry after 4")
+    telegram.bot.edit_message_text.side_effect = [rate_limit_err, True]
+    now = [300.0]
+    slept = []
+
+    def fake_sleep(seconds):
+        slept.append(seconds)
+        now[0] += seconds
+
+    with patch("app.modules.telegram.telegram.time.monotonic", side_effect=lambda: now[0]), \
+            patch("app.modules.telegram.telegram.time.sleep", side_effect=fake_sleep):
+        ok = telegram.send_msg(
+            title="更新标题",
+            text="更新内容",
+            original_message_id=55,
+            original_chat_id="fake_chat_id",
+        )
+
+    assert ok == {"success": True, "message_id": 55, "chat_id": "fake_chat_id"}
+    assert telegram.bot.edit_message_text.call_count == 2
+    assert slept == [4.0]

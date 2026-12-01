@@ -25,6 +25,8 @@ from app.utils.zhconv import convert as zhconv_convert
 
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_JOINED_TITLE_ARTICLE_RE = re.compile(r"(?<=[\u4e00-\u9fff])(?:the|an|a)$", re.IGNORECASE | re.ASCII)
+_ENGLISH_TITLE_TAIL_RE = re.compile(r"[A-Za-z][A-Za-z'’-]*(?: [A-Za-z][A-Za-z'’-]*)+")
 
 
 class TheMovieDbModule(_ModuleBase):
@@ -125,16 +127,25 @@ class TheMovieDbModule(_ModuleBase):
     @staticmethod
     def _prepare_search_names(meta: MetaBase) -> List[str]:
         """
-        准备搜索名称列表
+        按原有优先级准备搜索名称，再追加有明确冠词边界的双语片名候选。
         """
         # 简体名称
         zh_name = zhconv_convert(meta.cn_name, "zh-hans") if meta.cn_name else None
         # 部分别名只收录繁体，TMDB 搜索不会自动把简体查询映射到它们。
         traditional_name = zhconv_convert(meta.cn_name, "zh-hant") if meta.cn_name else None
         # 使用中英文名分别识别，去重去空，但要保持顺序
-        return list(dict.fromkeys(
-            k for k in [meta.cn_name, zh_name, meta.en_name, traditional_name] if k
-        ))
+        names = [meta.cn_name, zh_name, meta.en_name, traditional_name]
+        if meta.cn_name and meta.en_name and _ENGLISH_TITLE_TAIL_RE.fullmatch(meta.en_name):
+            article = _JOINED_TITLE_ARTICLE_RE.search(meta.cn_name)
+            if article:
+                cn_name = meta.cn_name[:article.start()]
+                names.extend((
+                    f"{article[0].capitalize()} {meta.en_name}",
+                    cn_name,
+                    zhconv_convert(cn_name, "zh-hans"),
+                    zhconv_convert(cn_name, "zh-hant"),
+                ))
+        return list(dict.fromkeys(name for name in names if name))
 
     @staticmethod
     def _fill_title_season_info(mediainfo: MediaInfo, meta: Optional[MetaBase],

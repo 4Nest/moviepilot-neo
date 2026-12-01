@@ -480,3 +480,80 @@ def test_delete_plugin_data_can_force_delete_after_plugin_is_stopped():
 
     assert calls == ["DemoPlugin"]
     Singleton._instances.pop((PluginManager, (), frozenset()), None)
+
+
+def test_plugin_sidebar_nav_defaults_undeclared_and_invalid_permission_to_admin():
+    """未声明或非法权限的插件侧栏入口必须默认收紧为 admin，仅保留合法声明权限。"""
+    Singleton._instances.pop((PluginManager, (), frozenset()), None)
+    manager = PluginManager()
+
+    class _VuePlugin:
+        plugin_name = "测试插件"
+
+        @staticmethod
+        def get_state():
+            return True
+
+        @staticmethod
+        def get_render_mode():
+            return "vue", "dist"
+
+        @staticmethod
+        def get_sidebar_nav():
+            return [
+                {"nav_key": "default", "title": "默认权限", "section": "discovery", "order": 1},
+                {"nav_key": "invalid", "title": "非法权限", "section": "discovery", "permission": "public", "order": 2},
+                {"nav_key": "explicit", "title": "显式权限", "section": "discovery", "permission": "manage", "order": 3},
+            ]
+
+    manager._running_plugins = {"DemoVue": _VuePlugin()}
+    items = manager.get_plugin_sidebar_nav()
+    assert [(item["nav_key"], item["permission"]) for item in items] == [
+        ("default", "admin"),
+        ("invalid", "admin"),
+        ("explicit", "manage"),
+    ]
+    model = schemas.PluginSidebarNavItem(
+        plugin_id="DemoVue",
+        nav_key="default",
+        title="默认权限",
+        section="discovery",
+    )
+    assert model.permission == "admin"
+    Singleton._instances.pop((PluginManager, (), frozenset()), None)
+
+
+def test_get_plugin_apis_preserves_legacy_declarations_without_mutating_source():
+    """get_plugin_apis 不自动注入 auth 字段且不原地修改插件源声明，显式扩展字段原样保留。"""
+    Singleton._instances.pop((PluginManager, (), frozenset()), None)
+    manager = PluginManager()
+
+    def _legacy_handler():
+        return {"ok": True}
+
+    raw_declarations = [
+        {"path": "/legacy", "endpoint": _legacy_handler, "methods": ["GET"]},
+        {"path": "/bear", "endpoint": _legacy_handler, "methods": ["POST"], "auth": "bear"},
+        {"path": "/open", "endpoint": _legacy_handler, "methods": ["GET"], "allow_anonymous": True},
+    ]
+
+    class _ApiPlugin:
+        @staticmethod
+        def get_api():
+            return raw_declarations
+
+    manager._running_plugins = {"DemoApi": _ApiPlugin()}
+    apis = manager.get_plugin_apis("DemoApi")
+
+    assert [api["path"] for api in apis] == [
+        "/DemoApi/legacy",
+        "/DemoApi/bear",
+        "/DemoApi/open",
+    ]
+    assert "auth" not in apis[0]
+    assert apis[1]["auth"] == "bear"
+    assert apis[2]["allow_anonymous"] is True
+    # 源声明不应被原地修改
+    assert raw_declarations[0]["path"] == "/legacy"
+    assert "auth" not in raw_declarations[0]
+    Singleton._instances.pop((PluginManager, (), frozenset()), None)

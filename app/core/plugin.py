@@ -850,15 +850,11 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
 
     def get_plugin_apis(self, pid: Optional[str] = None) -> List[Dict[str, Any]]:
         """
-        获取插件API
-        [{
-            "path": "/xx",
-            "endpoint": self.xxx,
-            "methods": ["GET", "POST"],
-            "summary": "API名称",
-            "description": "API说明",
-            "allow_anonymous": false
-        }]
+        收集插件声明的 HTTP 接口。
+
+        仅补充插件实例路径，不自动添加认证字段。插件显式声明的 auth、
+        allow_anonymous 等扩展字段原样保留，由宿主统一装配路由和访问控制，
+        不可直接转发给 FastAPI；未声明 auth 时由宿主默认使用 API 密钥认证。
         """
         ret_apis = []
         if pid:
@@ -870,12 +866,10 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
                 continue
             if hasattr(plugin, "get_api") and ObjectUtils.check_method(plugin.get_api):
                 try:
-                    apis = plugin.get_api() or []
-                    for api in apis:
+                    for source_api in plugin.get_api() or []:
+                        api = dict(source_api)
                         api["path"] = f"/{plugin_id}{api['path']}"
-                        if not api.get("auth"):
-                            api["auth"] = "apikey"
-                    ret_apis.extend(apis)
+                        ret_apis.append(api)
                 except Exception as e:
                     logger.error(f"获取插件 {plugin_id} API出错：{str(e)}")
         return ret_apis
@@ -1041,10 +1035,10 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
                     if section not in valid_sections:
                         section = "system"
                     perm = raw.get("permission")
-                    if perm is not None and str(perm) not in valid_permissions:
-                        perm = None
+                    if perm is None or str(perm) not in valid_permissions:
+                        perm = "admin"
                     else:
-                        perm = str(perm) if perm is not None else None
+                        perm = str(perm)
                     order = raw.get("order", 0)
                     try:
                         order = int(order)
