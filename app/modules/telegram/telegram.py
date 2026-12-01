@@ -1662,8 +1662,8 @@ class Telegram:
                         caption=self._prepare_text(caption, parse_mode),
                         **kwargs,
                     )
-                except (RetryException, _PhotoUploadFailed) as err:
-                    logger.warning(f"Telegram图片发送重试失败，降级为文本消息：{err}")
+                except (RetryException, _PhotoUploadFailed, _TelegramRateLimitError) as err:
+                    logger.warning(f"Telegram图片发送失败，降级为文本消息：{err}")
                     return self._bot.send_message(
                         text=self._prepare_text(caption, parse_mode),
                         disable_web_page_preview=disable_web_page_preview,
