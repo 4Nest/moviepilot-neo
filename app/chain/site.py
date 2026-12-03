@@ -227,8 +227,9 @@ class SiteChain(ChainBase):
             return
         status = SiteHealthSentinel.get_status(domain)
         if status["circuit_open"]:
+            cooldown_minutes = SiteHealthSentinel.get_cooldown_minutes()
             text = (
-                f"站点连续异常，已自动进入 30 分钟熔断保护。\n"
+                f"站点连续异常，已自动进入 {cooldown_minutes} 分钟熔断保护。\n"
                 f"最近异常：{reason}\n预计恢复时间：{status['circuit_until']}"
             )
         else:

@@ -581,6 +581,33 @@ async def read_statistics(
     return result
 
 
+@router.post("/circuit/reset", summary="解除站点熔断状态", response_model=schemas.Response)
+async def reset_site_circuit(
+    domain: Optional[str] = None,
+    _: User = Depends(get_current_admin_async),
+) -> Any:
+    """
+    手动解除指定站点或全部站点的健康哨兵熔断与异常计数状态（仅管理员）。
+
+    :param domain: 可选站点域名或地址；留空时解除全部站点熔断状态
+    :return: 操作结果响应
+    """
+    if domain and domain.strip():
+        normalized = StringUtils.get_url_domain(domain.strip()) or domain.strip().lower()
+        SiteHealthSentinel.record_success(normalized)
+        return schemas.Response(
+            success=True,
+            message=f"已解除 {normalized} 的熔断与异常状态",
+            data={"domain": normalized, "cleared": 1},
+        )
+    cleared = SiteHealthSentinel.reset_all()
+    return schemas.Response(
+        success=True,
+        message=f"已解除全部站点熔断与异常状态（共 {cleared} 个）" if cleared else "当前没有处于熔断或异常状态的站点",
+        data={"cleared": cleared},
+    )
+
+
 @router.get("/rss", summary="所有订阅站点", response_model=List[schemas.Site])
 async def read_rss_sites(
     db: AsyncSession = Depends(get_async_db),

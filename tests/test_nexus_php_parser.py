@@ -82,3 +82,44 @@ def test_nexus_php_detail_user_level_group_prefix(detail: str, expected: str) ->
     parser._parse_user_detail_info(detail)
 
     assert parser.user_level == expected
+
+
+def test_nexus_php_traffic_info_skips_html_tag_attributes_with_digits() -> None:
+    """
+    TTG 等站点在上传/下载量链接标签中携带 data-noop="1" 等含数字属性时，应跳过标签并正确解析流量与分享率。
+    """
+    parser = _build_parser()
+    html_text = (
+        '<font color=1900D1>分享率 :</font> <font color=#000000>6.718</font>&nbsp;&nbsp;'
+        '<font color=green>上传量 : </font> <font color=black>'
+        '<a href="#" data-noop="1" title="15,041,684.39 MB">14.345 TB</a></font>&nbsp;&nbsp;'
+        '<font color=darkred>下载量 :</font> <font color=black>'
+        '<a href="#" data-noop="1" title="2,239,019.50 MB">2.135 TB</a></font>'
+    )
+
+    parser._parse_user_traffic_info(html_text)
+
+    assert parser.upload == parser.num_filesize("14.345 TB")
+    assert parser.download == parser.num_filesize("2.135 TB")
+    assert parser.ratio == pytest.approx(6.718)
+
+
+def test_nexus_php_traffic_info_keeps_standard_html_and_ignores_total_prefix() -> None:
+    """
+    常规 NexusPHP 页面正常解析，且不会误匹配“总上传量/总下载量”。
+    """
+    parser = _build_parser()
+    html_text = (
+        "<span>总上传量: 999 TB</span>"
+        "<span>总下载量: 888 TB</span>"
+        "<font class='color_ratio'>分享率:</font> 12.345 "
+        "<font class='color_uploaded'>上传量:</font> 5.50 TiB "
+        "<font class='color_downloaded'>下载量:</font> 512.00 GiB"
+    )
+
+    parser._parse_user_traffic_info(html_text)
+
+    assert parser.upload == parser.num_filesize("5.50 TiB")
+    assert parser.download == parser.num_filesize("512.00 GiB")
+    assert parser.ratio == pytest.approx(12.345)
+

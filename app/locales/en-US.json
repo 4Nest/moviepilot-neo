@@ -373,9 +373,18 @@
     "请完成数据库升级后重新登录": "Please complete the database upgrade and sign in again",
     "用户未启用": "User is inactive",
     "该内部凭据不支持直接读取": "This internal credential cannot be read directly",
-    "该内部凭据不支持直接修改": "This internal credential cannot be modified directly"
+    "该内部凭据不支持直接修改": "This internal credential cannot be modified directly",
+    "当前没有处于熔断或异常状态的站点": "No sites are currently in circuit-open or abnormal state"
   },
   "message_patterns": [
+    {
+      "source": "已解除 {domain} 的熔断与异常状态",
+      "target": "Cleared circuit breaker and abnormal state for {domain}"
+    },
+    {
+      "source": "已解除全部站点熔断与异常状态（共 {count} 个）",
+      "target": "Cleared circuit breaker and abnormal state for all sites ({count} total)"
+    },
     {
       "source": "YAML 语法错误：{reason}",
       "target": "YAML syntax error: {reason}"

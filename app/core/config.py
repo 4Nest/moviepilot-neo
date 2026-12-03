@@ -351,6 +351,12 @@ class ConfigModel(BaseModel):
     SITE_MESSAGE: bool = True
     # 站点健康哨兵预警通知开关
     SITE_SENTINEL_ALERT: bool = True
+    # 站点健康哨兵自动熔断总开关
+    SITE_CIRCUIT_BREAKER_ENABLED: bool = True
+    # 站点连续失败触发熔断阈值（次）
+    SITE_CIRCUIT_BREAKER_THRESHOLD: int = Field(default=3, ge=1, le=20)
+    # 站点熔断冷却时长（分钟）
+    SITE_CIRCUIT_BREAKER_COOLDOWN: int = Field(default=30, ge=1, le=1440)
     # 不能缓存站点资源的站点域名，多个使用,分隔
     NO_CACHE_SITE_KEY: str = "m-team"
     # OCR服务器地址，用于识别站点验证码

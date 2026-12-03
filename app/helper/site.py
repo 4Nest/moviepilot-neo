@@ -235,6 +235,37 @@ class SiteHealthSentinel:
         return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M:%S")
 
     @classmethod
+    def is_enabled(cls) -> bool:
+        """返回站点故障自动熔断总开关是否开启。"""
+        return bool(getattr(settings, "SITE_CIRCUIT_BREAKER_ENABLED", True))
+
+    @classmethod
+    def get_threshold(cls) -> int:
+        """返回当前生效的连续失败触发熔断阈值（至少为 1 次）。"""
+        raw = getattr(settings, "SITE_CIRCUIT_BREAKER_THRESHOLD", cls.CIRCUIT_BREAKER_THRESHOLD)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            value = cls.CIRCUIT_BREAKER_THRESHOLD
+        return max(1, value)
+
+    @classmethod
+    def get_cooldown_minutes(cls) -> int:
+        """返回当前生效的熔断冷却时长（分钟，至少为 1 分钟）。"""
+        default_minutes = max(1, cls.CIRCUIT_BREAKER_COOLDOWN_SECONDS // 60)
+        raw = getattr(settings, "SITE_CIRCUIT_BREAKER_COOLDOWN", default_minutes)
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            value = default_minutes
+        return max(1, value)
+
+    @classmethod
+    def get_cooldown_seconds(cls) -> int:
+        """返回当前生效的熔断冷却时长（秒）。"""
+        return cls.get_cooldown_minutes() * 60
+
+    @classmethod
     def record_success(cls, domain: str) -> None:
         """清除站点全部运行时异常状态，表示熔断探测或站点配置已恢复。"""
         normalized_domain = cls._normalize_domain(domain)
@@ -242,6 +273,14 @@ class SiteHealthSentinel:
             return
         with cls._lock:
             cls._states.pop(normalized_domain, None)
+
+    @classmethod
+    def reset_all(cls) -> int:
+        """清空全部站点的内存异常与熔断状态，返回本次清理的站点数。"""
+        with cls._lock:
+            count = len(cls._states)
+            cls._states.clear()
+            return count
 
     @classmethod
     def record_failure(
@@ -266,6 +305,9 @@ class SiteHealthSentinel:
         if not normalized_domain:
             return False
         now = time.time()
+        threshold = cls.get_threshold()
+        cooldown_seconds = cls.get_cooldown_seconds()
+        breaker_enabled = cls.is_enabled()
         with cls._lock:
             state = cls._states.setdefault(normalized_domain, {
                 "consecutive_fails": 0,
@@ -284,11 +326,13 @@ class SiteHealthSentinel:
 
             consecutive_fails = state["consecutive_fails"]
             circuit_until_ts = state["circuit_until_ts"]
-            if consecutive_fails >= cls.CIRCUIT_BREAKER_THRESHOLD:
+            if breaker_enabled and consecutive_fails >= threshold:
                 if count_failure or not circuit_until_ts or now >= circuit_until_ts:
-                    state["circuit_until_ts"] = now + cls.CIRCUIT_BREAKER_COOLDOWN_SECONDS
+                    state["circuit_until_ts"] = now + cooldown_seconds
+            elif not breaker_enabled:
+                state["circuit_until_ts"] = None
 
-            should_alert = auth_failed or consecutive_fails >= cls.CIRCUIT_BREAKER_THRESHOLD
+            should_alert = auth_failed or consecutive_fails >= threshold
             alert_due = should_alert and not state["alerted"]
             if alert_due and alert_requested:
                 state["alerted"] = True
@@ -302,10 +346,13 @@ class SiteHealthSentinel:
         :param domain: 站点地址或规范域名
         :return: 是否拦截请求，以及可供展示的熔断恢复时间
         """
+        if not cls.is_enabled():
+            return False, None
         normalized_domain = cls._normalize_domain(domain)
         if not normalized_domain:
             return False, None
         now = time.time()
+        threshold = cls.get_threshold()
         with cls._lock:
             state = cls._states.get(normalized_domain)
             if not state:
@@ -315,7 +362,7 @@ class SiteHealthSentinel:
                 if now < circuit_until_ts:
                     return True, cls._format_timestamp(circuit_until_ts)
                 state["circuit_until_ts"] = None
-                state["consecutive_fails"] = cls.CIRCUIT_BREAKER_THRESHOLD - 1
+                state["consecutive_fails"] = max(0, threshold - 1)
                 state["half_open_in_flight"] = True
                 state["half_open_started_ts"] = now
                 return False, None
@@ -332,6 +379,7 @@ class SiteHealthSentinel:
         """返回可合并到站点统计响应的实时熔断快照，不修改数据库耗时记录。"""
         normalized_domain = cls._normalize_domain(domain)
         now = time.time()
+        breaker_enabled = cls.is_enabled()
         with cls._lock:
             state = cls._states.get(normalized_domain)
             if not state:
@@ -342,7 +390,7 @@ class SiteHealthSentinel:
                     "last_error": None,
                 }
             circuit_until_ts = state["circuit_until_ts"]
-            circuit_open = circuit_until_ts is not None and now < circuit_until_ts
+            circuit_open = breaker_enabled and circuit_until_ts is not None and now < circuit_until_ts
             return {
                 "consecutive_fails": state["consecutive_fails"],
                 "circuit_open": circuit_open,

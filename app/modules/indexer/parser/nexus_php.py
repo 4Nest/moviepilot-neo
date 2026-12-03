@@ -96,13 +96,15 @@ class NexusPhpSiteUserInfo(SiteParserBase):
         解析用户流量信息
         """
         html_text = self._prepare_html_text(html_text)
-        upload_match = re.search(r"[^总]上[传傳]量?[:：_<>/a-zA-Z-=\"'\s#;]+([\d,.\s]+[KMGTPI]*B)", html_text,
+        # 完整跳过任意带属性（含数字、title 等）的 HTML 标签，避免如 TTG data-noop="1" 截断正则匹配
+        html_sep = r"(?:<[^>]*>|[:：_a-zA-Z\-=\"'\s#;&])+"
+        upload_match = re.search(rf"[^总]上[传傳]量?{html_sep}([\d,.\s]+[KMGTPI]*B)", html_text,
                                  re.IGNORECASE)
         self.upload = self.num_filesize(upload_match.group(1).strip()) if upload_match else 0
-        download_match = re.search(r"[^总子影力]下[载載]量?[:：_<>/a-zA-Z-=\"'\s#;]+([\d,.\s]+[KMGTPI]*B)", html_text,
+        download_match = re.search(rf"[^总子影力]下[载載]量?{html_sep}([\d,.\s]+[KMGTPI]*B)", html_text,
                                    re.IGNORECASE)
         self.download = self.num_filesize(download_match.group(1).strip()) if download_match else 0
-        ratio_match = re.search(r"分享率[:：_<>/a-zA-Z-=\"'\s#;]+([\d,.\s]+)", html_text)
+        ratio_match = re.search(rf"分享率{html_sep}([\d,.\s]+)", html_text)
         # 计算分享率
         calc_ratio = 0.0 if self.download <= 0.0 else round(self.upload / self.download, 3)
         # 优先使用页面上的分享率

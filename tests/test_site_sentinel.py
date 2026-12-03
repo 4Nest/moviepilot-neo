@@ -469,3 +469,61 @@ def test_non_credential_site_update_and_unchanged_cookiecloud_preserve_sentinel_
     assert SiteHealthSentinel.is_circuit_open(domain)[0] is True
     chain.refresh_userdata(site)
     assert len(notifications) == 1
+
+
+def test_sentinel_respects_dynamic_config_and_disable_switch(monkeypatch):
+    """动态熔断开关、连续失败阈值与冷却分钟数应即时生效，且告警文案同步显示冷却时长。"""
+    now = [1_700_000_000.0]
+    monkeypatch.setattr("app.helper.site.time.time", lambda: now[0])
+    monkeypatch.setattr("app.helper.site.settings.SITE_CIRCUIT_BREAKER_ENABLED", True)
+    monkeypatch.setattr("app.helper.site.settings.SITE_CIRCUIT_BREAKER_THRESHOLD", 2)
+    monkeypatch.setattr("app.helper.site.settings.SITE_CIRCUIT_BREAKER_COOLDOWN", 15)
+
+    chain = SiteChain()
+    notifications = []
+    monkeypatch.setattr(chain, "post_message", notifications.append)
+    monkeypatch.setattr(chain, "run_module", lambda *_args, **_kwargs: None)
+    site = {"domain": "custom-cfg.org", "name": "自定义熔断站", "public": False, "schema": "NexusPhp", "note": None}
+
+    chain.refresh_userdata(site)
+    assert SiteHealthSentinel.is_circuit_open("custom-cfg.org") == (False, None)
+    chain.refresh_userdata(site)
+    assert SiteHealthSentinel.is_circuit_open("custom-cfg.org")[0] is True
+    assert len(notifications) == 1
+    assert "15 分钟熔断保护" in notifications[0].text
+
+    # 15 分钟后进入半开恢复
+    now[0] += 15 * 60 + 1
+    assert SiteHealthSentinel.is_circuit_open("custom-cfg.org") == (False, None)
+
+    # 关闭自动熔断总开关后不再拦截或打开熔断
+    monkeypatch.setattr("app.helper.site.settings.SITE_CIRCUIT_BREAKER_ENABLED", False)
+    SiteHealthSentinel.record_failure("disabled-breaker.org", "502")
+    SiteHealthSentinel.record_failure("disabled-breaker.org", "502")
+    assert SiteHealthSentinel.is_circuit_open("disabled-breaker.org") == (False, None)
+    status = SiteHealthSentinel.get_status("disabled-breaker.org")
+    assert status["circuit_open"] is False
+    assert status["consecutive_fails"] == 2
+
+
+def test_reset_site_circuit_endpoint_clears_single_or_all_domains():
+    """手动解除熔断接口应支持单站点解除和一键全部解除。"""
+    import asyncio
+    from app.api.endpoints.site import reset_site_circuit
+
+    for domain in ("alpha-site.org", "beta-site.org"):
+        for _ in range(3):
+            SiteHealthSentinel.record_failure(domain, "连接超时")
+    assert SiteHealthSentinel.is_circuit_open("alpha-site.org")[0] is True
+    assert SiteHealthSentinel.is_circuit_open("beta-site.org")[0] is True
+
+    res_single = asyncio.run(reset_site_circuit(domain="https://alpha-site.org/torrents.php", _=None))
+    assert res_single.success is True
+    assert SiteHealthSentinel.is_circuit_open("alpha-site.org") == (False, None)
+    assert SiteHealthSentinel.is_circuit_open("beta-site.org")[0] is True
+
+    res_all = asyncio.run(reset_site_circuit(domain=None, _=None))
+    assert res_all.success is True
+    assert res_all.data["cleared"] == 1
+    assert SiteHealthSentinel.active_domains() == []
+
