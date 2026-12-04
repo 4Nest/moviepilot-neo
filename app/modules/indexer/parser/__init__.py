@@ -43,6 +43,7 @@ class SiteSchema(Enum):
     HDArea = "HDArea"
     Piggo = "Piggo"
     FluxTorrent = "FluxTorrent"
+    ColaPT = "ColaPT"
 
 
 class SiteParserBase(metaclass=ABCMeta):

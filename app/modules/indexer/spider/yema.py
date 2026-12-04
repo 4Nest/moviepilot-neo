@@ -78,15 +78,17 @@ class YemaSpider:
         self,
         keyword: Optional[str],
         page: Optional[int],
+        category_id: Optional[int] = None,
     ) -> dict:
         """
         构造公开种子列表查询参数
 
         :param keyword: 搜索关键字
         :param page: MoviePilot 从 0 开始的页码
+        :param category_id: 可选站点分类 ID
         :return: YemaPT 开放 API 请求体
         """
-        params = {
+        params: dict = {
             "pageParam": {
                 "current": int(page or 0) + 1,
                 "pageSize": self._size,
@@ -95,7 +97,37 @@ class YemaSpider:
         }
         if keyword:
             params["keyword"] = keyword
+        if category_id is not None:
+            params["categoryId"] = category_id
         return params
+
+    def _prepare_search_requests(
+        self,
+        keyword: Optional[str],
+        page: Optional[int],
+        cat: Optional[str] = None,
+    ) -> Optional[List[dict]]:
+        """
+        校验认证凭据并构造各分类的搜索请求体，显式分类优先。
+
+        :param keyword: 搜索关键字
+        :param page: MoviePilot 从 0 开始的页码
+        :param cat: 逗号分隔的站点分类 ID
+        :return: 请求体列表，缺少凭据时返回 None
+        """
+        if not self._api_key:
+            logger.warning(f"{self._name} 未配置 API AuthKey")
+            return None
+        category_ids: List[Optional[int]] = [None]
+        if cat:
+            parsed: List[Optional[int]] = []
+            for raw in str(cat).split(","):
+                item = raw.strip()
+                if item.isdigit():
+                    parsed.append(int(item))
+            if parsed:
+                category_ids = list(dict.fromkeys(parsed))
+        return [self._build_params(keyword, page, category_id) for category_id in category_ids]
 
     def _parse_result(self, results: List[dict]) -> List[dict]:
         """
@@ -176,6 +208,7 @@ class YemaSpider:
         keyword: Optional[str],
         mtype: MediaType = None,
         page: Optional[int] = 0,
+        cat: Optional[str] = None,
     ) -> Tuple[bool, List[dict]]:
         """
         同步搜索 YemaPT 公开种子
@@ -183,26 +216,39 @@ class YemaSpider:
         :param keyword: 搜索关键字
         :param mtype: MoviePilot 媒体类型，开放 API 不支持直接按媒体类型查询
         :param page: MoviePilot 从 0 开始的页码
+        :param cat: 逗号分隔的站点分类 ID，优先于媒体类型并逐分类查询
         :return: 是否失败及标准种子列表
         """
-        if not self._api_key:
-            logger.warning(f"{self._name} 未配置 API AuthKey")
+        payloads = self._prepare_search_requests(keyword=keyword, page=page, cat=cat)
+        if payloads is None:
             return True, []
-        response = RequestUtils(
-            headers=self._request_headers(),
-            proxies=self._proxy,
-            timeout=self._timeout,
-        ).post_res(
-            url=self._search_url,
-            json=self._build_params(keyword, page),
-        )
-        return self._process_search_response(response)
+        torrents: List[dict] = []
+        seen_pages: set[str] = set()
+        for payload in payloads:
+            response = RequestUtils(
+                headers=self._request_headers(),
+                proxies=self._proxy,
+                timeout=self._timeout,
+            ).post_res(
+                url=self._search_url,
+                json=payload,
+            )
+            error_flag, items = self._process_search_response(response)
+            if error_flag:
+                return True, []
+            for item in items:
+                key = str(item.get("page_url") or item.get("enclosure") or id(item))
+                if key not in seen_pages:
+                    seen_pages.add(key)
+                    torrents.append(item)
+        return False, torrents
 
     async def async_search(
         self,
         keyword: Optional[str],
         mtype: MediaType = None,
         page: Optional[int] = 0,
+        cat: Optional[str] = None,
     ) -> Tuple[bool, List[dict]]:
         """
         异步搜索 YemaPT 公开种子
@@ -210,20 +256,32 @@ class YemaSpider:
         :param keyword: 搜索关键字
         :param mtype: MoviePilot 媒体类型，开放 API 不支持直接按媒体类型查询
         :param page: MoviePilot 从 0 开始的页码
+        :param cat: 逗号分隔的站点分类 ID，优先于媒体类型并逐分类查询
         :return: 是否失败及标准种子列表
         """
-        if not self._api_key:
-            logger.warning(f"{self._name} 未配置 API AuthKey")
+        payloads = self._prepare_search_requests(keyword=keyword, page=page, cat=cat)
+        if payloads is None:
             return True, []
-        response = await AsyncRequestUtils(
-            headers=self._request_headers(),
-            proxies=self._proxy,
-            timeout=self._timeout,
-        ).post_res(
-            url=self._search_url,
-            json=self._build_params(keyword, page),
-        )
-        return self._process_search_response(response)
+        torrents: List[dict] = []
+        seen_pages: set[str] = set()
+        for payload in payloads:
+            response = await AsyncRequestUtils(
+                headers=self._request_headers(),
+                proxies=self._proxy,
+                timeout=self._timeout,
+            ).post_res(
+                url=self._search_url,
+                json=payload,
+            )
+            error_flag, items = self._process_search_response(response)
+            if error_flag:
+                return True, []
+            for item in items:
+                key = str(item.get("page_url") or item.get("enclosure") or id(item))
+                if key not in seen_pages:
+                    seen_pages.add(key)
+                    torrents.append(item)
+        return False, torrents
 
     @staticmethod
     def _download_factor(promotion: str) -> float:

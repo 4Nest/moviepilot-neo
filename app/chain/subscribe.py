@@ -3516,18 +3516,37 @@ class SubscribeChain(ChainBase):
         if not update_data:
             return {"scene": scene, "updated": False, "fields": [], "reason": "unsupported_subscribe_type"}
 
-        self.__apply_subscribe_update(subscribe, update_data, persist=persist)
+        effective_data = {
+            key: value
+            for key, value in update_data.items()
+            if getattr(subscribe, key, None) != value
+        }
+        if not effective_data:
+            logger.debug(
+                f"订阅 {subscribe.id} 进度无变化，跳过空写：scene={scene}，"
+                f"lack_episode={subscribe.lack_episode}，current_priority={subscribe.current_priority}"
+            )
+            return {
+                "scene": scene,
+                "updated": False,
+                "fields": [],
+                "lack_episode": subscribe.lack_episode,
+                "current_priority": subscribe.current_priority,
+                "reason": "unchanged",
+            }
+
+        self.__apply_subscribe_update(subscribe, effective_data, persist=persist)
         logger.info(
-            f"订阅 {subscribe.id} 进度刷新：scene={scene}，fields={list(update_data)}，"
+            f"订阅 {subscribe.id} 进度刷新：scene={scene}，fields={list(effective_data)}，"
             f"lack_episode {old_lack_episode}->{subscribe.lack_episode}，"
             f"current_priority {old_current_priority}->{subscribe.current_priority}，reason=updated"
         )
         return {
             "scene": scene,
             "updated": True,
-            "fields": list(update_data),
-            "lack_episode": update_data.get("lack_episode", subscribe.lack_episode),
-            "current_priority": update_data.get("current_priority", subscribe.current_priority),
+            "fields": list(effective_data),
+            "lack_episode": effective_data.get("lack_episode", subscribe.lack_episode),
+            "current_priority": effective_data.get("current_priority", subscribe.current_priority),
             "reason": "updated",
         }
 
@@ -3553,7 +3572,9 @@ class SubscribeChain(ChainBase):
             summary = self.__refresh_subscribe_progress(latest, scene=scene)
             for field in summary["fields"]:
                 setattr(subscribe, field, copy.deepcopy(getattr(latest, field)))
-            if version_rule_id and summary["updated"]:
+            if not version_rule_id and summary["reason"] == "unchanged" and hasattr(latest, "version_progress"):
+                setattr(subscribe, "version_progress", copy.deepcopy(getattr(latest, "version_progress")))
+            if version_rule_id and summary["reason"] in ("updated", "unchanged"):
                 for field in ("note", "episode_priority", "_known_episodes"):
                     setattr(subscribe, field, copy.deepcopy(getattr(latest, field, None)))
                 for field in ("version_progress", "total_episode"):
@@ -3591,7 +3612,13 @@ class SubscribeChain(ChainBase):
                 "updated": updated,
                 "fields": fields,
                 "versions": summaries,
-                "reason": "resolve_missing_failed" if failed else "updated" if updated else "no_enabled_versions",
+                "reason": (
+                    "resolve_missing_failed"
+                    if failed
+                    else "updated"
+                    if updated
+                    else ("unchanged" if summaries else "no_enabled_versions")
+                ),
             }
 
         no_exists = None

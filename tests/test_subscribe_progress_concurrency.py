@@ -60,7 +60,8 @@ def test_recompute_waits_for_download_and_reads_latest_snapshot(concurrent_progr
             state.saved["subscribe"].version_progress["adweb"]["episode_priority"] = {"26": 80, "27": 100}
         summary = future.result(timeout=5)
 
-    assert summary["updated"] is True
+    assert summary["updated"] is False
+    assert summary["reason"] == "unchanged"
     assert state.saved["subscribe"].version_progress["adweb"]["note"] == [26, 27]
     assert state.saved["subscribe"].version_progress["adweb"]["lack_episode"] == 10
     assert state.saved["subscribe"].version_progress["adweb"]["episode_priority"] == {"26": 80, "27": 100}

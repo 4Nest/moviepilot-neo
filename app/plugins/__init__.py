@@ -302,15 +302,29 @@ class _PluginBase(metaclass=ABCMeta):
             plugin_id = self.__class__.__name__
         return self.plugindata.del_data(plugin_id, key)
 
+    @staticmethod
+    def _plugin_notification_icon_reference(plugin_icon: object) -> Optional[str]:
+        """
+        将插件声明的图标转换为通知来源图标引用（HTTP(S) 原样返回，文件名返回 plugin:<文件名>）。
+        """
+        icon = str(plugin_icon or "").strip()
+        if not icon:
+            return None
+        if icon.lower().startswith(("http://", "https://")):
+            return icon
+        return f"plugin:{icon.rsplit('/', 1)[-1]}"
+
     def post_message(self, channel: MessageChannel = None, mtype: NotificationType = None, title: Optional[str] = None,
                      text: Optional[str] = None, image: Optional[str] = None, link: Optional[str] = None,
                      userid: Optional[str] = None, username: Optional[str] = None,
                      **kwargs):
         """
-        发送消息
+        发送消息，未显式传入 icon 时默认携带当前插件图标引用。
         """
         if not link:
             link = settings.MP_DOMAIN(f"#/plugins?tab=installed&id={self.__class__.__name__}")
+        if not kwargs.get("icon"):
+            kwargs["icon"] = self._plugin_notification_icon_reference(getattr(self, "plugin_icon", None))
         self.chain.post_message(Notification(
             channel=channel, mtype=mtype, title=title, text=text,
             image=image, link=link, userid=userid, username=username, **kwargs

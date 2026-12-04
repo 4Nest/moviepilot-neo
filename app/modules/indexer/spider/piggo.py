@@ -26,6 +26,27 @@ def access_token(apikey: Optional[str], token: Optional[str]) -> str:
     return str(apikey or "").strip() or str(token or "").strip()
 
 
+def media_search_params(keyword: Optional[str]) -> dict[str, str]:
+    """
+    将独立 IMDb 编号或官方作品链接解释为精确搜索，不猜测裸数字的来源。
+
+    :param keyword: 搜索输入，可为作品链接、普通标题或空值
+    :return: 已识别的搜索字段；不是精确搜索时返回空字典
+    """
+    value = (keyword or "").strip().lower()
+    if re.fullmatch(r"tt[0-9]+", value):
+        return {"imdb_id": value}
+    if match := re.fullmatch(r"https?://(?:www\.)?imdb\.com/title/(tt[0-9]+)/?(?:[?#]\S*)?", value):
+        return {"imdb_id": match[1]}
+    if match := re.fullmatch(r"https?://movie\.douban\.com/subject/([1-9][0-9]*)/?(?:[?#]\S*)?", value):
+        return {"douban_id": match[1]}
+    if match := re.fullmatch(
+        r"https?://(?:www\.)?themoviedb\.org/(movie|tv)/([1-9][0-9]*)(?:-[^/?#\s]+)?/?(?:[?#]\S*)?", value,
+    ):
+        return {"tmdb_id": match[2], "tmdb_kind": match[1]}
+    return {}
+
+
 def response_data(status_code: int, payload: object, token: str = "") -> dict[str, Any]:
     """
     校验实验室 HTTP 与业务信封，保留鉴权、限流和必读公告的失败语义。
@@ -285,10 +306,7 @@ class PiggoSpider:
         params: dict[str, Any] = {"page": int(page or 0) + 1, "per_page": self._size}
         value = str(keyword or "").strip()
         if value:
-            if re.fullmatch(r"tt[0-9]+", value, re.IGNORECASE):
-                params["imdb_id"] = value.lower()
-            else:
-                params["q"] = value
+            params.update(media_search_params(value) or {"q": value})
         if cat:
             if not re.fullmatch(r"[1-9][0-9]*(\s*,\s*[1-9][0-9]*)*", cat.strip()):
                 raise ValueError("猪猪分类须填写当前目录中的正整数 ID，以逗号分隔")
@@ -397,6 +415,27 @@ class PiggoSpider:
             raise ValueError("猪猪种子列表响应结构无效") from err
         return torrents
 
+    @staticmethod
+    def _has_more_pages(data: dict[str, Any], requested_page: int) -> Optional[bool]:
+        """
+        解释已返回的页号与页数；截断计数的最后一页不等于实际末页。
+
+        :param data: 实验室搜索响应，旧响应可能没有页数
+        :param requested_page: 实际请求的页码，从 1 开始
+        :return: 服务端确认的续页状态；页数缺失或总数截断且已到计数边界时未知
+        :raises ValueError: 返回页码与请求不一致或分页字段无效
+        """
+        if "page" in data and integer(data["page"], minimum=1) != requested_page:
+            raise ValueError("猪猪 API 返回了错误页码")
+        if "pages" not in data:
+            return None
+        capped = data.get("total_capped", False)
+        if not isinstance(capped, bool):
+            raise ValueError("猪猪 API 返回了无效分页状态")
+        if requested_page < integer(data["pages"]):
+            return True
+        return None if capped else False
+
     def search(self, keyword: Optional[str] = None, mtype: Optional[MediaType] = None,
                cat: Optional[str] = None, page: Optional[int] = 0) -> tuple[bool, list[dict[str, Any]]]:
         """同步搜索或浏览最新种子，目录、列表和分区标签全部成功才返回结果。"""
@@ -405,7 +444,9 @@ class PiggoSpider:
             if not self._token:
                 raise ValueError(TOKEN_REQUIRED)
             catalog = self._load_catalog()
-            data = self._request("torrents", self._params(keyword, mtype, cat, page, catalog))
+            params = self._params(keyword, mtype, cat, page, catalog)
+            data = self._request("torrents", params)
+            self._has_more_pages(data, params["page"])
             torrents = self._parse_result(data, catalog)
             for section_id in self._tag_sections(data, catalog):
                 tags = self._request("catalog", {"section_id": section_id})
@@ -425,7 +466,9 @@ class PiggoSpider:
             if not self._token:
                 raise ValueError(TOKEN_REQUIRED)
             catalog = await self._async_load_catalog()
-            data = await self._async_request("torrents", self._params(keyword, mtype, cat, page, catalog))
+            params = self._params(keyword, mtype, cat, page, catalog)
+            data = await self._async_request("torrents", params)
+            self._has_more_pages(data, params["page"])
             torrents = self._parse_result(data, catalog)
             for section_id in self._tag_sections(data, catalog):
                 tags = await self._async_request("catalog", {"section_id": section_id})

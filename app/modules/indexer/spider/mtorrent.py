@@ -76,11 +76,14 @@ class MTorrentSpider:
             self._token = indexer.get('token')
             self._timeout = indexer.get('timeout') or 15
 
-    def __get_params(self, keyword: str, mtype: MediaType = None, page: Optional[int] = 0) -> dict:
+    def __get_params(self, keyword: str, mtype: MediaType = None, page: Optional[int] = 0,
+                     cat: Optional[str] = None) -> dict:
         """
-        获取请求参数
+        获取请求参数，显式站点分类优先于媒体类型预设分类。
         """
-        if not mtype:
+        if cat:
+            categories = [item.strip() for item in str(cat).split(",") if item.strip()]
+        elif not mtype:
             categories = []
         elif mtype == MediaType.TV:
             categories = self._tv_category
@@ -92,7 +95,7 @@ class MTorrentSpider:
         return {
             "keyword": keyword,
             "categories": categories,
-            "pageNumber": int(page) + 1,
+            "pageNumber": int(page or 0) + 1,
             "pageSize": self._size,
             "visible": 1
         }
@@ -158,7 +161,8 @@ class MTorrentSpider:
             torrents.append(torrent)
         return torrents
 
-    def search(self, keyword: str, mtype: MediaType = None, page: Optional[int] = 0) -> Tuple[bool, List[dict]]:
+    def search(self, keyword: str, mtype: MediaType = None, page: Optional[int] = 0,
+               cat: Optional[str] = None) -> Tuple[bool, List[dict]]:
         """
         搜索
         """
@@ -167,7 +171,7 @@ class MTorrentSpider:
             return True, []
 
         # 获取请求参数
-        params = self.__get_params(keyword, mtype, page)
+        params = self.__get_params(keyword, mtype, page, cat=cat)
 
         # 发送请求
         res = RequestUtils(
@@ -189,7 +193,8 @@ class MTorrentSpider:
             logger.warn(f"{self._name} 搜索失败，无法连接 {self._domain}")
             return True, []
 
-    async def async_search(self, keyword: str, mtype: MediaType = None, page: Optional[int] = 0) -> Tuple[bool, List[dict]]:
+    async def async_search(self, keyword: str, mtype: MediaType = None, page: Optional[int] = 0,
+                           cat: Optional[str] = None) -> Tuple[bool, List[dict]]:
         """
         搜索
         """
@@ -198,7 +203,7 @@ class MTorrentSpider:
             return True, []
 
         # 获取请求参数
-        params = self.__get_params(keyword, mtype, page)
+        params = self.__get_params(keyword, mtype, page, cat=cat)
 
         # 发送请求
         res = await AsyncRequestUtils(

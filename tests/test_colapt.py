@@ -76,8 +76,8 @@ def test_colapt_directory_merges_configuration_and_preserves_auth(directory):
     helper, resource, oper, saved = directory
     assert helper.get_indexsites()["colapt.com"]["public"] is False
     entry = helper.get_indexer("https://www.colapt.com/account/tracker")
-    assert entry["parser"] == "mTorrent"
-    assert entry["schema"] == "MTorrent"
+    assert entry["parser"] == "ColaPT"
+    assert entry["schema"] == "ColaPT"
     assert entry["domain"] == saved.url
     assert entry["id"] == 42
     assert entry["apikey"] == "test-key"
@@ -228,25 +228,36 @@ def test_mtorrent_profile_seeding_and_messages_accept_both_success_codes(monkeyp
     assert parser.message_unread_contents == [("站内通知", "2026-10-01", "测试内容")]
 
 
-@pytest.mark.parametrize("code,expected", [(0, True), ("0", True), (403, False)])
-def test_colapt_connection_uses_api_key_not_html(monkeypatch, code, expected):
-    """从实际分派入口测试 Cola，避免首页无登录标记导致 Cookie 失效误报。"""
+@pytest.mark.parametrize("status_code,payload,expected", [
+    (200, {"user": {"id": 7, "username": "cola"}}, True),
+    (401, {"error": {"code": "invalid_credentials", "message": "invalid"}}, False),
+])
+def test_colapt_connection_uses_api_key_not_html(monkeypatch, status_code, payload, expected):
+    """从实际分派入口通过 ColaPT 开放 API /me/stats 测活，不依赖 Cookie 或旧兼容层。"""
     monkeypatch.setattr(ChainBase, "__init__", lambda self: None)
     captured = {}
 
     def respond(request, url, **kwargs):
         captured.update(url=url, headers=request._headers)
-        return FakeResponse({"code": code, "data": {"id": 7}, "message": "invalid"})
+        resp = FakeResponse(payload)
+        resp.status_code = status_code
+        resp.close = lambda: None
+        return resp
 
-    monkeypatch.setattr("app.chain.site.RequestUtils.post_res", respond)
-    site = SimpleNamespace(url="https://www.colapt.com/", apikey="test-key", ua=None, timeout=15, proxy=0)
-    tester = SiteChain().special_site_test["colapt.com"]
+    monkeypatch.setattr("app.modules.indexer.spider.colapt.RequestUtils.get_res", respond)
+    site_dict = {"domain": "https://www.colapt.com/", "url": "https://www.colapt.com/", "apikey": "test-key", "ua": None, "timeout": 15, "proxy": 0}
+    site = SimpleNamespace(**site_dict, to_dict=lambda: dict(site_dict))
+    chain = SiteChain()
+    monkeypatch.setattr("app.chain.site.SitesHelper.get_indexer", lambda self, dom: dict(catalog.SITE_SUPPLEMENTS["colapt.com"]))
+    monkeypatch.setattr(chain, "run_module", lambda method, site=None: IndexerModule().test_site(site))
+    tester = chain.special_site_test["colapt.com"]
     assert tester(site)[0] is expected
-    assert captured["url"] == "https://api.colapt.com/api/member/profile"
-    assert captured["headers"]["x-api-key"] == "test-key"
+    assert captured["url"] == "https://www.colapt.com/api/v1/me/stats"
+    assert captured["headers"]["X-API-Key"] == "test-key"
     captured.clear()
+    site_dict["apikey"] = ""
     site.apikey = ""
-    assert tester(site) == (False, "请配置站点 API Key")
+    assert tester(site)[0] is False
     assert captured == {}
 
 
@@ -279,14 +290,39 @@ def test_colapt_download_exchanges_ticket_without_cookies(monkeypatch, search_pa
     assert captured["cache_invalid"] is False
 
 
-def test_colapt_indexer_dispatch(monkeypatch, search_payload):
-    """目录中的 parser 能进入主搜索链，而非退回通用 HTML 爬虫。"""
-    monkeypatch.setattr("app.modules.indexer.spider.mtorrent.RequestUtils.post_res",
-                        lambda *args, **kwargs: FakeResponse(search_payload))
+def test_colapt_indexer_dispatch(monkeypatch):
+    """目录中的 ColaPT parser 能进入主搜索链并调用开放 API /media，而非退回通用 HTML 爬虫。"""
+    open_api_payload = {
+        "page": 1,
+        "total_pages": 1,
+        "items": [
+            {
+                "media": {"title": "玉簟秋", "category": "tv", "imdb_id": "tt37109705"},
+                "versions": [
+                    {
+                        "id": 632,
+                        "release_name": "YuDianQiu.2026.S01E01.2160p",
+                        "subtitle": "玉簟秋 (2026)",
+                        "published_at": "2026-10-16T08:00:00+08:00",
+                        "size_bytes": "3540459387",
+                        "seeders": 10,
+                        "leechers": 3,
+                        "completions": 20,
+                        "hit_and_run": False,
+                        "tags": ["国语"],
+                        "promotion": {"download": {"num": 0, "den": 1}, "upload": {"num": 1, "den": 1}, "ends_at": None},
+                    }
+                ],
+            }
+        ],
+    }
+    resp = FakeResponse(open_api_payload)
+    resp.close = lambda: None
+    monkeypatch.setattr("app.modules.indexer.spider.colapt.RequestUtils.get_res", lambda *args, **kwargs: resp)
     module = object.__new__(IndexerModule)
     monkeypatch.setattr(module, "_IndexerModule__search_check", lambda *args, **kwargs: True)
     monkeypatch.setattr(module, "_IndexerModule__indexer_statistic", lambda *args, **kwargs: None)
     result = module.search_torrents(site=_indexer(), keyword="玉簟秋")
-    assert len(result) == 3
-    assert result[1].site == 42
-    assert result[1].title == search_payload["data"]["data"][1]["name"]
+    assert len(result) == 1
+    assert result[0].site == 42
+    assert result[0].title == "YuDianQiu.2026.S01E01.2160p"

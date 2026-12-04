@@ -32,9 +32,9 @@ def test_site_notification_uses_optional_link_without_changing_body(monkeypatch,
 
 
 @pytest.mark.parametrize("domain, url, ratio, user_level, expected_warning", [
-    ("colapt.com", "https://www.colapt.com/", 0.13293872859055073, "User", False),
-    ("https://www.colapt.com/", "https://www.colapt.com/", 0.5, "User", False),
-    (None, "https://www.colapt.com/", 0.5, "User", False),
+    ("colapt.com", "https://www.colapt.com/", 0.13293872859055073, "User", True),
+    ("https://www.colapt.com/", "https://www.colapt.com/", 0.5, "User", True),
+    (None, "https://www.colapt.com/", None, "User", False),
     ("m-team.cc", "https://kp.m-team.cc/", 0.5, "User", True),
     ("colapt.com.invalid", "https://colapt.com.invalid/", 0.5, "User", True),
     ("m-team.cc", "https://kp.m-team.cc/", 1.0, "User", False),
@@ -44,7 +44,7 @@ def test_site_notification_uses_optional_link_without_changing_body(monkeypatch,
 def test_site_ratio_warning_respects_traffic_basis(
     monkeypatch, domain, url, ratio, user_level, expected_warning,
 ):
-    """Cola 原始分享率不触发计费预警，其他站预警、数据保存与站内信保持正常。"""
+    """计费口径分享率低于 1 且非 VIP 时触发预警，空分享率/VIP/达标不触发，数据保存与站内信正常。"""
     userdata = SiteUserData(
         upload=1821130752, download=13699023387, ratio=ratio, user_level=user_level,
         message_unread=1, message_unread_contents=[("新消息", "2026-10-19", "正文")],

@@ -6,7 +6,7 @@ import json
 import re
 import shutil
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, List, Optional, Tuple, Set, Dict, Union
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
@@ -225,8 +225,12 @@ class DownloadChain(ChainBase):
             logger.error(f"未找到下载目录：{media_info.type.value} {media_info.title_year}")
             return None, None, "未找到下载目录"
 
+        # 远程下载器可以运行在 Windows，默认目录也不能按 NAS 的 POSIX 分隔符解释。
+        root_path = dir_info.download_path
+        if storage == "local" and re.match(r"^[A-Za-z]:[\\/]", str(root_path or "")):
+            root_path = PureWindowsPath(root_path).as_posix()
         download_dir = DownloadChain._append_download_classification(
-            root_path=Path(dir_info.download_path),
+            root_path=Path(root_path),
             dir_info=dir_info,
             media_info=media_info,
         )

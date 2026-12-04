@@ -179,6 +179,7 @@ def test_validate_download_save_path_prefers_configured_local_root(monkeypatch):
     [
         ("C:/downloads", "C:/downloads"),
         ("C:/downloads/movie", "C:/downloads/movie"),
+        ("C:\\downloads\\movie", "C:/downloads/movie"),
     ],
 )
 def test_validate_download_save_path_accepts_windows_configured_root_and_children(
@@ -200,7 +201,8 @@ def test_validate_download_save_path_accepts_windows_configured_root_and_childre
         "C:/other",
         "D:/downloads",
         "C:/downloads/../Windows",
-        "C:\\downloads\\movie",
+        "C:\\other\\movie",
+        "C:\\downloads\\..\\Windows",
         "\\\\server\\share\\downloads",
     ],
 )

@@ -164,7 +164,8 @@ class SiteChain(ChainBase):
             "zhuque.in": self.__zhuque_test,
             "m-team.io": self.__mteam_test,
             "m-team.cc": self.__mteam_test,
-            "colapt.com": self.__mteam_test,
+            "colapt.com": self.__colapt_test,
+            "milkie.cc": self.__milkie_test,
             "ptlsp.com": self.__indexphp_test,
             "1ptba.com": self.__indexphp_test,
             "star-space.net": self.__indexphp_test,
@@ -283,18 +284,21 @@ class SiteChain(ChainBase):
             })
             self._post_site_messages(site=site, userdata=userdata)
             # 低分享率警告
-            # Cola 兼容接口只提供原始流量分享率，免费流量也在分母中，不能用于计费分享率预警。
-            ratio_warning_supported = StringUtils.get_url_domain(
-                site.get("domain") or site.get("url")
-            ) != "colapt.com"
-            if ratio_warning_supported and userdata.ratio and float(userdata.ratio) < 1 and not bool(
+            if userdata.ratio and float(userdata.ratio) < 1 and not bool(
                     re.search(r"(贵宾|VIP?)", userdata.user_level or "", re.IGNORECASE)):
                 self.post_message(Notification(
                     mtype=NotificationType.SiteMessage,
                     title=f"【站点分享率低预警】",
-                    text=f"站点 {site.get('name')} 分享率 {userdata.ratio}，请注意！"
+                    text=f"站点 {site.get('name')} 分享率 {userdata.ratio}，请注意！",
+                    icon=self._site_notification_icon(site),
                 ))
         return userdata
+
+    @staticmethod
+    def _site_notification_icon(site: dict) -> Optional[str]:
+        """生成站点通知的来源图标引用，由支持来源图标的渠道交给客户端解析。"""
+        site_id = site.get("id") if isinstance(site, dict) else None
+        return f"site:{site_id}" if isinstance(site_id, int) and site_id > 0 else None
 
     def _post_site_messages(self, site: dict, userdata: SiteUserData) -> None:
         """
@@ -310,7 +314,8 @@ class SiteChain(ChainBase):
                 mtype=NotificationType.SiteMessage,
                 title=f"站点 {site.get('name')} 收到 "
                       f"{userdata.message_unread} 条新消息，请登陆查看",
-                link=site.get("url")
+                link=site.get("url"),
+                icon=self._site_notification_icon(site),
             ))
             return
         for message in userdata.message_unread_contents:
@@ -326,7 +331,8 @@ class SiteChain(ChainBase):
                 mtype=NotificationType.SiteMessage,
                 title=msg_title,
                 text=msg_text,
-                link=message_link or site.get("url")
+                link=message_link or site.get("url"),
+                icon=self._site_notification_icon(site),
             ))
 
     def refresh_userdatas(
@@ -529,6 +535,14 @@ class SiteChain(ChainBase):
         """通过 FluxTorrent user.json 校验开放 API 令牌与用户资料。"""
         return self.__indexer_test(site)
 
+    def __colapt_test(self, site: Site) -> Tuple[bool, str]:
+        """通过 ColaPT 开放 API /me/stats 校验 API Key 权限与账号身份。"""
+        return self.__indexer_test(site)
+
+    def __milkie_test(self, site: Site) -> Tuple[bool, str]:
+        """通过 Milkie API 最小查询校验 API Key 有效性。"""
+        return self.__indexer_test(site)
+
     @staticmethod
     def __hdarea_test(site: Site) -> Tuple[bool, str]:
         """
@@ -572,10 +586,39 @@ class SiteChain(ChainBase):
     @staticmethod
     def __yema_test(site: Site) -> Tuple[bool, str]:
         """
-        判断站点是否已经登陆：yemapt
+        优先通过 YemaPT 开放 API 验证 AuthKey，未配置 API Key 时兼容旧 Cookie 校验。
         """
         user_agent = site.ua or settings.USER_AGENT
-        url = f"{site.url}api/consumer/fetchSelfDetail"
+        base_url = str(site.url or "").rstrip("/")
+        api_key = str(site.apikey or "").strip()
+        if api_key:
+            url = f"{base_url}/openApi/user/fetchBasicInfo.json"
+            headers = {
+                "User-Agent": user_agent,
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/plain, */*",
+                "Authorization": api_key,
+            }
+            res = RequestUtils(
+                headers=headers,
+                proxies=settings.PROXY if site.proxy else None,
+                timeout=site.timeout or 15,
+            ).post_res(url=url, json={})
+            if res is None:
+                return False, "无法打开网站！"
+            if res.status_code != 200:
+                return False, f"错误：{res.status_code} {res.reason}"
+            try:
+                payload = res.json() or {}
+            except (TypeError, ValueError):
+                return False, "YemaPT API 响应不是有效 JSON"
+            if isinstance(payload, dict) and payload.get("success") and isinstance(payload.get("data"), dict):
+                return True, "连接成功"
+            err_msg = payload.get("errorMessage") if isinstance(payload, dict) else None
+            return False, err_msg or "API Key 已过期或无效"
+        if not site.cookie:
+            return False, "请配置站点 API Key"
+        url = f"{base_url}/api/consumer/fetchSelfDetail"
         headers = {
             "User-Agent": user_agent,
             "Content-Type": "application/json",
@@ -590,8 +633,11 @@ class SiteChain(ChainBase):
         if res is None:
             return False, "无法打开网站！"
         if res.status_code == 200:
-            user_info = res.json()
-            if user_info and user_info.get("success"):
+            try:
+                user_info = res.json()
+            except (TypeError, ValueError):
+                return False, "Cookie已过期"
+            if isinstance(user_info, dict) and user_info.get("success"):
                 return True, "连接成功"
             return False, "Cookie已过期"
         else:
@@ -607,15 +653,23 @@ class SiteChain(ChainBase):
     @staticmethod
     def __hddolby_test(site: Site) -> Tuple[bool, str]:
         """
-        判断站点是否已经登陆：hddolby
+        通过 HDDolby API 验证 API Key 与站点连通性，优先使用资源声明的 api_url。
         """
+        api_key = str(site.apikey or "").strip()
+        if not api_key:
+            return False, "请配置站点 API Key"
+        indexer = SitesHelper().get_indexer(site.domain) or {}
         domain = StringUtils.get_url_domain(site.url)
-        base_url = "https://www.uhddolby.com/" if domain == "uhddolby.com" else site.url
-        url = f"{base_url}api/v1/user/data"
+        api_base = str(
+            indexer.get("api_url")
+            or ("https://www.uhddolby.com/" if domain == "uhddolby.com" else site.url)
+        ).rstrip("/")
+        url = f"{api_base}/api/v1/user/data" if "/api/" not in api_base else f"{api_base}/user/data"
         headers = {
+            "User-Agent": site.ua or settings.USER_AGENT,
             "Content-Type": "application/json",
             "Accept": "application/json, text/plain, */*",
-            "x-api-key": site.apikey,
+            "x-api-key": api_key,
         }
         res = RequestUtils(
             headers=headers,
@@ -625,23 +679,31 @@ class SiteChain(ChainBase):
         if res is None:
             return False, "无法打开网站！"
         if res.status_code == 200:
-            user_info = res.json()
-            if user_info and user_info.get("status") == 0:
+            try:
+                user_info = res.json()
+            except (TypeError, ValueError):
+                return False, "HDDolby API 响应不是有效 JSON"
+            if isinstance(user_info, dict) and user_info.get("status") == 0:
                 return True, "连接成功"
-            return False, "APIKEY已过期"
+            err_msg = user_info.get("msg") or user_info.get("message") if isinstance(user_info, dict) else None
+            return False, err_msg or "APIKEY已过期"
         else:
             return False, f"错误：{res.status_code} {res.reason}"
 
     @staticmethod
     def __rousi_test(site: Site) -> Tuple[bool, str]:
         """
-        判断站点是否已经登陆：rousi
+        通过 RousiPro API 验证 API Key 与站点连通性。
         """
+        api_key = str(site.apikey or "").strip()
+        if not api_key:
+            return False, "请配置站点 API Key"
         url = f"https://{StringUtils.get_url_domain(site.url)}/api/v1/profile"
         headers = {
+            "User-Agent": site.ua or settings.USER_AGENT,
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "Authorization": f"Bearer {site.apikey}",
+            "Authorization": f"Bearer {api_key}",
         }
         res = RequestUtils(
             headers=headers,
@@ -651,10 +713,14 @@ class SiteChain(ChainBase):
         if res is None:
             return False, "无法打开网站！"
         if res.status_code == 200:
-            user_info = res.json()
-            if user_info and user_info.get("code") == 0:
+            try:
+                user_info = res.json()
+            except (TypeError, ValueError):
+                return False, "RousiPro API 响应不是有效 JSON"
+            if isinstance(user_info, dict) and user_info.get("code") == 0:
                 return True, "连接成功"
-            return False, "APIKEY已过期"
+            err_msg = user_info.get("message") or user_info.get("msg") if isinstance(user_info, dict) else None
+            return False, err_msg or "APIKEY已过期"
         else:
             return False, f"错误：{res.status_code} {res.reason}"
 

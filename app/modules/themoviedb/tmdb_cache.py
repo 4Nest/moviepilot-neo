@@ -3,6 +3,7 @@ import traceback
 from math import ceil
 from threading import RLock
 from time import time
+from typing import Optional
 
 from app.core.cache import FileCache, TTLCache
 from app.core.config import settings
@@ -93,12 +94,24 @@ class TmdbCache(metaclass=WeakSingleton):
         except Exception as err:
             logger.error(f"加载TMDB识别缓存失败：{str(err)} - {traceback.format_exc()}")
 
-    def _set(self, key: str, value: dict) -> None:
-        """写入单条 TMDB 识别缓存并记录其独立过期时间。"""
-        self._cache.set(key, value)
-        if not self._cache.is_redis():
-            self._expires_at[key] = time() + self.ttl
-            self._dirty = True
+    def _set(self, key: str, value: dict, ttl: Optional[int] = None) -> None:
+        """
+        写入单条 TMDB 识别缓存并记录其独立过期时间，未指定 ttl 时使用默认有效期。
+
+        非持久化负缓存条目（无有效 id）仅在覆盖已有正缓存条目时标记 _dirty，
+        避免高频未命中触发无意义的全量 pickle 落盘。
+        """
+        effective_ttl = self.ttl if ttl is None else ttl
+        is_redis = self._cache.is_redis()
+        had_positive = False
+        if not is_redis and not value.get("id"):
+            previous = self._cache.get(key)
+            had_positive = isinstance(previous, dict) and bool(previous.get("id"))
+        self._cache.set(key, value, ttl=effective_ttl)
+        if not is_redis:
+            self._expires_at[key] = time() + effective_ttl
+            if value.get("id") or had_positive:
+                self._dirty = True
 
     def clear(self):
         """
@@ -236,12 +249,14 @@ class TmdbCache(metaclass=WeakSingleton):
 
             persisted_items = {}
             for key, value in cache_items.items():
+                if not value.get("id"):
+                    continue
                 expires_at = self._expires_at.get(key)
                 if expires_at is None:
                     expires_at = now + self.ttl
                     self._expires_at[key] = expires_at
                     self._dirty = True
-                if expires_at <= now or not value.get("id"):
+                if expires_at <= now:
                     continue
                 persisted_items[key] = {
                     "value": value,

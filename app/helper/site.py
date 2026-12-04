@@ -32,8 +32,13 @@ SITE_SUPPLEMENTS = {
     "colapt.com": {
         "id": "colapt", "name": "Cola", "url": "https://www.colapt.com/",
         "domain": "https://www.colapt.com/", "public": False,
-        "parser": "mTorrent", "schema": "MTorrent", "language": "zh",
-        "subtitles": True,
+        "parser": "ColaPT", "schema": "ColaPT", "language": "zh",
+        "subtitles": False,
+    },
+    "milkie.cc": {
+        "id": "milkie", "name": "Milkie", "url": "https://milkie.cc/",
+        "domain": "https://milkie.cc/", "public": False,
+        "parser": "Milkie", "language": "en",
     },
     "uhddolby.com": {
         "id": "hddolby", "name": "高清杜比", "url": "https://www.uhddolby.com/",
@@ -339,11 +344,24 @@ class SiteHealthSentinel:
             return alert_due
 
     @classmethod
-    def is_circuit_open(cls, domain: str) -> Tuple[bool, Optional[str]]:
+    def release_half_open(cls, domain: str) -> None:
+        """半开试探被取消或未真正发出请求时释放占位锁，避免后续请求空等超时。"""
+        normalized_domain = cls._normalize_domain(domain)
+        if not normalized_domain:
+            return
+        with cls._lock:
+            state = cls._states.get(normalized_domain)
+            if state and state.get("half_open_in_flight"):
+                state["half_open_in_flight"] = False
+                state["half_open_started_ts"] = None
+
+    @classmethod
+    def is_circuit_open(cls, domain: str, consume_half_open: bool = True) -> Tuple[bool, Optional[str]]:
         """
         判断站点是否处于熔断期；冷却到期后仅放行单个半开试探请求，拦截并发跟风请求。
 
         :param domain: 站点地址或规范域名
+        :param consume_half_open: 冷却到期时是否立即占位半开试探锁；外层预检传 False 避免与内层执行器互相自锁
         :return: 是否拦截请求，以及可供展示的熔断恢复时间
         """
         if not cls.is_enabled():
@@ -361,6 +379,8 @@ class SiteHealthSentinel:
             if circuit_until_ts is not None:
                 if now < circuit_until_ts:
                     return True, cls._format_timestamp(circuit_until_ts)
+                if not consume_half_open:
+                    return False, None
                 state["circuit_until_ts"] = None
                 state["consecutive_fails"] = max(0, threshold - 1)
                 state["half_open_in_flight"] = True
@@ -370,6 +390,8 @@ class SiteHealthSentinel:
                 started_ts = state.get("half_open_started_ts")
                 if started_ts is not None and now - started_ts < cls.HALF_OPEN_PROBE_TIMEOUT_SECONDS:
                     return True, cls._format_timestamp(started_ts + cls.HALF_OPEN_PROBE_TIMEOUT_SECONDS)
+                if not consume_half_open:
+                    return False, None
                 state["half_open_started_ts"] = now
                 return False, None
             return False, None

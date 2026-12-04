@@ -299,7 +299,7 @@ class SiteOper(DbOper):
             ).create(self._db)
         SiteHealthSentinel.record_success(domain)
 
-    def fail(self, domain: str):
+    def fail(self, domain: str, error_reason: Optional[str] = None):
         """
         站点访问失败
         """
@@ -321,7 +321,7 @@ class SiteOper(DbOper):
                 lst_state=1,
                 lst_mod_date=lst_date
             ).create(self._db)
-        SiteHealthSentinel.record_failure(domain)
+        SiteHealthSentinel.record_failure(domain, error_reason=error_reason)
 
     async def async_success(self, domain: str, seconds: Optional[int] = None):
         """
@@ -367,7 +367,7 @@ class SiteOper(DbOper):
             ).async_create(self._db)
         SiteHealthSentinel.record_success(domain)
 
-    async def async_fail(self, domain: str):
+    async def async_fail(self, domain: str, error_reason: Optional[str] = None):
         """
         异步站点访问失败
         """
@@ -389,4 +389,4 @@ class SiteOper(DbOper):
                 lst_state=1,
                 lst_mod_date=lst_date
             ).async_create(self._db)
-        SiteHealthSentinel.record_failure(domain)
+        SiteHealthSentinel.record_failure(domain, error_reason=error_reason)

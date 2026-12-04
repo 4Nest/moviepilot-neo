@@ -12,7 +12,9 @@ from app.modules import _ModuleBase
 from app.modules.indexer.parser import SiteParserBase
 from app.modules.indexer.spider import SiteSpider
 from app.modules.indexer.spider.anibt import AniBTSpider
+from app.modules.indexer.spider.colapt import ColaPTSpider
 from app.modules.indexer.spider.mikan import MikanSpider
+from app.modules.indexer.spider.milkie import MilkieSpider
 from app.modules.indexer.spider.haidan import HaiDanSpider
 from app.modules.indexer.spider.hdarea import HDAreaSpider
 from app.modules.indexer.spider.hddolby import HddolbySpider
@@ -43,6 +45,8 @@ SPIDER_PARSER_CLASSES = {
     "HDWing": HDWingSpider,
     "Piggo": PiggoSpider,
     "FluxTorrent": FluxTorrentSpider,
+    "ColaPT": ColaPTSpider,
+    "Milkie": MilkieSpider,
 }
 
 
@@ -149,24 +153,34 @@ class IndexerModule(_ModuleBase):
         return StringUtils.clear(text, replace_word=" ", allow_space=True)
 
     @staticmethod
-    def __indexer_statistic(site: dict, error_flag: bool = False, seconds: int = 0) -> None:
+    def __indexer_statistic(
+        site: dict,
+        error_flag: bool = False,
+        seconds: int = 0,
+        error_reason: Optional[str] = None,
+    ) -> None:
         """
         索引器统计
         """
         domain = StringUtils.get_url_domain(site.get("domain"))
         if error_flag:
-            SiteOper().fail(domain)
+            SiteOper().fail(domain, error_reason=error_reason or "站点搜索或浏览请求失败")
         else:
             SiteOper().success(domain=domain, seconds=seconds)
 
     @staticmethod
-    async def __async_indexer_statistic(site: dict, error_flag: bool = False, seconds: int = 0) -> None:
+    async def __async_indexer_statistic(
+        site: dict,
+        error_flag: bool = False,
+        seconds: int = 0,
+        error_reason: Optional[str] = None,
+    ) -> None:
         """
         异步索引器统计
         """
         domain = StringUtils.get_url_domain(site.get("domain"))
         if error_flag:
-            await SiteOper().async_fail(domain)
+            await SiteOper().async_fail(domain, error_reason=error_reason or "站点搜索或浏览请求失败")
         else:
             await SiteOper().async_success(domain=domain, seconds=seconds)
 
@@ -342,64 +356,83 @@ class IndexerModule(_ModuleBase):
                     page=page
                 )
             elif site.get('parser') == "mTorrent":
-                error_flag, result = MTorrentSpider(site).search(
+                spider = MTorrentSpider(site)
+                error_flag, result = spider.search(
                     keyword=search_word,
                     mtype=mtype,
+                    cat=cat,
                     page=page
                 )
             elif site.get('parser') == "SunnyPT":
-                error_flag, result = SunnyPTSpider(site).search(
+                spider = SunnyPTSpider(site)
+                error_flag, result = spider.search(
                     keyword=search_word,
                     mtype=mtype,
                     cat=cat,
                     page=page
                 )
             elif site.get('parser') == "Yema":
-                error_flag, result = YemaSpider(site).search(
+                spider = YemaSpider(site)
+                error_flag, result = spider.search(
                     keyword=search_word,
                     mtype=mtype,
+                    cat=cat,
                     page=page
                 )
             elif site.get('parser') == "Haidan":
-                error_flag, result = HaiDanSpider(site).search(
+                spider = HaiDanSpider(site)
+                error_flag, result = spider.search(
                     keyword=search_word,
                     mtype=mtype
                 )
             elif site.get('parser') == "HDDolby":
-                error_flag, result = HddolbySpider(site).search(
+                spider = HddolbySpider(site)
+                error_flag, result = spider.search(
                     keyword=search_word,
                     mtype=mtype,
                     cat=cat,
                     page=page
                 )
             elif site.get('parser') == "RousiPro":
-                error_flag, result = RousiSpider(site).search(
+                spider = RousiSpider(site)
+                error_flag, result = spider.search(
                     keyword=search_word,
                     mtype=mtype,
                     cat=cat,
                     page=page
                 )
             elif site.get('parser') == "HDArea":
-                error_flag, result = HDAreaSpider(site).search(
+                spider = HDAreaSpider(site)
+                error_flag, result = spider.search(
                     keyword=search_word,
                     mtype=mtype,
                     cat=cat,
                     page=page
                 )
-            elif site.get('parser') in ("HDWing", "Piggo"):
+            elif site.get('parser') in ("HDWing", "Piggo", "ColaPT"):
                 spider_cls = SPIDER_PARSER_CLASSES[site.get("parser")]
-                error_flag, result = spider_cls(site).search(
+                spider = spider_cls(site)
+                error_flag, result = spider.search(
                     keyword=search_word,
                     mtype=mtype,
                     cat=cat,
+                    page=page
+                )
+            elif site.get('parser') == "Milkie":
+                spider = MilkieSpider(site)
+                error_flag, result = spider.search(
+                    keyword=search_word,
+                    mtype=mtype,
                     page=page
                 )
             elif site.get('parser') == "FluxTorrent":
-                error_flag, result = FluxTorrentSpider(site).search(
+                spider = FluxTorrentSpider(site)
+                error_flag, result = spider.search(
                     keyword=search_word,
                     page=page
                 )
             else:
+                spider = None
                 error_flag, result = self.__spider_search(
                     search_word=search_word,
                     indexer=site,
@@ -407,15 +440,20 @@ class IndexerModule(_ModuleBase):
                     cat=cat,
                     page=page
                 )
+            error_reason = getattr(spider, "error_detail", None) if error_flag else None
         except Exception as err:
             error_flag = True
+            error_reason = str(err)
             logger.error(f"{site.get('name')} 搜索出错：{str(err)}")
+        except BaseException:
+            SiteHealthSentinel.release_half_open(StringUtils.get_url_domain(site.get("domain")))
+            raise
 
         # 索引花费的时间
         seconds = (datetime.now() - start_time).seconds
 
         # 统计索引情况
-        self.__indexer_statistic(site=site, error_flag=error_flag, seconds=seconds)
+        self.__indexer_statistic(site=site, error_flag=error_flag, seconds=seconds, error_reason=error_reason)
 
         torrents = self.__parse_result(
             site=site,
@@ -443,6 +481,8 @@ class IndexerModule(_ModuleBase):
         result = []
         start_time = datetime.now()
         error_flag = False
+        spider = None
+        error_reason = None
 
         if not site.get("subtitles"):
             return []
@@ -540,64 +580,83 @@ class IndexerModule(_ModuleBase):
                     page=page
                 )
             elif site.get('parser') == "mTorrent":
-                error_flag, result = await MTorrentSpider(site).async_search(
+                spider = MTorrentSpider(site)
+                error_flag, result = await spider.async_search(
                     keyword=search_word,
                     mtype=mtype,
+                    cat=cat,
                     page=page
                 )
             elif site.get('parser') == "SunnyPT":
-                error_flag, result = await SunnyPTSpider(site).async_search(
+                spider = SunnyPTSpider(site)
+                error_flag, result = await spider.async_search(
                     keyword=search_word,
                     mtype=mtype,
                     cat=cat,
                     page=page
                 )
             elif site.get('parser') == "Yema":
-                error_flag, result = await YemaSpider(site).async_search(
+                spider = YemaSpider(site)
+                error_flag, result = await spider.async_search(
                     keyword=search_word,
                     mtype=mtype,
+                    cat=cat,
                     page=page
                 )
             elif site.get('parser') == "Haidan":
-                error_flag, result = await HaiDanSpider(site).async_search(
+                spider = HaiDanSpider(site)
+                error_flag, result = await spider.async_search(
                     keyword=search_word,
                     mtype=mtype
                 )
             elif site.get('parser') == "HDDolby":
-                error_flag, result = await HddolbySpider(site).async_search(
+                spider = HddolbySpider(site)
+                error_flag, result = await spider.async_search(
                     keyword=search_word,
                     mtype=mtype,
                     cat=cat,
                     page=page
                 )
             elif site.get('parser') == "RousiPro":
-                error_flag, result = await RousiSpider(site).async_search(
+                spider = RousiSpider(site)
+                error_flag, result = await spider.async_search(
                     keyword=search_word,
                     mtype=mtype,
                     cat=cat,
                     page=page
                 )
             elif site.get('parser') == "HDArea":
-                error_flag, result = await HDAreaSpider(site).async_search(
+                spider = HDAreaSpider(site)
+                error_flag, result = await spider.async_search(
                     keyword=search_word,
                     mtype=mtype,
                     cat=cat,
                     page=page
                 )
-            elif site.get('parser') in ("HDWing", "Piggo"):
+            elif site.get('parser') in ("HDWing", "Piggo", "ColaPT"):
                 spider_cls = SPIDER_PARSER_CLASSES[site.get("parser")]
-                error_flag, result = await spider_cls(site).async_search(
+                spider = spider_cls(site)
+                error_flag, result = await spider.async_search(
                     keyword=search_word,
                     mtype=mtype,
                     cat=cat,
+                    page=page
+                )
+            elif site.get('parser') == "Milkie":
+                spider = MilkieSpider(site)
+                error_flag, result = await spider.async_search(
+                    keyword=search_word,
+                    mtype=mtype,
                     page=page
                 )
             elif site.get('parser') == "FluxTorrent":
-                error_flag, result = await FluxTorrentSpider(site).async_search(
+                spider = FluxTorrentSpider(site)
+                error_flag, result = await spider.async_search(
                     keyword=search_word,
                     page=page
                 )
             else:
+                spider = None
                 error_flag, result = await self.__async_spider_search(
                     search_word=search_word,
                     indexer=site,
@@ -605,15 +664,20 @@ class IndexerModule(_ModuleBase):
                     cat=cat,
                     page=page
                 )
+            error_reason = getattr(spider, "error_detail", None) if error_flag else None
         except Exception as err:
             error_flag = True
+            error_reason = str(err)
             logger.error(f"{site.get('name')} 搜索出错：{str(err)}")
+        except BaseException:
+            SiteHealthSentinel.release_half_open(StringUtils.get_url_domain(site.get("domain")))
+            raise
 
         # 索引花费的时间
         seconds = (datetime.now() - start_time).seconds
 
         # 统计索引情况
-        await self.__async_indexer_statistic(site=site, error_flag=error_flag, seconds=seconds)
+        await self.__async_indexer_statistic(site=site, error_flag=error_flag, seconds=seconds, error_reason=error_reason)
 
         torrents = self.__parse_result(
             site=site,
@@ -641,6 +705,8 @@ class IndexerModule(_ModuleBase):
         result = []
         start_time = datetime.now()
         error_flag = False
+        spider = None
+        error_reason = None
 
         if not site.get("subtitles"):
             return []

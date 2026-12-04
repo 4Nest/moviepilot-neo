@@ -129,6 +129,10 @@ class TransferHistory(BaseModel):
     errmsg: Optional[str] = None
     # 日期
     date: Optional[str] = None
+    # STRM 文件路径（由插件动态补齐，非数据库字段）
+    strm_path: Optional[str] = None
+    # 云盘文件路径（由插件动态补齐，非数据库字段）
+    cloud_path: Optional[str] = None
 
     model_config = ConfigDict(from_attributes=True)
 

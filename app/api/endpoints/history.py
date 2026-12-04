@@ -8,12 +8,14 @@ from sqlalchemy.orm import Session
 from app import schemas
 from app.chain.storage import StorageChain
 from app.core.event import eventmanager
+from app.core.plugin import PluginManager
 from app.core.security import verify_token
 from app.db import get_async_db, get_db
 from app.db.models import User
 from app.db.models.downloadhistory import DownloadHistory, DownloadFiles
 from app.db.models.transferhistory import TransferHistory
 from app.db.user_oper import get_current_admin, get_current_admin_async
+from app.log import logger
 from app.schemas.types import EventType
 from app.utils.jieba import cut as jieba_cut
 
@@ -56,6 +58,76 @@ def _glob_to_like(pattern: str) -> str:
     """
     result = pattern.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     return result.replace("*", "%").replace("?", "_")
+
+
+def _enrich_transfer_history_strm(items: List[dict]) -> List[dict]:
+    """
+    调用已运行插件的 resolve_transfer_strm_paths 方法，为整理历史记录批量补齐 STRM 路径及可选云盘路径。
+
+    插件返回字典支持按记录 ID（int 或 str）或目标路径 dest 索引，值可为字符串（直接作为 strm_path）
+    或包含 strm_path / cloud_path 的字典。任意插件执行异常均会被捕获并跳过，不影响整理历史接口正常返回。
+    """
+    if not items:
+        return items
+
+    try:
+        running_plugins = PluginManager().running_plugins
+    except Exception as err:
+        logger.warning(f"获取已运行插件列表失败，跳过整理历史 STRM 路径补齐：{err}")
+        return items
+
+    if not isinstance(running_plugins, dict) or not running_plugins:
+        return items
+
+    for plugin in running_plugins.values():
+        resolver = getattr(plugin, "resolve_transfer_strm_paths", None)
+        if not callable(resolver):
+            continue
+        try:
+            resolved = resolver(items)
+        except Exception as err:
+            logger.warning(
+                f"插件 {plugin.__class__.__name__} 解析整理历史 STRM 路径失败：{err}"
+            )
+            continue
+
+        if not isinstance(resolved, dict) or not resolved:
+            continue
+
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            item_id = item.get("id")
+            dest = item.get("dest")
+            entry = None
+            if item_id is not None and item_id in resolved:
+                entry = resolved[item_id]
+            elif item_id is not None and str(item_id) in resolved:
+                entry = resolved[str(item_id)]
+            elif dest and dest in resolved:
+                entry = resolved[dest]
+
+            if not entry:
+                continue
+
+            strm_path: Optional[str] = None
+            cloud_path: Optional[str] = None
+            if isinstance(entry, str):
+                strm_path = entry.strip()
+            elif isinstance(entry, dict):
+                raw_strm = entry.get("strm_path")
+                raw_cloud = entry.get("cloud_path")
+                if isinstance(raw_strm, str):
+                    strm_path = raw_strm.strip()
+                if isinstance(raw_cloud, str):
+                    cloud_path = raw_cloud.strip()
+
+            if strm_path and not item.get("strm_path"):
+                item["strm_path"] = strm_path
+            if cloud_path and not item.get("cloud_path"):
+                item["cloud_path"] = cloud_path
+
+    return items
 
 
 @router.get("/transfer", summary="查询整理记录", response_model=schemas.Response)
@@ -101,10 +173,12 @@ async def transfer_history(
         )
         total = await TransferHistory.async_count(db, status=status)
 
+    items = _enrich_transfer_history_strm([item.to_dict() for item in result])
+
     return schemas.Response(
         success=True,
         data={
-            "list": [item.to_dict() for item in result],
+            "list": items,
             "total": total,
         },
     )

@@ -376,8 +376,11 @@ def test_emby_user_manager_plugin_overview_status_blacklist_and_delete(monkeypat
     # 所有插件管理 API 必须绑定 get_current_admin 守卫
     for api_def in plugin.get_api():
         endpoint_fn = api_def["endpoint"]
-        dep = inspect.signature(endpoint_fn).parameters["_"].default.dependency
-        assert dep is get_current_admin
+        deps = [
+            getattr(param.default, "dependency", None)
+            for param in inspect.signature(endpoint_fn).parameters.values()
+        ]
+        assert get_current_admin in deps
         with pytest.raises(HTTPException) as exc_info:
             get_current_admin(
                 current_user=SimpleNamespace(

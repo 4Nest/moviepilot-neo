@@ -611,7 +611,11 @@ class TorrentsChain(ChainBase):
                 )
             domain = StringUtils.get_url_domain(indexer.get("domain"))
             domains.append(domain)
-            circuit_open, circuit_until = SiteHealthSentinel.is_circuit_open(domain)
+            # spider 模式后续由 IndexerModule.__search_check 占位半开试探，此处仅做只读预检避免自锁
+            circuit_open, circuit_until = SiteHealthSentinel.is_circuit_open(
+                domain,
+                consume_half_open=(stype != "spider"),
+            )
             if circuit_open:
                 logger.warning(
                     f"{indexer.get('name')} 处于站点健康熔断保护期，"

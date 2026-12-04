@@ -225,6 +225,8 @@ class Notification(BaseModel):
     image: Optional[str] = None
     # 独立媒体海报，不使用背景图回退
     poster: Optional[str] = None
+    # 通知来源图标引用：HTTP(S) 地址、site:<站点ID> 或 plugin:<图标文件名>
+    icon: Optional[str] = None
     # 语音文件路径
     voice_path: Optional[str] = None
     # 本地文件路径

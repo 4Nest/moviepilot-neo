@@ -353,9 +353,12 @@ class TheMovieDbModule(_ModuleBase):
                 "请核对是否为同名作品"
             )
 
-    def _search_by_name(self, name: str, meta: MetaBase, group_seasons: List[dict]) -> dict:
+    def _search_by_name(self, name: str, meta: MetaBase, group_seasons: List[dict]) -> Optional[dict]:
         """
-        根据名称搜索媒体信息
+        根据名称搜索媒体信息。
+
+        全部步骤均确认无结果（{}）且未发生网络错误（None）时返回 {}，供上层写入短 TTL 负缓存；
+        任一步骤发生网络错误时返回 None。
         """
         if meta.begin_season is not None:
             logger.info(f"正在识别 {name} 第{meta.begin_season}季 ...")
@@ -364,36 +367,62 @@ class TheMovieDbModule(_ModuleBase):
 
         if meta.type == MediaType.UNKNOWN and not meta.year:
             return self.tmdb.match_multi(name)
-        else:
-            if meta.type == MediaType.TV:
-                # 确定是电视
-                info = self.tmdb.match(name=name,
-                                       year=meta.year,
-                                       mtype=meta.type,
-                                       season_year=meta.year,
-                                       season_number=meta.begin_season,
-                                       group_seasons=group_seasons)
-                if not info:
-                    # 去掉硬年份过滤再查一次，保留软年份用于候选排序与校验
-                    soft_year = str(meta.year) if meta.year else None
-                    info = self.tmdb.match(name=name, mtype=meta.type, soft_year=soft_year)
-                    self._warn_if_fallback_year_mismatch(name, meta, info)
-                return info
-            else:
-                # 有年份先按电影查
-                info = self.tmdb.match(name=name, year=meta.year, mtype=MediaType.MOVIE)
-                # 没有再按电视剧查
-                if not info:
-                    info = self.tmdb.match(name=name, year=meta.year, mtype=MediaType.TV,
-                                           group_seasons=group_seasons)
-                if not info:
-                    # 去掉年份和类型再查一次
-                    info = self.tmdb.match_multi(name=name)
-                return info
 
-    async def _async_search_by_name(self, name: str, meta: MetaBase, group_seasons: List[dict]) -> dict:
+        had_confirmed_empty = False
+        had_network_error = False
+
+        def _record_empty(candidate: Optional[dict]) -> None:
+            nonlocal had_confirmed_empty, had_network_error
+            if candidate is None:
+                had_network_error = True
+            else:
+                had_confirmed_empty = True
+
+        if meta.type == MediaType.TV:
+            info = self.tmdb.match(
+                name=name,
+                year=meta.year,
+                mtype=meta.type,
+                season_year=meta.year,
+                season_number=meta.begin_season,
+                group_seasons=group_seasons,
+            )
+            if info:
+                return info
+            _record_empty(info)
+            soft_year = str(meta.year) if meta.year else None
+            info = self.tmdb.match(name=name, mtype=meta.type, soft_year=soft_year)
+            if info:
+                self._warn_if_fallback_year_mismatch(name, meta, info)
+                return info
+            _record_empty(info)
+            return {} if had_confirmed_empty and not had_network_error else None
+
+        info = self.tmdb.match(name=name, year=meta.year, mtype=MediaType.MOVIE)
+        if info:
+            return info
+        _record_empty(info)
+        info = self.tmdb.match(
+            name=name,
+            year=meta.year,
+            mtype=MediaType.TV,
+            group_seasons=group_seasons,
+        )
+        if info:
+            return info
+        _record_empty(info)
+        info = self.tmdb.match_multi(name=name)
+        if info:
+            return info
+        _record_empty(info)
+        return {} if had_confirmed_empty and not had_network_error else None
+
+    async def _async_search_by_name(self, name: str, meta: MetaBase, group_seasons: List[dict]) -> Optional[dict]:
         """
-        根据名称搜索媒体信息（异步版本）
+        根据名称搜索媒体信息（异步版本）。
+
+        全部步骤均确认无结果（{}）且未发生网络错误（None）时返回 {}，供上层写入短 TTL 负缓存；
+        任一步骤发生网络错误时返回 None。
         """
         if meta.begin_season is not None:
             logger.info(f"正在识别 {name} 第{meta.begin_season}季 ...")
@@ -402,32 +431,55 @@ class TheMovieDbModule(_ModuleBase):
 
         if meta.type == MediaType.UNKNOWN and not meta.year:
             return await self.tmdb.async_match_multi(name)
-        else:
-            if meta.type == MediaType.TV:
-                # 确定是电视
-                info = await self.tmdb.async_match(name=name,
-                                                   year=meta.year,
-                                                   mtype=meta.type,
-                                                   season_year=meta.year,
-                                                   season_number=meta.begin_season,
-                                                   group_seasons=group_seasons)
-                if not info:
-                    # 去掉硬年份过滤再查一次，保留软年份用于候选排序与校验
-                    soft_year = str(meta.year) if meta.year else None
-                    info = await self.tmdb.async_match(name=name, mtype=meta.type, soft_year=soft_year)
-                    self._warn_if_fallback_year_mismatch(name, meta, info)
-                return info
+
+        had_confirmed_empty = False
+        had_network_error = False
+
+        def _record_empty(candidate: Optional[dict]) -> None:
+            nonlocal had_confirmed_empty, had_network_error
+            if candidate is None:
+                had_network_error = True
             else:
-                # 有年份先按电影查
-                info = await self.tmdb.async_match(name=name, year=meta.year, mtype=MediaType.MOVIE)
-                # 没有再按电视剧查
-                if not info:
-                    info = await self.tmdb.async_match(name=name, year=meta.year, mtype=MediaType.TV,
-                                                       group_seasons=group_seasons)
-                if not info:
-                    # 去掉年份和类型再查一次
-                    info = await self.tmdb.async_match_multi(name=name)
+                had_confirmed_empty = True
+
+        if meta.type == MediaType.TV:
+            info = await self.tmdb.async_match(
+                name=name,
+                year=meta.year,
+                mtype=meta.type,
+                season_year=meta.year,
+                season_number=meta.begin_season,
+                group_seasons=group_seasons,
+            )
+            if info:
                 return info
+            _record_empty(info)
+            soft_year = str(meta.year) if meta.year else None
+            info = await self.tmdb.async_match(name=name, mtype=meta.type, soft_year=soft_year)
+            if info:
+                self._warn_if_fallback_year_mismatch(name, meta, info)
+                return info
+            _record_empty(info)
+            return {} if had_confirmed_empty and not had_network_error else None
+
+        info = await self.tmdb.async_match(name=name, year=meta.year, mtype=MediaType.MOVIE)
+        if info:
+            return info
+        _record_empty(info)
+        info = await self.tmdb.async_match(
+            name=name,
+            year=meta.year,
+            mtype=MediaType.TV,
+            group_seasons=group_seasons,
+        )
+        if info:
+            return info
+        _record_empty(info)
+        info = await self.tmdb.async_match_multi(name=name)
+        if info:
+            return info
+        _record_empty(info)
+        return {} if had_confirmed_empty and not had_network_error else None
 
     def _process_episode_groups(self, mediainfo: MediaInfo, episode_group: Optional[str],
                                 group_seasons: List[dict]) -> MediaInfo:
