@@ -184,12 +184,18 @@ def test_bot_subscribes_and_delete_enforce_user_and_admin_isolation(monkeypatch)
     chain.refresh = Mock()
     chain.check = Mock()
 
-    # 1) 未绑定用户与已禁用用户全部 fail-closed（不泄露任何订阅）
+    # 1) 未绑定用户与已禁用用户全部 fail-closed（不泄露任何订阅，且明确提示未绑定）
+    monkeypatch.setattr(
+        _subscribe_interaction,
+        "ServiceConfigHelper",
+        SimpleNamespace(get_notification_configs=lambda: []),
+    )
     _subscribe_interaction.remote_list(
         chain, channel=MessageChannel.Telegram, userid="99999", subscribe_oper_cls=_StubSubscribeOper
     )
     assert "管理员私密剧" not in sent_messages[-1].text
     assert "Bob剧一" not in sent_messages[-1].text
+    assert "未绑定系统用户" in sent_messages[-1].text
     _subscribe_interaction.remote_delete(
         chain,
         "101",
@@ -200,6 +206,118 @@ def test_bot_subscribes_and_delete_enforce_user_and_admin_isolation(monkeypatch)
         server_helper=stub_server,
     )
     assert 101 in store and not deleted_ids
+
+    # 1b) 仅在通知渠道配置了 TELEGRAM_ADMINS / 单人私聊 CHAT_ID / WECHAT_ADMINS 而未绑定 User.settings 的管理员可正常管理全量订阅，
+    #     但群组负数 CHAT_ID、已被禁用的用户及显式绑定的普通用户绝不可被渠道配置提权。
+    notif_configs = [
+        SimpleNamespace(
+            name="tg-admin-list",
+            type="telegram",
+            enabled=True,
+            config={"TELEGRAM_ADMINS": "77777, 88888, 20002, 40004", "TELEGRAM_CHAT_ID": "66666"},
+        ),
+        SimpleNamespace(
+            name="tg-solo-chat",
+            type="telegram",
+            enabled=True,
+            config={"TELEGRAM_ADMINS": "", "TELEGRAM_CHAT_ID": "55555"},
+        ),
+        SimpleNamespace(
+            name="tg-group-chat",
+            type="telegram",
+            enabled=True,
+            config={"TELEGRAM_ADMINS": "", "TELEGRAM_CHAT_ID": "-100123456"},
+        ),
+        SimpleNamespace(
+            name="wx-main",
+            type="wechat",
+            enabled=True,
+            config={"WECHAT_ADMINS": "wx_admin_1"},
+        ),
+    ]
+    monkeypatch.setattr(
+        _subscribe_interaction,
+        "ServiceConfigHelper",
+        SimpleNamespace(get_notification_configs=lambda: notif_configs),
+    )
+    # 命中 TELEGRAM_ADMINS 的未绑定管理员可见全部订阅并拥有刷新按钮
+    _subscribe_interaction.remote_list(
+        chain,
+        channel=MessageChannel.Telegram,
+        userid="77777",
+        source="tg-admin-list",
+        subscribe_oper_cls=_StubSubscribeOper,
+    )
+    tg_admin_msg = sent_messages[-1]
+    assert "管理员私密剧" in tg_admin_msg.text and "Bob剧一" in tg_admin_msg.text
+    tg_admin_cbs = [btn["callback_data"] for row in (tg_admin_msg.buttons or []) for btn in row]
+    assert any(cb.endswith(":refresh") for cb in tg_admin_cbs)
+    assert any(cb.endswith(":metadata") for cb in tg_admin_cbs)
+
+    # 配置了 TELEGRAM_ADMINS 时，未在名单里的 CHAT_ID (66666) 不得越权
+    _subscribe_interaction.remote_list(
+        chain,
+        channel=MessageChannel.Telegram,
+        userid="66666",
+        source="tg-admin-list",
+        subscribe_oper_cls=_StubSubscribeOper,
+    )
+    assert "未绑定系统用户" in sent_messages[-1].text
+
+    # 未配置 TELEGRAM_ADMINS 时的单人私聊正数 CHAT_ID (55555) 可正常管理全部订阅
+    _subscribe_interaction.remote_list(
+        chain,
+        channel=MessageChannel.Telegram,
+        userid="55555",
+        source="tg-solo-chat",
+        subscribe_oper_cls=_StubSubscribeOper,
+    )
+    assert "管理员私密剧" in sent_messages[-1].text and "Bob剧一" in sent_messages[-1].text
+
+    # 负数群组 CHAT_ID 不得放行
+    _subscribe_interaction.remote_list(
+        chain,
+        channel=MessageChannel.Telegram,
+        userid="-100123456",
+        source="tg-group-chat",
+        subscribe_oper_cls=_StubSubscribeOper,
+    )
+    assert "未绑定系统用户" in sent_messages[-1].text
+
+    # 企业微信 WECHAT_ADMINS 同样兼容
+    _subscribe_interaction.remote_list(
+        chain,
+        channel=MessageChannel.Wechat,
+        userid="wx_admin_1",
+        source="wx-main",
+        subscribe_oper_cls=_StubSubscribeOper,
+    )
+    assert "管理员私密剧" in sent_messages[-1].text
+
+    # 已禁用账号 (40004) 与已绑定普通账号 bob (20002) 即使出现在 TELEGRAM_ADMINS 中也不得提权
+    _subscribe_interaction.remote_list(
+        chain,
+        channel=MessageChannel.Telegram,
+        userid="40004",
+        source="tg-admin-list",
+        subscribe_oper_cls=_StubSubscribeOper,
+    )
+    assert "未绑定系统用户" in sent_messages[-1].text
+    _subscribe_interaction.remote_list(
+        chain,
+        channel=MessageChannel.Telegram,
+        userid="20002",
+        source="tg-admin-list",
+        subscribe_oper_cls=_StubSubscribeOper,
+    )
+    assert "Bob剧一" in sent_messages[-1].text and "管理员私密剧" not in sent_messages[-1].text
+
+    # 恢复默认空通知渠道配置以继续验证系统绑定账号隔离逻辑
+    monkeypatch.setattr(
+        _subscribe_interaction,
+        "ServiceConfigHelper",
+        SimpleNamespace(get_notification_configs=lambda: []),
+    )
 
     # 2) 普通用户 bob 仅见自己的订阅，严禁看到或删除管理员订阅，且隐藏刷新按钮
     _subscribe_interaction.remote_list(

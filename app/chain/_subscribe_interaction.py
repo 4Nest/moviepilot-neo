@@ -120,8 +120,9 @@ def parse_subscribe_ids(arg_str: str) -> List[int]:
     return [int(item) for item in re.findall(r"\d+", arg_str or "")]
 
 
-# 延迟解析 UserOper，避免极简测试桩环境在导入期触发 cache/security 模块初始化，同时允许测试直接 patch
+# 延迟解析 UserOper / ServiceConfigHelper，避免极简测试桩环境在导入期触发 cache/security 初始化，同时允许测试直接 patch
 UserOper: Any = None
+ServiceConfigHelper: Any = None
 
 
 def _get_user_oper_cls(user_oper_cls: Any = None) -> Any:
@@ -135,17 +136,89 @@ def _get_user_oper_cls(user_oper_cls: Any = None) -> Any:
     return RuntimeUserOper
 
 
+def _get_notification_configs() -> List[Any]:
+    """按需读取已启用的通知渠道配置；极简测试或配置未就绪时安全返回空列表。"""
+    helper = ServiceConfigHelper
+    if helper is None:
+        try:
+            from app.helper.service import ServiceConfigHelper as RuntimeServiceConfigHelper
+
+            helper = RuntimeServiceConfigHelper
+        except Exception:  # pylint: disable=broad-exception-caught
+            return []
+    try:
+        return list(helper.get_notification_configs() or [])
+    except Exception:  # pylint: disable=broad-exception-caught
+        return []
+
+
+def _parse_csv_ids(raw_value: Any) -> List[str]:
+    """解析逗号分隔的渠道 ID 白名单，去除空白与空项。"""
+    if raw_value is None:
+        return []
+    return [item.strip() for item in str(raw_value).split(",") if item.strip()]
+
+
+def _matches_channel_admin_config(
+    channel_name: str,
+    config: dict,
+    uid_str: str,
+) -> bool:
+    """判断渠道配置中的管理员白名单（或单人 Telegram 私聊 CHAT_ID）是否命中指定 userid。"""
+    admins = _parse_csv_ids(config.get(f"{channel_name.upper()}_ADMINS"))
+    if admins:
+        return uid_str in admins
+    # 单人私聊 Telegram 机器人常见仅填 TELEGRAM_CHAT_ID 而留空 TELEGRAM_ADMINS；
+    # 仅允许匹配正数私聊用户 ID，严格排除负数群组/频道 ID（如 -100xxx）。
+    if channel_name == "telegram":
+        chat_id = str(config.get("TELEGRAM_CHAT_ID") or "").strip()
+        if chat_id and not chat_id.startswith("-") and uid_str == chat_id:
+            return True
+    return False
+
+
+def _is_channel_configured_admin(
+    channel_name: Optional[str],
+    uid_str: str,
+    source: Optional[str] = None,
+) -> bool:
+    """检查未在用户表绑定的机器人 userid 是否属于对应已启用通知渠道的管理员。"""
+    if not channel_name or not uid_str:
+        return False
+    source_name = str(source).strip() if source else ""
+    for conf in _get_notification_configs():
+        if not getattr(conf, "enabled", True):
+            continue
+        conf_type = str(getattr(conf, "type", "") or "").strip().lower()
+        if conf_type != channel_name:
+            continue
+        conf_name = str(getattr(conf, "name", "") or "").strip()
+        if source_name and conf_name and conf_name != source_name:
+            continue
+        raw_config = getattr(conf, "config", None)
+        if isinstance(raw_config, dict) and _matches_channel_admin_config(
+            channel_name, raw_config, uid_str
+        ):
+            return True
+    return False
+
+
 def _resolve_bot_actor(
     channel: Optional[MessageChannel],
     userid: Optional[Union[str, int]],
+    source: Optional[str] = None,
     *,
     user_oper_cls: Any = None,
 ) -> Tuple[bool, Optional[str]]:
     """
     将机器人消息中的渠道与 userid 解析为系统账号权限上下文 ``(is_admin, owner_username)``。
 
-    默认 fail-closed：未绑定或已禁用账号返回 ``(False, None)``，仅允许已激活的规范超级管理员
-    获得全局权限，普通绑定用户仅能查询与操作归属自己的订阅。
+    权限解析顺序：
+    1. 已在用户管理中绑定 ``*_userid`` 的系统账号优先：已禁用账号直接拒绝，规范超级管理员获得全局权限，
+       其余绑定账号仅允许访问归属本人的订阅（不因渠道配置提权）；
+    2. 未在用户管理绑定任何账号时，兼容已启用通知渠道的管理员配置（如 ``TELEGRAM_ADMINS``、
+       单人私聊 ``TELEGRAM_CHAT_ID``、``WECHAT_ADMINS``），避免仅配置通知渠道的管理员看不到订阅；
+    3. 均未命中时保持 fail-closed 返回 ``(False, None)``。
     """
     if userid is None or str(userid).strip() == "":
         return False, None
@@ -181,7 +254,12 @@ def _resolve_bot_actor(
     if user is None and channel == MessageChannel.Web:
         user = user_oper.get_by_name(uid_str)
 
-    if user is None or not getattr(user, "is_active", True):
+    if user is None:
+        if _is_channel_configured_admin(channel_name, uid_str, source=source):
+            return True, settings.SUPERUSER
+        return False, None
+
+    if not getattr(user, "is_active", True):
         return False, None
 
     user_name = getattr(user, "name", None)
@@ -269,8 +347,9 @@ def render_subscribe_interaction(
 ) -> None:
     """渲染 /subscribes 当前分页视图与交互按钮（按操作者身份严格隔离可见范围）。"""
     is_admin, owner_username = _resolve_bot_actor(
-        channel, userid, user_oper_cls=user_oper_cls
+        channel, userid, source=source, user_oper_cls=user_oper_cls
     )
+    is_unbound = not is_admin and not owner_username
     subscribes = _list_visible_subscribes(
         subscribe_oper_cls(),
         is_admin=is_admin,
@@ -282,7 +361,13 @@ def render_subscribe_interaction(
     page_subscribes, page, total_pages = page_items(subscribes, request.page, page_size)
     request.page = page
 
-    if subscribes:
+    if is_unbound:
+        text = (
+            "当前机器人账号未绑定系统用户，无法查看订阅。\n\n"
+            "请在 Web 端「用户管理」中绑定对应渠道的用户 ID，或在通知渠道设置中配置管理员名单后重试。\n\n"
+            "输入 `退出` 结束交互。"
+        )
+    elif subscribes:
         body = format_subscribe_list(page_subscribes, channel=channel)
         footer = [
             f"第 {page + 1}/{total_pages} 页，共 {len(subscribes)} 个订阅",
@@ -296,23 +381,25 @@ def render_subscribe_interaction(
     buttons = None
     if supports_interaction_buttons(channel):
         buttons = build_navigation_buttons("subscribes", request, page, total_pages)
-        action_row = [
-            {
-                "text": "搜索订阅",
-                "callback_data": f"subscribes:{request.request_id}:search",
-            },
-            {
-                "text": "删除订阅",
-                "callback_data": f"subscribes:{request.request_id}:delete",
-            },
-        ]
-        if is_admin:
-            action_row.append(
+        if not is_unbound:
+            action_row = [
                 {
-                    "text": "刷新订阅",
-                    "callback_data": f"subscribes:{request.request_id}:refresh",
-                }
-            )
+                    "text": "搜索订阅",
+                    "callback_data": f"subscribes:{request.request_id}:search",
+                },
+                {
+                    "text": "删除订阅",
+                    "callback_data": f"subscribes:{request.request_id}:delete",
+                },
+            ]
+            if is_admin:
+                action_row.append(
+                    {
+                        "text": "刷新订阅",
+                        "callback_data": f"subscribes:{request.request_id}:refresh",
+                    }
+                )
+            buttons.append(action_row)
         second_row = []
         if is_admin:
             second_row.append(
@@ -333,7 +420,7 @@ def render_subscribe_interaction(
                 },
             ]
         )
-        buttons.extend([action_row, second_row])
+        buttons.append(second_row)
 
     update_or_post_message(
         chain=chain,
@@ -423,7 +510,7 @@ def run_search_action(
     """按用户输入执行全量或指定 ID 的手动订阅搜索（严格隔离非管理员访问范围）。"""
     if is_admin is None and owner_username is None:
         is_admin, owner_username = _resolve_bot_actor(
-            channel, userid, user_oper_cls=user_oper_cls
+            channel, userid, source=source, user_oper_cls=user_oper_cls
         )
     normalized = (arg_str or "").strip()
     if not normalized or normalized.lower() in {"all", "全部", "所有"}:
@@ -648,7 +735,7 @@ def handle_callback_interaction(
         return True
 
     is_admin, _owner = _resolve_bot_actor(
-        channel, userid, user_oper_cls=user_oper_cls
+        channel, userid, source=source, user_oper_cls=user_oper_cls
     )
     if action == "page-prev":
         request.page = max(0, request.page - 1)
@@ -792,7 +879,7 @@ def handle_text_interaction(
         return True
 
     is_admin, owner_username = _resolve_bot_actor(
-        channel, userid, user_oper_cls=user_oper_cls
+        channel, userid, source=source, user_oper_cls=user_oper_cls
     )
 
     if lowered in {"刷新", "refresh"}:
@@ -981,7 +1068,7 @@ def remote_delete(
         )
         return
     is_admin, owner_username = _resolve_bot_actor(
-        channel, userid, user_oper_cls=user_oper_cls
+        channel, userid, source=source, user_oper_cls=user_oper_cls
     )
     ok, message = delete_subscribes(
         str(arg_str),
