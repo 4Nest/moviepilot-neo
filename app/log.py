@@ -1005,6 +1005,11 @@ class NonBlockingFileHandler:
     # 保护 doRollover() 与 enforce_disk_quota() 严格互斥，避免并发重命名/删卷触发 FileNotFoundError
     _rollover_lock = threading.RLock()
     _stop_sentinel = object()
+
+    @staticmethod
+    def rollover_lock() -> threading.RLock:
+        """返回日志轮转与磁盘配额清理共享的可重入锁，供并发枚举与打包兜底复用。"""
+        return NonBlockingFileHandler._rollover_lock
     _debug_drop_ratio = 0.8
     _high_priority_levels = frozenset({"ERROR", "CRITICAL", "FATAL"})
     _high_priority_put_timeout = 0.1

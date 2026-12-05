@@ -7,6 +7,7 @@ import re
 import tempfile
 import zipfile
 from collections import deque
+from contextlib import nullcontext
 from datetime import datetime
 import threading
 import time
@@ -58,7 +59,7 @@ from app.helper.progress import ProgressHelper
 from app.helper.rule import RuleHelper
 from app.helper.server import MoviePilotServerHelper
 from app.helper.system import SystemHelper
-from app.log import logger
+from app.log import NonBlockingFileHandler, logger
 from app.scheduler import Scheduler
 from app.schemas import ConfigChangeEventData
 from app.schemas.types import ContentType, SystemConfigKey, EventType
@@ -631,31 +632,32 @@ def _collect_rotated_log_group(
     if not log_dir.exists() or not log_dir.is_dir():
         return []
     current_log = log_dir / log_prefix
-    log_files: list[Path] = []
-    # 先探测活跃主文件再扫描归档卷，避免单卷正在 rename 为 .log.1 的瞬间两边同时 miss
-    try:
-        if current_log.exists() and current_log.is_file():
-            log_files.append(current_log)
-    except OSError:
-        pass
-
     prefix_with_dot = f"{log_prefix}."
-    backup_entries: list[tuple[float, Path]] = []
-    try:
-        candidates = list(log_dir.iterdir())
-    except OSError:
-        return log_files[:limit]
-    for item in candidates:
-        if not item.name.startswith(prefix_with_dot):
-            continue
+    with NonBlockingFileHandler.rollover_lock():
+        log_files: list[Path] = []
+        # 在轮转互斥锁保护下枚举活跃主文件与归档卷，避免 doRollover 半途重命名窗口两边同时 miss
         try:
-            if not item.is_file():
-                continue
-            mtime = item.stat().st_mtime
+            if current_log.exists() and current_log.is_file():
+                log_files.append(current_log)
         except OSError:
-            # 并发滚动或总磁盘配额清理可能瞬时重命名/删除历史归档卷，安全跳过
-            continue
-        backup_entries.append((mtime, item))
+            pass
+
+        backup_entries: list[tuple[float, Path]] = []
+        try:
+            candidates = list(log_dir.iterdir())
+        except OSError:
+            return log_files[:limit]
+        for item in candidates:
+            if not item.name.startswith(prefix_with_dot):
+                continue
+            try:
+                if not item.is_file():
+                    continue
+                mtime = item.stat().st_mtime
+            except OSError:
+                # 并发滚动或总磁盘配额清理可能瞬时重命名/删除历史归档卷，安全跳过
+                continue
+            backup_entries.append((mtime, item))
     backup_entries.sort(key=lambda entry: entry[0], reverse=True)
     log_files.extend(item for _, item in backup_entries)
     return log_files[:limit]
@@ -852,40 +854,48 @@ def _build_log_zip_spool(name: str) -> tuple[tempfile.SpooledTemporaryFile, str]
     filename_time = datetime.now().strftime("%Y%m%d-%H%M%S")
 
     for build_attempt in range(2):
-        file_entries, safe_name = _collect_named_log_files(name)
-        if not file_entries:
-            raise HTTPException(status_code=404, detail="Not Found")
-
-        zip_stem = f"{safe_name}-logs-{filename_time}"
-        spool = tempfile.SpooledTemporaryFile(
-            max_size=_LOG_DOWNLOAD_SPOOL_MAX_SIZE,
-            mode="w+b",
+        # 首轮走无锁快速路径避免阻塞写入；仅当极端高频滚动导致首轮全量 miss 时，
+        # 兜底重试阶段持轮转互斥锁打包，消除并发重命名/删卷引发的误报 404。
+        lock_ctx = (
+            NonBlockingFileHandler.rollover_lock()
+            if build_attempt > 0
+            else nullcontext()
         )
-        written_count = 0
-        try:
-            with zipfile.ZipFile(
-                spool,
-                mode="w",
-                compression=zipfile.ZIP_DEFLATED,
-            ) as archive:
-                for log_file, rel_arcname in file_entries:
-                    if not SecurityUtils.is_safe_path(
-                        base_path=log_root,
-                        user_path=log_file,
-                    ):
-                        raise HTTPException(status_code=404, detail="Not Found")
-                    arcname = f"{zip_stem}/{rel_arcname}"
-                    if _write_log_entry_to_zip(archive, log_file, arcname):
-                        written_count += 1
-            if written_count > 0:
-                spool.seek(0)
-                return spool, zip_stem
-            spool.close()
-        except Exception:
-            spool.close()
-            raise
+        with lock_ctx:
+            file_entries, safe_name = _collect_named_log_files(name)
+            if not file_entries:
+                raise HTTPException(status_code=404, detail="Not Found")
 
-        # 仅在整批文件于打包瞬间全部滚动切换时短暂重试 1 次
+            zip_stem = f"{safe_name}-logs-{filename_time}"
+            spool = tempfile.SpooledTemporaryFile(
+                max_size=_LOG_DOWNLOAD_SPOOL_MAX_SIZE,
+                mode="w+b",
+            )
+            written_count = 0
+            try:
+                with zipfile.ZipFile(
+                    spool,
+                    mode="w",
+                    compression=zipfile.ZIP_DEFLATED,
+                ) as archive:
+                    for log_file, rel_arcname in file_entries:
+                        if not SecurityUtils.is_safe_path(
+                            base_path=log_root,
+                            user_path=log_file,
+                        ):
+                            raise HTTPException(status_code=404, detail="Not Found")
+                        arcname = f"{zip_stem}/{rel_arcname}"
+                        if _write_log_entry_to_zip(archive, log_file, arcname):
+                            written_count += 1
+                if written_count > 0:
+                    spool.seek(0)
+                    return spool, zip_stem
+                spool.close()
+            except Exception:
+                spool.close()
+                raise
+
+        # 仅在整批文件于无锁打包瞬间全部滚动切换时短暂重试 1 次
         if build_attempt == 0:
             time.sleep(0.01)
 
