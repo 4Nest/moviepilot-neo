@@ -222,11 +222,23 @@ class FilterModule(_ModuleBase):
         groups = self.rulehelper.get_rule_group_by_media(media=mediainfo, group_names=rule_groups)
         if groups:
             group_defs = [group.model_dump() if hasattr(group, "model_dump") else vars(group) for group in groups]
+            if not any((group.get("rule_string") or "").strip() for group in group_defs):
+                return torrent_list
             effective_custom_words = self._resolve_effective_custom_words(custom_words)
             needs_metainfo = self.__needs_metainfo_options(group_defs)
             metainfo_options = (
                 _rust_parse_options(effective_custom_words) if needs_metainfo else None
             )
+            # 含 size_range 且存在自定义识别词时，Rust 内部直调 build_meta_info 会绕过 MetaInfo 副标题屏蔽与偏移守卫，
+            # 统一走 Python 过滤路径以确保与 MetaInfo 语义 100% 一致。
+            if needs_metainfo and bool((metainfo_options or {}).get("custom_words")):
+                return self.__filter_torrents_with_python(
+                    groups=group_defs,
+                    torrent_list=torrent_list,
+                    mediainfo=mediainfo,
+                    rejection_details=rejection_details,
+                    custom_words=effective_custom_words,
+                )
             matched_orders = rust_accel.filter_torrents(
                 groups=group_defs,
                 torrent_list=torrent_list,
@@ -299,10 +311,15 @@ class FilterModule(_ModuleBase):
         ret_torrents = torrent_list
         parser = RuleParser()
         parsed_rule_cache = {}
+        # 追踪跨规则组组合降档位次，避免后置单档过滤组（如 CNSUB）抹平前置多档组优先级。
+        combined_ranks: Dict[int, int] = {id(torrent): 0 for torrent in torrent_list}
+        applied_any_group = False
         for group in groups:
-            rule_string = group.get("rule_string")
+            rule_string = (group.get("rule_string") or "").strip()
             if not rule_string:
                 continue
+            applied_any_group = True
+            level_count = max(len(rule_string.split(">")), 1)
             ret_torrents = self.__filter_torrents(
                 rule_string=rule_string,
                 rule_name=group.get("name") or rule_string,
@@ -315,6 +332,14 @@ class FilterModule(_ModuleBase):
             )
             if not ret_torrents:
                 break
+            for torrent in ret_torrents:
+                group_rank = max(100 - int(torrent.pri_order or 0), 0)
+                prev_rank = combined_ranks.get(id(torrent), 0)
+                new_rank = min(prev_rank * level_count + group_rank, 1_000_000_000)
+                combined_ranks[id(torrent)] = new_rank
+                torrent.pri_order = 100 - new_rank
+        if not applied_any_group:
+            return torrent_list
         return ret_torrents
 
     def __needs_metainfo_options(self, groups: List[dict]) -> bool:
@@ -520,27 +545,30 @@ class FilterModule(_ModuleBase):
 
     def __match_group(self, torrent: TorrentInfo, rule_group: Union[list, str],
                       mediainfo: MediaInfo,
-                      custom_words: Optional[List[str]] = None) -> Optional[bool]:
+                      custom_words: Optional[List[str]] = None) -> bool:
         """
         判断种子是否匹配规则组
         """
         if not isinstance(rule_group, list):
             # 不是列表，说明是规则名称
             return self.__match_rule(torrent, rule_group, mediainfo, custom_words=custom_words)
-        elif isinstance(rule_group, list) and len(rule_group) == 1:
+        if not rule_group:
+            return False
+        if len(rule_group) == 1:
             # 只有一个规则项
             return self.__match_group(torrent, rule_group[0], mediainfo, custom_words=custom_words)
-        elif rule_group[0] == "not":
+        if rule_group[0] == "not":
             # 非操作
             return not self.__match_group(torrent, rule_group[1:], mediainfo, custom_words=custom_words)
-        elif rule_group[1] == "and":
+        if len(rule_group) >= 3 and rule_group[1] == "and":
             # 与操作
             return self.__match_group(torrent, rule_group[0], mediainfo, custom_words=custom_words) \
                 and self.__match_group(torrent, rule_group[2:], mediainfo, custom_words=custom_words)
-        elif rule_group[1] == "or":
+        if len(rule_group) >= 3 and rule_group[1] == "or":
             # 或操作
             return self.__match_group(torrent, rule_group[0], mediainfo, custom_words=custom_words) \
                 or self.__match_group(torrent, rule_group[2:], mediainfo, custom_words=custom_words)
+        return False
 
     def __match_rule(self, torrent: TorrentInfo, rule_name: str,
                      mediainfo: MediaInfo,
@@ -587,24 +615,31 @@ class FilterModule(_ModuleBase):
             yield {"code": "rule_missing"}
             return
         tmdb = rule.get("tmdb")
-        if tmdb and self.__match_tmdb(tmdb, mediainfo):
+        has_tmdb_condition = isinstance(tmdb, dict) and any(
+            value is not None and str(value).strip() != ""
+            for value in tmdb.values()
+        )
+        if has_tmdb_condition and self.__match_tmdb(tmdb, mediainfo):
             logger.debug(f"种子 {torrent.site_name} - {torrent.title} 符合 {rule_name} 的TMDB规则，匹配成功")
             return
 
-        content = f"{torrent.title} {torrent.description} {' '.join(torrent.labels or [])}"
-        match_content = []
-        for match in rule.get("match") or []:
-            if not hasattr(torrent, match):
-                continue
-            match_value = getattr(torrent, match)
-            if not match_value:
-                continue
-            if isinstance(match_value, list):
-                match_content.extend(match_value)
-            else:
-                match_content.append(match_value)
-        if match_content:
+        match_fields = rule.get("match") or []
+        if match_fields:
+            match_content = []
+            for match in match_fields:
+                if not hasattr(torrent, match):
+                    continue
+                match_value = getattr(torrent, match)
+                if not match_value:
+                    continue
+                if isinstance(match_value, list):
+                    match_content.extend(str(item) for item in match_value if item)
+                else:
+                    match_content.append(str(match_value))
+            # 显式指定 match 字段但字段值全为空时，不得回退到全文匹配（防止 GZ 误判副标题）
             content = " ".join(match_content)
+        else:
+            content = f"{torrent.title or ''} {torrent.description or ''} {' '.join(torrent.labels or [])}"
 
         includes = rule.get("include") or []
         if not isinstance(includes, list):
@@ -616,6 +651,19 @@ class FilterModule(_ModuleBase):
         seeders = rule.get("seeders")
         downloadvolumefactor = rule.get("downloadvolumefactor")
         pubdate: str = rule.get("publish_time")
+
+        has_other_conditions = bool(
+            includes
+            or excludes
+            or size_range
+            or seeders
+            or downloadvolumefactor is not None
+            or pubdate
+        )
+        if has_tmdb_condition and not has_other_conditions:
+            # 纯 TMDB 规则未命中时直接返回未匹配，避免空条件兜底误判为 True
+            yield {"code": "tmdb_mismatch", "expected": str(tmdb)}
+            return
 
         if includes and not any(_regex_search(include, content) for include in includes):
             yield {"code": "include_missed", "expected": "、".join(str(include) for include in includes)}
@@ -664,15 +712,15 @@ class FilterModule(_ModuleBase):
 
         def __get_media_value(key: str):
             try:
-                return getattr(mediainfo, key)
-            except ValueError:
+                return getattr(mediainfo, key, "")
+            except (AttributeError, ValueError, TypeError):
                 return ""
 
         if not mediainfo:
             return False
 
         for attr, value in tmdb.items():
-            if not value:
+            if value is None or str(value).strip() == "":
                 continue
             # 获取media信息的值
             info_value = __get_media_value(attr)
@@ -681,7 +729,11 @@ class FilterModule(_ModuleBase):
                 return False
             elif attr == "production_countries":
                 # 国家信息
-                info_values = [str(val.get("iso_3166_1")).upper() for val in info_value]
+                info_values = [
+                    str(val.get("iso_3166_1")).upper()
+                    for val in info_value
+                    if isinstance(val, dict) and val.get("iso_3166_1")
+                ]
             else:
                 # media信息转化为数组
                 if isinstance(info_value, list):
@@ -689,10 +741,11 @@ class FilterModule(_ModuleBase):
                 else:
                     info_values = [str(info_value).upper()]
             # 过滤值转化为数组
-            if value.find(",") != -1:
-                values = [str(val).upper() for val in value.split(",") if val]
+            value_str = str(value)
+            if value_str.find(",") != -1:
+                values = [str(val).upper() for val in value_str.split(",") if val]
             else:
-                values = [str(value).upper()]
+                values = [value_str.upper()]
             # 没有交集为不匹配
             if not set(values).intersection(set(info_values)):
                 return False

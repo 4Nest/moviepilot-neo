@@ -1,10 +1,11 @@
 import hashlib
 import json
 import random
+import re
 import time
 from dataclasses import dataclass
 from enum import Enum
-from typing import List, Optional, Union
+from typing import Any, List, Optional, Union
 from urllib.parse import quote
 
 from app.core.config import settings
@@ -96,15 +97,23 @@ class Item:
 
     @property
     def tmdb_id(self) -> Optional[int]:
-        if self.trim_id is None:
+        if not self.trim_id or not isinstance(self.trim_id, str):
             return None
         if self.trim_id.startswith("tt") or self.trim_id.startswith("tm"):
-            # 飞牛给tmdbid加了前缀用以区分tv或movie
-            return int(self.trim_id[2:])
+            # 飞牛给tmdbid加了前缀用以区分tv或movie；脏数据安全返回 None
+            raw_id = self.trim_id[2:].strip()
+            if not raw_id:
+                return None
+            try:
+                return int(raw_id)
+            except ValueError:
+                return None
         return None
 
 
 class Api:
+    _SAFE_GUID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
     __slots__ = (
         "_host",
         "_token",
@@ -115,6 +124,20 @@ class Api:
         "_version",
         "_session",
     )
+
+    @classmethod
+    def _sanitize_guid(cls, guid: Any) -> Optional[str]:
+        """校验单段飞牛 GUID，阻断路径穿越与查询参数注入。"""
+        if guid is None:
+            return None
+        raw = str(guid)
+        if not raw or raw in (".", ".."):
+            return None
+        if any(ch in raw for ch in ("/", "\\", "?", "#", "%", "\r", "\n", "\x00")):
+            return None
+        if not cls._SAFE_GUID_RE.fullmatch(raw):
+            return None
+        return quote(raw, safe="")
 
     @property
     def token(self) -> Optional[str]:
@@ -182,7 +205,7 @@ class Api:
         飞牛影视版本号
         """
         if (res := self.request("/sys/version")) and res.success:
-            if res.data:
+            if isinstance(res.data, dict) and res.data:
                 self._version = Version(
                     frontend=res.data.get("version"),
                     backend=res.data.get("mediasrvVersion"),
@@ -208,7 +231,7 @@ class Api:
                     "app_name": "trimemedia-web",
                 },
             )
-        ) and res.success:
+        ) and res.success and isinstance(res.data, dict):
             self._token = res.data.get("token")
         return self._token
 
@@ -229,7 +252,7 @@ class Api:
         用户列表(仅管理员有权访问)
         """
         if (res := self.request("/manager/user/list")) and res.success:
-            if not res.data:
+            if not res.data or not isinstance(res.data, list):
                 return []
             return [
                 User(
@@ -238,6 +261,7 @@ class Api:
                     is_admin=info.get("is_admin", 0),
                 )
                 for info in res.data
+                if isinstance(info, dict)
             ]
         return None
 
@@ -245,7 +269,7 @@ class Api:
         """
         当前用户信息
         """
-        if (res := self.request("/user/info")) and res.success:
+        if (res := self.request("/user/info")) and res.success and isinstance(res.data, dict):
             _user = User("", "")
             _user.__dict__.update(res.data)
             return _user
@@ -255,7 +279,7 @@ class Api:
         """
         媒体数量统计
         """
-        if (res := self.request("/mediadb/sum")) and res.success:
+        if (res := self.request("/mediadb/sum")) and res.success and isinstance(res.data, dict):
             sums = MediaDbSummary()
             sums.__dict__.update(res.data)
             return sums
@@ -268,6 +292,8 @@ class Api:
         if (res := self.request("/mediadb/list")) and res.success:
             _items = []
             for info in res.data or []:
+                if not isinstance(info, dict):
+                    continue
                 mdb = MediaDb(
                     guid=info.get("guid"),
                     category=Category(info.get("category")),
@@ -295,6 +321,8 @@ class Api:
         if (res := self.request("/mdb/list")) and res.success:
             _items = []
             for info in res.data or []:
+                if not isinstance(info, dict):
+                    continue
                 mdb = MediaDb(
                     guid=info.get("guid"),
                     category=Category(info.get("category")),
@@ -322,7 +350,10 @@ class Api:
         """
         扫描指定媒体库
         """
-        if (res := self.request(f"/mdb/scan/{mdb.guid}", data={})) and res.success:
+        safe_guid = self._sanitize_guid(getattr(mdb, "guid", None))
+        if not safe_guid:
+            return False
+        if (res := self.request(f"/mdb/scan/{safe_guid}", data={})) and res.success:
             if res.data:
                 return True
         return False
@@ -333,7 +364,6 @@ class Api:
         """
         if (res := self.request("/task/running")) and res.success:
             if res.data:
-                # TODO 具体正在运行的任务
                 return True
         return False
 
@@ -380,9 +410,13 @@ class Api:
             post["exclude_grouped_video"] = 1
 
         if (res := self.request("/item/list", data=post)) and res.success:
-            if not res.data:
+            if not res.data or not isinstance(res.data, dict):
                 return []
-            return [self.__build_item(info) for info in res.data.get("list", [])]
+            return [
+                self.__build_item(info)
+                for info in res.data.get("list", [])
+                if isinstance(info, dict)
+            ]
         return None
 
     def item_count(self, guid: str, types=None) -> Optional[int]:
@@ -403,7 +437,7 @@ class Api:
             "page_size": 1,
         }
         if (res := self.request("/item/list", data=post)) and res.success:
-            if not res.data:
+            if not res.data or not isinstance(res.data, dict):
                 return 0
             total_count = res.data.get("total")
             if total_count is None:
@@ -418,16 +452,23 @@ class Api:
         if (
             res := self.request("/search/list", params={"q": keywords})
         ) and res.success:
-            if not res.data:
+            if not res.data or not isinstance(res.data, list):
                 return []
-            return [self.__build_item(info) for info in res.data]
+            return [
+                self.__build_item(info)
+                for info in res.data
+                if isinstance(info, dict)
+            ]
         return None
 
     def item(self, guid: str) -> Optional[Item]:
         """
         查询媒体详情
         """
-        if (res := self.request(f"/item/{guid}")) and res.success:
+        safe_guid = self._sanitize_guid(guid)
+        if not safe_guid:
+            return None
+        if (res := self.request(f"/item/{safe_guid}")) and res.success and isinstance(res.data, dict):
             return self.__build_item(res.data)
         return None
 
@@ -437,9 +478,12 @@ class Api:
         :param guid: 媒体GUID
         :param delete_file: True删除媒体文件，False仅从媒体库移除
         """
+        safe_guid = self._sanitize_guid(guid)
+        if not safe_guid:
+            return False
         if (
             res := self.request(
-                f"/item/{guid}",
+                f"/item/{safe_guid}",
                 method="delete",
                 data={"delete_file": 1 if delete_file else 0, "media_guids": []},
             )
@@ -452,20 +496,34 @@ class Api:
         """
         查询季列表
         """
-        if (res := self.request(f"/season/list/{tv_guid}")) and res.success:
-            if not res.data:
+        safe_guid = self._sanitize_guid(tv_guid)
+        if not safe_guid:
+            return None
+        if (res := self.request(f"/season/list/{safe_guid}")) and res.success:
+            if not res.data or not isinstance(res.data, list):
                 return []
-            return [self.__build_item(info) for info in res.data]
+            return [
+                self.__build_item(info)
+                for info in res.data
+                if isinstance(info, dict)
+            ]
         return None
 
     def episode_list(self, season_guid: str) -> Optional[list[Item]]:
         """
         查询剧集列表
         """
-        if (res := self.request(f"/episode/list/{season_guid}")) and res.success:
-            if not res.data:
+        safe_guid = self._sanitize_guid(season_guid)
+        if not safe_guid:
+            return None
+        if (res := self.request(f"/episode/list/{safe_guid}")) and res.success:
+            if not res.data or not isinstance(res.data, list):
                 return []
-            return [self.__build_item(info) for info in res.data]
+            return [
+                self.__build_item(info)
+                for info in res.data
+                if isinstance(info, dict)
+            ]
         return None
 
     def play_list(self) -> Optional[list[Item]]:
@@ -473,9 +531,13 @@ class Api:
         继续观看列表
         """
         if (res := self.request("/play/list")) and res.success:
-            if not res.data:
+            if not res.data or not isinstance(res.data, list):
                 return []
-            return [self.__build_item(info) for info in res.data]
+            return [
+                self.__build_item(info)
+                for info in res.data
+                if isinstance(info, dict)
+            ]
         return None
 
     def __get_authx(self, api_path: str, body: Optional[str]):
@@ -523,7 +585,7 @@ class Api:
         class Result:
             @property
             def success(self) -> bool:
-                return code == 0
+                return self.code == 0
 
             code: int
             msg: Optional[str] = None

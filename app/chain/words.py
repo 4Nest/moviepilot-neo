@@ -106,12 +106,15 @@ class WordsSyncChain(ChainBase):
 
     @staticmethod
     def _normalize_source(item: Dict[str, Any]) -> Dict[str, Any]:
-        """补全源默认值。"""
+        """补全源默认值；显式传入空 tables=[] 时保留空列表，不回填全量词表。"""
+        raw_tables = item.get("tables")
+        if raw_tables is None:
+            raw_tables = list(WORDS_TABLE_IDS)
         return {
             "url": (item.get("url") or "").strip(),
             "enabled": bool(item.get("enabled")),
             "interval_days": int(item.get("interval_days") or DEFAULT_SYNC_INTERVAL_DAYS),
-            "tables": [t for t in (item.get("tables") or list(WORDS_TABLE_IDS)) if t in WORDS_TABLE_IDS],
+            "tables": [t for t in raw_tables if t in WORDS_TABLE_IDS],
             "last_sync": item.get("last_sync"),
             "last_status": item.get("last_status"),
             "last_message": item.get("last_message"),
@@ -209,6 +212,7 @@ class WordsSyncChain(ChainBase):
         # 词表开关过滤(单文件链接只同步其对应词表,若该词表未勾选则跳过)
         targets = {k: v for k, v in targets.items() if SystemConfigKey(k) in enabled_tables}
         if not targets:
+            source["last_sync"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             source["last_status"] = "skipped"
             source["last_message"] = "没有启用同步的词表"
             return {"success": True, "message": source["last_message"], "source": source, "results": {}}
@@ -225,9 +229,13 @@ class WordsSyncChain(ChainBase):
             fetched[key_value] = lines
             logger.info(f"词表 {key_value} 同步完成:{len(lines)} 行 <- {raw_url}")
 
-        # 写回远程词表:仅更新成功拉取的词表;拉取失败保留旧值
+        # 写回远程词表:仅更新成功拉取的词表;拉取失败保留旧值;清除已取消勾选的旧词表
+        enabled_key_values = {key.value for key in enabled_tables}
         synced_words = cls.get_synced_words()
-        source_words = synced_words.get(url, {})
+        source_words = {
+            k: v for k, v in (synced_words.get(url) or {}).items()
+            if k in enabled_key_values
+        }
         for key_value, lines in fetched.items():
             if lines:
                 source_words[key_value] = lines
@@ -255,17 +263,22 @@ class WordsSyncChain(ChainBase):
         sources = cls.get_sources()
         if not sources:
             return {"success": False, "message": "未配置同步源"}
-        targets = [s for s in sources if source_url is None or s["url"] == source_url]
-        if not targets:
+        target_indices = [
+            idx for idx, s in enumerate(sources)
+            if source_url is None or s["url"] == source_url
+        ]
+        if not target_indices:
             return {"success": False, "message": f"同步源不存在: {source_url}"}
 
         overall_ok = True
         messages = []
-        for source in targets:
-            result = cls.sync_source(source)
+        for idx in target_indices:
+            result = cls.sync_source(sources[idx])
+            if isinstance(result.get("source"), dict):
+                sources[idx] = result["source"]
             overall_ok = overall_ok and result.get("success", False)
-            messages.append(f"{source['url']}: {result.get('message')}")
-        cls.save_sources(sources)
+            messages.append(f"{sources[idx]['url']}: {result.get('message')}")
+        sources = cls.save_sources(sources)
         return {
             "success": overall_ok,
             "message": ";".join(messages),
@@ -277,10 +290,12 @@ class WordsSyncChain(ChainBase):
         """调度入口:逐源检查到期才同步。"""
         sources = cls.get_sources()
         changed = False
-        for source in sources:
+        for idx, source in enumerate(sources):
             if not cls.should_sync(source):
                 continue
-            cls.sync_source(source)
+            result = cls.sync_source(source)
+            if isinstance(result.get("source"), dict):
+                sources[idx] = result["source"]
             changed = True
         if changed:
             cls.save_sources(sources)

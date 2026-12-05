@@ -1,3 +1,4 @@
+from contextvars import ContextVar
 from typing import Callable, List, Optional
 
 import pillow_avif  # noqa 用于自动注册AVIF支持
@@ -13,6 +14,10 @@ from app.log import logger
 from app.schemas import MediaType
 from app.utils.common import log_execution_time
 from app.utils.singleton import Singleton
+
+_recommend_raise_exception: ContextVar[bool] = ContextVar(
+    "recommend_raise_exception", default=False
+)
 
 
 class RecommendChain(ChainBase, metaclass=Singleton):
@@ -304,8 +309,42 @@ class RecommendChain(ChainBase, metaclass=Singleton):
         tvs = DoubanChain().tv_hot(page=page, count=count)
         return [media.to_dict() for media in tvs] if tvs else []
 
+    @cached(
+        ttl=recommend_ttl,
+        region=recommend_cache_region,
+        skip_empty=True,
+        shared_key="tmdb_movies",
+    )
+    async def _async_tmdb_movies_cached(
+            self,
+            sort_by: Optional[str] = "popularity.desc",
+            with_genres: Optional[str] = "",
+            with_original_language: Optional[str] = "",
+            with_keywords: Optional[str] = "",
+            with_watch_providers: Optional[str] = "",
+            vote_average: Optional[float] = 0.0,
+            vote_count: Optional[int] = 0,
+            release_date: Optional[str] = "",
+            page: Optional[int] = 1,
+    ) -> List[dict]:
+        """带统一缓存键的异步 TMDB 热门电影查询，与同步预热共享缓存。"""
+        movies = await TmdbChain().async_run_module(
+            "async_tmdb_discover",
+            mtype=MediaType.MOVIE,
+            sort_by=sort_by,
+            with_genres=with_genres,
+            with_original_language=with_original_language,
+            with_keywords=with_keywords,
+            with_watch_providers=with_watch_providers,
+            vote_average=vote_average,
+            vote_count=vote_count,
+            release_date=release_date,
+            page=page,
+            raise_exception=_recommend_raise_exception.get(),
+        )
+        return [movie.to_dict() for movie in movies] if movies else []
+
     @log_execution_time(logger=logger)
-    @cached(ttl=recommend_ttl, region=recommend_cache_region, skip_empty=True)
     async def async_tmdb_movies(self, sort_by: Optional[str] = "popularity.desc",
                                 with_genres: Optional[str] = "",
                                 with_original_language: Optional[str] = "",
@@ -319,21 +358,58 @@ class RecommendChain(ChainBase, metaclass=Singleton):
         """
         异步TMDB热门电影
         """
-        movies = await TmdbChain().async_run_module("async_tmdb_discover", mtype=MediaType.MOVIE,
-                                                    sort_by=sort_by,
-                                                    with_genres=with_genres,
-                                                    with_original_language=with_original_language,
-                                                    with_keywords=with_keywords,
-                                                    with_watch_providers=with_watch_providers,
-                                                    vote_average=vote_average,
-                                                    vote_count=vote_count,
-                                                    release_date=release_date,
-                                                    page=page,
-                                                    raise_exception=raise_exception)
-        return [movie.to_dict() for movie in movies] if movies else []
+        token = _recommend_raise_exception.set(raise_exception)
+        try:
+            return await self._async_tmdb_movies_cached(
+                sort_by=sort_by,
+                with_genres=with_genres,
+                with_original_language=with_original_language,
+                with_keywords=with_keywords,
+                with_watch_providers=with_watch_providers,
+                vote_average=vote_average,
+                vote_count=vote_count,
+                release_date=release_date,
+                page=page,
+            )
+        finally:
+            _recommend_raise_exception.reset(token)
+
+    @cached(
+        ttl=recommend_ttl,
+        region=recommend_cache_region,
+        skip_empty=True,
+        shared_key="tmdb_tvs",
+    )
+    async def _async_tmdb_tvs_cached(
+            self,
+            sort_by: Optional[str] = "popularity.desc",
+            with_genres: Optional[str] = "",
+            with_original_language: Optional[str] = "zh|en|ja|ko",
+            with_keywords: Optional[str] = "",
+            with_watch_providers: Optional[str] = "",
+            vote_average: Optional[float] = 0.0,
+            vote_count: Optional[int] = 0,
+            release_date: Optional[str] = "",
+            page: Optional[int] = 1,
+    ) -> List[dict]:
+        """带统一缓存键的异步 TMDB 热门电视剧查询，与同步预热共享缓存。"""
+        tvs = await TmdbChain().async_run_module(
+            "async_tmdb_discover",
+            mtype=MediaType.TV,
+            sort_by=sort_by,
+            with_genres=with_genres,
+            with_original_language=with_original_language,
+            with_keywords=with_keywords,
+            with_watch_providers=with_watch_providers,
+            vote_average=vote_average,
+            vote_count=vote_count,
+            release_date=release_date,
+            page=page,
+            raise_exception=_recommend_raise_exception.get(),
+        )
+        return [tv.to_dict() for tv in tvs] if tvs else []
 
     @log_execution_time(logger=logger)
-    @cached(ttl=recommend_ttl, region=recommend_cache_region, skip_empty=True)
     async def async_tmdb_tvs(self, sort_by: Optional[str] = "popularity.desc",
                              with_genres: Optional[str] = "",
                              with_original_language: Optional[str] = "zh|en|ja|ko",
@@ -347,33 +423,51 @@ class RecommendChain(ChainBase, metaclass=Singleton):
         """
         异步TMDB热门电视剧
         """
-        tvs = await TmdbChain().async_run_module("async_tmdb_discover", mtype=MediaType.TV,
-                                                 sort_by=sort_by,
-                                                 with_genres=with_genres,
-                                                 with_original_language=with_original_language,
-                                                 with_keywords=with_keywords,
-                                                 with_watch_providers=with_watch_providers,
-                                                 vote_average=vote_average,
-                                                 vote_count=vote_count,
-                                                 release_date=release_date,
-                                                 page=page,
-                                                 raise_exception=raise_exception)
-        return [tv.to_dict() for tv in tvs] if tvs else []
+        token = _recommend_raise_exception.set(raise_exception)
+        try:
+            return await self._async_tmdb_tvs_cached(
+                sort_by=sort_by,
+                with_genres=with_genres,
+                with_original_language=with_original_language,
+                with_keywords=with_keywords,
+                with_watch_providers=with_watch_providers,
+                vote_average=vote_average,
+                vote_count=vote_count,
+                release_date=release_date,
+                page=page,
+            )
+        finally:
+            _recommend_raise_exception.reset(token)
+
+    @cached(
+        ttl=recommend_ttl,
+        region=recommend_cache_region,
+        skip_empty=True,
+        shared_key="tmdb_trending",
+    )
+    async def _async_tmdb_trending_cached(
+            self, page: Optional[int] = 1
+    ) -> List[dict]:
+        """带统一缓存键的异步 TMDB 流行趋势查询，与同步预热共享缓存。"""
+        infos = await TmdbChain().async_run_module(
+            "async_tmdb_trending",
+            page=page,
+            raise_exception=_recommend_raise_exception.get(),
+        )
+        return [info.to_dict() for info in infos] if infos else []
 
     @log_execution_time(logger=logger)
-    @cached(ttl=recommend_ttl, region=recommend_cache_region, skip_empty=True)
     async def async_tmdb_trending(
             self, page: Optional[int] = 1, raise_exception: bool = False
     ) -> List[dict]:
         """
         异步TMDB流行趋势
         """
-        infos = await TmdbChain().async_run_module(
-            "async_tmdb_trending",
-            page=page,
-            raise_exception=raise_exception,
-        )
-        return [info.to_dict() for info in infos] if infos else []
+        token = _recommend_raise_exception.set(raise_exception)
+        try:
+            return await self._async_tmdb_trending_cached(page=page)
+        finally:
+            _recommend_raise_exception.reset(token)
 
     @log_execution_time(logger=logger)
     @cached(ttl=recommend_ttl, region=recommend_cache_region, skip_empty=True)

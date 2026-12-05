@@ -90,7 +90,8 @@ class AniListModule(_ModuleBase):
         """
         if meta.type in {MediaType.MOVIE, MediaType.TV} and cls._media_type(info) != meta.type:
             return False
-        year = info.get("startDate", {}).get("year") or info.get("seasonYear")
+        start_date = info.get("startDate") or {}
+        year = (start_date.get("year") if isinstance(start_date, dict) else None) or info.get("seasonYear")
         return not meta.year or not year or str(year) == str(meta.year)
 
     @staticmethod
@@ -103,38 +104,54 @@ class AniListModule(_ModuleBase):
         """
         enriched = dict(info)
         actors = []
-        for edge in info.get("characters", {}).get("edges") or []:
+        characters = info.get("characters") or {}
+        for edge in (characters.get("edges") if isinstance(characters, dict) else None) or []:
+            if not isinstance(edge, dict):
+                continue
             character = edge.get("node") or {}
+            char_name = character.get("name") or {} if isinstance(character, dict) else {}
             voice_actors = edge.get("voiceActors") or []
-            actor = voice_actors[0] if voice_actors else {}
-            actor_name = actor.get("name", {}).get("full")
+            actor = voice_actors[0] if voice_actors and isinstance(voice_actors[0], dict) else {}
+            actor_name_obj = actor.get("name") or {}
+            actor_name = actor_name_obj.get("full") if isinstance(actor_name_obj, dict) else None
             if not actor_name:
                 continue
+            actor_image = actor.get("image") or {}
             actors.append(
                 {
                     "id": actor.get("id"),
                     "name": actor_name,
-                    "character": character.get("name", {}).get("full")
-                    or character.get("name", {}).get("native"),
-                    "avatar": {"large": actor.get("image", {}).get("large")},
+                    "character": (char_name.get("full") or char_name.get("native"))
+                    if isinstance(char_name, dict)
+                    else None,
+                    "avatar": {
+                        "large": actor_image.get("large") if isinstance(actor_image, dict) else None
+                    },
                     "url": actor.get("siteUrl"),
                 }
             )
         enriched["actors"] = actors
 
         directors = []
-        for edge in info.get("staff", {}).get("edges") or []:
+        staff_data = info.get("staff") or {}
+        for edge in (staff_data.get("edges") if isinstance(staff_data, dict) else None) or []:
+            if not isinstance(edge, dict):
+                continue
             role = edge.get("role") or ""
             if "Director" not in role:
                 continue
             staff = edge.get("node") or {}
+            staff_name = staff.get("name") or {} if isinstance(staff, dict) else {}
+            staff_image = staff.get("image") or {} if isinstance(staff, dict) else {}
             directors.append(
                 {
-                    "id": staff.get("id"),
-                    "name": staff.get("name", {}).get("full"),
+                    "id": staff.get("id") if isinstance(staff, dict) else None,
+                    "name": staff_name.get("full") if isinstance(staff_name, dict) else None,
                     "job": role,
-                    "avatar": {"large": staff.get("image", {}).get("large")},
-                    "url": staff.get("siteUrl"),
+                    "avatar": {
+                        "large": staff_image.get("large") if isinstance(staff_image, dict) else None
+                    },
+                    "url": staff.get("siteUrl") if isinstance(staff, dict) else None,
                 }
             )
         enriched["directors"] = directors
@@ -275,6 +292,17 @@ class AniListModule(_ModuleBase):
         )
         return mediainfo
 
+    @staticmethod
+    def _search_queries(meta: MetaBase) -> List[str]:
+        """构造 AniList 搜索词：优先英文/罗马音名称，未命中再回退中文/默认片名。"""
+        return list(
+            dict.fromkeys(
+                q.strip()
+                for q in (meta.en_name, meta.name, meta.cn_name)
+                if isinstance(q, str) and q.strip()
+            )
+        )
+
     def _match_by_meta(self, meta: MetaBase) -> Optional[dict]:
         """
         同步搜索并筛选最符合标题解析结果的 AniList 条目。
@@ -282,9 +310,10 @@ class AniListModule(_ModuleBase):
         :param meta: 标题解析元数据
         :return: AniList 媒体详情
         """
-        for info in self.anilist_api.search(meta.name):
-            if self._matches_meta(meta, info):
-                return info
+        for query in self._search_queries(meta):
+            for info in self.anilist_api.search(query):
+                if self._matches_meta(meta, info):
+                    return info
         return None
 
     async def _async_match_by_meta(self, meta: MetaBase) -> Optional[dict]:
@@ -294,9 +323,10 @@ class AniListModule(_ModuleBase):
         :param meta: 标题解析元数据
         :return: AniList 媒体详情
         """
-        for info in await self.anilist_api.async_search(meta.name):
-            if self._matches_meta(meta, info):
-                return info
+        for query in self._search_queries(meta):
+            for info in await self.anilist_api.async_search(query):
+                if self._matches_meta(meta, info):
+                    return info
         return None
 
     def search_medias(

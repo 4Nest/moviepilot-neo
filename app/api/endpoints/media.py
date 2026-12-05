@@ -2,7 +2,7 @@ from pathlib import Path
 from typing import Annotated, Any, List, Optional, Union
 
 import ruamel.yaml
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app import schemas
 from app.chain.media import MediaChain
@@ -24,6 +24,18 @@ from app.utils.media import MEDIA_SOURCE_ID_FIELDS, parse_media_key
 
 router = APIRouter()
 MediaSource = str
+PageParam = Annotated[int, Query(ge=1)]
+CountParam = Annotated[int, Query(ge=1)]
+
+
+def _parse_media_type(type_name: str) -> MediaType:
+    """校验并解析媒体类型枚举，非法值返回 HTTP 400。"""
+    try:
+        return MediaType(type_name)
+    except ValueError as err:
+        raise HTTPException(
+            status_code=400, detail=f"无效的媒体类型：{type_name}"
+        ) from err
 
 
 def _build_recognize_metainfo(
@@ -180,8 +192,8 @@ async def recognize_file2(
 async def search(
     title: str,
     type: Optional[str] = "media",
-    page: int = 1,
-    count: int = 8,
+    page: PageParam = 1,
+    count: CountParam = 8,
     source: Optional[MediaSource] = None,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
@@ -322,6 +334,7 @@ def save_category_config(
     """
     if MediaChain().save_category_config(config):
         return schemas.Response(success=True, message="保存成功")
+    return schemas.Response(success=False, message="保存分类策略配置失败")
 
 
 @router.get(
@@ -434,6 +447,10 @@ async def seasons(
     if mediaid:
         media_source, source_media_id = parse_media_key(mediaid)
         if media_source == "themoviedb":
+            if not source_media_id or not source_media_id.isdigit():
+                raise HTTPException(
+                    status_code=400, detail=f"无效的媒体ID：{mediaid}"
+                )
             tmdbid = int(source_media_id)
             seasons_info = await TmdbChain().async_tmdb_seasons(tmdbid=tmdbid)
             if seasons_info:
@@ -441,6 +458,10 @@ async def seasons(
                     return [sea for sea in seasons_info if sea.season_number == season]
                 return seasons_info
         elif media_source and source_media_id and media_source in MEDIA_SOURCE_ID_FIELDS:
+            if media_source in {"bangumi", "anilist"} and not source_media_id.isdigit():
+                raise HTTPException(
+                    status_code=400, detail=f"无效的媒体ID：{mediaid}"
+                )
             mediainfo = await MediaChain().async_recognize_media(
                 source=media_source,
                 mediaid=source_media_id,
@@ -506,7 +527,7 @@ async def detail(
     """
     根据带来源前缀的媒体ID查询媒体信息，type_name: 电影/电视剧
     """
-    mtype = MediaType(type_name)
+    mtype = _parse_media_type(type_name)
     mediainfo = None
     mediachain = MediaChain()
     media_source, source_media_id = parse_media_key(mediaid)

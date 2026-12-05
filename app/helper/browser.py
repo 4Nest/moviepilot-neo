@@ -1,5 +1,6 @@
 import uuid
 from typing import Any, Callable, Optional, Protocol
+from urllib.parse import urlsplit
 
 from app.core.config import settings
 from app.log import logger
@@ -35,6 +36,10 @@ class BrowserContext(Protocol):
 
     def cookies(self) -> list[dict[str, Any]]:
         """返回当前上下文 Cookie。"""
+        ...
+
+    def add_cookies(self, cookies: list[dict[str, Any]]) -> None:
+        """按域向浏览器上下文注入 Cookie，避免跨站请求头泄露。"""
         ...
 
     def close(self) -> None:
@@ -245,12 +250,85 @@ class PlaywrightHelper:
                 except Exception as e:
                     logger.warning(f"清理 FlareSolverr 会话失败: {str(e)}")
 
+    @staticmethod
+    def _normalize_timeout_seconds(timeout: Optional[int], default: int = 60) -> int:
+        """
+        将可选超时参数归一化为正整数秒，避免 timeout=None 或非正值触发 TypeError。
+        """
+        if timeout is None:
+            return default
+        try:
+            parsed = int(timeout)
+            return parsed if parsed > 0 else default
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def _build_domain_cookies(url: str, cookies: Optional[str]) -> list[dict[str, Any]]:
+        """
+        将站点 Cookie 字符串按目标 URL 源站打包为 Playwright context.add_cookies 结构，
+        仅发送到目标站点域名，防止第三方脚本、外链或跨域重定向窃取站点 Cookie。
+        """
+        if not cookies or not url:
+            return []
+        try:
+            parsed = urlsplit(url.strip())
+        except ValueError:
+            return []
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+            return []
+        origin_url = f"{parsed.scheme.lower()}://{parsed.netloc}/"
+        try:
+            parsed_cookies = cookie_parse(cookies, array=True) or []
+        except Exception as err:
+            logger.debug(f"解析浏览器 Cookie 失败，已跳过注入：{err}")
+            return []
+        result: list[dict[str, Any]] = []
+        for item in parsed_cookies:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            value = item.get("value")
+            if name is None or str(name).strip() == "":
+                continue
+            result.append({
+                "name": str(name),
+                "value": "" if value is None else str(value),
+                "url": origin_url,
+            })
+        return result
+
+    @classmethod
+    def _inject_cookies(cls, context: BrowserContext, url: str, cookies: Optional[str]) -> None:
+        """
+        经由浏览器上下文按目标域注入 Cookie，严禁通过全局 extra_http_headers 广播 Cookie。
+        """
+        domain_cookies = cls._build_domain_cookies(url, cookies)
+        if domain_cookies:
+            context.add_cookies(domain_cookies)
+
+    @staticmethod
+    def _close_browser_resources(page: Optional[BrowserPage], context: Optional[BrowserContext]) -> None:
+        """
+        独立清理 page 与 context，确保 page.close() 抛异常时仍释放 context 防止僵尸进程泄漏。
+        """
+        if page is not None:
+            try:
+                page.close()
+            except Exception as err:
+                logger.debug(f"关闭浏览器页面失败: {err}")
+        if context is not None:
+            try:
+                context.close()
+            except Exception as err:
+                logger.debug(f"关闭浏览器上下文失败: {err}")
+
     def action(self, url: str,
                callback: Callable[[BrowserPage], Any],
                cookies: Optional[str] = None,
                ua: Optional[str] = None,
                proxies: Optional[dict] = None,
-               headless: Optional[bool] = False,
+               headless: Optional[bool] = True,
                timeout: Optional[int] = 60) -> Any:
         """
         访问网页，接收Page对象并执行操作
@@ -259,10 +337,13 @@ class PlaywrightHelper:
         :param cookies: cookies
         :param ua: user-agent
         :param proxies: 代理
-        :param headless: 是否无头模式
-        :param timeout: 超时时间
+        :param headless: 是否无头模式（默认 True）
+        :param timeout: 超时时间（秒）
         """
         result = None
+        effective_headless = True if headless is None else bool(headless)
+        effective_timeout = self._normalize_timeout_seconds(timeout)
+        timeout_ms = effective_timeout * 1000
         try:
             context = None
             page = None
@@ -272,23 +353,22 @@ class PlaywrightHelper:
                 fs_ua = None
                 if self.__browser_emulation() == "flaresolverr":
                     solution = self.__flaresolverr_request(url=url, cookies=cookies,
-                                                           proxy_config=proxies, timeout=timeout)
+                                                           proxy_config=proxies, timeout=effective_timeout)
                     if solution:
                         fs_cookie_header = self.__fs_cookie_str(solution.get("cookies", []))
                         fs_ua = solution.get("userAgent")
 
-                context = self.__launch_cloakbrowser_context(headless=headless,
+                context = self.__launch_cloakbrowser_context(headless=effective_headless,
                                                              user_agent=fs_ua or ua,
                                                              proxies=proxies)
-                page = context.new_page()
-
-                # 优先使用 FlareSolverr 返回，其次使用入参
+                # 优先使用 FlareSolverr 返回，其次使用入参，严格按目标域注入
                 merged_cookie = fs_cookie_header or cookies
                 if merged_cookie:
-                    page.set_extra_http_headers({"cookie": merged_cookie})
+                    self._inject_cookies(context, url, merged_cookie)
 
-                page.goto(url)
-                page.wait_for_load_state("networkidle", timeout=timeout * 1000)
+                page = context.new_page()
+                page.goto(url, timeout=timeout_ms)
+                page.wait_for_load_state("networkidle", timeout=timeout_ms)
 
                 # 回调函数
                 result = callback(page)
@@ -296,10 +376,7 @@ class PlaywrightHelper:
             except Exception as e:
                 logger.error(f"网页操作失败: {str(e)}")
             finally:
-                if page:
-                    page.close()
-                if context:
-                    context.close()
+                self._close_browser_resources(page, context)
         except Exception as e:
             logger.error(f"CloakBrowser初始化失败: {str(e)}")
 
@@ -309,7 +386,7 @@ class PlaywrightHelper:
                         cookies: Optional[str] = None,
                         ua: Optional[str] = None,
                         proxies: Optional[dict] = None,
-                        headless: Optional[bool] = False,
+                        headless: Optional[bool] = True,
                         timeout: Optional[int] = 60) -> Optional[str]:
         """
         获取网页源码
@@ -317,15 +394,18 @@ class PlaywrightHelper:
         :param cookies: cookies
         :param ua: user-agent
         :param proxies: 代理
-        :param headless: 是否无头模式
-        :param timeout: 超时时间
+        :param headless: 是否无头模式（默认 True）
+        :param timeout: 超时时间（秒）
         """
         source = None
+        effective_headless = True if headless is None else bool(headless)
+        effective_timeout = self._normalize_timeout_seconds(timeout)
+        timeout_ms = effective_timeout * 1000
         # 如果配置为 FlareSolverr，则直接调用获取页面源码
         if self.__browser_emulation() == "flaresolverr":
             try:
                 solution = self.__flaresolverr_request(url=url, cookies=cookies,
-                                                       proxy_config=proxies, timeout=timeout)
+                                                       proxy_config=proxies, timeout=effective_timeout)
                 if solution:
                     return solution.get("response")
             except Exception as e:
@@ -334,16 +414,15 @@ class PlaywrightHelper:
             context = None
             page = None
             try:
-                context = self.__launch_cloakbrowser_context(headless=headless,
+                context = self.__launch_cloakbrowser_context(headless=effective_headless,
                                                              user_agent=ua,
                                                              proxies=proxies)
-                page = context.new_page()
-
                 if cookies:
-                    page.set_extra_http_headers({"cookie": cookies})
+                    self._inject_cookies(context, url, cookies)
 
-                page.goto(url)
-                page.wait_for_load_state("networkidle", timeout=timeout * 1000)
+                page = context.new_page()
+                page.goto(url, timeout=timeout_ms)
+                page.wait_for_load_state("networkidle", timeout=timeout_ms)
 
                 source = page.content()
 
@@ -351,11 +430,8 @@ class PlaywrightHelper:
                 logger.error(f"获取网页源码失败: {str(e)}")
                 source = None
             finally:
-                # 确保资源被正确清理
-                if page:
-                    page.close()
-                if context:
-                    context.close()
+                # 独立清理 page 与 context，防止 page.close() 异常跳过 context.close()
+                self._close_browser_resources(page, context)
         except Exception as e:
             logger.error(f"CloakBrowser初始化失败: {str(e)}")
 

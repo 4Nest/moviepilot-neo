@@ -1,7 +1,8 @@
 import json
+import re
 from pathlib import Path
 from typing import List, Optional, Dict, Tuple, Generator, Any, Union
-from urllib.parse import quote_plus
+from urllib.parse import parse_qsl, quote, quote_plus, urlencode, urlsplit, urlunsplit
 
 from plexapi.exceptions import NotFound
 from plexapi.myplex import MyPlexAccount
@@ -13,6 +14,7 @@ from app.core.cache import cached
 from app.log import logger
 from app.schemas import MediaType
 from app.utils.http import RequestUtils
+from app.utils.security import SecurityUtils
 from app.utils.url import UrlUtils
 from app.schemas import MediaServerItem
 
@@ -20,21 +22,95 @@ from app.schemas import MediaServerItem
 class Plex:
     """Plex 媒体服务器客户端。"""
 
+    _host: Optional[str] = None
+    _playhost: Optional[str] = None
+    _token: Optional[str] = None
     _plex = None
     _session = None
+    _libraries: List[Any] = []
     _sync_libraries: List[str] = []
+
+    _PLEX_SINGLE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+    _PLEX_METADATA_PATH_RE = re.compile(
+        r"^/?library/metadata/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?$"
+    )
+    _SENSITIVE_QUERY_KEYS = frozenset({
+        "x-plex-token",
+        "api_key",
+        "apikey",
+        "accesstoken",
+        "access_token",
+        "token",
+    })
+
+    @classmethod
+    def _strip_token_from_url(cls, url: Optional[str]) -> Optional[str]:
+        """剥离 Plex URL 查询参数与哈希路由中的 X-Plex-Token 等管理凭据。"""
+        if not url or not isinstance(url, str):
+            return url
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            return url
+        clean_query = parts.query
+        if parts.query:
+            filtered = [
+                (k, v)
+                for k, v in parse_qsl(parts.query, keep_blank_values=True)
+                if k.lower() not in cls._SENSITIVE_QUERY_KEYS
+            ]
+            clean_query = urlencode(filtered, doseq=True)
+        clean_fragment = parts.fragment
+        if parts.fragment and "?" in parts.fragment:
+            frag_prefix, frag_query = parts.fragment.split("?", 1)
+            filtered_frag = [
+                (k, v)
+                for k, v in parse_qsl(frag_query, keep_blank_values=True)
+                if k.lower() not in cls._SENSITIVE_QUERY_KEYS
+            ]
+            rebuilt = urlencode(filtered_frag, doseq=True)
+            clean_fragment = f"{frag_prefix}?{rebuilt}" if rebuilt else frag_prefix
+        if clean_query == parts.query and clean_fragment == parts.fragment:
+            return url
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, clean_query, clean_fragment))
+
+    @classmethod
+    def _sanitize_plex_item_id(cls, item_id: Any) -> Optional[Union[int, str]]:
+        """校验 Plex 条目 ID 或 metadata key，拦截路径穿越及任意端点 GET 请求。"""
+        if item_id is None or isinstance(item_id, bool):
+            return None
+        if isinstance(item_id, int):
+            return item_id if item_id > 0 else None
+        raw = str(item_id).strip()
+        if not raw:
+            return None
+        if raw.isdigit():
+            return int(raw)
+        if any(ch in raw for ch in ("?", "#", "\\", "%", "\r", "\n", "\x00")) or "://" in raw:
+            return None
+        segments = [seg for seg in raw.split("/") if seg]
+        if any(seg in (".", "..") for seg in segments):
+            return None
+        if cls._PLEX_SINGLE_ID_RE.fullmatch(raw):
+            return f"/library/metadata/{raw}"
+        if cls._PLEX_METADATA_PATH_RE.fullmatch(raw):
+            return raw if raw.startswith("/") else f"/{raw}"
+        return None
 
     def __init__(self, host: Optional[str] = None, token: Optional[str] = None, play_host: Optional[str] = None,
                  sync_libraries: list = None, **kwargs):
+        self._host = None
+        self._playhost = None
+        self._token = None
+        self._plex = None
+        self._session = None
+        self._libraries = []
+        self._sync_libraries = sync_libraries or []
         if not host or not token:
             logger.error("Plex服务器配置不完整！")
             return
-        self._host = host
-        if self._host:
-            self._host = UrlUtils.standardize_base_url(self._host)
-        self._playhost = play_host
-        if self._playhost:
-            self._playhost = UrlUtils.standardize_base_url(self._playhost)
+        self._host = UrlUtils.standardize_base_url(host)
+        self._playhost = UrlUtils.standardize_base_url(play_host) if play_host else None
         self._token = token
         if self._host and self._token:
             try:
@@ -44,7 +120,6 @@ class Plex:
                 self._plex = None
                 logger.error(f"Plex服务器连接失败：{str(e)}")
             self._session = self.__adapt_plex_session()
-        self._sync_libraries = sync_libraries or []
 
     def is_inactive(self) -> bool:
         """
@@ -121,8 +196,10 @@ class Plex:
             if len(items) < total_size:
                 break
             container_start += total_size
-        return [f"{self._host.rstrip('/') + url}?X-Plex-Token={self._token}" for url in
-                list(poster_urls.keys())[:total_size]]
+        return [
+            f"{self._host.rstrip('/')}{url}"
+            for url in list(poster_urls.keys())[:total_size]
+        ]
 
     def get_librarys(self, hidden: Optional[bool] = False) -> Optional[List[schemas.MediaServerLibrary]]:
         """
@@ -157,7 +234,7 @@ class Plex:
                     item_count=self.get_items_count(library.key),
                     image_list=image_list,
                     link=f"{self._playhost or self._host}web/index.html#!/media/{self._plex.machineIdentifier}"
-                         f"/com.plexapp.plugins.library?source={library.key}&X-Plex-Token={self._token}",
+                         f"/com.plexapp.plugins.library?source={library.key}",
                     server_type='plex'
                 )
             )
@@ -203,46 +280,92 @@ class Plex:
         """
         if not self._plex:
             return None
+        if not title and not original_title:
+            return []
         ret_movies = []
-        if year:
-            movies = self._plex.library.search(title=title,
-                                               year=year,
-                                               libtype="movie")
-            # 根据原标题再查一遍
-            if original_title and str(original_title) != str(title):
-                movies.extend(self._plex.library.search(title=original_title,
-                                                        year=year,
-                                                        libtype="movie"))
-        else:
-            movies = self._plex.library.search(title=title,
-                                               libtype="movie")
-            if original_title and str(original_title) != str(title):
-                movies.extend(self._plex.library.search(title=original_title,
-                                                        libtype="movie"))
-        for item in set(movies):
-            ids = self.__get_ids(item.guids)
-            if tmdb_id and ids['tmdb_id']:
-                if str(ids['tmdb_id']) != str(tmdb_id):
-                    continue
-            path = None
-            if item.locations:
-                path = item.locations[0]
-            ret_movies.append(
-                schemas.MediaServerItem(
-                    server="plex",
-                    library=item.librarySectionID,
-                    item_id=item.key,
-                    item_type=item.type,
-                    title=item.title,
-                    original_title=item.originalTitle,
-                    year=item.year,
-                    tmdbid=ids['tmdb_id'],
-                    imdbid=ids['imdb_id'],
-                    tvdbid=ids['tvdb_id'],
-                    path=path,
+        try:
+            if year:
+                movies = self._plex.library.search(title=title,
+                                                   year=year,
+                                                   libtype="movie") if title else []
+                # 根据原标题再查一遍
+                if original_title and str(original_title) != str(title):
+                    movies.extend(self._plex.library.search(title=original_title,
+                                                            year=year,
+                                                            libtype="movie"))
+            else:
+                movies = self._plex.library.search(title=title,
+                                                   libtype="movie") if title else []
+                if original_title and str(original_title) != str(title):
+                    movies.extend(self._plex.library.search(title=original_title,
+                                                            libtype="movie"))
+            for item in set(movies):
+                ids = self.__get_ids(item.guids)
+                if tmdb_id and ids['tmdb_id']:
+                    if str(ids['tmdb_id']) != str(tmdb_id):
+                        continue
+                path = None
+                if item.locations:
+                    path = item.locations[0]
+                ret_movies.append(
+                    schemas.MediaServerItem(
+                        server="plex",
+                        library=item.librarySectionID,
+                        item_id=item.key,
+                        item_type=item.type,
+                        title=item.title,
+                        original_title=item.originalTitle,
+                        year=item.year,
+                        tmdbid=ids['tmdb_id'],
+                        imdbid=ids['imdb_id'],
+                        tvdbid=ids['tvdb_id'],
+                        path=path,
+                    )
                 )
-            )
-        return ret_movies
+            return ret_movies
+        except Exception as e:
+            logger.error(f"连接Plex查询电影出错：{str(e)}")
+            return None
+
+    def _select_matching_show(
+        self,
+        candidates: List[Any],
+        title: Optional[str],
+        original_title: Optional[str],
+        tmdb_id: Optional[int],
+    ) -> Any:
+        """遍历全部 Plex 剧集候选，优先按归一化 TMDB ID 匹配，其次按标题匹配。"""
+        if not candidates:
+            return None
+        fallback_exact_title = None
+        fallback_any = None
+        expected_titles = {t for t in (title, original_title) if t}
+        for candidate in candidates:
+            if not candidate:
+                continue
+            guids = getattr(candidate, "guids", None) or []
+            video_tmdbid = self.__get_ids(guids).get("tmdb_id")
+            if tmdb_id:
+                if video_tmdbid is not None:
+                    if str(video_tmdbid) == str(tmdb_id):
+                        return candidate
+                    continue
+                if fallback_any is None:
+                    fallback_any = candidate
+                cand_titles = {
+                    t for t in (getattr(candidate, "title", None), getattr(candidate, "originalTitle", None)) if t
+                }
+                if expected_titles and cand_titles.intersection(expected_titles) and fallback_exact_title is None:
+                    fallback_exact_title = candidate
+            else:
+                if fallback_any is None:
+                    fallback_any = candidate
+                cand_titles = {
+                    t for t in (getattr(candidate, "title", None), getattr(candidate, "originalTitle", None)) if t
+                }
+                if expected_titles and cand_titles.intersection(expected_titles):
+                    return candidate
+        return fallback_exact_title or fallback_any
 
     def get_tv_episodes(self,
                         item_id: Optional[str] = None,
@@ -264,37 +387,60 @@ class Plex:
         if not self._plex:
             return None, None
         try:
+            video = None
+            need_search = False
             if item_id:
                 try:
-                    videos = self.__fetch_item(item_id)
+                    fetched = self.__fetch_item(item_id)
                 except NotFound:
                     # Plex删除并重新入库后metadata id会变化，缓存的旧item_id失效时回退到搜索路径。
                     logger.warning(f"Plex缓存的电视剧媒体ID {item_id} 已失效，尝试按标题重新搜索：{title}")
-                    videos = self.__search_show(title=title,
-                                                original_title=original_title,
-                                                year=year)
+                    fetched = None
+                    need_search = True
+                if fetched is not None:
+                    fetched_tmdbid = self.__get_ids(getattr(fetched, "guids", None) or []).get("tmdb_id")
+                    if tmdb_id and fetched_tmdbid is not None and str(fetched_tmdbid) != str(tmdb_id):
+                        if title or original_title:
+                            need_search = True
+                        else:
+                            return None, {}
+                    else:
+                        video = fetched
             else:
-                videos = self.__search_show(title=title,
-                                            original_title=original_title,
-                                            year=year)
+                need_search = True
 
-            if not videos:
-                return None, {}
-            if isinstance(videos, list):
-                videos = videos[0]
-            video_tmdbid = self.__get_ids(videos.guids).get('tmdb_id')
-            if tmdb_id and video_tmdbid:
-                if str(video_tmdbid) != str(tmdb_id):
+            if need_search:
+                if not title and not original_title:
                     return None, {}
-            episodes = videos.episodes()
-            season_episodes = {}
+                kwargs = {"year": year} if year else {}
+                candidates: List[Any] = []
+                if title:
+                    candidates = list(self._plex.library.search(title=title, libtype="show", **kwargs) or [])
+                    video = self._select_matching_show(candidates, title, original_title, tmdb_id)
+                if not video and original_title and str(original_title) != str(title):
+                    orig_candidates = list(
+                        self._plex.library.search(title=original_title, libtype="show", **kwargs) or []
+                    )
+                    video = self._select_matching_show(orig_candidates, title, original_title, tmdb_id)
+
+            if not video:
+                return None, {}
+            episodes = video.episodes()
+            season_episodes: Dict[int, list] = {}
             for episode in episodes:
-                if season is not None and episode.seasonNumber != int(season):
+                season_num = getattr(episode, "seasonNumber", None)
+                ep_index = getattr(episode, "index", None)
+                if season_num is None or ep_index is None:
                     continue
-                if episode.seasonNumber not in season_episodes:
-                    season_episodes[episode.seasonNumber] = []
-                season_episodes[episode.seasonNumber].append(episode.index)
-            return videos.key, season_episodes
+                try:
+                    season_int = int(season_num)
+                    ep_int = int(ep_index)
+                except (TypeError, ValueError):
+                    continue
+                if season is not None and season_int != int(season):
+                    continue
+                season_episodes.setdefault(season_int, []).append(ep_int)
+            return video.key, season_episodes
         except Exception as e:
             logger.error(f"连接Plex查询剧集出错：{str(e)}")
             return None, None
@@ -364,9 +510,12 @@ class Plex:
         """
         if not self._plex or depth > 2 or not item_id:
             return None
+        safe_id = self._sanitize_plex_item_id(item_id)
+        if safe_id is None:
+            return None
         try:
             image_url = None
-            ekey = item_id
+            ekey = safe_id
             item = self._plex.fetchItem(ekey=ekey)
             if not item:
                 return None
@@ -435,7 +584,6 @@ class Plex:
         if not image_host:
             return None
 
-        query = {"X-Plex-Token": self._token}
         item_type = getattr(item, "TYPE", None)
 
         if image_type == "Poster":
@@ -448,7 +596,7 @@ class Plex:
 
         if not image_path:
             return None
-        return UrlUtils.combine_url(host=image_host, path=image_path, query=query)
+        return UrlUtils.combine_url(host=image_host, path=image_path)
 
     def refresh_root_library(self) -> bool:
         """
@@ -456,13 +604,18 @@ class Plex:
         """
         if not self._plex:
             return False
-        return self._plex.library.update()
+        try:
+            self._plex.library.update()
+            return True
+        except Exception as err:
+            logger.error(f"刷新Plex媒体库失败：{err}")
+            return False
 
-    def refresh_library_by_items(self, items: List[schemas.RefreshMediaItem]) -> Optional[bool]:
+    def refresh_library_by_items(self, items: List[schemas.RefreshMediaItem]) -> bool:
         """
         按路径刷新媒体库 item: target_path
         """
-        if not self._plex:
+        if not self._plex or not items:
             return False
         result_dict = {}
         for item in items:
@@ -473,15 +626,21 @@ class Plex:
                 result_dict[path.as_posix()] = lib_key
             else:
                 result_dict[""] = lib_key
-        if "" in result_dict:
-            # 如果有匹配失败的,刷新整个库
-            self._plex.library.update()
-        else:
-            # 否则一个一个刷新
-            for path, lib_key in result_dict.items():
-                logger.info(f"刷新媒体库：{lib_key} - {path}")
-                self._plex.query(f'/library/sections/{lib_key}/refresh?path={quote_plus(Path(path).parent.as_posix())}')
-        return None
+        try:
+            if "" in result_dict:
+                # 如果有匹配失败的,刷新整个库
+                self._plex.library.update()
+            else:
+                # 否则一个一个刷新
+                for path, lib_key in result_dict.items():
+                    logger.info(f"刷新媒体库：{lib_key} - {path}")
+                    self._plex.query(
+                        f'/library/sections/{lib_key}/refresh?path={quote_plus(Path(path).parent.as_posix())}'
+                    )
+            return True
+        except Exception as err:
+            logger.error(f"按条目刷新Plex媒体库失败：{err}")
+            return False
 
     @staticmethod
     def __find_librarie(path: Path, libraries: List[Any]) -> Tuple[str, Optional[Path]]:
@@ -558,12 +717,13 @@ class Plex:
 
     def __fetch_item(self, item_id: Union[int, str]):
         """
-        根据给定的item_id获取媒体项
-        :param item_id: 媒体项的ID，可以是整数或字符串，如果是字符串且表示为数字，将会被转换为整数
+        根据给定的item_id获取媒体项，校验格式防止通过非法路径触发任意 Plex 端点请求。
+        :param item_id: 媒体项的ID（整数或 /library/metadata/... 路径）
         """
-        if isinstance(item_id, str) and item_id.isdigit():
-            item_id = int(item_id)
-        return self._plex.fetchItem(item_id)
+        safe_id = self._sanitize_plex_item_id(item_id)
+        if safe_id is None:
+            raise ValueError(f"非法的 Plex item_id：{item_id}")
+        return self._plex.fetchItem(safe_id)
 
     def __build_media_server_item(self, item) -> Optional[schemas.MediaServerItem]:
         """
@@ -765,56 +925,64 @@ class Plex:
           }
         }
         """
-        if not form:
+        if not form or not hasattr(form, "get"):
             return None
         payload = form.get("payload")
         if not payload:
             return None
         try:
-            message = json.loads(payload)
+            message = json.loads(payload) if isinstance(payload, (str, bytes, bytearray)) else payload
         except Exception as e:
             logger.debug(f"解析plex webhook出错：{str(e)}")
             return None
+        if not isinstance(message, dict):
+            return None
         eventType = message.get('event')
-        if not eventType:
+        if not eventType or not isinstance(eventType, str):
             return None
         logger.debug(f"接收到plex webhook：{message}")
         eventItem = schemas.WebhookEventInfo(event=eventType, channel="plex")
-        if message.get('Metadata'):
-            if message.get('Metadata', {}).get('type') == 'episode':
+        metadata = message.get('Metadata')
+        if isinstance(metadata, dict) and metadata:
+            raw_summary = metadata.get('summary')
+            summary_text = str(raw_summary) if raw_summary is not None else None
+            if summary_text is not None and len(summary_text) > 100:
+                formatted_overview = summary_text[:100] + "..."
+            else:
+                formatted_overview = summary_text
+            if metadata.get('type') == 'episode':
                 eventItem.item_type = "TV"
                 eventItem.item_name = "%s %s%s %s" % (
-                    message.get('Metadata', {}).get('grandparentTitle'),
-                    "S" + str(message.get('Metadata', {}).get('parentIndex')),
-                    "E" + str(message.get('Metadata', {}).get('index')),
-                    message.get('Metadata', {}).get('title'))
-                eventItem.item_id = message.get('Metadata', {}).get('key')
-                eventItem.season_id = message.get('Metadata', {}).get('parentIndex')
-                eventItem.episode_id = message.get('Metadata', {}).get('index')
-
-                if (message.get('Metadata', {}).get('summary')
-                        and len(message.get('Metadata', {}).get('summary')) > 100):
-                    eventItem.overview = str(message.get('Metadata', {}).get('summary'))[:100] + "..."
-                else:
-                    eventItem.overview = message.get('Metadata', {}).get('summary')
+                    metadata.get('grandparentTitle'),
+                    "S" + str(metadata.get('parentIndex')),
+                    "E" + str(metadata.get('index')),
+                    metadata.get('title'))
+                eventItem.item_id = metadata.get('key')
+                eventItem.season_id = (
+                    str(metadata.get('parentIndex'))
+                    if metadata.get('parentIndex') is not None else None
+                )
+                eventItem.episode_id = (
+                    str(metadata.get('index'))
+                    if metadata.get('index') is not None else None
+                )
+                eventItem.overview = formatted_overview
             else:
-                eventItem.item_type = "MOV" if message.get('Metadata',
-                                                           {}).get('type') == 'movie' else "SHOW"
+                eventItem.item_type = "MOV" if metadata.get('type') == 'movie' else "SHOW"
                 eventItem.item_name = "%s %s" % (
-                    message.get('Metadata', {}).get('title'),
-                    "(" + str(message.get('Metadata', {}).get('year')) + ")")
-                eventItem.item_id = message.get('Metadata', {}).get('key')
-                if len(message.get('Metadata', {}).get('summary')) > 100:
-                    eventItem.overview = str(message.get('Metadata', {}).get('summary'))[:100] + "..."
-                else:
-                    eventItem.overview = message.get('Metadata', {}).get('summary')
-        if message.get('Player'):
-            eventItem.ip = message.get('Player').get('publicAddress')
-            eventItem.client = message.get('Player').get('title')
+                    metadata.get('title'),
+                    "(" + str(metadata.get('year')) + ")")
+                eventItem.item_id = metadata.get('key')
+                eventItem.overview = formatted_overview
+        player = message.get('Player')
+        if isinstance(player, dict):
+            eventItem.ip = player.get('publicAddress')
+            eventItem.client = player.get('title')
             # 这里给个空,防止拼消息的时候出现None
             eventItem.device_name = ' '
-        if message.get('Account'):
-            eventItem.user_name = message.get("Account").get('title')
+        account = message.get('Account')
+        if isinstance(account, dict):
+            eventItem.user_name = account.get('title')
 
         # 获取消息图片
         if eventItem.item_id:
@@ -834,10 +1002,16 @@ class Plex:
 
     def get_play_url(self, item_id: str) -> str:
         """
-        拼装媒体播放链接
+        拼装媒体播放链接（不携带静态管理员 X-Plex-Token）。
         :param item_id: 媒体的的ID
         """
-        return f'{self._playhost or self._host}web/index.html#!/server/{self._plex.machineIdentifier}/details?key={item_id}&X-Plex-Token={self._token}'
+        if not self._plex:
+            return ""
+        safe_id = self._sanitize_plex_item_id(item_id)
+        if safe_id is None:
+            return ""
+        encoded_key = quote(str(safe_id), safe="/")
+        return f'{self._playhost or self._host}web/index.html#!/server/{self._plex.machineIdentifier}/details?key={encoded_key}'
 
     def get_resume(self, num: Optional[int] = 12) -> Optional[List[schemas.MediaServerPlayItem]]:
         """
@@ -845,6 +1019,9 @@ class Plex:
         """
         if not self._plex:
             return None
+        limit_num = 12 if num is None else int(num)
+        if limit_num <= 0:
+            return []
         # 媒体库白名单
         libraries = self.get_librarys(hidden=True)
         if libraries is None:
@@ -853,8 +1030,8 @@ class Plex:
         params = {"contentDirectoryID": allow_library}
         items = self._plex.fetchItems("/hubs/continueWatching/items",
                                       container_start=0,
-                                      container_size=num,
-                                      maxresults=num,
+                                      container_size=limit_num,
+                                      maxresults=limit_num,
                                       params=params)
         ret_resume = []
         for item in items:
@@ -866,7 +1043,7 @@ class Plex:
                 title = item.grandparentTitle
                 subtitle = f"S{item.parentIndex}:E{item.index} - {item.title}"
             link = self.get_play_url(item.key)
-            image = item.artUrl
+            image = self._strip_token_from_url(getattr(item, "artUrl", None))
             ret_resume.append(schemas.MediaServerPlayItem(
                 id=item.key,
                 title=title,
@@ -877,7 +1054,7 @@ class Plex:
                 percent=item.viewOffset / item.duration * 100 if item.viewOffset and item.duration else 0,
                 server_type='plex'
             ))
-        return ret_resume[:num]
+        return ret_resume[:limit_num]
 
     def get_latest(self, num: Optional[int] = 20) -> Optional[List[schemas.MediaServerPlayItem]]:
         """
@@ -885,6 +1062,9 @@ class Plex:
         """
         if not self._plex:
             return None
+        limit_num = 20 if num is None else int(num)
+        if limit_num <= 0:
+            return []
         # 请求参数（除黑名单）
         libraries = self.get_librarys(hidden=True)
         if libraries is None:
@@ -892,53 +1072,62 @@ class Plex:
         allow_library = ",".join(map(str, (lib.id for lib in libraries)))
         params = {
             "contentDirectoryID": allow_library,
-            "count": num,
+            "count": limit_num,
             "excludeContinueWatching": 1
         }
         ret_resume = []
-        sub_result = []
+        seen_keys = set()
         offset = 0
-        while True:
-            if len(ret_resume) >= num:
-                break
+        while len(ret_resume) < limit_num:
             # 获取所有资料库
             hubs = self._plex.fetchItems(
                 '/hubs/promoted',
                 container_start=offset,
-                container_size=num,
-                maxresults=num,
+                container_size=limit_num,
+                maxresults=limit_num,
                 params=params
             )
-            if len(hubs) == 0:
+            if not hubs:
                 break
 
-            # 合并排序
+            # 仅合并当前分页批次的条目，避免跨页重复产出
+            sub_result = []
             for hub in hubs:
                 for item in hub.items():
                     sub_result.append(item)
-            sub_result.sort(key=lambda x: x.addedAt, reverse=True)
+            if not sub_result:
+                break
+            sub_result.sort(
+                key=lambda x: (getattr(x, "addedAt", None) is not None, getattr(x, "addedAt", None)),
+                reverse=True,
+            )
 
+            added_in_page = 0
             for item in sub_result:
-                if len(ret_resume) >= num:
+                if len(ret_resume) >= limit_num:
                     break
+                item_key = getattr(item, "key", None)
+                if item_key in seen_keys:
+                    continue
+                seen_keys.add(item_key)
                 item_type, title, image = "", "", ""
                 if item.TYPE == "movie":
                     item_type = MediaType.MOVIE.value
                     title = item.title
-                    image = item.posterUrl
+                    image = self._strip_token_from_url(getattr(item, "posterUrl", None)) or ""
                 elif item.TYPE == "season":
                     item_type = MediaType.TV.value
                     title = "%s 第%s季" % (item.parentTitle, item.index)
-                    image = item.posterUrl
+                    image = self._strip_token_from_url(getattr(item, "posterUrl", None)) or ""
                 elif item.TYPE == "episode":
                     item_type = MediaType.TV.value
                     title = "%s 第%s季 第%s集" % (item.grandparentTitle, item.parentIndex, item.index)
                     thumb = (item.parentThumb or item.grandparentThumb or '').lstrip('/')
-                    image = (self._host + thumb + f"?X-Plex-Token={self._token}")
+                    image = (self._host + thumb) if thumb and self._host else ""
                 elif item.TYPE == "show":
                     item_type = MediaType.TV.value
                     title = "%s 共%s季" % (item.title, item.seasonCount)
-                    image = item.posterUrl
+                    image = self._strip_token_from_url(getattr(item, "posterUrl", None)) or ""
                 link = self.get_play_url(item.key)
                 ret_resume.append(schemas.MediaServerPlayItem(
                     id=item.key,
@@ -949,8 +1138,11 @@ class Plex:
                     link=link,
                     server_type='plex'
                 ))
-            offset += num
-        return ret_resume[:num]
+                added_in_page += 1
+            if added_in_page == 0:
+                break
+            offset += limit_num
+        return ret_resume[:limit_num]
 
     def get_data(self, endpoint: str, **kwargs) -> Optional[Response]:
         """
@@ -1017,6 +1209,22 @@ class Plex:
         session = Session()
         session.headers = headers
         return session
+
+    def get_image_headers(self, image_url: Optional[str]) -> Optional[Dict[str, str]]:
+        """
+        仅在目标图片 URL 与当前 Plex 服务端 host/play_host 严格同源时返回服务端鉴权头，
+        确保发往前端的图片 URL 零凭据且绝不向跨源地址泄露 X-Plex-Token。
+        """
+        if not image_url or not self._token:
+            return None
+        candidate_hosts = []
+        if self._host:
+            candidate_hosts.append(self._host)
+        if self._playhost and "app.plex.tv" not in self._playhost.lower():
+            candidate_hosts.append(self._playhost)
+        if any(SecurityUtils.is_same_origin(image_url, host) for host in candidate_hosts):
+            return {"X-Plex-Token": self._token}
+        return None
 
     def close(self):
         if self._session:

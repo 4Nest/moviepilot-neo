@@ -4,8 +4,11 @@ import concurrent
 import concurrent.futures
 import importlib.util
 import inspect
+import json
+import keyword
 import os
 import posixpath
+import re
 import shutil
 import sys
 import threading
@@ -154,14 +157,26 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         for plugin_id, plugin in plugins.items():
             eventmanager.disable_event_handler(type(plugin))
             self.__stop_plugin(plugin)
+            eventmanager.remove_event_listeners_by_class(
+                type(plugin), module_prefix=f"app.plugins.{plugin_id.lower()}"
+            )
         # 清空对象
         if pid:
-            # 清空指定插件
-            self._plugins.pop(pid, None)
+            plugin_cls = self._plugins.pop(pid, None)
             self._running_plugins.pop(pid, None)
+            # 即使插件此前导入后实例化失败，也清理该插件模块遗留的事件监听器
+            eventmanager.remove_event_listeners_by_class(
+                plugin_cls or pid, module_prefix=f"app.plugins.{pid.lower()}"
+            )
             # 清除插件模块缓存，包括所有子模块
             self._clear_plugin_modules(pid)
         else:
+            # 停止全部插件时同步清理全部插件子模块的残留事件监听器
+            for plugin_id, plugin_cls in list(self._plugins.items()):
+                eventmanager.remove_event_listeners_by_class(
+                    plugin_cls, module_prefix=f"app.plugins.{plugin_id.lower()}"
+                )
+            eventmanager.remove_event_listeners_by_class(module_prefix="app.plugins")
             # 清空
             self._plugins = {}
             self._running_plugins = {}
@@ -635,17 +650,18 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         :param plugin_id: 插件ID
         """
 
-        # 构建插件模块前缀
-        if plugin_id:
-            plugin_module_prefix = f"app.plugins.{plugin_id.lower()}"
-        else:
-            plugin_module_prefix = "app.plugins"
-
         # 收集需要删除的模块名（创建模块名列表的副本以避免迭代时修改字典）
         modules_to_remove = []
-        for module_name in list(sys.modules.keys()):
-            if module_name == plugin_module_prefix or module_name.startswith(plugin_module_prefix + "."):
-                modules_to_remove.append(module_name)
+        if plugin_id:
+            plugin_module_prefix = f"app.plugins.{plugin_id.lower()}"
+            for module_name in list(sys.modules.keys()):
+                if module_name == plugin_module_prefix or module_name.startswith(plugin_module_prefix + "."):
+                    modules_to_remove.append(module_name)
+        else:
+            # 清理全部插件时仅删除 app.plugins.* 子模块，保留根包 app.plugins 避免 _PluginBase 身份分裂
+            for module_name in list(sys.modules.keys()):
+                if module_name.startswith("app.plugins."):
+                    modules_to_remove.append(module_name)
 
         # 删除模块
         for module_name in modules_to_remove:
@@ -1788,28 +1804,44 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
             # 验证参数
             if not plugin_id or not suffix:
                 return False, "插件ID和分身后缀不能为空"
+            if not re.fullmatch(r"[a-zA-Z0-9_]+", suffix):
+                return False, "分身后缀仅允许字母、数字和下划线"
 
             # 检查原插件是否存在
             if plugin_id not in self._plugins:
                 return False, f"原插件 {plugin_id} 不存在"
 
             # 生成分身插件ID
-            clone_id = f"{plugin_id}{suffix.lower()}"
+            normalized_suffix = suffix.lower()
+            clone_id = f"{plugin_id}{normalized_suffix}"
+            if not clone_id.isidentifier() or keyword.iskeyword(clone_id):
+                return False, f"分身插件标识 {clone_id} 不是合法的 Python 标识符"
 
             # 检查分身插件是否已存在
             if self.is_plugin_exists(clone_id):
                 return False, f"分身插件 {clone_id} 已存在"
 
-            # 获取原插件目录
-            original_plugin_dir = Path(settings.ROOT_PATH) / "app" / "plugins" / plugin_id.lower()
-            if not original_plugin_dir.exists():
+            plugins_root = (Path(settings.ROOT_PATH) / "app" / "plugins").resolve()
+            # 获取原插件目录并校验目录边界
+            original_plugin_dir = (plugins_root / plugin_id.lower()).resolve()
+            if (
+                not original_plugin_dir.is_relative_to(plugins_root)
+                or original_plugin_dir == plugins_root
+                or not original_plugin_dir.exists()
+            ):
                 return False, f"原插件目录 {original_plugin_dir} 不存在"
 
-            # 创建分身插件目录
-            clone_plugin_dir = Path(settings.ROOT_PATH) / "app" / "plugins" / clone_id.lower()
+            # 创建分身插件目录并校验目录边界
+            clone_plugin_dir = (plugins_root / clone_id.lower()).resolve()
+            if (
+                not clone_plugin_dir.is_relative_to(plugins_root)
+                or clone_plugin_dir == plugins_root
+            ):
+                return False, f"分身插件目录越界：{clone_id}"
+            if clone_plugin_dir.exists():
+                return False, f"分身插件目录 {clone_id} 已存在"
 
             # 复制插件目录
-            import shutil
             shutil.copytree(original_plugin_dir, clone_plugin_dir)
             logger.info(f"已复制插件目录：{original_plugin_dir} -> {clone_plugin_dir}")
 
@@ -1817,7 +1849,7 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
             success, msg = self._modify_plugin_files(
                 plugin_dir=clone_plugin_dir,
                 original_id=plugin_id,
-                suffix=suffix.lower(),
+                suffix=normalized_suffix,
                 name=name,
                 description=description,
                 version=version,
@@ -1938,55 +1970,47 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
             with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
                 content = f.read()
 
-            # 替换类名
-            content = content.replace(f"class {original_class_name}", f"class {clone_class_name}")
+            # 精确替换类定义名称
+            content = re.sub(
+                rf"\bclass\s+{re.escape(original_class_name)}\b",
+                lambda _match: f"class {clone_class_name}",
+                content,
+                count=1,
+            )
 
-            # 替换插件名称和描述
-            import re
+            str_literal_pattern = r'(?:"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\')'
+
+            def _replace_attr(source: str, attr_name: str, new_value: str) -> str:
+                serialized = json.dumps(new_value, ensure_ascii=False)
+                return re.sub(
+                    rf"({re.escape(attr_name)}\s*=\s*){str_literal_pattern}",
+                    lambda match: f"{match.group(1)}{serialized}",
+                    source,
+                )
 
             # 替换 plugin_name
             if name:
-                content = re.sub(
-                    r'plugin_name\s*=\s*["\'][^"\']*["\']',
-                    f'plugin_name = "{name}"',
-                    content
-                )
+                content = _replace_attr(content, "plugin_name", name)
 
             # 替换 plugin_desc
             if description:
-                content = re.sub(
-                    r'plugin_desc\s*=\s*["\'][^"\']*["\']',
-                    f'plugin_desc = "{description}"',
-                    content
-                )
+                content = _replace_attr(content, "plugin_desc", description)
 
             # 替换 plugin_config_prefix（如果存在）
-            content = re.sub(
-                r'plugin_config_prefix\s*=\s*["\'][^"\']*["\']',
-                f'plugin_config_prefix = "{clone_class_name.lower()}_"',
-                content
-            )
+            content = _replace_attr(content, "plugin_config_prefix", f"{clone_class_name.lower()}_")
 
             # 替换 plugin_version（如果提供了自定义版本）
             if version:
-                content = re.sub(
-                    r'plugin_version\s*=\s*["\'][^"\']*["\']',
-                    f'plugin_version = "{version}"',
-                    content
-                )
+                content = _replace_attr(content, "plugin_version", version)
 
             # 替换 plugin_icon（如果提供了自定义图标）
             if icon and icon.strip():
                 old_content = content
-                content = re.sub(
-                    r'plugin_icon\s*=\s*["\'][^"\']*["\']',
-                    f'plugin_icon = "{icon}"',
-                    content
-                )
+                content = _replace_attr(content, "plugin_icon", icon.strip())
                 if old_content != content:
                     logger.info(f"已替换插件图标为: {icon}")
                 else:
-                    logger.warning(f"插件图标替换失败，未找到匹配的图标设置")
+                    logger.warning("插件图标替换失败，未找到匹配的图标设置")
             else:
                 logger.info("未提供自定义图标，保持原插件图标")
 
@@ -1995,6 +2019,13 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
                 init_index = content.index("def init_plugin(self")
                 # 在 def init_plugin(self 前添加 is_clone = True
                 content = content[:init_index] + "is_clone = True\n\n    " + content[init_index:]
+
+            # 写盘前执行 AST 语法校验，阻断非法源码写入
+            try:
+                ast.parse(content)
+            except SyntaxError as syntax_err:
+                logger.error(f"修改后的插件Python文件存在语法错误：{syntax_err}")
+                return False, f"生成的插件代码语法无效：{syntax_err}"
 
             with open(file_path, 'w', encoding='utf-8') as f:
                 f.write(content)

@@ -1,4 +1,5 @@
 import hashlib
+import threading
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -9,13 +10,16 @@ from app import schemas
 from app.db.systemconfig_oper import SystemConfigOper
 from app.log import logger
 from app.modules.ugreen.api import Api
+from app.modules.ugreen.crypto import UgreenCrypto
 from app.schemas import MediaType
 from app.schemas.types import SystemConfigKey
+from app.utils.security import SecurityUtils
 from app.utils.url import UrlUtils
 
 
 class Ugreen:
     LIBRARY_PATH_PAGE_LIMIT = 200
+    LIBRARY_VIDEO_PAGE_LIMIT = 200
 
     _username: Optional[str] = None
     _password: Optional[str] = None
@@ -25,12 +29,20 @@ class Ugreen:
     _playhost: Optional[str] = None
 
     _libraries: dict[str, dict] = {}
-    _library_paths: dict[str, str] = {}
+    _library_paths: dict[str, Union[str, list[str]]] = {}
     _sync_libraries: List[str] = []
     _scan_type: int = 2
     _verify_ssl: bool = True
 
     _api: Optional[Api] = None
+
+    def _get_lock(self) -> threading.RLock:
+        """延迟初始化可重入锁，兼容 __new__ 绕过 __init__ 的测试实例。"""
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._lock = lock
+        return lock
 
     def __init__(
         self,
@@ -156,21 +168,33 @@ class Ugreen:
             return False
 
         api = Api(host=self._host, verify_ssl=self._verify_ssl)
-        if not api.import_session_state(cached):
+        try:
+            if not api.import_session_state(cached):
+                api.close()
+                self.__remove_persisted_session()
+                return False
+
+            userinfo = api.current_user()
+            if not userinfo:
+                # 会话失效，清理缓存并走正常登录
+                api.close()
+                self.__remove_persisted_session()
+                logger.info(f"绿联影视 {self._username} 持久化会话已失效，准备重新登录")
+                return False
+        except Exception as err:
+            logger.warning(f"绿联影视 {self._username} 恢复持久化会话异常：{err}，将清理缓存重登")
             api.close()
             self.__remove_persisted_session()
             return False
 
-        userinfo = api.current_user()
-        if not userinfo:
-            # 会话失效，清理缓存并走正常登录
-            api.close()
-            self.__remove_persisted_session()
-            logger.info(f"绿联影视 {self._username} 持久化会话已失效，准备重新登录")
-            return False
-
+        old_api = self._api
         self._api = api
         self._userinfo = userinfo
+        if old_api and old_api is not api:
+            try:
+                old_api.close()
+            except Exception:
+                pass
         logger.debug(f"{self._username} 已复用绿联影视持久化会话")
         return True
 
@@ -178,42 +202,66 @@ class Ugreen:
         if not self.is_configured():
             return False
 
-        self._libraries = {}
-        self._library_paths = {}
+        with self._get_lock():
+            self._libraries = {}
+            self._library_paths = {}
 
-        # 关闭旧连接（不主动登出，避免破坏可复用会话）
-        self.disconnect(logout=False)
+            if self.__restore_persisted_session():
+                return True
 
-        if self.__restore_persisted_session():
+            new_api = Api(host=self._host, verify_ssl=self._verify_ssl)
+            if new_api.login(self._username, self._password) is None:
+                try:
+                    new_api.close()
+                except Exception:
+                    pass
+                self.__remove_persisted_session()
+                self.disconnect(logout=False)
+                return False
+
+            new_userinfo = new_api.current_user()
+            if not new_userinfo:
+                try:
+                    new_api.close()
+                except Exception:
+                    pass
+                self.__remove_persisted_session()
+                self.disconnect(logout=False)
+                return False
+
+            old_api = self._api
+            self._api = new_api
+            self._userinfo = new_userinfo
+            if old_api and old_api is not new_api:
+                try:
+                    old_api.close()
+                except Exception:
+                    pass
+
+            # 登录成功后持久化参数，下次优先复用
+            self.__save_persisted_session()
+            logger.debug(f"{self._username} 成功登录绿联影视")
             return True
 
-        self._api = Api(host=self._host, verify_ssl=self._verify_ssl)
-        if self._api.login(self._username, self._password) is None:
-            self.__remove_persisted_session()
-            return False
-
-        self._userinfo = self._api.current_user()
-        if not self._userinfo:
-            self.__remove_persisted_session()
-            return False
-
-        # 登录成功后持久化参数，下次优先复用
-        self.__save_persisted_session()
-        logger.debug(f"{self._username} 成功登录绿联影视")
-        return True
-
     def disconnect(self, logout: bool = False):
-        if self._api:
-            if logout:
-                # 显式登出时同步清理本地缓存
-                self._api.logout()
-                self.__remove_persisted_session()
-            self._api.close()
-            self._api = None
-            self._userinfo = None
-            logger.debug(f"{self._username} 已断开绿联影视")
-        self._libraries = {}
-        self._library_paths = {}
+        with self._get_lock():
+            if self._api:
+                if logout:
+                    # 显式登出时同步清理本地缓存
+                    try:
+                        self._api.logout()
+                    except Exception:
+                        pass
+                    self.__remove_persisted_session()
+                try:
+                    self._api.close()
+                except Exception:
+                    pass
+                self._api = None
+                self._userinfo = None
+                logger.debug(f"{self._username} 已断开绿联影视")
+            self._libraries = {}
+            self._library_paths = {}
 
     @staticmethod
     def __normalize_dir_path(path: Union[str, Path, None]) -> str:
@@ -232,13 +280,9 @@ class Ugreen:
 
     def __build_image_stream_url(self, source_url: str, size: int = 1) -> Optional[str]:
         """
-        通过绿联 getImaStream 中转图片，规避 scraper.ugnas.com 403 问题。
+        构造不携带静态会话 token/ugk 的绿联图片地址，避免管理凭据泄露给客户端。
         """
-        if not self._api:
-            return None
-
-        auth_token = self._api.static_token or self._api.token
-        if not auth_token:
+        if not self._api or not source_url:
             return None
 
         params = {
@@ -246,11 +290,6 @@ class Ugreen:
             "name": source_url,
             "size": size,
         }
-        if self._api.is_ugk:
-            params["ugk"] = auth_token
-        else:
-            params["token"] = auth_token
-
         return UrlUtils.combine_url(
             host=self._api.host,
             path="/ugreen/v2/video/getImaStream",
@@ -261,14 +300,8 @@ class Ugreen:
         if not path:
             return None
         if path.startswith("http://") or path.startswith("https://"):
-            parsed = urlparse(path)
-            if parsed.netloc.lower() == "scraper.ugnas.com":
-                # scraper 链接优先改为本机 getImaStream，避免签名过期导致 403
-                if image_stream_url := self.__build_image_stream_url(path):
-                    return image_stream_url
-
             # 绿联返回的 scraper.ugnas.com 图片常带 auth_key 时效签名，
-            # 过期后会直接 403。这里提前过滤，避免前端出现裂图。
+            # 过期后会直接 403；不得把管理员 token/ugk 拼入 URL 下发给客户端。
             if self.__is_expired_signed_image(path):
                 return None
             return path
@@ -491,24 +524,41 @@ class Ugreen:
             op_type=2,
         )
 
-    def __load_library_paths(self) -> dict[str, str]:
+    @staticmethod
+    def _coerce_path_list(raw_paths: Optional[Union[str, List[str]]]) -> List[str]:
+        """将单路径或路径列表统一归一化为非空路径列表。"""
+        if not raw_paths:
+            return []
+        if isinstance(raw_paths, str):
+            return [raw_paths]
+        return [str(p) for p in raw_paths if p]
+
+    def __load_library_paths(self) -> dict[str, Union[str, list[str]]]:
+        """加载媒体库目录映射：单目录保留字符串，多目录保留列表避免后项覆盖前项。"""
         if not self._api:
             return {}
 
-        paths: dict[str, str] = {}
+        grouped: dict[str, list[str]] = {}
         page = 1
         while page <= self.LIBRARY_PATH_PAGE_LIMIT:
             data = self._api.poster_wall_get_folder(page=page, page_size=100)
             if not data:
                 break
 
-            for folder in data.get("folder_arr") or []:
+            folders = data.get("folder_arr") or []
+            for folder in folders:
+                if not isinstance(folder, dict):
+                    continue
                 lib_id = folder.get("media_lib_set_id")
                 lib_path = folder.get("path")
                 if lib_id is not None and lib_path:
-                    paths[str(lib_id)] = str(lib_path)
+                    key = str(lib_id)
+                    path_str = str(lib_path)
+                    bucket = grouped.setdefault(key, [])
+                    if path_str not in bucket:
+                        bucket.append(path_str)
 
-            if data.get("is_last_page"):
+            if data.get("is_last_page") or not folders:
                 break
             page += 1
 
@@ -518,7 +568,11 @@ class Ugreen:
                 f"绿联影视 {self._username} 媒体库目录分页超过上限 {self.LIBRARY_PATH_PAGE_LIMIT} 页，停止继续加载"
             )
 
-        return paths
+        return {
+            lib_id: (path_list[0] if len(path_list) == 1 else path_list)
+            for lib_id, path_list in grouped.items()
+            if path_list
+        }
 
     def get_librarys(self, hidden: Optional[bool] = False) -> Optional[List[schemas.MediaServerLibrary]]:
         """
@@ -527,10 +581,11 @@ class Ugreen:
         :param hidden: 是否过滤未启用同步的媒体库
         :return: 媒体库列表
         """
-        if not self.is_authenticated() or not self._api:
+        api = self._api
+        if not self.is_authenticated() or not api:
             return None
 
-        media_libs = self._api.media_list()
+        media_libs = api.media_list()
         if media_libs is None:
             return None
         self._library_paths = self.__load_library_paths()
@@ -544,7 +599,8 @@ class Ugreen:
 
             lib_name = lib.get("media_name") or ""
             lib_path = self._library_paths.get(lib_id)
-            library_type = self.__infer_library_type(lib_name, lib_path)
+            infer_path_text = " ".join(self._coerce_path_list(lib_path))
+            library_type = self.__infer_library_type(lib_name, infer_path_text)
 
             poster_paths = lib.get("poster_paths") or []
             backdrop_paths = lib.get("backdrop_paths") or []
@@ -632,21 +688,25 @@ class Ugreen:
     def get_movies(
         self, title: str, year: Optional[str] = None, tmdb_id: Optional[int] = None
     ) -> Optional[List[schemas.MediaServerItem]]:
-        if not self.is_authenticated() or not self._api or not title:
+        api = self._api
+        if not self.is_authenticated() or not api:
             return None
-
-        data = self._api.search(title)
-        if not data:
+        if not title:
             return []
+
+        data = api.search(title)
+        if data is None:
+            return None
 
         movies = []
         for info in self.__extract_video_info_list(data.get("movies_list")):
             info_tmdb = info.get("tmdb_id")
-            if tmdb_id and tmdb_id != info_tmdb:
+            if tmdb_id and (not info_tmdb or str(tmdb_id) != str(info_tmdb)):
                 continue
-            if title not in [info.get("name"), info.get("original_name")]:
+            candidate_titles = [t for t in (info.get("name"), info.get("original_name")) if t]
+            if title not in candidate_titles:
                 continue
-            item_year = info.get("year")
+            item_year = self.__parse_year(info)
             if year and str(item_year) != str(year):
                 continue
             media_item = self.__build_media_server_item(info)
@@ -654,23 +714,36 @@ class Ugreen:
                 movies.append(media_item)
         return movies
 
-    def __search_tv_item(self, title: str, year: Optional[str] = None, tmdb_id: Optional[int] = None) -> Optional[dict]:
-        if not self._api:
+    def __search_tv_item(
+        self, title: str, year: Optional[str] = None, tmdb_id: Optional[int] = None
+    ) -> Optional[dict]:
+        """搜索绿联剧集：连接失败返回 None，查无结果返回空字典 {}，命中返回条目字典。"""
+        api = self._api
+        if not api:
             return None
-        data = self._api.search(title)
-        if not data:
+        if not title:
+            return {}
+        data = api.search(title)
+        if data is None:
             return None
 
+        fallback = None
         for info in self.__extract_video_info_list(data.get("tv_list")):
-            if tmdb_id and tmdb_id != info.get("tmdb_id"):
+            candidate_titles = [t for t in (info.get("name"), info.get("original_name")) if t]
+            if title not in candidate_titles:
                 continue
-            if title not in [info.get("name"), info.get("original_name")]:
-                continue
-            item_year = info.get("year")
+            item_year = self.__parse_year(info)
             if year and str(item_year) != str(year):
                 continue
+            info_tmdb = info.get("tmdb_id")
+            if tmdb_id:
+                if info_tmdb and str(tmdb_id) == str(info_tmdb):
+                    return info
+                if not info_tmdb and fallback is None:
+                    fallback = info
+                continue
             return info
-        return None
+        return fallback or {}
 
     def get_tv_episodes(
         self,
@@ -687,20 +760,22 @@ class Ugreen:
         :param year: 年份
         :param tmdb_id: TMDB ID
         :param season: 季号
-        :return: 命中的剧集ID及每季已入库集数
+        :return: 命中的剧集ID及每季已入库集数；未找到返回 (None, {})，查询失败返回 (None, None)
         """
-        if not self.is_authenticated() or not self._api:
+        api = self._api
+        if not self.is_authenticated() or not api:
             return None, None
 
         cached_item_id = item_id
         if not item_id:
             if not title:
-                return None, None
-            if not (tv_info := self.__search_tv_item(title, year, tmdb_id)):
+                return None, {}
+            tv_info = self.__search_tv_item(title, year, tmdb_id)
+            if tv_info is None:
                 return None, None
             found_item_id = tv_info.get("ug_video_info_id")
             if found_item_id is None:
-                return None, None
+                return None, {}
             item_id = str(found_item_id)
         else:
             item_id = str(item_id)
@@ -709,29 +784,47 @@ class Ugreen:
         if not item_info and cached_item_id and title:
             # 媒体删除后重新入库会导致缓存ID失效，回退到标题搜索避免误判整部剧缺失。
             logger.warning(f"绿联缓存的电视剧媒体ID {cached_item_id} 已失效，尝试按标题重新搜索：{title}")
-            if not (tv_info := self.__search_tv_item(title, year, tmdb_id)):
-                return None, {}
+            tv_info = self.__search_tv_item(title, year, tmdb_id)
+            if tv_info is None:
+                return None, None
             found_item_id = tv_info.get("ug_video_info_id")
             if found_item_id is None:
                 return None, {}
             item_id = str(found_item_id)
             item_info = self.get_iteminfo(item_id)
         if not item_info:
-            return None, {}
-        if tmdb_id and item_info.tmdbid and tmdb_id != item_info.tmdbid:
-            return None, {}
+            return None, None
+        if tmdb_id and item_info.tmdbid and str(tmdb_id) != str(item_info.tmdbid):
+            if not title:
+                return None, {}
+            tv_info = self.__search_tv_item(title, year, tmdb_id)
+            if tv_info is None:
+                return None, None
+            found_item_id = tv_info.get("ug_video_info_id")
+            if found_item_id is None or str(found_item_id) == str(item_id):
+                return None, {}
+            item_id = str(found_item_id)
+            item_info = self.get_iteminfo(item_id)
+            if not item_info:
+                return None, None
+            if item_info.tmdbid and str(tmdb_id) != str(item_info.tmdbid):
+                return None, {}
 
-        tv_detail = self._api.get_tv(item_id, folder_path="ALL")
-        if not tv_detail:
-            return None, {}
+        tv_detail = api.get_tv(item_id, folder_path="ALL")
+        if tv_detail is None:
+            return None, None
 
-        season_map = {}
+        season_map: Dict[str, int] = {}
         for info in tv_detail.get("season_info") or []:
             if not isinstance(info, dict):
                 continue
             category_id = info.get("category_id")
             season_num = info.get("season_num")
-            if category_id and isinstance(season_num, int):
+            if (
+                category_id is not None
+                and isinstance(season_num, int)
+                and not isinstance(season_num, bool)
+            ):
                 season_map[str(category_id)] = season_num
 
         season_episodes: Dict[int, list] = {}
@@ -739,9 +832,17 @@ class Ugreen:
             if not isinstance(ep, dict):
                 continue
             episode = ep.get("episode")
-            if not isinstance(episode, int):
+            if not isinstance(episode, int) or isinstance(episode, bool):
                 continue
-            season_num = season_map.get(str(ep.get("category_id")), 1)
+            cat_id = ep.get("category_id")
+            if cat_id is not None and str(cat_id) in season_map:
+                season_num = season_map[str(cat_id)]
+            elif isinstance(ep.get("season_num"), int) and not isinstance(ep.get("season_num"), bool):
+                season_num = ep["season_num"]
+            elif not season_map:
+                season_num = 1
+            else:
+                continue
             if season is not None and season_num != season:
                 continue
             season_episodes.setdefault(season_num, []).append(episode)
@@ -770,7 +871,7 @@ class Ugreen:
             )
             results.append(self.__scan_library(library_id=lib_id, scan_type=scan_type))
 
-        return all(results) if results else True
+        return all(results) if results else False
 
     def __match_library_id_by_path(self, path: Optional[Path]) -> Optional[str]:
         if path is None:
@@ -780,9 +881,10 @@ class Ugreen:
         if not self._library_paths:
             self.get_librarys()
 
-        for lib_id, lib_path in self._library_paths.items():
-            if self.__is_subpath(path_str, lib_path):
-                return lib_id
+        for lib_id, raw_lib_paths in self._library_paths.items():
+            for lib_path in self._coerce_path_list(raw_lib_paths):
+                if self.__is_subpath(path_str, lib_path):
+                    return lib_id
         return None
 
     def refresh_library_by_items(
@@ -832,7 +934,10 @@ class Ugreen:
         return self.__build_media_server_item(video_info, info.get("play_status"))
 
     def _iter_library_videos(self, root_path: str, page_size: int = 100):
-        if not self._api or not root_path:
+        api = self._api
+        if not api:
+            raise ConnectionError("绿联影视未连接")
+        if not root_path:
             return
 
         queue = deque([root_path])
@@ -847,21 +952,29 @@ class Ugreen:
 
             page = 1
             while True:
-                data = self._api.poster_wall_get_folder(
+                data = api.poster_wall_get_folder(
                     path=current_path,
                     page=page,
                     page_size=page_size,
                     sort_type=1,
                     order_type=1,
                 )
-                if not data:
+                if data is None:
+                    raise ConnectionError(
+                        f"分页读取绿联影视目录 {current_path} 第 {page} 页失败"
+                    )
+
+                videos = data.get("video_arr") or []
+                folders = data.get("folder_arr") or []
+                if not videos and not folders:
+                    # 空页安全退出，避免固件异常返回 is_last_page=False 时陷入死循环
                     break
 
-                for video in data.get("video_arr") or []:
+                for video in videos:
                     if isinstance(video, dict):
                         yield video
 
-                for folder in data.get("folder_arr") or []:
+                for folder in folders:
                     if not isinstance(folder, dict):
                         continue
                     sub_path = folder.get("path")
@@ -870,7 +983,14 @@ class Ugreen:
 
                 if data.get("is_last_page"):
                     break
+                if page >= self.LIBRARY_VIDEO_PAGE_LIMIT:
+                    raise RuntimeError(
+                        f"绿联影视目录 {current_path} 分页超过上限 {self.LIBRARY_VIDEO_PAGE_LIMIT} 页，已中止本轮同步"
+                    )
                 page += 1
+
+        if queue and len(visited) >= max_paths:
+            raise RuntimeError(f"绿联影视目录遍历超过路径上限 {max_paths}，已中止本轮同步")
 
     def get_items_count(self, parent: Union[str, int]) -> Optional[int]:
         """
@@ -895,51 +1015,65 @@ class Ugreen:
         limit: Optional[int] = -1,
     ) -> Generator[schemas.MediaServerItem | None | Any, Any, None]:
         """
-        获取指定绿联影视媒体库的可同步条目
+        获取指定绿联影视媒体库的可同步条目；认证失效或分页请求失败时抛出异常以防止同步清空缓存。
 
         :param parent: 媒体库ID
         :param start_index: 起始条目索引
         :param limit: 最大返回条目数，-1表示不限制
         :return: 媒体条目生成器
         """
+        if not parent:
+            raise ValueError("绿联影视媒体库 ID 不能为空")
         if not self.is_authenticated() or not self._api:
-            return None
+            raise ConnectionError("绿联影视服务器未连接或未认证")
 
         library_id = str(parent)
         if not self._library_paths:
-            self.get_librarys()
+            libs = self.get_librarys()
+            if libs is None:
+                raise ConnectionError(f"获取绿联影视媒体库列表失败，无法同步媒体库 {library_id}")
 
-        root_path = self._library_paths.get(library_id)
-        if not root_path:
+        root_paths = self._coerce_path_list(self._library_paths.get(library_id))
+        if not root_paths:
+            if library_id not in self._libraries:
+                raise ConnectionError(f"未获取到绿联影视媒体库 {library_id} 的目录路径")
             return None
 
         skip = max(0, start_index or 0)
         remain = -1 if limit in [None, -1] else max(0, limit)
+        if remain == 0:
+            return None
 
-        for video in self._iter_library_videos(root_path=root_path):
-            video_type = video.get("type")
-            if video_type not in [1, 2]:
-                continue
+        seen_ids: set[str] = set()
+        for root_path in root_paths:
+            for video in self._iter_library_videos(root_path=root_path):
+                video_type = video.get("type")
+                if video_type not in [1, 2]:
+                    continue
 
-            if skip > 0:
-                skip -= 1
-                continue
+                item = self.__build_media_server_item(video)
+                if not item or not item.item_id or item.item_id in seen_ids:
+                    continue
+                seen_ids.add(item.item_id)
 
-            item = self.__build_media_server_item(video)
-            if item:
+                if skip > 0:
+                    skip -= 1
+                    continue
+
                 yield item
                 if remain != -1:
                     remain -= 1
                     if remain <= 0:
-                        break
+                        return None
 
         return None
 
     def get_play_url(self, item_id: str) -> Optional[str]:
-        if not self.is_authenticated() or not self._api:
+        api = self._api
+        if not self.is_authenticated() or not api:
             return None
 
-        info = self._api.recently_played_info(item_id)
+        info = api.recently_played_info(item_id)
         if not info:
             return None
 
@@ -954,11 +1088,14 @@ class Ugreen:
         )
 
     def get_resume(self, num: Optional[int] = 12) -> Optional[List[schemas.MediaServerPlayItem]]:
-        if not self.is_authenticated() or not self._api:
+        api = self._api
+        if not self.is_authenticated() or not api:
             return None
+        if num is not None and num <= 0:
+            return []
 
-        page_size = max(1, num or 12)
-        data = self._api.recently_played(page=1, page_size=page_size)
+        page_size = max(1, 12 if num is None else int(num))
+        data = api.recently_played(page=1, page_size=page_size)
         if data is None:
             return None
 
@@ -978,12 +1115,16 @@ class Ugreen:
 
         return ret_resume
 
-    def get_latest(self, num: int = 20) -> Optional[List[schemas.MediaServerPlayItem]]:
-        if not self.is_authenticated() or not self._api:
+    def get_latest(self, num: Optional[int] = 20) -> Optional[List[schemas.MediaServerPlayItem]]:
+        api = self._api
+        if not self.is_authenticated() or not api:
             return None
+        limit_num = 20 if num is None else int(num)
+        if limit_num <= 0:
+            return []
 
-        page_size = max(1, num)
-        data = self._api.recently_updated(page=1, page_size=page_size)
+        page_size = max(1, limit_num)
+        data = api.recently_updated(page=1, page_size=page_size)
         if data is None:
             return None
 
@@ -1003,17 +1144,21 @@ class Ugreen:
 
         return latest
 
-    def get_latest_backdrops(self, num: int = 20, remote: bool = False) -> Optional[List[str]]:
-        if not self.is_authenticated() or not self._api:
+    def get_latest_backdrops(self, num: Optional[int] = 20, remote: bool = False) -> Optional[List[str]]:
+        api = self._api
+        if not self.is_authenticated() or not api:
             return None
+        limit_num = 20 if num is None else int(num)
+        if limit_num <= 0:
+            return []
 
-        data = self._api.recently_updated(page=1, page_size=max(1, num))
+        data = api.recently_updated(page=1, page_size=max(1, limit_num))
         if not data:
             return []
 
         images: List[str] = []
         for item in data.get("video_arr") or []:
-            if len(images) == num:
+            if len(images) == limit_num:
                 break
             if not isinstance(item, dict):
                 continue
@@ -1031,7 +1176,50 @@ class Ugreen:
 
         return images
 
-    @staticmethod
-    def get_image_cookies(image_url: str):
-        # 绿联图片流接口依赖加密鉴权头，当前图片代理仅支持Cookie注入。
+    def _is_same_origin_image(self, image_url: Optional[str]) -> bool:
+        """严格校验图片 URL 是否与当前绿联服务端 host/play_host 同源。"""
+        if not image_url:
+            return False
+        candidate_hosts = []
+        if self._api and getattr(self._api, "host", None):
+            candidate_hosts.append(self._api.host)
+        if self._host:
+            candidate_hosts.append(UrlUtils.standardize_base_url(self._host))
+        if self._playhost:
+            candidate_hosts.append(self._playhost)
+        return any(SecurityUtils.is_same_origin(image_url, host) for host in candidate_hosts)
+
+    def get_image_headers(self, image_url: Optional[str]) -> Optional[Dict[str, str]]:
+        """
+        仅在目标图片 URL 与当前绿联服务严格同源时返回服务端鉴权请求头，
+        防止向跨源地址泄露 X-Ugreen-Token 或加密安全头。
+        """
+        api = self._api
+        if not api or not self._is_same_origin_image(image_url):
+            return None
+        builder = getattr(api, "build_image_headers", None)
+        if callable(builder):
+            return builder()
+        auth_token = getattr(api, "static_token", None) or getattr(api, "token", None)
+        if not auth_token:
+            return None
+        return {
+            "X-Ugreen-Token": str(auth_token),
+            "X-Ugreen-Security-Key": UgreenCrypto.build_security_key(str(auth_token)),
+        }
+
+    def get_image_cookies(self, image_url: Optional[str]) -> Optional[Dict[str, str]]:
+        """
+        仅在目标图片 URL 与当前绿联服务严格同源且存在有效会话 Cookie 时返回 Cookie 字典。
+        """
+        api = self._api
+        if not api or not self._is_same_origin_image(image_url):
+            return None
+        raw_cookies = getattr(api, "cookies", None)
+        if isinstance(raw_cookies, Mapping) and raw_cookies:
+            return {
+                str(k): str(v)
+                for k, v in raw_cookies.items()
+                if k is not None and v is not None
+            }
         return None

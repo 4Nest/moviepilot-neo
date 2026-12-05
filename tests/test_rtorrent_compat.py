@@ -351,7 +351,7 @@ def test_rtorrent_download_magnet_skips_temp_tag(magnet, expected_hash):
     )
 
     assert result == ("rt", expected_hash, "Original", "添加下载成功")
-    assert fake_server.add_torrent.call_args.kwargs["tags"] == ["custom-a", "custom-b"]
+    assert fake_server.add_torrent.call_args.kwargs["tags"] == ["custom-a", "custom-b", "moviepilot-tag"]
     fake_server.get_torrent_id_by_tag.assert_not_called()
 
 

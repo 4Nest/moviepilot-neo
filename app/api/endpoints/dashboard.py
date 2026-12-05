@@ -1,7 +1,8 @@
 from pathlib import Path
 from typing import Any, List, Optional, Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app import schemas
@@ -9,7 +10,7 @@ from app.chain.dashboard import DashboardChain
 from app.chain.storage import StorageChain
 from app.core.config import settings
 from app.core.security import verify_apitoken
-from app.db import get_db
+from app.db import get_async_db, get_db
 from app.db.models.transferhistory import TransferHistory
 from app.db.models.schedulerhistory import SchedulerHistory
 from app.db.user_oper import get_current_admin
@@ -180,12 +181,12 @@ async def schedule(_: Any = Depends(get_current_admin)) -> Any:
     return Scheduler().list()
 
 @router.get("/schedule/history", summary="后台服务执行历史")
-async def schedule_history(
-    limit: int = 100,
+def schedule_history(
+    limit: Annotated[int, Query(ge=1, le=1000)] = 100,
     failed_only: bool = False,
     _: Any = Depends(get_current_admin),
 ) -> Any:
-    """查询最近的后台服务执行结果。"""
+    """查询最近的后台服务执行结果（同步路由由 FastAPI 在线程池中执行并限制最大查询条数）。"""
     return SchedulerHistory.list_recent(limit=limit, failed_only=failed_only)
 
 
@@ -237,12 +238,12 @@ async def schedule_progress2(
 
 @router.get("/transfer", summary="文件整理统计", response_model=List[int])
 async def transfer(
-    days: Optional[int] = 7,
-    db: Session = Depends(get_db),
+    days: Annotated[int, Query(ge=1, le=365)] = 7,
+    db: AsyncSession = Depends(get_async_db),
     _: Any = Depends(get_current_admin),
 ) -> Any:
     """
-    查询文件整理统计信息
+    查询文件整理统计信息（使用异步 DB Session，避免额外创建闲置同步连接）
     """
     transfer_stat = await TransferHistory.async_statistic(db, days)
     return [stat[1] for stat in transfer_stat]

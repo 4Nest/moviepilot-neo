@@ -1,4 +1,6 @@
 import base64
+import inspect
+import posixpath
 import secrets
 import time
 from pathlib import Path
@@ -16,8 +18,7 @@ from app import schemas
 from app.core.config import settings, global_vars
 from app.log import logger
 from app.modules.filemanager import StorageBase
-from app.modules.filemanager.storages import transfer_process
-from app.schemas.exception import StorageQueryError
+from app.modules.filemanager.storages import StorageQueryError, transfer_process
 from app.schemas.types import StorageSchema
 from app.utils.singleton import WeakSingleton
 from app.utils.string import StringUtils
@@ -108,21 +109,49 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         访问token
         """
         with lock:
-            tokens = self.get_conf()
-            refresh_token = tokens.get("refresh_token")
+            conf = dict(self.get_conf() or {})
+            refresh_token = conf.get("refresh_token")
             if not refresh_token:
                 return None
-            expires_in = tokens.get("expires_in", 0)
-            refresh_time = tokens.get("refresh_time", 0)
+            expires_in = conf.get("expires_in", 0)
+            refresh_time = conf.get("refresh_time", 0)
             if expires_in and refresh_time + expires_in < int(time.time()):
-                tokens = self.__refresh_access_token(refresh_token)
-                if tokens:
-                    self.set_config({"refresh_time": int(time.time()), **tokens})
+                new_tokens = self.__refresh_access_token(refresh_token)
+                if new_tokens and new_tokens.get("access_token"):
+                    merged_conf = {
+                        **conf,
+                        **new_tokens,
+                        "refresh_time": int(time.time()),
+                    }
+                    self.set_config(merged_conf)
+                    conf = merged_conf
                 else:
                     return None
-            access_token = tokens.get("access_token")
+            access_token = conf.get("access_token")
             if access_token:
                 self.session.headers.update({"Authorization": f"Bearer {access_token}"})
+            return access_token
+
+    def _force_refresh_access_token(self) -> Optional[str]:
+        """
+        在接口返回 401 时强制刷新一次访问令牌并更新会话头。
+        """
+        with lock:
+            conf = dict(self.get_conf() or {})
+            refresh_token = conf.get("refresh_token")
+            if not refresh_token:
+                return None
+            new_tokens = self.__refresh_access_token(refresh_token)
+            if not new_tokens or not new_tokens.get("access_token"):
+                return None
+            merged_conf = {
+                **conf,
+                **new_tokens,
+                "refresh_time": int(time.time()),
+            }
+            self.set_config(merged_conf)
+            access_token = merged_conf["access_token"]
+            self.session.headers.update({"Authorization": f"Bearer {access_token}"})
             return access_token
 
     def generate_auth_url(self) -> Tuple[dict, str]:
@@ -186,7 +215,7 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         # 生成二维码内容
         return {"codeContent": result["data"]["qrcode"]}, ""
 
-    def check_login(self) -> Optional[Tuple[dict, str]]:
+    def check_login(self, *_args, **_kwargs) -> Optional[Tuple[dict, str]]:
         """
         检查授权状态
         """
@@ -284,19 +313,25 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         """
         刷新access_token
         """
-        resp = self.session.post(
-            "https://passportapi.115.com/open/refreshToken",
-            data={"refresh_token": refresh_token},
-        )
-        if resp is None:
-            logger.error(
-                f"【115】刷新 access_token 失败：refresh_token={refresh_token}"
+        try:
+            resp = self.session.post(
+                "https://passportapi.115.com/open/refreshToken",
+                data={"refresh_token": refresh_token},
             )
+        except httpx.RequestError as e:
+            logger.error(f"【115】刷新 access_token 网络错误：{e}")
             return None
-        result = resp.json()
-        if result.get("code") != 0:
+        if resp is None:
+            logger.error("【115】刷新 access_token 失败：无法连接认证服务")
+            return None
+        try:
+            result = resp.json()
+        except ValueError as e:
+            logger.error(f"【115】刷新 access_token 响应解析失败：{e}")
+            return None
+        if not isinstance(result, dict) or result.get("code") != 0:
             logger.warn(
-                f"【115】刷新 access_token 失败：{result.get('code')} - {result.get('message')}！"
+                f"【115】刷新 access_token 失败：{result.get('code') if isinstance(result, dict) else result} - {result.get('message') if isinstance(result, dict) else ''}！"
             )
             return None
         return result.get("data")
@@ -311,7 +346,8 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         **kwargs,
     ) -> Optional[Union[dict, list]]:
         """
-        带错误处理和速率限制的API请求
+        带错误处理和速率限制的API请求：
+        先检风控冷却再消耗限流；401 强制刷新一次 token 立即重试，非重试 4xx 快速失败。
 
         :param accepted_codes: 当前接口可确认处理的业务码
         """
@@ -322,15 +358,10 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         no_error_log = kwargs.pop("no_error_log", False)
         # 重试次数
         retry_times = kwargs.pop("retry_limit", 3)
+        # 401 刷新重试标记，避免死循环
+        token_refreshed = kwargs.pop("_token_refreshed", False)
 
-        # 按接口类型限流
-        if endpoint == self.download_endpoint:
-            self._download_limiter.acquire()
-        else:
-            self._api_limiter.acquire()
-        self._rate_stats.record()
-
-        # 风控冷却期间快速返回失败，避免同步工作线程休眠一小时耗尽线程池。
+        # 风控冷却期间直接快速返回失败，不消耗限流令牌也不污染统计
         with self._limit_lock:
             wait_until = self._limit_until
         if wait_until > time.time():
@@ -339,6 +370,13 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
                 f"【115】风控冷却中（剩余 {wait_secs:.0f} 秒），跳过本次请求 {endpoint}"
             )
             return None
+
+        # 按接口类型限流
+        if endpoint == self.download_endpoint:
+            self._download_limiter.acquire()
+        else:
+            self._api_limiter.acquire()
+        self._rate_stats.record()
 
         try:
             resp = self.session.request(method, f"{self.base_url}{endpoint}", **kwargs)
@@ -350,7 +388,21 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
             logger.warn(f"【115】{method} 请求 {endpoint} 失败！")
             return None
 
-        kwargs["retry_limit"] = retry_times
+        if resp.status_code == 401:
+            if not token_refreshed and self._force_refresh_access_token():
+                logger.info(f"【115】{endpoint} 返回 401，已刷新令牌立即重试一次")
+                return self._request_api(
+                    method,
+                    endpoint,
+                    result_key,
+                    accepted_codes=accepted_codes,
+                    retry_limit=retry_times,
+                    no_error_log=no_error_log,
+                    _token_refreshed=True,
+                    **kwargs,
+                )
+            logger.warn(f"【115】{method} 请求 {endpoint} 鉴权失败(401)，停止重试")
+            return None
 
         if resp.status_code == 429:
             self._rate_stats.log_stats("warning")
@@ -364,17 +416,17 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
             )
             return None
 
-        # 处理请求错误
+        # 处理请求错误：仅对 5xx / 408 做指数退避重试，其他 4xx 快速失败
         try:
             resp.raise_for_status()
         except httpx.HTTPStatusError as e:
-            if retry_times <= 0:
+            status_code = resp.status_code
+            retryable = status_code >= 500 or status_code == 408
+            if not retryable or retry_times <= 0:
                 logger.error(
-                    f"【115】{method} 请求 {endpoint} 错误 {e}，重试次数用尽！"
+                    f"【115】{method} 请求 {endpoint} 错误 {e}，终止请求"
                 )
                 return None
-            kwargs["retry_limit"] = retry_times - 1
-            kwargs["no_error_log"] = no_error_log
             sleep_duration = 2 ** (5 - retry_times + 1)
             logger.info(
                 f"【115】{method} 请求 {endpoint} 错误 {e}，等待 {sleep_duration} 秒后重试..."
@@ -385,11 +437,22 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
                 endpoint,
                 result_key,
                 accepted_codes=accepted_codes,
+                retry_limit=retry_times - 1,
+                no_error_log=no_error_log,
+                _token_refreshed=token_refreshed,
                 **kwargs,
             )
 
         # 返回数据
-        ret_data = resp.json()
+        try:
+            ret_data = resp.json()
+        except ValueError as e:
+            logger.error(f"【115】{method} 请求 {endpoint} 响应非JSON: {e}")
+            return None
+        if not isinstance(ret_data, dict):
+            logger.error(f"【115】{method} 请求 {endpoint} 返回异常数据结构")
+            return None
+
         if ret_data.get("code") not in accepted_codes:
             error_msg = ret_data.get("message", "")
             if not no_error_log:
@@ -414,18 +477,59 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
     @staticmethod
     def _calc_sha1(filepath: Path, size: Optional[int] = None) -> str:
         """
-        计算文件SHA1（符合115规范）
-        size: 前多少字节
+        流式分块计算文件 SHA1（符合 115 规范，避免 128MB 整块读入引发 OOM）
+        size: 前多少字节；None 表示计算全文件
         """
         sha1 = hashes.Hash(hashes.SHA1())
+        buf_size = 1024 * 1024
+        remaining = size
         with open(filepath, "rb") as f:
-            if size:
-                chunk = f.read(size)
+            while True:
+                to_read = buf_size if remaining is None else min(buf_size, remaining)
+                if to_read <= 0:
+                    break
+                chunk = f.read(to_read)
+                if not chunk:
+                    break
                 sha1.update(chunk)
-            else:
-                while chunk := f.read(8192):
-                    sha1.update(chunk)
+                if remaining is not None:
+                    remaining -= len(chunk)
         return sha1.finalize().hex()
+
+    @staticmethod
+    def _calc_range_sha1(filepath: Path, start: int, end: int) -> str:
+        """
+        流式计算文件 [start, end] 闭区间内容的大写 SHA1，用于 115 上传二次认证。
+        """
+        sha1 = hashes.Hash(hashes.SHA1())
+        buf_size = 1024 * 1024
+        remaining = max(0, end - start + 1)
+        with open(filepath, "rb") as f:
+            f.seek(start)
+            while remaining > 0:
+                chunk = f.read(min(buf_size, remaining))
+                if not chunk:
+                    break
+                sha1.update(chunk)
+                remaining -= len(chunk)
+        return sha1.finalize().hex().upper()
+
+    @staticmethod
+    def _has_parent_traversal(raw_path: Optional[str]) -> bool:
+        if not raw_path:
+            return False
+        return any(part == ".." for part in str(raw_path).replace("\\", "/").split("/"))
+
+    @staticmethod
+    def _format_item_path(path: Path, is_dir: bool) -> str:
+        path_str = posixpath.normpath(path.as_posix())
+        if path_str.startswith("//"):
+            path_str = "/" + path_str.lstrip("/")
+        if not path_str.startswith("/"):
+            path_str = f"/{path_str}"
+        if is_dir:
+            return "/" if path_str == "/" else f"{path_str.rstrip('/')}/"
+        return path_str
 
     @staticmethod
     def __get_upload_part_size(file_size: int) -> int:
@@ -454,7 +558,7 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         """
 
         if fileitem.type == "file":
-            item = self.detail(fileitem)
+            item = self.get_item_strict(Path(fileitem.path))
             if item:
                 return [item]
             return []
@@ -463,7 +567,7 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         else:
             cid = fileitem.fileid
             if not cid:
-                _fileitem = self.get_item(Path(fileitem.path))
+                _fileitem = self.get_item_strict(Path(fileitem.path))
                 if not _fileitem:
                     logger.warn(f"【115】获取目录 {fileitem.path} 失败！")
                     return []
@@ -486,7 +590,7 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
                 },
             )
             if resp is None:
-                raise FileNotFoundError(f"【115】{fileitem.path} 检索出错！")
+                raise StorageQueryError(f"【115】{fileitem.path} 检索出错！")
             if not resp:
                 break
             for item in resp:
@@ -502,7 +606,7 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
                         basename=Path(item["fn"]).stem,
                         extension=item["ico"] if item["fc"] == "1" else None,
                         type="dir" if item["fc"] == "0" else "file",
-                        path=full_path.as_posix() + ("/" if item["fc"] == "0" else ""),
+                        path=self._format_item_path(full_path, item["fc"] == "0"),
                         size=item["fs"] if item["fc"] == "1" else None,
                         modify_time=item["upt"],
                         pickcode=item["pc"],
@@ -571,8 +675,17 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         file_sha1 = self._calc_sha1(local_path)
         file_preid = self._calc_sha1(local_path, 128 * 1024 * 1024)
 
-        # 获取目标目录CID
+        # 获取目标目录 CID（根目录补 "0"，缺 fileid 时按路径查询）
         target_cid = target_dir.fileid
+        if not target_cid:
+            if target_dir.path == "/":
+                target_cid = "0"
+            else:
+                resolved_dir = self.get_item(Path(target_dir.path))
+                if not resolved_dir or not resolved_dir.fileid:
+                    logger.warn(f"【115】获取目标上传目录 {target_dir.path} 失败！")
+                    return None
+                target_cid = resolved_dir.fileid
         target_param = f"U_1_{target_cid}"
 
         # Step 1: 初始化上传
@@ -606,15 +719,8 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
             sign_checks = sign_check.split("-")
             start = int(sign_checks[0])
             end = int(sign_checks[1])
-            # 计算指定区间的SHA1
-            # sign_check （用下划线隔开,截取上传文内容的sha1）(单位是byte): "2392148-2392298"
-            with open(local_path, "rb") as f:
-                # 取2392148-2392298之间的内容(包含2392148、2392298)的sha1
-                f.seek(start)
-                chunk = f.read(end - start + 1)
-                sha1 = hashes.Hash(hashes.SHA1())
-                sha1.update(chunk)
-                sign_val = sha1.finalize().hex().upper()
+            # 计算指定区间的SHA1（流式读取避免大区间内存峰值）
+            sign_val = self._calc_range_sha1(local_path, start, end)
             # 重新初始化请求
             # sign_key，sign_val(根据sign_check计算的值大写的sha1值)
             init_data.update(
@@ -679,7 +785,9 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         if not token_resp:
             logger.warn("【115】获取上传凭证失败")
             return None
-        logger.debug(f"【115】上传 Step 4 获取上传凭证结果: {token_resp}")
+        logger.debug(
+            f"【115】上传 Step 4 获取上传凭证成功，endpoint={token_resp.get('endpoint')}"
+        )
         # 上传凭证
         endpoint = token_resp.get("endpoint")
         AccessKeyId = token_resp.get("AccessKeyId")
@@ -710,50 +818,6 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
             security_token=SecurityToken,
         )
         bucket = oss2.Bucket(auth, endpoint, bucket_name)  # noqa
-        part_size = determine_part_size(
-            file_size, preferred_size=self.__get_upload_part_size(file_size)
-        )
-
-        # 初始化进度条
-        logger.info(
-            f"【115】开始上传: {local_path} -> {target_path}，分片大小：{StringUtils.str_filesize(part_size)}"
-        )
-        progress_callback = transfer_process(local_path.as_posix())
-
-        # 初始化分片
-        upload_id = bucket.init_multipart_upload(
-            object_name, params={"encoding-type": "url", "sequential": ""}
-        ).upload_id
-        parts = []
-        # 逐个上传分片
-        with open(local_path, "rb") as fileobj:
-            part_number = 1
-            offset = 0
-            while offset < file_size:
-                if global_vars.is_transfer_stopped(local_path.as_posix()):
-                    logger.info(f"【115】{local_path} 上传已取消！")
-                    return None
-                num_to_upload = min(part_size, file_size - offset)
-                # 调用SizedFileAdapter(fileobj, size)方法会生成一个新的文件对象，重新计算起始追加位置。
-                logger.info(
-                    f"【115】开始上传 {target_name} 分片 {part_number}: {offset} -> {offset + num_to_upload}"
-                )
-                result = bucket.upload_part(
-                    object_name,
-                    upload_id,
-                    part_number,
-                    data=SizedFileAdapter(fileobj, num_to_upload),
-                )
-                parts.append(PartInfo(part_number, result.etag))
-                logger.info(f"【115】{target_name} 分片 {part_number} 上传完成")
-                offset += num_to_upload
-                part_number += 1
-                # 更新进度
-                progress = (offset * 100) / file_size
-                progress_callback(progress)
-
-        # 完成上传
-        progress_callback(100)
 
         # 请求头
         headers = {
@@ -761,31 +825,96 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
             "x-oss-callback-var": encode_callback(callback["callback_var"]),
             "x-oss-forbid-overwrite": "false",
         }
-        try:
-            result = bucket.complete_multipart_upload(
-                object_name, upload_id, parts, headers=headers
-            )
-            if result.status != 200:
-                logger.warn(f"【115】{target_name} 上传失败，错误码: {result.status}")
-                return None
+
+        def _verify_oss_callback_result(oss_result) -> bool:
+            if oss_result.status != 200:
+                logger.warn(f"【115】{target_name} 上传失败，错误码: {oss_result.status}")
+                return False
             try:
-                callback_result = result.resp.response.json()
-            except Exception as e:
-                logger.error(f"【115】{target_name} 上传完成回调解析失败: {str(e)}")
-                return None
+                callback_result = oss_result.resp.response.json()
+            except Exception as parse_err:
+                logger.error(f"【115】{target_name} 上传完成回调解析失败: {str(parse_err)}")
+                return False
             logger.debug(f"【115】上传 Step 6 回调结果：{callback_result}")
             if not callback_result or not callback_result.get("state"):
                 logger.warn(f"【115】{target_name} 上传完成回调失败: {callback_result}")
-                return None
+                return False
             logger.info(f"【115】{target_name} 上传成功")
+            return True
+
+        progress_callback = transfer_process(local_path.as_posix())
+        upload_id: Optional[str] = None
+        multipart_completed = False
+        try:
+            # 0 字节文件使用单次 put_object 上传，避免分片上传 parts=[] 失败
+            if file_size == 0:
+                logger.info(f"【115】开始单次上传空文件: {local_path} -> {target_path}")
+                result = bucket.put_object(object_name, b"", headers=headers)
+                if not _verify_oss_callback_result(result):
+                    return None
+            else:
+                part_size = determine_part_size(
+                    file_size, preferred_size=self.__get_upload_part_size(file_size)
+                )
+                logger.info(
+                    f"【115】开始上传: {local_path} -> {target_path}，分片大小：{StringUtils.str_filesize(part_size)}"
+                )
+                upload_id = bucket.init_multipart_upload(
+                    object_name, params={"encoding-type": "url", "sequential": ""}
+                ).upload_id
+                parts = []
+                with open(local_path, "rb") as fileobj:
+                    part_number = 1
+                    offset = 0
+                    while offset < file_size:
+                        if global_vars.is_transfer_stopped(local_path.as_posix()):
+                            logger.info(f"【115】{local_path} 上传已取消！")
+                            return None
+                        num_to_upload = min(part_size, file_size - offset)
+                        logger.info(
+                            f"【115】开始上传 {target_name} 分片 {part_number}: {offset} -> {offset + num_to_upload}"
+                        )
+                        part_result = bucket.upload_part(
+                            object_name,
+                            upload_id,
+                            part_number,
+                            data=SizedFileAdapter(fileobj, num_to_upload),
+                        )
+                        parts.append(PartInfo(part_number, part_result.etag))
+                        logger.info(f"【115】{target_name} 分片 {part_number} 上传完成")
+                        offset += num_to_upload
+                        part_number += 1
+                        progress = (offset * 100) / file_size
+                        progress_callback(progress)
+
+                result = bucket.complete_multipart_upload(
+                    object_name, upload_id, parts, headers=headers
+                )
+                multipart_completed = True
+                if not _verify_oss_callback_result(result):
+                    return None
         except oss2.exceptions.OssError as e:
             if e.code == "FileAlreadyExists":
+                multipart_completed = True
                 logger.warn(f"【115】{target_name} 已存在")
             else:
                 logger.error(
                     f"【115】{target_name} 上传失败: {e.status}, 错误码: {e.code}, 详情: {e.message}"
                 )
                 return None
+        except Exception as e:
+            logger.error(f"【115】{target_name} 上传异常: {e}")
+            return None
+        finally:
+            if upload_id and not multipart_completed:
+                abort_fn = getattr(bucket, "abort_multipart_upload", None)
+                if callable(abort_fn):
+                    try:
+                        abort_fn(object_name, upload_id)
+                    except Exception as abort_err:
+                        logger.debug(f"【115】中止分片上传失败: {abort_err}")
+            progress_callback(100)
+
         # 返回结果
         uploaded_item = self.get_item(target_path)
         if uploaded_item:
@@ -812,9 +941,46 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
             modify_time=local_path.stat().st_mtime if local_path.exists() else None,
         )
 
+    def _open_download_stream(self, download_url: str):
+        """
+        打开下载流；对第三方 CDN 直链剥离 115 Bearer Authorization 头。
+        """
+        if self._is_same_origin(download_url, self.base_url):
+            return self.session.stream("GET", download_url)
+
+        clean_headers = {
+            "User-Agent": "W115Storage/2.0",
+            "Accept-Encoding": "gzip, deflate",
+        }
+        session_headers = getattr(self.session, "headers", None)
+        if session_headers:
+            for k, v in dict(session_headers).items():
+                if str(k).lower() != "authorization":
+                    clean_headers[k] = v
+
+        if isinstance(self.session, httpx.Client):
+            return httpx.stream(
+                "GET",
+                download_url,
+                headers=clean_headers,
+                follow_redirects=True,
+                timeout=self.session.timeout,
+            )
+
+        # 兼容测试中仅定义 stream(method, url) 的伪造会话
+        try:
+            sig = inspect.signature(self.session.stream)
+            if "headers" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return self.session.stream("GET", download_url, headers=clean_headers)
+        except (TypeError, ValueError):
+            pass
+        return self.session.stream("GET", download_url)
+
     def download(self, fileitem: schemas.FileItem, path: Path = None) -> Optional[Path]:
         """
-        带实时进度显示的下载
+        带实时进度显示的下载；防空 dict 越界、剥离第三方 CDN Authorization、取消/异常删残片。
         """
         detail = self.get_item(Path(fileitem.path))
         if not detail:
@@ -824,11 +990,13 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         download_info = self._request_api(
             "POST", "/open/ufile/downurl", "data", data={"pick_code": detail.pickcode}
         )
-        if not download_info:
+        if not isinstance(download_info, dict) or not download_info:
             logger.error(f"【115】获取下载链接失败: {fileitem.name}")
             return None
 
-        download_url = list(download_info.values())[0].get("url", {}).get("url")
+        first_entry = next(iter(download_info.values()), None)
+        url_entry = first_entry.get("url") if isinstance(first_entry, dict) else None
+        download_url = url_entry.get("url") if isinstance(url_entry, dict) else None
         if not download_url:
             logger.error(f"【115】下载链接为空: {fileitem.name}")
             return None
@@ -843,9 +1011,12 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         # 初始化进度条
         logger.info(f"【115】开始下载: {fileitem.name} -> {local_path}")
         progress_callback = transfer_process(Path(fileitem.path).as_posix())
+        completed = False
+        cancelled = False
 
         try:
-            with self.session.stream("GET", download_url) as r:
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._open_download_stream(download_url) as r:
                 r.raise_for_status()
                 downloaded_size = 0
 
@@ -853,61 +1024,105 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
                     for chunk in r.iter_bytes(chunk_size=self.chunk_size):
                         if global_vars.is_transfer_stopped(fileitem.path):
                             logger.info(f"【115】{fileitem.path} 下载已取消！")
+                            cancelled = True
                             r.close()
-                            return None
-                        f.write(chunk)
-                        downloaded_size += len(chunk)
-                        if file_size:
-                            progress = (downloaded_size * 100) / file_size
-                            progress_callback(progress)
+                            break
+                        if chunk:
+                            f.write(chunk)
+                            downloaded_size += len(chunk)
+                            if file_size:
+                                progress = (downloaded_size * 100) / file_size
+                                progress_callback(progress)
 
-                # 完成下载
-                progress_callback(100)
-                logger.info(f"【115】下载完成: {fileitem.name}")
+            if cancelled:
+                return None
+            completed = True
+            logger.info(f"【115】下载完成: {fileitem.name}")
+            return local_path
         except httpx.RequestError as e:
             logger.error(f"【115】下载网络错误: {fileitem.name} - {str(e)}")
-            # 删除可能部分下载的文件
-            if local_path.exists():
-                local_path.unlink()
             return None
         except Exception as e:
             logger.error(f"【115】下载失败: {fileitem.name} - {str(e)}")
-            # 删除可能部分下载的文件
-            if local_path.exists():
-                local_path.unlink()
             return None
-
-        return local_path
+        finally:
+            if not completed and local_path.exists():
+                try:
+                    local_path.unlink()
+                except OSError:
+                    pass
+            progress_callback(100)
 
     def check(self) -> bool:
         return self.access_token is not None
 
     def delete(self, fileitem: schemas.FileItem) -> bool:
         """
-        删除文件/目录
+        删除文件/目录；校验 fileid 非空防 TypeError，并严格校验接口返回值。
         """
+        if not fileitem:
+            return False
+        if fileitem.path:
+            if self._has_parent_traversal(fileitem.path):
+                logger.warn(f"【115】拒绝删除非法路径：{fileitem.path}")
+                return False
+            normalized_del = posixpath.normpath(str(fileitem.path).replace("\\", "/"))
+            if normalized_del.startswith("//"):
+                normalized_del = "/" + normalized_del.lstrip("/")
+            if normalized_del in ("/", ".", ".."):
+                logger.warn(f"【115】不允许删除根目录：{fileitem.path}")
+                return False
+        file_id = fileitem.fileid
+        if file_id is None and fileitem.path:
+            resolved = self.get_item(Path(fileitem.path))
+            if resolved:
+                file_id = resolved.fileid
+        if file_id is None:
+            logger.warn(f"【115】删除失败：缺少 fileid ({fileitem.path})")
+            return False
         try:
-            self._request_api(
-                "POST", "/open/ufile/delete", data={"file_ids": int(fileitem.fileid)}
+            fid_int = int(file_id)
+        except (TypeError, ValueError):
+            logger.warn(f"【115】删除失败：非法 fileid ({file_id})")
+            return False
+        try:
+            resp = self._request_api(
+                "POST", "/open/ufile/delete", data={"file_ids": fid_int}
             )
+            if not isinstance(resp, dict) or not resp.get("state"):
+                return False
             return True
-        except httpx.HTTPError:
+        except (httpx.HTTPError, NoCheckInException):
             return False
 
     def rename(self, fileitem: schemas.FileItem, name: str) -> bool:
         """
         重命名文件/目录
         """
+        if not fileitem or not self._is_safe_single_name(name):
+            logger.warn(f"【115】重命名参数非法: {getattr(fileitem, 'path', None)} -> {name}")
+            return False
+        file_id = fileitem.fileid
+        if file_id is None and fileitem.path:
+            resolved = self.get_item(Path(fileitem.path))
+            if resolved:
+                file_id = resolved.fileid
+        if file_id is None:
+            logger.warn(f"【115】重命名失败：缺少 fileid ({fileitem.path})")
+            return False
+        try:
+            fid_int = int(file_id)
+        except (TypeError, ValueError):
+            logger.warn(f"【115】重命名失败：非法 fileid ({file_id})")
+            return False
         resp = self._request_api(
             "POST",
             "/open/ufile/update",
-            data={"file_id": int(fileitem.fileid), "file_name": name},
+            data={"file_id": fid_int, "file_name": name},
         )
-        if not resp:
+        if not isinstance(resp, dict):
             return False
-        if resp["state"]:
-            return True
-        return False
+        return bool(resp.get("state"))
 
     def __get_info_item(self, path: Path) -> Optional[schemas.FileItem]:
         """
@@ -929,10 +1144,11 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         if not data or not data.get("file_id"):
             # 115 对记录不存在和路径不存在返回不同业务码，两者都可确认目标不存在
             return None
+        is_dir = data["file_category"] == "0"
         return schemas.FileItem(
             storage=self.schema.value,
             fileid=str(data["file_id"]),
-            path=path.as_posix() + ("/" if data["file_category"] == "0" else ""),
+            path=self._format_item_path(path, is_dir),
             type="file" if data["file_category"] == "1" else "dir",
             name=data["file_name"],
             basename=Path(data["file_name"]).stem,
@@ -1011,66 +1227,86 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         """
         复制
         """
-        if fileitem.fileid is None:
-            fileitem = self.get_item(Path(fileitem.path))
-            if not fileitem:
-                logger.warn(f"【115】获取文件 {fileitem.path} 失败！")
-                return False
-        dest_fileitem = self.get_item(path)
-        if not dest_fileitem or dest_fileitem.type != "dir":
-            logger.warn(f"【115】目标路径 {path} 不是一个有效的目录！")
+        if not fileitem or not self._is_safe_single_name(new_name):
+            logger.warn(f"【115】复制参数非法: {getattr(fileitem, 'path', None)} -> {new_name}")
             return False
+        orig_path = fileitem.path
+        if fileitem.fileid is None:
+            if not orig_path:
+                return False
+            resolved = self.get_item(Path(orig_path))
+            if not resolved or resolved.fileid is None:
+                logger.warn(f"【115】获取文件 {orig_path} 失败！")
+                return False
+            fileitem = resolved
+        if path.as_posix() == "/":
+            dest_cid = "0"
+        else:
+            dest_fileitem = self.get_item(path)
+            if not dest_fileitem or dest_fileitem.type != "dir" or dest_fileitem.fileid is None:
+                logger.warn(f"【115】目标路径 {path} 不是一个有效的目录！")
+                return False
+            dest_cid = dest_fileitem.fileid
 
         resp = self._request_api(
             "POST",
             "/open/ufile/copy",
             data={
                 "file_id": int(fileitem.fileid),
-                "pid": int(dest_fileitem.fileid),
+                "pid": int(dest_cid),
             },
         )
-        if not resp:
+        if not isinstance(resp, dict) or not resp.get("state"):
             return False
-        if resp["state"]:
-            new_path = Path(path) / fileitem.name
-            new_item = self.get_item(new_path)
-            if not new_item:
-                return False
-            if self.rename(new_item, new_name):
-                return True
-        return False
+        if fileitem.name == new_name:
+            return True
+        new_path = Path(path) / fileitem.name
+        new_item = self.get_item(new_path)
+        if not new_item:
+            return False
+        return bool(self.rename(new_item, new_name))
 
     def move(self, fileitem: schemas.FileItem, path: Path, new_name: str) -> bool:
         """
         移动
         """
-        if fileitem.fileid is None:
-            fileitem = self.get_item(Path(fileitem.path))
-            if not fileitem:
-                logger.warn(f"【115】获取文件 {fileitem.path} 失败！")
-                return False
-        dest_fileitem = self.get_item(path)
-        if not dest_fileitem or dest_fileitem.type != "dir":
-            logger.warn(f"【115】目标路径 {path} 不是一个有效的目录！")
+        if not fileitem or not self._is_safe_single_name(new_name):
+            logger.warn(f"【115】移动参数非法: {getattr(fileitem, 'path', None)} -> {new_name}")
             return False
+        orig_path = fileitem.path
+        if fileitem.fileid is None:
+            if not orig_path:
+                return False
+            resolved = self.get_item(Path(orig_path))
+            if not resolved or resolved.fileid is None:
+                logger.warn(f"【115】获取文件 {orig_path} 失败！")
+                return False
+            fileitem = resolved
+        if path.as_posix() == "/":
+            dest_cid = "0"
+        else:
+            dest_fileitem = self.get_item(path)
+            if not dest_fileitem or dest_fileitem.type != "dir" or dest_fileitem.fileid is None:
+                logger.warn(f"【115】目标路径 {path} 不是一个有效的目录！")
+                return False
+            dest_cid = dest_fileitem.fileid
         resp = self._request_api(
             "POST",
             "/open/ufile/move",
             data={
                 "file_ids": int(fileitem.fileid),
-                "to_cid": int(dest_fileitem.fileid),
+                "to_cid": int(dest_cid),
             },
         )
-        if not resp:
+        if not isinstance(resp, dict) or not resp.get("state"):
             return False
-        if resp["state"]:
-            new_path = Path(path) / fileitem.name
-            new_file = self.get_item(new_path)
-            if not new_file:
-                return False
-            if self.rename(new_file, new_name):
-                return True
-        return False
+        if fileitem.name == new_name:
+            return True
+        new_path = Path(path) / fileitem.name
+        new_file = self.get_item(new_path)
+        if not new_file:
+            return False
+        return bool(self.rename(new_file, new_name))
 
     def link(self, fileitem: schemas.FileItem, target_file: Path) -> bool:
         pass

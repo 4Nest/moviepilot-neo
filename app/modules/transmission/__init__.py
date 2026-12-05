@@ -222,7 +222,7 @@ class TransmissionModule(_ModuleBase, _DownloaderBase[Transmission]):
         if not wanted or not episodes or not set(episodes).issubset(matched):
             return False, f"{state_failure}：未找到目标集数 {sorted(set(episodes or set()) - matched)}，请检查季集映射"
         if not server.set_files(torrent_hash, wanted) \
-                or not server.set_unwanted_files(torrent_hash, unwanted):
+                or (unwanted and not server.set_unwanted_files(torrent_hash, unwanted)):
             return False, f"{state_failure}：文件选择设置未确认"
         if not server.start_torrents(torrent_hash):
             server.stop_torrents(torrent_hash)
@@ -316,13 +316,19 @@ class TransmissionModule(_ModuleBase, _DownloaderBase[Transmission]):
         # 如果要选择文件则先暂停
         is_paused = True if episodes else False
 
-        # 标签
+        # 标签：自定义 label 与内置 TORRENT_TAG 合并去重，确保任务仍可被系统可见与管理
+        merged_labels: List[str] = []
         if label:
-            labels = label.split(',')
-        elif settings.TORRENT_TAG:
-            labels = settings.TORRENT_TAG.split(',')
-        else:
-            labels = None
+            for item in label.split(","):
+                cleaned = item.strip()
+                if cleaned and cleaned not in merged_labels:
+                    merged_labels.append(cleaned)
+        if settings.TORRENT_TAG:
+            for item in str(settings.TORRENT_TAG).split(","):
+                cleaned = item.strip()
+                if cleaned and cleaned not in merged_labels:
+                    merged_labels.append(cleaned)
+        labels = merged_labels or None
         # 添加任务
         added_torrent, already_exists = self._add_torrent_to_server(
             server,
@@ -377,8 +383,10 @@ class TransmissionModule(_ModuleBase, _DownloaderBase[Transmission]):
                                 message = "下载任务已存在"
                             # 种子标签
                             existing_labels = [
-                                str(tag).strip() for tag in torrent.labels
-                            ] if hasattr(torrent, "labels") else []
+                                str(tag).strip()
+                                for tag in (getattr(torrent, "labels", None) or [])
+                                if str(tag).strip()
+                            ]
                             if "已整理" in existing_labels:
                                 existing_labels.remove("已整理")
                                 server.set_torrent_tag(ids=torrent_hash, tags=existing_labels)
@@ -524,7 +532,7 @@ class TransmissionModule(_ModuleBase, _DownloaderBase[Transmission]):
                 try:
                     for torrent_info in torrents:
                         # 含"已整理"tag的不处理
-                        if "已整理" in torrent_info.labels or []:
+                        if "已整理" in (getattr(torrent_info, "labels", None) or []):
                             continue
                         # 下载路径
                         path = torrent_info.download_dir
@@ -617,9 +625,9 @@ class TransmissionModule(_ModuleBase, _DownloaderBase[Transmission]):
             return DownloadTaskState.DOWNLOADING.value
         return DownloadTaskState.COMPLETED.value
 
-    def transfer_completed(self, hashs: str, downloader: Optional[str] = None) -> None:
+    def transfer_completed(self, hashs: Union[str, list], downloader: Optional[str] = None) -> None:
         """
-        转移完成后的处理
+        转移完成后的处理（多 hash 逐任务读写标签，避免互相覆盖）
         :param hashs:  种子Hash
         :param downloader:  下载器
         """
@@ -627,14 +635,13 @@ class TransmissionModule(_ModuleBase, _DownloaderBase[Transmission]):
         server: Transmission = self.get_instance(downloader)
         if not server:
             return None
-        # 获取原标签
-        org_tags = server.get_torrent_tags(ids=hashs)
-        # 种子打上已整理标签
-        if org_tags:
-            tags = org_tags + ['已整理']
-        else:
-            tags = ['已整理']
-        server.set_torrent_tag(ids=hashs, tags=tags)
+        hash_list = [hashs] if isinstance(hashs, str) else list(hashs or [])
+        for tid in hash_list:
+            if not tid:
+                continue
+            org_tags = server.get_torrent_tags(ids=tid) or []
+            tags = list(dict.fromkeys([*org_tags, "已整理"]))
+            server.set_torrent_tag(ids=tid, tags=tags)
         return None
 
     def remove_torrents(self, hashs: Union[str, list], delete_file: Optional[bool] = True,
@@ -655,7 +662,7 @@ class TransmissionModule(_ModuleBase, _DownloaderBase[Transmission]):
     def set_torrents_tag(self, hashs: Union[str, list], tags: list,
                         downloader: Optional[str] = None) -> Optional[bool]:
         """
-        设置种子标签
+        设置种子标签（多 hash 逐任务读写追加，避免单任务标签覆盖全部任务）
         :param hashs:  种子Hash
         :param tags:  标签列表
         :param downloader:  下载器
@@ -665,9 +672,17 @@ class TransmissionModule(_ModuleBase, _DownloaderBase[Transmission]):
         server: Transmission = self.get_instance(downloader)
         if not server:
             return None
-        # 获取原标签，TR默认会覆盖，需追加
-        org_tags = server.get_torrent_tags(ids=hashs)
-        return server.set_torrent_tag(ids=hashs, tags=tags, org_tags=org_tags)
+        hash_list = [hashs] if isinstance(hashs, str) else list(hashs or [])
+        if not hash_list:
+            return False
+        all_ok = True
+        for tid in hash_list:
+            if not tid:
+                continue
+            org_tags = server.get_torrent_tags(ids=tid) or []
+            if not server.set_torrent_tag(ids=tid, tags=tags, org_tags=org_tags):
+                all_ok = False
+        return all_ok
 
     def update_torrent(
             self,

@@ -1,6 +1,6 @@
 import threading
 
-from pyparsing import Forward, Literal, Word, alphas, infix_notation, opAssoc, alphanums, Combine, nums, ParseResults
+from pyparsing import Literal, Word, alphas, infix_notation, opAssoc, alphanums, Combine, nums, ParseResults
 
 from app.utils import rust_accel
 
@@ -16,8 +16,6 @@ class RuleParser:
         """
         with self._lock:
             if not hasattr(self._thread_local, 'initialized'):
-                # 表达式
-                expr: Forward = Forward()
                 # 原子
                 atom: Combine = Combine(Word(alphas, alphanums) | (Word(nums) + Word(alphas, alphanums)))
                 # 逻辑非操作符
@@ -26,14 +24,12 @@ class RuleParser:
                 operator_or: Literal = Literal('|').set_parse_action(lambda t: 'or')
                 # 逻辑与操作符
                 operator_and: Literal = Literal('&').set_parse_action(lambda t: 'and')
-                # 定义表达式的语法规则
-                expr <<= (operator_not + expr) | atom | ('(' + expr + ')')
 
-                # 运算符优先级
-                self.expr = infix_notation(expr,
-                                          [(operator_not, 1, opAssoc.RIGHT),
-                                           (operator_and, 2, opAssoc.LEFT),
-                                           (operator_or, 2, opAssoc.LEFT)])
+                # 直接由 infix_notation 处理括号分组与运算符优先级，避免字面量 '(' / ')' 泄漏到 AST
+                self.expr = infix_notation(atom,
+                                           [(operator_not, 1, opAssoc.RIGHT),
+                                            (operator_and, 2, opAssoc.LEFT),
+                                            (operator_or, 2, opAssoc.LEFT)])
 
                 self._thread_local.expr = self.expr
                 self._thread_local.initialized = True
@@ -53,7 +49,7 @@ class RuleParser:
         rust_result = rust_accel.parse_filter_rule(expression)
         if rust_result is not None:
             return _RustParseResults(rust_result)
-        return self.expr.parse_string(expression)
+        return self.expr.parse_string(expression, parse_all=True)
 
 
 class _RustParseResults(list):

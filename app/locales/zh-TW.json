@@ -354,9 +354,194 @@
     "用户未启用": "使用者未啟用",
     "该内部凭据不支持直接读取": "該內部憑證不支援直接讀取",
     "该内部凭据不支持直接修改": "該內部憑證不支援直接修改",
-    "当前没有处于熔断或异常状态的站点": "目前沒有處於熔斷或異常狀態的站點"
+    "当前没有处于熔断或异常状态的站点": "目前沒有處於熔斷或異常狀態的站點",
+    "无效的任务 Hash": "無效的任務 Hash",
+    "分页参数无效": "分頁參數無效",
+    "记录ID不能为空": "記錄 ID 不能為空",
+    "保存分类策略配置失败": "儲存分類策略設定失敗",
+    "未找到指定的媒体服务器": "找不到指定的媒體伺服器",
+    "无权查询其他用户的二次验证状态": "無權查詢其他使用者的二次驗證狀態",
+    "已开启二次验证，请先关闭后再重新绑定": "已開啟二次驗證，請先關閉後再重新綁定",
+    "验证码绑定会话已失效，请重新生成二维码": "驗證碼綁定工作階段已失效，請重新產生 QR 碼",
+    "验证密钥无效或已过期，请重新生成二维码": "驗證金鑰無效或已過期，請重新產生 QR 碼",
+    "已开启二次验证，请先关闭或提供正确的当前登录密码": "已開啟二次驗證，請先關閉或提供正確的目前登入密碼",
+    "文件不存在或下载失败": "檔案不存在或下載失敗",
+    "图片不存在或读取出错": "圖片不存在或讀取錯誤",
+    "图片文件过大，超过预览限制": "圖片檔案過大，超過預覽限制",
+    "配置载荷必须是字典": "設定載荷必須是字典",
+    "订阅下载回填配置必须是字段列表": "訂閱下載回填設定必須是欄位清單",
+    "默认订阅规则必须是字典格式": "預設訂閱規則必須是字典格式",
+    "分类订阅规则必须是列表格式": "分類訂閱規則必須是清單格式",
+    "头像文件不能为空": "頭像檔案不能為空",
+    "头像文件大小不能超过 2MB": "頭像檔案大小不能超過 2MB",
+    "不支持的头像图片格式": "不支援的頭像圖片格式",
+    "Webhook token 校验不通过": "Webhook token 驗證不通過",
+    "重复事件已忽略": "重複事件已忽略",
+    "Webhook 请求过于频繁，请稍后重试": "Webhook 請求過於頻繁，請稍後重試",
+    "无效的 Content-Length 请求头": "無效的 Content-Length 請求標頭",
+    "无效的表单请求体": "無效的表單請求內容"
   },
   "message_patterns": [
+    {
+      "source": "{field} 第 {line} 行语法错误：{reason}",
+      "target": "{field} 第 {line} 行語法錯誤：{reason}"
+    },
+    {
+      "source": "{field} 包含不允许的模板指令：{tag}",
+      "target": "{field} 包含不允許的範本指令：{tag}"
+    },
+    {
+      "source": "{field} 包含不允许的变量引用：{name}",
+      "target": "{field} 包含不允許的變數引用：{name}"
+    },
+    {
+      "source": "{field} 禁止访问内部或私有属性：{attr}",
+      "target": "{field} 禁止存取內部或私有屬性：{attr}"
+    },
+    {
+      "source": "{field} 禁止通过下标访问内部属性：{attr}",
+      "target": "{field} 禁止透過下標存取內部屬性：{attr}"
+    },
+    {
+      "source": "{field} 包含不允许的过滤器：{name}",
+      "target": "{field} 包含不允許的過濾器：{name}"
+    },
+    {
+      "source": "{field} 禁止调用方法：{name}",
+      "target": "{field} 禁止呼叫方法：{name}"
+    },
+    {
+      "source": "{field} 禁止调用函数：{name}",
+      "target": "{field} 禁止呼叫函式：{name}"
+    },
+    {
+      "source": "{field} 包含不允许的动态函数调用表达式",
+      "target": "{field} 包含不允許的動態函式呼叫運算式"
+    },
+    {
+      "source": "{field}必须使用 {schemes} 协议且包含有效主机",
+      "target": "{field}必須使用 {schemes} 通訊協定且包含有效主機"
+    },
+    {
+      "source": "{field}不允许携带账号凭据",
+      "target": "{field}不允許攜帶帳號憑證"
+    },
+    {
+      "source": "{field}官方地址必须使用 HTTPS",
+      "target": "{field}官方位址必須使用 HTTPS"
+    },
+    {
+      "source": "{field}主机名无效",
+      "target": "{field}主機名稱無效"
+    },
+    {
+      "source": "{field}禁止指向私网、回环或不可解析地址",
+      "target": "{field}禁止指向私網、迴環或不可解析位址"
+    },
+    {
+      "source": "{field}禁止指向回环、链路本地或云元数据地址",
+      "target": "{field}禁止指向迴環、鏈路本地或雲中繼資料位址"
+    },
+    {
+      "source": "{field}禁止指向私网、回环或不可解析地址（如为自建内网反代，请将对应网段加入 NOTIFICATION_ALLOWED_PRIVATE_RANGES）",
+      "target": "{field}禁止指向私網、迴環或不可解析位址（如為自建內網反代，請將對應網段加入 NOTIFICATION_ALLOWED_PRIVATE_RANGES）"
+    },
+    {
+      "source": "{field}禁止指向本地或内网地址",
+      "target": "{field}禁止指向本機或內網位址"
+    },
+    {
+      "source": "{field}长度超过上限（{limit} 字符）",
+      "target": "{field}長度超過上限（{limit} 字元）"
+    },
+    {
+      "source": "{field}保存路径必须为字符串",
+      "target": "{field}儲存路徑必須為字串"
+    },
+    {
+      "source": "{field}保存路径无效：{reason}",
+      "target": "{field}儲存路徑無效：{reason}"
+    },
+    {
+      "source": "{field}必须为字符串",
+      "target": "{field}必須為字串"
+    },
+    {
+      "source": "修改 {field} 后必须重新填写明文凭证，禁止复用已保存的遮罩凭证",
+      "target": "修改 {field} 後必須重新填寫明文憑證，禁止重複使用已儲存的遮罩憑證"
+    },
+    {
+      "source": "安全配置项禁止通过接口修改：{keys}",
+      "target": "安全設定項禁止透過介面修改：{keys}"
+    },
+    {
+      "source": "敏感安全配置 '{key}' 不支持读取",
+      "target": "敏感安全設定 '{key}' 不支援讀取"
+    },
+    {
+      "source": "安全配置项 '{key}' 禁止通过接口修改",
+      "target": "安全設定項 '{key}' 禁止透過介面修改"
+    },
+    {
+      "source": "安全配置项 '{key}' 禁止修改",
+      "target": "安全設定項 '{key}' 禁止修改"
+    },
+    {
+      "source": "订阅下载回填包含不支持的字段：{fields}",
+      "target": "訂閱下載回填包含不支援的欄位：{fields}"
+    },
+    {
+      "source": "分类订阅规则第 {index} 条必须是对象",
+      "target": "分類訂閱規則第 {index} 條必須是物件"
+    },
+    {
+      "source": "分类订阅规则第 {index} 条媒体类型无效：{mtype}",
+      "target": "分類訂閱規則第 {index} 條媒體類型無效：{mtype}"
+    },
+    {
+      "source": "分类订阅规则第 {index} 条分类列表格式无效",
+      "target": "分類訂閱規則第 {index} 條分類清單格式無效"
+    },
+    {
+      "source": "无效的媒体类型：{mtype}",
+      "target": "無效的媒體類型：{mtype}"
+    },
+    {
+      "source": "无效的媒体类型: {mtype}",
+      "target": "無效的媒體類型: {mtype}"
+    },
+    {
+      "source": "无效的媒体ID：{mediaid}",
+      "target": "無效的媒體 ID：{mediaid}"
+    },
+    {
+      "source": "无效的季数参数：{season}",
+      "target": "無效的季數參數：{season}"
+    },
+    {
+      "source": "无效的站点ID参数：{sites}",
+      "target": "無效的站點 ID 參數：{sites}"
+    },
+    {
+      "source": "count 必须在 {min_val} 到 {max_val} 之间",
+      "target": "count 必須在 {min_val} 到 {max_val} 之間"
+    },
+    {
+      "source": "不支持 {storage} 的二维码生成",
+      "target": "不支援 {storage} 的 QR 碼產生"
+    },
+    {
+      "source": "不支持 {storage} 的登录确认",
+      "target": "不支援 {storage} 的登入確認"
+    },
+    {
+      "source": "整理记录缺少源文件信息，ID：{history_id}",
+      "target": "整理記錄缺少來源檔案資訊，ID：{history_id}"
+    },
+    {
+      "source": "Webhook 请求体超过大小上限（{limit} 字节）",
+      "target": "Webhook 請求內容超過大小上限（{limit} 位元組）"
+    },
     {
       "source": "已解除 {domain} 的熔断与异常状态",
       "target": "已解除 {domain} 的熔斷與異常狀態"

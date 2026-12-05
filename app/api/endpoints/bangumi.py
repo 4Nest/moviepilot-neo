@@ -1,6 +1,6 @@
-from typing import List, Any, Optional
+from typing import Annotated, Any, List, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 
 from app import schemas
 from app.chain.bangumi import BangumiChain
@@ -8,6 +8,8 @@ from app.core.context import MediaInfo
 from app.core.security import verify_token
 
 router = APIRouter()
+PageParam = Annotated[int, Query(ge=1)]
+CountParam = Annotated[int, Query(ge=1)]
 
 
 @router.get(
@@ -17,8 +19,8 @@ router = APIRouter()
 )
 async def bangumi_credits(
     bangumiid: int,
-    page: Optional[int] = 1,
-    count: Optional[int] = 20,
+    page: PageParam = 1,
+    count: CountParam = 20,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
@@ -37,8 +39,8 @@ async def bangumi_credits(
 )
 async def bangumi_recommend(
     bangumiid: int,
-    page: Optional[int] = 1,
-    count: Optional[int] = 20,
+    page: PageParam = 1,
+    count: CountParam = 20,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
@@ -51,7 +53,9 @@ async def bangumi_recommend(
 
 
 @router.get(
-    "/person/{person_id}", summary="人物详情", response_model=schemas.MediaPerson
+    "/person/{person_id}",
+    summary="人物详情",
+    response_model=Optional[schemas.MediaPerson],
 )
 async def bangumi_person(
     person_id: int, _: schemas.TokenPayload = Depends(verify_token)
@@ -69,8 +73,8 @@ async def bangumi_person(
 )
 async def bangumi_person_credits(
     person_id: int,
-    page: Optional[int] = 1,
-    count: Optional[int] = 20,
+    page: PageParam = 1,
+    count: CountParam = 20,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """

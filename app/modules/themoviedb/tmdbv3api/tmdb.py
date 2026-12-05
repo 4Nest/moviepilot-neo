@@ -17,10 +17,20 @@ from .exceptions import TMDbException
 logger = logging.getLogger(__name__)
 
 
+class _TMDbRateLimited(TMDbException):
+    """内部限流信号异常：拦截 HTTP 429 避免写入缓存，并携带响应头供上层有界退避重试。"""
+
+    def __init__(self, message: str, headers=None):
+        super().__init__(message)
+        self.headers = dict(headers or {})
+
+
 class TMDb(object):
     """TMDB API 基础请求客户端。"""
 
     _RESPONSE_SNAPSHOT_MARKER = "__mp_tmdb_response_snapshot__"
+    _MAX_RATE_LIMIT_SLEEP = 30
+    _MAX_RATE_LIMIT_RETRIES = 3
 
     def __init__(self, session=None, language=None):
         self._api_key = settings.TMDB_API_KEY
@@ -173,14 +183,24 @@ class TMDb(object):
     @classmethod
     def _snapshot_response(cls, response):
         """
-        生成可缓存的响应快照，并在入缓存前拦截明显异常的TMDB响应结构。
+        生成可缓存的响应快照，并在入缓存前拦截 429/非2xx 状态码与错误 JSON，避免毒化长期缓存。
         """
+        status_code = getattr(response, "status_code", None)
+        headers = dict(getattr(response, "headers", {}) or {})
+        if status_code == 429:
+            raise _TMDbRateLimited(
+                "达到请求频率限制，请稍后再试！",
+                headers=headers,
+            )
         json_data = cls._decode_response_json(response)
         cls._validate_json_response(json_data)
+        cls._handle_errors(json_data)
+        if status_code is not None and not 200 <= int(status_code) < 300:
+            raise TMDbException(f"TheMovieDb 请求失败，HTTP状态码：{status_code}")
         # Redis 不能稳定序列化 requests/httpx 响应对象，缓存里只保留当前流程会用到的数据。
         return {
             cls._RESPONSE_SNAPSHOT_MARKER: True,
-            "headers": dict(response.headers.items()),
+            "headers": headers,
             "json": json_data,
         }
 
@@ -317,22 +337,48 @@ class TMDb(object):
         }
 
         if "x-ratelimit-remaining" in normalized_headers:
-            self._remaining = int(normalized_headers["x-ratelimit-remaining"])
+            try:
+                self._remaining = int(normalized_headers["x-ratelimit-remaining"])
+            except (TypeError, ValueError):
+                pass
 
         if "x-ratelimit-reset" in normalized_headers:
-            self._reset = int(normalized_headers["x-ratelimit-reset"])
+            try:
+                self._reset = int(normalized_headers["x-ratelimit-reset"])
+            except (TypeError, ValueError):
+                pass
 
     def _handle_rate_limit(self):
-        if self._remaining < 1:
-            current_time = int(time.time())
-            sleep_time = self._reset - current_time
-
-            if self.wait_on_rate_limit:
-                logger.warning("达到请求频率限制，休眠：%d 秒..." % sleep_time)
-                return abs(sleep_time)
-            else:
+        if self._remaining is not None and self._remaining < 1:
+            if not self.wait_on_rate_limit:
                 raise TMDbException("达到请求频率限制，请稍后再试！")
+            if self._reset is None:
+                sleep_time = 1
+            else:
+                current_time = int(time.time())
+                sleep_time = max(0, int(self._reset) - current_time)
+            sleep_time = min(sleep_time, self._MAX_RATE_LIMIT_SLEEP)
+            if sleep_time > 0:
+                logger.warning("达到请求频率限制，休眠：%d 秒..." % sleep_time)
+            return sleep_time
         return 0
+
+    def _compute_retry_after_sleep(self, headers) -> int:
+        """
+        针对 HTTP 429 限流响应计算受限休眠秒数（优先读取 Retry-After / X-RateLimit-Reset）。
+        """
+        if not self.wait_on_rate_limit:
+            raise TMDbException("达到请求频率限制，请稍后再试！")
+        retry_after = self._get_header_value(headers or {}, "Retry-After")
+        if retry_after is not None:
+            try:
+                return min(max(0, int(float(retry_after))), self._MAX_RATE_LIMIT_SLEEP)
+            except (TypeError, ValueError):
+                pass
+        if self._reset is not None:
+            current_time = int(time.time())
+            return min(max(0, int(self._reset) - current_time), self._MAX_RATE_LIMIT_SLEEP)
+        return 1
 
     def _process_json_response(self, json_data, is_async=False):
         """
@@ -362,65 +408,113 @@ class TMDb(object):
             raise TMDbException(json_data["errors"])
 
         if "success" in json_data and json_data["success"] is False:
-            raise TMDbException(json_data["status_message"])
+            raise TMDbException(
+                json_data.get("status_message") or "TheMovieDb 请求失败"
+            )
 
     def _request_obj(self, action, params="", call_cached=True,
                      method="GET", data=None, json=None, key=None):
         self._validate_api_key()
         url = self._build_url(action, params)
 
-        with fresh(not call_cached or method == "POST"):
-            req = self.request(method, url, data, json,
-                                      _ts=datetime.strftime(datetime.now(), '%Y%m%d'))
+        for attempt in range(self._MAX_RATE_LIMIT_RETRIES + 1):
+            use_fresh = not call_cached or method == "POST" or attempt > 0
+            try:
+                with fresh(use_fresh):
+                    req = self.request(
+                        method,
+                        url,
+                        data,
+                        json,
+                        _ts=datetime.strftime(datetime.now(), '%Y%m%d'),
+                    )
+            except _TMDbRateLimited as err:
+                self._handle_headers(err.headers)
+                sleep_time = self._compute_retry_after_sleep(err.headers)
+                if attempt >= self._MAX_RATE_LIMIT_RETRIES:
+                    raise TMDbException(
+                        "达到请求频率限制，重试次数已达上限，请稍后再试！"
+                    ) from err
+                if sleep_time > 0:
+                    logger.warning("达到请求频率限制，将在 %d 秒后重试..." % sleep_time)
+                    time.sleep(sleep_time)
+                continue
 
-        if req is None:
-            return None
+            if req is None:
+                return None
 
-        self._handle_headers(self._get_response_headers(req))
+            self._handle_headers(self._get_response_headers(req))
 
-        rate_limit_result = self._handle_rate_limit()
-        if rate_limit_result:
-            logger.warning("达到请求频率限制，将在 %d 秒后重试..." % rate_limit_result)
-            time.sleep(rate_limit_result)
-            return self._request_obj(action, params, False, method, data, json, key)
+            rate_limit_result = self._handle_rate_limit()
+            if rate_limit_result > 0:
+                if attempt >= self._MAX_RATE_LIMIT_RETRIES:
+                    raise TMDbException("达到请求频率限制，重试次数已达上限，请稍后再试！")
+                logger.warning("达到请求频率限制，将在 %d 秒后重试..." % rate_limit_result)
+                time.sleep(rate_limit_result)
+                continue
 
-        json_data = self._get_response_json(req)
-        self._validate_json_response(json_data)
-        self._process_json_response(json_data, is_async=False)
-        self._handle_errors(json_data)
+            json_data = self._get_response_json(req)
+            self._validate_json_response(json_data)
+            self._process_json_response(json_data, is_async=False)
+            self._handle_errors(json_data)
 
-        if key:
-            return self._get_json_key(json_data, key)
-        return json_data
+            if key:
+                return self._get_json_key(json_data, key)
+            return json_data
+
+        raise TMDbException("达到请求频率限制，重试次数已达上限，请稍后再试！")
 
     async def _async_request_obj(self, action, params="", call_cached=True,
                                  method="GET", data=None, json=None, key=None):
         self._validate_api_key()
         url = self._build_url(action, params)
 
-        async with async_fresh(not call_cached or method == "POST"):
-            req = await self.async_request(method, url, data, json,
-                                           _ts=datetime.strftime(datetime.now(), '%Y%m%d'))
+        for attempt in range(self._MAX_RATE_LIMIT_RETRIES + 1):
+            use_fresh = not call_cached or method == "POST" or attempt > 0
+            try:
+                async with async_fresh(use_fresh):
+                    req = await self.async_request(
+                        method,
+                        url,
+                        data,
+                        json,
+                        _ts=datetime.strftime(datetime.now(), '%Y%m%d'),
+                    )
+            except _TMDbRateLimited as err:
+                self._handle_headers(err.headers)
+                sleep_time = self._compute_retry_after_sleep(err.headers)
+                if attempt >= self._MAX_RATE_LIMIT_RETRIES:
+                    raise TMDbException(
+                        "达到请求频率限制，重试次数已达上限，请稍后再试！"
+                    ) from err
+                if sleep_time > 0:
+                    logger.warning("达到请求频率限制，将在 %d 秒后重试..." % sleep_time)
+                    await asyncio.sleep(sleep_time)
+                continue
 
-        if req is None:
-            return None
+            if req is None:
+                return None
 
-        self._handle_headers(self._get_response_headers(req))
+            self._handle_headers(self._get_response_headers(req))
 
-        rate_limit_result = self._handle_rate_limit()
-        if rate_limit_result:
-            logger.warning("达到请求频率限制，将在 %d 秒后重试..." % rate_limit_result)
-            await asyncio.sleep(rate_limit_result)
-            return await self._async_request_obj(action, params, False, method, data, json, key)
+            rate_limit_result = self._handle_rate_limit()
+            if rate_limit_result > 0:
+                if attempt >= self._MAX_RATE_LIMIT_RETRIES:
+                    raise TMDbException("达到请求频率限制，重试次数已达上限，请稍后再试！")
+                logger.warning("达到请求频率限制，将在 %d 秒后重试..." % rate_limit_result)
+                await asyncio.sleep(rate_limit_result)
+                continue
 
-        json_data = self._get_response_json(req)
-        self._validate_json_response(json_data)
-        self._process_json_response(json_data, is_async=True)
-        self._handle_errors(json_data)
+            json_data = self._get_response_json(req)
+            self._validate_json_response(json_data)
+            self._process_json_response(json_data, is_async=True)
+            self._handle_errors(json_data)
 
-        if key:
-            return self._get_json_key(json_data, key)
-        return json_data
+            if key:
+                return self._get_json_key(json_data, key)
+            return json_data
+
+        raise TMDbException("达到请求频率限制，重试次数已达上限，请稍后再试！")
 
     def close(self):
         if self._session:

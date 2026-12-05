@@ -5,6 +5,7 @@ from app.core.config import settings
 from app.log import logger
 from app.utils.crypto import CryptoJsUtils, HashUtils
 from app.utils.http import RequestUtils
+from app.utils.security import SecurityUtils
 from app.utils.string import StringUtils
 from app.utils.url import UrlUtils
 
@@ -69,18 +70,28 @@ class CookieCloudHelper:
             except Exception as e:
                 return {}, "cookie解密失败：" + str(e)
 
-        if not result:
+        if not result or not isinstance(result, dict):
             return {}, "cookie解密为空"
 
-        if result.get("cookie_data"):
-            contents = result.get("cookie_data")
+        cookie_data = result.get("cookie_data")
+        if isinstance(cookie_data, dict):
+            contents = cookie_data
         else:
             contents = result
         # 整理数据,使用domain域名的最后两级作为分组依据
         domain_groups = {}
-        for site, cookies in contents.items():
+        for _, cookies in contents.items():
+            if not isinstance(cookies, list):
+                continue
             for cookie in cookies:
-                domain_key = StringUtils.get_url_domain(cookie.get("domain"))
+                if not isinstance(cookie, dict):
+                    continue
+                domain_raw = cookie.get("domain")
+                if not isinstance(domain_raw, str) or not domain_raw.strip():
+                    continue
+                domain_key = StringUtils.get_url_domain(domain_raw)
+                if not domain_key:
+                    continue
                 if not domain_groups.get(domain_key):
                     domain_groups[domain_key] = [cookie]
                 else:
@@ -94,7 +105,10 @@ class CookieCloudHelper:
             # 只有cf的cookie过滤掉
             cloudflare_cookie = True
             for content in content_list:
-                if content["name"] != "cf_clearance":
+                if not isinstance(content, dict):
+                    continue
+                cookie_name = content.get("name")
+                if cookie_name and cookie_name != "cf_clearance":
                     cloudflare_cookie = False
                     break
             if cloudflare_cookie:
@@ -103,9 +117,12 @@ class CookieCloudHelper:
             cookie_str = ";".join(
                 [f"{content.get('name')}={content.get('value')}"
                  for content in content_list
-                 if content.get("name") and content.get("name") not in self._ignore_cookies]
+                 if isinstance(content, dict)
+                 and content.get("name")
+                 and content.get("name") not in self._ignore_cookies]
             )
-            ret_cookies[domain] = cookie_str
+            if cookie_str:
+                ret_cookies[domain] = cookie_str
         return ret_cookies, ""
 
     def __get_crypt_key(self) -> bytes:
@@ -117,9 +134,19 @@ class CookieCloudHelper:
 
     def __load_local_encrypt_data(self, uuid: str) -> Dict[str, Any]:
         """
-        获取本地CookieCloud数据
+        获取本地CookieCloud数据（严格校验目标路径落在 COOKIE_PATH 内防路径穿越）
         """
+        if not uuid or "/" in uuid or "\\" in uuid or ".." in uuid:
+            logger.warn(f"拦截非法的本地CookieCloud UUID：{uuid}")
+            return {}
         file_path = self._local_path / f"{uuid}.json"
+        if not SecurityUtils.is_safe_path(
+            base_path=self._local_path,
+            user_path=file_path,
+            allowed_suffixes={".json"},
+        ):
+            logger.warn(f"拦截越界的本地CookieCloud文件路径：{file_path}")
+            return {}
         # 检查文件是否存在
         if not file_path.exists():
             logger.warn(f"本地CookieCloud文件不存在：{file_path}")

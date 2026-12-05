@@ -137,7 +137,11 @@ def test_colapt_can_be_added_through_site_endpoint(monkeypatch, directory):
     monkeypatch.setattr(site_endpoint, "SitesHelper", lambda: helper)
     monkeypatch.setattr(site_endpoint.Site, "async_get_by_domain", AsyncMock(return_value=None))
     saved = {}
-    monkeypatch.setattr(site_endpoint.Site, "create", lambda self, db: saved.update(self.to_dict()))
+
+    async def _fake_async_create(self, _db):
+        saved.update(self.to_dict())
+
+    monkeypatch.setattr(site_endpoint.Site, "async_create", _fake_async_create)
     monkeypatch.setattr(site_endpoint.eventmanager, "async_send_event", AsyncMock())
     form = schemas.Site(url="https://www.colapt.com/", apikey="test-key")
     result = asyncio.run(site_endpoint.add_site(db=Mock(), site_in=form, _=Mock()))

@@ -124,9 +124,11 @@ class LocalStorage(StorageBase):
         :param fileitem: 父目录
         :param name: 目录名
         """
-        if not fileitem.path:
+        if not fileitem or not fileitem.path or not self._is_safe_single_name(name):
+            logger.warn(f"【本地】创建目录参数非法：{getattr(fileitem, 'path', None)} / {name}")
             return None
-        path_obj = Path(fileitem.path) / name
+        parent_obj = Path(fileitem.path)
+        path_obj = parent_obj / name
         if not path_obj.exists():
             path_obj.mkdir(parents=True, exist_ok=True)
         return self.__get_diritem(path_obj)
@@ -168,38 +170,47 @@ class LocalStorage(StorageBase):
 
     def detail(self, fileitem: schemas.FileItem) -> Optional[schemas.FileItem]:
         """
-        获取文件详情
+        获取文件详情（按实际路径类型区分文件与目录）
         """
-        path_obj = Path(fileitem.path)
-        if not path_obj.exists():
+        if not fileitem or not fileitem.path:
             return None
-        return self.__get_fileitem(path_obj)
+        return self.get_item(Path(fileitem.path))
 
     def delete(self, fileitem: schemas.FileItem) -> bool:
         """
-        删除文件
+        删除文件或目录；先判软链避免目录软链/悬空软链残留，移除 ignore_errors 真实反馈失败。
         """
-        if not fileitem.path:
+        if not fileitem or not fileitem.path:
             return False
-        path_obj = Path(fileitem.path)
-        if not path_obj.exists():
+        raw_path = str(fileitem.path)
+        if any(part == ".." for part in raw_path.replace("\\", "/").split("/")):
+            logger.warn(f"【本地】拒绝删除包含非法路径段的路径：{fileitem.path}")
+            return False
+        path_obj = Path(raw_path)
+        if path_obj == path_obj.parent:
+            logger.warn(f"【本地】不允许删除根目录：{fileitem.path}")
+            return False
+        if not path_obj.is_symlink() and not path_obj.exists():
             return True
         try:
-            if path_obj.is_file():
+            if path_obj.is_symlink() or path_obj.is_file():
                 path_obj.unlink()
             else:
-                shutil.rmtree(path_obj, ignore_errors=True)
+                shutil.rmtree(path_obj)
         except Exception as e:
             logger.error(f"【本地】删除文件失败：{e}")
             return False
-        return True
+        return not path_obj.is_symlink() and not path_obj.exists()
 
     def rename(self, fileitem: schemas.FileItem, name: str) -> bool:
         """
         重命名文件
         """
+        if not fileitem or not fileitem.path or not self._is_safe_single_name(name):
+            logger.warn(f"【本地】重命名参数非法：{getattr(fileitem, 'path', None)} -> {name}")
+            return False
         path_obj = Path(fileitem.path)
-        if not path_obj.exists():
+        if not path_obj.is_symlink() and not path_obj.exists():
             return False
         try:
             path_obj.rename(path_obj.parent / name)
@@ -210,9 +221,15 @@ class LocalStorage(StorageBase):
 
     def download(self, fileitem: schemas.FileItem, path: Path = None) -> Optional[Path]:
         """
-        下载文件
+        下载文件（校验本地文件存在性）
         """
-        return Path(fileitem.path)
+        if not fileitem or not fileitem.path:
+            return None
+        local_path = Path(fileitem.path)
+        if not local_path.exists() or not local_path.is_file():
+            logger.warn(f"【本地】下载文件不存在：{fileitem.path}")
+            return None
+        return local_path
 
     @staticmethod
     def _copy_with_target_permissions(src: Path, dest: Path) -> Path:
@@ -233,14 +250,41 @@ class LocalStorage(StorageBase):
         os.utime(dest, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
         return dest
 
+    @staticmethod
+    def _is_same_file(src: Path, dest: Path) -> bool:
+        """
+        判断两个路径是否指向同一物理文件（含符号链接/硬链接同 inode 场景）。
+        """
+        if not src.exists() or not dest.exists():
+            return False
+        try:
+            return os.path.samefile(src, dest)
+        except OSError:
+            return False
+
+    @staticmethod
+    def _existing_path_for_probe(path: Path) -> Path:
+        """
+        为尚未创建的目标路径定位最近已存在的祖先目录，用于挂载类型与同盘检测。
+        """
+        if path.exists():
+            return path
+        for parent in path.parents:
+            if parent.exists():
+                return parent
+        return path
+
     def _copy_with_progress(self, src: Path, dest: Path) -> bool:
         """
-        分块复制文件并回调进度
+        分块复制文件并回调进度；取消或失败时清理未完成的残片文件。
         """
+        if self._is_same_file(src, dest):
+            return True
         src_stat = src.stat()
         total_size = src_stat.st_size
         copied_size = 0
         progress_callback = transfer_process(src.as_posix())
+        completed = False
         try:
             with open(src, "rb") as fsrc, open(dest, "wb") as fdst:
                 while True:
@@ -253,15 +297,21 @@ class LocalStorage(StorageBase):
                     fdst.write(buf)
                     copied_size += len(buf)
                     # 更新进度
-                    if progress_callback:
+                    if progress_callback and total_size > 0:
                         percent = copied_size / total_size * 100
                         progress_callback(percent)
             os.utime(dest, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
+            completed = True
             return True
         except Exception as e:
             logger.error(f"【本地】复制文件 {src} 失败：{e}")
             return False
         finally:
+            if not completed and dest.exists() and not self._is_same_file(src, dest):
+                try:
+                    dest.unlink()
+                except OSError:
+                    pass
             progress_callback(100)
 
     def upload(
@@ -271,11 +321,18 @@ class LocalStorage(StorageBase):
             new_name: Optional[str] = None
     ) -> Optional[schemas.FileItem]:
         """
-        上传文件（带进度）
+        上传文件（带进度）；同文件跳过覆写与删源防止自毁。
         """
         try:
+            target_name = new_name or path.name
+            if not self._is_safe_single_name(target_name):
+                logger.warn(f"【本地】上传文件名非法：{target_name}")
+                return None
             dir_path = Path(fileitem.path)
-            target_path = dir_path / (new_name or path.name)
+            target_path = dir_path / target_name
+            if self._is_same_file(path, target_path):
+                logger.debug(f"【本地】上传源与目标为同一文件，跳过覆写：{path}")
+                return self.get_item(target_path)
             if self._copy_with_progress(path, target_path):
                 # 上传删除源文件
                 path.unlink()
@@ -287,11 +344,13 @@ class LocalStorage(StorageBase):
     @staticmethod
     def __should_show_progress(src: Path, dest: Path):
         """
-        是否显示进度条
+        是否显示进度条；对尚未创建的 dest 探测其最近已存在祖先目录。
         """
-        src_isnetwork = SystemUtils.is_network_filesystem(src)
-        dest_isnetwork = SystemUtils.is_network_filesystem(dest)
-        if src_isnetwork and dest_isnetwork and SystemUtils.is_same_disk(src, dest):
+        src_probe = LocalStorage._existing_path_for_probe(src)
+        dest_probe = LocalStorage._existing_path_for_probe(dest)
+        src_isnetwork = SystemUtils.is_network_filesystem(src_probe)
+        dest_isnetwork = SystemUtils.is_network_filesystem(dest_probe)
+        if src_isnetwork and dest_isnetwork and SystemUtils.is_same_disk(src_probe, dest_probe):
             return True
         return False
 
@@ -305,8 +364,13 @@ class LocalStorage(StorageBase):
         复制文件（带进度）
         """
         try:
+            if not self._is_safe_single_name(new_name):
+                logger.warn(f"【本地】复制目标文件名非法：{new_name}")
+                return False
             src = Path(fileitem.path)
             dest = path / new_name
+            if self._is_same_file(src, dest):
+                return True
             if self.__should_show_progress(src, dest):
                 if self._copy_with_progress(src, dest):
                     return True
@@ -327,9 +391,12 @@ class LocalStorage(StorageBase):
         移动文件（带进度）
         """
         try:
+            if not self._is_safe_single_name(new_name):
+                logger.warn(f"【本地】移动目标文件名非法：{new_name}")
+                return False
             src = Path(fileitem.path)
             dest = path / new_name
-            if src == dest:
+            if src == dest or self._is_same_file(src, dest):
                 # 目标和源文件相同，直接返回成功，不做任何操作
                 return True
             if self.__should_show_progress(src, dest):

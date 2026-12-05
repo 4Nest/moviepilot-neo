@@ -58,12 +58,19 @@ class InvokePluginAction(BaseAction):
                 logger.error(f"插件不存在: {params.plugin_id}")
                 return context
             actions = plugin_actions[0].get("actions", [])
-            action = next((action for action in actions if action.get("action_id") == params.action_id), None)
+            action = next(
+                (
+                    item for item in actions
+                    if isinstance(item, dict)
+                    and (item.get("id") == params.action_id or item.get("action_id") == params.action_id)
+                ),
+                None,
+            )
             if not action or not action.get("func"):
                 logger.error(f"插件动作不存在: {params.plugin_id} - {params.action_id}")
                 return context
             # 执行插件动作
-            self._success, context = action["func"](context, **params.action_params)
+            self._success, context = action["func"](context, **(params.action_params or {}))
         except Exception as e:
             self._success = False
             logger.error(f"调用插件动作失败: {e}")

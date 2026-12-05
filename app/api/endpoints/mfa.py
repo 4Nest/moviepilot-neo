@@ -4,6 +4,9 @@ MFA (Multi-Factor Authentication) API 端点
 """
 
 from datetime import timedelta
+import hmac
+import threading
+import time
 from typing import Any, Annotated, Optional
 
 from app.helper.sites import SitesHelper
@@ -29,6 +32,48 @@ from app.schemas.types import SystemConfigKey
 from app.utils.otp import OtpUtils
 
 router = APIRouter()
+
+# 服务端短期 OTP 绑定事务（按 user_id 绑定由 /otp/generate 签发的 uri 与 secret，防客户端自造 URI 覆盖）
+_OTP_SETUP_TTL_SECONDS = 300.0
+_OTP_SETUP_LOCK = threading.Lock()
+_OTP_SETUP_CHALLENGES: dict[int, tuple[str, str, float]] = {}
+
+
+def _issue_otp_setup_challenge(user_id: int, uri: str, secret: str) -> None:
+    """登记服务端签发的短期 OTP 绑定挑战，并清理已过期条目。"""
+    now = time.monotonic()
+    expires_at = now + _OTP_SETUP_TTL_SECONDS
+    with _OTP_SETUP_LOCK:
+        stale_keys = [uid for uid, (_, _, exp) in _OTP_SETUP_CHALLENGES.items() if exp <= now]
+        for uid in stale_keys:
+            _OTP_SETUP_CHALLENGES.pop(uid, None)
+        _OTP_SETUP_CHALLENGES[int(user_id)] = (uri, secret, expires_at)
+
+
+def _get_otp_setup_challenge(user_id: int) -> Optional[tuple[str, str]]:
+    """读取用户当前未过期的服务端 OTP 绑定挑战。"""
+    now = time.monotonic()
+    with _OTP_SETUP_LOCK:
+        entry = _OTP_SETUP_CHALLENGES.get(int(user_id))
+        if not entry:
+            return None
+        uri, secret, expires_at = entry
+        if expires_at <= now:
+            _OTP_SETUP_CHALLENGES.pop(int(user_id), None)
+            return None
+        return uri, secret
+
+
+def _consume_otp_setup_challenge(user_id: int) -> None:
+    """验证成功后立即销毁一次性 OTP 绑定挑战。"""
+    with _OTP_SETUP_LOCK:
+        _OTP_SETUP_CHALLENGES.pop(int(user_id), None)
+
+
+def clear_otp_setup_challenges() -> None:
+    """清空服务端 OTP 绑定挑战（供单元测试隔离）。"""
+    with _OTP_SETUP_LOCK:
+        _OTP_SETUP_CHALLENGES.clear()
 
 # ==================== 辅助函数 ====================
 
@@ -108,6 +153,7 @@ class OtpVerifyRequest(schemas.BaseModel):
 
     uri: str
     otpPassword: str
+    password: Optional[str] = None
 
 
 class OtpDisableRequest(schemas.BaseModel):
@@ -128,64 +174,155 @@ class PassKeyDeleteRequest(schemas.BaseModel):
 
 @router.get(
     "/status/{username}",
-    summary="判断用户是否开启二次验证",
+    summary="判断当前用户是否开启二次验证",
     response_model=schemas.Response,
 )
-async def mfa_status(username: str, db: AsyncSession = Depends(get_async_db)) -> Any:
+async def mfa_status(
+    username: str,
+    db: AsyncSession = Depends(get_async_db),
+    current_user: User = Depends(get_current_admin_async),
+) -> Any:
     """
-    检查指定用户是否启用了二次验证
+    仅允许已认证管理员查询自身 MFA 开启状态，禁止匿名枚举账号安全配置。
     """
-    user: User = await User.async_get_by_name(db, username)
+    if username != current_user.name:
+        raise HTTPException(status_code=403, detail="无权查询其他用户的二次验证状态")
+    user: User = await User.async_get_by_name(db, current_user.name)
     if not user:
         return schemas.Response(success=False)
 
-    # 检查是否启用了OTP
-    has_otp = user.is_otp
-
-    return schemas.Response(success=has_otp)
+    return schemas.Response(success=bool(user.is_otp))
 
 
 # ==================== OTP 相关接口 ====================
 
 
 @router.post(
-    "/otp/generate", summary="生成 OTP 验证 URI", response_model=schemas.Response
+    "/otp/generate",
+    summary="生成 OTP 验证 URI",
+    response_model=schemas.Response,
+    dependencies=[Depends(security.require_interactive_session)],
 )
 def otp_generate(
     current_user: Annotated[User, Depends(get_current_admin)],
 ) -> Any:
-    """生成 OTP 密钥及对应的 URI"""
+    """生成服务端绑定的短期 OTP 密钥及对应 URI"""
+    if getattr(current_user, "is_otp", False):
+        return schemas.Response(
+            success=False,
+            message="已开启二次验证，请先关闭后再重新绑定",
+        )
     secret, uri = OtpUtils.generate_secret_key(current_user.name)
+    if secret and uri:
+        _issue_otp_setup_challenge(current_user.id, uri, secret)
     return schemas.Response(success=secret != "", data={"secret": secret, "uri": uri})
 
 
-@router.post("/otp/verify", summary="绑定并验证 OTP", response_model=schemas.Response)
+@router.post(
+    "/otp/verify",
+    summary="绑定并验证 OTP",
+    response_model=schemas.Response,
+    dependencies=[Depends(security.require_interactive_session)],
+)
 async def otp_verify(
     data: OtpVerifyRequest,
+    request: Request = None,
     db: AsyncSession = Depends(get_async_db),
     current_user: User = Depends(get_current_admin_async),
 ) -> Any:
-    """验证用户输入的 OTP 码，验证通过后正式开启 OTP 验证"""
-    if not OtpUtils.is_legal(data.uri, data.otpPassword):
+    """消费服务端签发的短期 OTP 绑定挑战，验证通过后正式开启 OTP 验证"""
+    client_ip = security.get_client_ip(request)
+    security.auth_rate_limiter.check(
+        "mfa_otp",
+        client_ip=client_ip,
+        account=current_user.name,
+    )
+
+    if getattr(current_user, "is_otp", False):
+        if not data.password or not security.verify_password(
+            data.password, str(current_user.hashed_password or "")
+        ):
+            security.auth_rate_limiter.record_failure(
+                "mfa_otp",
+                client_ip=client_ip,
+                account=current_user.name,
+            )
+            return schemas.Response(
+                success=False,
+                message="已开启二次验证，请先关闭或提供正确的当前登录密码",
+            )
+
+    challenge = _get_otp_setup_challenge(current_user.id)
+    if not challenge:
+        return schemas.Response(
+            success=False,
+            message="验证码绑定会话已失效，请重新生成二维码",
+        )
+    expected_uri, expected_secret = challenge
+    if not data.uri or not hmac.compare_digest(data.uri, expected_uri):
+        security.auth_rate_limiter.record_failure(
+            "mfa_otp",
+            client_ip=client_ip,
+            account=current_user.name,
+        )
+        return schemas.Response(
+            success=False,
+            message="验证密钥无效或已过期，请重新生成二维码",
+        )
+
+    if not OtpUtils.is_legal(expected_uri, data.otpPassword):
+        security.auth_rate_limiter.record_failure(
+            "mfa_otp",
+            client_ip=client_ip,
+            account=current_user.name,
+        )
         return schemas.Response(success=False, message="验证码错误")
+
+    _consume_otp_setup_challenge(current_user.id)
+    security.auth_rate_limiter.record_success(
+        "mfa_otp",
+        client_ip=client_ip,
+        account=current_user.name,
+    )
     await current_user.async_update_otp_by_name(
-        db, current_user.name, True, OtpUtils.get_secret(data.uri)
+        db, current_user.name, True, expected_secret
     )
     return schemas.Response(success=True)
 
 
 @router.post(
-    "/otp/disable", summary="关闭当前用户的 OTP 验证", response_model=schemas.Response
+    "/otp/disable",
+    summary="关闭当前用户的 OTP 验证",
+    response_model=schemas.Response,
+    dependencies=[Depends(security.require_interactive_session)],
 )
 async def otp_disable(
     data: OtpDisableRequest,
+    request: Request = None,
     db: AsyncSession = Depends(get_async_db),
     current_user: User = Depends(get_current_admin_async),
 ) -> Any:
     """关闭当前用户的 OTP 验证功能"""
+    client_ip = security.get_client_ip(request)
+    security.auth_rate_limiter.check(
+        "mfa_otp_disable",
+        client_ip=client_ip,
+        account=current_user.name,
+    )
     # 验证密码
     if not security.verify_password(data.password, str(current_user.hashed_password)):
+        security.auth_rate_limiter.record_failure(
+            "mfa_otp_disable",
+            client_ip=client_ip,
+            account=current_user.name,
+        )
         return schemas.Response(success=False, message="密码错误")
+    security.auth_rate_limiter.record_success(
+        "mfa_otp_disable",
+        client_ip=client_ip,
+        account=current_user.name,
+    )
+    _consume_otp_setup_challenge(current_user.id)
     await current_user.async_update_otp_by_name(db, current_user.name, False, "")
     return schemas.Response(success=True)
 
@@ -224,6 +361,7 @@ class PassKeyAuthenticationFinish(schemas.BaseModel):
     "/passkey/register/start",
     summary="开始注册 PassKey",
     response_model=schemas.Response,
+    dependencies=[Depends(security.require_interactive_session)],
 )
 def passkey_register_start(
     current_user: Annotated[User, Depends(get_current_admin)],
@@ -272,6 +410,7 @@ def passkey_register_start(
     "/passkey/register/finish",
     summary="完成注册 PassKey",
     response_model=schemas.Response,
+    dependencies=[Depends(security.require_interactive_session)],
 )
 def passkey_register_finish(
     passkey_req: PassKeyRegistrationFinish,
@@ -351,6 +490,12 @@ def passkey_authenticate_start(
     request: Request = None,
 ) -> Any:
     """开始 PassKey 认证 - 生成认证选项"""
+    client_ip = security.get_client_ip(request)
+    security.auth_rate_limiter.check(
+        "passkey_auth",
+        client_ip=client_ip,
+        account=passkey_req.username,
+    )
     try:
         existing_credentials = None
         user_id = None
@@ -363,6 +508,11 @@ def passkey_authenticate_start(
             )
 
             if not user or not existing_passkeys:
+                security.auth_rate_limiter.record_failure(
+                    "passkey_auth",
+                    client_ip=client_ip,
+                    account=passkey_req.username,
+                )
                 return schemas.Response(success=False, message="认证失败")
 
             existing_credentials = _build_credential_list(existing_passkeys)
@@ -390,6 +540,8 @@ def passkey_authenticate_start(
             success=True,
             data={"options": options_json, "transaction_token": transaction_token},
         )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"生成PassKey认证选项失败: {e}")
         return schemas.Response(success=False, message="认证失败")
@@ -404,12 +556,18 @@ def passkey_authenticate_finish(
     request: Request, response: Response, passkey_req: PassKeyAuthenticationFinish
 ) -> Any:
     """完成 PassKey 认证 - 验证凭证并返回 token"""
+    client_ip = security.get_client_ip(request)
+    security.auth_rate_limiter.check("passkey_auth", client_ip=client_ip)
+    matched_username: Optional[str] = None
     try:
         challenge_state = PasskeyChallengeStore.consume(
             transaction_token=passkey_req.transaction_token,
             purpose="authentication",
         )
         if not challenge_state:
+            security.auth_rate_limiter.record_failure(
+                "passkey_auth", client_ip=client_ip
+            )
             raise HTTPException(status_code=401, detail="认证请求已失效")
 
         # 提取并标准化凭证ID
@@ -419,14 +577,34 @@ def passkey_authenticate_finish(
             )
         except ValueError as e:
             logger.warning(f"PassKey认证失败，提供的凭证无效: {e}")
+            security.auth_rate_limiter.record_failure(
+                "passkey_auth", client_ip=client_ip
+            )
             raise HTTPException(status_code=401, detail="认证失败")
 
         # 查找PassKey并获取用户
         passkey = PassKey.get_by_credential_id(db=None, credential_id=credential_id)
         user = User.get_by_id(db=None, user_id=passkey.user_id) if passkey else None
+        matched_username = user.name if user else None
+        if matched_username:
+            security.auth_rate_limiter.check(
+                "passkey_auth",
+                client_ip=client_ip,
+                account=matched_username,
+            )
         if not passkey or not user or not user.is_active or user.name != settings.SUPERUSER:
+            security.auth_rate_limiter.record_failure(
+                "passkey_auth",
+                client_ip=client_ip,
+                account=matched_username,
+            )
             raise HTTPException(status_code=401, detail="认证失败")
         if challenge_state.user_id is not None and challenge_state.user_id != user.id:
+            security.auth_rate_limiter.record_failure(
+                "passkey_auth",
+                client_ip=client_ip,
+                account=matched_username,
+            )
             raise HTTPException(status_code=401, detail="认证失败")
 
         # 验证认证响应并更新
@@ -443,8 +621,18 @@ def passkey_authenticate_finish(
         )
 
         if not success:
+            security.auth_rate_limiter.record_failure(
+                "passkey_auth",
+                client_ip=client_ip,
+                account=matched_username,
+            )
             raise HTTPException(status_code=401, detail="认证失败")
 
+        security.auth_rate_limiter.record_success(
+            "passkey_auth",
+            client_ip=client_ip,
+            account=user.name,
+        )
         logger.info(f"用户 {user.name} 通过PassKey认证成功")
 
         # 生成token
@@ -453,6 +641,9 @@ def passkey_authenticate_finish(
             not SystemConfigOper().get(SystemConfigKey.SetupWizardState)
             and not settings.ADVANCED_MODE
         )
+        pwd_ver = security.compute_password_fingerprint(
+            getattr(user, "hashed_password", None)
+        )
 
         access_token = security.create_access_token(
             userid=user.id,
@@ -460,6 +651,7 @@ def passkey_authenticate_finish(
             super_user=user.is_superuser,
             expires_delta=timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
             level=level,
+            pwd_ver=pwd_ver,
         )
         security.set_or_refresh_resource_token_cookie(
             request,
@@ -471,6 +663,7 @@ def passkey_authenticate_finish(
                 level=level,
                 purpose="authentication",
             ),
+            pwd_ver=pwd_ver,
         )
 
         return schemas.Token(
@@ -486,6 +679,11 @@ def passkey_authenticate_finish(
     except HTTPException:
         raise
     except Exception as e:
+        security.auth_rate_limiter.record_failure(
+            "passkey_auth",
+            client_ip=client_ip,
+            account=matched_username,
+        )
         logger.error(f"PassKey认证失败: {e}")
         raise HTTPException(status_code=401, detail="认证失败")
 
@@ -526,19 +724,41 @@ def passkey_list(
         return schemas.Response(success=False, message=f"获取列表失败: {str(e)}")
 
 
-@router.post("/passkey/delete", summary="删除 PassKey", response_model=schemas.Response)
+@router.post(
+    "/passkey/delete",
+    summary="删除 PassKey",
+    response_model=schemas.Response,
+    dependencies=[Depends(security.require_interactive_session)],
+)
 async def passkey_delete(
     data: PassKeyDeleteRequest,
+    request: Request = None,
     current_user: User = Depends(get_current_admin_async),
 ) -> Any:
     """删除指定的 PassKey"""
+    client_ip = security.get_client_ip(request)
+    security.auth_rate_limiter.check(
+        "passkey_delete",
+        client_ip=client_ip,
+        account=current_user.name,
+    )
     try:
         # 验证密码
         if not security.verify_password(
             data.password, str(current_user.hashed_password)
         ):
+            security.auth_rate_limiter.record_failure(
+                "passkey_delete",
+                client_ip=client_ip,
+                account=current_user.name,
+            )
             return schemas.Response(success=False, message="密码错误")
 
+        security.auth_rate_limiter.record_success(
+            "passkey_delete",
+            client_ip=client_ip,
+            account=current_user.name,
+        )
         success = PassKey.delete_by_id(
             db=None, passkey_id=data.passkey_id, user_id=current_user.id
         )
@@ -548,6 +768,8 @@ async def passkey_delete(
             return schemas.Response(success=True, message="通行密钥已删除")
         else:
             return schemas.Response(success=False, message="通行密钥不存在或无权删除")
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"删除PassKey失败: {e}")
         return schemas.Response(success=False, message=f"删除失败: {str(e)}")

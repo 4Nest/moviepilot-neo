@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app import schemas
+from app.chain._subscribe_state import normalize_subscribe_media_type
 from app.chain.subscribe import SubscribeChain
 from app.core.config import settings
 from app.core.event import eventmanager
@@ -153,6 +154,24 @@ def _serialize_subscribe_items(
             validated.total_episode = 0
             validated.lack_episode = 0
         result.append(validated)
+    return result
+
+
+def _serialize_subscribe_share_items(
+    items: Any,
+    *,
+    scene: str,
+) -> List[dict]:
+    """逐条校验并序列化订阅分享列表，避免单条非法正则或脏分享打挂整页 500。"""
+    result: List[dict] = []
+    for item in items or []:
+        try:
+            validated = schemas.SubscribeShare.model_validate(item, from_attributes=True)
+        except (ValidationError, ValueError, re.error) as err:
+            item_id = item.get("id", "?") if isinstance(item, dict) else getattr(item, "id", "?")
+            logger.warning(f"{scene} 记录 {item_id} 序列化校验失败，已跳过：{err}")
+            continue
+        result.append(validated.model_dump())
     return result
 
 
@@ -438,16 +457,21 @@ async def delete_subscribe_by_mediaid(
     candidates = await list_subscribes_by_media_key(
         db, mediaid, season, mtype=resolved_type, episode_group=episode_group
     )
-    source, _ = parse_media_key(mediaid)
-    if not candidates and title and source != "themoviedb":
-        candidates = await _find_subscribes_by_title_fallback(
-            db, title=title, season=season, mtype=resolved_type, episode_group=episode_group
-        )
     delete_subscribes = [
         subscribe
         for subscribe in candidates
         if can_access_subscribe(subscribe, current_user)
     ]
+    source, _ = parse_media_key(mediaid)
+    if not delete_subscribes and title and source != "themoviedb":
+        fallback_candidates = await _find_subscribes_by_title_fallback(
+            db, title=title, season=season, mtype=resolved_type, episode_group=episode_group
+        )
+        delete_subscribes = [
+            subscribe
+            for subscribe in fallback_candidates
+            if can_access_subscribe(subscribe, current_user)
+        ]
     await SubscribeChain().async_delete_subscribes(
         delete_subscribes,
         db,
@@ -644,6 +668,11 @@ async def subscribe_fork(
     """复用订阅，仅在真实新建订阅且存在有效 share_id 时上报复用计数。"""
     sub_dict = sub.model_dump(exclude_unset=True)
     sub_dict.pop("id", None)
+    # 丢弃过时总集数与不应从远端分享继承的私有字段，让新建订阅按实时数据源与本机策略初始化
+    for stripped_field in ("total_episode", "filter_groups", "save_path", "best_version", "best_version_full"):
+        sub_dict.pop(stripped_field, None)
+    if "type" in sub_dict and sub_dict["type"] is not None:
+        sub_dict["type"] = normalize_subscribe_media_type(sub_dict["type"])
     for key in list(sub_dict.keys()):
         if key not in schemas.Subscribe.model_fields:
             sub_dict.pop(key)
@@ -723,7 +752,7 @@ async def subscribe_shares(
         effective_uid = MoviePilotServerHelper.get_user_uuid() or None
         if not effective_uid:
             return []
-    return await MoviePilotServerHelper.async_get_subscribe_shares(
+    raw_shares = await MoviePilotServerHelper.async_get_subscribe_shares(
         name=name,
         page=page,
         count=count,
@@ -734,6 +763,7 @@ async def subscribe_shares(
         share_user=share_user,
         share_uid=effective_uid,
     )
+    return _serialize_subscribe_share_items(raw_shares, scene="订阅分享列表")
 
 
 @router.get(

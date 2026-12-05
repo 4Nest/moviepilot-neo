@@ -47,6 +47,15 @@ PLUGIN_SYSTEM_VERSION_FIELD = "system_version"
 PLUGIN_REPO_FAILURE_TTL = 300
 # 失败日志中的索引来源标识上限，避免异常仓库地址放大日志体积。
 PLUGIN_INDEX_LOG_SOURCE_LIMIT = 512
+_OFFICIAL_GITHUB_HOSTS = frozenset({
+    "github.com",
+    "api.github.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "codeload.github.com",
+    "release-assets.githubusercontent.com",
+    "gist.githubusercontent.com",
+})
 
 
 class PluginHelper(metaclass=WeakSingleton):
@@ -930,6 +939,96 @@ class PluginHelper(metaclass=WeakSingleton):
             logger.error(f"插件数据解析失败：{e}")
             return None, "插件数据解析失败"
 
+    @staticmethod
+    def _is_official_github_url(url: Optional[str]) -> bool:
+        """判断请求地址是否指向官方 GitHub 主机，避免将 GITHUB_TOKEN 发送给第三方主机或镜像站。"""
+        if not url or not isinstance(url, str):
+            return False
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            return False
+        if parsed.scheme != "https" or not parsed.hostname:
+            return False
+        host = parsed.hostname.lower().rstrip(".")
+        return host in _OFFICIAL_GITHUB_HOSTS or host.endswith(".githubusercontent.com")
+
+    @classmethod
+    def _strip_auth_headers(cls, headers: Optional[dict]) -> Optional[dict]:
+        """返回剥离认证头后的请求头副本。"""
+        if not headers:
+            return headers
+        return {
+            key: value for key, value in headers.items()
+            if str(key).lower() not in {"authorization", "proxy-authorization"}
+        }
+
+    @classmethod
+    def _headers_for_download_url(cls, download_url: Optional[str], user_repo: str) -> Optional[dict]:
+        """仅对官方 GitHub 主机附加仓库认证头，非官方主机一律剥离凭据。"""
+        headers = settings.REPO_GITHUB_HEADERS(repo=user_repo)
+        if cls._is_official_github_url(download_url):
+            return headers
+        return cls._strip_auth_headers(headers)
+
+    @staticmethod
+    def _resolve_remote_plugin_file_path(
+        pid: str,
+        item_path: Optional[str],
+        package_version: Optional[str] = None,
+    ) -> Path:
+        """
+        严格校验远端文件列表返回的落盘路径位于 app/plugins/<pid> 内，拒绝绝对路径和路径穿越。
+        """
+        if not pid or "/" in pid or "\\" in pid or ".." in pid or "\x00" in pid:
+            raise ValueError(f"非法插件ID：{pid}")
+        if not item_path or not isinstance(item_path, str):
+            raise ValueError("远端插件文件路径为空")
+        if "\x00" in item_path or "\\" in item_path:
+            raise ValueError(f"非法插件文件路径：{item_path}")
+
+        posix_raw = PurePosixPath(item_path)
+        win_raw = PureWindowsPath(item_path)
+        if (
+            item_path.startswith("//")
+            or posix_raw.is_absolute()
+            or win_raw.is_absolute()
+            or win_raw.drive
+            or ".." in posix_raw.parts
+        ):
+            raise ValueError(f"非法插件文件路径：{item_path}")
+
+        relative_path = item_path
+        if package_version:
+            versioned_prefix = f"plugins.{package_version}/"
+            if relative_path.startswith(versioned_prefix):
+                relative_path = "plugins/" + relative_path[len(versioned_prefix):]
+
+        normalized_parts = [part for part in PurePosixPath(relative_path).parts if part not in ("", ".")]
+        if not normalized_parts or ".." in normalized_parts:
+            raise ValueError(f"非法插件文件路径：{item_path}")
+
+        app_root = (Path(settings.ROOT_PATH) / "app").resolve()
+        plugin_root = (app_root / "plugins" / pid.lower()).resolve()
+        file_path = (app_root / Path(*normalized_parts)).resolve()
+        if not file_path.is_relative_to(plugin_root) or file_path == plugin_root:
+            raise ValueError(f"插件文件路径越界：{item_path}")
+        return file_path
+
+    @staticmethod
+    def _validate_remote_subdir_name(item_name: Optional[str]) -> str:
+        """校验远端目录名不包含路径分隔符或目录穿越段。"""
+        if (
+            not item_name
+            or not isinstance(item_name, str)
+            or "/" in item_name
+            or "\\" in item_name
+            or "\x00" in item_name
+            or item_name in {".", ".."}
+        ):
+            raise ValueError(f"非法插件子目录名：{item_name}")
+        return item_name
+
     def __download_files(self, pid: str, file_list: List[dict], user_repo: str,
                          package_version: Optional[str] = None, skip_requirements: bool = False) -> Tuple[bool, str]:
         """
@@ -958,21 +1057,28 @@ class PluginHelper(metaclass=WeakSingleton):
                     continue
 
                 if item.get("download_url"):
+                    download_url = item.get("download_url")
+                    try:
+                        file_path = self._resolve_remote_plugin_file_path(
+                            pid=pid,
+                            item_path=item.get("path"),
+                            package_version=package_version,
+                        )
+                    except ValueError as err:
+                        logger.error(f"拒绝写入越界插件文件：{err}")
+                        return False, str(err)
+
                     logger.debug(f"正在下载文件：{item.get('path')}")
-                    res = self.__request_with_fallback(item.get('download_url'),
-                                                       headers=settings.REPO_GITHUB_HEADERS(repo=user_repo))
+                    res = self.__request_with_fallback(
+                        download_url,
+                        headers=self._headers_for_download_url(download_url, user_repo),
+                    )
                     if not res:
                         return False, f"文件 {item.get('path')} 下载失败！"
                     elif res.status_code != 200:
                         return False, f"下载文件 {item.get('path')} 失败：{res.status_code}"
 
-                    # 确保文件路径不包含版本号（如 v2、v3），如果有 package_version，移除路径中的版本号
-                    relative_path = item.get("path")
-                    if package_version:
-                        relative_path = relative_path.replace(f"plugins.{package_version}", "plugins", 1)
-
                     # 创建插件文件夹并以二进制无损写入文件，避免破坏图片/字体等非 UTF-8 资产
-                    file_path = Path(settings.ROOT_PATH) / "app" / relative_path
                     file_path.parent.mkdir(parents=True, exist_ok=True)
                     payload_bytes = (
                         res.content
@@ -983,12 +1089,17 @@ class PluginHelper(metaclass=WeakSingleton):
                         f.write(payload_bytes)
                     logger.debug(f"文件 {item.get('path')} 下载成功，保存路径：{file_path}")
                 else:
+                    try:
+                        safe_dir_name = self._validate_remote_subdir_name(item_name)
+                    except ValueError as err:
+                        logger.error(f"拒绝访问非法插件子目录：{err}")
+                        return False, str(err)
                     # 如果是子目录，则将子目录内容加入栈中继续处理
-                    sub_list, msg = self.__get_file_list(f"{current_pid}/{item.get('name')}", user_repo,
+                    sub_list, msg = self.__get_file_list(f"{current_pid}/{safe_dir_name}", user_repo,
                                                          package_version)
                     if not sub_list:
                         return False, msg
-                    stack.append((f"{current_pid}/{item.get('name')}", sub_list))
+                    stack.append((f"{current_pid}/{safe_dir_name}", sub_list))
 
         return True, ""
 
@@ -1002,8 +1113,11 @@ class PluginHelper(metaclass=WeakSingleton):
         :return: (是否成功, 错误信息)
         """
         # 下载 requirements.txt
-        res = self.__request_with_fallback(requirements_file_info.get("download_url"),
-                                           headers=settings.REPO_GITHUB_HEADERS(repo=user_repo))
+        download_url = requirements_file_info.get("download_url")
+        res = self.__request_with_fallback(
+            download_url,
+            headers=self._headers_for_download_url(download_url, user_repo),
+        )
         if not res:
             return False, "requirements.txt 文件下载失败"
         elif res.status_code != 200:
@@ -1784,18 +1898,28 @@ class PluginHelper(metaclass=WeakSingleton):
         strategies = []
 
         # 1. 尝试使用镜像站，普通 API 跳过镜像站，Release 资产允许通过公开下载地址走镜像并校验 ZIP 结构
+        # 镜像站与非官方主机一律剥离 Authorization，防止 GITHUB_TOKEN 泄露
+        direct_headers = (
+            headers
+            if PluginHelper._is_official_github_url(url)
+            else PluginHelper._strip_auth_headers(headers)
+        )
         content_url = mirror_url or (None if is_api else url)
         if content_url and settings.GITHUB_PROXY:
             proxy_url = f"{UrlUtils.standardize_base_url(settings.GITHUB_PROXY)}{content_url}"
-            mirror_headers = {"Accept": "application/octet-stream"} if mirror_url else headers
+            mirror_headers = (
+                {"Accept": "application/octet-stream"}
+                if mirror_url
+                else PluginHelper._strip_auth_headers(headers)
+            )
             strategies.append(("镜像站", proxy_url, {"headers": mirror_headers, "timeout": timeout}))
 
         # 2. 尝试使用代理
         if settings.PROXY_HOST:
-            strategies.append(("代理", url, {"headers": headers, "proxies": settings.PROXY, "timeout": timeout}))
+            strategies.append(("代理", url, {"headers": direct_headers, "proxies": settings.PROXY, "timeout": timeout}))
 
         # 3. 最后尝试直连
-        strategies.append(("直连", url, {"headers": headers, "timeout": timeout}))
+        strategies.append(("直连", url, {"headers": direct_headers, "timeout": timeout}))
 
         # 遍历策略并尝试请求
         for strategy_name, target_url, request_params in strategies:
@@ -2300,18 +2424,28 @@ class PluginHelper(metaclass=WeakSingleton):
         strategies = []
 
         # 1. 尝试使用镜像站，普通 API 跳过镜像站，Release 资产允许通过公开下载地址走镜像并校验 ZIP 结构
+        # 镜像站与非官方主机一律剥离 Authorization，防止 GITHUB_TOKEN 泄露
+        direct_headers = (
+            headers
+            if PluginHelper._is_official_github_url(url)
+            else PluginHelper._strip_auth_headers(headers)
+        )
         content_url = mirror_url or (None if is_api else url)
         if content_url and settings.GITHUB_PROXY:
             proxy_url = f"{UrlUtils.standardize_base_url(settings.GITHUB_PROXY)}{content_url}"
-            mirror_headers = {"Accept": "application/octet-stream"} if mirror_url else headers
+            mirror_headers = (
+                {"Accept": "application/octet-stream"}
+                if mirror_url
+                else PluginHelper._strip_auth_headers(headers)
+            )
             strategies.append(("镜像站", proxy_url, {"headers": mirror_headers, "timeout": timeout}))
 
         # 2. 尝试使用代理
         if settings.PROXY_HOST:
-            strategies.append(("代理", url, {"headers": headers, "proxies": settings.PROXY, "timeout": timeout}))
+            strategies.append(("代理", url, {"headers": direct_headers, "proxies": settings.PROXY, "timeout": timeout}))
 
         # 3. 最后尝试直连
-        strategies.append(("直连", url, {"headers": headers, "timeout": timeout}))
+        strategies.append(("直连", url, {"headers": direct_headers, "timeout": timeout}))
 
         # 遍历策略并尝试请求
         for strategy_name, target_url, request_params in strategies:
@@ -2561,21 +2695,29 @@ class PluginHelper(metaclass=WeakSingleton):
                     continue
 
                 if item.get("download_url"):
+                    download_url = item.get("download_url")
+                    try:
+                        safe_file_path = self._resolve_remote_plugin_file_path(
+                            pid=pid,
+                            item_path=item.get("path"),
+                            package_version=package_version,
+                        )
+                    except ValueError as err:
+                        logger.error(f"拒绝写入越界插件文件：{err}")
+                        return False, str(err)
+
                     logger.debug(f"正在下载文件：{item.get('path')}")
-                    res = await self.__async_request_with_fallback(item.get('download_url'),
-                                                                   headers=settings.REPO_GITHUB_HEADERS(repo=user_repo))
+                    res = await self.__async_request_with_fallback(
+                        download_url,
+                        headers=self._headers_for_download_url(download_url, user_repo),
+                    )
                     if not res:
                         return False, f"文件 {item.get('path')} 下载失败！"
                     elif res.status_code != 200:
                         return False, f"下载文件 {item.get('path')} 失败：{res.status_code}"
 
-                    # 确保文件路径不包含版本号（如 v2、v3），如果有 package_version，移除路径中的版本号
-                    relative_path = item.get("path")
-                    if package_version:
-                        relative_path = relative_path.replace(f"plugins.{package_version}", "plugins", 1)
-
                     # 创建插件文件夹并以二进制无损写入文件，避免破坏图片/字体等非 UTF-8 资产
-                    file_path = AsyncPath(settings.ROOT_PATH) / "app" / relative_path
+                    file_path = AsyncPath(safe_file_path)
                     await file_path.parent.mkdir(parents=True, exist_ok=True)
                     payload_bytes = (
                         res.content
@@ -2586,12 +2728,17 @@ class PluginHelper(metaclass=WeakSingleton):
                         await f.write(payload_bytes)
                     logger.debug(f"文件 {item.get('path')} 下载成功，保存路径：{file_path}")
                 else:
+                    try:
+                        safe_dir_name = self._validate_remote_subdir_name(item_name)
+                    except ValueError as err:
+                        logger.error(f"拒绝访问非法插件子目录：{err}")
+                        return False, str(err)
                     # 如果是子目录，则将子目录内容加入栈中继续处理
-                    sub_list, msg = await self.__async_get_file_list(f"{current_pid}/{item.get('name')}", user_repo,
+                    sub_list, msg = await self.__async_get_file_list(f"{current_pid}/{safe_dir_name}", user_repo,
                                                                      package_version)
                     if not sub_list:
                         return False, msg
-                    stack.append((f"{current_pid}/{item.get('name')}", sub_list))
+                    stack.append((f"{current_pid}/{safe_dir_name}", sub_list))
 
         return True, ""
 
@@ -2605,8 +2752,11 @@ class PluginHelper(metaclass=WeakSingleton):
         :return: (是否成功, 错误信息)
         """
         # 下载 requirements.txt
-        res = await self.__async_request_with_fallback(requirements_file_info.get("download_url"),
-                                                       headers=settings.REPO_GITHUB_HEADERS(repo=user_repo))
+        download_url = requirements_file_info.get("download_url")
+        res = await self.__async_request_with_fallback(
+            download_url,
+            headers=self._headers_for_download_url(download_url, user_repo),
+        )
         if not res:
             return False, "requirements.txt 文件下载失败"
         elif res.status_code != 200:

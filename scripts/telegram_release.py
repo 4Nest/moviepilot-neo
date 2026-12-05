@@ -27,14 +27,14 @@ def build_release_payload(version: str, notes: str, repository: str) -> dict[str
     if not lines or any(not line.startswith("- ") for line in lines):
         raise ValueError("发布说明必须是非空的中文无序列表")
     entries = [f"• {line[2:]}" for line in lines]
-    # Docker 镜像标签不带 v 前缀，与发布工作流保持一致。
-    image_tag = version.lstrip("vV")
+    # Docker 镜像标签保留原始版本格式（如 v2.16.22），与 build-custom.yml 实际推送标签及 linux/amd64 架构一致。
+    image_tag = version
     header = f"🎬 MoviePilot NEO {version}\n正式版发布"
     footer = (
         f"\n\n🐳 镜像更新\n"
         f"docker pull {DOCKER_HUB_IMAGE}:latest\n"
         f"docker pull {GHCR_IMAGE}:latest\n\n"
-        f"🏷 标签 latest · {image_tag} · amd64 / arm64"
+        f"🏷 标签 latest · {image_tag} · amd64"
     )
     summary = "…更多改动请查看完整更新日志。"
     selected = entries
@@ -60,7 +60,7 @@ def build_release_payload(version: str, notes: str, repository: str) -> dict[str
         f"<b>🐳 镜像更新</b>\n"
         f"<code>docker pull {DOCKER_HUB_IMAGE}:latest</code>\n"
         f"<code>docker pull {GHCR_IMAGE}:latest</code>\n\n"
-        f"<b>🏷 标签</b> <code>latest</code> · <code>{html.escape(image_tag)}</code> · amd64 / arm64"
+        f"<b>🏷 标签</b> <code>latest</code> · <code>{html.escape(image_tag)}</code> · amd64"
     )
     repository_url = f"https://github.com/{quote(repository, safe='/')}"
     return {

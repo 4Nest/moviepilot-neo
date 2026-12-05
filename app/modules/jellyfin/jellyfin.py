@@ -1,7 +1,9 @@
 import json
 import posixpath
+import re
 from datetime import datetime
-from typing import List, Union, Optional, Dict, Generator, Tuple, Any
+from typing import List, Union, Optional, Dict, Generator, Tuple, Any, Set
+from urllib.parse import quote
 
 from requests import Response
 
@@ -57,6 +59,74 @@ class Jellyfin:
         self.user = self.get_user()
         self.serverid = self.get_server_id()
 
+    _SAFE_ITEM_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+    @classmethod
+    def _sanitize_item_id(cls, item_id: Any) -> Optional[str]:
+        """校验单段 Jellyfin 条目 ID，阻断路径穿越与查询参数注入。"""
+        if item_id is None:
+            return None
+        raw = str(item_id)
+        if not raw or raw in (".", ".."):
+            return None
+        if any(ch in raw for ch in ("/", "\\", "?", "#", "%", "\r", "\n", "\x00")):
+            return None
+        if not cls._SAFE_ITEM_ID_RE.fullmatch(raw):
+            return None
+        return quote(raw, safe="")
+
+    @staticmethod
+    def _parse_optional_int(value: Any) -> Optional[int]:
+        """安全解析非布尔整数，脏数据返回 None 避免抛异常丢弃整条媒体。"""
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            text = str(value).strip()
+            return int(text) if text else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _parse_last_played_date(value: Any) -> Optional[str]:
+        """安全解析 Jellyfin ISO 时间（兼容整秒 Z、小数秒与时区后缀）。"""
+        if not value:
+            return None
+        raw = str(value).strip()
+        if not raw:
+            return None
+        try:
+            normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+            if "." in normalized:
+                head, tail = normalized.split(".", 1)
+                tz_match = re.search(r"([+-]\d{2}:?\d{2})$", tail)
+                frac = tail[: tz_match.start()] if tz_match else tail
+                tz_part = tz_match.group(1) if tz_match else ""
+                normalized = f"{head}.{frac[:6]}{tz_part}" if frac else f"{head}{tz_part}"
+            return datetime.fromisoformat(normalized).strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            core = re.split(r"[.Z+-]", raw, maxsplit=1)[0]
+            try:
+                return datetime.strptime(core, "%Y-%m-%dT%H:%M:%S").strftime("%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                return None
+
+    @staticmethod
+    def _is_path_in_folders(item_path: Any, folders: List[str]) -> bool:
+        """按完整路径段前缀校验媒体路径是否落在允许的媒体库目录下，防前缀碰撞。"""
+        if not item_path or not folders:
+            return True
+        norm_item = str(item_path).replace("\\", "/").rstrip("/") or "/"
+        for folder in folders:
+            if not folder:
+                continue
+            norm_folder = str(folder).replace("\\", "/").rstrip("/") or "/"
+            if norm_folder == "/":
+                if norm_item.startswith("/"):
+                    return True
+            elif norm_item == norm_folder or norm_item.startswith(norm_folder + "/"):
+                return True
+        return False
+
     def _request(self, headers: Optional[dict] = None, **kwargs: Any) -> RequestUtils:
         """创建兼容不同 Jellyfin 版本鉴权方式的请求工具"""
         request_headers = dict(headers or {})
@@ -103,18 +173,24 @@ class Jellyfin:
         try:
             res = self._request().get_res(url, params)
             if res:
-                library_items = res.json()
+                library_items = res.json() or []
+                if not isinstance(library_items, list):
+                    return []
                 librarys = []
                 for library_item in library_items:
+                    if not isinstance(library_item, dict):
+                        continue
                     library_id = library_item.get('ItemId')
                     library_name = library_item.get('Name')
-                    pathInfos = library_item.get('LibraryOptions', {}).get('PathInfos')
+                    library_options = library_item.get('LibraryOptions') or {}
+                    pathInfos = library_options.get('PathInfos') or [] if isinstance(library_options, dict) else []
                     library_paths = []
                     for path in pathInfos:
-                        if path.get('NetworkPath'):
-                            library_paths.append(path.get('NetworkPath'))
-                        else:
-                            library_paths.append(path.get('Path'))
+                        if not isinstance(path, dict):
+                            continue
+                        candidate_path = path.get('NetworkPath') or path.get('Path')
+                        if candidate_path:
+                            library_paths.append(candidate_path)
 
                     if library_name and library_paths:
                         librarys.append({
@@ -408,17 +484,21 @@ class Jellyfin:
         """
         if not self._host or not self._apikey or not self.user:
             return None
+        if not name:
+            return ""
         url = f"{self._host}Users/{self.user}/Items"
         params = {
             "IncludeItemTypes": "Series",
+            "Fields": "ProductionYear,ProviderIds,OriginalTitle",
             "Recursive": "true",
             "searchTerm": name,
-            "Limit": 10,
+            "Limit": 50,
             "api_key": self._apikey
         }
         try:
             for res_item in read_emby_query_items(self._request(), url, params):
-                if res_item.get('Name') == name and (
+                candidate_titles = [t for t in (res_item.get('Name'), res_item.get('OriginalTitle')) if t]
+                if name in candidate_titles and (
                         not year or str(res_item.get('ProductionYear')) == str(year)):
                     return res_item.get('Id')
         except Exception as e:
@@ -426,19 +506,72 @@ class Jellyfin:
             return None
         return ""
 
+    def __find_jellyfin_series_id_by_candidates(
+        self,
+        name: str,
+        year: Optional[str],
+        tmdb_id: Optional[int],
+        exclude_ids: Optional[Set[str]] = None,
+    ) -> Optional[str]:
+        """遍历全部同名剧集候选，按归一化 TMDB ID 与年份精准定位目标剧集 ID。"""
+        if not self._host or not self._apikey or not self.user:
+            return None
+        if not name:
+            return ""
+        excluded = exclude_ids or set()
+        url = f"{self._host}Users/{self.user}/Items"
+        params = {
+            "IncludeItemTypes": "Series",
+            "Fields": "ProductionYear,ProviderIds,OriginalTitle",
+            "Recursive": "true",
+            "searchTerm": name,
+            "Limit": 50,
+            "api_key": self._apikey,
+        }
+        try:
+            fallback_id = ""
+            for res_item in read_emby_query_items(self._request(), url, params):
+                candidate_id = res_item.get("Id")
+                if not candidate_id or str(candidate_id) in excluded:
+                    continue
+                candidate_titles = [t for t in (res_item.get("Name"), res_item.get("OriginalTitle")) if t]
+                if name not in candidate_titles:
+                    continue
+                if year and str(res_item.get("ProductionYear")) != str(year):
+                    continue
+                provider_ids = res_item.get("ProviderIds") or {}
+                item_tmdb = self._parse_optional_int(
+                    provider_ids.get("Tmdb") if isinstance(provider_ids, dict) else None
+                )
+                if tmdb_id:
+                    if item_tmdb is not None:
+                        if str(item_tmdb) == str(tmdb_id):
+                            return str(candidate_id)
+                        continue
+                    if not fallback_id:
+                        fallback_id = str(candidate_id)
+                else:
+                    return str(candidate_id)
+            return fallback_id
+        except Exception as e:
+            logger.error(f"连接Items出错：{e}")
+            return None
+
     def get_movies(self,
                    title: str,
                    year: Optional[str] = None,
                    tmdb_id: Optional[int] = None) -> Optional[List[schemas.MediaServerItem]]:
         """
-        根据标题和年份，检查电影是否在Jellyfin中存在，存在则返回列表
+        根据标题和年份，检查电影是否在Jellyfin中存在，存在则返回列表；查询失败返回 None。
         :param title: 标题
         :param year: 年份，为空则不过滤
         :param tmdb_id: TMDB ID
-        :return: 含title、year属性的字典列表
+        :return: 匹配的电影列表，未找到返回空列表，请求失败返回 None
         """
         if not self._host or not self._apikey or not self.user:
             return None
+        if not title:
+            return []
         url = f"{self._host}Users/{self.user}/Items"
         params = {
             "IncludeItemTypes": "Movie",
@@ -446,29 +579,46 @@ class Jellyfin:
             "StartIndex": 0,
             "Recursive": "true",
             "searchTerm": title,
-            "Limit": 10,
+            "Limit": 50,
             "api_key": self._apikey
         }
         try:
             res = self._request().get_res(url, params)
-            if res:
-                res_items = res.json().get("Items")
-                if res_items:
-                    ret_movies = []
-                    for item in res_items:
-                        if not item:
-                            continue
-                        mediaserver_item = self.__format_item_info(item)
-                        if mediaserver_item:
-                            if (not tmdb_id or mediaserver_item.tmdbid == tmdb_id) and \
-                                    mediaserver_item.title == title and \
-                                    (not year or str(mediaserver_item.year) == str(year)):
-                                ret_movies.append(mediaserver_item)
-                    return ret_movies
+            if not res or getattr(res, "status_code", 200) != 200:
+                return None
+            payload = res.json()
+            if not isinstance(payload, dict):
+                return None
+            res_items = payload.get("Items")
+            if not isinstance(res_items, list):
+                return None
+            ret_movies = []
+            for item in res_items:
+                if not isinstance(item, dict):
+                    continue
+                mediaserver_item = self.__format_item_info(item)
+                if not mediaserver_item:
+                    continue
+                candidate_titles = [
+                    t for t in (mediaserver_item.title, mediaserver_item.original_title) if t
+                ]
+                tmdb_matched = (
+                    not tmdb_id
+                    or (
+                        mediaserver_item.tmdbid is not None
+                        and str(mediaserver_item.tmdbid) == str(tmdb_id)
+                    )
+                )
+                if (
+                    tmdb_matched
+                    and title in candidate_titles
+                    and (not year or str(mediaserver_item.year) == str(year))
+                ):
+                    ret_movies.append(mediaserver_item)
+            return ret_movies
         except Exception as e:
             logger.error(f"连接Items出错：" + str(e))
             return None
-        return []
 
     def get_tv_episodes(self,
                         item_id: Optional[str] = None,
@@ -488,6 +638,7 @@ class Jellyfin:
         if not self._host or not self._apikey or not self.user:
             return None, None
         cached_item_id = item_id
+        tried_ids: Set[str] = set()
         # 查TVID
         if not item_id:
             item_id = self.__get_jellyfin_series_id_by_name(title, year)
@@ -509,13 +660,27 @@ class Jellyfin:
         if not item_info:
             # 无法读取条目详情时，不能确认该媒体已经从库中删除。
             return None, None
-        if item_info:
-            if tmdb_id and item_info.tmdbid:
-                if str(tmdb_id) != str(item_info.tmdbid):
-                    return None, {}
-        if season is None:
-            season = None
-        url = f"{self._host}Shows/{item_id}/Episodes"
+        if tmdb_id and item_info.tmdbid and str(tmdb_id) != str(item_info.tmdbid):
+            if not title:
+                return None, {}
+            tried_ids.add(str(item_id))
+            alt_id = self.__find_jellyfin_series_id_by_candidates(
+                title, year, tmdb_id, exclude_ids=tried_ids
+            )
+            if alt_id is None:
+                return None, None
+            if not alt_id:
+                return None, {}
+            item_id = alt_id
+            item_info = self.get_iteminfo(item_id)
+            if not item_info:
+                return None, None
+            if item_info.tmdbid and str(tmdb_id) != str(item_info.tmdbid):
+                return None, {}
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not safe_item_id:
+            return None, {}
+        url = f"{self._host}Shows/{safe_item_id}/Episodes"
         params = {
             "season": season,
             "userId": self.user,
@@ -549,10 +714,11 @@ class Jellyfin:
         :param season: 季号
         :return: {集号: episode_item_id}
         """
-        if not item_id or not self._host or not self._apikey or not self.user:
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not safe_item_id or not self._host or not self._apikey or not self.user:
             return {}
         try:
-            url = f"{self._host}Shows/{item_id}/Episodes"
+            url = f"{self._host}Shows/{safe_item_id}/Episodes"
             params = {
                 "season": season,
                 "userId": self.user,
@@ -581,9 +747,10 @@ class Jellyfin:
         :param image_type: 图片的类弄地，poster或者backdrop等
         :return: 图片对应在TMDB中的URL
         """
-        if not self._host or not self._apikey:
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not safe_item_id or not self._host or not self._apikey:
             return None
-        url = f"{self._host}Items/{item_id}/RemoteImages"
+        url = f"{self._host}Items/{safe_item_id}/RemoteImages"
         params = {"api_key": self._apikey}
         try:
             res = self._request(timeout=10).get_res(url, params)
@@ -606,9 +773,10 @@ class Jellyfin:
         :param item_id: 在Jellyfin中的ID
         :return: Path
         """
-        if not self._host or not self._apikey:
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not safe_item_id or not self._host or not self._apikey:
             return None
-        url = f"{self._host}Items/{item_id}/PlaybackInfo"
+        url = f"{self._host}Items/{safe_item_id}/PlaybackInfo"
         params = {"api_key": self._apikey}
         try:
             res = self._request(timeout=10).get_res(url, params)
@@ -632,18 +800,22 @@ class Jellyfin:
         :param host_type: True为外网链接, False为内网链接
         :return: 图片对应在host_type的播放器中的URL
         """
-        if not self._playhost:
-            logger.error("Jellyfin外网播放地址未能获取或为空")
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not safe_item_id:
+            return None
+        _host = self._playhost if host_type else self._host
+        if not _host:
+            logger.error(
+                "Jellyfin外网播放地址未能获取或为空" if host_type else "Jellyfin内网地址未能获取或为空"
+            )
             return None
         # 检测是否为TV
-        _parent_id = self.get_itemId_ancestors(item_id, 0, "ParentBackdropItemId")
-        if _parent_id:
-            item_id = _parent_id
+        _parent_id = self.get_itemId_ancestors(safe_item_id, 0, "ParentBackdropItemId")
+        safe_parent_id = self._sanitize_item_id(_parent_id) if _parent_id else None
+        if safe_parent_id:
+            safe_item_id = safe_parent_id
 
-        _host = self._host
-        if host_type:
-            _host = self._playhost
-        url = f"{_host}Items/{item_id}/Images/{image_type}"
+        url = f"{_host}Items/{safe_item_id}/Images/{quote(str(image_type), safe='')}"
         try:
             res = self._request().get_res(url)
             if res and res.status_code != 404:
@@ -664,14 +836,20 @@ class Jellyfin:
         :param key: 需要得到父item中的键值对
         :return key对应类型的值
         """
-        url = f"{self._host}Items/{item_id}/Ancestors"
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not safe_item_id or not self._host or not self._apikey:
+            return None
+        url = f"{self._host}Items/{safe_item_id}/Ancestors"
         params = {
             "api_key": self._apikey
         }
         try:
             res = self._request().get_res(url, params)
             if res:
-                return res.json()[index].get(key)
+                ancestors = res.json()
+                if isinstance(ancestors, list) and 0 <= index < len(ancestors) and isinstance(ancestors[index], dict):
+                    return ancestors[index].get(key)
+                return None
             else:
                 logger.error(f"Items/Id/Ancestors 未获取到返回数据")
                 return None
@@ -679,7 +857,7 @@ class Jellyfin:
             logger.error(f"连接Items/Id/Ancestors出错：" + str(e))
             return None
 
-    def refresh_root_library(self) -> Optional[bool]:
+    def refresh_root_library(self) -> bool:
         """
         通知Jellyfin刷新整个媒体库
         """
@@ -698,6 +876,7 @@ class Jellyfin:
         except Exception as e:
             logger.error(f"连接Library/Refresh出错：" + str(e))
             return False
+        return False
 
     def get_webhook_message(self, body: Any) -> Optional[schemas.WebhookEventInfo]:
         """
@@ -765,22 +944,24 @@ class Jellyfin:
         if not body:
             return None
         try:
-            message = json.loads(body)
+            message = json.loads(body) if isinstance(body, (str, bytes, bytearray)) else body
         except Exception as e:
             logger.debug(f"解析Jellyfin Webhook报文出错：" + str(e))
             return None
-        if not message:
+        if not isinstance(message, dict) or not message:
             return None
         logger.debug(f"接收到jellyfin webhook：{message}")
         eventType = message.get('NotificationType')
-        if not eventType:
+        if not eventType or not isinstance(eventType, str):
             return None
         eventItem = schemas.WebhookEventInfo(
             event=eventType,
             channel="jellyfin"
         )
-        eventItem.item_id = message.get('ItemId')
-        eventItem.tmdb_id = message.get('Provider_tmdb')
+        raw_item_id = message.get('ItemId')
+        eventItem.item_id = str(raw_item_id) if raw_item_id is not None else None
+        raw_tmdb = message.get('Provider_tmdb')
+        eventItem.tmdb_id = str(raw_tmdb) if raw_tmdb is not None else None
         eventItem.overview = message.get('Overview')
         eventItem.item_favorite = message.get('Favorite')
         eventItem.save_reason = message.get('SaveReason')
@@ -793,19 +974,20 @@ class Jellyfin:
                 or message.get("ItemType") == "Season":
             # 剧集
             eventItem.item_type = "TV"
-            eventItem.season_id = message.get('SeasonNumber')
-            eventItem.episode_id = message.get('EpisodeNumber')
+            raw_season = message.get('SeasonNumber')
+            raw_episode = message.get('EpisodeNumber')
+            eventItem.season_id = str(raw_season) if raw_season is not None else None
+            eventItem.episode_id = str(raw_episode) if raw_episode is not None else None
             eventItem.item_name = "%s %s%s %s" % (
                 message.get('SeriesName'),
-                "S" + str(eventItem.season_id),
-                "E" + str(eventItem.episode_id),
+                "S" + str(raw_season),
+                "E" + str(raw_episode),
                 message.get('Name'))
         elif message.get("ItemType") == 'Audio':
             # 音乐
             eventItem.item_type = "AUD"
             eventItem.item_name = message.get('Album')
             eventItem.overview = message.get('Name')
-            eventItem.item_id = message.get('ItemId')
         else:
             # 电影
             eventItem.item_type = "MOV"
@@ -814,7 +996,13 @@ class Jellyfin:
 
         playback_position_ticks = message.get('PlaybackPositionTicks')
         runtime_ticks = message.get('RunTimeTicks')
-        if playback_position_ticks is not None and runtime_ticks is not None:
+        if (
+            isinstance(playback_position_ticks, (int, float))
+            and not isinstance(playback_position_ticks, bool)
+            and isinstance(runtime_ticks, (int, float))
+            and not isinstance(runtime_ticks, bool)
+            and runtime_ticks > 0
+        ):
             eventItem.percentage = playback_position_ticks / runtime_ticks * 100
 
         # 获取消息图片
@@ -831,30 +1019,32 @@ class Jellyfin:
 
         return eventItem
 
-    @staticmethod
-    def __format_item_info(item) -> Optional[schemas.MediaServerItem]:
+    @classmethod
+    def __format_item_info(cls, item) -> Optional[schemas.MediaServerItem]:
         """
         格式化item
         """
+        if not isinstance(item, dict):
+            return None
         try:
-            user_data = item.get("UserData", {})
-            if not user_data:
+            user_data = item.get("UserData")
+            if not isinstance(user_data, dict) or not user_data:
                 user_state = None
             else:
-                resume = item.get("UserData", {}).get("PlaybackPositionTicks") and item.get("UserData", {}).get(
-                    "PlaybackPositionTicks") > 0
-                last_played_date = item.get("UserData", {}).get("LastPlayedDate")
-                if last_played_date is not None and "." in last_played_date:
-                    last_played_date = last_played_date.split(".")[0]
-                user_state = schemas.MediaServerItemUserState(
-                    played=item.get("UserData", {}).get("Played"),
-                    resume=resume,
-                    last_played_date=datetime.strptime(last_played_date, "%Y-%m-%dT%H:%M:%S").strftime(
-                        "%Y-%m-%d %H:%M:%S") if last_played_date else None,
-                    play_count=item.get("UserData", {}).get("PlayCount"),
-                    percentage=item.get("UserData", {}).get("PlayedPercentage"),
+                playback_ticks = user_data.get("PlaybackPositionTicks")
+                resume = bool(
+                    isinstance(playback_ticks, (int, float))
+                    and not isinstance(playback_ticks, bool)
+                    and playback_ticks > 0
                 )
-            tmdbid = item.get("ProviderIds", {}).get("Tmdb")
+                user_state = schemas.MediaServerItemUserState(
+                    played=user_data.get("Played"),
+                    resume=resume,
+                    last_played_date=cls._parse_last_played_date(user_data.get("LastPlayedDate")),
+                    play_count=user_data.get("PlayCount"),
+                    percentage=user_data.get("PlayedPercentage"),
+                )
+            provider_ids = item.get("ProviderIds") if isinstance(item.get("ProviderIds"), dict) else {}
             return schemas.MediaServerItem(
                 server="jellyfin",
                 library=item.get("ParentId"),
@@ -863,12 +1053,11 @@ class Jellyfin:
                 title=item.get("Name"),
                 original_title=item.get("OriginalTitle"),
                 year=item.get("ProductionYear"),
-                tmdbid=int(tmdbid) if tmdbid else None,
-                imdbid=item.get("ProviderIds", {}).get("Imdb"),
-                tvdbid=item.get("ProviderIds", {}).get("Tvdb"),
+                tmdbid=cls._parse_optional_int(provider_ids.get("Tmdb")),
+                imdbid=provider_ids.get("Imdb"),
+                tvdbid=provider_ids.get("Tvdb"),
                 path=item.get("Path"),
                 user_state=user_state
-
             )
         except Exception as e:
             logger.error(e)
@@ -878,11 +1067,12 @@ class Jellyfin:
         """
         获取单个项目详情
         """
-        if not itemid:
+        safe_item_id = self._sanitize_item_id(itemid)
+        if not safe_item_id:
             return None
         if not self._host or not self._apikey:
             return None
-        url = f"{self._host}Users/{self.user}/Items/{itemid}"
+        url = f"{self._host}Users/{self.user}/Items/{safe_item_id}"
         params = {
             "api_key": self._apikey
         }
@@ -1059,37 +1249,41 @@ class Jellyfin:
         拼装媒体播放链接
         :param item_id: 媒体的的ID
         """
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not safe_item_id:
+            return ""
+        server_query = f"&serverId={quote(str(self.serverid), safe='')}" if self.serverid else ""
         return f"{self._playhost or self._host}web/index.html#!" \
-               f"/details?id={item_id}&serverId={self.serverid}"
+               f"/details?id={safe_item_id}{server_query}"
 
     def __get_local_image_by_id(self, item_id: str) -> str:
         """
-        根据ItemId从媒体服务器查询有声书图片地址
+        根据ItemId从媒体服务器查询本地图片地址（不携带静态管理员 API Key）。
         :param: item_id: 在Jellyfin中的ID
-        :param: remote 是否远程使用，TG微信等客户端调用应为True
-        :param: inner 是否NT内部调用，为True是会使用NT中转
         """
-        if not self._host or not self._apikey:
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not self._host or not self._apikey or not safe_item_id:
             return ""
-        return "%sItems/%s/Images/Primary" % (self._host, item_id)
+        return "%sItems/%s/Images/Primary" % (self._host, safe_item_id)
 
     def get_backdrop_url(self, item_id: str, image_tag: str, remote: Optional[bool] = False) -> str:
         """
-        获取Backdrop图片地址
+        获取Backdrop图片地址（不携带静态管理员 API Key）。
         :param: item_id: 在Jellyfin中的ID
         :param: image_tag: 图片的tag
         :param: remote 是否远程使用，TG微信等客户端调用应为True
         """
         if not self._host or not self._apikey:
             return ""
-        if not image_tag or not item_id:
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not image_tag or not safe_item_id:
             return ""
         if remote:
             host_url = self._playhost or self._host
         else:
             host_url = self._host
-        return f"{host_url}Items/{item_id}/" \
-               f"Images/Backdrop?tag={image_tag}&api_key={self._apikey}"
+        return f"{host_url}Items/{safe_item_id}/" \
+               f"Images/Backdrop?tag={quote(str(image_tag), safe='')}"
 
     def get_resume(self, num: Optional[int] = 12, username: Optional[str] = None) -> Optional[List[schemas.MediaServerPlayItem]]:
         """
@@ -1118,14 +1312,17 @@ class Jellyfin:
                 ret_resume = []
                 # 用户媒体库文件夹列表（排除黑名单）
                 library_folders = self.get_user_library_folders()
+                if num is not None and num <= 0:
+                    return []
                 for item in result:
-                    if len(ret_resume) == num:
+                    if num is not None and len(ret_resume) == num:
                         break
                     if item.get("Type") not in ["Movie", "Episode"]:
                         continue
                     item_path = item.get("Path")
-                    if item_path and library_folders and not any(
-                            str(item_path).startswith(folder) for folder in library_folders):
+                    if item_path and library_folders and not self._is_path_in_folders(
+                        item_path, library_folders
+                    ):
                         continue
                     item_type = MediaType.MOVIE.value if item.get("Type") == "Movie" else MediaType.TV.value
                     link = self.get_play_url(item.get("Id"))
@@ -1191,14 +1388,17 @@ class Jellyfin:
                 ret_latest = []
                 # 用户媒体库文件夹列表（排除黑名单）
                 library_folders = self.get_user_library_folders()
+                if num is not None and num <= 0:
+                    return []
                 for item in result:
-                    if len(ret_latest) == num:
+                    if num is not None and len(ret_latest) == num:
                         break
                     if item.get("Type") not in ["Movie", "Series"]:
                         continue
                     item_path = item.get("Path")
-                    if item_path and library_folders and not any(
-                            str(item_path).startswith(folder) for folder in library_folders):
+                    if item_path and library_folders and not self._is_path_in_folders(
+                        item_path, library_folders
+                    ):
                         continue
                     item_type = MediaType.MOVIE.value if item.get("Type") == "Movie" else MediaType.TV.value
                     link = self.get_play_url(item.get("Id"))
@@ -1228,7 +1428,11 @@ class Jellyfin:
             return []
         library_folders = []
         for library in self.get_jellyfin_virtual_folders() or []:
-            if self._sync_libraries and library.get("Id") not in self._sync_libraries:
+            if (
+                self._sync_libraries
+                and "all" not in self._sync_libraries
+                and str(library.get("Id")) not in {str(x) for x in self._sync_libraries}
+            ):
                 continue
-            library_folders += [folder for folder in library.get("Path")]
+            library_folders += [folder for folder in (library.get("Path") or []) if folder]
         return library_folders

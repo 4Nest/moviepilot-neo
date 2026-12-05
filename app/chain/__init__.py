@@ -495,8 +495,10 @@ class ChainBase(metaclass=ABCMeta):
                     # 返回None，第一次执行或者需继续执行下一模块
                     result = func(*args, **call_kwargs)
                 elif ObjectUtils.check_signature(func, result):
-                    # 返回结果与方法签名一致，将结果传入
-                    result = func(result)
+                    # 返回结果与方法签名一致，将结果传入；下游跳过返回 None 时保留上游结果
+                    temp = func(result)
+                    if temp is not None:
+                        result = temp
                 elif isinstance(result, list):
                     # 返回为列表，有多个模块运行结果时进行合并
                     temp = func(*args, **call_kwargs)
@@ -558,11 +560,13 @@ class ChainBase(metaclass=ABCMeta):
                         # 系统同步模块在异步路径里也必须切到线程池，避免阻塞共享事件循环。
                         result = await run_in_threadpool(func, *args, **call_kwargs)
                 elif ObjectUtils.check_signature(func, result):
-                    # 返回结果与方法签名一致，将结果传入
+                    # 返回结果与方法签名一致，将结果传入；下游跳过返回 None 时保留上游结果
                     if inspect.iscoroutinefunction(func):
-                        result = await func(result)
+                        temp = await func(result)
                     else:
-                        result = await run_in_threadpool(func, result)
+                        temp = await run_in_threadpool(func, result)
+                    if temp is not None:
+                        result = temp
                 elif isinstance(result, list):
                     # 返回为列表，有多个模块运行结果时进行合并
                     if inspect.iscoroutinefunction(func):
@@ -803,19 +807,23 @@ class ChainBase(metaclass=ABCMeta):
         当调用方已显式提供任意来源 ID（含非 TMDB ID）时，不再从 meta 补提其他来源 ID，
         也不被标题推断类型误导，避免冲突 ID 覆盖或误判缺失。
         """
+        requested_source = normalize_media_source(source)
         has_explicit_id = any([mediaid, tmdbid, doubanid, bangumiid, anilistid])
         if meta and not has_explicit_id:
-            if not tmdbid and hasattr(meta, "tmdbid"):
+            meta_source = normalize_media_source(getattr(meta, "media_source", None))
+            can_inherit_all = not requested_source
+            same_source = bool(requested_source and meta_source == requested_source)
+            if (can_inherit_all or requested_source == "themoviedb") and not tmdbid and hasattr(meta, "tmdbid"):
                 tmdbid = meta.tmdbid
-            if not doubanid and hasattr(meta, "doubanid"):
+            if (can_inherit_all or requested_source == "douban") and not doubanid and hasattr(meta, "doubanid"):
                 doubanid = meta.doubanid
-            if not bangumiid and hasattr(meta, "bangumiid"):
+            if (can_inherit_all or requested_source == "bangumi") and not bangumiid and hasattr(meta, "bangumiid"):
                 bangumiid = meta.bangumiid
-            if not anilistid and hasattr(meta, "anilistid"):
+            if (can_inherit_all or requested_source == "anilist") and not anilistid and hasattr(meta, "anilistid"):
                 anilistid = meta.anilistid
-            if not source and hasattr(meta, "media_source"):
+            if can_inherit_all and hasattr(meta, "media_source"):
                 source = meta.media_source
-            if not mediaid and hasattr(meta, "media_id"):
+            if (can_inherit_all or same_source) and not mediaid and hasattr(meta, "media_id"):
                 mediaid = meta.media_id
         requested_mediaid = mediaid
         if not episode_group and hasattr(meta, "episode_group"):
@@ -1861,21 +1869,34 @@ class ChainBase(metaclass=ABCMeta):
             )
             if notify_action:
                 # 'admin' 'user,admin' 'user' 'all'
-                actions = notify_action.split(",")
+                actions = [item.strip() for item in notify_action.split(",") if item.strip()]
                 # 是否已发送管理员标志
                 admin_sended = False
                 send_orignal = False
+                pending_messages: List[Notification] = []
                 useroper = UserOper()
                 for action in actions:
                     send_message = copy.deepcopy(dispatch_message)
-                    if action == "admin" and not admin_sended:
+                    if action == "admin":
+                        if admin_sended:
+                            continue
                         # 仅发送管理员
                         logger.info(f"{send_message.mtype} 的消息已设置发送给管理员")
                         # 读取管理员消息IDS
                         send_message.targets = useroper.get_settings(settings.SUPERUSER)
                         send_message.set_notification_route_scope("admin")
                         admin_sended = True
-                    elif action == "user" and send_message.username:
+                    elif action == "user":
+                        if not send_message.username:
+                            logger.info(
+                                f"{send_message.mtype} 的消息缺少目标用户名，跳过按用户路由且不降级为全员广播"
+                            )
+                            continue
+                        if send_message.username == settings.SUPERUSER and admin_sended:
+                            logger.info(
+                                f"{send_message.mtype} 的消息已发送给管理员 {send_message.username}，跳过重复发送"
+                            )
+                            continue
                         # 发送对应用户
                         logger.info(
                             f"{send_message.mtype} 的消息已设置发送给用户 {send_message.username}"
@@ -1907,18 +1928,29 @@ class ChainBase(metaclass=ABCMeta):
                         elif send_message.username == settings.SUPERUSER:
                             # 管理员同名已发送
                             admin_sended = True
-                    else:
-                        # 按原消息发送全体
+                    elif action == "all":
+                        # 仅显式配置 all 时按原消息发送全体
                         if not admin_sended:
                             send_orignal = True
                         break
+                    else:
+                        logger.warning(f"未知的通知隔离动作：{action}，已跳过")
+                        continue
+                    pending_messages.append(send_message)
+                voice_path = getattr(dispatch_message, "voice_path", None)
+                if voice_path and pending_messages and hasattr(self.messagequeue, "retain_voice_path"):
+                    self.messagequeue.retain_voice_path(voice_path, len(pending_messages))
+                for send_message in pending_messages:
                     # 按设定发送
                     self.eventmanager.send_event(
                         etype=EventType.NoticeMessage,
                         data=self._build_notice_message_data(send_message),
                     )
+                    send_kwargs = dict(kwargs)
+                    if voice_path and hasattr(self.messagequeue, "retain_voice_path"):
+                        send_kwargs["_voice_retained"] = True
                     self.messagequeue.send_message(
-                        "post_message", message=send_message, **kwargs
+                        "post_message", message=send_message, **send_kwargs
                     )
                 if not send_orignal:
                     return
@@ -1984,21 +2016,34 @@ class ChainBase(metaclass=ABCMeta):
             )
             if notify_action:
                 # 'admin' 'user,admin' 'user' 'all'
-                actions = notify_action.split(",")
+                actions = [item.strip() for item in notify_action.split(",") if item.strip()]
                 # 是否已发送管理员标志
                 admin_sended = False
                 send_orignal = False
+                pending_messages: List[Notification] = []
                 useroper = UserOper()
                 for action in actions:
                     send_message = copy.deepcopy(dispatch_message)
-                    if action == "admin" and not admin_sended:
+                    if action == "admin":
+                        if admin_sended:
+                            continue
                         # 仅发送管理员
                         logger.info(f"{send_message.mtype} 的消息已设置发送给管理员")
                         # 读取管理员消息IDS
                         send_message.targets = useroper.get_settings(settings.SUPERUSER)
                         send_message.set_notification_route_scope("admin")
                         admin_sended = True
-                    elif action == "user" and send_message.username:
+                    elif action == "user":
+                        if not send_message.username:
+                            logger.info(
+                                f"{send_message.mtype} 的消息缺少目标用户名，跳过按用户路由且不降级为全员广播"
+                            )
+                            continue
+                        if send_message.username == settings.SUPERUSER and admin_sended:
+                            logger.info(
+                                f"{send_message.mtype} 的消息已发送给管理员 {send_message.username}，跳过重复发送"
+                            )
+                            continue
                         # 发送对应用户
                         logger.info(
                             f"{send_message.mtype} 的消息已设置发送给用户 {send_message.username}"
@@ -2030,18 +2075,29 @@ class ChainBase(metaclass=ABCMeta):
                         elif send_message.username == settings.SUPERUSER:
                             # 管理员同名已发送
                             admin_sended = True
-                    else:
-                        # 按原消息发送全体
+                    elif action == "all":
+                        # 仅显式配置 all 时按原消息发送全体
                         if not admin_sended:
                             send_orignal = True
                         break
+                    else:
+                        logger.warning(f"未知的通知隔离动作：{action}，已跳过")
+                        continue
+                    pending_messages.append(send_message)
+                voice_path = getattr(dispatch_message, "voice_path", None)
+                if voice_path and pending_messages and hasattr(self.messagequeue, "retain_voice_path"):
+                    self.messagequeue.retain_voice_path(voice_path, len(pending_messages))
+                for send_message in pending_messages:
                     # 按设定发送
                     await self.eventmanager.async_send_event(
                         etype=EventType.NoticeMessage,
                         data=self._build_notice_message_data(send_message),
                     )
+                    send_kwargs = dict(kwargs)
+                    if voice_path and hasattr(self.messagequeue, "retain_voice_path"):
+                        send_kwargs["_voice_retained"] = True
                     await self.messagequeue.async_send_message(
-                        "post_message", message=send_message, **kwargs
+                        "post_message", message=send_message, **send_kwargs
                     )
                 if not send_orignal:
                     return

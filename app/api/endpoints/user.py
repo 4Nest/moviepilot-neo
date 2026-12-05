@@ -6,7 +6,12 @@ from fastapi import APIRouter, Body, Depends, UploadFile, File, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import schemas
-from app.core.security import get_password_hash, verify_password
+from app.core.security import (
+    get_password_hash,
+    require_interactive_session,
+    revoke_user_tokens,
+    verify_password,
+)
 from app.db import get_async_db
 from app.db.models.user import User
 from app.db.user_oper import (
@@ -15,8 +20,11 @@ from app.db.user_oper import (
     get_current_admin_async,
 )
 from app.db.userconfig_oper import UserConfigOper
+from app.helper.image import ImageHelper
 
 router = APIRouter()
+
+_MAX_AVATAR_BYTES = 2 * 1024 * 1024
 
 
 @router.get("/current", summary="当前登录用户信息", response_model=schemas.User)
@@ -29,7 +37,12 @@ async def read_current_user(
     return current_user
 
 
-@router.put("/current", summary="更新当前用户资料", response_model=schemas.Response)
+@router.put(
+    "/current",
+    summary="更新当前用户资料",
+    response_model=schemas.Response,
+    dependencies=[Depends(require_interactive_session)],
+)
 async def update_current_user(
     *,
     db: AsyncSession = Depends(get_async_db),
@@ -41,12 +54,14 @@ async def update_current_user(
 
     只接受 email/password/avatar/nickname/settings，请求体夹带
     name/is_active/is_superuser/permissions/id 等字段将被请求校验拒绝。
+    修改密码时强制要求提供并校验当前登录密码，并在更新后吊销旧 JWT 令牌。
     """
     user_info = user_in.model_dump(exclude_unset=True)
     current_password = user_info.pop("current_password", None)
+    password_changed = False
     if user_info.get("password"):
-        if current_password is not None and not verify_password(
-            current_password, str(current_user.hashed_password)
+        if not current_password or not verify_password(
+            current_password, str(getattr(current_user, "hashed_password", "") or "")
         ):
             return schemas.Response(
                 success=False,
@@ -60,6 +75,7 @@ async def update_current_user(
                 message="密码需要同时包含字母、数字、特殊字符中的至少两项，且长度大于6位",
             )
         user_info["hashed_password"] = get_password_hash(user_info["password"])
+        password_changed = True
     user_info.pop("password", None)
     # 昵称写入个性化设置，与既有 settings 合并
     nickname = user_info.pop("nickname", None)
@@ -70,21 +86,38 @@ async def update_current_user(
     if not user_info:
         return schemas.Response(success=True)
     await current_user.async_update(db, user_info)
+    if password_changed:
+        revoke_user_tokens(
+            user_id=getattr(current_user, "id", None),
+            username=getattr(current_user, "name", None),
+        )
     return schemas.Response(success=True)
 
 
-@router.post("/current/avatar", summary="上传当前用户头像", response_model=schemas.Response)
+@router.post(
+    "/current/avatar",
+    summary="上传当前用户头像",
+    response_model=schemas.Response,
+    dependencies=[Depends(require_interactive_session)],
+)
 async def upload_avatar(
     db: AsyncSession = Depends(get_async_db),
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_admin_async),
 ) -> schemas.Response:
     """
-    上传当前登录用户头像
+    上传当前登录用户头像（限制最大 2MB，通过 Pillow 校验真实图片 MIME 并正确编码 Data URI）
     """
-    # 将文件转换为Base64
-    file_base64 = base64.b64encode(file.file.read())
-    await current_user.async_update(db, {"avatar": f"data:image/ico;base64,{file_base64}"})
+    raw_bytes = await file.read(_MAX_AVATAR_BYTES + 1)
+    if not raw_bytes:
+        return schemas.Response(success=False, message="头像文件不能为空")
+    if len(raw_bytes) > _MAX_AVATAR_BYTES:
+        return schemas.Response(success=False, message="头像文件大小不能超过 2MB")
+    mime_type = ImageHelper.get_image_mime_type(raw_bytes)
+    if not mime_type:
+        return schemas.Response(success=False, message="不支持的头像图片格式")
+    file_base64 = base64.b64encode(raw_bytes).decode("ascii")
+    await current_user.async_update(db, {"avatar": f"data:{mime_type};base64,{file_base64}"})
     return schemas.Response(success=True, data={"filename": file.filename})
 
 

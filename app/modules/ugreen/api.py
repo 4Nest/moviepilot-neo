@@ -118,6 +118,36 @@ class Api:
         """获取当前会话加密公钥"""
         return self._public_key
 
+    @property
+    def cookies(self) -> dict[str, str]:
+        """获取当前会话的 Cookie 字典副本"""
+        try:
+            return dict(self._session.cookies.get_dict())
+        except Exception:
+            return {}
+
+    def build_image_headers(self) -> Optional[dict[str, str]]:
+        """
+        构造绿联同源图片流的服务端鉴权请求头，优先使用完整加密上下文头，
+        无加密上下文时回退到静态/会话 token 与安全键头。
+        """
+        auth_token = self._token or self._static_token
+        if not auth_token:
+            return None
+        if self._crypto is not None:
+            try:
+                aes_key = self._crypto.generate_aes_key()
+                headers = self._crypto.build_headers(aes_key=aes_key, token=auth_token)
+                # 保留图片代理的 Accept 协商头，避免覆盖为 JSON Accept
+                headers.pop("Accept", None)
+                return headers
+            except Exception as err:
+                logger.debug(f"构建绿联图片加密鉴权头失败，回退基础 Token 头：{err}")
+        return {
+            "X-Ugreen-Token": auth_token,
+            "X-Ugreen-Security-Key": UgreenCrypto.build_security_key(auth_token),
+        }
+
     def close(self) -> None:
         """
         关闭底层 HTTP 会话。
@@ -262,7 +292,11 @@ class Api:
             logger.error("绿联获取登录公钥失败：公钥为空")
             return None
 
-        encrypted_password = UgreenCrypto(public_key=login_public_key).rsa_encrypt_long(password)
+        try:
+            encrypted_password = UgreenCrypto(public_key=login_public_key).rsa_encrypt_long(password)
+        except Exception as err:
+            logger.error(f"绿联登录公钥加载或加密密码失败：{err}")
+            return None
         login_json = self._request_json(
             url=f"{self._host}/ugreen/v1/verify/login",
             method="POST",
@@ -303,23 +337,29 @@ class Api:
             logger.error("绿联登录失败：未返回 token/token_id 或可用公钥")
             return None
 
-        self._token = token
         static_token = str(
             login_result.data.get("static_token")
             or login_result.data.get("staticToken")
             or ""
         ).strip()
+        is_ugk = bool(login_result.data.get("is_ugk"))
+        try:
+            crypto = UgreenCrypto(
+                public_key=public_key,
+                token=token,
+                client_id=self._client_id,
+                client_version=self._client_version,
+                ug_agent=self._ug_agent,
+                language=self._language,
+            )
+        except Exception as err:
+            logger.error(f"绿联会话公钥无效，初始化加密上下文失败：{err}")
+            return None
+        self._token = token
         self._static_token = static_token or self._token
-        self._is_ugk = bool(login_result.data.get("is_ugk"))
+        self._is_ugk = is_ugk
         self._public_key = public_key
-        self._crypto = UgreenCrypto(
-            public_key=self._public_key,
-            token=self._token,
-            client_id=self._client_id,
-            client_version=self._client_version,
-            ug_agent=self._ug_agent,
-            language=self._language,
-        )
+        self._crypto = crypto
         self._username = username
         return self._token
 
@@ -356,25 +396,34 @@ class Api:
 
         static_token = str(state.get("static_token") or "").strip()
         is_ugk = bool(state.get("is_ugk"))
-
-        # 会话可能与 client_id 绑定，需恢复原客户端信息
         client_id = str(state.get("client_id") or "").strip()
+        client_version = str(state.get("client_version") or "").strip()
+        language = str(state.get("language") or "").strip()
+        ug_agent = str(state.get("ug_agent") or "").strip()
+        username = str(state.get("username") or "").strip()
+
+        try:
+            crypto = UgreenCrypto(
+                public_key=public_key,
+                token=token,
+                client_id=client_id or self._client_id,
+                client_version=client_version or self._client_version,
+                ug_agent=ug_agent or self._ug_agent,
+                language=language or self._language,
+            )
+        except Exception as err:
+            logger.warning(f"绿联持久化会话公钥损坏，放弃恢复并等待重新登录：{err}")
+            return False
+
+        # 会话可能与 client_id 绑定，公钥校验通过后再提交到实例状态
         if client_id:
             self._client_id = client_id
-
-        client_version = str(state.get("client_version") or "").strip()
         if client_version:
             self._client_version = client_version
-
-        language = str(state.get("language") or "").strip()
         if language:
             self._language = language
-
-        ug_agent = str(state.get("ug_agent") or "").strip()
         if ug_agent:
             self._ug_agent = ug_agent
-
-        username = str(state.get("username") or "").strip()
         self._username = username or None
 
         cookies = state.get("cookies")
@@ -394,14 +443,7 @@ class Api:
         self._static_token = static_token or self._token
         self._is_ugk = is_ugk
         self._public_key = public_key
-        self._crypto = UgreenCrypto(
-            public_key=self._public_key,
-            token=self._token,
-            client_id=self._client_id,
-            client_version=self._client_version,
-            ug_agent=self._ug_agent,
-            language=self._language,
-        )
+        self._crypto = crypto
         return True
 
     def logout(self) -> None:
@@ -458,13 +500,17 @@ class Api:
 
         api_path = path.strip("/")
         # 由加密工具自动构建 encrypt_query 与加密请求体
-        req = self._crypto.build_encrypted_request(
-            url=f"{self._host}/ugreen/{api_path}",
-            method=method.upper(),
-            params=params or {},
-            data=data,
-            encrypt_body=method.upper() in {"POST", "PUT", "PATCH"},
-        )
+        try:
+            req = self._crypto.build_encrypted_request(
+                url=f"{self._host}/ugreen/{api_path}",
+                method=method.upper(),
+                params=params or {},
+                data=data,
+                encrypt_body=method.upper() in {"POST", "PUT", "PATCH"},
+            )
+        except Exception as err:
+            logger.error(f"构建绿联加密请求失败：{api_path} {err}")
+            return ApiResult(code=-1, msg=f"请求加密失败：{err}")
 
         payload = self._request_json(
             url=req.url,
@@ -476,8 +522,12 @@ class Api:
         if payload is None:
             return ApiResult(code=-1, msg="接口请求失败")
 
-        # 响应若包含 encrypt_resp_body，这里会自动解密
-        decrypted = self._crypto.decrypt_response(payload, req.aes_key)
+        # 响应若包含 encrypt_resp_body，这里会自动解密，异常不击穿 request()
+        try:
+            decrypted = self._crypto.decrypt_response(payload, req.aes_key)
+        except Exception as err:
+            logger.warning(f"解密绿联响应失败：{api_path} {err}")
+            return ApiResult(code=-1, msg=f"响应解密失败：{err}")
         return self._build_result(decrypted)
 
     def current_user(self) -> Optional[dict]:

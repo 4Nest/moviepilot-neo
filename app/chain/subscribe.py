@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import copy
 import random
+import re
 import threading
 import time
 import weakref
@@ -50,6 +51,7 @@ from app.chain._subscribe_state import (
     match_version_rule,
     merge_subscribe_version_settings,
     migrate_legacy_progress_to_first_version,
+    normalize_subscribe_media_type,
     parse_seerr_subscribe_requests,
     prepare_update_subscribe_fields,
     split_non_tmdb_title_and_season,
@@ -91,6 +93,7 @@ from app.schemas import (
     SubscribeEpisodesRefreshEventData,
 )
 from app.schemas.event import SubscribeInterceptEventData, SubscribeModifiedEventData
+from app.schemas.subscribe import validate_subscribe_regex_pattern
 from app.schemas.types import (
     ChainEventType,
     ContentType,
@@ -540,6 +543,7 @@ class SubscribeChain(ChainBase):
         total_episode: Optional[int],
         start_episode: Optional[int],
         downloaded_episodes: List[int] = None,
+        season_episodes: Optional[List[int]] = None,
     ) -> Tuple[bool, Dict[Union[int, str], Dict[int, schemas.NotExistMediaInfo]]]:
         """根据订阅开始集数和总集数，结合 TMDB 信息计算当前订阅的缺失集数。"""
         return _subscribe_state.calculate_subscribe_no_exists(
@@ -550,6 +554,7 @@ class SubscribeChain(ChainBase):
             total_episode=total_episode,
             start_episode=start_episode,
             downloaded_episodes=downloaded_episodes,
+            season_episodes=season_episodes,
         )
 
     @staticmethod
@@ -747,40 +752,143 @@ class SubscribeChain(ChainBase):
         :return: 订阅配置
         """
         rule = category_rule or {}
+        regex_labels = {
+            "quality": "质量",
+            "resolution": "分辨率",
+            "effect": "特效",
+            "include": "包含",
+            "exclude": "排除",
+        }
+
+        def _normalize_flag_value(raw: Any) -> Optional[int]:
+            if raw is None:
+                return None
+            if isinstance(raw, bool):
+                return int(raw)
+            if isinstance(raw, int):
+                return 1 if raw else 0
+            if isinstance(raw, str):
+                lowered = raw.strip().casefold()
+                if lowered in ("1", "true", "yes", "on"):
+                    return 1
+                if lowered in ("0", "false", "no", "off"):
+                    return 0
+            return None
+
+        def _render_save_path(raw: Any) -> Optional[str]:
+            cleaned_path = _normalize_optional_text(raw)
+            if not cleaned_path:
+                return None
+            if "{name}" in cleaned_path:
+                normalized_media_name = _normalize_optional_text(media_name)
+                if not normalized_media_name:
+                    return None
+                segment = _sanitize_path_segment(normalized_media_name)
+                if segment == "unknown" and not re.search(r"unknown", normalized_media_name, re.IGNORECASE):
+                    return None
+                cleaned_path = cleaned_path.replace("{name}", segment)
+            return _normalize_optional_text(cleaned_path)
+
+        def _clean_default_value(key: str, raw: Any) -> Any:
+            if key == "save_path":
+                return _render_save_path(raw)
+            if key in ("quality", "resolution", "effect", "include", "exclude", "downloader"):
+                cleaned = _normalize_optional_text(raw)
+                if not cleaned:
+                    return None
+                if key in ("quality", "resolution", "effect"):
+                    cleaned = normalize_filter_pattern(key, cleaned)
+                if key in regex_labels:
+                    label = regex_labels[key]
+                    try:
+                        return validate_subscribe_regex_pattern(label, cleaned)
+                    except ValueError as err:
+                        logger.warning(f"忽略订阅配置中的非法 {label} 正则（{cleaned}）：{err}")
+                        return None
+                return cleaned
+            if key in ("best_version", "best_version_full", "search_imdbid", "skip_library_check"):
+                return _normalize_flag_value(raw)
+            if key == "sites":
+                if not isinstance(raw, (list, tuple)):
+                    return None
+                cleaned_sites: List[int] = []
+                for item in raw:
+                    if isinstance(item, bool):
+                        continue
+                    try:
+                        site_id = int(item)
+                    except (TypeError, ValueError):
+                        continue
+                    if site_id > 0 and site_id not in cleaned_sites:
+                        cleaned_sites.append(site_id)
+                return cleaned_sites or None
+            if key == "filter_groups":
+                if not isinstance(raw, (list, tuple)):
+                    return None
+                cleaned_groups: List[str] = []
+                for item in raw:
+                    if item is None:
+                        continue
+                    group_name = _normalize_optional_text(item)
+                    if group_name and group_name not in cleaned_groups:
+                        cleaned_groups.append(group_name)
+                return cleaned_groups or None
+            return raw
 
         def _default(key: str) -> Any:
-            if key in SUBSCRIBE_CATEGORY_RULE_FIELDS and rule.get(key):
-                value = rule.get(key)
-            else:
-                value = self.__get_default_subscribe_config(mtype, key)
-            if key == "save_path" and value:
-                rendered = str(value)
-                if "{name}" in rendered:
-                    rendered = rendered.replace("{name}", _sanitize_path_segment(media_name))
-                return _normalize_optional_text(rendered)
-            return value
+            if key in SUBSCRIBE_CATEGORY_RULE_FIELDS:
+                rule_value = _clean_default_value(key, rule.get(key))
+                if rule_value is not None and rule_value != "":
+                    return rule_value
+            return _clean_default_value(key, self.__get_default_subscribe_config(mtype, key))
 
-        explicit_save_path = _normalize_optional_text(kwargs.get("save_path"))
+        def _resolve_text_or_default(key: str) -> Optional[str]:
+            raw_explicit = kwargs.get(key)
+            if _normalize_optional_text(raw_explicit) is not None:
+                cleaned_explicit = _clean_default_value(key, raw_explicit)
+                if cleaned_explicit is not None:
+                    return cleaned_explicit
+            return _default(key)
+
+        def _resolve_flag(key: str) -> Optional[int]:
+            if kwargs.get(key) is not None:
+                explicit_flag = _normalize_flag_value(kwargs.get(key))
+                if explicit_flag is not None:
+                    return explicit_flag
+            return _default(key)
+
+        raw_explicit_save_path = _normalize_optional_text(kwargs.get("save_path"))
+        if raw_explicit_save_path is not None:
+            resolved_save_path = _render_save_path(raw_explicit_save_path)
+        else:
+            resolved_save_path = _default("save_path")
+
+        explicit_sites = _clean_default_value("sites", kwargs.get("sites"))
+        explicit_filter_groups = _clean_default_value("filter_groups", kwargs.get("filter_groups"))
+
+        best_version = _resolve_flag("best_version")
+        best_version_full = _resolve_flag("best_version_full")
+        if mtype == MediaType.MOVIE:
+            best_version_full = 0
+        elif not best_version and best_version_full:
+            best_version_full = 0
 
         return {
-            "quality": _default("quality") if not kwargs.get("quality") else kwargs.get("quality"),
-            "resolution": _default("resolution") if not kwargs.get("resolution") else kwargs.get("resolution"),
-            "effect": _default("effect") if not kwargs.get("effect") else kwargs.get("effect"),
-            "include": _default("include") if not kwargs.get("include") else kwargs.get("include"),
-            "exclude": _default("exclude") if not kwargs.get("exclude") else kwargs.get("exclude"),
-            "best_version": _default("best_version")
-            if kwargs.get("best_version") is None else kwargs.get("best_version"),
-            "best_version_full": _default("best_version_full")
-            if kwargs.get("best_version_full") is None else kwargs.get("best_version_full"),
-            "search_imdbid": _default("search_imdbid")
-            if kwargs.get("search_imdbid") is None else kwargs.get("search_imdbid"),
-            "skip_library_check": _default("skip_library_check")
-            if kwargs.get("skip_library_check") is None else kwargs.get("skip_library_check"),
-            "sites": _default("sites") or None if not kwargs.get("sites") else kwargs.get("sites"),
-            "downloader": _default("downloader") if not kwargs.get("downloader") else kwargs.get("downloader"),
-            "save_path": _default("save_path") if not explicit_save_path else explicit_save_path,
-            "filter_groups": _default("filter_groups")
-            if not kwargs.get("filter_groups") else kwargs.get("filter_groups"),
+            "quality": _resolve_text_or_default("quality"),
+            "resolution": _resolve_text_or_default("resolution"),
+            "effect": _resolve_text_or_default("effect"),
+            "include": _resolve_text_or_default("include"),
+            "exclude": _resolve_text_or_default("exclude"),
+            "best_version": best_version,
+            "best_version_full": best_version_full,
+            "search_imdbid": _resolve_flag("search_imdbid"),
+            "skip_library_check": _resolve_flag("skip_library_check"),
+            "sites": explicit_sites if explicit_sites is not None else _default("sites"),
+            "downloader": _resolve_text_or_default("downloader"),
+            "save_path": resolved_save_path,
+            "filter_groups": (
+                explicit_filter_groups if explicit_filter_groups is not None else _default("filter_groups")
+            ),
         }
 
     def _finalize_add_payload(
@@ -905,7 +1013,9 @@ class SubscribeChain(ChainBase):
                     if not mediainfo.seasons:
                         logger.error(f"媒体信息中没有季集信息，标题：{title}，tmdbid：{tmdbid}，doubanid：{doubanid}")
                         return None, "媒体信息中没有季集信息"
-                current_total = len(mediainfo.seasons.get(season) or [])
+                current_total = _subscribe_state.resolve_season_total_episode(
+                    mediainfo.seasons.get(season) or []
+                )
                 refreshed_total = self.__apply_episodes_refresh(
                     current_total, season=season, mediainfo=mediainfo,
                     tmdbid=mediainfo.tmdb_id, doubanid=mediainfo.douban_id,
@@ -928,6 +1038,11 @@ class SubscribeChain(ChainBase):
                 })
         else:
             season = None
+            episode_group = None
+            kwargs["total_episode"] = None
+            kwargs["start_episode"] = None
+            kwargs["episode_group"] = None
+            kwargs["best_version_full"] = 0
 
         self.obtain_images(mediainfo=mediainfo)
         media_source, media_id, path_err = self._finalize_add_payload(
@@ -1067,7 +1182,9 @@ class SubscribeChain(ChainBase):
                     if not mediainfo.seasons:
                         logger.error(f"媒体信息中没有季集信息，标题：{title}，tmdbid：{tmdbid}，doubanid：{doubanid}")
                         return None, "媒体信息中没有季集信息"
-                current_total = len(mediainfo.seasons.get(season) or [])
+                current_total = _subscribe_state.resolve_season_total_episode(
+                    mediainfo.seasons.get(season) or []
+                )
                 refreshed_total = await self.__async_apply_episodes_refresh(
                     current_total, season=season, mediainfo=mediainfo,
                     tmdbid=mediainfo.tmdb_id, doubanid=mediainfo.douban_id,
@@ -1090,6 +1207,11 @@ class SubscribeChain(ChainBase):
                 })
         else:
             season = None
+            episode_group = None
+            kwargs["total_episode"] = None
+            kwargs["start_episode"] = None
+            kwargs["episode_group"] = None
+            kwargs["best_version_full"] = 0
 
         await self.async_obtain_images(mediainfo=mediainfo)
         media_source, media_id, path_err = self._finalize_add_payload(
@@ -1266,6 +1388,52 @@ class SubscribeChain(ChainBase):
         normal_groups = config_oper.get(SystemConfigKey.SubscribeFilterRuleGroups) or []
         best_groups = config_oper.get(SystemConfigKey.BestVersionFilterRuleGroups) or []
         return normal_groups != best_groups
+
+    def _evaluate_best_version_priority_if_needed(
+        self,
+        subscribe: Subscribe,
+        torrent_info: TorrentInfo,
+        torrent_mediainfo: MediaInfo,
+        *,
+        used_rule_groups: Optional[list],
+        systemconfig: Optional[SystemConfigOper] = None,
+        custom_words: Optional[List[str]] = None,
+    ) -> None:
+        """
+        TV 分集洗版首次下载复用普通规则组时，独立使用洗版规则组重评洗版优先级。
+
+        避免普通规则组首档 pri_order=100 混入洗版刻度锁死 episode_priority 导致永不再洗；
+        未命中洗版规则组时记为 0，命中时按洗版规则组真实优先级记分。
+        """
+        if (
+            subscribe.filter_groups
+            or subscribe.type != MediaType.TV.value
+            or not _subscribe_state.is_best_version_enabled(subscribe)
+            or _subscribe_state.is_full_best_version_enabled(subscribe)
+        ):
+            return
+        config_oper = systemconfig or SystemConfigOper()
+        best_groups = config_oper.get(SystemConfigKey.BestVersionFilterRuleGroups) or []
+        if not best_groups:
+            return
+        normal_groups = config_oper.get(SystemConfigKey.SubscribeFilterRuleGroups) or []
+        if best_groups == normal_groups:
+            return
+        if (used_rule_groups or []) == best_groups:
+            return
+        probe_torrent = copy.copy(torrent_info)
+        best_filtered = self._filter_torrents_for_subscribe(
+            rule_groups=best_groups,
+            torrent_list=[probe_torrent],
+            mediainfo=torrent_mediainfo,
+            custom_words=custom_words,
+        )
+        if best_filtered is None:
+            return
+        if best_filtered:
+            torrent_info.pri_order = getattr(best_filtered[0], "pri_order", 0)
+        else:
+            torrent_info.pri_order = 0
 
     def _check_best_version_tv_scope(
         self,
@@ -1537,6 +1705,7 @@ class SubscribeChain(ChainBase):
             archived_subscribe_ids = set()
             if force_search:
                 for subscribe in subscribes:
+                    subscribe._orig_skip_library_check = subscribe.skip_library_check
                     subscribe.skip_library_check = 1
                     subscribe._force_search = True
 
@@ -1567,6 +1736,7 @@ class SubscribeChain(ChainBase):
                     mediakey = _subscribe_media_key(subscribe)
                     custom_word_list = subscribe.custom_words.split("\n") if subscribe.custom_words else None
                     search_attempted = False
+                    search_completed = False
                     # 自动搜索时校验当前时间减订阅创建时间是否大于 1 分钟，留出编辑订阅时间
                     if not manual and not force_search and subscribe.date:
                         try:
@@ -1644,6 +1814,7 @@ class SubscribeChain(ChainBase):
                                 archived_subscribe_ids=archived_subscribe_ids,
                                 with_decision_summary=True,
                             )
+                            search_completed = True
                             continue
 
                         sites = self.get_sub_sites(subscribe)
@@ -1686,9 +1857,11 @@ class SubscribeChain(ChainBase):
                                 self.__apply_subscribe_update(
                                     subscribe, {"decision_summary": subscribe.decision_summary}
                                 )
-                                self.finish_subscribe_or_not(
-                                    subscribe=subscribe, meta=meta, mediainfo=mediainfo, lefts=no_exists,
-                                )
+                                if not getattr(subscribe, "_force_search", False):
+                                    self.finish_subscribe_or_not(
+                                        subscribe=subscribe, meta=meta, mediainfo=mediainfo, lefts=no_exists,
+                                    )
+                            search_completed = True
                             continue
 
                         matched_contexts = []
@@ -1699,6 +1872,7 @@ class SubscribeChain(ChainBase):
                                 torrent_meta = context.meta_info
                                 torrent_info = context.torrent_info
                                 torrent_mediainfo = context.media_info
+                                effective_groups = rule_groups
                                 if split_best_groups:
                                     candidate_groups = self._resolve_filter_rule_groups(
                                         subscribe,
@@ -1706,6 +1880,7 @@ class SubscribeChain(ChainBase):
                                         default_empty_list=True,
                                         candidate_episodes=list(torrent_meta.episode_list or []),
                                     )
+                                    effective_groups = candidate_groups
                                     filtered_torrents = self._filter_torrents_for_subscribe(
                                         rule_groups=candidate_groups,
                                         torrent_list=[torrent_info],
@@ -1722,6 +1897,14 @@ class SubscribeChain(ChainBase):
                                         subscribe, torrent_meta, torrent_info, log_debug=False,
                                     ):
                                         continue
+                                    self._evaluate_best_version_priority_if_needed(
+                                        subscribe,
+                                        torrent_info,
+                                        torrent_mediainfo,
+                                        used_rule_groups=effective_groups,
+                                        systemconfig=systemconfig,
+                                        custom_words=custom_word_list,
+                                    )
                                     if not self._check_best_version_priority(
                                         subscribe, context, torrent_info, torrent_mediainfo.type,
                                     ):
@@ -1752,9 +1935,11 @@ class SubscribeChain(ChainBase):
                                 self.__apply_subscribe_update(
                                     subscribe, {"decision_summary": subscribe.decision_summary}
                                 )
-                                self.finish_subscribe_or_not(
-                                    subscribe=subscribe, meta=meta, mediainfo=mediainfo, lefts=no_exists,
-                                )
+                                if not getattr(subscribe, "_force_search", False):
+                                    self.finish_subscribe_or_not(
+                                        subscribe=subscribe, meta=meta, mediainfo=mediainfo, lefts=no_exists,
+                                    )
+                            search_completed = True
                             continue
 
                         matched_count = len(matched_contexts)
@@ -1793,10 +1978,14 @@ class SubscribeChain(ChainBase):
                             archived_subscribe_ids=archived_subscribe_ids,
                             subscribeoper=subscribeoper,
                         )
+                        search_completed = True
+                    except Exception as err:
+                        logger.error(f"订阅 {subscribe.name} 搜索过程出现异常：{err}", exc_info=True)
                     finally:
                         parent = getattr(subscribe, "_version_parent", subscribe)
                         if (
-                            search_attempted
+                            search_completed
+                            and search_attempted
                             and parent
                             and parent.state == "N"
                             and parent.id not in archived_subscribe_ids
@@ -1942,7 +2131,7 @@ class SubscribeChain(ChainBase):
                 downloads=downloads,
             )
         if not _subscribe_state.is_best_version_enabled(subscribe):
-            if meta.type == MediaType.TV:
+            if meta.type == MediaType.TV and not getattr(subscribe, "_force_search", False):
                 self.__refresh_subscribe_progress_with_no_exists(
                     no_exists=lefts,
                     subscribe=subscribe,
@@ -2231,280 +2420,292 @@ class SubscribeChain(ChainBase):
                             },
                         )
                     logger.info(f"开始匹配订阅，标题：{subscribe.name} ...")
-                    mediakey = _subscribe_media_key(subscribe)
                     try:
-                        meta = build_subscribe_meta(subscribe)
-                    except ValueError:
-                        logger.error(f"订阅 {subscribe.name} 类型错误：{subscribe.type}")
-                        continue
-                    sub_sites = self.get_sub_sites(subscribe)
-                    domains = SiteOper().get_domains_by_ids(sub_sites) if sub_sites else []
-                    mediainfo: MediaInfo = self.recognize_media(
-                        meta=meta,
-                        mtype=meta.type,
-                        **_subscribe_recognize_kwargs(subscribe),
-                        episode_group=subscribe.episode_group,
-                        cache=False,
-                    )
-                    if not mediainfo:
-                        logger.warn(
-                            f"未识别到媒体信息，标题：{subscribe.name}，tmdbid：{subscribe.tmdbid}，doubanid：{subscribe.doubanid}"
-                        )
-                        continue
-
-                    try:
-                        exist_flag, no_exists = self.check_and_handle_existing_media(
-                            subscribe=subscribe,
-                            meta=meta,
-                            mediainfo=mediainfo,
-                            mediakey=mediakey,
-                        )
-                    except MediaServerQueryError as err:
-                        logger.warning(f"订阅 {subscribe.name} 媒体库查询失败，本轮跳过刷新：{err}")
-                        continue
-                    if meta.type == MediaType.TV and not exist_flag and not no_exists:
-                        logger.warning(f"订阅 {subscribe.name} 缺集查询失败，保留原进度")
-                        continue
-                    if exist_flag:
-                        self._handle_existing_media_satisfied(
-                            subscribe=subscribe,
-                            mediainfo=mediainfo,
-                            meta=meta,
-                            no_exists=no_exists,
-                            archived_subscribe_ids=archived_subscribe_ids,
-                            with_decision_summary=False,
-                        )
-                        continue
-
-                    mediainfo = _slim_mediainfo_for_match(mediainfo)
-                    custom_words_list = subscribe.custom_words.split("\n") if subscribe.custom_words else None
-
-                    _match_context = []
-                    torrenthelper = TorrentHelper()
-                    systemconfig = SystemConfigOper()
-                    wordsmatcher = WordsMatcher()
-                    for domain, contexts in processed_torrents.items():
-                        if global_vars.is_system_stopped:
-                            break
-                        if domains and domain not in domains:
+                        mediakey = _subscribe_media_key(subscribe)
+                        try:
+                            meta = build_subscribe_meta(subscribe)
+                        except ValueError:
+                            logger.error(f"订阅 {subscribe.name} 类型错误：{subscribe.type}")
                             continue
-                        logger.debug(f"开始匹配站点：{domain}，共缓存了 {len(contexts)} 个种子...")
-                        for context in contexts:
+                        sub_sites = self.get_sub_sites(subscribe)
+                        domains = SiteOper().get_domains_by_ids(sub_sites) if sub_sites else []
+                        mediainfo: MediaInfo = self.recognize_media(
+                            meta=meta,
+                            mtype=meta.type,
+                            **_subscribe_recognize_kwargs(subscribe),
+                            episode_group=subscribe.episode_group,
+                            cache=False,
+                        )
+                        if not mediainfo:
+                            logger.warn(
+                                f"未识别到媒体信息，标题：{subscribe.name}，tmdbid：{subscribe.tmdbid}，doubanid：{subscribe.doubanid}"
+                            )
+                            continue
+
+                        try:
+                            exist_flag, no_exists = self.check_and_handle_existing_media(
+                                subscribe=subscribe,
+                                meta=meta,
+                                mediainfo=mediainfo,
+                                mediakey=mediakey,
+                            )
+                        except MediaServerQueryError as err:
+                            logger.warning(f"订阅 {subscribe.name} 媒体库查询失败，本轮跳过刷新：{err}")
+                            continue
+                        if meta.type == MediaType.TV and not exist_flag and not no_exists:
+                            logger.warning(f"订阅 {subscribe.name} 缺集查询失败，保留原进度")
+                            continue
+                        if exist_flag:
+                            self._handle_existing_media_satisfied(
+                                subscribe=subscribe,
+                                mediainfo=mediainfo,
+                                meta=meta,
+                                no_exists=no_exists,
+                                archived_subscribe_ids=archived_subscribe_ids,
+                                with_decision_summary=False,
+                            )
+                            continue
+
+                        mediainfo = _slim_mediainfo_for_match(mediainfo)
+                        custom_words_list = subscribe.custom_words.split("\n") if subscribe.custom_words else None
+
+                        _match_context = []
+                        torrenthelper = TorrentHelper()
+                        systemconfig = SystemConfigOper()
+                        wordsmatcher = WordsMatcher()
+                        for domain, contexts in processed_torrents.items():
                             if global_vars.is_system_stopped:
                                 break
-                            _context = copy.copy(context)
-                            if _context.torrent_info is not None:
-                                _context.torrent_info = copy.copy(_context.torrent_info)
-                            if _context.meta_info is not None:
-                                copied_meta = copy.copy(_context.meta_info)
-                                for attr_name, attr_val in list(vars(copied_meta).items()):
-                                    if isinstance(attr_val, list):
-                                        setattr(copied_meta, attr_name, list(attr_val))
-                                _context.meta_info = copied_meta
-                            torrent_meta = _context.meta_info
-                            torrent_mediainfo = _context.media_info
-                            torrent_info = _context.torrent_info
-
-                            if sub_sites and torrent_info.site not in sub_sites:
-                                logger.debug(f"{torrent_info.site_name} - {torrent_info.title} 不符合订阅站点要求")
+                            if domains and domain not in domains:
                                 continue
+                            logger.debug(f"开始匹配站点：{domain}，共缓存了 {len(contexts)} 个种子...")
+                            for context in contexts:
+                                if global_vars.is_system_stopped:
+                                    break
+                                _context = copy.copy(context)
+                                if _context.torrent_info is not None:
+                                    _context.torrent_info = copy.copy(_context.torrent_info)
+                                if _context.meta_info is not None:
+                                    copied_meta = copy.copy(_context.meta_info)
+                                    for attr_name, attr_val in list(vars(copied_meta).items()):
+                                        if isinstance(attr_val, list):
+                                            setattr(copied_meta, attr_name, list(attr_val))
+                                    _context.meta_info = copied_meta
+                                torrent_meta = _context.meta_info
+                                torrent_mediainfo = _context.media_info
+                                torrent_info = _context.torrent_info
 
-                            if custom_words_list:
-                                apply_words = []
-                                checked_texts = []
-                                for raw_text in (
-                                    getattr(torrent_info, "title", None),
-                                    getattr(torrent_meta, "org_string", None),
-                                    getattr(torrent_info, "description", None),
-                                ):
-                                    if not raw_text or raw_text in checked_texts:
-                                        continue
-                                    checked_texts.append(raw_text)
-                                    _, apply_words = wordsmatcher.prepare(
-                                        raw_text, custom_words=custom_words_list
-                                    )
-                                    if apply_words:
-                                        break
-                                if apply_words:
-                                    logger.info(
-                                        f"{torrent_info.site_name} - {torrent_info.title} 因订阅存在自定义识别词，重新识别元数据..."
-                                    )
-                                    torrent_meta = MetaInfo(
-                                        title=torrent_info.title,
-                                        subtitle=torrent_info.description,
-                                        custom_words=custom_words_list,
-                                    )
-                                    _context.meta_info = torrent_meta
-                                    sub_source, _ = resolve_media_identity(media=subscribe)
-                                    torrent_mediainfo = MediaChain().recognize_by_meta(
-                                        torrent_meta,
-                                        source=sub_source,
-                                        episode_group=subscribe.episode_group,
-                                        obtain_images=False,
-                                    )
-                                    if torrent_mediainfo:
-                                        torrent_mediainfo = _slim_mediainfo_for_match(torrent_mediainfo)
-                                        _context.media_info = torrent_mediainfo
-                                        _context.match_source = self.__get_media_id_match_source(torrent_mediainfo)
-                                        _context.candidate_recognized = bool(
-                                            resolve_media_identity(media=torrent_mediainfo)[1]
+                                if sub_sites and torrent_info.site not in sub_sites:
+                                    logger.debug(f"{torrent_info.site_name} - {torrent_info.title} 不符合订阅站点要求")
+                                    continue
+
+                                if custom_words_list:
+                                    apply_words = []
+                                    checked_texts = []
+                                    for raw_text in (
+                                        getattr(torrent_info, "title", None),
+                                        getattr(torrent_meta, "org_string", None),
+                                        getattr(torrent_info, "description", None),
+                                    ):
+                                        if not raw_text or raw_text in checked_texts:
+                                            continue
+                                        checked_texts.append(raw_text)
+                                        _, apply_words = wordsmatcher.prepare(
+                                            raw_text, custom_words=custom_words_list
                                         )
-                                        _context.media_info_is_target = False
+                                        if apply_words:
+                                            break
+                                    if apply_words:
+                                        logger.info(
+                                            f"{torrent_info.site_name} - {torrent_info.title} 因订阅存在自定义识别词，重新识别元数据..."
+                                        )
+                                        torrent_meta = MetaInfo(
+                                            title=torrent_info.title,
+                                            subtitle=torrent_info.description,
+                                            custom_words=custom_words_list,
+                                        )
+                                        _context.meta_info = torrent_meta
+                                        sub_source, _ = resolve_media_identity(media=subscribe)
+                                        torrent_mediainfo = MediaChain().recognize_by_meta(
+                                            torrent_meta,
+                                            source=sub_source,
+                                            episode_group=subscribe.episode_group,
+                                            obtain_images=False,
+                                        )
+                                        if torrent_mediainfo:
+                                            torrent_mediainfo = _slim_mediainfo_for_match(torrent_mediainfo)
+                                            _context.media_info = torrent_mediainfo
+                                            _context.match_source = self.__get_media_id_match_source(torrent_mediainfo)
+                                            _context.candidate_recognized = bool(
+                                                resolve_media_identity(media=torrent_mediainfo)[1]
+                                            )
+                                            _context.media_info_is_target = False
 
-                            has_pre_recognized_id = bool(
-                                torrent_mediainfo and resolve_media_identity(media=torrent_mediainfo)[1]
-                            )
-                            identity_matched = bool(
-                                has_pre_recognized_id
-                                and torrent_mediainfo.type == mediainfo.type
-                                and _media_identities_match(mediainfo, torrent_mediainfo, supplement=subscribe)
-                            )
-                            has_explicit_meta_id = any((
-                                getattr(torrent_meta, "tmdbid", None),
-                                getattr(torrent_meta, "doubanid", None),
-                                getattr(torrent_meta, "bangumiid", None),
-                                getattr(torrent_meta, "anilistid", None),
-                            ))
+                                has_pre_recognized_id = bool(
+                                    torrent_mediainfo and resolve_media_identity(media=torrent_mediainfo)[1]
+                                )
+                                identity_matched = bool(
+                                    has_pre_recognized_id
+                                    and torrent_mediainfo.type == mediainfo.type
+                                    and _media_identities_match(mediainfo, torrent_mediainfo, supplement=subscribe)
+                                )
+                                has_explicit_meta_id = any((
+                                    getattr(torrent_meta, "tmdbid", None),
+                                    getattr(torrent_meta, "doubanid", None),
+                                    getattr(torrent_meta, "bangumiid", None),
+                                    getattr(torrent_meta, "anilistid", None),
+                                ))
 
-                            if identity_matched:
-                                logger.info(
-                                    f"{mediainfo.title_year} 通过媒体ID匹配到可选资源：{torrent_info.site_name} - {torrent_info.title}"
-                                )
-                                match_source = _context.match_source
-                                if match_source == "title":
-                                    _context.candidate_recognized = False
-                                    _context.media_info_is_target = True
-                                elif match_source == "unknown":
-                                    _context.match_source = self.__get_media_id_match_source(torrent_mediainfo)
-                                    _context.candidate_recognized = True
-                                    _context.media_info_is_target = False
-                                else:
-                                    _context.candidate_recognized = True
-                                    _context.media_info_is_target = False
-                            else:
-                                if has_pre_recognized_id and has_explicit_meta_id:
-                                    continue
-                                logger.debug(
-                                    f"{torrent_info.site_name} - {torrent_info.title} 预识别未命中目标媒体，尝试通过标题复核..."
-                                )
-                                if TorrentHelper.match_torrent(
-                                    mediainfo=mediainfo,
-                                    torrent_meta=torrent_meta,
-                                    torrent=torrent_info,
-                                ):
+                                if identity_matched:
                                     logger.info(
-                                        f"{mediainfo.title_year} 通过标题匹配到可选资源：{torrent_info.site_name} - {torrent_info.title}"
+                                        f"{mediainfo.title_year} 通过媒体ID匹配到可选资源：{torrent_info.site_name} - {torrent_info.title}"
                                     )
-                                    torrent_mediainfo = mediainfo
-                                    _context.media_info = mediainfo
-                                    _context.match_source = "title"
-                                    _context.candidate_recognized = False
-                                    _context.media_info_is_target = True
+                                    match_source = _context.match_source
+                                    if match_source == "title":
+                                        _context.candidate_recognized = False
+                                        _context.media_info_is_target = True
+                                    elif match_source == "unknown":
+                                        _context.match_source = self.__get_media_id_match_source(torrent_mediainfo)
+                                        _context.candidate_recognized = True
+                                        _context.media_info_is_target = False
+                                    else:
+                                        _context.candidate_recognized = True
+                                        _context.media_info_is_target = False
                                 else:
-                                    continue
+                                    if has_pre_recognized_id and has_explicit_meta_id:
+                                        continue
+                                    logger.debug(
+                                        f"{torrent_info.site_name} - {torrent_info.title} 预识别未命中目标媒体，尝试通过标题复核..."
+                                    )
+                                    if TorrentHelper.match_torrent(
+                                        mediainfo=mediainfo,
+                                        torrent_meta=torrent_meta,
+                                        torrent=torrent_info,
+                                    ):
+                                        logger.info(
+                                            f"{mediainfo.title_year} 通过标题匹配到可选资源：{torrent_info.site_name} - {torrent_info.title}"
+                                        )
+                                        torrent_mediainfo = mediainfo
+                                        _context.media_info = mediainfo
+                                        _context.match_source = "title"
+                                        _context.candidate_recognized = False
+                                        _context.media_info_is_target = True
+                                    else:
+                                        continue
 
-                            best_version_active = _subscribe_state.is_best_version_enabled(subscribe)
-                            if torrent_mediainfo.type == MediaType.TV:
-                                if len(torrent_meta.season_list) > 1:
-                                    logger.debug(f"{torrent_info.title} 有多季，不处理")
-                                    continue
-                                if torrent_meta.begin_season is not None:
-                                    if meta.begin_season != torrent_meta.begin_season:
+                                best_version_active = _subscribe_state.is_best_version_enabled(subscribe)
+                                if torrent_mediainfo.type == MediaType.TV:
+                                    if len(torrent_meta.season_list) > 1:
+                                        logger.debug(f"{torrent_info.title} 有多季，不处理")
+                                        continue
+                                    if torrent_meta.begin_season is not None:
+                                        if meta.begin_season != torrent_meta.begin_season:
+                                            logger.debug(f"{torrent_info.title} 季不匹配")
+                                            continue
+                                    elif meta.begin_season != 1:
                                         logger.debug(f"{torrent_info.title} 季不匹配")
                                         continue
-                                elif meta.begin_season != 1:
-                                    logger.debug(f"{torrent_info.title} 季不匹配")
+                                    if not best_version_active:
+                                        if no_exists and no_exists.get(mediakey):
+                                            no_exists_info = no_exists.get(mediakey).get(subscribe.season)
+                                            if no_exists_info:
+                                                if (
+                                                    no_exists_info.episodes
+                                                    and torrent_meta.episode_list
+                                                    and not set(no_exists_info.episodes).intersection(
+                                                        set(torrent_meta.episode_list)
+                                                    )
+                                                ):
+                                                    logger.debug(
+                                                        f"{torrent_info.title} 对应剧集 {torrent_meta.episode_list} 未包含缺失的剧集"
+                                                    )
+                                                    continue
+                                    else:
+                                        if not self._check_best_version_tv_scope(
+                                            subscribe, torrent_meta, torrent_info, log_debug=True,
+                                        ):
+                                            continue
+
+                                if not torrenthelper.filter_torrent(
+                                    torrent_info=torrent_info, filter_params=self.get_params(subscribe)
+                                ):
                                     continue
-                                if not best_version_active:
-                                    if no_exists and no_exists.get(mediakey):
-                                        no_exists_info = no_exists.get(mediakey).get(subscribe.season)
-                                        if no_exists_info:
-                                            if (
-                                                no_exists_info.episodes
-                                                and torrent_meta.episode_list
-                                                and not set(no_exists_info.episodes).intersection(
-                                                    set(torrent_meta.episode_list)
-                                                )
-                                            ):
-                                                logger.debug(
-                                                    f"{torrent_info.title} 对应剧集 {torrent_meta.episode_list} 未包含缺失的剧集"
-                                                )
-                                                continue
-                                else:
-                                    if not self._check_best_version_tv_scope(
-                                        subscribe, torrent_meta, torrent_info, log_debug=True,
+
+                                rule_groups = self._resolve_filter_rule_groups(
+                                    subscribe,
+                                    systemconfig=systemconfig,
+                                    candidate_episodes=(
+                                        list(torrent_meta.episode_list or [])
+                                        if torrent_mediainfo.type == MediaType.TV
+                                        else None
+                                    ),
+                                )
+                                result: List[TorrentInfo] = self._filter_torrents_for_subscribe(
+                                    rule_groups=rule_groups,
+                                    torrent_list=[torrent_info],
+                                    mediainfo=torrent_mediainfo,
+                                    custom_words=custom_words_list,
+                                )
+                                if result is not None and not result:
+                                    logger.debug(f"{torrent_info.title} 不匹配过滤规则")
+                                    continue
+                                if result:
+                                    torrent_info = result[0]
+                                    _context.torrent_info = torrent_info
+
+                                if best_version_active:
+                                    self._evaluate_best_version_priority_if_needed(
+                                        subscribe,
+                                        torrent_info,
+                                        torrent_mediainfo,
+                                        used_rule_groups=rule_groups,
+                                        systemconfig=systemconfig,
+                                        custom_words=custom_words_list,
+                                    )
+                                    if not self._check_best_version_priority(
+                                        subscribe, _context, torrent_info, meta.type,
                                     ):
                                         continue
 
-                            if not torrenthelper.filter_torrent(
-                                torrent_info=torrent_info, filter_params=self.get_params(subscribe)
-                            ):
-                                continue
+                                logger.info(f"{mediainfo.title_year} 匹配成功：{torrent_info.title}")
+                                self._apply_subscribe_custom_attrs(subscribe, _context, copy_media=True)
+                                _match_context.append(_context)
 
-                            rule_groups = self._resolve_filter_rule_groups(
-                                subscribe,
-                                systemconfig=systemconfig,
-                                candidate_episodes=(
-                                    list(torrent_meta.episode_list or [])
-                                    if torrent_mediainfo.type == MediaType.TV
-                                    else None
-                                ),
-                            )
-                            result: List[TorrentInfo] = self._filter_torrents_for_subscribe(
-                                rule_groups=rule_groups,
-                                torrent_list=[torrent_info],
-                                mediainfo=torrent_mediainfo,
-                                custom_words=custom_words_list,
-                            )
-                            if result is not None and not result:
-                                logger.debug(f"{torrent_info.title} 不匹配过滤规则")
-                                continue
-                            if result:
-                                torrent_info = result[0]
-                                _context.torrent_info = torrent_info
+                        version_rule_id, _match_context = self._filter_contexts_by_version_rule(
+                            subscribe, _match_context
+                        )
+                        if not _match_context:
+                            logger.info(f"{mediainfo.title_year} 未匹配到符合过滤条件的资源")
+                            if version_rule_id:
+                                parent_subscribe = getattr(subscribe, "_version_parent")
+                                self.__persist_version_progress(
+                                    parent_subscribe, version_rule_id, subscribe, no_exists=no_exists,
+                                )
+                            else:
+                                self.finish_subscribe_or_not(
+                                    subscribe=subscribe, meta=meta, mediainfo=mediainfo, lefts=no_exists,
+                                )
+                            continue
 
-                            if best_version_active and not self._check_best_version_priority(
-                                subscribe, _context, torrent_info, meta.type,
-                            ):
-                                continue
-
-                            logger.info(f"{mediainfo.title_year} 匹配成功：{torrent_info.title}")
-                            self._apply_subscribe_custom_attrs(subscribe, _context, copy_media=True)
-                            _match_context.append(_context)
-
-                    version_rule_id, _match_context = self._filter_contexts_by_version_rule(
-                        subscribe, _match_context
-                    )
-                    if not _match_context:
-                        logger.info(f"{mediainfo.title_year} 未匹配到符合过滤条件的资源")
-                        if version_rule_id:
-                            parent_subscribe = getattr(subscribe, "_version_parent")
-                            self.__persist_version_progress(
-                                parent_subscribe, version_rule_id, subscribe, no_exists=no_exists,
-                            )
-                        else:
-                            self.finish_subscribe_or_not(
-                                subscribe=subscribe, meta=meta, mediainfo=mediainfo, lefts=no_exists,
-                            )
-                        continue
-
-                    logger.info(f"{mediainfo.title_year} 匹配完成，共匹配到{len(_match_context)}个资源")
-                    downloads, lefts = self._download_for_subscribe(
-                        subscribe=subscribe,
-                        contexts=_match_context,
-                        no_exists=no_exists,
-                        mediakey=mediakey,
-                        version_rule_id=version_rule_id,
-                    )
-                    self._finalize_download_outcome(
-                        subscribe=subscribe,
-                        mediainfo=mediainfo,
-                        meta=meta,
-                        downloads=downloads,
-                        lefts=lefts,
-                        version_rule_id=version_rule_id,
-                        archived_subscribe_ids=archived_subscribe_ids,
-                    )
+                        logger.info(f"{mediainfo.title_year} 匹配完成，共匹配到{len(_match_context)}个资源")
+                        downloads, lefts = self._download_for_subscribe(
+                            subscribe=subscribe,
+                            contexts=_match_context,
+                            no_exists=no_exists,
+                            mediakey=mediakey,
+                            version_rule_id=version_rule_id,
+                        )
+                        self._finalize_download_outcome(
+                            subscribe=subscribe,
+                            mediainfo=mediainfo,
+                            meta=meta,
+                            downloads=downloads,
+                            lefts=lefts,
+                            version_rule_id=version_rule_id,
+                            archived_subscribe_ids=archived_subscribe_ids,
+                        )
+                    except Exception as err:
+                        logger.error(f"订阅 {subscribe.name} 匹配过程出现异常：{err}", exc_info=True)
             finally:
                 processed_torrents.clear()
                 del processed_torrents
@@ -2585,6 +2786,7 @@ class SubscribeChain(ChainBase):
                     f"未识别到媒体信息，标题：{subscribe.name}，tmdbid：{subscribe.tmdbid}，doubanid：{subscribe.doubanid}"
                 )
                 continue
+            _subscribe_state.normalize_recognized_media(mediainfo, subscribe.season)
 
             # 锁外预识别启用版本中独立配置的剧集组元数据，避免在订阅写锁内阻塞网络请求
             parent_group = _normalize_optional_text(getattr(subscribe, "episode_group", None))
@@ -2625,8 +2827,26 @@ class SubscribeChain(ChainBase):
                 episodes = mediainfo.seasons.get(latest.season) or []
                 progress_update = {}
                 latest_best_version = _subscribe_state.is_best_version_enabled(latest)
-                if latest.type == MediaType.TV.value and not latest.manual_total_episode and len(episodes):
-                    current_total_episode = len(episodes)
+                latest_parent_group = _normalize_optional_text(getattr(latest, "episode_group", None))
+                single_version_manual_locked = (
+                    len(getattr(latest, "version_rules", None) or []) == 1
+                    and isinstance(latest.version_rules[0], dict)
+                    and isinstance(latest.version_rules[0].get("settings"), dict)
+                    and bool(latest.version_rules[0]["settings"].get("manual_total_episode"))
+                    and (
+                        "episode_group" not in latest.version_rules[0]["settings"]
+                        or _normalize_optional_text(latest.version_rules[0]["settings"].get("episode_group"))
+                        == latest_parent_group
+                    )
+                )
+                parent_refreshed_total: Optional[int] = None
+                if (
+                    latest.type == MediaType.TV.value
+                    and not latest.manual_total_episode
+                    and not single_version_manual_locked
+                    and len(episodes)
+                ):
+                    current_total_episode = _subscribe_state.resolve_season_total_episode(episodes)
                     total_episode = self.__apply_episodes_refresh(
                         current_total_episode,
                         season=latest.season,
@@ -2640,6 +2860,7 @@ class SubscribeChain(ChainBase):
                         subscribe_id=latest.id,
                         scene="refresh",
                     )
+                    parent_refreshed_total = total_episode
                     old_total_episode = latest.total_episode or 0
                     if total_episode and total_episode < old_total_episode:
                         total_episode = self.__resolve_total_episode_decrease(
@@ -2674,44 +2895,72 @@ class SubscribeChain(ChainBase):
                             subscribe=latest, no_exists={}
                         )
 
-                if (
-                    latest.type == MediaType.TV.value
-                    and getattr(latest, "version_rules", None)
-                    and version_group_mediainfos
-                ):
-                    latest_parent_group = _normalize_optional_text(getattr(latest, "episode_group", None))
+                if latest.type == MediaType.TV.value and getattr(latest, "version_rules", None):
                     base_progress = getattr(latest, "version_progress", None)
                     ver_progress = copy.deepcopy(base_progress) if isinstance(base_progress, dict) else {}
                     ver_progress_changed = False
                     for rule in expand_subscribe_version_rules(latest):
                         rule_settings = rule.get("settings") if isinstance(rule.get("settings"), dict) else {}
-                        if rule_settings.get("manual_total_episode") or "episode_group" not in rule_settings:
+                        if rule_settings.get("manual_total_episode"):
                             continue
-                        ver_group = _normalize_optional_text(rule_settings.get("episode_group"))
-                        if ver_group == latest_parent_group:
-                            continue
-                        ver_mediainfo = version_group_mediainfos.get(ver_group or "")
-                        if not ver_mediainfo:
-                            continue
-                        ver_episodes = (ver_mediainfo.seasons or {}).get(latest.season) or []
-                        if not ver_episodes:
-                            continue
-                        ver_total = self.__apply_episodes_refresh(
-                            len(ver_episodes),
-                            season=latest.season,
-                            mediainfo=ver_mediainfo,
-                            tmdbid=latest.tmdbid,
-                            doubanid=latest.doubanid,
-                            bangumiid=latest.bangumiid,
-                            anilistid=latest.anilistid,
-                            media_source=latest.media_source,
-                            media_id=latest.media_id,
-                            subscribe_id=latest.id,
-                            scene="refresh",
+                        ver_group = (
+                            _normalize_optional_text(rule_settings.get("episode_group"))
+                            if "episode_group" in rule_settings
+                            else latest_parent_group
                         )
+                        if ver_group == latest_parent_group:
+                            ver_mediainfo = mediainfo
+                            ver_episodes = episodes
+                            if not ver_episodes:
+                                continue
+                            if parent_refreshed_total is not None:
+                                ver_total = parent_refreshed_total
+                            else:
+                                ver_total = self.__apply_episodes_refresh(
+                                    _subscribe_state.resolve_season_total_episode(ver_episodes),
+                                    season=latest.season,
+                                    mediainfo=ver_mediainfo,
+                                    tmdbid=latest.tmdbid,
+                                    doubanid=latest.doubanid,
+                                    bangumiid=latest.bangumiid,
+                                    anilistid=latest.anilistid,
+                                    media_source=latest.media_source,
+                                    media_id=latest.media_id,
+                                    subscribe_id=latest.id,
+                                    scene="refresh",
+                                )
+                        else:
+                            ver_mediainfo = version_group_mediainfos.get(ver_group or "")
+                            if not ver_mediainfo:
+                                continue
+                            ver_episodes = (ver_mediainfo.seasons or {}).get(latest.season) or []
+                            if not ver_episodes:
+                                continue
+                            ver_total = self.__apply_episodes_refresh(
+                                _subscribe_state.resolve_season_total_episode(ver_episodes),
+                                season=latest.season,
+                                mediainfo=ver_mediainfo,
+                                tmdbid=latest.tmdbid,
+                                doubanid=latest.doubanid,
+                                bangumiid=latest.bangumiid,
+                                anilistid=latest.anilistid,
+                                media_source=latest.media_source,
+                                media_id=latest.media_id,
+                                subscribe_id=latest.id,
+                                scene="refresh",
+                            )
                         rule_id = str(rule.get("id"))
+                        entry = dict(ver_progress.get(rule_id) or {})
                         view = build_subscribe_version_view(latest, rule)
-                        old_ver_total = view.total_episode or 0
+                        old_ver_total = (
+                            entry.get("total_episode")
+                            if entry.get("total_episode")
+                            else (view.total_episode or 0)
+                        )
+                        if ver_group == latest_parent_group and len(latest.version_rules or []) == 1:
+                            if not entry.get("total_episode") and old_total_episode:
+                                old_ver_total = old_total_episode
+                        view.total_episode = old_ver_total
                         if ver_total and ver_total < old_ver_total:
                             ver_total = self.__resolve_total_episode_decrease(
                                 subscribe=view,
@@ -2720,7 +2969,6 @@ class SubscribeChain(ChainBase):
                                 mediainfo=ver_mediainfo,
                                 mediakey=_subscribe_media_key(latest),
                             )
-                        entry = dict(ver_progress.get(rule_id) or {})
                         if (
                             ver_total
                             and (
@@ -2812,6 +3060,8 @@ class SubscribeChain(ChainBase):
             valid_fields["episode_group"] = _normalize_optional_text(
                 source_keyword.get("episode_group")
             )
+        if not valid_fields.get("type"):
+            return None
         return subscribeoper.get_by(**valid_fields)
 
     @staticmethod
@@ -2851,6 +3101,7 @@ class SubscribeChain(ChainBase):
             uid = share_sub.get("share_uid")
             if uid and uid in follow_users:
                 try:
+                    normalized_type = normalize_subscribe_media_type(share_sub.get("type"))
                     share_identity = {
                         "tmdbid": share_sub.get("tmdbid"),
                         "doubanid": share_sub.get("doubanid"),
@@ -2860,19 +3111,30 @@ class SubscribeChain(ChainBase):
                         "media_id": share_sub.get("media_id"),
                         "season": share_sub.get("season"),
                         "episode_group": _normalize_optional_text(share_sub.get("episode_group")),
-                        "mtype": share_sub.get("type"),
+                        "mtype": normalized_type,
                     }
                     if subscribeoper.exists(**share_identity):
                         continue
                     if subscribeoper.exist_history(**share_identity):
                         continue
+                    # 屏蔽他人私有或可能干扰本机策略的字段（filter_groups/save_path/best_version/best_version_full）
+                    blocked_remote_fields = {
+                        "filter_groups",
+                        "save_path",
+                        "best_version",
+                        "best_version_full",
+                    }
                     share_payload = {
                         key: value
                         for key, value in share_sub.items()
-                        if key in schemas.Subscribe.model_fields
+                        if key in schemas.Subscribe.model_fields and key not in blocked_remote_fields
                     }
+                    if normalized_type is not None:
+                        share_payload["type"] = normalized_type
                     subscribe_in = schemas.Subscribe(**share_payload)
-                    mtype = MediaType(subscribe_in.type)
+                    mtype = _resolve_subscribe_media_type(subscribe_in.type)
+                    if mtype is None:
+                        raise ValueError(f"无效的分享媒体类型：{subscribe_in.type}")
                     resolved_name, resolved_season = split_non_tmdb_title_and_season(
                         subscribe_in.name,
                         subscribe_in.season,
@@ -2907,12 +3169,9 @@ class SubscribeChain(ChainBase):
                         effect=subscribe_in.effect,
                         total_episode=subscribe_in.total_episode or None,
                         username="订阅分享",
-                        best_version=subscribe_in.best_version,
-                        save_path=subscribe_in.save_path,
                         search_imdbid=search_imdbid,
                         custom_words=subscribe_in.custom_words,
                         media_category=subscribe_in.media_category,
-                        filter_groups=subscribe_in.filter_groups,
                         exist_ok=True,
                     )
                     if sid:
@@ -3132,9 +3391,22 @@ class SubscribeChain(ChainBase):
     ) -> None:
         """替换父订阅中的单版本进度并在写锁内合并持久化 JSON 快照。"""
         if getattr(view, "_force_search", False):
-            # 强制搜索的缺集只用于本轮匹配，不能覆盖上次成功查库的运行事实。
+            # 强制搜索的缺集只用于本轮匹配，不能覆盖上次成功查库的运行事实；还原为版本规则原始 skip_library_check。
             view = copy.copy(view)
-            view.skip_library_check = parent.skip_library_check
+            rule_obj = getattr(view, "_version_rule", None)
+            rule_settings = rule_obj.get("settings") if isinstance(rule_obj, dict) else {}
+            rule_skip = (
+                rule_settings.get("skip_library_check")
+                if isinstance(rule_settings, dict)
+                else None
+            )
+            orig_skip = getattr(view, "_orig_skip_library_check", None)
+            if orig_skip is not None:
+                view.skip_library_check = orig_skip
+            elif rule_skip is not None:
+                view.skip_library_check = rule_skip
+            else:
+                view.skip_library_check = parent.skip_library_check
             no_exists = None
         if _version_uses_library(view):
             view._known_episodes = SubscribeChain.__get_version_known_episodes(view, no_exists)
@@ -3582,13 +3854,31 @@ class SubscribeChain(ChainBase):
             if completion_data.cancel:
                 logger.info(f"{mediainfo.title_year} 完成被 [{completion_data.source}] 否决：{completion_data.reason}")
                 return False
-        msgstr = "订阅" if not _subscribe_state.is_best_version_enabled(subscribe) else "洗版"
-        subscribe_snapshot = subscribe.to_dict()
+        oper = SubscribeOper(db)
         async with self.async_subscribe_lock(subscribe.id) as locked:
             if not locked:
                 logger.warning(f"订阅 {subscribe.id} 异步归档获取写锁超时，跳过")
                 return False
-            archived = await SubscribeOper(db).async_complete(subscribe.id, subscribe_snapshot)
+            latest = await oper.async_get(subscribe.id)
+            if latest is not None and hasattr(db, "refresh"):
+                try:
+                    await db.refresh(latest)
+                except Exception:
+                    pass
+            if latest is None or getattr(latest, "state", None) in ("P", "S"):
+                return False
+            if getattr(latest, "version_rules", None):
+                latest_rules = expand_subscribe_version_rules(latest)
+                latest_progress = getattr(latest, "version_progress", None) or {}
+                if not latest_rules or not all(
+                    bool(latest_progress.get(str(rule.get("id")), {}).get("completed"))
+                    and self.is_subscribe_complete(build_subscribe_version_view(latest, rule))
+                    for rule in latest_rules
+                ):
+                    return False
+            msgstr = "订阅" if not _subscribe_state.is_best_version_enabled(latest) else "洗版"
+            subscribe_snapshot = latest.to_dict()
+            archived = await oper.async_complete(latest.id, subscribe_snapshot)
         if not archived:
             return False
         logger.info(f"{mediainfo.title_year} 完成{msgstr}")
@@ -3597,23 +3887,33 @@ class SubscribeChain(ChainBase):
             if mediainfo.type == MediaType.TV
             else settings.MP_DOMAIN("#/subscribe/movie?tab=mysub")
         )
-        self.post_message(
-            schemas.Notification(
-                mtype=NotificationType.Subscribe,
-                ctype=ContentType.SubscribeComplete,
-                image=mediainfo.get_message_image(),
-                link=link,
-                username=subscribe.username,
-            ),
-            meta=meta,
-            mediainfo=mediainfo,
-            msgstr=msgstr,
-            username=subscribe.username,
+        notification = schemas.Notification(
+            mtype=NotificationType.Subscribe,
+            ctype=ContentType.SubscribeComplete,
+            image=mediainfo.get_message_image(),
+            link=link,
+            username=subscribe_snapshot.get("username"),
         )
+        if getattr(self, "messageoper", None) is not None or "async_post_message" in getattr(self, "__dict__", {}):
+            await self.async_post_message(
+                notification,
+                meta=meta,
+                mediainfo=mediainfo,
+                msgstr=msgstr,
+                username=subscribe_snapshot.get("username"),
+            )
+        else:
+            self.post_message(
+                notification,
+                meta=meta,
+                mediainfo=mediainfo,
+                msgstr=msgstr,
+                username=subscribe_snapshot.get("username"),
+            )
         await active_event_mgr.async_send_event(
             EventType.SubscribeComplete,
             {
-                "subscribe_id": subscribe.id,
+                "subscribe_id": subscribe_snapshot.get("id", subscribe.id),
                 "subscribe_info": subscribe_snapshot,
                 "mediainfo": mediainfo.to_dict(),
             },
@@ -3623,9 +3923,9 @@ class SubscribeChain(ChainBase):
             "doubanid": mediainfo.douban_id,
             "bangumiid": mediainfo.bangumi_id,
             "anilistid": mediainfo.anilist_id,
-            "media_source": subscribe.media_source,
-            "media_id": subscribe.media_id,
-            "season": subscribe.season,
+            "media_source": subscribe_snapshot.get("media_source"),
+            "media_id": subscribe_snapshot.get("media_id"),
+            "season": subscribe_snapshot.get("season"),
         })
         return True
 
@@ -3716,6 +4016,7 @@ class SubscribeChain(ChainBase):
             subscribe_oper_cls=SubscribeOper,
             event_mgr=eventmanager,
             server_helper=MoviePilotServerHelper,
+            subscribe_lock_fn=self.subscribe_lock,
         )
 
     def remote_delete(
@@ -4038,22 +4339,26 @@ class SubscribeChain(ChainBase):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def __get_default_subscribe_config(mtype: MediaType, default_config_key: str) -> Optional[str]:
-        """获取默认订阅配置。"""
-        default_subscribe_key = None
+    def __get_default_subscribe_config(mtype: MediaType, default_config_key: str) -> Any:
+        """获取默认订阅配置；非电影/电视剧类型或损坏配置安全返回 None，且不吞掉显式 0。"""
         if mtype == MediaType.TV:
             default_subscribe_key = SystemConfigKey.DefaultTvSubscribeConfig.value
-        if mtype == MediaType.MOVIE:
+        elif mtype == MediaType.MOVIE:
             default_subscribe_key = SystemConfigKey.DefaultMovieSubscribeConfig.value
+        else:
+            return None
 
         if hasattr(settings, default_subscribe_key):
             value = getattr(settings, default_subscribe_key)
         else:
             value = SystemConfigOper().get(default_subscribe_key)
 
-        if not value:
+        if not isinstance(value, dict):
             return None
-        return value.get(default_config_key) or None
+        result = value.get(default_config_key)
+        if result is None or result == "":
+            return None
+        return result
 
     @staticmethod
     def get_params(subscribe: Subscribe):
@@ -4168,6 +4473,13 @@ class SubscribeChain(ChainBase):
         完成前复用主程序“还要不要搜索/下载”的判断口径。
         """
         mediakey = mediakey or _subscribe_media_key(subscribe)
+        season_eps = (
+            list((getattr(mediainfo, "seasons", None) or {}).get(subscribe.season) or [])
+            if subscribe.season is not None
+            else None
+        )
+        if season_eps:
+            subscribe._season_episodes = season_eps
         effective_total_episode = self.__resolve_effective_total_episode(subscribe, mediainfo)
         best_version_active = _subscribe_state.is_best_version_enabled(subscribe)
 
@@ -4175,16 +4487,22 @@ class SubscribeChain(ChainBase):
         _keep_version_view = len(_version_rules) > 1 or getattr(subscribe, "skip_library_check", 0)
         if getattr(subscribe, "_version_rule_id", None) and not best_version_active and _keep_version_view:
             if meta.type == MediaType.TV:
-                start_episode = _subscribe_state._resolve_start_episode(subscribe.start_episode)
-                if not effective_total_episode or start_episode > effective_total_episode:
+                target_episodes = _subscribe_state.get_best_version_target_episodes(
+                    subscribe,
+                    total_episode=effective_total_episode,
+                    season_episodes=season_eps,
+                )
+                if not target_episodes:
+                    start_episode = _subscribe_state._resolve_start_episode(subscribe.start_episode)
                     logger.warning(
                         f"订阅 {subscribe.name} 开始集数({start_episode})大于总集数({effective_total_episode})或总集数无效，暂不判定完成"
                     )
                     return False, {}
+                start_episode = target_episodes[0]
                 downloaded_episodes = set(self.__get_downloaded(subscribe) or [])
                 pending_episodes = [
                     episode
-                    for episode in range(start_episode, effective_total_episode + 1)
+                    for episode in target_episodes
                     if episode not in downloaded_episodes
                 ]
                 if not pending_episodes:
@@ -4219,24 +4537,48 @@ class SubscribeChain(ChainBase):
             totals = {subscribe.season: effective_total_episode} if (
                 subscribe.season is not None and effective_total_episode
             ) else {}
-            exist_flag, no_exists = DownloadChain().get_no_exists_info(
-                meta=meta,
-                mediainfo=mediainfo,
-                totals=totals,
-                totals_are_episode_numbers=bool(subscribe.manual_total_episode),
-                raise_on_query_failure=True,
+            start_episodes_map = (
+                {subscribe.season: subscribe.start_episode}
+                if subscribe.season is not None and subscribe.start_episode is not None
+                else None
             )
+            download_chain = DownloadChain()
+            try:
+                exist_flag, no_exists = download_chain.get_no_exists_info(
+                    meta=meta,
+                    mediainfo=mediainfo,
+                    totals=totals,
+                    totals_are_episode_numbers=bool(subscribe.manual_total_episode),
+                    raise_on_query_failure=True,
+                    start_episodes=start_episodes_map,
+                )
+            except TypeError as err:
+                if "start_episodes" not in str(err):
+                    raise
+                exist_flag, no_exists = download_chain.get_no_exists_info(
+                    meta=meta,
+                    mediainfo=mediainfo,
+                    totals=totals,
+                    totals_are_episode_numbers=bool(subscribe.manual_total_episode),
+                    raise_on_query_failure=True,
+                )
         elif meta.type != MediaType.TV and self.__is_best_version_complete(subscribe):
             return True, {}
         else:
             exist_flag = False
             if meta.type == MediaType.TV:
-                start_episode = _subscribe_state._resolve_start_episode(subscribe.start_episode)
-                if not effective_total_episode or start_episode > effective_total_episode:
+                target_episodes = _subscribe_state.get_best_version_target_episodes(
+                    subscribe,
+                    total_episode=effective_total_episode,
+                    season_episodes=season_eps,
+                )
+                if not target_episodes:
+                    start_episode = _subscribe_state._resolve_start_episode(subscribe.start_episode)
                     logger.warning(
                         f"订阅 {subscribe.name} 洗版开始集数({start_episode})大于总集数({effective_total_episode})或总集数无效，暂不判定完成"
                     )
                     return False, {}
+                start_episode = target_episodes[0]
                 if self.__is_full_best_version_enabled(subscribe):
                     if self.__is_best_version_complete(subscribe):
                         return True, {}
@@ -4249,7 +4591,7 @@ class SubscribeChain(ChainBase):
                     )
                     pending_episodes = [
                         episode
-                        for episode in range(start_episode, effective_total_episode + 1)
+                        for episode in target_episodes
                         if episode not in downloaded
                     ]
                     if not pending_episodes:
@@ -4289,6 +4631,7 @@ class SubscribeChain(ChainBase):
                 total_episode=effective_total_episode,
                 start_episode=subscribe.start_episode,
                 downloaded_episodes=downloaded,
+                season_episodes=season_eps,
             )
         if meta.type == MediaType.MOVIE:
             return bool(downloaded), no_exists
@@ -4831,19 +5174,35 @@ class SubscribeChain(ChainBase):
         :param report_done: 是否上报远程订阅完成统计
         """
         builder = payload_builder or self.build_subscribe_event_payload
-        delete_events: List[Tuple[int, dict]] = []
-        valid_records: List[Subscribe] = []
+        delete_candidates: List[Tuple[int, dict, Subscribe]] = []
         for subscribe in subscribes or []:
             subscribe_info = builder(subscribe)
             subscribe_id = subscribe_info.get("id")
             if not subscribe_id:
                 continue
-            delete_events.append((subscribe_id, subscribe_info))
-            valid_records.append(subscribe)
+            delete_candidates.append((int(subscribe_id), subscribe_info, subscribe))
 
-        await SubscribeOper(db).async_delete_records(valid_records)
+        if not delete_candidates:
+            return
+
+        delete_candidates.sort(key=lambda item: item[0])
+        locked_events: List[Tuple[int, dict]] = []
+        locked_records: List[Subscribe] = []
+        async with contextlib.AsyncExitStack() as exit_stack:
+            for subscribe_id, subscribe_info, subscribe in delete_candidates:
+                locked = await exit_stack.enter_async_context(
+                    self.async_subscribe_lock(subscribe_id)
+                )
+                if not locked:
+                    logger.warning(f"删除订阅 {subscribe_id} 获取写锁超时，跳过")
+                    continue
+                locked_events.append((subscribe_id, subscribe_info))
+                locked_records.append(subscribe)
+            if locked_records:
+                await SubscribeOper(db).async_delete_records(locked_records)
+
         active_event_mgr = event_mgr or eventmanager
-        for subscribe_id, subscribe_info in delete_events:
+        for subscribe_id, subscribe_info in locked_events:
             try:
                 await active_event_mgr.async_send_event(
                     EventType.SubscribeDeleted,

@@ -14,7 +14,7 @@ class Find(TMDb):
         :return:
         """
         return self._request_obj(
-            self._urls["find"] % external_id.replace("/", "%2F"),
+            self._urls["find"] % str(external_id).replace("/", "%2F"),
             params="external_source=" + external_source
         )
 
@@ -91,7 +91,7 @@ class Find(TMDb):
         :return:
         """
         return await self._async_request_obj(
-            self._urls["find"] % external_id.replace("/", "%2F"),
+            self._urls["find"] % str(external_id).replace("/", "%2F"),
             params="external_source=" + external_source
         )
 

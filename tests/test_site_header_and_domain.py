@@ -234,7 +234,7 @@ async def test_site_api_trims_fields_and_preserves_multilevel_domains(monkeypatc
         def __init__(self, **kwargs):
             self._payload = dict(kwargs)
 
-        def create(self, _db):
+        async def async_create(self, _db):
             created_payloads.append(self._payload)
 
         @staticmethod

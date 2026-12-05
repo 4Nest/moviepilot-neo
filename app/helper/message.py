@@ -12,7 +12,8 @@ from typing import Any, Literal, Optional, List, Dict, Union
 from typing import Callable
 from urllib.parse import urlsplit
 
-from jinja2 import Template
+from pathlib import Path
+from jinja2.sandbox import ImmutableSandboxedEnvironment
 from lxml import etree
 
 from app.core.cache import TTLCache
@@ -240,7 +241,10 @@ class TemplateContextBuilder:
             "resource_term": meta.resource_term,
             # 制作组/字幕组
             "releaseGroup": cls._format_release_group(
-                meta.title, meta.resource_team, getattr(meta, "org_string", None)
+                meta.title,
+                meta.resource_team,
+                getattr(meta, "org_string", None),
+                getattr(meta, "_release_group_source", None),
             ),
             # 视频编码
             "videoCodec": meta.video_encode,
@@ -253,18 +257,107 @@ class TemplateContextBuilder:
         }
         context.update({**meta_info, **tech_metadata, **episode_data})
 
-    @staticmethod
-    def _format_release_group(
-        title: Optional[str], resource_team: Optional[str], org_string: Optional[str] = None,
+    _MEDIA_EXT_SUFFIX_RE = re.compile(
+        r"\.(?:mkv|mp4|ts|avi|mov|iso|m2ts|flv|wmv|rmvb|webm|strm|ass|srt|ssa|sup)$",
+        re.IGNORECASE,
+    )
+    _TRAILING_BRACKETS_RE = re.compile(r"(?:\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）|\s)+")
+
+    @classmethod
+    def _classify_group_member_position(cls, title: str, member: str) -> tuple[bool, bool]:
+        """
+        判断制作组成员在标题中的出现位置，返回 (是否在标题中出现, 是否处于真实制作组位置)。
+        真实制作组位置包括方括号标签内或标题末尾组标签区。
+        """
+        stem = cls._MEDIA_EXT_SUFFIX_RE.sub("", title.strip())
+        pattern = re.compile(
+            rf"(?:^|[-@\[￡【&\s])({re.escape(member)})(?=$|[@.\s\]\[】&)])",
+            re.IGNORECASE,
+        )
+        found = False
+        for match in pattern.finditer(stem):
+            found = True
+            start, end = match.start(1), match.end(1)
+            prefix = stem[:start]
+            suffix = stem[end:]
+            # 1. 位于方括号 [...] / 【...】 标签内
+            in_square = (
+                prefix.rfind("[") > prefix.rfind("]") and "]" in suffix
+            ) or (
+                prefix.rfind("【") > prefix.rfind("】") and "】" in suffix
+            )
+            if in_square:
+                return True, True
+            # 2. 位于标题末尾组标签区（后续仅剩空白、连续组名或尾部括号标签）
+            tail = suffix.strip()
+            if not tail:
+                return True, True
+            tail_without_brackets = cls._TRAILING_BRACKETS_RE.sub("", tail).strip()
+            if not tail_without_brackets or re.fullmatch(
+                r"(?:[@&][^\s\[\]【】]+|-(?:v\d+|fix)|_(?:v\d+|fix))",
+                tail_without_brackets,
+                re.IGNORECASE,
+            ):
+                return True, True
+        return found, False
+
+    @classmethod
+    def _clean_cross_position_group(
+        cls, title: Optional[str], resource_team: Optional[str],
     ) -> Optional[str]:
         """
-        模板优先使用识别词处理后的联合组标签，保留 & 和替换后的组名。
+        过滤跨位置误拼的片名伪组（如 Dead-Zone ... -ADE 拼出的 Zone@ADE）。
         """
+        if not title or not resource_team or "@" not in resource_team:
+            return resource_team
+        if resource_team.casefold() in title.casefold():
+            return resource_team
+        parts = [part.strip() for part in resource_team.split("@") if part.strip()]
+        if len(parts) < 2:
+            return resource_team
+        kept = []
+        spurious = []
+        has_valid_group_pos = False
+        for part in parts:
+            found, in_group_pos = cls._classify_group_member_position(title, part)
+            if found and not in_group_pos:
+                spurious.append(part)
+            else:
+                kept.append(part)
+                if in_group_pos:
+                    has_valid_group_pos = True
+        if spurious and has_valid_group_pos and kept:
+            return "@".join(kept)
+        return resource_team
+
+    @classmethod
+    def _format_release_group(
+        cls,
+        title: Optional[str],
+        resource_team: Optional[str],
+        org_string: Optional[str] = None,
+        fallback_source: Optional[str] = None,
+    ) -> Optional[str]:
+        """
+        模板优先恢复识别词处理后的联合组标签（保留 &）与紧邻官组的真实压制者@官组，
+        支持从路径继承的父目录组串恢复压制者前缀，并过滤跨位置误拼的片名伪组（如 Zone@ADE）。
+        """
+        if not resource_team:
+            return resource_team
+        candidates = (org_string, title, fallback_source)
         # 组名别名被识别词替换后，原文件名的标签已无法验证完整成员。
-        for candidate in (org_string, title):
+        for candidate in candidates:
             original_group = ReleaseGroupsMatcher.original_joint_group(candidate, resource_team)
             if original_group:
                 return original_group
+        for candidate in candidates:
+            at_group = ReleaseGroupsMatcher.original_at_group(candidate, resource_team)
+            if at_group:
+                return at_group
+        for candidate in candidates:
+            cleaned = cls._clean_cross_position_group(candidate, resource_team)
+            if cleaned and cleaned != resource_team:
+                return cleaned
         return resource_team
 
     @classmethod
@@ -417,6 +510,23 @@ class TemplateContextBuilder:
         return filename
 
 
+class _SafeTemplateEnvironment(ImmutableSandboxedEnvironment):
+    """
+    受限 Jinja2 沙箱环境：禁止访问任意下划线开头属性，防止 SSTI 逃逸。
+    """
+
+    def is_safe_attribute(self, obj: Any, attr: str, value: Any) -> bool:
+        """拦截所有以下划线开头的受保护及双下划线属性。"""
+        if isinstance(attr, str) and attr.startswith("_"):
+            return False
+        return super().is_safe_attribute(obj, attr, value)
+
+
+_TEMPLATE_SANDBOX_ENV = _SafeTemplateEnvironment()
+for _unsafe_global in ("cycler", "joiner", "lipsum", "namespace"):
+    _TEMPLATE_SANDBOX_ENV.globals.pop(_unsafe_global, None)
+
+
 class TemplateHelper(metaclass=SingletonClass):
     """
     模板格式渲染帮助类
@@ -451,6 +561,22 @@ class TemplateHelper(metaclass=SingletonClass):
         cache_key = self._generate_cache_key(cuntent)
         self.cache[cache_key] = context
 
+    @classmethod
+    def _render_structured(cls, obj: Any, context: dict) -> Any:
+        """
+        对结构化字典/列表模板逐字段执行沙箱渲染，避免变量中的引号或反斜杠破坏外层 JSON。
+        """
+        if isinstance(obj, str):
+            return cls.render_with_context(obj, context)
+        if isinstance(obj, dict):
+            return {
+                (cls.render_with_context(k, context) if isinstance(k, str) else k): cls._render_structured(v, context)
+                for k, v in obj.items()
+            }
+        if isinstance(obj, list):
+            return [cls._render_structured(item, context) for item in obj]
+        return obj
+
     def render(self,
                template_content: str,
                template_type: Literal['string', 'dict', 'literal'] = "literal",
@@ -473,11 +599,29 @@ class TemplateHelper(metaclass=SingletonClass):
             if not context:
                 raise ValueError("上下文构建失败")
 
-            rendered = self.render_with_context(parsed, context)
-            if not rendered:
-                raise ValueError("模板渲染失败")
+            if template_type == 'string':
+                rendered: Optional[Union[str, dict]] = self.render_with_context(parsed, context)
+                if not rendered:
+                    raise ValueError("模板渲染失败")
+            else:
+                parsed_obj = None
+                try:
+                    candidate = json.loads(parsed)
+                    if isinstance(candidate, dict):
+                        parsed_obj = candidate
+                except json.JSONDecodeError:
+                    parsed_obj = None
 
-            if rendered := rendered if template_type == 'string' else self.__process_formatted_string(rendered):
+                if parsed_obj is not None:
+                    # 直接按结构化字段渲染，变量中的双引号、换行和反斜杠不会破坏外层 JSON
+                    rendered = self._render_structured(parsed_obj, context)
+                else:
+                    raw_rendered = self.render_with_context(parsed, context)
+                    if not raw_rendered:
+                        raise ValueError("模板渲染失败")
+                    rendered = self.__process_formatted_string(raw_rendered)
+
+            if rendered:
                 # 缓存上下文
                 self.set_cache_context(rendered, context)
                 # 返回渲染结果
@@ -487,15 +631,28 @@ class TemplateHelper(metaclass=SingletonClass):
             raise ValueError(f"模板处理失败: {str(e)}") from e
 
     @staticmethod
-    def render_with_context(template_content: str, context: dict) -> str:
+    def _sanitize_template_context(context: Optional[dict]) -> dict:
         """
-        使用指定上下文渲染 Jinja2 模板字符串
+        过滤上下文中以下划线开头的内部原始对象（如 __meta__ / __mediainfo__），
+        避免用户模板借助对象图逃逸沙箱。
+        """
+        if not isinstance(context, dict):
+            return {}
+        return {
+            k: v for k, v in context.items()
+            if not (isinstance(k, str) and k.startswith("_"))
+        }
+
+    @classmethod
+    def render_with_context(cls, template_content: str, context: dict) -> str:
+        """
+        使用受限 Jinja2 沙箱环境渲染模板字符串
         template_content: Jinja2 模板字符串
         context: 渲染用的上下文数据
         """
-        # 渲染模板
-        template = Template(template_content)
-        return template.render(context)
+        safe_context = cls._sanitize_template_context(context)
+        template = _TEMPLATE_SANDBOX_ENV.from_string(template_content)
+        return template.render(safe_context)
 
     @staticmethod
     def parse_template_content(template_content: Union[str, dict],
@@ -642,6 +799,9 @@ class MessageTemplateHelper:
         try:
             if template := MessageTemplateHelper._get_template(message):
                 rendered = TemplateHelper().render(template_content=template, *args, **kwargs)
+                if not isinstance(rendered, dict):
+                    logger.error(f"更新Notification失败：模板渲染结果非字典类型 ({type(rendered).__name__})")
+                    return message
                 for key, value in rendered.items():
                     if hasattr(message, key):
                         setattr(message, key, value)
@@ -655,7 +815,9 @@ class MessageTemplateHelper:
         """
         获取消息模板
         """
-        template_dict: dict[str, str] = SystemConfigOper().get(SystemConfigKey.NotificationTemplates)
+        template_dict: Optional[dict[str, str]] = SystemConfigOper().get(SystemConfigKey.NotificationTemplates)
+        if not isinstance(template_dict, dict):
+            return None
         return template_dict.get(message.ctype.value)
 
 
@@ -685,6 +847,8 @@ class MessageQueueManager(metaclass=SingletonClass):
 
         self._running = True
         self._stop_event = threading.Event()
+        self._voice_ref_lock = threading.Lock()
+        self._voice_path_refs: Dict[str, int] = {}
         self.thread = threading.Thread(target=self._monitor_loop, daemon=True)
         self.thread.start()
 
@@ -767,11 +931,51 @@ class MessageQueueManager(metaclass=SingletonClass):
                     return True
         return False
 
+    def retain_voice_path(self, voice_path: Optional[str], count: int = 1) -> None:
+        """
+        登记语音临时文件待投递计数，确保全部目标与全部渠道派发完成后统一清理。
+        """
+        if not voice_path or count <= 0:
+            return
+        with self._voice_ref_lock:
+            self._voice_path_refs[voice_path] = self._voice_path_refs.get(voice_path, 0) + count
+
+    def release_voice_path(self, voice_path: Optional[str]) -> None:
+        """
+        递减语音临时文件引用计数，归零后统一删除源文件。
+        """
+        if not voice_path:
+            return
+        should_unlink = False
+        with self._voice_ref_lock:
+            remaining = self._voice_path_refs.get(voice_path, 0) - 1
+            if remaining <= 0:
+                self._voice_path_refs.pop(voice_path, None)
+                should_unlink = True
+            else:
+                self._voice_path_refs[voice_path] = remaining
+        if should_unlink:
+            try:
+                Path(voice_path).unlink(missing_ok=True)
+            except Exception as err:
+                logger.debug(f"清理语音临时文件失败: {err}")
+
+    @staticmethod
+    def _extract_voice_path(kwargs: dict) -> Optional[str]:
+        """从发送参数中提取待管理的语音文件路径。"""
+        msg = kwargs.get("message")
+        voice_path = getattr(msg, "voice_path", None) if msg is not None else None
+        return str(voice_path) if voice_path else None
+
     def send_message(self, *args, **kwargs) -> None:
         """
         发送消息（立即发送或加入队列）
         """
         immediately = kwargs.pop("immediately", False)
+        voice_retained = kwargs.pop("_voice_retained", False)
+        voice_path = self._extract_voice_path(kwargs)
+        if voice_path and not voice_retained:
+            self.retain_voice_path(voice_path, 1)
         if immediately or self._is_in_scheduled_time(datetime.now()):
             self._send(*args, **kwargs)
         else:
@@ -791,6 +995,10 @@ class MessageQueueManager(metaclass=SingletonClass):
         指定 ``immediately=True`` 必须当场发出，与时段无关。
         """
         immediately = kwargs.pop("immediately", False)
+        voice_retained = kwargs.pop("_voice_retained", False)
+        voice_path = self._extract_voice_path(kwargs)
+        if voice_path and not voice_retained:
+            self.retain_voice_path(voice_path, 1)
         if immediately or self._is_in_scheduled_time(datetime.now()):
             # _send 会执行具体渠道回调，可能包含网络 IO；放到 executor
             # 避免 async 调用方所在事件循环被同步发送阻塞。
@@ -807,12 +1015,16 @@ class MessageQueueManager(metaclass=SingletonClass):
         """
         实际发送消息（可通过回调函数自定义）
         """
-        if self.send_callback:
-            try:
+        voice_path = self._extract_voice_path(kwargs)
+        try:
+            if self.send_callback:
                 logger.info(f"发送消息：{kwargs}")
                 self.send_callback(*args, **kwargs)
-            except Exception as e:
-                logger.error(f"发送消息错误：{str(e)}")
+        except Exception as e:
+            logger.error(f"发送消息错误：{str(e)}")
+        finally:
+            if voice_path:
+                self.release_voice_path(voice_path)
 
     def _monitor_loop(self) -> None:
         """

@@ -1,9 +1,12 @@
+import hashlib
+import os
 import re
 import uuid
 from pathlib import Path
 from typing import Optional, List, Tuple
 
-from jinja2 import Template
+import requests
+from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from app.core.config import settings
 from app.core.context import MediaInfo
@@ -34,8 +37,45 @@ _EXPLICIT_SINGLE_SE_RE = re.compile(
     r"(?:^|[\s.\-_\[【(（])S(\d{1,3})E(\d{1,4})(?!\s*-?\s*E\d)(?=$|[\s.\-_\]】)）])",
     re.IGNORECASE | re.ASCII,
 )
-# POSIX 常见文件系统单路径组件（目录名/文件名）UTF-8 字节上限
-_MAX_PATH_COMPONENT_BYTES = 255
+# POSIX 常见文件系统单路径组件（目录名/文件名）UTF-8 字节上限为 255；
+# 预留 15 字节给 .mp 等临时后缀，防止 SystemUtils.link 拼接后缀触发 Errno 63。
+_MAX_PATH_COMPONENT_BYTES = 240
+
+
+class _RestrictedRenameSandboxEnvironment(ImmutableSandboxedEnvironment):
+    """
+    面向重命名模板的受限 Jinja2 沙箱环境，禁止访问下划线内部属性。
+    """
+
+    def is_safe_attribute(self, obj, attr, value) -> bool:
+        """
+        拒绝访问任何以下划线开头的对象属性，避免通过对象图逃逸沙箱。
+        """
+        if isinstance(attr, str) and attr.startswith("_"):
+            return False
+        return super().is_safe_attribute(obj, attr, value)
+
+
+_RENAME_SANDBOX_ENV = _RestrictedRenameSandboxEnvironment()
+for _unsafe_global in ("lipsum", "cycler", "joiner", "namespace", "range"):
+    _RENAME_SANDBOX_ENV.globals.pop(_unsafe_global, None)
+
+# 永久性文件系统异常（属于 OSError 子类，绝不可按瞬态错误退避重试）
+_NON_TRANSIENT_ERROR_TYPES = (
+    FileNotFoundError,
+    PermissionError,
+    IsADirectoryError,
+    NotADirectoryError,
+    FileExistsError,
+)
+_TRANSIENT_ERROR_TYPES = (
+    TimeoutError,
+    ConnectionError,
+    OSError,
+    StorageQueryError,
+    requests.exceptions.Timeout,
+    requests.exceptions.ConnectionError,
+)
 # 目录末尾年份后缀，如 " (2026)"
 _DIR_TRAILING_YEAR_RE = re.compile(r"(\s*\((?:19|20)\d{2}\))$")
 # 字幕复合语言后缀（如 .default.chi.zh-cn.ass / .zh-tw.srt）
@@ -365,8 +405,90 @@ class TransHandler:
                     Path(fileitem.path) / "BDMV" / "STREAM"
                 ):
                     fileitem.size = sum(
-                        file.size for file in source_oper.list(stream_fileitem) or []
+                        (file.size or 0) for file in source_oper.list(stream_fileitem) or []
                     )
+                # 检查目标原盘目录覆盖策略
+                dir_overflag = False
+                try:
+                    existing_dir_item = target_oper.get_item_strict(new_path)
+                except StorageQueryError as query_err:
+                    errmsg = f"无法确认目标目录状态，已跳过整理以避免误覆盖：{new_path} - {query_err}"
+                    logger.warn(errmsg)
+                    self.__update_result(
+                        result=result,
+                        success=False,
+                        message=errmsg,
+                        fileitem=fileitem,
+                        fail_list=[fileitem.path],
+                        transfer_type=transfer_type,
+                        need_notify=need_notify,
+                        is_transient=True,
+                    )
+                    return result
+                if existing_dir_item:
+                    existing_children = target_oper.list(existing_dir_item) or []
+                    if existing_children:
+                        if overwrite_mode == "never":
+                            self.__update_result(
+                                result=result,
+                                success=False,
+                                message="媒体库存在同名目录，当前覆盖模式为不覆盖",
+                                fileitem=fileitem,
+                                fail_list=[fileitem.path],
+                                transfer_type=transfer_type,
+                                need_notify=need_notify,
+                            )
+                            return result
+                        if overwrite_mode == "size":
+                            target_stream = target_oper.get_item(
+                                new_path / "BDMV" / "STREAM"
+                            )
+                            target_dir_size: Optional[int] = None
+                            if target_stream:
+                                target_dir_size = sum(
+                                    (f.size or 0)
+                                    for f in target_oper.list(target_stream) or []
+                                )
+                            elif existing_children:
+                                target_dir_size = sum(
+                                    (f.size or 0)
+                                    for f in existing_children
+                                    if f.type == "file"
+                                )
+                            source_dir_size = fileitem.size
+                            if source_dir_size is None or target_dir_size is None:
+                                self.__update_result(
+                                    result=result,
+                                    success=False,
+                                    message="无法获取源目录或目标目录大小，按大覆盖小模式跳过覆盖",
+                                    fileitem=fileitem,
+                                    fail_list=[fileitem.path],
+                                    transfer_type=transfer_type,
+                                    need_notify=need_notify,
+                                )
+                                return result
+                            if target_dir_size >= source_dir_size:
+                                logger.info(
+                                    f"媒体库存在同名目录且质量更好，按 size 模式策略性跳过覆盖：{new_path}"
+                                )
+                                self.__update_result(
+                                    result=result,
+                                    success=True,
+                                    message="媒体库存在同名文件，且质量更好，已跳过覆盖",
+                                    fileitem=fileitem,
+                                    target_diritem=existing_dir_item,
+                                    file_list=[fileitem.path] if fileitem.path else [],
+                                    file_list_new=[],
+                                    transfer_type=transfer_type,
+                                    need_scrape=False,
+                                    need_notify=False,
+                                )
+                                return result
+                            dir_overflag = True
+                        elif overwrite_mode in ("always", "latest"):
+                            dir_overflag = True
+                        else:
+                            dir_overflag = False
                 # 整理目录
                 new_diritem, errmsg = self.__transfer_dir(
                     fileitem=fileitem,
@@ -377,6 +499,7 @@ class TransHandler:
                     target_path=new_path,
                     transfer_type=transfer_type,
                     result=result,
+                    over_flag=dir_overflag,
                 )
                 if not new_diritem:
                     logger.error(f"文件夹 {fileitem.path} 整理失败：{errmsg}")
@@ -438,10 +561,22 @@ class TransHandler:
                     # 文件总季数为1
                     if in_meta.total_season:
                         in_meta.total_season = 1
-                    # 文件不可能超过2集
+                    # 尊重文件自身显式标注的多集连播（如 S01E01-E03），仅对疑似父目录误继承的超大集数范围兜底截断
                     if in_meta.total_episode > 2:
-                        in_meta.total_episode = 1
-                        in_meta.end_episode = None
+                        file_self_meta = (
+                            MetaInfoPath(Path(fileitem.name))
+                            if fileitem.name
+                            else None
+                        )
+                        has_explicit_multi_ep = bool(
+                            file_self_meta
+                            and file_self_meta.begin_episode is not None
+                            and file_self_meta.end_episode is not None
+                            and file_self_meta.end_episode > file_self_meta.begin_episode
+                        )
+                        if not has_explicit_multi_ep and in_meta.total_episode > 12:
+                            in_meta.total_episode = 1
+                            in_meta.end_episode = None
 
                 # 目的文件名
                 if need_rename:
@@ -555,6 +690,7 @@ class TransHandler:
                             fail_list=[fileitem.path],
                             transfer_type=transfer_type,
                             need_notify=need_notify,
+                            is_transient=True,
                         )
                         return result
                     if target_item:
@@ -612,7 +748,6 @@ class TransHandler:
                                     message=overwrite_event_data.reason
                                     or "插件决定不覆盖已有文件",
                                     fileitem=fileitem,
-                                    target_item=target_item,
                                     target_diritem=target_diritem,
                                     fail_list=[fileitem.path],
                                     transfer_type=transfer_type,
@@ -632,7 +767,6 @@ class TransHandler:
                                             "已跳过以避免衍生文件误覆盖正片"
                                         ),
                                         fileitem=fileitem,
-                                        target_item=target_item,
                                         target_diritem=target_diritem,
                                         fail_list=[fileitem.path],
                                         transfer_type=transfer_type,
@@ -659,7 +793,6 @@ class TransHandler:
                                         success=False,
                                         message="无法获取源文件或目标文件大小，按大覆盖小模式跳过覆盖",
                                         fileitem=fileitem,
-                                        target_item=target_item,
                                         target_diritem=target_diritem,
                                         fail_list=[fileitem.path],
                                         transfer_type=transfer_type,
@@ -680,13 +813,11 @@ class TransHandler:
                                         success=True,
                                         message="媒体库存在同名文件，且质量更好，已跳过覆盖",
                                         fileitem=fileitem,
-                                        target_item=target_item,
                                         target_diritem=target_diritem,
                                         file_list=[fileitem.path] if fileitem.path else [],
-                                        file_list_new=[target_item.path]
-                                        if target_item and target_item.path
-                                        else [],
+                                        file_list_new=[],
                                         transfer_type=transfer_type,
+                                        need_scrape=False,
                                         need_notify=False,
                                     )
                                     return result
@@ -695,9 +826,8 @@ class TransHandler:
                                 self.__update_result(
                                     result=result,
                                     success=False,
-                                    message=f"媒体库存在同名文件，当前覆盖模式为不覆盖",
+                                    message="媒体库存在同名文件，当前覆盖模式为不覆盖",
                                     fileitem=fileitem,
-                                    target_item=target_item,
                                     target_diritem=target_diritem,
                                     fail_list=[fileitem.path],
                                     transfer_type=transfer_type,
@@ -717,7 +847,6 @@ class TransHandler:
                                             "已跳过以避免衍生文件误覆盖正片"
                                         ),
                                         fileitem=fileitem,
-                                        target_item=target_item,
                                         target_diritem=target_diritem,
                                         fail_list=[fileitem.path],
                                         transfer_type=transfer_type,
@@ -745,8 +874,16 @@ class TransHandler:
                             # 延迟到新文件整理成功后再删旧版本，避免转移失败或拦截导致旧文件永久丢失
                             should_delete_old_versions = True
                 else:
-                    # 附加文件 总是需要覆盖
-                    overflag = True
+                    # 附加文件：同语言多条不同字幕碰撞时分配区分后缀，避免静默覆盖丢失已有字幕
+                    if __is_subtitle_file(fileitem):
+                        new_file, overflag = self._resolve_subtitle_collision_path(
+                            sub_item=fileitem,
+                            target_file=new_file,
+                            target_storage=target_storage,
+                            target_oper=target_oper,
+                        )
+                    else:
+                        overflag = True
 
                 # 整理文件
                 new_item, err_msg = self.__transfer_file(
@@ -805,7 +942,18 @@ class TransHandler:
                 return result
         except Exception as e:
             logger.error(f"媒体整理出错：{e}")
-            return TransferInfo(success=False, message=str(e))
+            is_transient = (
+                not isinstance(e, _NON_TRANSIENT_ERROR_TYPES)
+                and isinstance(e, _TRANSIENT_ERROR_TYPES)
+            )
+            err_msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+            return TransferInfo(
+                success=False,
+                fileitem=fileitem,
+                transfer_type=transfer_type,
+                message=err_msg,
+                is_transient=is_transient,
+            )
 
     @staticmethod
     def __transfer_command(
@@ -945,22 +1093,45 @@ class TransHandler:
                 return __get_targetitem(target_file), ""
             # 网盘到本地
             if transfer_type in ["copy", "move"]:
+                # 先创建目标父目录再下载
+                if not target_file.parent.exists():
+                    target_file.parent.mkdir(parents=True, exist_ok=True)
                 # 下载
                 tmp_file = source_oper.download(
                     fileitem=fileitem, path=target_file.parent
                 )
-                if tmp_file:
-                    # 创建目录
-                    if not target_file.parent.exists():
-                        target_file.parent.mkdir(parents=True, exist_ok=True)
-                    # 将tmp_file移动后target_file
-                    SystemUtils.move(tmp_file, target_file)
-                    if transfer_type == "move":
-                        # 删除源文件
-                        source_oper.delete(fileitem)
-                    return __get_targetitem(target_file), ""
-                else:
+                if not tmp_file:
                     return None, f"{fileitem.path} {fileitem.storage} 下载失败"
+                tmp_path = Path(tmp_file)
+                if not tmp_path.exists():
+                    return None, f"{fileitem.path} {fileitem.storage} 下载产物不存在：{tmp_path}"
+                # 将 tmp_file 移动到 target_file 并严格校验返回码与落盘状态
+                code, errmsg = SystemUtils.move(tmp_path, target_file)
+                if code != 0 or not target_file.exists():
+                    if tmp_path.exists() and tmp_path != target_file:
+                        try:
+                            tmp_path.unlink()
+                        except OSError:
+                            pass
+                    return (
+                        None,
+                        f"{fileitem.path} 移动到 {target_file} 失败：{errmsg or '目标文件不存在'}",
+                    )
+                if fileitem.size is not None and fileitem.size > 0:
+                    actual_size = target_file.stat().st_size
+                    if actual_size != fileitem.size:
+                        try:
+                            target_file.unlink()
+                        except OSError:
+                            pass
+                        return (
+                            None,
+                            f"{fileitem.path} 下载文件大小不匹配（预期 {fileitem.size}，实际 {actual_size}）",
+                        )
+                if transfer_type == "move":
+                    # 确认本地目标文件已完整落盘后再删除远端源文件
+                    source_oper.delete(fileitem)
+                return __get_targetitem(target_file), ""
         elif fileitem.storage == target_storage:
             # 同一网盘
             if not source_oper.is_support_transtype(transfer_type):
@@ -1081,6 +1252,115 @@ class TransHandler:
         )
         return new_file.with_name(subtitle_name)
 
+    @staticmethod
+    def _is_same_local_file_content(src_path: Path, dst_path: Path) -> bool:
+        """
+        判断两个本地文件是否指向同一文件或字节内容完全一致。
+        """
+        try:
+            if not src_path.is_file() or not dst_path.is_file():
+                return False
+            if src_path.resolve() == dst_path.resolve() or os.path.samefile(
+                src_path, dst_path
+            ):
+                return True
+            if src_path.stat().st_size != dst_path.stat().st_size:
+                return False
+            src_hash = hashlib.sha256()
+            dst_hash = hashlib.sha256()
+            with src_path.open("rb") as src_fp, dst_path.open("rb") as dst_fp:
+                while True:
+                    s_chunk = src_fp.read(65536)
+                    d_chunk = dst_fp.read(65536)
+                    if s_chunk != d_chunk:
+                        return False
+                    if not s_chunk:
+                        break
+                    src_hash.update(s_chunk)
+                    dst_hash.update(d_chunk)
+            return src_hash.digest() == dst_hash.digest()
+        except OSError:
+            return False
+
+    @classmethod
+    def _resolve_subtitle_collision_path(
+        cls,
+        sub_item: FileItem,
+        target_file: Path,
+        target_storage: str,
+        target_oper: StorageBase,
+    ) -> Tuple[Path, bool]:
+        """
+        检查目标字幕是否发生同语言重名碰撞：
+        - 目标不存在或与源文件一致时维持原路径；
+        - 已存在不同内容字幕时，在复合字幕后缀前追加源标签或递增序号，避免覆盖丢字幕。
+        """
+        if target_storage == "local":
+            exists = target_file.exists() and not (
+                target_file.is_symlink() and not target_file.exists()
+            )
+            if not exists:
+                return target_file, True
+            if sub_item.storage == "local" and sub_item.path:
+                if cls._is_same_local_file_content(Path(sub_item.path), target_file):
+                    return target_file, True
+        else:
+            existing_item = target_oper.get_item(target_file)
+            if not existing_item:
+                return target_file, True
+            if (
+                sub_item.storage == target_storage
+                and sub_item.path
+                and Path(sub_item.path).as_posix().rstrip("/")
+                == target_file.as_posix().rstrip("/")
+            ):
+                return target_file, True
+
+        # 拆分复合字幕后缀（如 .default.chi.zh-cn.ass）以便将区分标记插入到语言后缀之前
+        name = target_file.name
+        compound_match = _SUBTITLE_COMPOUND_EXT_RE.search(name)
+        if compound_match and compound_match.start() > 0:
+            base_stem = name[: compound_match.start()]
+            compound_suffix = compound_match.group(1)
+        else:
+            base_stem = target_file.stem
+            compound_suffix = target_file.suffix
+
+        def _path_exists(candidate: Path) -> bool:
+            if target_storage == "local":
+                return candidate.exists() or candidate.is_symlink()
+            return bool(target_oper.get_item(candidate))
+
+        # 优先尝试从源文件名提取末段区分标识（如 chs / zh-cn / sc / tc）
+        candidate_tags: List[str] = []
+        raw_stem = Path(sub_item.name or "").stem
+        if "." in raw_stem:
+            tail_token = raw_stem.rsplit(".", 1)[-1].strip()
+            clean_token = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fa5]+", "", tail_token)
+            if clean_token and len(clean_token) <= 24:
+                candidate_tags.append(clean_token)
+
+        for tag in candidate_tags:
+            tagged_name = cls._truncate_path_component(
+                f"{base_stem}.{tag}{compound_suffix}",
+                preserve_extension=True,
+            )
+            candidate = target_file.with_name(tagged_name)
+            if candidate != target_file and not _path_exists(candidate):
+                return candidate, False
+
+        # 回退使用递增序号保证不覆盖
+        for idx in range(2, 100):
+            numbered_name = cls._truncate_path_component(
+                f"{base_stem}.{idx}{compound_suffix}",
+                preserve_extension=True,
+            )
+            candidate = target_file.with_name(numbered_name)
+            if not _path_exists(candidate):
+                return candidate, False
+
+        return target_file, False
+
     def __transfer_dir(
         self,
         fileitem: FileItem,
@@ -1091,6 +1371,7 @@ class TransHandler:
         target_storage: str,
         target_path: Path,
         result: TransferInfo,
+        over_flag: Optional[bool] = False,
     ) -> Tuple[Optional[FileItem], str]:
         """
         整理整个文件夹
@@ -1101,6 +1382,8 @@ class TransHandler:
         :param transfer_type: 整理方式
         :param target_storage: 目标存储
         :param target_path: 目标路径
+        :param result: 整理结果对象
+        :param over_flag: 是否允许覆盖目录内已存在文件
         """
         logger.info(f"正在整理目录：{fileitem.path} 到 {target_path}")
         target_item = target_oper.get_folder(target_path)
@@ -1132,6 +1415,7 @@ class TransHandler:
             target_path=target_path,
             transfer_type=transfer_type,
             result=result,
+            over_flag=bool(over_flag),
         )
         if state:
             return target_item, errmsg
@@ -1147,6 +1431,7 @@ class TransHandler:
         transfer_type: str,
         target_path: Path,
         result: TransferInfo,
+        over_flag: bool = False,
     ) -> Tuple[bool, str]:
         """
         按目录结构整理目录下所有文件
@@ -1156,6 +1441,8 @@ class TransHandler:
         :param target_oper: 目标存储操作对象
         :param target_path: 目标路径
         :param transfer_type: 整理方式
+        :param result: 整理结果对象
+        :param over_flag: 是否允许覆盖已有文件
         """
         file_list: List[FileItem] = source_oper.list(fileitem)
         # 整理文件
@@ -1171,19 +1458,21 @@ class TransHandler:
                     transfer_type=transfer_type,
                     target_path=new_path,
                     result=result,
+                    over_flag=over_flag,
                 )
                 if not state:
                     return False, errmsg
             else:
-                # 整理文件
+                # 整理文件（复用单文件安全覆盖逻辑）
                 new_file = target_path / item.name
-                new_item, errmsg = self.__transfer_command(
+                new_item, errmsg = self.__transfer_single_file_with_overwrite(
                     fileitem=item,
                     target_storage=target_storage,
                     source_oper=source_oper,
                     target_oper=target_oper,
                     target_file=new_file,
                     transfer_type=transfer_type,
+                    over_flag=over_flag,
                 )
                 if not new_item:
                     return False, errmsg
@@ -1194,6 +1483,218 @@ class TransHandler:
                 )
         # 返回成功
         return True, ""
+
+    @staticmethod
+    def _is_same_source_and_target_path(
+        fileitem: FileItem,
+        target_storage: str,
+        target_file: Path,
+    ) -> Tuple[bool, bool]:
+        """
+        判断源与目标是否为同一路径或同一物理文件。
+
+        :return: (is_same_path, is_same_inode)
+        """
+        if not fileitem or not fileitem.path or fileitem.storage != target_storage:
+            return False, False
+        if target_storage == "local":
+            src_path = Path(fileitem.path)
+            try:
+                if src_path.resolve(strict=False) == target_file.resolve(strict=False):
+                    return True, True
+            except OSError:
+                if src_path.as_posix().rstrip("/") == target_file.as_posix().rstrip("/"):
+                    return True, True
+            try:
+                if (
+                    src_path.exists()
+                    and target_file.exists()
+                    and not src_path.is_symlink()
+                    and not target_file.is_symlink()
+                    and os.path.samefile(src_path, target_file)
+                ):
+                    return False, True
+            except OSError:
+                pass
+            return False, False
+        same_remote = (
+            Path(fileitem.path).as_posix().rstrip("/")
+            == target_file.as_posix().rstrip("/")
+        )
+        return same_remote, same_remote
+
+    def __transfer_single_file_with_overwrite(
+        self,
+        fileitem: FileItem,
+        target_storage: str,
+        source_oper: StorageBase,
+        target_oper: StorageBase,
+        target_file: Path,
+        transfer_type: str,
+        over_flag: bool = False,
+    ) -> Tuple[Optional[FileItem], str]:
+        """
+        执行单文件安全转移与覆盖：
+        1. 源与目标同路径时直接保护跳过删除并返回当前文件项；
+        2. 本地覆盖先原子改名备份，转移失败或异常时回滚恢复旧文件；
+        3. 远程同共享改名覆盖失败时将 .bak 改回原名。
+        """
+        is_same_path, is_same_inode = self._is_same_source_and_target_path(
+            fileitem=fileitem,
+            target_storage=target_storage,
+            target_file=target_file,
+        )
+        if is_same_path:
+            if target_storage == "local" and target_file.exists():
+                logger.info(f"源文件与目标文件为同一路径，跳过覆写以防自毁：{target_file}")
+                stat_info = target_file.stat()
+                return (
+                    FileItem(
+                        storage=target_storage,
+                        path=target_file.as_posix(),
+                        name=target_file.name,
+                        basename=target_file.stem,
+                        type="file",
+                        size=stat_info.st_size,
+                        extension=target_file.suffix.lstrip("."),
+                        modify_time=stat_info.st_mtime,
+                    ),
+                    "",
+                )
+            if target_storage != "local":
+                existing_same = target_oper.get_item(target_file)
+                if existing_same:
+                    logger.info(
+                        f"远端源文件与目标文件为同一路径，跳过覆写以防自毁：【{target_storage}】{target_file}"
+                    )
+                    return existing_same, ""
+
+        if (
+            is_same_inode
+            and target_storage == "local"
+            and transfer_type == "link"
+            and target_file.exists()
+        ):
+            logger.info(f"源文件与目标文件已为同一硬链接，跳过重建：{target_file}")
+            stat_info = target_file.stat()
+            return (
+                FileItem(
+                    storage=target_storage,
+                    path=target_file.as_posix(),
+                    name=target_file.name,
+                    basename=target_file.stem,
+                    type="file",
+                    size=stat_info.st_size,
+                    extension=target_file.suffix.lstrip("."),
+                    modify_time=stat_info.st_mtime,
+                ),
+                "",
+            )
+
+        local_backup_path: Optional[Path] = None
+        overwrite_backup_path: Optional[Path] = None
+        if target_storage == "local" and (
+            target_file.exists() or target_file.is_symlink()
+        ):
+            is_dangling_symlink = target_file.is_symlink() and not target_file.exists()
+            if not over_flag and not is_dangling_symlink:
+                logger.warn(f"文件已存在：{target_file}")
+                return None, f"{target_file} 已存在"
+            if is_dangling_symlink:
+                logger.info(f"正在删除悬空软链接：{target_file}")
+                target_file.unlink()
+            else:
+                local_backup_path = target_file.parent / f".mp_bak_{uuid.uuid4().hex[:8]}"
+                logger.info(
+                    f"正在临时备份已存在文件以安全覆盖：{target_file} -> {local_backup_path.name}"
+                )
+                try:
+                    target_file.rename(local_backup_path)
+                except OSError as backup_err:
+                    return None, f"{target_file} 覆盖前备份失败：{backup_err}"
+        elif target_storage != "local":
+            exists_item = target_oper.get_item(target_file)
+            if exists_item:
+                if not over_flag:
+                    logger.warn(f"文件已存在：【{target_storage}】{target_file}")
+                    return None, f"【{target_storage}】{target_file} 已存在"
+                can_rename_move = (
+                    transfer_type == "move"
+                    and fileitem.storage == target_storage
+                    and bool(fileitem.path)
+                    and Path(fileitem.path) != target_file
+                    and target_oper.supports_rename_move(Path(fileitem.path), target_file)
+                )
+                if can_rename_move:
+                    backup_name = f".mp_bak_{uuid.uuid4().hex[:8]}{target_file.suffix}"
+                    logger.info(
+                        f"正在备份已存在的文件以执行同共享改名覆盖：【{target_storage}】{target_file} -> {backup_name}"
+                    )
+                    if not target_oper.rename(exists_item, backup_name):
+                        return None, f"【{target_storage}】{target_file} 覆盖前备份失败"
+                    overwrite_backup_path = target_file.parent / backup_name
+                else:
+                    logger.info(
+                        f"正在删除已存在的文件：【{target_storage}】{target_file}"
+                    )
+                    target_oper.delete(exists_item)
+
+        def _rollback_backup() -> None:
+            """转移失败或发生异常时回滚已备份的旧目标文件。"""
+            if local_backup_path is not None and local_backup_path.exists():
+                if not target_file.exists() and not target_file.is_symlink():
+                    try:
+                        local_backup_path.rename(target_file)
+                        logger.info(f"覆盖失败，已回滚恢复旧目标文件：{target_file}")
+                    except OSError as restore_err:
+                        logger.error(
+                            f"回滚恢复旧目标文件失败，备份仍保留在 {local_backup_path}：{restore_err}"
+                        )
+            if overwrite_backup_path is not None:
+                try:
+                    if not target_oper.get_item(target_file):
+                        backup_item = target_oper.get_item(overwrite_backup_path)
+                        if backup_item and target_oper.rename(backup_item, target_file.name):
+                            logger.info(
+                                f"【{target_storage}】同共享改名覆盖失败，已回滚恢复旧目标文件：{target_file}"
+                            )
+                            return
+                except Exception as restore_err:
+                    logger.warn(
+                        f"【{target_storage}】回滚旧目标备份失败：{restore_err}"
+                    )
+                logger.warn(
+                    f"【{target_storage}】同共享改名覆盖失败，已保留源文件与旧目标备份：{overwrite_backup_path}"
+                )
+
+        # 执行文件整理命令
+        try:
+            new_item, errmsg = self.__transfer_command(
+                fileitem=fileitem,
+                target_storage=target_storage,
+                source_oper=source_oper,
+                target_oper=target_oper,
+                target_file=target_file,
+                transfer_type=transfer_type,
+            )
+        except Exception:
+            _rollback_backup()
+            raise
+
+        if new_item:
+            if local_backup_path is not None:
+                try:
+                    local_backup_path.unlink(missing_ok=True)
+                except OSError as cleanup_err:
+                    logger.warn(f"清理本地临时覆盖备份失败：{local_backup_path} - {cleanup_err}")
+            if overwrite_backup_path is not None:
+                backup_item = target_oper.get_item(overwrite_backup_path)
+                if backup_item:
+                    target_oper.delete(backup_item)
+            return new_item, errmsg
+
+        _rollback_backup()
+        return None, errmsg
 
     def __transfer_file(
         self,
@@ -1218,9 +1719,7 @@ class TransHandler:
         :param target_storage: 目标存储
         :param target_file: 新文件
         :param transfer_type: 整理方式
-        :param over_flag: 是否覆盖，为True时会先删除再整理
-        :param source_oper: 源存储操作对象
-        :param target_oper: 目标存储操作对象
+        :param over_flag: 是否覆盖，为True时会先备份或删除再整理
         """
         logger.info(
             f"正在整理文件：【{fileitem.storage}】{fileitem.path} 到 【{target_storage}】{target_file}，"
@@ -1245,58 +1744,16 @@ class TransHandler:
                     f"Reason: {event_data.reason}"
                 )
                 return None, event_data.reason
-        overwrite_backup_path: Optional[Path] = None
-        if target_storage == "local" and (
-            target_file.exists() or target_file.is_symlink()
-        ):
-            is_dangling_symlink = target_file.is_symlink() and not target_file.exists()
-            if not over_flag and not is_dangling_symlink:
-                logger.warn(f"文件已存在：{target_file}")
-                return None, f"{target_file} 已存在"
-            logger.info(
-                f"正在删除{'悬空软链接' if is_dangling_symlink else '已存在的文件'}：{target_file}"
-            )
-            target_file.unlink()
-        else:
-            exists_item = target_oper.get_item(target_file)
-            if exists_item:
-                if not over_flag:
-                    logger.warn(f"文件已存在：【{target_storage}】{target_file}")
-                    return None, f"【{target_storage}】{target_file} 已存在"
-                can_rename_move = (
-                    transfer_type == "move"
-                    and fileitem.storage == target_storage
-                    and bool(fileitem.path)
-                    and Path(fileitem.path) != target_file
-                    and target_oper.supports_rename_move(Path(fileitem.path), target_file)
-                )
-                if can_rename_move:
-                    backup_name = f".{target_file.name}.mp_overwrite_{uuid.uuid4().hex[:8]}.bak"
-                    logger.info(
-                        f"正在备份已存在的文件以执行同共享改名覆盖：【{target_storage}】{target_file} -> {backup_name}"
-                    )
-                    if not target_oper.rename(exists_item, backup_name):
-                        return None, f"【{target_storage}】{target_file} 覆盖前备份失败"
-                    overwrite_backup_path = target_file.parent / backup_name
-                else:
-                    logger.info(
-                        f"正在删除已存在的文件：【{target_storage}】{target_file}"
-                    )
-                    target_oper.delete(exists_item)
-        # 执行文件整理命令
-        new_item, errmsg = self.__transfer_command(
+        new_item, errmsg = self.__transfer_single_file_with_overwrite(
             fileitem=fileitem,
             target_storage=target_storage,
             source_oper=source_oper,
             target_oper=target_oper,
             target_file=target_file,
             transfer_type=transfer_type,
+            over_flag=bool(over_flag),
         )
         if new_item:
-            if overwrite_backup_path is not None:
-                backup_item = target_oper.get_item(overwrite_backup_path)
-                if backup_item:
-                    target_oper.delete(backup_item)
             self.__update_result(
                 result=result,
                 file_list=[fileitem.path],
@@ -1305,11 +1762,6 @@ class TransHandler:
                 total_size=fileitem.size,
             )
             return new_item, errmsg
-
-        if overwrite_backup_path is not None:
-            logger.warn(
-                f"【{target_storage}】同共享改名覆盖失败，已保留源文件与旧目标备份：{overwrite_backup_path}"
-            )
         return None, errmsg
 
     @staticmethod
@@ -1495,17 +1947,19 @@ class TransHandler:
         max_bytes: int = _MAX_PATH_COMPONENT_BYTES,
     ) -> Path:
         """
-        对渲染出的相对目标路径逐段检查并安全截断超过 255 字节的目录名与文件名。
+        对渲染出的相对目标路径逐段检查，拦截目录穿越与盘符并安全截断超长目录名与文件名。
         """
-        parts = relative_path.parts
-        if not parts:
-            return relative_path
+        raw_text = str(relative_path).replace("\\", "/")
+        raw_parts = [part for part in raw_text.split("/") if part and part != "."]
+        if not raw_parts:
+            return Path("")
         sanitized_parts: List[str] = []
-        last_index = len(parts) - 1
-        for idx, part in enumerate(parts):
-            if part in ("/", "\\", ".", "..") or (len(part) == 2 and part[1] == ":"):
-                sanitized_parts.append(part)
-                continue
+        last_index = len(raw_parts) - 1
+        for idx, part in enumerate(raw_parts):
+            if part == "..":
+                raise ValueError(f"重命名路径包含非法目录穿越段 '..'：{relative_path}")
+            if len(part) >= 2 and part[1] == ":" and part[0].isalpha():
+                raise ValueError(f"重命名路径包含非法盘符前缀：{relative_path}")
             sanitized_parts.append(
                 cls._truncate_path_component(
                     part,
@@ -1735,10 +2189,19 @@ class TransHandler:
         if build_event and build_event.event_data:
             rename_dict = build_event.event_data.rename_dict
 
-        # 创建jinja2模板对象
-        template = Template(template_string)
+        # 使用受限沙箱环境渲染模板，并剥离下划线开头的内部原始对象（如 __meta__ / __mediainfo__）
+        safe_rename_dict = (
+            {
+                k: v
+                for k, v in rename_dict.items()
+                if not (isinstance(k, str) and k.startswith("_"))
+            }
+            if isinstance(rename_dict, dict)
+            else {}
+        )
+        template = _RENAME_SANDBOX_ENV.from_string(template_string)
         # 渲染生成的字符串
-        render_str = template.render(rename_dict)
+        render_str = template.render(safe_rename_dict)
 
         logger.debug(f"Initial render string: {render_str}")
         # 发送智能重命名事件
@@ -1761,9 +2224,23 @@ class TransHandler:
                 )
                 render_str = event_data.updated_str
 
-        # 对渲染出的相对路径组件按 UTF-8 255 字节安全截断，保留扩展名与年份防 Errno 63
-        relative_target = TransHandler._sanitize_long_relative_path(Path(render_str))
-        # 目的路径
+        # 移除前导斜杠、拒绝 '..' 路径穿越并对组件做 UTF-8 安全字节截断
+        normalized_render = str(render_str or "").replace("\\", "/").lstrip("/")
+        if not normalized_render or normalized_render.strip() == "":
+            raise ValueError("重命名模板渲染结果为空")
+        relative_target = TransHandler._sanitize_long_relative_path(
+            Path(normalized_render)
+        )
+        if not relative_target.parts:
+            raise ValueError("重命名模板渲染结果无效")
+        # 目的路径（强制校验最终落点严格位于目标目录内）
         if path:
-            return path / relative_target
+            final_path = path / relative_target
+            base_resolved = path.resolve(strict=False)
+            final_resolved = final_path.resolve(strict=False)
+            if not final_resolved.is_relative_to(base_resolved):
+                raise ValueError(
+                    f"重命名路径超出目标媒体库目录范围：{render_str}"
+                )
+            return final_path
         return relative_target

@@ -12,6 +12,14 @@ from app.core.config import settings
 from app.utils.http import RequestUtils
 
 
+class TVDBHttpError(ValueError):
+    """携带 HTTP 状态码的 TVDB 请求错误，保持 ValueError 兼容同时供调用方按状态码重登。"""
+
+    def __init__(self, message: str, status_code: int = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
 class Auth:
     """
     TVDB认证类
@@ -98,7 +106,10 @@ class Request:
                     return data
 
                 msg = result.get("message", "未知错误")
-                raise ValueError(f"获取 {url} 失败\n  {str(msg)}")
+                raise TVDBHttpError(
+                    f"获取 {url} 失败\n  {str(msg)}",
+                    status_code=response.status_code,
+                )
             else:
                 # 处理其他HTTP错误状态码
                 try:
@@ -106,7 +117,10 @@ class Request:
                     msg = error_data.get("message", f"HTTP {response.status_code}")
                 except Exception as err:
                     msg = f"HTTP {response.status_code} {err}"
-                raise ValueError(f"获取 {url} 失败\n  {str(msg)}")
+                raise TVDBHttpError(
+                    f"获取 {url} 失败\n  {str(msg)}",
+                    status_code=response.status_code,
+                )
 
         except Exception as e:
             if isinstance(e, ValueError):

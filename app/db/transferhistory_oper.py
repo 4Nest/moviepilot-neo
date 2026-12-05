@@ -206,17 +206,21 @@ class TransferHistoryOper(DbOper):
 
     def add_force(self, **kwargs) -> TransferHistory:
         """
-        新增转移历史，相同源目录的记录会被删除
+        新增转移历史，相同源目录与同存储的记录会被删除
         """
-        if kwargs.get("src"):
-            transferhistory = TransferHistory.get_by_src(self._db, kwargs.get("src"))
+        src = kwargs.get("src")
+        src_storage = kwargs.get("src_storage")
+        if src:
+            transferhistory = TransferHistory.get_by_src(
+                self._db, src, storage=src_storage
+            )
             if transferhistory:
                 transferhistory.delete(self._db, transferhistory.id)
         kwargs.update({
             "date": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
         })
         TransferHistory(**kwargs).create(self._db)
-        return TransferHistory.get_by_src(self._db, kwargs.get("src"))
+        return TransferHistory.get_by_src(self._db, src, storage=src_storage)
 
     def update_download_hash(self, historyid, download_hash):
         """
@@ -265,13 +269,14 @@ class TransferHistoryOper(DbOper):
         新增转移失败历史记录
         """
         if mediainfo and transferinfo:
+            # 失败记录并未实际创建目标文件，绝不将已有受保护目标写入 dest_fileitem 以免重整/重试误删
             his = self.add_force(
                 src=fileitem.path,
                 src_storage=fileitem.storage,
                 src_fileitem=fileitem.model_dump(),
-                dest=transferinfo.target_item.path if transferinfo.target_item else None,
-                dest_storage=transferinfo.target_item.storage if transferinfo.target_item else None,
-                dest_fileitem=transferinfo.target_item.model_dump() if transferinfo.target_item else None,
+                dest=None,
+                dest_storage=None,
+                dest_fileitem=None,
                 mode=mode,
                 type=mediainfo.type.value,
                 category=mediainfo.category,

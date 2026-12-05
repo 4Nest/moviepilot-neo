@@ -110,6 +110,46 @@ class TelegramModule(_ModuleBase, _MessageBase["Telegram"]):
             if admin.strip()
         ]
 
+    @staticmethod
+    def _get_allowed_users(config: Optional[dict]) -> List[str]:
+        """
+        解析 Telegram 用户白名单配置，兼容逗号分隔和首尾空白。
+        """
+        return [
+            user.strip()
+            for user in str((config or {}).get("TELEGRAM_USERS") or "").split(",")
+            if user.strip()
+        ]
+
+    @classmethod
+    def _is_user_allowed(
+        cls,
+        config: Optional[dict],
+        *user_ids: Optional[Union[str, int]],
+    ) -> bool:
+        """
+        校验用户是否在 TELEGRAM_USERS 白名单内（管理员默认在允许范围内）。
+        未配置 TELEGRAM_USERS 时默认不启用用户白名单限制。
+        """
+        allowed_users = cls._get_allowed_users(config)
+        if not allowed_users:
+            return True
+        effective_allowed = set(allowed_users) | set(cls._get_admins(config))
+        candidates = [
+            str(user_id).strip()
+            for user_id in user_ids
+            if user_id is not None and str(user_id).strip()
+        ]
+        return any(candidate in effective_allowed for candidate in candidates)
+
+    @staticmethod
+    def _is_admin_callback(callback_data: str) -> bool:
+        """
+        判断按钮回调是否属于需要管理员权限的动作（命令型回调或整理重试等管理操作）。
+        """
+        stripped = str(callback_data or "").strip()
+        return stripped.startswith("/") or stripped.startswith("transfer_retry_")
+
     @classmethod
     def _should_reject_admin_command(
             cls,
@@ -221,7 +261,17 @@ class TelegramModule(_ModuleBase, _MessageBase["Telegram"]):
         user_name = user_info.get("username")
 
         if callback_data and user_id:
-            if str(callback_data).strip().startswith("/") and self._should_reject_admin_command(
+            if not self._is_user_allowed(client_config.config, user_id, user_name):
+                logger.info(f"用户{user_id}不在用户白名单中，拒绝处理按钮回调：{callback_data}")
+                if client:
+                    client.answer_callback_query(
+                        callback_query_id=callback_query.get("id"),
+                        text="你不在用户白名单中，无法使用此机器人",
+                        show_alert=True,
+                    )
+                return None
+
+            if self._is_admin_callback(callback_data) and self._should_reject_admin_command(
                     client_config.config, user_id, user_name
             ):
                 if client:
@@ -301,20 +351,21 @@ class TelegramModule(_ModuleBase, _MessageBase["Telegram"]):
                 else None
             )
 
-            user_list = client_config.config.get("TELEGRAM_USERS")
-
-            if cleaned_text and cleaned_text.startswith("/"):
-                if self._should_reject_admin_command(client_config.config, user_id, user_name):
-                    client.send_msg(
-                        title="只有管理员才有权限执行此命令", userid=user_id
-                    )
-                    return None
-            else:
-                if user_list and str(user_id) not in user_list.split(","):
-                    logger.info(f"用户{user_id}不在用户白名单中，无法使用此机器人")
+            # 统一前置白名单校验（无论是否为斜杠命令，均须先通过 TELEGRAM_USERS 白名单）
+            if not self._is_user_allowed(client_config.config, user_id, user_name):
+                logger.info(f"用户{user_id}不在用户白名单中，无法使用此机器人")
+                if client:
                     client.send_msg(
                         title="你不在用户白名单中，无法使用此机器人", userid=user_id
                     )
+                return None
+
+            if cleaned_text and cleaned_text.startswith("/"):
+                if self._should_reject_admin_command(client_config.config, user_id, user_name):
+                    if client:
+                        client.send_msg(
+                            title="只有管理员才有权限执行此命令", userid=user_id
+                        )
                     return None
 
             return CommingMessage(

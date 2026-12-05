@@ -8,7 +8,7 @@ from enum import Enum
 from hashlib import sha256
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Union
-from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlsplit, urlunparse
 
 from anyio import Path as AsyncPath
 from cachetools import TTLCache
@@ -107,6 +107,34 @@ def _resolve_addrinfo_to_ips(
 
 class SecurityUtils:
     _SIGNED_URL_PURPOSE = "image-proxy"
+
+    @staticmethod
+    def is_same_origin(url_a: Optional[str], url_b: Optional[str]) -> bool:
+        """
+        严格判断两个 HTTP(S) URL 是否同源（scheme + hostname + port，忽略 http:80 / https:443 默认端口差异）。
+
+        拒绝非 http/https 协议以及携带 userinfo（username/password）的 URL，防止凭据误发。
+        """
+        if not url_a or not url_b or not isinstance(url_a, str) or not isinstance(url_b, str):
+            return False
+        try:
+            parsed_a = urlsplit(url_a.strip())
+            parsed_b = urlsplit(url_b.strip())
+            scheme_a = (parsed_a.scheme or "").lower()
+            scheme_b = (parsed_b.scheme or "").lower()
+            if scheme_a not in {"http", "https"} or scheme_a != scheme_b:
+                return False
+            if parsed_a.username or parsed_a.password or parsed_b.username or parsed_b.password:
+                return False
+            host_a = (parsed_a.hostname or "").lower()
+            host_b = (parsed_b.hostname or "").lower()
+            if not host_a or host_a != host_b:
+                return False
+            port_a = parsed_a.port if parsed_a.port is not None else (443 if scheme_a == "https" else 80)
+            port_b = parsed_b.port if parsed_b.port is not None else (443 if scheme_b == "https" else 80)
+            return port_a == port_b
+        except ValueError:
+            return False
 
     @staticmethod
     def is_safe_path(base_path: Path, user_path: Path,

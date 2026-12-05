@@ -84,24 +84,71 @@ class MediaServerItem(Base):
 
     @classmethod
     @db_query
-    def exist_by_tmdbid(cls, db: Session, tmdbid: int, mtype: str):
-        return db.query(cls).filter(cls.tmdbid == tmdbid,
-                                    cls.item_type == mtype).first()
+    def list_by_tmdbid(
+        cls,
+        db: Session,
+        tmdbid: int,
+        mtype: str,
+        server: Optional[str] = None,
+    ) -> List["MediaServerItem"]:
+        """按 TMDB ID、媒体类型及可选服务器名称查询全部匹配缓存条目。"""
+        query = db.query(cls).filter(cls.tmdbid == tmdbid, cls.item_type == mtype)
+        if server:
+            query = query.filter(cls.server == server)
+        return query.all()
 
     @classmethod
     @db_query
-    def exists_by_title(cls, db: Session, title: str, mtype: str, year: str):
-        if not mtype and not year:
-            return db.query(cls).filter(cls.title == title).first()
-        elif not year:
-            return db.query(cls).filter(cls.title == title,
-                                        cls.item_type == mtype).first()
-        elif not mtype:
-            return db.query(cls).filter(cls.title == title,
-                                        cls.year == str(year)).first()
-        return db.query(cls).filter(cls.title == title,
-                                    cls.item_type == mtype,
-                                    cls.year == str(year)).first()
+    def exist_by_tmdbid(
+        cls,
+        db: Session,
+        tmdbid: int,
+        mtype: str,
+        server: Optional[str] = None,
+    ):
+        query = db.query(cls).filter(cls.tmdbid == tmdbid, cls.item_type == mtype)
+        if server:
+            query = query.filter(cls.server == server)
+        return query.first()
+
+    @classmethod
+    @db_query
+    def list_by_title(
+        cls,
+        db: Session,
+        title: str,
+        mtype: Optional[str],
+        year: Optional[str],
+        server: Optional[str] = None,
+    ) -> List["MediaServerItem"]:
+        """按标题、可选类型、年份及服务器名称查询全部匹配缓存条目。"""
+        query = db.query(cls).filter(cls.title == title)
+        if mtype:
+            query = query.filter(cls.item_type == mtype)
+        if year:
+            query = query.filter(cls.year == str(year))
+        if server:
+            query = query.filter(cls.server == server)
+        return query.all()
+
+    @classmethod
+    @db_query
+    def exists_by_title(
+        cls,
+        db: Session,
+        title: str,
+        mtype: str,
+        year: str,
+        server: Optional[str] = None,
+    ):
+        query = db.query(cls).filter(cls.title == title)
+        if mtype:
+            query = query.filter(cls.item_type == mtype)
+        if year:
+            query = query.filter(cls.year == str(year))
+        if server:
+            query = query.filter(cls.server == server)
+        return query.first()
 
     @classmethod
     @async_db_query
@@ -111,24 +158,80 @@ class MediaServerItem(Base):
 
     @classmethod
     @async_db_query
-    async def async_exist_by_tmdbid(cls, db: AsyncSession, tmdbid: int, mtype: str):
+    async def async_get_by_server_itemid(cls, db: AsyncSession, server: str, item_id: str):
         result = await db.execute(
-            select(cls).filter(cls.tmdbid == tmdbid, cls.item_type == mtype).limit(1)
+            select(cls).filter(cls.server == server, cls.item_id == item_id).limit(1)
         )
         return result.scalars().first()
 
     @classmethod
     @async_db_query
-    async def async_exists_by_title(cls, db: AsyncSession, title: str, mtype: str, year: str):
-        if not mtype and not year:
-            stmt = select(cls).filter(cls.title == title)
-        elif not year:
-            stmt = select(cls).filter(cls.title == title, cls.item_type == mtype)
-        elif not mtype:
-            stmt = select(cls).filter(cls.title == title, cls.year == str(year))
-        else:
-            stmt = select(cls).filter(
-                cls.title == title, cls.item_type == mtype, cls.year == str(year)
-            )
+    async def async_list_by_tmdbid(
+        cls,
+        db: AsyncSession,
+        tmdbid: int,
+        mtype: str,
+        server: Optional[str] = None,
+    ) -> List["MediaServerItem"]:
+        """异步按 TMDB ID、媒体类型及可选服务器名称查询全部匹配缓存条目。"""
+        stmt = select(cls).filter(cls.tmdbid == tmdbid, cls.item_type == mtype)
+        if server:
+            stmt = stmt.filter(cls.server == server)
+        result = await db.execute(stmt)
+        return list(result.scalars().all())
+
+    @classmethod
+    @async_db_query
+    async def async_exist_by_tmdbid(
+        cls,
+        db: AsyncSession,
+        tmdbid: int,
+        mtype: str,
+        server: Optional[str] = None,
+    ):
+        stmt = select(cls).filter(cls.tmdbid == tmdbid, cls.item_type == mtype)
+        if server:
+            stmt = stmt.filter(cls.server == server)
+        result = await db.execute(stmt.limit(1))
+        return result.scalars().first()
+
+    @classmethod
+    @async_db_query
+    async def async_list_by_title(
+        cls,
+        db: AsyncSession,
+        title: str,
+        mtype: Optional[str],
+        year: Optional[str],
+        server: Optional[str] = None,
+    ) -> List["MediaServerItem"]:
+        """异步按标题、可选类型、年份及服务器名称查询全部匹配缓存条目。"""
+        stmt = select(cls).filter(cls.title == title)
+        if mtype:
+            stmt = stmt.filter(cls.item_type == mtype)
+        if year:
+            stmt = stmt.filter(cls.year == str(year))
+        if server:
+            stmt = stmt.filter(cls.server == server)
+        result = await db.execute(stmt)
+        return list(result.scalars().all())
+
+    @classmethod
+    @async_db_query
+    async def async_exists_by_title(
+        cls,
+        db: AsyncSession,
+        title: str,
+        mtype: str,
+        year: str,
+        server: Optional[str] = None,
+    ):
+        stmt = select(cls).filter(cls.title == title)
+        if mtype:
+            stmt = stmt.filter(cls.item_type == mtype)
+        if year:
+            stmt = stmt.filter(cls.year == str(year))
+        if server:
+            stmt = stmt.filter(cls.server == server)
         result = await db.execute(stmt.limit(1))
         return result.scalars().first()

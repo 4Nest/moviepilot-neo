@@ -186,6 +186,22 @@ def test_login_sets_resource_token_cookie(monkeypatch):
 
     monkeypatch.setattr(login_endpoint, "UserChain", FakeUserChain)
     monkeypatch.setattr(login_endpoint, "SystemConfigOper", FakeSystemConfigOper)
+    from app.db.models.user import User as UserModel
+    monkeypatch.setattr(
+        UserModel,
+        "get_by_id",
+        classmethod(
+            lambda cls, db, user_id: SimpleNamespace(
+                id=1,
+                name="user",
+                is_active=True,
+                is_superuser=False,
+                hashed_password="",
+            )
+            if user_id == 1
+            else None
+        ),
+    )
 
     token = login_endpoint.login_access_token(
         request=request,
@@ -204,6 +220,8 @@ def test_login_sets_resource_token_cookie(monkeypatch):
     assert payload.sub == 1
     assert payload.username == "user"
     assert payload.purpose == "resource"
+    # 数据库实时对齐权限：非 canonical admin 即使原 token 声称 super_user=True 也会被降权为 False
+    assert payload.super_user is False
 
 
 def test_plugin_static_file_requires_resource_token_by_default(monkeypatch):
@@ -222,7 +240,7 @@ def test_plugin_static_file_requires_resource_token_by_default(monkeypatch):
 
 
 def test_upload_avatar_updates_current_user(monkeypatch):
-    """头像上传直接更新 token 解析出的当前用户，不再接受 user_id 参数。"""
+    """头像上传直接更新 token 解析出的当前用户，校验图片格式并输出有效 ASCII Base64 Data URI。"""
 
     class FakeUser:
         """记录头像更新内容的用户桩。"""
@@ -234,10 +252,17 @@ def test_upload_avatar_updates_current_user(monkeypatch):
             """记录待写入的头像数据。"""
             self.values = values
 
+    import base64
     import io
+    from PIL import Image
+    from fastapi import UploadFile
+
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), color=(10, 20, 30)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
 
     current_user = FakeUser()
-    upload_file = SimpleNamespace(file=io.BytesIO(b"avatar"), filename="avatar.png")
+    upload_file = UploadFile(file=io.BytesIO(png_bytes), filename="avatar.png")
 
     response = asyncio.run(
         user_endpoint.upload_avatar(
@@ -247,11 +272,13 @@ def test_upload_avatar_updates_current_user(monkeypatch):
         )
     )
 
+    expected_b64 = base64.b64encode(png_bytes).decode("ascii")
     assert response.success is True
     assert response.data == {"filename": "avatar.png"}
     assert response.message is None
     assert response.message_i18n is None
-    assert current_user.values == {"avatar": "data:image/ico;base64,b'YXZhdGFy'"}
+    assert current_user.values == {"avatar": f"data:image/png;base64,{expected_b64}"}
+    assert "b'" not in current_user.values["avatar"]
 
 
 def test_update_current_user_rejects_privileged_fields():
@@ -266,22 +293,36 @@ def test_update_current_user_rejects_privileged_fields():
 
 
 def test_update_current_user_merges_nickname_into_settings(monkeypatch):
-    """昵称写入个性化设置并与既有 settings 合并，密码只落哈希。"""
+    """昵称写入个性化设置并与既有 settings 合并，改密必须校验当前密码且只落哈希。"""
+    from app.core.security import get_password_hash
 
     class FakeUser:
         """记录资料更新内容的用户桩。"""
 
         def __init__(self):
+            self.id = 1
+            self.name = "admin"
             self.values = None
             self.settings = {"theme": "dark"}
+            self.hashed_password = get_password_hash("OldPass123!")
 
         async def async_update(self, db: object, values: dict) -> None:
             """记录待写入的资料数据。"""
             self.values = values
 
+    revoked_calls = []
+    monkeypatch.setattr(
+        user_endpoint,
+        "revoke_user_tokens",
+        lambda **kwargs: revoked_calls.append(kwargs),
+    )
+
     current_user = FakeUser()
     user_in = user_endpoint.schemas.UserProfileUpdate(
-        nickname="新昵称", password="abc123!", email="a@b.c"
+        nickname="新昵称",
+        current_password="OldPass123!",
+        password="abc123!",
+        email="a@b.c",
     )
 
     response = asyncio.run(
@@ -298,6 +339,7 @@ def test_update_current_user_merges_nickname_into_settings(monkeypatch):
     assert "password" not in current_user.values
     assert current_user.values["hashed_password"] != "abc123!"
     assert "name" not in current_user.values
+    assert revoked_calls == [{"user_id": 1, "username": "admin"}]
 
 
 def test_user_management_routes_removed():

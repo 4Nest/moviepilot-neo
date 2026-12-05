@@ -21,7 +21,7 @@ from app.core.metainfo import MetaInfo
 from app.db.systemconfig_oper import SystemConfigOper
 from app.helper.progress import ProgressHelper
 from app.helper.rule import RuleHelper
-from app.helper.site import SitesHelper
+from app.helper.site import SiteHealthSentinel, SitesHelper
 from app.helper.torrent import TorrentHelper
 from app.log import logger
 from app.schemas import (
@@ -774,6 +774,24 @@ class SearchChain(ChainBase):
             self.save_cache(results, self.__result_temp_file)
         return results
 
+    @classmethod
+    def _sort_and_dedup_title_contexts(cls, contexts: List[Context]) -> List[Context]:
+        """
+        对标题搜索结果按规则优先级、站点顺序与做种数降序排序并去重，保持先出现的高优先级项。
+        """
+        if not contexts:
+            return []
+        ordered = sorted(
+            contexts,
+            key=lambda ctx: (
+                int(getattr(ctx.torrent_info, "pri_order", None) or 0),
+                -int(getattr(ctx.torrent_info, "site_order", None) or 0),
+                int(getattr(ctx.torrent_info, "seeders", None) or 0),
+            ),
+            reverse=True,
+        )
+        return cls.__remove_duplicate(ordered)
+
     def search_by_title(self, title: str, page: Optional[int] = 0,
                         sites: List[int] = None, cache_local: Optional[bool] = False,
                         rule_groups: Optional[List[str]] = None) -> List[Context]:
@@ -805,7 +823,7 @@ class SearchChain(ChainBase):
         if not torrents:
             logger.warn(f'{title} 没有符合过滤规则的资源')
             return []
-        # 组装上下文
+        # 组装上下文并执行优先级排序与跨页去重
         contexts = [
             Context(
                 meta_info=MetaInfo(title=torrent.title, subtitle=torrent.description),
@@ -813,6 +831,7 @@ class SearchChain(ChainBase):
                 resource_source="search",
             ) for torrent in torrents
         ]
+        contexts = self._sort_and_dedup_title_contexts(contexts)
         # 保存到本地文件
         if cache_local:
             self.save_cache(contexts, self.__result_temp_file)
@@ -923,7 +942,7 @@ class SearchChain(ChainBase):
         if not torrents:
             logger.warn(f'{title} 没有符合过滤规则的资源')
             return []
-        # 组装上下文
+        # 组装上下文并执行优先级排序与跨页去重
         contexts = [
             Context(
                 meta_info=MetaInfo(title=torrent.title, subtitle=torrent.description),
@@ -931,6 +950,7 @@ class SearchChain(ChainBase):
                 resource_source="search",
             ) for torrent in torrents
         ]
+        contexts = self._sort_and_dedup_title_contexts(contexts)
         # 保存到本地文件
         if cache_local:
             await self.async_save_cache(contexts, self.__result_temp_file)
@@ -956,6 +976,8 @@ class SearchChain(ChainBase):
             logger.info(f'开始渐进式浏览资源，站点：{sites} ...')
 
         contexts: List[Context] = []
+        seen_keys: set = set()
+        seen_enclosures: set = set()
         observations: List[SearchDiagnosticSite] = []
         counts = Counter()
         rejection_details = []
@@ -986,15 +1008,34 @@ class SearchChain(ChainBase):
                 rejection_details=rejection_details[detail_offset:],
                 rejected_items=rejected_items,
             )
-            result = filtered_result
-            batch_contexts = [
-                Context(
-                    meta_info=MetaInfo(title=torrent.title, subtitle=torrent.description),
-                    torrent_info=torrent,
-                    resource_source="search",
+            batch_contexts: List[Context] = []
+            for torrent in filtered_result:
+                enclosure = (getattr(torrent, "enclosure", None) or "").strip()
+                size = getattr(torrent, "size", None) or 0
+                if enclosure:
+                    enclosure_key = (torrent.site_name, enclosure)
+                    if enclosure_key in seen_enclosures:
+                        counts["duplicate"] += 1
+                        continue
+                    seen_enclosures.add(enclosure_key)
+                dedup_key = (
+                    torrent.site_name,
+                    torrent.title,
+                    torrent.description,
+                    enclosure,
+                    size,
                 )
-                for torrent in result
-            ]
+                if dedup_key in seen_keys:
+                    counts["duplicate"] += 1
+                    continue
+                seen_keys.add(dedup_key)
+                batch_contexts.append(
+                    Context(
+                        meta_info=MetaInfo(title=torrent.title, subtitle=torrent.description),
+                        torrent_info=torrent,
+                        resource_source="search",
+                    )
+                )
             if batch_contexts:
                 contexts.extend(batch_contexts)
             yield {
@@ -1004,6 +1045,7 @@ class SearchChain(ChainBase):
                 "total_items": len(contexts)
             }
 
+        contexts = self._sort_and_dedup_title_contexts(contexts)
         diagnostics = self._build_search_diagnostics(
             observations=observations,
             candidates=candidates,
@@ -1249,12 +1291,20 @@ class SearchChain(ChainBase):
                 }
                 for future in as_completed(all_tasks):
                     finished_count += 1
-                    filtered_torrents, site_counts, site_details = future.result()
-                    filtered_by_site[all_tasks[future]] = filtered_torrents
-                    if diagnostics is not None:
-                        diagnostics.update(site_counts)
-                    if rejection_details is not None:
-                        rejection_details.extend(site_details)
+                    site_key = all_tasks[future]
+                    try:
+                        filtered_torrents, site_counts, site_details = future.result()
+                    except Exception as err:
+                        logger.error(
+                            f"站点 {site_key[1] or site_key[0]} 并发过滤异常，已隔离该站点保留其余站点结果：{err}"
+                        )
+                        filtered_by_site[site_key] = []
+                    else:
+                        filtered_by_site[site_key] = filtered_torrents
+                        if diagnostics is not None:
+                            diagnostics.update(site_counts)
+                        if rejection_details is not None:
+                            rejection_details.extend(site_details)
                     progress.update(
                         value=finished_count / len(site_torrents) * 50,
                         text=f'正在过滤，已完成 {finished_count} / {len(site_torrents)} 个站点 ...'
@@ -2341,6 +2391,7 @@ class SearchChain(ChainBase):
                 submit_site_page(site=site, page_index=0)
 
             results_count = 0
+            timed_out_entries: List[Tuple[dict, int, int, Any]] = []
             try:
                 while tasks:
                     if global_vars.is_system_stopped:
@@ -2351,6 +2402,7 @@ class SearchChain(ChainBase):
                             f"流式全站搜索达到安全超时上限（{total_timeout:.1f}s），"
                             f"跳过未完成站点：{self._format_pending_site_names(tasks)}"
                         )
+                        timed_out_entries = list(tasks.values())
                         break
                     done_tasks, _ = await asyncio.wait(
                         tasks.keys(),
@@ -2362,6 +2414,7 @@ class SearchChain(ChainBase):
                             f"流式全站搜索等待超时（{total_timeout:.1f}s），"
                             f"跳过未完成站点：{self._format_pending_site_names(tasks)}"
                         )
+                        timed_out_entries = list(tasks.values())
                         break
                     for future in done_tasks:
                         site, page_index, search_page, search_keyword = tasks.pop(future)
@@ -2421,6 +2474,45 @@ class SearchChain(ChainBase):
                         }
             finally:
                 await self._cancel_pending_async_tasks(tasks)
+
+            # 对因总超时被取消的站点补充 outcome="error" 诊断并计入站点健康失败统计
+            if timed_out_entries:
+                recorded_timeout_domains: set[str] = set()
+                for site, _page_index, search_page, _search_keyword in timed_out_entries:
+                    raw_domain = site.get("domain") or site.get("url") or ""
+                    norm_domain = StringUtils.get_url_domain(raw_domain) if raw_domain else ""
+                    if norm_domain and norm_domain not in recorded_timeout_domains:
+                        recorded_timeout_domains.add(norm_domain)
+                        try:
+                            SiteHealthSentinel.record_failure(
+                                norm_domain,
+                                error_reason=f"流式搜索超时（>{total_timeout:.1f}s）",
+                            )
+                        except Exception as health_err:
+                            logger.debug(f"记录超时站点 {norm_domain} 健康状态失败：{health_err}")
+                    finish_count += 1
+                    progress_value = min(finish_count / total_num * 100, 100)
+                    progress_text = f"站点 {site.get('name') or '未知站点'} 搜索超时，已跳过"
+                    yield {
+                        "type": "append",
+                        "stage": "searching",
+                        "value": progress_value,
+                        "text": progress_text,
+                        "items": [],
+                        "site": site.get("name"),
+                        "site_id": site.get("id"),
+                        "site_diagnostic": SearchDiagnosticSite(
+                            site_id=site.get("id"),
+                            site_name=site.get("name") or "未知站点",
+                            attempted=True,
+                            outcome="error",
+                            raw_count=0,
+                        ),
+                        "page": search_page,
+                        "finished": finish_count,
+                        "total": total_num,
+                        "total_items": results_count,
+                    }
 
             self._finish_search_progress(
                 progress,

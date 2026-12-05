@@ -52,6 +52,11 @@ def _model_to_dict(instance: Any) -> Dict[str, Any]:
     return {column.name: values.get(column.name) for column in instance.__table__.columns}
 
 
+def _is_strict_int(value: Any) -> bool:
+    """严格判断是否为整数（排除 Python 中属于 int 子类的 bool）。"""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _dumps(data: Any) -> str:
     """
     序列化工具结果为 JSON 文本
@@ -126,11 +131,11 @@ async def _tool_subscribe_add(arguments: Dict[str, Any]) -> str:
         except ValueError:
             raise ValueError(f"不支持的媒体类型：{arguments['type']}，仅支持 电影/电视剧")
     season = arguments.get("season")
-    if season is not None and not isinstance(season, int):
-        raise ValueError("season 必须为整数")
+    if season is not None and (not _is_strict_int(season) or season < 0):
+        raise ValueError("season 必须为非负整数")
     tmdbid = arguments.get("tmdbid")
-    if tmdbid is not None and not isinstance(tmdbid, int):
-        raise ValueError("tmdbid 必须为整数")
+    if tmdbid is not None and (not _is_strict_int(tmdbid) or tmdbid <= 0):
+        raise ValueError("tmdbid 必须为正整数")
     sid, message = await SubscribeChain().async_add(
         title=title,
         year=str(arguments.get("year") or ""),
@@ -153,8 +158,8 @@ async def _tool_subscribe_delete(arguments: Dict[str, Any]) -> str:
     :return: 删除结果的 JSON 文本
     """
     sid = arguments.get("id")
-    if not isinstance(sid, int):
-        raise ValueError("缺少必填参数 id（整数）")
+    if not _is_strict_int(sid) or sid <= 0:
+        raise ValueError("缺少必填参数 id（正整数）")
     subscribe_oper = SubscribeOper()
     subscribe = await run_in_threadpool(subscribe_oper.get, sid)
     if not subscribe:
@@ -189,6 +194,10 @@ async def _tool_download_control(arguments: Dict[str, Any]) -> str:
     hash_str = arguments.get("hash")
     if not hash_str or not isinstance(hash_str, str):
         raise ValueError("缺少必填参数 hash")
+    normalized_hash = hash_str.strip()
+    if not normalized_hash or normalized_hash.lower() == "all" or "|" in normalized_hash:
+        raise ValueError("非法的下载任务 hash")
+    hash_str = normalized_hash
     action = arguments.get("action")
     if action not in ("start", "stop", "delete"):
         raise ValueError("action 仅支持 start/stop/delete")
@@ -215,6 +224,13 @@ async def _tool_download_add(arguments: Dict[str, Any]) -> str:
     if not has_enclosure and not has_torrent_content:
         raise ValueError("enclosure 与 torrent_content 至少提供一个")
 
+    tmdbid = arguments.get("tmdbid")
+    if tmdbid is not None and (not _is_strict_int(tmdbid) or tmdbid <= 0):
+        raise ValueError("tmdbid 必须为正整数")
+    allow_unrecognized = arguments.get("allow_unrecognized", False)
+    if not isinstance(allow_unrecognized, bool):
+        raise ValueError("allow_unrecognized 必须为布尔值")
+
     torrent_in = schemas.TorrentInfo(
         title=arguments.get("title"),
         description=arguments.get("description"),
@@ -224,12 +240,12 @@ async def _tool_download_add(arguments: Dict[str, Any]) -> str:
     response = await run_in_threadpool(
         download_endpoint.add,
         torrent_in=torrent_in,
-        tmdbid=arguments.get("tmdbid"),
+        tmdbid=tmdbid,
         media_source=arguments.get("media_source"),
         media_id=arguments.get("media_id"),
         downloader=arguments.get("downloader"),
         save_path=arguments.get("save_path"),
-        allow_unrecognized=arguments.get("allow_unrecognized", False),
+        allow_unrecognized=allow_unrecognized,
         current_user=SimpleNamespace(name=settings.SUPERUSER),
     )
     return _dumps({
@@ -407,7 +423,13 @@ async def handle_initialize(params: Dict[str, Any]) -> Dict[str, Any]:
     处理初始化请求，协商协议版本
     """
     protocol_version = params.get("protocolVersion")
-    client_info = params.get("clientInfo", {})
+    raw_client_info = params.get("clientInfo")
+    if raw_client_info is None:
+        client_info: Dict[str, Any] = {}
+    elif isinstance(raw_client_info, dict):
+        client_info = raw_client_info
+    else:
+        raise ValueError("clientInfo 必须为对象")
 
     logger.info(f"MCP 初始化请求: 客户端={client_info.get('name')}, 协议版本={protocol_version}")
 
@@ -543,8 +565,21 @@ async def mcp_jsonrpc(
         )
 
     method = body.get("method")
-    params = body.get("params", {})
     request_id = body.get("id")
+    if "params" in body:
+        params = body["params"]
+        if not isinstance(params, dict):
+            return JSONResponse(
+                status_code=400,
+                content=create_jsonrpc_error(
+                    request_id,
+                    -32602,
+                    "Invalid params",
+                    "params 必须为 JSON 对象",
+                ),
+            )
+    else:
+        params = {}
 
     try:
         return await _dispatch_jsonrpc_method(method, params, request_id)

@@ -114,7 +114,7 @@ def test_manual_transfer_without_history_recognition_ignores_old_hash(monkeypatc
 
 def test_manual_transfer_from_history_passes_old_dest_cleanup_to_chain(monkeypatch):
     history = SimpleNamespace(
-        status=0,
+        status=1,
         mode="copy",
         src_fileitem={
             "storage": "local",
@@ -655,10 +655,10 @@ def test_manual_transfer_logids_without_history_recognition_ignores_old_context(
 
 
 def test_manual_transfer_logids_uses_dest_for_moved_history_and_cleans_old_dest(monkeypatch):
-    """成功移动的历史应以目的文件重新整理，其余历史在非重整时清理旧目的文件。"""
+    """成功移动的历史应以目的文件重新整理，其余成功历史在非重整时清理旧目的文件。"""
     histories = {
         1: _make_history(1, status=1, mode="move", with_dest=True),
-        2: _make_history(2, with_dest=True),
+        2: _make_history(2, status=1, mode="copy", with_dest=True),
     }
     calls = []
 

@@ -299,18 +299,39 @@ def _strip_empty_regex_branches(pattern: str) -> Optional[str]:
     return cleaned_pattern if cleaned_pattern and cleaned_pattern.strip() else None
 
 
+def _branch_can_match_empty(nodes: Any) -> bool:
+    """判断正则 AST 分支是否可匹配空串。"""
+    for op, av in nodes:
+        if op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT):
+            min_r, _max_r, sub = av
+            if min_r > 0 and not _branch_can_match_empty(sub):
+                return False
+        elif op == _re_parser.SUBPATTERN:
+            if not _branch_can_match_empty(av[3]):
+                return False
+        elif op == _re_parser.BRANCH:
+            if not any(_branch_can_match_empty(branch) for branch in av[1]):
+                return False
+        elif op in (_re_parser.AT, _re_parser.ASSERT, _re_parser.ASSERT_NOT):
+            continue
+        else:
+            return False
+    return True
+
+
 def _branch_leading_charset(branch: Any) -> Optional[set[int]]:
     """
-    估算正则分支首字符可匹配的 ASCII 字符集合；返回 None 表示含通配或无法安全证明互斥。
+    估算正则分支首字符可匹配的字符码点集合（大小写折叠）；返回 None 表示含通配或无法安全证明互斥。
     """
     items = list(branch)
-    while items and items[0][0] == _re_parser.AT:
+    while items and items[0][0] in (_re_parser.AT, _re_parser.ASSERT, _re_parser.ASSERT_NOT):
         items.pop(0)
     if not items:
         return None
     op, av = items[0]
     if op == _re_parser.LITERAL:
-        return {av}
+        ch = chr(av)
+        return {ord(ch.lower()), ord(ch.upper())}
     if op == _re_parser.NOT_LITERAL:
         return None
     if op == _re_parser.ANY:
@@ -321,12 +342,15 @@ def _branch_leading_charset(branch: Any) -> Optional[set[int]]:
         chars: set[int] = set()
         for sub_op, sub_av in av:
             if sub_op == _re_parser.LITERAL:
-                chars.add(sub_av)
+                ch = chr(sub_av)
+                chars.update((ord(ch.lower()), ord(ch.upper())))
             elif sub_op == _re_parser.RANGE:
                 lo, hi = sub_av
                 if hi - lo > 256:
                     return None
-                chars.update(range(lo, hi + 1))
+                for code in range(lo, hi + 1):
+                    ch = chr(code)
+                    chars.update((ord(ch.lower()), ord(ch.upper())))
             else:
                 return None
         return chars
@@ -341,9 +365,11 @@ def _branch_leading_charset(branch: Any) -> Optional[set[int]]:
 
 
 def _branches_may_overlap(branches: List[Any]) -> bool:
-    """判断同一重复量词内的多分支是否存在可重叠匹配路径（如 ``(a|aa)+``、``(\\w|\\d)+``）。"""
+    """判断同一重复量词内的多分支是否存在可空或可重叠匹配路径（如 ``(a|aa)+``、``(\\w|\\d)+``）。"""
     seen_charsets: List[set[int]] = []
     for branch in branches:
+        if _branch_can_match_empty(branch):
+            return True
         charset = _branch_leading_charset(branch)
         if charset is None:
             return True
@@ -354,14 +380,14 @@ def _branches_may_overlap(branches: List[Any]) -> bool:
     return False
 
 
-def _has_redos_risk(pattern: str) -> bool:
+def has_regex_redos_risk(pattern: str) -> bool:
     """
-    基于正则语法树检测潜在灾难性回溯（ReDoS）模式。
+    基于正则语法树检测潜在灾难性回溯（ReDoS）模式，作为 Schema 与运行期过滤的唯一真相源。
 
     拦截：
     1. 超长正则或超大显式重复计数；
-    2. 嵌套可变/大次数重复（如 ``(a+)+``、``([a-z]+)*``）；
-    3. 大/无界重复包裹的重叠分支（如 ``(a|aa)+``、``(\\w|\\d)+``）；
+    2. 嵌套可变/大次数重复（如 ``(a+)+``、``([a-z]+)*``、``(a?)+``）；
+    3. 大/无界重复包裹的重叠或可空分支（如 ``(a|aa)+``、``(\\w|\\d)+``）；
     4. 连续 4 个及以上无界通配重复（如 ``.*.*.*.*a``）。
     """
     if len(pattern) > _MAX_REGEX_PATTERN_LENGTH:
@@ -399,7 +425,8 @@ def _has_redos_risk(pattern: str) -> bool:
                 if max_rep != max_repeat_const and max_rep > _MAX_EXPLICIT_REPEAT:
                     return True
                 ambiguous = _is_ambiguous_repeat(min_rep, max_rep)
-                if inside_repeat and ambiguous:
+                variable_repeat = max_rep == max_repeat_const or max_rep != min_rep
+                if inside_repeat and (ambiguous or variable_repeat):
                     return True
                 if _walk(sub, inside_repeat or ambiguous):
                     return True
@@ -419,6 +446,10 @@ def _has_redos_risk(pattern: str) -> bool:
         return False
 
     return _walk(parsed, False)
+
+
+strip_empty_regex_branches = _strip_empty_regex_branches
+_has_redos_risk = has_regex_redos_risk
 
 
 def validate_subscribe_regex_pattern(field_label: str, value: Optional[str]) -> Optional[str]:
@@ -523,8 +554,11 @@ def _compute_version_completed_episode(
             else getattr(entry, "current_priority", None)
         )
         if version_best_full:
-            completed = version_skipped + (version_target_count if current_priority == 100 else 0)
-            return min(max(completed, 0), version_total), version_total
+            done_count = version_target_count if current_priority == 100 else 0
+            if version_target_count == 0:
+                return version_skipped, version_total
+            missing_count = max(version_target_count - done_count, 0)
+            return min(max(version_total - missing_count, 0), version_total), version_total
 
         episode_priority = (
             entry.get("episode_priority")
@@ -543,8 +577,10 @@ def _compute_version_completed_episode(
             and int(ep_key) in version_target
             and priority == 100
         )
-        completed = version_skipped + priority_completed
-        return min(max(completed, 0), version_total), version_total
+        if version_target_count == 0:
+            return version_skipped, version_total
+        missing_count = max(version_target_count - priority_completed, 0)
+        return min(max(version_total - missing_count, 0), version_total), version_total
 
     version_skip_library = settings.get("skip_library_check")
     if version_skip_library is None:
@@ -569,8 +605,10 @@ def _compute_version_completed_episode(
             continue
         if episode_number in version_target:
             in_target.add(episode_number)
-    completed = version_skipped + len(in_target)
-    return min(max(completed, 0), version_total), version_total
+    if version_target_count == 0:
+        return version_skipped, version_total
+    missing_count = max(version_target_count - len(in_target), 0)
+    return min(max(version_total - missing_count, 0), version_total), version_total
 
 
 def compute_subscribe_completed_episode(subscribe: "Subscribe") -> Optional[int]:
@@ -624,7 +662,11 @@ def compute_subscribe_completed_episode(subscribe: "Subscribe") -> Optional[int]
         return min(max(total_episode - lack, 0), total_episode)
 
     if subscribe.best_version_full:
-        return min(skipped_count + (target_count if subscribe.current_priority == 100 else 0), total_episode)
+        if target_count == 0:
+            return skipped_count
+        done_count = target_count if subscribe.current_priority == 100 else 0
+        missing_count = max(target_count - done_count, 0)
+        return min(max(total_episode - missing_count, 0), total_episode)
 
     episode_priority = subscribe.episode_priority or {}
     if not episode_priority and subscribe.current_priority is not None:
@@ -640,7 +682,10 @@ def compute_subscribe_completed_episode(subscribe: "Subscribe") -> Optional[int]
         and start_episode <= int(ep_key) <= total_episode
         and priority == 100
     )
-    return min(skipped_count + priority_completed, total_episode)
+    if target_count == 0:
+        return skipped_count
+    missing_count = max(target_count - priority_completed, 0)
+    return min(max(total_episode - missing_count, 0), total_episode)
 
 
 class SubscribeVersionSettings(BaseModel):
@@ -689,6 +734,8 @@ class SubscribeVersionSettings(BaseModel):
     @model_validator(mode="after")
     def _validate_regex_fields(self) -> "SubscribeVersionSettings":
         for field_name, field_label in _REGEX_FIELD_LABELS:
+            if field_name not in self.model_fields_set:
+                continue
             setattr(
                 self,
                 field_name,
@@ -717,7 +764,8 @@ class SubscribeVersionRule(BaseModel):
 
     @model_validator(mode="after")
     def _validate_release_group(self) -> "SubscribeVersionRule":
-        self.release_group = validate_subscribe_regex_pattern("制作组", self.release_group)
+        if "release_group" in self.model_fields_set:
+            self.release_group = validate_subscribe_regex_pattern("制作组", self.release_group)
         return self
 
 
@@ -879,6 +927,8 @@ class Subscribe(BaseModel):
     @model_validator(mode="after")
     def _validate_regex_fields(self) -> "Subscribe":
         for field_name, field_label in _REGEX_FIELD_LABELS:
+            if field_name not in self.model_fields_set:
+                continue
             setattr(
                 self,
                 field_name,
@@ -1039,6 +1089,8 @@ class SubscribeShare(BaseModel):
     @model_validator(mode="after")
     def _validate_regex_fields(self) -> "SubscribeShare":
         for field_name, field_label in _REGEX_FIELD_LABELS:
+            if field_name not in self.model_fields_set:
+                continue
             if hasattr(self, field_name):
                 setattr(
                     self,

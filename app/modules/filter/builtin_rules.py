@@ -7,25 +7,31 @@ BUILTIN_RULE_SET: Dict[str, dict] = {
     # 蓝光原盘
     "BLU": {
         "include": [
-            r"(?i)(\bBlu-?Ray\b.*\b(?:VC-?1|AVC|MPEG-?2)\b|\b(?:UHD|4K|2160p)\b(?:.*Blu-?Ray)?.*\b(?:HEVC|H\.?265)\b|\bBlu-?Ray\b.*\b(?:UHD|4K|2160p)\b.*\b(?:HEVC|H\.?265)\b|\b(?:COMPLETE|FULL)\b.*\b(?:(?:UHD|4K|2160p)\b.*)?Blu-?Ray\b|\b(BD25|BD50|BD66|BD100|BDMV|MiniBD)\b)"
+            r"(?i)(\bBlu-?Ray\b.*\b(?:VC-?1|AVC|MPEG-?2)\b"
+            r"|\b(?:UHD|4K|2160p)\b.*\bBlu-?Ray\b.*\b(?:HEVC|H\.?265)\b"
+            r"|\bBlu-?Ray\b.*\b(?:UHD|4K|2160p)\b.*\b(?:HEVC|H\.?265)\b"
+            r"|\b(?:COMPLETE|FULL)\b.*\b(?:(?:UHD|4K|2160p)\b.*)?Blu-?Ray\b"
+            r"|\b(BD25|BD50|BD66|BD100|BDMV|MiniBD)\b)"
         ],
         "exclude": [
-            r"(?i)(\b[XH]\.?264\b|\b[XH]\.?265\b|\bWEB-?DL\b|\bWEB-?RIP\b|\bHDTV(?:RIP)?\b|\bREMUX\b|\bBDRip\b|\bBRRip\b|\bHDRip\b|\bENCODE\b|\b(?<!WEB-|HDTV)RIP\b)"
+            r"(?i)(\bX\.?264\b|\bX\.?265\b|\bWEB-?DL\b|\bWEB-?RIP\b"
+            r"|\bHDTV(?:RIP)?\b|\bREMUX\b|\bBDRip\b|\bBRRip\b|\bHDRip\b"
+            r"|\bENCODE\b|\b(?<!WEB-|HDTV)RIP\b)"
         ],
     },
     # 4K
     "4K": {
-        "include": [r"4k|2160p|x2160"],
+        "include": [r"(?<![A-Za-z0-9])(?:4k|2160p|x2160)(?![A-Za-z0-9])"],
         "exclude": [],
     },
     # 1080P
     "1080P": {
-        "include": [r"1080[pi]|x1080"],
+        "include": [r"(?<![A-Za-z0-9])(?:1080[pi]|x1080)(?![A-Za-z0-9])"],
         "exclude": [],
     },
     # 720P
     "720P": {
-        "include": [r"720[pi]|x720"],
+        "include": [r"(?<![A-Za-z0-9])(?:720[pi]|x720)(?![A-Za-z0-9])"],
         "exclude": [],
     },
     # 中字
@@ -33,7 +39,7 @@ BUILTIN_RULE_SET: Dict[str, dict] = {
         "include": [
             r"[中国國繁简](/|\s|\\|\|)?[繁简英粤]|[英简繁](/|\s|\\|\|)?[中繁简]"
             r"|繁體|简体|[中国國][字配]|国语|國語|中文|中字|简日|繁日|简繁|繁体"
-            r"|([\s,.-\[])(chs|cht)(|[\s,.-\]])"
+            r"|(?<![a-z0-9])(chs|cht)(?![a-z0-9])"
             r"|(?<![a-z0-9])(?<!\d\s)(gb|big5)(?![a-z0-9])"
         ],
         "exclude": [],
@@ -53,52 +59,52 @@ BUILTIN_RULE_SET: Dict[str, dict] = {
     },
     # BluRay
     "BLURAY": {
-        "include": [r"Blu-?Ray"],
+        "include": [r"(?<![A-Za-z0-9])Blu-?Ray(?![A-Za-z0-9])"],
         "exclude": [],
     },
     # UHD
     "UHD": {
-        "include": [r"UHD|UltraHD"],
+        "include": [r"(?<![A-Za-z0-9])(?:UHD|UltraHD)(?![A-Za-z0-9])"],
         "exclude": [],
     },
     # H265
     "H265": {
-        "include": [r"[Hx].?265|HEVC"],
+        "include": [r"(?<![A-Za-z0-9])(?:[Hx]\.?265|HEVC)(?![A-Za-z0-9])"],
         "exclude": [],
     },
     # H264
     "H264": {
-        "include": [r"[Hx].?264|AVC"],
+        "include": [r"(?<![A-Za-z0-9])(?:[Hx]\.?264|AVC)(?![A-Za-z0-9])"],
         "exclude": [],
     },
     # 杜比视界
     "DOLBY": {
-        "include": [r"Dolby[\s.]+Vision|DOVI|[\s.]+DV[\s.]+|杜比视界"],
+        "include": [r"(?<![A-Za-z0-9])(?:Dolby[\s.-]*Vision|DOVI|DV)(?![A-Za-z0-9])|杜比视界|杜比視界"],
         "exclude": [],
     },
     # 杜比全景声
     "ATMOS": {
-        "include": [r"Dolby[\s.+]+Atmos|Atmos|杜比全景[声聲]"],
+        "include": [r"(?<![A-Za-z0-9])(?:Dolby[\s.+]+Atmos|Atmos)(?![A-Za-z0-9])|杜比全景[声聲]"],
         "exclude": [],
     },
     # HDR
     "HDR": {
-        "include": [r"[\s.]+HDR[\s.]+|HDR10|HDR10\+|HDRVivid"],
+        "include": [r"(?<![A-Za-z0-9])(?:HDR10\+|HDR10|HDRVivid|HDR)(?![A-Za-z0-9])"],
         "exclude": [],
     },
     # SDR
     "SDR": {
-        "include": [r"[\s.]+SDR[\s.]+"],
+        "include": [r"(?<![A-Za-z0-9])SDR(?![A-Za-z0-9])"],
         "exclude": [],
     },
     # 重编码
     "REMUX": {
-        "include": [r"REMUX"],
+        "include": [r"(?<![A-Za-z0-9])REMUX(?![A-Za-z0-9])"],
         "exclude": [],
     },
     # WEB-DL
     "WEBDL": {
-        "include": [r"WEB-?DL|WEB-?RIP"],
+        "include": [r"(?<![A-Za-z0-9])(?:WEB-?DL|WEB-?RIP)(?![A-Za-z0-9])"],
         "exclude": [],
     },
     # 免费
@@ -120,12 +126,12 @@ BUILTIN_RULE_SET: Dict[str, dict] = {
     },
     # 60FPS
     "60FPS": {
-        "include": [r"60fps|60帧"],
+        "include": [r"(?<![A-Za-z0-9])60fps(?![A-Za-z0-9])|(?<!\d)60帧"],
         "exclude": [],
     },
     # 3D
     "3D": {
-        "include": [r"3D"],
+        "include": [r"(?<![A-Za-z0-9])3D(?![A-Za-z0-9])"],
         "exclude": [],
     },
 }

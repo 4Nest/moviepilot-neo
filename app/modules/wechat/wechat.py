@@ -60,6 +60,9 @@ class WeChat:
         """
         初始化
         """
+        self._access_token = None
+        self._expires_in = None
+        self._access_token_time = None
         if not WECHAT_CORPID or not WECHAT_APP_SECRET or not WECHAT_APP_ID:
             logger.error("企业微信配置不完整！")
             return
@@ -91,30 +94,30 @@ class WeChat:
         获取微信Token
         :return： 微信Token
         """
-        token_flag = True
-        if not self._access_token:
-            token_flag = False
-        else:
-            if (datetime.now() - self._access_token_time).seconds >= self._expires_in:
+        with lock:
+            token_flag = True
+            if not self._access_token or not self._access_token_time or not self._expires_in:
+                token_flag = False
+            elif (datetime.now() - self._access_token_time).total_seconds() >= self._expires_in:
                 token_flag = False
 
-        if not token_flag or force:
-            if not self._corpid or not self._appsecret:
-                return None
-            token_url = self._token_url.format(corpid=self._corpid, corpsecret=self._appsecret)
-            res = RequestUtils().get_res(token_url)
-            if res:
-                ret_json = res.json()
-                if ret_json.get("errcode") == 0:
-                    self._access_token = ret_json.get("access_token")
-                    self._expires_in = ret_json.get("expires_in")
-                    self._access_token_time = datetime.now()
-            elif res is not None:
-                logger.error(f"获取微信access_token失败，错误码：{res.status_code}，错误原因：{res.reason}")
-            else:
-                logger.error(f"获取微信access_token失败，未获取到返回信息")
-                raise RetryException("获取微信access_token失败，重试中...")
-        return self._access_token
+            if not token_flag or force:
+                if not self._corpid or not self._appsecret:
+                    return None
+                token_url = self._token_url.format(corpid=self._corpid, corpsecret=self._appsecret)
+                res = RequestUtils().get_res(token_url)
+                if res:
+                    ret_json = res.json()
+                    if ret_json.get("errcode") == 0:
+                        self._access_token = ret_json.get("access_token")
+                        self._expires_in = ret_json.get("expires_in")
+                        self._access_token_time = datetime.now()
+                elif res is not None:
+                    logger.error(f"获取微信access_token失败，错误码：{res.status_code}，错误原因：{res.reason}")
+                else:
+                    logger.error("获取微信access_token失败，未获取到返回信息")
+                    raise RetryException("获取微信access_token失败，重试中...")
+            return self._access_token
 
     @staticmethod
     def __split_content(content: str, max_bytes: int = 2048) -> List[str]:
@@ -382,7 +385,11 @@ class WeChat:
             logger.error(f"语音文件不存在：{src_path}")
             return None
 
-        dst_path = src_path.with_suffix(".amr")
+        dst_path = (
+            src_path.with_name(f"{src_path.stem}.wxwork.amr")
+            if src_path.suffix.lower() == ".amr"
+            else src_path.with_suffix(".amr")
+        )
         cmd = [
             "ffmpeg",
             "-y",
@@ -402,7 +409,12 @@ class WeChat:
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=30,
             )
+        except subprocess.TimeoutExpired:
+            logger.error(f"调用 ffmpeg 转换 AMR 超时（30秒）：{src_path}")
+            dst_path.unlink(missing_ok=True)
+            return None
         except Exception as err:
             logger.error(f"调用 ffmpeg 转换 AMR 失败：{err}")
             return None
@@ -506,8 +518,8 @@ class WeChat:
             logger.error(f"发送企业微信语音消息失败：{err}")
             return False
         finally:
-            converted_path.unlink(missing_ok=True)
-            source_path.unlink(missing_ok=True)
+            if converted_path and converted_path != source_path:
+                converted_path.unlink(missing_ok=True)
 
     def send_medias_msg(self, medias: List[MediaInfo], userid: Optional[str] = None) -> Optional[bool]:
         """
@@ -518,11 +530,14 @@ class WeChat:
                 logger.error("获取微信access_token失败，请检查参数配置")
                 return None
 
+            if not medias:
+                return False
             if not userid:
                 userid = "@all"
             articles = []
             index = 1
-            for media in medias:
+            # 企业微信 news 图文消息接口限制单次最多 8 条 articles
+            for media in medias[:8]:
                 if media.vote_average:
                     title = f"{index}. {media.title_year}\n类型：{media.type.value}，评分：{media.vote_average}"
                 else:
@@ -564,11 +579,14 @@ class WeChat:
                 self.__send_message(title=title, userid=userid, link=link)
 
             # 发送列表
+            if not torrents:
+                return False
             if not userid:
                 userid = "@all"
             articles = []
             index = 1
-            for context in torrents:
+            # 企业微信 news 图文消息接口限制单次最多 8 条 articles
+            for context in torrents[:8]:
                 torrent = context.torrent_info
                 meta = MetaInfo(title=torrent.title, subtitle=torrent.description)
                 mediainfo = context.media_info

@@ -1,5 +1,7 @@
+import re
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple, Union
+from urllib.parse import quote
 
 from app import schemas
 from app.log import logger
@@ -27,6 +29,29 @@ class Vyo:
     PAGE_LIMIT = 100
     # 媒体库类型到 MoviePilot 媒体类型的映射
     LIBRARY_TYPES = {"movies": MediaType.MOVIE.value, "tvshows": MediaType.TV.value}
+    _SAFE_ITEM_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+    @classmethod
+    def _sanitize_item_id(cls, item_id: Any) -> Optional[str]:
+        """校验单段 Vyo 条目/媒体库 ID，阻断路径穿越与查询参数注入。"""
+        if item_id is None:
+            return None
+        raw = str(item_id)
+        if not raw or raw in (".", ".."):
+            return None
+        if any(ch in raw for ch in ("/", "\\", "?", "#", "%", "\r", "\n", "\x00")):
+            return None
+        if not cls._SAFE_ITEM_ID_RE.fullmatch(raw):
+            return None
+        return quote(raw, safe="")
+
+    def __is_library_blocked(self, library_id: Optional[Any]) -> bool:
+        """判断媒体库 ID 是否被 _sync_libraries 过滤。"""
+        if not self._sync_libraries or "all" in self._sync_libraries:
+            return False
+        if not library_id:
+            return False
+        return str(library_id) not in {str(x) for x in self._sync_libraries}
 
     def __init__(
         self,
@@ -60,9 +85,13 @@ class Vyo:
         return self._active
 
     def is_inactive(self) -> bool:
-        """是否需要重连。"""
+        """是否需要重连；活跃态下主动探测连通性，避免服务宕机或凭据失效时误报在线。"""
         if not self.is_configured():
             return False
+        if not self._active:
+            return True
+        result = self._api.request("/libraries", suppress_log=True)
+        self._active = bool(result and result.success)
         return not self._active
 
     def reconnect(self) -> bool:
@@ -138,6 +167,8 @@ class Vyo:
         """媒体库原始记录，连接失败返回 None。"""
         result = self._api.request("/libraries")
         if not result or not result.success or not isinstance(result.data, dict):
+            if result is None or getattr(result, "status_code", None) in (401, 403):
+                self._active = False
             return None
         items = result.data.get("items")
         return items if isinstance(items, list) else []
@@ -160,9 +191,11 @@ class Vyo:
         start_index: Optional[int] = 0,
         limit: Optional[int] = -1,
     ) -> Generator[Optional[schemas.MediaServerItem], Any, None]:
-        """遍历媒体库中的电影与剧集条目，limit 为 None 或 -1 时取全部。"""
-        if not parent or not self.is_configured():
-            return
+        """遍历媒体库中的电影与剧集条目，limit 为 None 或 -1 时取全部；请求失败抛出异常。"""
+        if not parent:
+            raise ValueError("Vyo 媒体库 ID 不能为空")
+        if not self.is_configured():
+            raise ConnectionError("Vyo 服务器未配置或未连接")
         # 页大小固定，页码才能稳定映射到偏移量；条数上限在产出侧裁剪
         skip = max(0, start_index or 0)
         remaining = None if limit is None or limit == -1 else max(0, limit)
@@ -176,7 +209,7 @@ class Vyo:
                 page_size=self.PAGE_LIMIT,
             )
             if result is None:
-                return
+                raise ConnectionError(f"分页读取 Vyo 媒体库 {parent} 第 {page} 页失败")
             rows = result.get("items") or []
             for row in rows[drop:]:
                 if remaining is not None and remaining <= 0:
@@ -221,6 +254,8 @@ class Vyo:
             params["sort_order"] = sort_order
         result = self._api.request("/items", params=params)
         if not result or not result.success or not isinstance(result.data, dict):
+            if result is None or getattr(result, "status_code", None) in (401, 403):
+                self._active = False
             return None
         return result.data
 
@@ -265,10 +300,13 @@ class Vyo:
 
     def get_iteminfo(self, itemid: str) -> Optional[schemas.MediaServerItem]:
         """获取单个条目详情。"""
-        if not itemid or not self.is_configured():
+        safe_id = self._sanitize_item_id(itemid)
+        if not safe_id or not self.is_configured():
             return None
-        result = self._api.request(f"/items/{itemid}", suppress_log=True)
+        result = self._api.request(f"/items/{safe_id}", suppress_log=True)
         if not result or not result.success or not isinstance(result.data, dict):
+            if result is None or getattr(result, "status_code", None) in (401, 403):
+                self._active = False
             return None
         return self.__format_item_info(result.data)
 
@@ -279,8 +317,10 @@ class Vyo:
         tmdb_id: Optional[int] = None,
     ) -> Optional[List[schemas.MediaServerItem]]:
         """按标题和年份检查电影是否存在。"""
-        if not title or not self.is_configured():
+        if not self.is_configured():
             return None
+        if not title:
+            return []
         rows = self.__search_rows(keyword=title, kinds="Movie")
         if rows is None:
             return None
@@ -291,11 +331,14 @@ class Vyo:
             return None
         for row in search_rows:
             item = self.__format_item_info(row)
-            if not item or item.title != title:
+            if not item:
+                continue
+            candidate_titles = [t for t in (item.title, item.original_title) if t]
+            if title not in candidate_titles:
                 continue
             if year and str(item.year) != str(year):
                 continue
-            if tmdb_id and item.tmdbid != tmdb_id:
+            if tmdb_id and (item.tmdbid is None or str(item.tmdbid) != str(tmdb_id)):
                 continue
             movies.append(item)
         return movies
@@ -314,7 +357,7 @@ class Vyo:
         series_id = item_id
         if series_id:
             info = self.get_iteminfo(series_id)
-            if not info or (tmdb_id and info.tmdbid != tmdb_id):
+            if not info or (tmdb_id and info.tmdbid is not None and str(info.tmdbid) != str(tmdb_id)):
                 # 缓存的条目 ID 失效或指向了别的剧，退回按标题重新定位
                 series_id = None
         if not series_id:
@@ -325,8 +368,13 @@ class Vyo:
                 return None, None
             if not series_id:
                 return None, {}
-        result = self._api.request(f"/items/{series_id}/episodes")
+        safe_series_id = self._sanitize_item_id(series_id)
+        if not safe_series_id:
+            return None, {}
+        result = self._api.request(f"/items/{safe_series_id}/episodes")
         if not result or not result.success or not isinstance(result.data, dict):
+            if result is None or getattr(result, "status_code", None) in (401, 403):
+                self._active = False
             return None, None
         seasons: Dict[int, List[int]] = {}
         for raw_season, episodes in (result.data.get("seasons") or {}).items():
@@ -356,11 +404,14 @@ class Vyo:
             # 因后续页请求失败被误报成服务不可达
             for row in rows:
                 item = self.__format_item_info(row)
-                if not item or item.title != title:
+                if not item:
+                    continue
+                candidate_titles = [t for t in (item.title, item.original_title) if t]
+                if title not in candidate_titles:
                     continue
                 if year and str(item.year) != str(year):
                     continue
-                if tmdb_id and item.tmdbid != tmdb_id:
+                if tmdb_id and (item.tmdbid is None or str(item.tmdbid) != str(tmdb_id)):
                     continue
                 return str(item.item_id)
         except _SearchInterrupted:
@@ -493,21 +544,29 @@ class Vyo:
         sort_by: str = "",
         sort_order: str = "",
     ) -> Optional[List[schemas.MediaServerPlayItem]]:
-        """把条目列表转换为可播放展示项。"""
+        """把条目列表转换为可播放展示项，并按 _sync_libraries 过滤未选中的媒体库。"""
         if not self.is_configured():
             return None
+        if num is not None and num <= 0:
+            return []
         count = max(1, min(self.PAGE_LIMIT, num or 20))
+        has_library_filter = bool(self._sync_libraries and "all" not in self._sync_libraries)
+        query_size = self.PAGE_LIMIT if has_library_filter else count
         result = self.__query_items(
             kinds="Movie,Episode" if resume else "Movie,Series",
             filter_by=filter_by,
             sort_by=sort_by,
             sort_order=sort_order,
-            page_size=count,
+            page_size=query_size,
         )
         if result is None:
             return None
         items = []
-        for row in (result.get("items") or [])[:count]:
+        for row in result.get("items") or []:
+            if len(items) >= count:
+                break
+            if self.__is_library_blocked(row.get("library_id")):
+                continue
             row_id = str(row.get("id") or "")
             if not row_id:
                 continue
@@ -545,9 +604,11 @@ class Vyo:
     def get_latest_backdrops(
         self, num: Optional[int] = 20, remote: Optional[bool] = False
     ) -> Optional[List[str]]:
-        """最新入库条目的背景图地址。"""
+        """最新入库条目的背景图地址，按 _sync_libraries 过滤未选中的媒体库。"""
         if not self.is_configured():
             return None
+        if num is not None and num <= 0:
+            return []
         count = max(1, min(self.PAGE_LIMIT, num or 20))
         # 没有背景图的条目会白占名额，多取一批再按实际有图的截断
         result = self.__query_items(
@@ -558,6 +619,8 @@ class Vyo:
         host = (self._playhost or self._host) if remote else self._host
         images = []
         for row in result.get("items") or []:
+            if self.__is_library_blocked(row.get("library_id")):
+                continue
             if not row.get("has_backdrop") or not row.get("id"):
                 continue
             images.append(self._api.image_url(str(row["id"]), "backdrop", host=host))
@@ -567,9 +630,10 @@ class Vyo:
 
     def get_play_url(self, item_id: str) -> Optional[str]:
         """媒体库网页播放地址。"""
-        if not item_id or not self.is_configured():
+        safe_id = self._sanitize_item_id(item_id)
+        if not safe_id or not self.is_configured():
             return None
-        return f"{self._playhost or self._host}/library/item/{item_id}"
+        return f"{self._playhost or self._host}/library/item/{safe_id}"
 
     # ── 入库刷新 ────────────────────────────────────────────────
 
@@ -625,7 +689,8 @@ class Vyo:
 
     def __queue_scan(self, library_id: str) -> bool:
         """把媒体库扫描排进 Vyo 的后台队列，不阻塞入库流程。"""
-        if not library_id:
+        safe_lib_id = self._sanitize_item_id(library_id)
+        if not safe_lib_id:
             return False
-        result = self._api.request(f"/libraries/{library_id}/scan-task", method="post")
+        result = self._api.request(f"/libraries/{safe_lib_id}/scan-task", method="post")
         return bool(result and result.success)

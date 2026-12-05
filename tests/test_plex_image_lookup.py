@@ -53,5 +53,6 @@ class PlexImageLookupTest(unittest.TestCase):
 
         self.assertEqual(
             image_url,
-            "http://192.168.8.254:32400/library/metadata/29242/art/1?X-Plex-Token=plex-token",
+            "http://192.168.8.254:32400/library/metadata/29242/art/1",
         )
+        self.assertNotIn("X-Plex-Token", image_url)

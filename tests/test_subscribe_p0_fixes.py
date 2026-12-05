@@ -1223,3 +1223,107 @@ def test_get_params_maps_size_by_subscribe_type_and_preserves_legacy_keys(monkey
     movie_params = SubscribeChain.get_params(movie_sub)
     assert movie_params["size"] == "5-50"
     assert movie_params["movie_size"] == "5-50"
+
+
+def test_subscribe_shares_tolerates_single_invalid_regex_record(monkeypatch):
+    """GET /subscribe/shares 存在单条非法正则或 ReDoS 分享时跳过坏数据，不打挂整页 500。"""
+    raw_shares = [
+        {"id": 1, "share_title": "正常分享", "name": "好剧", "type": "电视剧", "include": "ADWeb"},
+        {"id": 2, "share_title": "坏正则分享", "name": "坏剧", "type": "电视剧", "include": "[unclosed"},
+        {"id": 3, "share_title": "ReDoS分享", "name": "慢剧", "type": "电影", "quality": "(a+)+$"},
+        {"id": 4, "share_title": "正常电影", "name": "好片", "type": "电影", "resolution": "4K|2160p|x2160"},
+    ]
+    monkeypatch.setattr(
+        subscribe_endpoint.MoviePilotServerHelper,
+        "async_get_subscribe_shares",
+        AsyncMock(return_value=raw_shares),
+    )
+    user = SimpleNamespace(name="member", is_active=True, is_superuser=False)
+    items = asyncio.run(subscribe_endpoint.subscribe_shares(_=user))
+    assert [item["id"] for item in items] == [1, 4]
+    # 同步通过 FastAPI response_model 端到端校验不抛 500 ResponseValidationError
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.db.user_oper import get_current_active_user_async
+
+    app = FastAPI()
+    app.include_router(subscribe_endpoint.router, prefix="/api/v1/subscribe")
+    app.dependency_overrides[get_current_active_user_async] = lambda: user
+    with TestClient(app) as client:
+        resp = client.get("/api/v1/subscribe/shares")
+    assert resp.status_code == 200
+    assert [row["id"] for row in resp.json()] == [1, 4]
+
+
+def test_movie_add_and_async_add_clear_tv_exclusive_fields(monkeypatch):
+    """电影创建（同步与异步）强清 total_episode/start_episode/episode_group/best_version_full。"""
+    captured_sync: dict = {}
+    captured_async: dict = {}
+
+    def _fake_add(mediainfo, season=None, username=None, **kwargs):
+        captured_sync.update({"season": season, **kwargs})
+        return 101, "成功"
+
+    async def _fake_async_add(mediainfo, season=None, username=None, **kwargs):
+        captured_async.update({"season": season, **kwargs})
+        return 102, "成功"
+
+    fake_oper = Mock()
+    fake_oper.add.side_effect = _fake_add
+    fake_oper.get.return_value = None
+    fake_oper.async_add = AsyncMock(side_effect=_fake_async_add)
+    fake_oper.async_get = AsyncMock(return_value=None)
+    monkeypatch.setattr(subscribe_module, "SubscribeOper", lambda: fake_oper)
+    monkeypatch.setattr(subscribe_module, "SystemConfigOper", lambda: Mock(get=Mock(return_value={})))
+    monkeypatch.setattr(subscribe_module.eventmanager, "send_event", Mock(return_value=None))
+    monkeypatch.setattr(subscribe_module.eventmanager, "async_send_event", AsyncMock(return_value=None))
+    monkeypatch.setattr(subscribe_module.MoviePilotServerHelper, "sub_reg_async", Mock())
+    monkeypatch.setattr(subscribe_module.MoviePilotServerHelper, "async_sub_reg", AsyncMock())
+
+    movie_info = MediaInfo(title="电影测试", year="2026", type=MediaType.MOVIE, tmdb_id=7788)
+    chain = object.__new__(SubscribeChain)
+    monkeypatch.setattr(chain, "recognize_media", Mock(return_value=movie_info))
+    monkeypatch.setattr(chain, "async_recognize_media", AsyncMock(return_value=movie_info))
+    monkeypatch.setattr(chain, "obtain_images", Mock())
+    monkeypatch.setattr(chain, "async_obtain_images", AsyncMock())
+    monkeypatch.setattr(chain, "post_message", Mock())
+    monkeypatch.setattr(chain, "async_post_message", AsyncMock())
+
+    sid_sync, _ = chain.add(
+        title="电影测试",
+        year="2026",
+        mtype=MediaType.MOVIE,
+        tmdbid=7788,
+        season=2,
+        episode_group="dirty-group",
+        total_episode=24,
+        start_episode=3,
+        best_version=1,
+        best_version_full=1,
+        message=False,
+        _skip_subscribe_intercept=True,
+    )
+    sid_async, _ = asyncio.run(
+        chain.async_add(
+            title="电影测试",
+            year="2026",
+            mtype=MediaType.MOVIE,
+            tmdbid=7788,
+            season=2,
+            episode_group="dirty-group",
+            total_episode=24,
+            start_episode=3,
+            best_version=1,
+            best_version_full=1,
+            message=False,
+            _skip_subscribe_intercept=True,
+        )
+    )
+    assert sid_sync == 101
+    assert sid_async == 102
+    for captured in (captured_sync, captured_async):
+        assert captured["season"] is None
+        assert captured["total_episode"] is None
+        assert captured["start_episode"] is None
+        assert captured["episode_group"] is None
+        assert captured["best_version_full"] == 0

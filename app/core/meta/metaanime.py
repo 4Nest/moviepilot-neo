@@ -4,7 +4,7 @@ from typing import Optional
 
 import anitopy
 from app.core.meta.customization import CustomizationMatcher
-from app.core.meta.metabase import MetaBase
+from app.core.meta.metabase import MetaBase, title_case_en_name
 from app.core.meta.releasegroup import ReleaseGroupsMatcher
 from app.log import logger
 from app.utils.string import StringUtils
@@ -20,17 +20,50 @@ RESOURCE_PIX_SPLIT_RE = re.compile(r'[Xx]')
 ANIME_MARK_RE = re.compile(r"新番|月?番|[日美国][漫剧]")
 ANIME_PREFIX_RE = re.compile(r".*番.|.*[日美国][漫剧].")
 CATEGORY_TAG_RE = re.compile(
-    r"[动漫画纪录片电影视连续剧集日美韩中港台海外亚洲华语大陆综艺原盘高清]{2,}|TV|Animation|Movie|Documentar|Anime",
+    r"[动漫画纪录片电影视连续剧集日美韩中港台海外亚洲华语大陆综艺原盘高清]{2,}|"
+    r"(?<![A-Za-z0-9])(?:TV|Animations?|Movies?|Documentar(?:y|ies)?|Anime)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 LEADING_BRACKET_BLOCK_RE = re.compile(r"^[^]]*]")
+LEADING_ANIME_BRACKET_RE = re.compile(r"^[\[【][^\]】]+[\]】]")
 FILE_SIZE_RE = re.compile(r'[0-9.]+\s*[MGT]i?B(?![A-Z]+)', re.IGNORECASE)
 TV_EPISODE_BRACKET_RE = re.compile(r"\[TV\s+(\d{1,4})", re.IGNORECASE)
 FOUR_K_BRACKET_RE = re.compile(r'\[4k]', re.IGNORECASE)
 NUMERIC_BRACKET_RE = re.compile(r"\[\d+", re.IGNORECASE)
+ANIME_RESOURCE_TYPE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?P<type>WEB[\s._-]?DL|WEB[\s._-]?RIP|BD[\s._-]?RIP)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
 ANIME_WEBRIP_RE = re.compile(
     r"(?<![A-Za-z0-9])WEBRIP(?![A-Za-z0-9])",
     re.IGNORECASE,
+)
+ANIME_INVALID_TEAM_TECH_TOKEN_RE = re.compile(
+    r"^(?:"
+    r"WEB[\s._-]?DL|WEB[\s._-]?RIP|WEB|BD[\s._-]?RIP|BDRemux|Blu[\s._-]?Ray|BD|"
+    r"DVD|DVDRip|HDTV|UHDTV|HDRip|REMUX|UHD|SDTV|TVRip|RAWS?|"
+    r"\d{3,4}[pi]|[248]K|\d{3,4}x\d{3,4}|FHD|QHD|"
+    r"H\.?26[45]|x\.?26[45]|HEVC|AVC|AV1|VP9|VC-?1|MPEG-?[24]?|Xvid|DivX|"
+    r"\d{1,2}[\s._-]*bits?|Hi10P?|Ma10p|\d{2,3}fps|VFR|CFR|"
+    r"HDR\d*|HDR10\+|HDR10P|HDR10Plus|HDRVivid|Dolby|Dolby[\s._-]?Vision|DoVi|DV|HLG|SDR|3D|HQ|"
+    r"AAC\d*|FLAC|AC3|EAC3|DDP\d*|DD\+\d*|DD\d*|DTS|DTS-?HD|MA|HR|TrueHD|Atmos|LPCM|OPUS|Vorbis|MP3|ALAC|"
+    r"\d\.\d|\dAudios?|MP4|MKV|AVI|TS|ASS(?:x\d+)?|SRT|PGS|SUP|SUB|SSA|VTT|"
+    r"REPACK|PROPER|RERIP|UNCUT|EXTENDED|INTERNAL|COMPLETE|BATCH|COLLECTION|"
+    r"S\d{1,3}(?:E\d{1,4})?|EP?\d{1,4}|OVA|OAD|SP|NCOP\d*|NCED\d*|PV\d*|CM\d*|v\d{1,2}|FIN|END|"
+    r"CHS|CHT|SC|TC|GB|BIG5|JPSC|JPTC|JP|JPN|EN|ENG|CN|ZH|UTF8|TV|TV\s+Series|Anime|Movie|Animations?|"
+    r"(?=[0-9A-Fa-f]{8}$)(?=.*[0-9])(?=.*[A-Fa-f])[0-9A-Fa-f]{8}"
+    r")$",
+    re.IGNORECASE,
+)
+ANIME_INVALID_TEAM_CN_RE = re.compile(
+    r"^[★☆\s]*(?:"
+    r"(?:\d{2,4}年)?(?:\d{1,2}月|月)?新?番|"
+    r"(?:\d{2,4}年)?(?:国创|国漫|日漫|美漫|日剧|美剧|韩剧|国剧|港剧|台剧|动画片?|动漫|番剧|综艺|纪录片)(?:连载|合集|全集|完结)?|"
+    r"(?:国创|国漫|日漫|美漫|动画|动漫|新番)?(?:连载中?|更新中?|已?完结|剧场版|特别篇|总集篇|番外|特典|合集|全集|全\d+[集话期])|"
+    r"(?:简繁|简体|繁体|简中|繁中|简日|繁日|中日|中英|双语|多语|中文|国语|粤语|日语|国粤|国英|国配|官译|特效|"
+    r"内封|内嵌|外挂|字幕|中字|无字|生肉|熟肉|简|繁){2,}|"
+    r"招募.*"
+    r")[★☆\s]*$"
 )
 ANIME_VIDEO_ENCODE_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:HEVC|H\.?26[45]|X\.?26[45]|AVC|AV1|VP9|VC-?1|MPEG-?2|XVID|DIVX)(?![A-Za-z0-9])",
@@ -69,14 +102,58 @@ def normalize_versioned_anime_episode(title: str) -> str:
     return VERSIONED_ANIME_EPISODE_RE.sub(replace, title)
 
 
+def _normalize_anime_resource_type(value: Optional[str]) -> Optional[str]:
+    """将动漫片源词归一化为统一资源类型写法。"""
+    if not value:
+        return None
+    compact = re.sub(r"[\s._-]", "", str(value)).upper()
+    if compact == "WEBDL":
+        return "WEB-DL"
+    if compact == "WEBRIP":
+        return "WebRip"
+    if compact == "BDRIP":
+        return "BDRIP"
+    return None
+
+
 def extract_anime_resource_type(title: str, parsed_source=None):
-    """从 anitopy 结果或原始动漫标题提取 WebRip 资源类型。"""
+    """从 anitopy 结果或原始动漫标题提取 WEB-DL / WebRip / BDRIP 资源类型。"""
     source = parsed_source
     if isinstance(source, list):
         source = source[0] if source else None
-    if source and re.sub(r"[\s._-]", "", str(source)).upper() == "WEBRIP":
-        return "WebRip"
-    return "WebRip" if title and ANIME_WEBRIP_RE.search(title) else None
+    normalized_source = _normalize_anime_resource_type(source)
+    if normalized_source:
+        return normalized_source
+    if not title:
+        return None
+    match = ANIME_RESOURCE_TYPE_RE.search(title)
+    return _normalize_anime_resource_type(match.group("type")) if match else None
+
+
+def is_invalid_anime_release_group(candidate: Optional[str]) -> bool:
+    """
+    判断 anitopy 兜底提取的 release_group 是否实为技术、分类、状态或字幕标签。
+    """
+    if not candidate:
+        return True
+    text = str(candidate).strip()
+    if not text or text.isdigit():
+        return True
+    simplified = zhconv_convert(text, "zh-hans").strip()
+    if ANIME_INVALID_TEAM_CN_RE.fullmatch(simplified):
+        return True
+    if ANIME_INVALID_TEAM_TECH_TOKEN_RE.fullmatch(text):
+        return True
+    # 检查以空白/连接符组合的多段纯技术或字幕标签（如 "CHS&CHT"、"WEB-DL 1080p"、"1080p HEVC"）
+    parts = [part for part in re.split(r"[\s/&+_]+", simplified) if part]
+    if parts and all(
+        part.isdigit()
+        or ANIME_INVALID_TEAM_TECH_TOKEN_RE.fullmatch(part)
+        or ANIME_INVALID_TEAM_CN_RE.fullmatch(part)
+        for part in parts
+    ):
+        return True
+    return False
 
 
 def _normalize_anime_video_encode(token: str) -> str:
@@ -94,7 +171,84 @@ def extract_anime_video_encode(title: str):
 
 
 
-ANIME_CN_NAME_NOISE_RE = re.compile(r"^第[一二三四五六七八九十\d]*[季集话話期]$")
+ANIME_CN_NAME_NOISE_RE = re.compile(r"^第[一二三四五六七八九十两兩〇\d]*[季集话話期]$")
+# 句首小数片名（如 "2.5 Dimensional Seduction - 01"）或后接另一真实集号的句首数字片名（如 "86 - Eighty Six - 01"）
+_LEADING_DECIMAL_TITLE_RE = re.compile(
+    r"^(?P<prefix>(?:[\[【][^\]】]+[\]】]\s*)*)(?P<num>\d+\.\d+)(?=\s+[A-Za-z\u4e00-\u9fff]|[\u4e00-\u9fff])"
+)
+_LEADING_DASH_NUM_TITLE_RE = re.compile(
+    r"^(?P<prefix>(?:[\[【][^\]】]+[\]】]\s*)*)(?P<num>\d{1,3})"
+    r"(?=\s+-\s+.+?(?:\s+-\s+\d{1,4}|[\[【]\d{1,4}(?:-\d{1,4})?[\]】]))"
+)
+_TITLE_NUM_PLACEHOLDER = "Mpnumtitletoken"
+_TITLE_NUM_PLACEHOLDER_RE = re.compile(_TITLE_NUM_PLACEHOLDER, re.IGNORECASE)
+_ANIME_TRAILING_EXTRA_RE = re.compile(
+    r"(?i)(?:\s*-\s*(?:SP|OVA|OAD|OAV|NCOP|NCED)\d*|\s+(?:SP\d+|OVA\d*|OAD\d*|OAV\d*|NCOP\d+|NCED\d+))$"
+)
+_BRACKET_EPISODE_ONLY_RE = re.compile(r"^\d{1,4}(?:\s*[-~～–—]\s*\d{1,4})?(?:v\d+)?$", re.IGNORECASE)
+
+
+def _protect_leading_numeric_anime_title(title: str) -> tuple[str, Optional[str]]:
+    """
+    保护句首小数片名（如 2.5 Dimensional Seduction）或带横杠的纯数字片名（如 86 - Eighty Six），
+    避免 anitopy 将句首数字误识别为集号而摧毁片名。
+    """
+    if not title:
+        return title, None
+    for pattern in (_LEADING_DECIMAL_TITLE_RE, _LEADING_DASH_NUM_TITLE_RE):
+        match = pattern.match(title)
+        if match:
+            num_token = match.group("num")
+            protected = f"{match.group('prefix')}{_TITLE_NUM_PLACEHOLDER}{title[match.end():]}"
+            return protected, num_token
+    return title, None
+
+
+def _restore_leading_numeric_token(value: Optional[str], num_token: Optional[str]) -> Optional[str]:
+    """还原临时替换的句首数字/小数片名占位符。"""
+    if not value or not num_token:
+        return value
+    return _TITLE_NUM_PLACEHOLDER_RE.sub(num_token, value)
+
+
+def _is_valid_anime_title_candidate(
+    candidate: Optional[str],
+    no_words: list[str],
+    release_groups: set[str],
+) -> bool:
+    """判断候选动漫片名是否有效（排除空值、技术/字幕/分类标签与已识别字幕组）。"""
+    if not candidate:
+        return False
+    text = candidate.strip()
+    if not text or text in no_words or text.isdigit():
+        return False
+    if text.casefold() in release_groups:
+        return False
+    if _BRACKET_EPISODE_ONLY_RE.fullmatch(text):
+        return False
+    if is_invalid_anime_release_group(text):
+        return False
+    if CATEGORY_TAG_RE.fullmatch(zhconv_convert(text, "zh-hans")):
+        return False
+    return True
+
+
+def _pick_bracket_anime_title(
+    title: str,
+    no_words: list[str],
+    release_groups: set[str],
+) -> Optional[str]:
+    """从方括号中兜底提取有效片名，严格跳过已识别字幕组、集数与技术/分类标签。"""
+    matcher = ReleaseGroupsMatcher()
+    for match in BRACKET_TITLE_RE.finditer(title):
+        candidate = (match.group(1) or "").strip()
+        if not _is_valid_anime_title_candidate(candidate, no_words, release_groups):
+            continue
+        matched_rg = matcher.match(f"[{candidate}]")
+        if matched_rg and matched_rg.casefold() == candidate.casefold():
+            continue
+        return candidate
+    return None
 
 
 def extract_multilingual_anime_names(title: str) -> tuple[Optional[str], Optional[str]]:
@@ -117,7 +271,7 @@ def extract_multilingual_anime_names(title: str) -> tuple[Optional[str], Optiona
             if not LATIN_LETTER_RE.search(name) and not cn_name:
                 cn_name = name.strip()
         elif LATIN_LETTER_RE.search(name) and not en_name:
-            en_name = name.strip().title()
+            en_name = title_case_en_name(name.strip())
     # 只覆盖能完整确认中英文名的多语言标题，字幕标签中的斜杠不参与别名拆分。
     return (cn_name, en_name) if cn_name and en_name else (None, None)
 
@@ -160,10 +314,11 @@ class MetaAnime(MetaBase):
         # 调用第三方模块识别动漫
         try:
             original_title = title
-            normalized_title = normalize_versioned_anime_episode(title)
+            protected_origin_title, leading_num_token = _protect_leading_numeric_anime_title(title)
+            normalized_title = normalize_versioned_anime_episode(protected_origin_title)
             # 字幕组信息会被预处理掉
-            anitopy_info_origin = anitopy.parse(title)
-            title = self.__prepare_title(title)
+            anitopy_info_origin = anitopy.parse(protected_origin_title)
+            title = self.__prepare_title(protected_origin_title)
             anitopy_info = anitopy.parse(title)
             # 中文正文与 SxxExx 混排时，既有标题清理可能误删季集字符；仅在
             # 预处理结果未识别出集号时，以只移除 vN 的原始标题做保守回退。
@@ -174,16 +329,46 @@ class MetaAnime(MetaBase):
                     anitopy_info = normalized_info
                     title = normalized_title
             if anitopy_info:
-                # 名称
+                # 预识别字幕组集合，用于短片名兜底时避免首括号字幕组劫持片名
+                known_release_groups: set[str] = set()
+                origin_rg = (anitopy_info_origin or {}).get("release_group")
+                if isinstance(origin_rg, list):
+                    for item in origin_rg:
+                        if item:
+                            known_release_groups.add(str(item).strip().casefold())
+                elif origin_rg:
+                    known_release_groups.add(str(origin_rg).strip().casefold())
+                pre_matched_team = ReleaseGroupsMatcher().match(title=original_title)
+                if pre_matched_team:
+                    for part in re.split(r"[@&]", pre_matched_team):
+                        if part.strip():
+                            known_release_groups.add(part.strip().casefold())
+
+                # 名称：合法短片名（如 Fate/Lain/Baki/Nana/Show）不得被首括号字幕组或 [1080p] 覆写
                 name = anitopy_info.get("anime_title")
-                if not name or name in self._anime_no_words or (len(name) < 5 and not StringUtils.is_chinese(name)):
-                    anitopy_info = anitopy.parse("[ANIME]" + title)
-                    if anitopy_info:
-                        name = anitopy_info.get("anime_title")
-                if not name or name in self._anime_no_words or (len(name) < 5 and not StringUtils.is_chinese(name)):
-                    name_match = BRACKET_TITLE_RE.search(title)
-                    if name_match and name_match.group(1):
-                        name = name_match.group(1).strip()
+                valid_fallback_name = (
+                    name
+                    if _is_valid_anime_title_candidate(name, self._anime_no_words, known_release_groups)
+                    else None
+                )
+                if not valid_fallback_name:
+                    retry_info = anitopy.parse("[ANIME]" + title)
+                    if retry_info:
+                        retry_name = retry_info.get("anime_title")
+                        if _is_valid_anime_title_candidate(
+                            retry_name, self._anime_no_words, known_release_groups
+                        ):
+                            anitopy_info = retry_info
+                            name = retry_name
+                            valid_fallback_name = retry_name
+                if not valid_fallback_name:
+                    bracket_name = _pick_bracket_anime_title(
+                        title, self._anime_no_words, known_release_groups
+                    )
+                    if bracket_name:
+                        name = bracket_name
+                else:
+                    name = valid_fallback_name
                 # 拆份中英文名称
                 if name:
                     _split_flag = True
@@ -208,8 +393,9 @@ class MetaAnime(MetaBase):
                         words = [word[:-1] if word.endswith(']') else word for word in name.split() if word]
                         for index, word in enumerate(words):
                             if word.isdigit():
-                                # 名称末尾的 4 位裸年份归入年份,不并入名称
+                                # 名称末尾的 4 位裸年份归入年份,不并入名称（纯单词片名如 1917 除外）
                                 if index == len(words) - 1 \
+                                        and len(words) > 1 \
                                         and re.fullmatch(r"(?:19|20)\d{2}", word) \
                                         and not self.year:
                                     self.year = word
@@ -217,6 +403,18 @@ class MetaAnime(MetaBase):
                                     self.cn_name = "%s %s" % (self.cn_name or "", word)
                                 elif lastword_type == "en":
                                     self.en_name = "%s %s" % (self.en_name or "", word)
+                                else:
+                                    # 片名首词纯数字（如 91 Days、86 - Eighty Six）按后续词语言归入片名
+                                    next_non_digit = next(
+                                        (w for w in words[index + 1:] if not w.isdigit() and w != "-"),
+                                        None,
+                                    )
+                                    if next_non_digit and StringUtils.is_chinese(next_non_digit):
+                                        self.cn_name = "%s %s" % (self.cn_name or "", word)
+                                        lastword_type = "cn"
+                                    else:
+                                        self.en_name = "%s %s" % (self.en_name or "", word)
+                                        lastword_type = "en"
                             elif StringUtils.is_chinese(word):
                                 self.cn_name = "%s %s" % (self.cn_name or "", word)
                                 lastword_type = "cn"
@@ -236,9 +434,14 @@ class MetaAnime(MetaBase):
                     _, self.cn_name, _, _, _, _ = StringUtils.get_keyword(self.cn_name)
                     if self.cn_name:
                         self.cn_name = self._name_nostring_pattern.sub('', self.cn_name).strip()
+                        self.cn_name = _ANIME_TRAILING_EXTRA_RE.sub('', self.cn_name).strip()
+                        self.cn_name = _restore_leading_numeric_token(self.cn_name, leading_num_token)
                 if self.en_name:
-                    self.en_name = self._name_nostring_pattern.sub('', self.en_name).strip().title()
-                    self._name = StringUtils.str_title(self.en_name)
+                    self.en_name = self._name_nostring_pattern.sub('', self.en_name).strip()
+                    self.en_name = _ANIME_TRAILING_EXTRA_RE.sub('', self.en_name).strip()
+                    self.en_name = title_case_en_name(self.en_name)
+                    self.en_name = _restore_leading_numeric_token(self.en_name, leading_num_token)
+                    self._name = self.en_name
                 # 年份
                 year = anitopy_info.get("anime_year")
                 if str(year).isdigit():
@@ -315,10 +518,23 @@ class MetaAnime(MetaBase):
                         self.resource_pix = self.resource_pix.lower()
                     if str(self.resource_pix).isdigit():
                         self.resource_pix = str(self.resource_pix) + "p"
-                # 制作组/字幕组
-                self.resource_team = \
-                    ReleaseGroupsMatcher().match(title=original_title) or \
-                    anitopy_info_origin.get("release_group") or None
+                # 制作组/字幕组：首括号命中已知官组且本身为 <encoder>@<group> 形态时保留完整前缀，
+                # 兜底 anitopy 结果过滤技术/分类/字幕/状态标签。
+                matched_team = ReleaseGroupsMatcher().match(title=original_title)
+                if matched_team:
+                    leading_bracket = LEADING_ANIME_BRACKET_RE.match(original_title.strip())
+                    if leading_bracket:
+                        leading_at = ReleaseGroupsMatcher.original_at_group(
+                            leading_bracket.group(0), matched_team
+                        )
+                        if leading_at:
+                            matched_team = leading_at
+                fallback_team = (anitopy_info_origin or {}).get("release_group")
+                if isinstance(fallback_team, list):
+                    fallback_team = fallback_team[0] if fallback_team else None
+                if fallback_team and is_invalid_anime_release_group(fallback_team):
+                    fallback_team = None
+                self.resource_team = matched_team or fallback_team or None
                 # 自定义占位符
                 self.customization = CustomizationMatcher().match(title=original_title) or None
                 # 视频编码
@@ -376,10 +592,11 @@ class MetaAnime(MetaBase):
             title = ANIME_PREFIX_RE.sub("", title)
         elif match:
             title = title[:title.rfind('[')]
-        # 截掉分类
-        first_item = title.split(']')[0]
-        if first_item and CATEGORY_TAG_RE.search(zhconv_convert(first_item, "zh-hans")):
-            title = LEADING_BRACKET_BLOCK_RE.sub("", title).strip()
+        # 截掉分类：仅当标题以方括号开头时才检查首个方括号内是否为分类标签
+        if title.startswith("[") and "]" in title:
+            first_item = title[1:title.index("]")]
+            if first_item and CATEGORY_TAG_RE.search(zhconv_convert(first_item, "zh-hans")):
+                title = LEADING_BRACKET_BLOCK_RE.sub("", title).strip()
         # 去掉大小
         title = FILE_SIZE_RE.sub("", title)
         # 将TVxx改为xx

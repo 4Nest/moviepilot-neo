@@ -195,8 +195,96 @@ class CategoryHelper(metaclass=WeakSingleton):
         """
         return self.get_category(self._tv_categorys, tmdb_info)
 
+    _MAX_RANGE_SPAN = 1000
+
+    @classmethod
+    def _parse_rule_values(cls, value) -> tuple[list[str], list[str]]:
+        """
+        解析二级分类规则配置值为 (正项集合列表, 排除项集合列表)。
+        """
+        if isinstance(value, bool):
+            raw_values = ["true" if value else "false"]
+        elif isinstance(value, (list, tuple, set)):
+            raw_values = [
+                str(val).strip()
+                for val in value
+                if val is not None and str(val).strip()
+            ]
+        else:
+            raw_values = [
+                val.strip()
+                for val in str(value).split(",")
+                if val.strip()
+            ]
+
+        expanded_values = []
+        for item in raw_values:
+            prefix = ""
+            token = item
+            if token.startswith("!"):
+                prefix = "!"
+                token = token[1:].strip()
+            if not token:
+                continue
+            parts = [part.strip() for part in token.split("-")]
+            if (
+                len(parts) == 2
+                and parts[0].isdigit()
+                and parts[1].isdigit()
+            ):
+                begin_num, end_num = int(parts[0]), int(parts[1])
+                if 0 <= end_num - begin_num <= cls._MAX_RANGE_SPAN:
+                    expanded_values.extend(
+                        f"{prefix}{val}" for val in range(begin_num, end_num + 1)
+                    )
+                else:
+                    expanded_values.append(f"{prefix}{token}")
+            else:
+                expanded_values.append(f"{prefix}{token}")
+
+        normalized = [val.upper() for val in expanded_values]
+        invert_values = [val[1:] for val in normalized if val.startswith("!")]
+        include_values = [val for val in normalized if not val.startswith("!")]
+        return include_values, invert_values
+
     @staticmethod
-    def get_category(categorys: Union[dict, CommentedMap], tmdb_info: dict) -> str:
+    def _extract_info_values(attr: str, tmdb_info: dict) -> list[str]:
+        """
+        从 TMDB 媒体字典中规范提取指定属性的可比对值列表。
+        """
+        if attr == "release_year":
+            info_value = tmdb_info.get("release_date") or tmdb_info.get("first_air_date")
+            if info_value:
+                info_value = str(info_value)[:4]
+        else:
+            info_value = tmdb_info.get(attr)
+
+        if info_value is None:
+            return []
+        if isinstance(info_value, bool):
+            return ["TRUE" if info_value else "FALSE"]
+        if attr == "production_countries":
+            raw_items = info_value if isinstance(info_value, list) else [info_value]
+            countries = []
+            for val in raw_items:
+                if isinstance(val, dict):
+                    iso_code = val.get("iso_3166_1")
+                    if iso_code is not None and str(iso_code).strip():
+                        countries.append(str(iso_code).strip().upper())
+                elif val is not None and str(val).strip():
+                    countries.append(str(val).strip().upper())
+            return countries
+        if isinstance(info_value, list):
+            return [
+                str(val).strip().upper()
+                for val in info_value
+                if val is not None and str(val).strip()
+            ]
+        text = str(info_value).strip().upper()
+        return [text] if text else []
+
+    @classmethod
+    def get_category(cls, categorys: Union[dict, CommentedMap], tmdb_info: dict) -> str:
         """
         根据 TMDB信息与分类配置文件进行比较，确定所属分类
         :param categorys: 分类配置
@@ -213,62 +301,17 @@ class CategoryHelper(metaclass=WeakSingleton):
                 return key
             match_flag = True
             for attr, value in item.items():
-                if not value:
+                if value is None or (isinstance(value, str) and not value.strip()):
                     continue
-                if attr == "release_year":
-                    # 发行年份
-                    info_value = tmdb_info.get("release_date") or tmdb_info.get("first_air_date")
-                    if info_value:
-                        info_value = str(info_value)[:4]
-                else:
-                    info_value = tmdb_info.get(attr)
-                if not info_value:
-                    match_flag = False
+                values, invert_values = cls._parse_rule_values(value)
+                if not values and not invert_values:
                     continue
-                elif attr == "production_countries":
-                    # 制片国家
-                    info_values = [str(val.get("iso_3166_1")).upper() for val in info_value]  # type: ignore
-                else:
-                    if isinstance(info_value, list):
-                        info_values = [str(val).upper() for val in info_value]
-                    else:
-                        info_values = [str(info_value).upper()]
+                info_values = cls._extract_info_values(attr, tmdb_info)
+                info_set = set(info_values)
 
-                values = []
-                invert_values = []
-
-                # 如果有 "," 进行分割
-                values = [str(val) for val in value.split(",") if val]
-
-                expanded_values = []
-                for v in values:
-                    if "-" not in v:
-                        expanded_values.append(v)
-                        continue
-
-                    # - 表示范围
-                    value_begin, value_end = v.split("-", 1)
-
-                    prefix = ""
-                    if value_begin.startswith('!'):
-                        prefix = '!'
-                        value_begin = value_begin[1:]
-
-                    if value_begin.isdigit() and value_end.isdigit():
-                        # 数字范围
-                        expanded_values.extend(f"{prefix}{val}" for val in range(int(value_begin), int(value_end) + 1))
-                    else:
-                        # 字符串范围
-                        expanded_values.extend([f"{prefix}{value_begin}", f"{prefix}{value_end}"])
-
-                values = list(map(str.upper, expanded_values))
-
-                invert_values = [val[1:] for val in values if val.startswith('!')]
-                values = [val for val in values if not val.startswith('!')]
-
-                if values and not set(values).intersection(set(info_values)):
+                if values and not set(values).intersection(info_set):
                     match_flag = False
-                if invert_values and set(invert_values).intersection(set(info_values)):
+                if invert_values and set(invert_values).intersection(info_set):
                     match_flag = False
             if match_flag:
                 return key

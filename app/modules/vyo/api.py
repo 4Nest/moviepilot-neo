@@ -1,5 +1,7 @@
+import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Union
+from urllib.parse import quote
 
 from app.core.config import settings
 from app.log import logger
@@ -25,6 +27,21 @@ class Api:
     """
 
     LIBRARY_PATH = "/api/v1/media-library"
+    _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+    @classmethod
+    def _sanitize_segment(cls, value: Any) -> Optional[str]:
+        """校验单段路径参数，阻断路径穿越与查询参数注入。"""
+        if value is None:
+            return None
+        raw = str(value)
+        if not raw or raw in (".", ".."):
+            return None
+        if any(ch in raw for ch in ("/", "\\", "?", "#", "%", "\r", "\n", "\x00")):
+            return None
+        if not cls._SAFE_SEGMENT_RE.fullmatch(raw):
+            return None
+        return quote(raw, safe="")
 
     def __init__(self, host: Optional[str] = None, apikey: Optional[str] = None):
         self._host = UrlUtils.standardize_base_url(host).rstrip("/") if host else None
@@ -51,10 +68,12 @@ class Api:
         Vyo 的图片是免鉴权资源，这里**不能**带上 API Key：该地址会随接口
         响应交给浏览器加载，带 Key 等于把管理凭据下发到客户端。
         """
-        if not self.configured or not item_id:
+        safe_item_id = self._sanitize_segment(item_id)
+        safe_image_type = self._sanitize_segment(image_type)
+        if not self.configured or not safe_item_id or not safe_image_type:
             return ""
         base = (UrlUtils.standardize_base_url(host).rstrip("/") if host else self._host)
-        return f"{base}{self.LIBRARY_PATH}/items/{item_id}/image/{image_type}"
+        return f"{base}{self.LIBRARY_PATH}/items/{safe_item_id}/image/{safe_image_type}"
 
     def request(
         self,

@@ -185,10 +185,24 @@ def test_telegram_photo_recovers_on_later_network_attempt(monkeypatch) -> None:
     client._bot.send_message.assert_not_called()
 
 
+def test_telegram_photo_rejection_falls_back_without_retry(monkeypatch) -> None:
+    """明确参数错误（如 400）只上传一次并立即回退文本，不盲目重试。"""
+    client = _build_telegram()
+    sleep = _sleep_mock(monkeypatch)
+    client._bot.send_photo.side_effect = apihelper.ApiException(
+        "invalid photo", "sendPhoto", SimpleNamespace(status_code=400)
+    )
+    client._bot.send_message.return_value = {"message_id": 20}
+    result = client._Telegram__send_short_message(b"image", "正文", parse_mode="")
+    assert result == {"message_id": 20}
+    client._bot.send_photo.assert_called_once()
+    sleep.assert_not_called()
+    client._bot.send_message.assert_called_once()
+
+
 @pytest.mark.parametrize(
     "error",
     [
-        apihelper.ApiException("invalid photo", "sendPhoto", SimpleNamespace(status_code=400)),
         apihelper.ApiHTTPException(
             "sendPhoto",
             SimpleNamespace(status_code=429, reason="Too Many Requests", text='{"retry_after":17}'),
@@ -198,14 +212,15 @@ def test_telegram_photo_recovers_on_later_network_attempt(monkeypatch) -> None:
         ),
     ],
 )
-def test_telegram_photo_rejection_and_rate_limit_fall_back_without_retry(monkeypatch, error) -> None:
-    """明确参数错误和 429 只上传一次并立即回退文本，不能盲目重试加剧限流。"""
+def test_telegram_photo_rate_limit_stops_immediately_without_retry_or_fallback(monkeypatch, error) -> None:
+    """HTTP 429 立即退出上传重试并上抛限流异常，不得继续回退发文本加剧限流。"""
+    from app.modules.telegram.telegram import _TelegramRateLimitError
+
     client = _build_telegram()
     sleep = _sleep_mock(monkeypatch)
     client._bot.send_photo.side_effect = error
-    client._bot.send_message.return_value = {"message_id": 20}
-    result = client._Telegram__send_short_message(b"image", "正文", parse_mode="")
-    assert result == {"message_id": 20}
+    with pytest.raises(_TelegramRateLimitError):
+        client._Telegram__send_short_message(b"image", "正文", parse_mode="")
     client._bot.send_photo.assert_called_once()
     sleep.assert_not_called()
-    client._bot.send_message.assert_called_once()
+    client._bot.send_message.assert_not_called()

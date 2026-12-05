@@ -1,7 +1,8 @@
 """聊天机器人 /subscribes 交互式管理子模块（分页展示、按钮回调与文本状态机）。"""
 
+import contextlib
 import re
-from typing import Any, List, Optional, Tuple, Union
+from typing import Any, Callable, List, Optional, Tuple, Union
 
 from app import schemas
 from app.core.config import settings
@@ -18,6 +19,7 @@ from app.helper.interaction import (
     update_or_post_message,
 )
 from app.helper.server import MoviePilotServerHelper
+from app.log import logger
 from app.schemas.types import EventType, MediaType, MessageChannel
 
 # 全局 /subscribes 斜杠命令会话管理器
@@ -234,22 +236,19 @@ def _resolve_bot_actor(
             else str(channel).strip().lower()
         )
     if channel_name:
-        mp_name = user_oper.get_name(**{f"{channel_name}_userid": uid_str})
+        channel_key = f"{channel_name}_userid"
+        mp_name = user_oper.get_name(**{channel_key: uid_str})
         if mp_name:
             user = user_oper.get_by_name(mp_name)
-
-    if user is None:
-        for candidate in user_oper.list() or []:
-            candidate_settings = getattr(candidate, "settings", None)
-            if not isinstance(candidate_settings, dict):
-                continue
-            if any(
-                str(key).endswith("_userid") and str(val) == uid_str
-                for key, val in candidate_settings.items()
-                if val is not None
-            ):
-                user = candidate
-                break
+        if user is None:
+            for candidate in user_oper.list() or []:
+                candidate_settings = getattr(candidate, "settings", None)
+                if not isinstance(candidate_settings, dict):
+                    continue
+                val = candidate_settings.get(channel_key)
+                if val is not None and str(val).strip() == uid_str:
+                    user = candidate
+                    break
 
     if user is None and channel == MessageChannel.Web:
         user = user_oper.get_by_name(uid_str)
@@ -311,10 +310,22 @@ def _delete_single_subscribe(
     *,
     event_mgr: Any = eventmanager,
     server_helper: Any = MoviePilotServerHelper,
+    subscribe_lock_fn: Optional[Callable[[int], Any]] = None,
 ) -> None:
-    """删除单条订阅、广播 SubscribeDeleted 事件并上报统计。"""
-    subscribe_info = subscribe.to_dict() if hasattr(subscribe, "to_dict") else {}
-    subscribe_oper.delete(subscribe_id)
+    """在订阅写锁保护下删除单条订阅、广播 SubscribeDeleted 事件并上报统计。"""
+    lock_cm = subscribe_lock_fn(subscribe_id) if callable(subscribe_lock_fn) else contextlib.nullcontext(True)
+    with lock_cm as locked:
+        if not locked:
+            logger.warning(f"删除订阅 {subscribe_id} 获取写锁超时，跳过")
+            return
+        get_fn = getattr(subscribe_oper, "get", None)
+        latest = get_fn(subscribe_id) if callable(get_fn) else subscribe
+        if latest is None:
+            return
+        subscribe_info = latest.to_dict() if hasattr(latest, "to_dict") else (
+            subscribe.to_dict() if hasattr(subscribe, "to_dict") else {}
+        )
+        subscribe_oper.delete(subscribe_id)
     event_mgr.send_event(
         EventType.SubscribeDeleted,
         {"subscribe_id": subscribe_id, "subscribe_info": subscribe_info},
@@ -602,6 +613,7 @@ def delete_subscribes(
     server_helper: Any = MoviePilotServerHelper,
     is_admin: Optional[bool] = None,
     owner_username: Optional[str] = None,
+    subscribe_lock_fn: Optional[Callable[[int], Any]] = None,
 ) -> Tuple[bool, str]:
     """按空格分隔的订阅 ID 批量删除订阅并广播删除事件；传入权限上下文时严格隔离归属。"""
     subscribe_ids = parse_subscribe_ids(arg_str)
@@ -631,6 +643,7 @@ def delete_subscribes(
             subscribe_id,
             event_mgr=event_mgr,
             server_helper=server_helper,
+            subscribe_lock_fn=subscribe_lock_fn,
         )
 
     if not deleted and missing:
@@ -986,6 +999,7 @@ def handle_text_interaction(
             server_helper=server_helper,
             is_admin=is_admin,
             owner_username=owner_username,
+            subscribe_lock_fn=getattr(chain, "subscribe_lock", None),
         )
         request.awaiting_input = None
         _notify_and_render(
@@ -1023,6 +1037,7 @@ def handle_text_interaction(
             server_helper=server_helper,
             is_admin=is_admin,
             owner_username=owner_username,
+            subscribe_lock_fn=getattr(chain, "subscribe_lock", None),
         )
         _notify_and_render(
             chain, request, channel=channel, source=source, userid=userid,
@@ -1077,6 +1092,7 @@ def remote_delete(
         server_helper=server_helper,
         is_admin=is_admin,
         owner_username=owner_username,
+        subscribe_lock_fn=getattr(chain, "subscribe_lock", None),
     )
     if not ok or "未找到" in message:
         chain.post_message(

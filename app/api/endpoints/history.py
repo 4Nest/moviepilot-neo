@@ -1,7 +1,8 @@
 from pathlib import Path
 from typing import List, Any, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import delete as sqlalchemy_delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -28,14 +29,16 @@ router = APIRouter()
     response_model=List[schemas.DownloadHistory],
 )
 async def download_history(
-    page: Optional[int] = 1,
-    count: Optional[int] = 30,
+    page: int = Query(1, ge=1),
+    count: int = Query(30, ge=1, le=200),
     db: AsyncSession = Depends(get_async_db),
-    _: schemas.TokenPayload = Depends(verify_token),
+    _: User = Depends(get_current_admin_async),
 ) -> Any:
     """
     按下载时间倒序查询下载历史记录
     """
+    if page is None or page < 1 or count is None or count < 1 or count > 200:
+        raise HTTPException(status_code=422, detail="分页参数无效")
     return await DownloadHistory.async_list_by_page(db, page, count)
 
 
@@ -43,12 +46,34 @@ async def download_history(
 async def delete_download_history(
     history_in: schemas.DownloadHistory,
     db: AsyncSession = Depends(get_async_db),
-    _: schemas.TokenPayload = Depends(verify_token),
+    _: User = Depends(get_current_admin_async),
 ) -> Any:
     """
-    删除下载历史记录
+    删除下载历史记录并清理失去父记录的关联下载文件
     """
+    if history_in.id is None:
+        return schemas.Response(success=False, message="记录ID不能为空")
+    history = await DownloadHistory.async_get(db, history_in.id)
+    if not history:
+        return schemas.Response(success=False, message="记录不存在")
+    download_hash = history.download_hash
     await DownloadHistory.async_delete(db, history_in.id)
+    if download_hash:
+        hash_variants = list({download_hash, download_hash.lower(), download_hash.upper()})
+        remaining = (
+            await db.execute(
+                select(func.count(DownloadHistory.id)).where(
+                    DownloadHistory.download_hash.in_(hash_variants)
+                )
+            )
+        ).scalar() or 0
+        if remaining == 0:
+            await db.execute(
+                sqlalchemy_delete(DownloadFiles).where(
+                    DownloadFiles.download_hash.in_(hash_variants)
+                )
+            )
+            await db.commit()
     return schemas.Response(success=True)
 
 

@@ -99,7 +99,6 @@ class MoviePilotServerHelper:
         "start_episode",
         "custom_words",
         "media_category",
-        "filter_groups",
         "episode_group",
     )
     _user_uid: Optional[str] = None

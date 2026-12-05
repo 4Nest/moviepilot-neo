@@ -36,6 +36,12 @@ from app.helper.message import TemplateContextBuilder
     ("[", "LoliHouse", "", False),
     ("三明治摆烂组&&LoliHouse", "三明治摆烂组@LoliHouse", "", False),
     ("三明治摆烂组& &LoliHouse", "三明治摆烂组@LoliHouse", "", False),
+    ("AnimeF@ADE", "ADE", "Witch Hat Atelier - 01 [AnimeF@ADE].mkv", True),
+    ("Ansgwrt@ADWeb", "ADWeb", "Show.S01E01.2026.1080p.WEB-DL.H265-Ansgwrt@ADWeb.mkv", True),
+    ("ADE@AnimeF", "ADE", "Witch Hat Atelier - 01 [AnimeF@ADE].mkv", False),
+    ("ADE", "ADE", "Witch Hat Atelier - 01 [AnimeF@ADE].mkv", True),
+    ("ADWeb", "ADWeb", "Show.S01E01.2026.1080p.WEB-DL.H265-Ansgwrt@ADWeb.mkv", True),
+    ("DIY@ADE", "ADE", "Show.S01E01.2026.2160p.BluRay.DIY@ADE", False),
     ("", None, "", True),
 ])
 def test_subscribe_release_group_compatibility(rule, resource_team, title, expected):

@@ -761,6 +761,7 @@ class TransferJobManagerTest(unittest.TestCase):
                 chain,
                 fileitem=main_fileitem,
                 background=False,
+                sync_extra_files=True,
             )
 
         self.assertTrue(state)

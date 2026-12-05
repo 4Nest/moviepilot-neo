@@ -1498,7 +1498,7 @@ class AsyncRequestUtils:
         params: dict = None,
         data: Any = None,
         json: dict = None,
-        allow_redirects: bool = True,
+        allow_redirects: Optional[bool] = None,
         raise_exception: bool = False,
         **kwargs,
     ) -> Optional[httpx.Response]:
@@ -1508,19 +1508,22 @@ class AsyncRequestUtils:
         :param params: 请求的参数
         :param data: 请求的数据
         :param json: 请求的JSON数据
-        :param allow_redirects: 是否允许重定向
+        :param allow_redirects: 是否允许重定向，缺省沿用实例的 follow_redirects 配置
         :param raise_exception: 是否在发生异常时抛出异常，否则默认拦截异常返回None
         :param kwargs: 其他请求参数，如headers, cookies, proxies等
         :return: HTTP响应对象，若发生RequestError则返回None
         :raises: httpx.RequestError 仅raise_exception为True时会抛出
         """
+        effective_follow = (
+            self._follow_redirects if allow_redirects is None else allow_redirects
+        )
         return await self.request(
             method="get",
             url=url,
             params=params,
             data=data,
             json=json,
-            follow_redirects=allow_redirects,
+            follow_redirects=effective_follow,
             raise_exception=raise_exception,
             **kwargs,
         )

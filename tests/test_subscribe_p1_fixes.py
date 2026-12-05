@@ -1150,7 +1150,7 @@ def test_authorization_boundaries_follow_privileged_fields_and_chat_delete_event
     monkeypatch.setattr(chain, "post_message", Mock())
     ok, _msg = chain._delete_subscribes("888")
     assert ok is True
-    chain.remote_delete("888", channel=None, userid="u1")
+    chain.remote_delete("888", channel=subscribe_module.MessageChannel.Telegram, userid="u1")
 
     deleted_events = [payload for etype, payload in sent if etype == EventType.SubscribeDeleted]
     assert len(deleted_events) == 2
@@ -1591,3 +1591,297 @@ def test_check_transfer_failed_falls_back_to_download_history_when_mediainfo_is_
         )
     )
     assert oper.update.call_count == updates_before
+
+
+def test_subscribe_oper_normalizes_version_rules_filter_aliases_without_mutating_input():
+    """SubscribeOper._normalize_integer_flags 深拷贝 version_rules 并展开版本 settings 短标签。"""
+    from app.db.subscribe_oper import _normalize_integer_flags
+
+    raw_rules = [
+        {
+            "id": "v1",
+            "name": "4K版",
+            "enabled": True,
+            "settings": {
+                "resolution": "4K",
+                "quality": "WEB-DL",
+                "effect": "HDR",
+                "best_version": True,
+                "save_path": "   ",
+                "episode_group": " ",
+            },
+        }
+    ]
+    payload = {"resolution": "1080p", "version_rules": raw_rules}
+    normalized = _normalize_integer_flags(payload)
+
+    assert normalized["resolution"] == "1080[pi]|x1080"
+    assert normalized["version_mode"] == "all"
+    v1_settings = normalized["version_rules"][0]["settings"]
+    assert v1_settings["resolution"] == "4K|2160p|x2160"
+    assert v1_settings["quality"] == "WEB-?DL|WEB-?RIP"
+    assert v1_settings["effect"] == r"[\s.]+HDR[\s.]+|HDR10|HDR10\+"
+    assert v1_settings["best_version"] == 1
+    assert v1_settings["save_path"] is None
+    assert v1_settings["episode_group"] is None
+    # 原输入对象不得被原地修改
+    assert raw_rules[0]["settings"]["resolution"] == "4K"
+    assert raw_rules[0]["settings"]["best_version"] is True
+
+
+def test_check_preserves_non_empty_metadata_normalizes_non_tmdb_and_updates_same_group_versions(monkeypatch):
+    """check() 仅非空覆写元数据、剥离非 TMDB 季号，并同步刷新同剧集组未锁定多版本总集数。"""
+    sub = _make_subscribe(
+        id=9701,
+        name="旧标题",
+        year="2025",
+        state="R",
+        tmdbid=None,
+        doubanid="35999",
+        media_source="douban",
+        media_id="35999",
+        season=2,
+        total_episode=12,
+        lack_episode=6,
+        episode_group=None,
+        manual_total_episode=0,
+        version_rules=[
+            {
+                "id": "v1",
+                "name": "自动同步版",
+                "enabled": True,
+                "settings": {"episode_group": None, "total_episode": 12, "manual_total_episode": 0},
+            },
+            {
+                "id": "v2",
+                "name": "手动锁定版",
+                "enabled": True,
+                "settings": {"episode_group": None, "total_episode": 12, "manual_total_episode": 1},
+            },
+        ],
+        version_progress={
+            "v1": {"note": [1, 2], "total_episode": 12, "lack_episode": 10, "episode_group": None},
+            "v2": {"note": [1], "total_episode": 12, "lack_episode": 11, "episode_group": None},
+        },
+    )
+    updates: list[dict] = []
+    oper = Mock()
+    oper.list.return_value = [sub]
+    oper.get.return_value = copy.copy(sub)
+    oper.update.side_effect = lambda _sid, payload: updates.append(copy.deepcopy(payload))
+    monkeypatch.setattr(subscribe_module, "SubscribeOper", lambda: oper)
+
+    # 模拟识别降级：poster/backdrop/year/overview 为空，且豆瓣标题带第二季
+    degraded_media = MediaInfo(
+        source="douban",
+        media_id="35999",
+        douban_id="35999",
+        type=MediaType.TV,
+        title="某番剧 第二季",
+        year=None,
+        poster_path=None,
+        backdrop_path=None,
+        overview=None,
+        vote_average=0.0,
+        seasons={2: list(range(1, 25))},
+    )
+    chain = object.__new__(SubscribeChain)
+    monkeypatch.setattr(chain, "recognize_media", Mock(return_value=degraded_media))
+    monkeypatch.setattr(subscribe_module.eventmanager, "send_event", Mock(return_value=None))
+
+    chain.check()
+
+    assert updates
+    written = updates[-1]
+    assert written["name"] == "某番剧"
+    for empty_col in ("year", "poster", "backdrop", "description", "vote"):
+        assert empty_col not in written
+    assert written["total_episode"] == 24
+    assert written["version_progress"]["v1"]["total_episode"] == 24
+    assert written["version_progress"]["v1"]["lack_episode"] == 22
+    assert written["version_progress"]["v2"]["total_episode"] == 12
+
+
+def test_build_subscribe_version_view_does_not_leak_missing_non_inherited_parent_fields():
+    """build_subscribe_version_view 对版本 settings 缺失的非继承键须重置默认空态，不泄漏父行旧值。"""
+    from app.chain import _subscribe_state
+
+    parent = _make_subscribe(
+        id=9702,
+        keyword="父关键词",
+        include="ParentInclude",
+        exclude="ParentExclude",
+        quality="Remux",
+        resolution="4K|2160p|x2160",
+        effect=r"[\s.]+HDR[\s.]+|HDR10|HDR10\+",
+        sites=[1, 2],
+        filter_groups=["父规则组"],
+        downloader="qb-parent",
+        save_path="/downloads/parent",
+        custom_words="parent => word",
+        media_category="日番",
+        search_imdbid=1,
+        manual_total_episode=1,
+        start_episode=2,
+        skip_library_check=1,
+        total_episode=12,
+        version_rules=[
+            {"id": "v1", "name": "空白版本", "enabled": True, "settings": {}},
+        ],
+    )
+    view = _subscribe_state.build_subscribe_version_view(parent, parent.version_rules[0])
+    # 非继承字段全部清为空默认态
+    assert view.include is None
+    assert view.exclude is None
+    assert view.quality is None
+    assert view.resolution is None
+    assert view.effect is None
+    assert view.sites == []
+    assert view.filter_groups == []
+    assert view.downloader is None
+    assert view.save_path is None
+    assert view.custom_words is None
+    assert view.media_category is None
+    assert view.search_imdbid == 0
+    assert view.manual_total_episode == 0
+    # 显式继承字段保持父行值
+    assert view.keyword == "父关键词"
+    assert view.start_episode == 2
+    assert view.skip_library_check == 1
+
+
+def test_follow_and_subscribe_fork_strip_private_or_stale_fields_and_normalize_english_type(monkeypatch):
+    """follow() 屏蔽远端私有字段且兼容英文 type；subscribe_fork 丢弃过时 total_episode 并归一化 type。"""
+    from app.api.endpoints import subscribe as subscribe_endpoint
+
+    # 1. follow() 屏蔽 filter_groups / save_path / best_version，且兼容英文 type="tv"
+    share_item = {
+        "share_uid": "uid-1",
+        "name": "远端番剧",
+        "year": "2026",
+        "type": "tv",
+        "tmdbid": 88001,
+        "season": 1,
+        "include": "ADWeb",
+        "filter_groups": ["他人私有组"],
+        "save_path": "/etc/passwd",
+        "best_version": 1,
+        "best_version_full": 1,
+    }
+    fake_oper = Mock()
+    fake_oper.exists.return_value = False
+    fake_oper.exist_history.return_value = False
+    add_calls: list[dict] = []
+
+    def _capture_add(_self, **kwargs):
+        add_calls.append(kwargs)
+        return 501, "成功"
+
+    monkeypatch.setattr(
+        subscribe_module,
+        "SystemConfigOper",
+        lambda: Mock(get=Mock(return_value=["uid-1"])),
+    )
+    monkeypatch.setattr(subscribe_module, "SubscribeOper", lambda: fake_oper)
+    monkeypatch.setattr(
+        subscribe_module.MoviePilotServerHelper,
+        "get_subscribe_shares",
+        Mock(return_value=[share_item]),
+    )
+    monkeypatch.setattr(SubscribeChain, "add", _capture_add)
+
+    SubscribeChain.follow()
+
+    assert len(add_calls) == 1
+    assert add_calls[0]["mtype"] == MediaType.TV
+    assert "filter_groups" not in add_calls[0]
+    assert "save_path" not in add_calls[0]
+    assert "best_version" not in add_calls[0]
+    assert fake_oper.exists.call_args.kwargs["mtype"] == MediaType.TV.value
+
+    # 2. subscribe_fork 丢弃过时 total_episode 并归一化英文 type="tv"
+    captured_fork: list[SubscribeSchema] = []
+
+    async def _fake_create_with_meta(subscribe_in, current_user):
+        _ = current_user
+        captured_fork.append(subscribe_in)
+        return schemas.Response(success=True, message="添加成功", data={"id": 601}), {"created": True}
+
+    fork_report = AsyncMock()
+    monkeypatch.setattr(subscribe_endpoint, "_create_subscribe_with_meta", _fake_create_with_meta)
+    monkeypatch.setattr(subscribe_endpoint.MoviePilotServerHelper, "async_sub_fork", fork_report)
+    admin = SimpleNamespace(name="admin", is_active=True, is_superuser=True)
+    share_model = schemas.SubscribeShare(
+        id=99,
+        name="复用的剧",
+        type="tv",
+        tmdbid=88002,
+        season=1,
+        total_episode=12,
+        include="ADWeb",
+    )
+    res = asyncio.run(subscribe_endpoint.subscribe_fork(share_model, current_user=admin))
+    assert res.success is True
+    assert len(captured_fork) == 1
+    assert captured_fork[0].type == MediaType.TV.value
+    assert "total_episode" not in captured_fork[0].model_fields_set
+    fork_report.assert_awaited_once_with(share_id=99)
+
+
+def test_system_setting_validates_subscribe_autofill_configs(monkeypatch):
+    """POST /system/setting/{key} 对分类规则/默认规则/下载回填拦截非法正则、越权路径与未知字段。"""
+    from fastapi import HTTPException
+    from app.api.endpoints import system as system_endpoint
+    from app.schemas import TransferDirectoryConf
+    from app.schemas.types import SystemConfigKey
+
+    monkeypatch.setattr(
+        "app.helper.directory.DirectoryHelper.get_download_dirs",
+        lambda _self: [
+            TransferDirectoryConf(name="本地", priority=1, storage="local", download_path="/downloads")
+        ],
+    )
+
+    # 1. 合法配置全部放行并保留 {name} 模板
+    valid_rules = system_endpoint._validate_setting_value(
+        SystemConfigKey.SubscribeCategoryRules.value,
+        [
+            {
+                "type": "tv",
+                "categories": ["日番"],
+                "resolution": "4K",
+                "include": "ADWeb",
+                "save_path": "/downloads/anime/{name}",
+            }
+        ],
+    )
+    assert valid_rules[0]["type"] == MediaType.TV.value
+    assert valid_rules[0]["save_path"] == "/downloads/anime/{name}"
+
+    valid_backfill = system_endpoint._validate_setting_value(
+        SystemConfigKey.SubscribeDownloadBackfill.value,
+        ["resolution", "quality", "include", "sites", "resolution"],
+    )
+    assert valid_backfill == ["resolution", "quality", "include", "sites"]
+
+    # 2. 非法正则与 ReDoS 全部 422 拦截
+    for key, bad_val in (
+        (SystemConfigKey.SubscribeCategoryRules.value, [{"type": "电视剧", "include": "[unclosed"}]),
+        (SystemConfigKey.SubscribeCategoryRules.value, [{"type": "电视剧", "quality": "(a+)+"}]),
+        (SystemConfigKey.DefaultTvSubscribeConfig.value, {"exclude": "(a|aa)+$"}),
+        (SystemConfigKey.DefaultMovieSubscribeConfig.value, {"resolution": "[bad"}),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            system_endpoint._validate_setting_value(key, bad_val)
+        assert exc_info.value.status_code == 422
+
+    # 3. 越权 save_path 与未知回填字段全部 422 拦截
+    for key, bad_val in (
+        (SystemConfigKey.SubscribeCategoryRules.value, [{"type": "电视剧", "save_path": "/etc/passwd"}]),
+        (SystemConfigKey.DefaultTvSubscribeConfig.value, {"save_path": "/downloads/../../etc/shadow"}),
+        (SystemConfigKey.SubscribeDownloadBackfill.value, ["resolution", "unknown_field"]),
+        (SystemConfigKey.SubscribeDownloadBackfill.value, "not-a-list"),
+    ):
+        with pytest.raises(HTTPException) as exc_info:
+            system_endpoint._validate_setting_value(key, bad_val)
+        assert exc_info.value.status_code == 422

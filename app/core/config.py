@@ -23,6 +23,40 @@ from app.utils.url import UrlUtils
 from version import APP_VERSION
 
 
+# 禁止通过 HTTP /system/env 或 /system/setting/{key} 读取的核心敏感凭据字段
+SENSITIVE_READ_BLOCKLIST: frozenset[str] = frozenset(
+    {
+        "SECRET_KEY",
+        "RESOURCE_SECRET_KEY",
+        "SUPERUSER_PASSWORD",
+        "DB_POSTGRESQL_PASSWORD",
+    }
+)
+
+# 禁止通过 HTTP /system/env 或 /system/setting/{key} 覆写的安全/基础设施配置字段
+SENSITIVE_WRITE_BLOCKLIST: frozenset[str] = frozenset(
+    {
+        "SECRET_KEY",
+        "RESOURCE_SECRET_KEY",
+        "SUPERUSER",
+        "SUPERUSER_PASSWORD",
+        "DB_TYPE",
+        "DB_POSTGRESQL_HOST",
+        "DB_POSTGRESQL_PORT",
+        "DB_POSTGRESQL_DATABASE",
+        "DB_POSTGRESQL_USERNAME",
+        "DB_POSTGRESQL_PASSWORD",
+        "DOCKER_CLIENT_API",
+        "CONFIG_DIR",
+        "HOST",
+        "PORT",
+        "NGINX_PORT",
+        "FRONTEND_PATH",
+        "ALLOWED_HOSTS",
+    }
+)
+
+
 class SystemConfModel(BaseModel):
     """
     系统关键资源大小配置
@@ -507,6 +541,9 @@ class ConfigModel(BaseModel):
     )
     # 图片代理允许访问的非公网 IP/CIDR，默认不放行任何非公网解析结果
     IMAGE_PROXY_ALLOWED_PRIVATE_RANGES: list = Field(default=[])
+    # 通知测试允许访问的非公网 IP/CIDR（如 NAS/Docker 内网反代、自建中继），默认不放行任何私网；
+    # 同时兼容复用 IMAGE_PROXY_ALLOWED_PRIVATE_RANGES，但始终禁止云元数据与回环等绝对禁区
+    NOTIFICATION_ALLOWED_PRIVATE_RANGES: list = Field(default=[])
     # 允许的图片文件后缀格式
     SECURITY_IMAGE_SUFFIXES: list = Field(
         default=[".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".avif"]
@@ -685,14 +722,14 @@ class Settings(BaseSettings, ConfigModel, LogConfigModel):
         if not isinstance(data, dict):
             return data
 
-        # 处理 API_TOKEN 特殊验证
-        if "API_TOKEN" in data:
-            converted_value, needs_update = cls.validate_api_token(
-                data["API_TOKEN"], data["API_TOKEN"]
-            )
-            if needs_update:
-                cls.update_env_config("API_TOKEN", data["API_TOKEN"], converted_value)
-                data["API_TOKEN"] = converted_value
+        # 处理 API_TOKEN 特殊验证：首次空环境启动时即使未配置也必须自动生成并落盘
+        raw_api_token = data.get("API_TOKEN")
+        converted_value, needs_update = cls.validate_api_token(
+            raw_api_token, raw_api_token
+        )
+        if needs_update:
+            cls.update_env_config("API_TOKEN", raw_api_token, converted_value)
+            data["API_TOKEN"] = converted_value
 
         # 对其他字段进行类型转换
         for field_name, field_info in cls.model_fields.items():
@@ -735,10 +772,12 @@ class Settings(BaseSettings, ConfigModel, LogConfigModel):
             logger.warning(message)
             return False, message
         else:
+            env_path = SystemUtils.get_env_path()
+            env_path.parent.mkdir(parents=True, exist_ok=True)
             # 当值为 None 时，从 env 文件中删除该键，恢复为默认值
             if converted_value is None:
                 unset_key(
-                    dotenv_path=SystemUtils.get_env_path(),
+                    dotenv_path=env_path,
                     key_to_unset=field_name,
                 )
                 logger.info(f"配置项 '{field_name}' 已清空，从 'app.env' 中移除")
@@ -750,7 +789,7 @@ class Settings(BaseSettings, ConfigModel, LogConfigModel):
                 value_to_write = str(converted_value)
 
             set_key(
-                dotenv_path=SystemUtils.get_env_path(),
+                dotenv_path=env_path,
                 key_to_set=field_name,
                 value_to_set=value_to_write,
                 quote_mode="always",
@@ -759,20 +798,23 @@ class Settings(BaseSettings, ConfigModel, LogConfigModel):
                 logger.info(f"配置项 '{field_name}' 已自动修正并写入到 'app.env' 文件")
         return True, message
 
-    def update_setting(self, key: str, value: Any) -> Tuple[Optional[bool], str]:
+    def update_setting(
+        self, key: str, value: Any, *, allow_security_keys: bool = False
+    ) -> Tuple[Optional[bool], str]:
         """
         更新单个配置项
         :param key: 配置项的名称
         :param value: 配置项的新值
+        :param allow_security_keys: 是否允许内部受信任流程（如启动迁移）更新受保护安全配置项
         :return: (是否成功 True 成功/False 失败/None 无需更新, 错误信息)
         """
-        if not hasattr(self, key):
+        if key in SENSITIVE_WRITE_BLOCKLIST and not allow_security_keys:
+            return False, f"安全配置项 '{key}' 禁止通过接口修改"
+        field = Settings.model_fields.get(key)
+        if not field:
             return False, f"配置项 '{key}' 不存在"
 
         try:
-            field = Settings.model_fields.get(key)
-            if not field:
-                return False, f"配置项 '{key}' 不存在"
             original_value = getattr(self, key)
             if key == "API_TOKEN":
                 converted_value, needs_update = self.validate_api_token(
@@ -782,6 +824,10 @@ class Settings(BaseSettings, ConfigModel, LogConfigModel):
                 converted_value, needs_update = self.generic_type_converter(
                     value, original_value, field.annotation, field.default, key
                 )
+            if key == "LOG_MAX_FILE_SIZE" and (
+                not isinstance(converted_value, int) or converted_value < 1
+            ):
+                return False, "配置项 'LOG_MAX_FILE_SIZE' 必须为不小于 1 的整数（MB）"
             # 如果没有抛出异常，则统一使用 converted_value 进行更新
             if needs_update or str(value) != str(converted_value):
                 success, message = self.update_env_config(key, value, converted_value)

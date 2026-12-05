@@ -233,7 +233,7 @@ QbittorrentModule = qbittorrent_package_module.QbittorrentModule
 
 
 def test_login_uses_api_key_header_without_auth_login():
-    """API Key 登录时应使用 Bearer Header 并跳过用户名密码登录。"""
+    """API Key 登录时应透传原生 api_key 并跳过用户名密码登录，防止 403 回退 auth_log_in。"""
     fake_client = MagicMock()
     fake_client.app_version.return_value = "v5.2.0"
 
@@ -243,7 +243,8 @@ def test_login_uses_api_key_header_without_auth_login():
     assert downloader.qbc is fake_client
     fake_client.auth_log_in.assert_not_called()
     fake_client.app_version.assert_called_once_with()
-    assert client_cls.call_args.kwargs["EXTRA_HEADERS"] == {"Authorization": "Bearer secret-token"}
+    assert client_cls.call_args.kwargs["api_key"] == "secret-token"
+    assert "EXTRA_HEADERS" not in client_cls.call_args.kwargs
 
 
 def test_login_enables_incomplete_file_suffix_by_default():
@@ -1040,7 +1041,7 @@ def test_download_magnet_links_skip_temp_tag_and_extract_expected_hash(magnet, e
     )
 
     assert result == ("qb", expected_hash, "Original", "添加下载成功")
-    assert fake_server.add_torrent.call_args.kwargs["tag"] == ["custom-a", "custom-b"]
+    assert fake_server.add_torrent.call_args.kwargs["tag"] == ["custom-a", "custom-b", "moviepilot-tag"]
     fake_server.get_torrent_id_by_tag.assert_not_called()
     fake_server.delete_torrents_tag.assert_not_called()
 

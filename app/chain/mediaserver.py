@@ -1,6 +1,7 @@
 import threading
 from datetime import datetime
 from typing import Callable, Dict, List, Union, Optional, Generator, Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from app.chain import ChainBase
 from app.core.config import global_vars
@@ -12,24 +13,80 @@ from app.utils.security import SecurityUtils
 
 lock = threading.Lock()
 
+_SENSITIVE_QUERY_KEYS = frozenset({
+    "api_key",
+    "apikey",
+    "x-plex-token",
+    "x-emby-token",
+    "accesstoken",
+    "access_token",
+    "token",
+    "ugk",
+})
+
+
+def strip_url_credentials(url: Optional[str]) -> Optional[str]:
+    """
+    剥离 URL 查询参数及哈希路由查询段中的媒体服务器管理员凭据，防止下发到前端或未登录接口。
+    """
+    if not url or not isinstance(url, str):
+        return url
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return url
+
+    clean_query = parts.query
+    if parts.query:
+        filtered = [
+            (k, v)
+            for k, v in parse_qsl(parts.query, keep_blank_values=True)
+            if k.lower() not in _SENSITIVE_QUERY_KEYS
+        ]
+        clean_query = urlencode(filtered, doseq=True)
+
+    clean_fragment = parts.fragment
+    if parts.fragment and "?" in parts.fragment:
+        frag_prefix, frag_query = parts.fragment.split("?", 1)
+        filtered_frag = [
+            (k, v)
+            for k, v in parse_qsl(frag_query, keep_blank_values=True)
+            if k.lower() not in _SENSITIVE_QUERY_KEYS
+        ]
+        rebuilt_frag_query = urlencode(filtered_frag, doseq=True)
+        clean_fragment = f"{frag_prefix}?{rebuilt_frag_query}" if rebuilt_frag_query else frag_prefix
+
+    if clean_query == parts.query and clean_fragment == parts.fragment:
+        return url
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, clean_query, clean_fragment))
+
 
 class MediaServerChain(ChainBase):
     """
     媒体服务器处理链
     """
 
-    @staticmethod
-    def _sign_image_url(url: Optional[str]) -> Optional[str]:
+    _SENSITIVE_QUERY_KEYS = _SENSITIVE_QUERY_KEYS
+
+    @classmethod
+    def _strip_url_credentials(cls, url: Optional[str]) -> Optional[str]:
+        return strip_url_credentials(url)
+
+    @classmethod
+    def _sign_image_url(cls, url: Optional[str]) -> Optional[str]:
         """
-        为返回前端的媒体服务器图片 URL 添加代理签名。
+        剥离静态管理员凭据后，为返回前端的媒体服务器图片 URL 添加代理签名。
         """
-        return SecurityUtils.sign_url(url) if url else url
+        if not url:
+            return url
+        sanitized = cls._strip_url_credentials(url)
+        return SecurityUtils.sign_url(sanitized) if sanitized else sanitized
 
     def _sign_library_images(
         self, libraries: Optional[List[MediaServerLibrary]]
     ) -> Optional[List[MediaServerLibrary]]:
         """
-        给媒体库列表中的封面和封面组添加代理签名，并保留提供方失败状态。
+        给媒体库列表中的封面和封面组添加代理签名，剥离跳转链接中的管理凭据，并保留提供方失败状态。
         """
         if libraries is None:
             return None
@@ -42,19 +99,23 @@ class MediaServerChain(ChainBase):
                     for image in library.image_list
                     if image
                 ]
+            if library.link:
+                library.link = self._strip_url_credentials(library.link)
         return libraries
 
     def _sign_play_item_images(
         self, items: Optional[List[MediaServerPlayItem]]
     ) -> Optional[List[MediaServerPlayItem]]:
         """
-        给媒体服务器播放条目中的图片 URL 添加代理签名，并保留提供方失败状态。
+        给媒体服务器播放条目中的图片 URL 添加代理签名，剥离播放链接中的管理凭据，并保留提供方失败状态。
         """
         if items is None:
             return None
         for item in items:
             if item.image:
                 item.image = self._sign_image_url(item.image)
+            if item.link:
+                item.link = self._strip_url_credentials(item.link)
         return items
 
     def librarys(self, server: str, username: Optional[str] = None,
@@ -210,9 +271,10 @@ class MediaServerChain(ChainBase):
 
     def get_play_url(self, server: str, item_id: Union[str, int]) -> Optional[str]:
         """
-        获取播放地址
+        获取播放地址，返回前剥离任何静态管理凭据参数。
         """
-        return self.run_module("mediaserver_play_url", server=server, item_id=item_id)
+        play_url = self.run_module("mediaserver_play_url", server=server, item_id=item_id)
+        return self._strip_url_credentials(play_url) if play_url else play_url
 
     def get_season_episode_ids(self, server: str, item_id: Union[str, int],
                                season: int) -> Dict[int, str]:
@@ -240,6 +302,18 @@ class MediaServerChain(ChainBase):
         """
         return self.run_module(
             "mediaserver_image_cookies", server=server, image_url=image_url
+        )
+
+    def get_image_headers(
+        self, image_url: str, server: Optional[str] = None
+    ) -> Optional[dict]:
+        """
+        获取媒体服务器同源图片的服务端鉴权请求头（发往前端的 URL 始终保持零凭据）
+        """
+        if not image_url:
+            return None
+        return self.run_module(
+            "mediaserver_image_headers", server=server, image_url=image_url
         )
 
     def sync(
@@ -432,10 +506,20 @@ class MediaServerChain(ChainBase):
                             # 类型
                             item_type = "电视剧" if item.item_type in ["Series", "show"] else "电影"
                             if item_type == "电视剧":
-                                # 查询剧集信息
-                                espisodes_info = self.episodes(server_name, item.item_id) or []
-                                for episode in espisodes_info:
-                                    seasoninfo[episode.season] = episode.episodes
+                                # 查询剧集信息，返回 None 表示本次查询失败，须保留已有分季并跳过本轮清旧
+                                episodes_info = self.episodes(server_name, item.item_id)
+                                if episodes_info is None:
+                                    server_sync_complete = False
+                                    existing_item = dboper.get_by_server_itemid(server_name, str(item.item_id))
+                                    if existing_item and isinstance(existing_item.seasoninfo, dict):
+                                        seasoninfo = dict(existing_item.seasoninfo)
+                                    logger.warning(
+                                        f"同步 {server_name} 剧集 {item.title}({item.item_id}) 分季信息失败，"
+                                        f"已保留现有分季缓存并跳过本轮陈旧数据清理"
+                                    )
+                                else:
+                                    for episode in episodes_info:
+                                        seasoninfo[episode.season] = episode.episodes
                             # 插入数据，按配置中的媒体服务器名称统一写入，确保与陈旧清理口径一致
                             item_dict = item.model_dump()
                             item_dict["server"] = server_name

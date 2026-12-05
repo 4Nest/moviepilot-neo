@@ -274,6 +274,7 @@ def test_sub_share_whitelist_strips_private_and_runtime_fields(monkeypatch, asyn
         "tvdbid",
         "username",
         "sites",
+        "filter_groups",
         "downloader",
         "save_path",
         "note",

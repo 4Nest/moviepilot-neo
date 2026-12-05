@@ -297,12 +297,12 @@ def test_transhandler_same_share_smb_overwrite_backups_then_renames_then_cleans(
     assert new_item is not None
     assert new_item.path == "/library/Movie.2026.mkv"
     assert len(events) == 3
-    assert events[0].startswith("rename:/library/Movie.2026.mkv->.Movie.2026.mkv.mp_overwrite_")
+    assert events[0].startswith("rename:/library/Movie.2026.mkv->.mp_bak_")
     assert events[1] == "move:/downloads/source.mkv->/library/Movie.2026.mkv"
-    assert events[2].startswith("delete:/library/.Movie.2026.mkv.mp_overwrite_")
+    assert events[2].startswith("delete:/library/.mp_bak_")
     assert list(files.keys()) == ["/library/Movie.2026.mkv"]
 
-    # 模拟移动失败：应保留源文件与旧目标备份，不能提前删除旧目标
+    # 模拟移动失败：应保留源文件并将旧目标备份回滚恢复为原文件名
     events.clear()
     files.clear()
     files["/downloads/source2.mkv"] = schemas.FileItem(
@@ -329,5 +329,5 @@ def test_transhandler_same_share_smb_overwrite_backups_then_renames_then_cleans(
     assert new_item is None
     assert "失败" in err
     assert "/downloads/source2.mkv" in files
-    assert any(path.startswith("/library/.Movie2.2026.mkv.mp_overwrite_") for path in files)
+    assert "/library/Movie2.2026.mkv" in files
     assert not any(ev.startswith("delete:") for ev in events)

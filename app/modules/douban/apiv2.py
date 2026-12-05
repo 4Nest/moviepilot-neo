@@ -12,6 +12,8 @@ import requests
 
 from app.core.cache import cached
 from app.core.config import settings
+from app.log import logger
+from app.schemas import APIRateLimitException
 from app.utils.http import RequestUtils, AsyncRequestUtils
 from app.utils.singleton import WeakSingleton
 
@@ -143,7 +145,7 @@ class DoubanApi(metaclass=WeakSingleton):
     }
 
     _user_agents = [
-        "api-client/1 com.douban.frodo/7.22.0.beta9(231) Android/23 product/Mate 40 vendor/HUAWEI model/Mate 40 brand/HUAWEI  rom/android  network/wifi  platform/AndroidPad"
+        "api-client/1 com.douban.frodo/7.22.0.beta9(231) Android/23 product/Mate 40 vendor/HUAWEI model/Mate 40 brand/HUAWEI  rom/android  network/wifi  platform/AndroidPad",
         "api-client/1 com.douban.frodo/7.18.0(230) Android/22 product/MI 9 vendor/Xiaomi model/MI 9 brand/Android  rom/miui6  network/wifi  platform/mobile nd/1",
         "api-client/1 com.douban.frodo/7.1.0(205) Android/29 product/perseus vendor/Xiaomi model/Mi MIX 3  rom/miui6  network/wifi  platform/mobile nd/1",
         "api-client/1 com.douban.frodo/7.3.0(207) Android/22 product/MI 9 vendor/Xiaomi model/MI 9 brand/Android  rom/miui6  network/wifi platform/mobile nd/1"]
@@ -171,28 +173,41 @@ class DoubanApi(metaclass=WeakSingleton):
             ).digest()
         ).decode()
 
+    @staticmethod
+    def _current_ts(ts: Optional[str] = None) -> str:
+        """动态生成当天时间戳，避免导入期静态默认参数跨天冻死。"""
+        return ts or datetime.strftime(datetime.now(), '%Y%m%d')
+
     def __invoke_recommend(self, url: str, **kwargs) -> dict:
         """
         推荐/发现类API
         """
+        if "_ts" in kwargs and not kwargs["_ts"]:
+            kwargs["_ts"] = self._current_ts()
         return self.__invoke(url, **kwargs)
 
     async def __async_invoke_recommend(self, url: str, **kwargs) -> dict:
         """
         推荐/发现类API（异步版本）
         """
+        if "_ts" in kwargs and not kwargs["_ts"]:
+            kwargs["_ts"] = self._current_ts()
         return await self.__async_invoke(url, **kwargs)
 
     def __invoke_search(self, url: str, **kwargs) -> dict:
         """
         搜索类API
         """
+        if "_ts" in kwargs and not kwargs["_ts"]:
+            kwargs["_ts"] = self._current_ts()
         return self.__invoke(url, **kwargs)
 
     async def __async_invoke_search(self, url: str, **kwargs) -> dict:
         """
         搜索类API（异步版本）
         """
+        if "_ts" in kwargs and not kwargs["_ts"]:
+            kwargs["_ts"] = self._current_ts()
         return await self.__async_invoke(url, **kwargs)
 
     def _prepare_get_request(self, url: str, **kwargs) -> tuple[str, dict]:
@@ -205,10 +220,7 @@ class DoubanApi(metaclass=WeakSingleton):
         if kwargs:
             params.update(kwargs)
 
-        ts = params.pop(
-            '_ts',
-            datetime.strftime(datetime.now(), '%Y%m%d')
-        )
+        ts = self._current_ts(params.pop('_ts', None))
         params.update({
             'os_rom': 'android',
             'apiKey': self._api_key,
@@ -218,11 +230,49 @@ class DoubanApi(metaclass=WeakSingleton):
         return req_url, params
 
     @staticmethod
-    def _handle_response(resp: Union[requests.Response, httpx.Response]) -> dict:
+    def _is_rate_limit_payload(data: object) -> bool:
+        """判断豆瓣响应 JSON 是否属于速率限制错误。"""
+        if not isinstance(data, dict):
+            return False
+        msg = str(data.get("msg") or "")
+        if "rate_limit" in msg:
+            return True
+        return any(
+            isinstance(val, str) and "rate_limit" in val
+            for val in data.values()
+        )
+
+    @classmethod
+    def _handle_response(
+        cls, resp: Optional[Union[requests.Response, httpx.Response]]
+    ) -> Optional[Union[dict, list]]:
         """
-        处理HTTP响应
+        处理HTTP响应：拦截非2xx状态码、无效JSON、限流及错误JSON，避免毒化长期缓存。
         """
-        return resp.json() if resp is not None else None
+        if resp is None:
+            return None
+        status_code = getattr(resp, "status_code", None)
+        if status_code == 429:
+            msg = "触发豆瓣API速率限制（HTTP 429）"
+            logger.warn(msg)
+            raise APIRateLimitException(msg)
+        if status_code is not None and not 200 <= int(status_code) < 300:
+            logger.warn(f"豆瓣API请求返回异常状态码：{status_code}")
+            return None
+        try:
+            data = resp.json()
+        except (ValueError, UnicodeDecodeError) as err:
+            logger.warn(f"豆瓣API响应JSON解析失败：{err}")
+            return None
+        if cls._is_rate_limit_payload(data):
+            msg = f"触发豆瓣API速率限制，错误信息：{data} ..."
+            logger.warn(msg)
+            raise APIRateLimitException(msg)
+        if isinstance(data, dict) and data.get("code") is not None and data.get("msg"):
+            # 豆瓣错误响应（如不存在/参数非法/无权限）不写入缓存
+            logger.debug(f"豆瓣API返回错误响应，跳过缓存：{data}")
+            return None
+        return data
 
     @cached(maxsize=settings.CONF.douban, ttl=settings.CONF.meta, skip_none=True, shared_key="get")
     def __invoke(self, url: str, **kwargs) -> dict:
@@ -293,21 +343,21 @@ class DoubanApi(metaclass=WeakSingleton):
         return self._handle_response(resp)
 
     def imdbid(self, imdbid: str,
-               ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+               ts: Optional[str] = None):
         """
         IMDBID搜索
         """
-        return self.__post(self._urls["imdbid"] % imdbid, _ts=ts)
+        return self.__post(self._urls["imdbid"] % imdbid, _ts=self._current_ts(ts))
 
     async def async_imdbid(self, imdbid: str,
-                           ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                           ts: Optional[str] = None):
         """
         IMDBID搜索（异步版本）
         """
-        return await self.__async_post(self._urls["imdbid"] % imdbid, _ts=ts)
+        return await self.__async_post(self._urls["imdbid"] % imdbid, _ts=self._current_ts(ts))
 
     def search(self, keyword: str, start: Optional[int] = 0, count: Optional[int] = 20,
-               ts=datetime.strftime(datetime.now(), '%Y%m%d')) -> dict:
+               ts: Optional[str] = None) -> dict:
         """
         关键字搜索
         """
@@ -315,7 +365,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                     start=start, count=count, _ts=ts)
 
     async def async_search(self, keyword: str, start: Optional[int] = 0, count: Optional[int] = 20,
-                           ts=datetime.strftime(datetime.now(), '%Y%m%d')) -> dict:
+                           ts: Optional[str] = None) -> dict:
         """
         关键字搜索（异步版本）
         """
@@ -323,7 +373,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                                 start=start, count=count, _ts=ts)
 
     def movie_search(self, keyword: str, start: Optional[int] = 0, count: Optional[int] = 20,
-                     ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                     ts: Optional[str] = None):
         """
         电影搜索
         """
@@ -331,7 +381,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                     start=start, count=count, _ts=ts)
 
     async def async_movie_search(self, keyword: str, start: Optional[int] = 0, count: Optional[int] = 20,
-                                 ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                                 ts: Optional[str] = None):
         """
         电影搜索（异步版本）
         """
@@ -339,7 +389,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                                 start=start, count=count, _ts=ts)
 
     def tv_search(self, keyword: str, start: Optional[int] = 0, count: Optional[int] = 20,
-                  ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                  ts: Optional[str] = None):
         """
         电视搜索
         """
@@ -347,7 +397,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                     start=start, count=count, _ts=ts)
 
     async def async_tv_search(self, keyword: str, start: Optional[int] = 0, count: Optional[int] = 20,
-                              ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                              ts: Optional[str] = None):
         """
         电视搜索（异步版本）
         """
@@ -355,7 +405,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                                 start=start, count=count, _ts=ts)
 
     def book_search(self, keyword: str, start: Optional[int] = 0, count: Optional[int] = 20,
-                    ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                    ts: Optional[str] = None):
         """
         书籍搜索
         """
@@ -363,7 +413,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                     start=start, count=count, _ts=ts)
 
     async def async_book_search(self, keyword: str, start: Optional[int] = 0, count: Optional[int] = 20,
-                                ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                                ts: Optional[str] = None):
         """
         书籍搜索（异步版本）
         """
@@ -371,7 +421,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                                 start=start, count=count, _ts=ts)
 
     def group_search(self, keyword: str, start: Optional[int] = 0, count: Optional[int] = 20,
-                     ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                     ts: Optional[str] = None):
         """
         小组搜索
         """
@@ -379,7 +429,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                     start=start, count=count, _ts=ts)
 
     async def async_group_search(self, keyword: str, start: Optional[int] = 0, count: Optional[int] = 20,
-                                 ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                                 ts: Optional[str] = None):
         """
         小组搜索（异步版本）
         """
@@ -387,7 +437,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                                 start=start, count=count, _ts=ts)
 
     def person_search(self, keyword: str, start: Optional[int] = 0, count: Optional[int] = 20,
-                      ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                      ts: Optional[str] = None):
         """
         人物搜索
         """
@@ -395,7 +445,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                     start=start, count=count, _ts=ts)
 
     async def async_person_search(self, keyword: str, start: Optional[int] = 0, count: Optional[int] = 20,
-                                  ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                                  ts: Optional[str] = None):
         """
         人物搜索（异步版本）
         """
@@ -403,7 +453,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                                 start=start, count=count, _ts=ts)
 
     def movie_showing(self, start: Optional[int] = 0, count: Optional[int] = 20,
-                      ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                      ts: Optional[str] = None):
         """
         正在热映
         """
@@ -411,7 +461,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                        start=start, count=count, _ts=ts)
 
     async def async_movie_showing(self, start: Optional[int] = 0, count: Optional[int] = 20,
-                                  ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                                  ts: Optional[str] = None):
         """
         正在热映（异步版本）
         """
@@ -419,7 +469,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                                    start=start, count=count, _ts=ts)
 
     def movie_soon(self, start: Optional[int] = 0, count: Optional[int] = 20,
-                   ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                   ts: Optional[str] = None):
         """
         即将上映
         """
@@ -427,7 +477,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                        start=start, count=count, _ts=ts)
 
     async def async_movie_soon(self, start: Optional[int] = 0, count: Optional[int] = 20,
-                               ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                               ts: Optional[str] = None):
         """
         即将上映（异步版本）
         """
@@ -435,7 +485,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                                    start=start, count=count, _ts=ts)
 
     def movie_hot_gaia(self, start: Optional[int] = 0, count: Optional[int] = 20,
-                       ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                       ts: Optional[str] = None):
         """
         热门电影
         """
@@ -443,7 +493,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                        start=start, count=count, _ts=ts)
 
     async def async_movie_hot_gaia(self, start: Optional[int] = 0, count: Optional[int] = 20,
-                                   ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                                   ts: Optional[str] = None):
         """
         热门电影（异步版本）
         """
@@ -451,7 +501,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                                    start=start, count=count, _ts=ts)
 
     def tv_hot(self, start: Optional[int] = 0, count: Optional[int] = 20,
-               ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+               ts: Optional[str] = None):
         """
         热门剧集
         """
@@ -459,7 +509,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                        start=start, count=count, _ts=ts)
 
     async def async_tv_hot(self, start: Optional[int] = 0, count: Optional[int] = 20,
-                           ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                           ts: Optional[str] = None):
         """
         热门剧集（异步版本）
         """
@@ -467,7 +517,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                                    start=start, count=count, _ts=ts)
 
     def tv_animation(self, start: Optional[int] = 0, count: Optional[int] = 20,
-                     ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                     ts: Optional[str] = None):
         """
         动画
         """
@@ -475,7 +525,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                        start=start, count=count, _ts=ts)
 
     async def async_tv_animation(self, start: Optional[int] = 0, count: Optional[int] = 20,
-                                 ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                                 ts: Optional[str] = None):
         """
         动画（异步版本）
         """
@@ -483,7 +533,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                                    start=start, count=count, _ts=ts)
 
     def tv_variety_show(self, start: Optional[int] = 0, count: Optional[int] = 20,
-                        ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                        ts: Optional[str] = None):
         """
         综艺
         """
@@ -491,7 +541,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                        start=start, count=count, _ts=ts)
 
     async def async_tv_variety_show(self, start: Optional[int] = 0, count: Optional[int] = 20,
-                                    ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                                    ts: Optional[str] = None):
         """
         综艺（异步版本）
         """
@@ -499,7 +549,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                                    start=start, count=count, _ts=ts)
 
     def tv_rank_list(self, start: Optional[int] = 0, count: Optional[int] = 20,
-                     ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                     ts: Optional[str] = None):
         """
         电视剧排行榜
         """
@@ -507,7 +557,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                        start=start, count=count, _ts=ts)
 
     async def async_tv_rank_list(self, start: Optional[int] = 0, count: Optional[int] = 20,
-                                 ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                                 ts: Optional[str] = None):
         """
         电视剧排行榜（异步版本）
         """
@@ -515,7 +565,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                                    start=start, count=count, _ts=ts)
 
     def show_hot(self, start: Optional[int] = 0, count: Optional[int] = 20,
-                 ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                 ts: Optional[str] = None):
         """
         综艺热门
         """
@@ -523,7 +573,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                        start=start, count=count, _ts=ts)
 
     async def async_show_hot(self, start: Optional[int] = 0, count: Optional[int] = 20,
-                             ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                             ts: Optional[str] = None):
         """
         综艺热门（异步版本）
         """
@@ -591,7 +641,7 @@ class DoubanApi(metaclass=WeakSingleton):
         return await self.__async_invoke_search(self._urls["book_detail"] + subject_id)
 
     def movie_top250(self, start: Optional[int] = 0, count: Optional[int] = 20,
-                     ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                     ts: Optional[str] = None):
         """
         电影TOP250
         """
@@ -599,7 +649,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                        start=start, count=count, _ts=ts)
 
     async def async_movie_top250(self, start: Optional[int] = 0, count: Optional[int] = 20,
-                                 ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                                 ts: Optional[str] = None):
         """
         电影TOP250（异步版本）
         """
@@ -607,7 +657,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                                    start=start, count=count, _ts=ts)
 
     def movie_recommend(self, tags='', sort='R', start: Optional[int] = 0, count: Optional[int] = 20,
-                        ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                        ts: Optional[str] = None):
         """
         电影探索
         """
@@ -615,7 +665,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                        start=start, count=count, _ts=ts)
 
     async def async_movie_recommend(self, tags='', sort='R', start: Optional[int] = 0, count: Optional[int] = 20,
-                                    ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                                    ts: Optional[str] = None):
         """
         电影探索（异步版本）
         """
@@ -623,7 +673,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                                    start=start, count=count, _ts=ts)
 
     def tv_recommend(self, tags='', sort='R', start: Optional[int] = 0, count: Optional[int] = 20,
-                     ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                     ts: Optional[str] = None):
         """
         电视剧探索
         """
@@ -631,7 +681,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                        start=start, count=count, _ts=ts)
 
     async def async_tv_recommend(self, tags='', sort='R', start: Optional[int] = 0, count: Optional[int] = 20,
-                                 ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                                 ts: Optional[str] = None):
         """
         电视剧探索（异步版本）
         """
@@ -639,7 +689,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                                    start=start, count=count, _ts=ts)
 
     def tv_chinese_best_weekly(self, start: Optional[int] = 0, count: Optional[int] = 20,
-                               ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                               ts: Optional[str] = None):
         """
         华语口碑周榜
         """
@@ -647,7 +697,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                        start=start, count=count, _ts=ts)
 
     async def async_tv_chinese_best_weekly(self, start: Optional[int] = 0, count: Optional[int] = 20,
-                                           ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                                           ts: Optional[str] = None):
         """
         华语口碑周榜（异步版本）
         """
@@ -655,7 +705,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                                    start=start, count=count, _ts=ts)
 
     def tv_global_best_weekly(self, start: Optional[int] = 0, count: Optional[int] = 20,
-                              ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                              ts: Optional[str] = None):
         """
         全球口碑周榜
         """
@@ -663,7 +713,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                        start=start, count=count, _ts=ts)
 
     async def async_tv_global_best_weekly(self, start: Optional[int] = 0, count: Optional[int] = 20,
-                                          ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                                          ts: Optional[str] = None):
         """
         全球口碑周榜（异步版本）
         """
@@ -685,7 +735,7 @@ class DoubanApi(metaclass=WeakSingleton):
         return await self.__async_invoke_search(self._urls["doulist"] + subject_id)
 
     def doulist_items(self, subject_id: str, start: Optional[int] = 0, count: Optional[int] = 20,
-                      ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                      ts: Optional[str] = None):
         """
         豆列列表
         :param subject_id: 豆列id
@@ -697,7 +747,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                     start=start, count=count, _ts=ts)
 
     async def async_doulist_items(self, subject_id: str, start: Optional[int] = 0, count: Optional[int] = 20,
-                                  ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                                  ts: Optional[str] = None):
         """
         豆列列表（异步版本）
         :param subject_id: 豆列id
@@ -709,7 +759,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                                 start=start, count=count, _ts=ts)
 
     def movie_recommendations(self, subject_id: str, start: Optional[int] = 0, count: Optional[int] = 20,
-                              ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                              ts: Optional[str] = None):
         """
         电影推荐
         :param subject_id: 电影id
@@ -721,7 +771,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                        start=start, count=count, _ts=ts)
 
     async def async_movie_recommendations(self, subject_id: str, start: Optional[int] = 0, count: Optional[int] = 20,
-                                          ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                                          ts: Optional[str] = None):
         """
         电影推荐（异步版本）
         :param subject_id: 电影id
@@ -733,7 +783,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                                    start=start, count=count, _ts=ts)
 
     def tv_recommendations(self, subject_id: str, start: Optional[int] = 0, count: Optional[int] = 20,
-                           ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                           ts: Optional[str] = None):
         """
         电视剧推荐
         :param subject_id: 电视剧id
@@ -745,7 +795,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                        start=start, count=count, _ts=ts)
 
     async def async_tv_recommendations(self, subject_id: str, start: Optional[int] = 0, count: Optional[int] = 20,
-                                       ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                                       ts: Optional[str] = None):
         """
         电视剧推荐（异步版本）
         :param subject_id: 电视剧id
@@ -757,7 +807,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                                    start=start, count=count, _ts=ts)
 
     def movie_photos(self, subject_id: str, start: Optional[int] = 0, count: Optional[int] = 20,
-                     ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                     ts: Optional[str] = None):
         """
         电影剧照
         :param subject_id: 电影id
@@ -769,7 +819,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                     start=start, count=count, _ts=ts)
 
     async def async_movie_photos(self, subject_id: str, start: Optional[int] = 0, count: Optional[int] = 20,
-                                 ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                                 ts: Optional[str] = None):
         """
         电影剧照（异步版本）
         :param subject_id: 电影id
@@ -781,7 +831,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                                 start=start, count=count, _ts=ts)
 
     def tv_photos(self, subject_id: str, start: Optional[int] = 0, count: Optional[int] = 20,
-                  ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                  ts: Optional[str] = None):
         """
         电视剧剧照
         :param subject_id: 电视剧id
@@ -793,7 +843,7 @@ class DoubanApi(metaclass=WeakSingleton):
                                     start=start, count=count, _ts=ts)
 
     async def async_tv_photos(self, subject_id: str, start: Optional[int] = 0, count: Optional[int] = 20,
-                              ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                              ts: Optional[str] = None):
         """
         电视剧剧照（异步版本）
         :param subject_id: 电视剧id
@@ -823,7 +873,7 @@ class DoubanApi(metaclass=WeakSingleton):
     def person_work(self, subject_id: int, start: Optional[int] = 0, count: Optional[int] = 20,
                     sort_by: Optional[str] = "time",
                     collection_title: Optional[str] = "影视",
-                    ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                    ts: Optional[str] = None):
         """
         用户作品集
         :param subject_id: work_collection id
@@ -841,7 +891,7 @@ class DoubanApi(metaclass=WeakSingleton):
     async def async_person_work(self, subject_id: int, start: Optional[int] = 0, count: Optional[int] = 20,
                                 sort_by: Optional[str] = "time",
                                 collection_title: Optional[str] = "影视",
-                                ts=datetime.strftime(datetime.now(), '%Y%m%d')):
+                                ts: Optional[str] = None):
         """
         用户作品集（异步版本）
         :param subject_id: work_collection id

@@ -849,24 +849,37 @@ class MediaChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             return None
         if not str(year).isdigit():
             year = None
-        # 结果赋值
-        if title == org_meta.name and year == org_meta.year:
-            logger.info(f"辅助识别与原始识别结果一致，无需重新识别媒体信息")
+        # 差异比较包含标题、年份、季号和集号，基于副本重识并在成功后回写，避免失败时原地污染 org_meta
+        if (
+                title == org_meta.name
+                and year == org_meta.year
+                and season_number == org_meta.begin_season
+                and episode_number == org_meta.begin_episode
+        ):
+            logger.info("辅助识别与原始识别结果一致，无需重新识别媒体信息")
             return None
-        logger.info(f"辅助识别结果与原始识别结果不一致，重新匹配媒体信息 ...")
-        org_meta.name = title
-        org_meta.year = year
-        org_meta.begin_season = season_number
-        org_meta.begin_episode = episode_number
-        if org_meta.begin_season is not None or org_meta.begin_episode is not None:
-            org_meta.type = MediaType.TV
+        logger.info("辅助识别结果与原始识别结果不一致，重新匹配媒体信息 ...")
+        candidate_meta = deepcopy(org_meta)
+        candidate_meta.name = title
+        candidate_meta.year = year
+        candidate_meta.begin_season = season_number
+        candidate_meta.begin_episode = episode_number
+        if candidate_meta.begin_season is not None or candidate_meta.begin_episode is not None:
+            candidate_meta.type = MediaType.TV
         # 重新识别
-        return self.recognize_media(
-            meta=org_meta,
+        mediainfo = self.recognize_media(
+            meta=candidate_meta,
             source=source,
             share_meta=share_meta,
             episode_group=episode_group,
         )
+        if mediainfo:
+            org_meta.name = title
+            org_meta.year = year
+            org_meta.begin_season = season_number
+            org_meta.begin_episode = episode_number
+            org_meta.type = candidate_meta.type
+        return mediainfo
 
     def recognize_by_path(
             self,
@@ -921,9 +934,9 @@ class MediaChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         # 合并信息
         if mtype:
             meta.type = mtype
-        if season_num:
+        if season_num is not None:
             meta.begin_season = season_num
-        if episode_num:
+        if episode_num is not None:
             meta.begin_episode = episode_num
         if year:
             meta.year = year
@@ -1229,9 +1242,9 @@ class MediaChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             # 年份
             year = self._extract_year_from_tmdb(tmdbinfo, season)
             # IMDBID
-            imdbid = tmdbinfo.get("external_ids", {}).get("imdb_id")
+            imdbid = (tmdbinfo.get("external_ids") or {}).get("imdb_id")
             return self.match_doubaninfo(
-                name=name, year=year, mtype=mtype, imdbid=imdbid
+                name=name, year=year, mtype=mtype, imdbid=imdbid, season=season
             )
         return None
 
@@ -1490,14 +1503,18 @@ class MediaChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                         and season_number is not None
                         and image_name.lower().startswith("season")
                 ):
-                    # 检查是否只下载当前刮削季的图片
-                    image_season_str = (
-                        "00" if "specials" in image_name.lower() else image_name[6:8]
-                    )
+                    # 检查是否只下载当前刮削季的图片，支持大季号与年份季（如 season2024-poster.jpg）
+                    image_season: Optional[int] = None
+                    if "specials" in image_name.lower():
+                        image_season = 0
+                    else:
+                        season_match = re.match(
+                            r"^season(\d+)-", image_name, re.IGNORECASE
+                        )
+                        if season_match:
+                            image_season = int(season_match.group(1))
 
-                    if image_season_str is not None and image_season_str != str(
-                            season_number
-                    ).rjust(2, "0"):
+                    if image_season is not None and image_season != int(season_number):
                         logger.info(
                             f"当前刮削季为：{season_number}，跳过非本季图片：{image_name}"
                         )
@@ -1743,14 +1760,28 @@ class MediaChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             logger.warn(f"{filepath.name} 无法识别文件集数！")
             return
 
-        file_mediainfo = self.recognize_media(
-            meta=file_meta,
-            tmdbid=mediainfo.tmdb_id,
-            episode_group=mediainfo.episode_group,
-        )
+        media_source, media_id = resolve_media_identity(media=mediainfo)
+        recognize_kwargs = {
+            "meta": file_meta,
+            "mtype": mediainfo.type or MediaType.TV,
+            "episode_group": mediainfo.episode_group,
+        }
+        if media_source and media_source != "themoviedb" and media_id:
+            recognize_kwargs["source"] = media_source
+            recognize_kwargs["mediaid"] = media_id
+        elif mediainfo.tmdb_id:
+            recognize_kwargs["tmdbid"] = mediainfo.tmdb_id
+        elif media_source and media_id:
+            recognize_kwargs["source"] = media_source
+            recognize_kwargs["mediaid"] = media_id
+        file_mediainfo = self.recognize_media(**recognize_kwargs)
         if not file_mediainfo:
             logger.warn(f"{filepath.name} 无法识别文件媒体信息！")
             return
+        if getattr(mediainfo, "scrape_source", None) and not getattr(
+                file_mediainfo, "scrape_source", None
+        ):
+            file_mediainfo.scrape_source = mediainfo.scrape_source
 
         # 处理 NFO
         self._scrape_nfo_generic(
@@ -2040,24 +2071,37 @@ class MediaChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             return None
         if not str(year).isdigit():
             year = None
-        # 结果赋值
-        if title == org_meta.name and year == org_meta.year:
-            logger.info(f"辅助识别与原始识别结果一致，无需重新识别媒体信息")
+        # 差异比较包含标题、年份、季号和集号，基于副本重识并在成功后回写，避免失败时原地污染 org_meta
+        if (
+                title == org_meta.name
+                and year == org_meta.year
+                and season_number == org_meta.begin_season
+                and episode_number == org_meta.begin_episode
+        ):
+            logger.info("辅助识别与原始识别结果一致，无需重新识别媒体信息")
             return None
-        logger.info(f"辅助识别结果与原始识别结果不一致，重新匹配媒体信息 ...")
-        org_meta.name = title
-        org_meta.year = year
-        org_meta.begin_season = season_number
-        org_meta.begin_episode = episode_number
-        if org_meta.begin_season is not None or org_meta.begin_episode is not None:
-            org_meta.type = MediaType.TV
+        logger.info("辅助识别结果与原始识别结果不一致，重新匹配媒体信息 ...")
+        candidate_meta = deepcopy(org_meta)
+        candidate_meta.name = title
+        candidate_meta.year = year
+        candidate_meta.begin_season = season_number
+        candidate_meta.begin_episode = episode_number
+        if candidate_meta.begin_season is not None or candidate_meta.begin_episode is not None:
+            candidate_meta.type = MediaType.TV
         # 重新识别
-        return await self.async_recognize_media(
-            meta=org_meta,
+        mediainfo = await self.async_recognize_media(
+            meta=candidate_meta,
             source=source,
             share_meta=share_meta,
             episode_group=episode_group,
         )
+        if mediainfo:
+            org_meta.name = title
+            org_meta.year = year
+            org_meta.begin_season = season_number
+            org_meta.begin_episode = episode_number
+            org_meta.type = candidate_meta.type
+        return mediainfo
 
     async def async_recognize_by_path(
             self,
@@ -2112,9 +2156,9 @@ class MediaChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         # 合并信息
         if mtype:
             meta.type = mtype
-        if season_num:
+        if season_num is not None:
             meta.begin_season = season_num
-        if episode_num:
+        if episode_num is not None:
             meta.begin_episode = episode_num
         if year:
             meta.year = year
@@ -2149,16 +2193,23 @@ class MediaChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         """
         year = None
         if tmdbinfo.get("release_date"):
-            year = tmdbinfo["release_date"][:4]
+            year = str(tmdbinfo["release_date"])[:4]
         elif tmdbinfo.get("seasons") and season is not None:
             for seainfo in tmdbinfo["seasons"]:
+                if not isinstance(seainfo, dict):
+                    continue
                 season_number = seainfo.get("season_number")
                 if season_number is None:
                     continue
                 air_date = seainfo.get("air_date")
                 if air_date and season_number == season:
-                    year = air_date[:4]
+                    year = str(air_date)[:4]
                     break
+        if not year and (
+                season is None
+                or (season == 1 and not tmdbinfo.get("seasons"))
+        ) and tmdbinfo.get("first_air_date"):
+            year = str(tmdbinfo["first_air_date"])[:4]
         return year
 
     def _match_tmdb_with_names(
@@ -2297,9 +2348,9 @@ class MediaChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             # 年份
             year = self._extract_year_from_tmdb(tmdbinfo, season)
             # IMDBID
-            imdbid = tmdbinfo.get("external_ids", {}).get("imdb_id")
+            imdbid = (tmdbinfo.get("external_ids") or {}).get("imdb_id")
             return await self.async_match_doubaninfo(
-                name=name, year=year, mtype=mtype, imdbid=imdbid
+                name=name, year=year, mtype=mtype, imdbid=imdbid, season=season
             )
         return None
 

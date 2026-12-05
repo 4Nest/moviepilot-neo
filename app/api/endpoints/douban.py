@@ -1,6 +1,6 @@
-from typing import Any, List, Optional
+from typing import Annotated, Any, List, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app import schemas
 from app.chain.douban import DoubanChain
@@ -9,10 +9,23 @@ from app.core.security import verify_token
 from app.schemas import MediaType
 
 router = APIRouter()
+PageParam = Annotated[int, Query(ge=1)]
+
+
+def _parse_media_type(type_name: str) -> MediaType:
+    """校验并解析媒体类型枚举，非法值返回 HTTP 400。"""
+    try:
+        return MediaType(type_name)
+    except ValueError as err:
+        raise HTTPException(
+            status_code=400, detail=f"无效的媒体类型：{type_name}"
+        ) from err
 
 
 @router.get(
-    "/person/{person_id}", summary="人物详情", response_model=schemas.MediaPerson
+    "/person/{person_id}",
+    summary="人物详情",
+    response_model=Optional[schemas.MediaPerson],
 )
 async def douban_person(
     person_id: int, _: schemas.TokenPayload = Depends(verify_token)
@@ -30,7 +43,7 @@ async def douban_person(
 )
 async def douban_person_credits(
     person_id: int,
-    page: Optional[int] = 1,
+    page: PageParam = 1,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
@@ -53,11 +66,11 @@ async def douban_credits(
     """
     根据豆瓣ID查询演员阵容，type_name: 电影/电视剧
     """
-    mediatype = MediaType(type_name)
+    mediatype = _parse_media_type(type_name)
     if mediatype == MediaType.MOVIE:
-        return await DoubanChain().async_movie_credits(doubanid=doubanid)
+        return (await DoubanChain().async_movie_credits(doubanid=doubanid)) or []
     elif mediatype == MediaType.TV:
-        return await DoubanChain().async_tv_credits(doubanid=doubanid)
+        return (await DoubanChain().async_tv_credits(doubanid=doubanid)) or []
     return []
 
 
@@ -72,7 +85,7 @@ async def douban_recommend(
     """
     根据豆瓣ID查询推荐电影/电视剧，type_name: 电影/电视剧
     """
-    mediatype = MediaType(type_name)
+    mediatype = _parse_media_type(type_name)
     if mediatype == MediaType.MOVIE:
         medias = await DoubanChain().async_movie_recommend(doubanid=doubanid)
     elif mediatype == MediaType.TV:

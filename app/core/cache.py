@@ -792,6 +792,54 @@ class AsyncRedisBackend(AsyncCacheBackend):
         await self.redis_helper.close()
 
 
+def _resolve_safe_file_cache_path(
+    base: Path,
+    region: Optional[str],
+    key: Optional[str] = None,
+) -> Path:
+    """
+    解析并校验文件缓存路径，强制约束 region 与 key 必须严格落在 self.base 内，
+    防止 ../../ 路径穿越或绝对路径覆盖/误删宿主机文件。
+    """
+    # 延迟导入避免与 security 模块的潜在循环依赖
+    from app.utils.security import SecurityUtils
+
+    effective_region = str(region or DEFAULT_CACHE_REGION)
+    if (
+        not effective_region
+        or "/" in effective_region
+        or "\\" in effective_region
+        or ".." in effective_region
+        or Path(effective_region).is_absolute()
+    ):
+        raise ValueError(f"Unsafe file cache region: {region!r}")
+
+    region_path = base / effective_region
+    if not SecurityUtils.is_safe_path(base_path=base, user_path=region_path):
+        raise ValueError(f"Unsafe file cache region path: {region!r}")
+
+    if key is None:
+        return region_path
+
+    raw_key = str(key)
+    if (
+        not raw_key
+        or raw_key.startswith(("/", "\\"))
+        or "\\" in raw_key
+        or Path(raw_key).is_absolute()
+    ):
+        raise ValueError(f"Unsafe file cache key: {key!r}")
+    if ".." in Path(raw_key).parts:
+        raise ValueError(f"Unsafe file cache key traversal: {key!r}")
+
+    target_path = region_path / raw_key
+    if not SecurityUtils.is_safe_path(base_path=region_path, user_path=target_path):
+        raise ValueError(f"Unsafe file cache path escapes base: {key!r}")
+    if target_path.resolve() == region_path.resolve():
+        raise ValueError(f"Unsafe file cache key resolves to region root: {key!r}")
+    return target_path
+
+
 class FileBackend(CacheBackend):
     """
     基于 文件系统 实现的缓存后端
@@ -805,6 +853,10 @@ class FileBackend(CacheBackend):
         if not self.base.exists():
             self.base.mkdir(parents=True, exist_ok=True)
 
+    def _safe_path(self, key: Optional[str], region: Optional[str]) -> Path:
+        """校验并返回落在 self.base 范围内的安全文件路径。"""
+        return _resolve_safe_file_cache_path(self.base, region, key)
+
     def set(self, key: str, value: Any, region: Optional[str] = DEFAULT_CACHE_REGION, **kwargs) -> None:
         """
         设置缓存
@@ -814,7 +866,7 @@ class FileBackend(CacheBackend):
         :param region: 缓存的区
         :param kwargs: kwargs
         """
-        cache_path = self.base / region / key
+        cache_path = self._safe_path(key, region)
         # 确保缓存目录存在
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         # 将值序列化为字符串存储
@@ -831,7 +883,10 @@ class FileBackend(CacheBackend):
         :param region: 缓存的区
         :return: 存在返回 True，否则返回 False
         """
-        cache_path = self.base / region / key
+        try:
+            cache_path = self._safe_path(key, region)
+        except ValueError:
+            return False
         return cache_path.exists()
 
     def get(self, key: str, region: Optional[str] = DEFAULT_CACHE_REGION) -> Optional[Any]:
@@ -842,8 +897,11 @@ class FileBackend(CacheBackend):
         :param region: 缓存的区
         :return: 返回缓存的值，如果缓存不存在返回 None
         """
-        cache_path = self.base / region / key
-        if not cache_path.exists():
+        try:
+            cache_path = self._safe_path(key, region)
+        except ValueError:
+            return None
+        if not cache_path.exists() or not cache_path.is_file():
             return None
         with open(cache_path, 'rb') as f:
             return f.read()
@@ -855,7 +913,7 @@ class FileBackend(CacheBackend):
         :param key: 缓存的键
         :param region: 缓存的区
         """
-        cache_path = self.base / region / key
+        cache_path = self._safe_path(key, region)
         if cache_path.is_file():
             cache_path.unlink()
         elif cache_path.exists():
@@ -869,7 +927,7 @@ class FileBackend(CacheBackend):
         """
         if region:
             # 清理指定缓存区
-            cache_path = self.base / region
+            cache_path = self._safe_path(None, region)
             if cache_path.exists():
                 for item in cache_path.iterdir():
                     if item.is_file():
@@ -891,7 +949,7 @@ class FileBackend(CacheBackend):
         :param region: 缓存的区
         :return: 返回一个字典，包含所有缓存键值对
         """
-        cache_path = self.base / region
+        cache_path = self._safe_path(None, region)
         if not cache_path.exists():
             yield from ()
             return
@@ -921,6 +979,10 @@ class AsyncFileBackend(AsyncCacheBackend):
         if not self.base.exists():
             self.base.mkdir(parents=True, exist_ok=True)
 
+    def _safe_async_path(self, key: Optional[str], region: Optional[str]) -> AsyncPath:
+        """校验并返回落在 self.base 范围内的安全异步文件路径。"""
+        return AsyncPath(_resolve_safe_file_cache_path(self.base, region, key))
+
     async def set(self, key: str, value: Any, region: Optional[str] = DEFAULT_CACHE_REGION, **kwargs) -> None:
         """
         设置缓存
@@ -930,7 +992,7 @@ class AsyncFileBackend(AsyncCacheBackend):
         :param region: 缓存的区
         :param kwargs: kwargs
         """
-        cache_path = AsyncPath(self.base) / region / key
+        cache_path = self._safe_async_path(key, region)
         # 确保缓存目录存在
         await cache_path.parent.mkdir(parents=True, exist_ok=True)
         # 保存文件
@@ -947,7 +1009,10 @@ class AsyncFileBackend(AsyncCacheBackend):
         :param region: 缓存的区
         :return: 存在返回 True，否则返回 False
         """
-        cache_path = AsyncPath(self.base) / region / key
+        try:
+            cache_path = self._safe_async_path(key, region)
+        except ValueError:
+            return False
         return await cache_path.exists()
 
     async def get(self, key: str, region: Optional[str] = DEFAULT_CACHE_REGION) -> Optional[Any]:
@@ -958,8 +1023,11 @@ class AsyncFileBackend(AsyncCacheBackend):
         :param region: 缓存的区
         :return: 返回缓存的值，如果缓存不存在返回 None
         """
-        cache_path = AsyncPath(self.base) / region / key
-        if not await cache_path.exists():
+        try:
+            cache_path = self._safe_async_path(key, region)
+        except ValueError:
+            return None
+        if not await cache_path.exists() or not await cache_path.is_file():
             return None
         async with aiofiles.open(cache_path, 'rb') as f:
             return await f.read()
@@ -971,7 +1039,7 @@ class AsyncFileBackend(AsyncCacheBackend):
         :param key: 缓存的键
         :param region: 缓存的区
         """
-        cache_path = AsyncPath(self.base) / region / key
+        cache_path = self._safe_async_path(key, region)
         if await cache_path.is_file():
             await cache_path.unlink()
         elif await cache_path.exists():
@@ -985,7 +1053,7 @@ class AsyncFileBackend(AsyncCacheBackend):
         """
         if region:
             # 清理指定缓存区
-            cache_path = AsyncPath(self.base) / region
+            cache_path = self._safe_async_path(None, region)
             if await cache_path.exists():
                 async for item in cache_path.iterdir():
                     if await item.is_file():
@@ -1007,7 +1075,7 @@ class AsyncFileBackend(AsyncCacheBackend):
         :param region: 缓存的区
         :return: 返回一个字典，包含所有缓存键值对
         """
-        cache_path = AsyncPath(self.base) / region
+        cache_path = self._safe_async_path(None, region)
         if not await cache_path.exists():
             return
         async for item in cache_path.rglob("*"):

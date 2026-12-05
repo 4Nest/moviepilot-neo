@@ -349,7 +349,7 @@ def test_single_video_transfer_lists_parent_once_for_same_name_extra(monkeypatch
         chain,
         fileitem=main_fileitem,
         background=False,
-        sync_extra_files=False,
+        sync_extra_files=True,
     )
 
     assert state is True

@@ -1,6 +1,6 @@
-from typing import Any, Awaitable, List, Optional
+from typing import Annotated, Any, Awaitable, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from app import schemas
 from app.chain.recommend import RecommendChain
@@ -11,6 +11,8 @@ from app.schemas import RecommendSourceEventData
 from app.schemas.types import ChainEventType
 
 router = APIRouter()
+PageParam = Annotated[int, Query(ge=1)]
+CountParam = Annotated[int, Query(ge=1)]
 
 
 async def _require_tmdb_result(operation: Awaitable[List[Any]]) -> List[Any]:
@@ -50,8 +52,8 @@ def source(_: schemas.TokenPayload = Depends(verify_token)) -> Any:
     response_model=List[schemas.MediaInfo],
 )
 async def bangumi_calendar(
-    page: Optional[int] = 1,
-    count: Optional[int] = 30,
+    page: PageParam = 1,
+    count: CountParam = 30,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
@@ -64,8 +66,8 @@ async def bangumi_calendar(
     "/douban_showing", summary="豆瓣正在热映", response_model=List[schemas.MediaInfo]
 )
 async def douban_showing(
-    page: Optional[int] = 1,
-    count: Optional[int] = 30,
+    page: PageParam = 1,
+    count: CountParam = 30,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
@@ -80,8 +82,8 @@ async def douban_showing(
 async def douban_movies(
     sort: Optional[str] = "R",
     tags: Optional[str] = "",
-    page: Optional[int] = 1,
-    count: Optional[int] = 30,
+    page: PageParam = 1,
+    count: CountParam = 30,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
@@ -96,8 +98,8 @@ async def douban_movies(
 async def douban_tvs(
     sort: Optional[str] = "R",
     tags: Optional[str] = "",
-    page: Optional[int] = 1,
-    count: Optional[int] = 30,
+    page: PageParam = 1,
+    count: CountParam = 30,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
@@ -114,8 +116,8 @@ async def douban_tvs(
     response_model=List[schemas.MediaInfo],
 )
 async def douban_movie_top250(
-    page: Optional[int] = 1,
-    count: Optional[int] = 30,
+    page: PageParam = 1,
+    count: CountParam = 30,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
@@ -130,8 +132,8 @@ async def douban_movie_top250(
     response_model=List[schemas.MediaInfo],
 )
 async def douban_tv_weekly_chinese(
-    page: Optional[int] = 1,
-    count: Optional[int] = 30,
+    page: PageParam = 1,
+    count: CountParam = 30,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
@@ -146,8 +148,8 @@ async def douban_tv_weekly_chinese(
     response_model=List[schemas.MediaInfo],
 )
 async def douban_tv_weekly_global(
-    page: Optional[int] = 1,
-    count: Optional[int] = 30,
+    page: PageParam = 1,
+    count: CountParam = 30,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
@@ -162,8 +164,8 @@ async def douban_tv_weekly_global(
     response_model=List[schemas.MediaInfo],
 )
 async def douban_tv_animation(
-    page: Optional[int] = 1,
-    count: Optional[int] = 30,
+    page: PageParam = 1,
+    count: CountParam = 30,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
@@ -176,8 +178,8 @@ async def douban_tv_animation(
     "/douban_movie_hot", summary="豆瓣热门电影", response_model=List[schemas.MediaInfo]
 )
 async def douban_movie_hot(
-    page: Optional[int] = 1,
-    count: Optional[int] = 30,
+    page: PageParam = 1,
+    count: CountParam = 30,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
@@ -190,8 +192,8 @@ async def douban_movie_hot(
     "/douban_tv_hot", summary="豆瓣热门电视剧", response_model=List[schemas.MediaInfo]
 )
 async def douban_tv_hot(
-    page: Optional[int] = 1,
-    count: Optional[int] = 30,
+    page: PageParam = 1,
+    count: CountParam = 30,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
@@ -210,7 +212,7 @@ async def tmdb_movies(
     vote_average: Optional[float] = 0.0,
     vote_count: Optional[int] = 0,
     release_date: Optional[str] = "",
-    page: Optional[int] = 1,
+    page: PageParam = 1,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
@@ -236,13 +238,13 @@ async def tmdb_movies(
 async def tmdb_tvs(
     sort_by: Optional[str] = "popularity.desc",
     with_genres: Optional[str] = "",
-    with_original_language: Optional[str] = "",
+    with_original_language: Optional[str] = "zh|en|ja|ko",
     with_keywords: Optional[str] = "",
     with_watch_providers: Optional[str] = "",
     vote_average: Optional[float] = 0.0,
     vote_count: Optional[int] = 0,
     release_date: Optional[str] = "",
-    page: Optional[int] = 1,
+    page: PageParam = 1,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
@@ -268,7 +270,7 @@ async def tmdb_tvs(
     "/tmdb_trending", summary="TMDB流行趋势", response_model=List[schemas.MediaInfo]
 )
 async def tmdb_trending(
-    page: Optional[int] = 1, _: schemas.TokenPayload = Depends(verify_token)
+    page: PageParam = 1, _: schemas.TokenPayload = Depends(verify_token)
 ) -> Any:
     """
     TMDB流行趋势

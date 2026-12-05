@@ -422,6 +422,16 @@ class SiteSpider:
         else:
             self.torrents_info['size'] = 0
 
+    @staticmethod
+    def _parse_peer_count(raw_value: Optional[str]) -> int:
+        """
+        解析做种/下载/完成人数：兼容 "12/34"、千分位逗号，负数或非数字归 0。
+        """
+        if not raw_value:
+            return 0
+        text = str(raw_value).split("/")[0].replace(",", "").strip()
+        return int(text) if text.isdigit() else 0
+
     def __get_leechers(self, torrent: Any):
         # torrent leechers int
         if 'leechers' not in self.fields:
@@ -429,10 +439,8 @@ class SiteSpider:
         selector = self.fields.get('leechers', {})
         item = self._safe_query(torrent, selector)
         if item:
-            peers_val = item.split("/")[0]
-            peers_val = peers_val.replace(",", "")
-            peers_val = self.__filter_text(peers_val, selector.get('filters'))
-            self.torrents_info['peers'] = int(peers_val) if peers_val and peers_val.isdigit() else 0
+            peers_val = self.__filter_text(item, selector.get('filters'))
+            self.torrents_info['peers'] = self._parse_peer_count(peers_val)
         else:
             self.torrents_info['peers'] = 0
 
@@ -443,10 +451,8 @@ class SiteSpider:
         selector = self.fields.get('seeders', {})
         item = self._safe_query(torrent, selector)
         if item:
-            seeders_val = item.split("/")[0]
-            seeders_val = seeders_val.replace(",", "")
-            seeders_val = self.__filter_text(seeders_val, selector.get('filters'))
-            self.torrents_info['seeders'] = int(seeders_val) if seeders_val and seeders_val.isdigit() else 0
+            seeders_val = self.__filter_text(item, selector.get('filters'))
+            self.torrents_info['seeders'] = self._parse_peer_count(seeders_val)
         else:
             self.torrents_info['seeders'] = 0
 
@@ -457,10 +463,8 @@ class SiteSpider:
         selector = self.fields.get('grabs', {})
         item = self._safe_query(torrent, selector)
         if item is not None and item != "":
-            grabs_val = item.split("/")[0]
-            grabs_val = grabs_val.replace(",", "")
-            grabs_val = self.__filter_text(grabs_val, selector.get('filters'))
-            self.torrents_info['grabs'] = int(grabs_val) if grabs_val and grabs_val.isdigit() else 0
+            grabs_val = self.__filter_text(item, selector.get('filters'))
+            self.torrents_info['grabs'] = self._parse_peer_count(grabs_val)
         else:
             self.torrents_info['grabs'] = 0
 
@@ -595,13 +599,14 @@ class SiteSpider:
                     del downloadvolumefactor
         elif "selector" in selector:
             item = self._safe_query(torrent, selector)
+            item = self.__filter_text(item, selector.get('filters'))
             if item:
-                downloadvolumefactor = re.search(r'(\d+\.?\d*)', item)
+                downloadvolumefactor = re.search(r'(\d+\.?\d*)', str(item))
                 if downloadvolumefactor:
-                    self.torrents_info['downloadvolumefactor'] = int(downloadvolumefactor.group(1))
+                    self.torrents_info['downloadvolumefactor'] = float(downloadvolumefactor.group(1))
 
     def __get_uploadvolumefactor(self, torrent: Any):
-        # uploadvolumefactor int
+        # uploadvolumefactor float
         selector = self.fields.get('uploadvolumefactor', {})
         if not selector:
             return
@@ -619,10 +624,11 @@ class SiteSpider:
                     del uploadvolumefactor
         elif "selector" in selector:
             item = self._safe_query(torrent, selector)
+            item = self.__filter_text(item, selector.get('filters'))
             if item:
-                uploadvolumefactor = re.search(r'(\d+\.?\d*)', item)
+                uploadvolumefactor = re.search(r'(\d+\.?\d*)', str(item))
                 if uploadvolumefactor:
-                    self.torrents_info['uploadvolumefactor'] = int(uploadvolumefactor.group(1))
+                    self.torrents_info['uploadvolumefactor'] = float(uploadvolumefactor.group(1))
 
     def __get_labels(self, torrent: Any):
         # labels ['label1', 'label2']
@@ -670,22 +676,25 @@ class SiteSpider:
             del hit_and_run
 
     def __get_category(self, torrent: Any):
-        # category 电影/电视剧
+        # category 电影/电视剧/音乐/未知（跨媒体重叠分类归为未知，与 Rust 端完全一致）
         if 'category' not in self.fields:
             return
         selector = self.fields.get('category', {})
         category_value = self._safe_query(torrent, selector)
         category_value = self.__filter_text(category_value, selector.get('filters'))
         if category_value and self.category:
-            tv_cats = [str(cat.get("id")) for cat in self.category.get("tv") or []]
-            movie_cats = [str(cat.get("id")) for cat in self.category.get("movie") or []]
-            if category_value in tv_cats \
-                    and category_value not in movie_cats:
-                self.torrents_info['category'] = MediaType.TV.value
-            elif category_value in movie_cats:
-                self.torrents_info['category'] = MediaType.MOVIE.value
-            else:
-                self.torrents_info['category'] = MediaType.UNKNOWN.value
+            category_str = str(category_value)
+            tv_cats = {str(cat.get("id")) for cat in self.category.get("tv") or [] if isinstance(cat, dict)}
+            movie_cats = {str(cat.get("id")) for cat in self.category.get("movie") or [] if isinstance(cat, dict)}
+            music_cats = {str(cat.get("id")) for cat in self.category.get("music") or [] if isinstance(cat, dict)}
+            matched = []
+            if category_str in movie_cats:
+                matched.append(MediaType.MOVIE.value)
+            if category_str in tv_cats:
+                matched.append(MediaType.TV.value)
+            if category_str in music_cats:
+                matched.append("音乐")
+            self.torrents_info['category'] = matched[0] if len(matched) == 1 else MediaType.UNKNOWN.value
         else:
             self.torrents_info['category'] = MediaType.UNKNOWN.value
 
@@ -787,8 +796,20 @@ class SiteSpider:
                 elif method_name == "dateparse" and isinstance(args, str):
                     text = text.replace("\n", " ").strip()
                     text = datetime.datetime.strptime(text, r"%s" % args)
+                elif method_name == "date_en_elapsed_parse":
+                    parsed = SiteSpider._parse_english_elapsed_date(str(text))
+                    if parsed:
+                        text = parsed
                 elif method_name == "strip":
                     text = text.strip()
+                elif method_name == "lstrip":
+                    if isinstance(args, list):
+                        chars = str(args[0]) if args else None
+                    elif args is not None and str(args) != "":
+                        chars = str(args)
+                    else:
+                        chars = None
+                    text = text.lstrip(chars) if chars else text.lstrip()
                 elif method_name == "appendleft":
                     text = f"{args}{text}"
                 elif method_name == "querystring":
@@ -799,6 +820,41 @@ class SiteSpider:
             except Exception as err:
                 logger.debug(f'过滤器 {method_name} 处理失败：{str(err)} - {traceback.format_exc()}')
         return text.strip() if isinstance(text, str) else text
+
+    @staticmethod
+    def _parse_english_elapsed_date(value: str) -> Optional[str]:
+        """
+        解析英文相对时间（如 "2 hours ago"），对齐 Rust `parse_english_elapsed_date`。
+        """
+        raw = str(value or "").replace("\n", " ").strip()
+        if not raw:
+            return None
+        match = re.search(
+            r"(?i)(\d+)\s*(second|minute|hour|day|week|month|year)s?\s*ago",
+            raw,
+        )
+        if not match:
+            unified = StringUtils.unify_datetime_str(raw)
+            try:
+                datetime.datetime.strptime(str(unified), "%Y-%m-%d %H:%M:%S")
+                return str(unified)
+            except (ValueError, TypeError):
+                return None
+        amount = int(match.group(1))
+        unit = match.group(2).lower()
+        deltas = {
+            "second": datetime.timedelta(seconds=amount),
+            "minute": datetime.timedelta(minutes=amount),
+            "hour": datetime.timedelta(hours=amount),
+            "day": datetime.timedelta(days=amount),
+            "week": datetime.timedelta(weeks=amount),
+            "month": datetime.timedelta(days=amount * 30),
+            "year": datetime.timedelta(days=amount * 365),
+        }
+        delta = deltas.get(unit)
+        if delta is None:
+            return None
+        return (datetime.datetime.now() - delta).strftime("%Y-%m-%d %H:%M:%S")
 
     @staticmethod
     def __remove(item: Any, selector: Optional[dict]):
@@ -828,22 +884,24 @@ class SiteSpider:
     @staticmethod
     def __index(items: Optional[list], selector: Optional[dict]) -> Optional[str]:
         """
-        按配置下标读取查询结果。
+        按配置下标读取查询结果；contents 按首元素换行切分后校验行数下标。
         """
         if not items:
             return None
         if selector:
-            if "contents" in selector \
-                    and len(items) > int(selector.get("contents")):
-                item = items[0].split("\n")[selector.get("contents")]
-            elif "index" in selector \
-                    and len(items) > int(selector.get("index")):
-                item = items[int(selector.get("index"))]
-            else:
-                item = items[0]
-        else:
-            item = items[0]
-        return item
+            if "contents" in selector and selector.get("contents") is not None:
+                contents_idx = int(selector.get("contents"))
+                first_text = items[0] if items[0] is not None else ""
+                lines = str(first_text).split("\n")
+                if -len(lines) <= contents_idx < len(lines):
+                    return lines[contents_idx]
+                return None
+            if "index" in selector and selector.get("index") is not None:
+                item_idx = int(selector.get("index"))
+                if -len(items) <= item_idx < len(items):
+                    return items[item_idx]
+                return None
+        return items[0]
 
     @staticmethod
     def __is_login_or_permission_page(html_doc: Any) -> bool:

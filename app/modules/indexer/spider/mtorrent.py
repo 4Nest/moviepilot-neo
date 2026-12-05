@@ -86,7 +86,7 @@ class MTorrentSpider:
         else:
             categories = self._movie_category
         # mtorrent搜索imdb需要输入完整imdb链接，参见 https://wiki.m-team.cc/zh-tw/imdbtosearch
-        if keyword and keyword.startswith("tt"):
+        if keyword and re.fullmatch(r"tt\d+", keyword):
             keyword = f"https://www.imdb.com/title/{keyword}"
         return {
             "keyword": keyword,
@@ -143,12 +143,20 @@ class MTorrentSpider:
             }
             if discount_end_time := status.get('discountEndTime'):
                 torrent['freedate'] = StringUtils.format_timestamp(discount_end_time)
-            # 解析全站促销时的规则(当前馒头只有下载促销)
+            # 解析全站促销时的规则：取单种与全站中更优惠的系数，避免 NORMAL 覆盖 FREE
             if promotion_rule := status.get("promotionRule"):
                 discount = promotion_rule.get("discount", "NORMAL")
-                torrent["downloadvolumefactor"] = self.__get_downloadvolumefactor(discount)
-                if end_time := promotion_rule.get("endTime"):
-                    torrent["freedate"] = StringUtils.format_timestamp(end_time)
+                promo_dl = self.__get_downloadvolumefactor(discount)
+                promo_ul = self.__get_uploadvolumefactor(discount)
+                if promo_dl < torrent["downloadvolumefactor"]:
+                    torrent["downloadvolumefactor"] = promo_dl
+                    if end_time := promotion_rule.get("endTime"):
+                        torrent["freedate"] = StringUtils.format_timestamp(end_time)
+                elif promo_dl == torrent["downloadvolumefactor"] and not torrent.get("freedate"):
+                    if end_time := promotion_rule.get("endTime"):
+                        torrent["freedate"] = StringUtils.format_timestamp(end_time)
+                if promo_ul > torrent["uploadvolumefactor"]:
+                    torrent["uploadvolumefactor"] = promo_ul
             if mall_single_free := status.get("mallSingleFree"):
                 if mall_single_free.get("status") == "ONGOING":
                     torrent["downloadvolumefactor"] = self.__get_downloadvolumefactor("FREE")
@@ -170,6 +178,7 @@ class MTorrentSpider:
         params = self.__get_params(keyword, mtype, page, cat=cat)
 
         # 发送请求
+        referer_url = f"{self._url.rstrip('/')}/browse" if self._url else f"https://{self._domain}/browse"
         res = RequestUtils(
             headers={
                 "Content-Type": "application/json",
@@ -177,7 +186,7 @@ class MTorrentSpider:
                 "x-api-key": self._apikey
             },
             proxies=self._proxy,
-            referer=f"{self._domain}browse",
+            referer=referer_url,
             timeout=self._timeout
         ).post_res(url=self._searchurl, json=params)
         if res and res.status_code == 200:
@@ -202,6 +211,7 @@ class MTorrentSpider:
         params = self.__get_params(keyword, mtype, page, cat=cat)
 
         # 发送请求
+        referer_url = f"{self._url.rstrip('/')}/browse" if self._url else f"https://{self._domain}/browse"
         res = await AsyncRequestUtils(
             headers={
                 "Content-Type": "application/json",
@@ -209,7 +219,7 @@ class MTorrentSpider:
                 "x-api-key": self._apikey
             },
             proxies=self._proxy,
-            referer=f"{self._domain}browse",
+            referer=referer_url,
             timeout=self._timeout
         ).post_res(url=self._searchurl, json=params)
         if res and res.status_code == 200:

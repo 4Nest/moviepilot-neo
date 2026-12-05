@@ -5,6 +5,7 @@ from datetime import date
 from math import isfinite
 from time import time
 from typing import Any, Optional
+from weakref import WeakKeyDictionary
 
 from app.core.cache import AsyncFileCache, FileCache, cached
 from app.core.config import settings
@@ -30,7 +31,7 @@ class AniListApi:
     _translations_region = "anilist"
     _translations_key = "anilist-chinese.json"
     _translations_sync_lock = threading.Lock()
-    _translations_async_locks: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
+    _translations_async_locks: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakKeyDictionary()
     _media_summary_fields = """
         id
         idMal
@@ -422,7 +423,10 @@ class AniListApi:
         :param result: GraphQL data 字段
         :return: AniList 媒体列表
         """
-        return result.get("Page", {}).get("media") or [] if result else []
+        if not isinstance(result, dict):
+            return []
+        page_data = result.get("Page") or {}
+        return page_data.get("media") or [] if isinstance(page_data, dict) else []
 
     @staticmethod
     def _ordered_medias(media_ids: list[int], medias: list[dict]) -> list[dict]:
@@ -721,7 +725,9 @@ class AniListApi:
             }
         """
         result = self._invoke(query, {"id": anilist_id, "page": page, "count": count})
-        return result.get("Media", {}).get("characters", {}).get("edges") or [] if result else []
+        media = (result or {}).get("Media") or {}
+        characters = media.get("characters") or {} if isinstance(media, dict) else {}
+        return characters.get("edges") or [] if isinstance(characters, dict) else []
 
     @cached(
         maxsize=settings.CONF.anilist,
@@ -751,7 +757,9 @@ class AniListApi:
             }
         """
         result = await self._async_invoke(query, {"id": anilist_id, "page": page, "count": count})
-        return result.get("Media", {}).get("characters", {}).get("edges") or [] if result else []
+        media = (result or {}).get("Media") or {}
+        characters = media.get("characters") or {} if isinstance(media, dict) else {}
+        return characters.get("edges") or [] if isinstance(characters, dict) else []
 
     @cached(
         maxsize=settings.CONF.anilist,
@@ -775,8 +783,16 @@ class AniListApi:
             }
         """
         result = self._invoke(query, {"id": anilist_id, "page": page, "count": count})
-        nodes = result.get("Media", {}).get("recommendations", {}).get("nodes") or [] if result else []
-        media_ids = [node.get("mediaRecommendation", {}).get("id") for node in nodes]
+        media = (result or {}).get("Media") or {}
+        recs = media.get("recommendations") or {} if isinstance(media, dict) else {}
+        nodes = recs.get("nodes") or [] if isinstance(recs, dict) else []
+        media_ids = [
+            rec.get("id")
+            for node in nodes
+            if isinstance(node, dict)
+            for rec in [node.get("mediaRecommendation")]
+            if isinstance(rec, dict) and rec.get("id")
+        ]
         return self._medias_by_ids(media_ids)
 
     @cached(
@@ -801,8 +817,16 @@ class AniListApi:
             }
         """
         result = await self._async_invoke(query, {"id": anilist_id, "page": page, "count": count})
-        nodes = result.get("Media", {}).get("recommendations", {}).get("nodes") or [] if result else []
-        media_ids = [node.get("mediaRecommendation", {}).get("id") for node in nodes]
+        media = (result or {}).get("Media") or {}
+        recs = media.get("recommendations") or {} if isinstance(media, dict) else {}
+        nodes = recs.get("nodes") or [] if isinstance(recs, dict) else []
+        media_ids = [
+            rec.get("id")
+            for node in nodes
+            if isinstance(node, dict)
+            for rec in [node.get("mediaRecommendation")]
+            if isinstance(rec, dict) and rec.get("id")
+        ]
         return await self._async_medias_by_ids(media_ids)
 
     @cached(
@@ -877,8 +901,12 @@ class AniListApi:
             }
         """
         result = self._invoke(query, {"id": person_id, "page": page, "count": count})
-        nodes = result.get("Staff", {}).get("characterMedia", {}).get("nodes") or [] if result else []
-        return self._medias_by_ids([node.get("id") for node in nodes])
+        staff = (result or {}).get("Staff") or {}
+        char_media = staff.get("characterMedia") or {} if isinstance(staff, dict) else {}
+        nodes = char_media.get("nodes") or [] if isinstance(char_media, dict) else []
+        return self._medias_by_ids(
+            [node.get("id") for node in nodes if isinstance(node, dict) and node.get("id")]
+        )
 
     @cached(
         maxsize=settings.CONF.anilist,
@@ -902,8 +930,12 @@ class AniListApi:
             }
         """
         result = await self._async_invoke(query, {"id": person_id, "page": page, "count": count})
-        nodes = result.get("Staff", {}).get("characterMedia", {}).get("nodes") or [] if result else []
-        return await self._async_medias_by_ids([node.get("id") for node in nodes])
+        staff = (result or {}).get("Staff") or {}
+        char_media = staff.get("characterMedia") or {} if isinstance(staff, dict) else {}
+        nodes = char_media.get("nodes") or [] if isinstance(char_media, dict) else []
+        return await self._async_medias_by_ids(
+            [node.get("id") for node in nodes if isinstance(node, dict) and node.get("id")]
+        )
 
     def clear_cache(self) -> None:
         """清理 AniList 接口缓存"""

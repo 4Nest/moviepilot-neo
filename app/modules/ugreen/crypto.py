@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import json
 import os
@@ -9,9 +10,12 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from app.log import logger
 
 
 @dataclass
@@ -120,7 +124,12 @@ class UgreenCrypto:
 
     @staticmethod
     def aes_gcm_decrypt(payload_b64: str, aes_key: str) -> str:
-        raw = base64.b64decode(payload_b64)
+        try:
+            raw = base64.b64decode(payload_b64, validate=True)
+        except (ValueError, binascii.Error, TypeError) as err:
+            raise ValueError(f"Base64 密文格式无效：{err}") from err
+        if len(raw) < 28:
+            raise ValueError("AES-GCM 密文长度不足")
         iv = raw[:12]
         encrypted = raw[12:]
         cipher = AESGCM(aes_key.encode("utf-8"))
@@ -235,7 +244,11 @@ class UgreenCrypto:
         encrypted = response_json.get("encrypt_resp_body")
         if not encrypted:
             return response_json
-        plain = self.aes_gcm_decrypt(str(encrypted), aes_key)
+        try:
+            plain = self.aes_gcm_decrypt(str(encrypted), aes_key)
+        except (InvalidTag, ValueError, TypeError, UnicodeDecodeError) as err:
+            logger.warning(f"绿联响应体解密失败：{err}")
+            return {"code": -1, "msg": f"响应解密失败：{err}"}
         try:
             return json.loads(plain)
         except json.JSONDecodeError:

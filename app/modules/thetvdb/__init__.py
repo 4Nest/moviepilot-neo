@@ -1,3 +1,4 @@
+from http import HTTPStatus
 from threading import Lock
 from typing import Optional, Tuple, Union
 
@@ -12,12 +13,14 @@ class TheTvDbModule(_ModuleBase):
     """
     TVDB媒体信息匹配
     """
+    CONFIG_WATCH = {"TVDB_V4_API_KEY", "TVDB_V4_API_PIN", "PROXY_HOST"}
     __timeout: int = 15
     tvdb: Optional[tvdb_v4_official.TVDB] = None
     __auth_lock = Lock()
 
     def init_module(self) -> None:
-        pass
+        # 配置变更热更新时清空旧会话，下次调用自动以新凭据/代理重登
+        self.stop()
 
     def _initialize_tvdb_session(self, is_retry: bool = False) -> None:
         """
@@ -63,7 +66,8 @@ class TheTvDbModule(_ModuleBase):
             actual_method = getattr(self.tvdb, method_name)
             return actual_method(*args, **kwargs)
         except ValueError as e:
-            if "Unauthorized" in str(e):
+            status_code = getattr(e, "status_code", None)
+            if status_code == HTTPStatus.UNAUTHORIZED or "Unauthorized" in str(e):
                 logger.warning("TVDB Token 可能已失效，正在尝试重新登录...")
                 try:
                     self._ensure_tvdb_session(is_retry=True)
@@ -72,7 +76,11 @@ class TheTvDbModule(_ModuleBase):
                 except ConnectionError as conn_err:
                     logger.error(f"TVDB Token失效后重新登录失败: {conn_err}")
                     raise
-            elif "NotFoundException" in str(e) or "ID not found" in str(e):
+            elif (
+                status_code == HTTPStatus.NOT_FOUND
+                or "NotFoundException" in str(e)
+                or "ID not found" in str(e)
+            ):
                 logger.warning(f"TVDB 资源未找到 (调用 {method_name}): {e}")
                 return None
             else:

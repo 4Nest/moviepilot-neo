@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import posixpath
 import secrets
 import threading
 import time
@@ -12,8 +13,7 @@ from app import schemas
 from app.core.config import settings, global_vars
 from app.log import logger
 from app.modules.filemanager import StorageBase
-from app.modules.filemanager.storages import transfer_process
-from app.schemas.exception import StorageQueryError
+from app.modules.filemanager.storages import StorageQueryError, transfer_process
 from app.schemas.types import StorageSchema
 from app.utils.http import RequestUtils
 from app.utils.singleton import WeakSingleton
@@ -49,12 +49,43 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
 
     # 文件块大小，默认10MB
     chunk_size = 10 * 1024 * 1024
+    # API 默认超时时间（秒）
+    request_timeout = 30.0
+    # 429 限流最大重试次数与单次最大等待秒数
+    max_rate_limit_retries = 3
+    max_rate_limit_wait = 60.0
 
     def __init__(self):
         super().__init__()
         self._auth_state = {}
         self.session = requests.Session()
         self._init_session()
+
+    @staticmethod
+    def _parse_rate_limit_wait(raw_value: Optional[str], max_wait: float = 60.0) -> float:
+        """
+        将 `X-RateLimit-Reset` 规范化为相对等待秒数，兼容相对秒数与 Unix 秒/毫秒时间戳并封顶上限。
+        """
+        if raw_value is None or str(raw_value).strip() == "":
+            return min(5.0, max_wait)
+        try:
+            value = float(str(raw_value).strip())
+        except (ValueError, TypeError):
+            return min(5.0, max_wait)
+        now = time.time()
+        if value > 1e12:
+            wait = value / 1000.0 - now
+        elif value > 1e9:
+            wait = value - now
+        else:
+            wait = value
+        return max(1.0, min(wait + 1.0, max_wait))
+
+    @staticmethod
+    def _has_parent_traversal(raw_path: Optional[str]) -> bool:
+        if not raw_path:
+            return False
+        return any(part == ".." for part in str(raw_path).replace("\\", "/").split("/"))
 
     def _init_session(self):
         """
@@ -87,18 +118,25 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
     @property
     def access_token(self) -> Optional[str]:
         """
-        访问token
+        访问token；刷新时合并保留原配置中的 drive_id 等字段，刷新失败不覆写配置且不崩溃。
         """
         with lock:
-            tokens = self.get_conf()
-            refresh_token = tokens.get("refresh_token")
-            expires_in = tokens.get("expires_in", 0)
-            refresh_time = tokens.get("refresh_time", 0)
+            conf = dict(self.get_conf() or {})
+            refresh_token = conf.get("refresh_token")
+            expires_in = conf.get("expires_in", 0)
+            refresh_time = conf.get("refresh_time", 0)
             if expires_in and refresh_time + expires_in < int(time.time()):
-                tokens = self.__refresh_access_token(refresh_token)
-                if tokens:
-                    self.set_config({"refresh_time": int(time.time()), **tokens})
-            access_token = tokens.get("access_token")
+                new_tokens = self.__refresh_access_token(refresh_token)
+                if not new_tokens or not new_tokens.get("access_token"):
+                    return None
+                merged_conf = {
+                    **conf,
+                    **new_tokens,
+                    "refresh_time": int(time.time()),
+                }
+                self.set_config(merged_conf)
+                conf = merged_conf
+            access_token = conf.get("access_token")
             if access_token:
                 self.session.headers.update({"Authorization": f"Bearer {access_token}"})
             return access_token
@@ -111,23 +149,30 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
         # 生成PKCE参数
         code_verifier = secrets.token_urlsafe(96)[:128]
         # 请求设备码
-        resp = self.session.post(
-            f"{self.base_url}/oauth/authorize/qrcode",
-            json={
-                "client_id": settings.ALIPAN_APP_ID,
-                "scopes": [
-                    "user:base",
-                    "file:all:read",
-                    "file:all:write",
-                    "file:share:write",
-                ],
-                "code_challenge": code_verifier,
-                "code_challenge_method": "plain",
-            },
-        )
+        try:
+            resp = self.session.post(
+                f"{self.base_url}/oauth/authorize/qrcode",
+                json={
+                    "client_id": settings.ALIPAN_APP_ID,
+                    "scopes": [
+                        "user:base",
+                        "file:all:read",
+                        "file:all:write",
+                        "file:share:write",
+                    ],
+                    "code_challenge": code_verifier,
+                    "code_challenge_method": "plain",
+                },
+                timeout=self.request_timeout,
+            )
+        except requests.exceptions.RequestException as e:
+            return {}, f"网络错误: {e}"
         if resp is None:
             return {}, "网络错误"
-        result = resp.json()
+        try:
+            result = resp.json()
+        except ValueError:
+            return {}, f"接口返回异常(HTTP {resp.status_code})"
         if result.get("code"):
             return {}, result.get("message")
         # 持久化验证参数
@@ -135,7 +180,7 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
         # 生成二维码内容
         return {"codeUrl": result.get("qrCodeUrl")}, ""
 
-    def check_login(self) -> Optional[Tuple[dict, str]]:
+    def check_login(self, *_args, **_kwargs) -> Optional[Tuple[dict, str]]:
         """
         改进的带PKCE校验的登录状态检查
         """
@@ -151,7 +196,8 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
             return {}, "生成二维码失败"
         try:
             resp = self.session.get(
-                f"{self.base_url}/oauth/qrcode/{self._auth_state['sid']}/status"
+                f"{self.base_url}/oauth/qrcode/{self._auth_state['sid']}/status",
+                timeout=self.request_timeout,
             )
             if resp is None:
                 return {}, "网络错误"
@@ -183,6 +229,7 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
                 "code": self._auth_state["authCode"],
                 "code_verifier": self._auth_state["code_verifier"],
             },
+            timeout=self.request_timeout,
         )
         if resp is None:
             raise SessionInvalidException("【阿里云盘】获取 access_token 失败")
@@ -195,54 +242,70 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
 
     def __refresh_access_token(self, refresh_token: str) -> Optional[dict]:
         """
-        刷新access_token
+        刷新 access_token；网络失败、非 JSON、业务错误码或缺失 access_token 时均返回 None。
         """
         if not refresh_token:
             raise SessionInvalidException("【阿里云盘】会话失效，请重新扫码登录！")
-        resp = self.session.post(
-            f"{self.base_url}/oauth/access_token",
-            json={
-                "client_id": settings.ALIPAN_APP_ID,
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-            },
-        )
+        try:
+            resp = self.session.post(
+                f"{self.base_url}/oauth/access_token",
+                json={
+                    "client_id": settings.ALIPAN_APP_ID,
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                },
+                timeout=self.request_timeout,
+            )
+        except requests.exceptions.RequestException as e:
+            logger.error(f"【阿里云盘】刷新 access_token 网络错误：{e}")
+            return None
         if resp is None:
+            logger.error("【阿里云盘】刷新 access_token 失败：无法连接认证服务")
+            return None
+        try:
+            result = resp.json()
+        except ValueError as e:
             logger.error(
-                f"【阿里云盘】刷新 access_token 失败：refresh_token={refresh_token}"
+                f"【阿里云盘】刷新 access_token 响应解析失败(status={resp.status_code})：{e}"
             )
             return None
-        result = resp.json()
-        if result.get("code"):
+        if not isinstance(result, dict):
+            logger.warn("【阿里云盘】刷新 access_token 返回非字典结构")
+            return None
+        if resp.status_code >= 400 or result.get("code") or not result.get("access_token"):
             logger.warn(
-                f"【阿里云盘】刷新 access_token 失败：{result.get('code')} - {result.get('message')}！"
+                f"【阿里云盘】刷新 access_token 失败：{result.get('code') or resp.status_code} - {result.get('message')}！"
             )
+            return None
         return result
 
     def __get_drive_id(self):
         """
         获取默认存储桶ID
         """
-        resp = self.session.post(f"{self.base_url}/adrive/v1.0/user/getDriveInfo")
+        try:
+            resp = self.session.post(
+                f"{self.base_url}/adrive/v1.0/user/getDriveInfo",
+                timeout=self.request_timeout,
+            )
+        except requests.exceptions.RequestException as e:
+            logger.error(f"获取默认存储桶ID网络错误：{e}")
+            return None
         if resp is None:
             logger.error("获取默认存储桶ID失败")
             return None
-        result = resp.json()
-        if result.get("code"):
+        try:
+            result = resp.json()
+        except ValueError as e:
+            logger.error(f"获取默认存储桶ID响应解析失败：{e}")
+            return None
+        if not isinstance(result, dict) or result.get("code"):
             logger.warn(
-                f"获取默认存储ID失败：{result.get('code')} - {result.get('message')}！"
+                f"获取默认存储ID失败：{result.get('code') if isinstance(result, dict) else result} - {result.get('message') if isinstance(result, dict) else ''}！"
             )
             return None
         # 保存用户参数
-        """
-        user_id	string	是	用户ID，具有唯一性
-        name	string	是	昵称
-        avatar	string	是	头像地址
-        default_drive_id	string	是	默认drive
-        resource_drive_id	string	否	资源库。用户选择了授权才会返回
-        backup_drive_id	string	否	备份盘。用户选择了授权才会返回
-        """
-        conf = self.get_conf()
+        conf = dict(self.get_conf() or {})
         conf.update(result)
         self.set_config(conf)
         return None
@@ -251,32 +314,65 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
         self, method: str, endpoint: str, result_key: Optional[str] = None, **kwargs
     ) -> Optional[Union[dict, list]]:
         """
-        带错误处理和速率限制的API请求
+        带超时、有限次 429 退避与 JSON 异常兜底的 API 请求
         """
         # 检查会话
         self._check_session()
 
-        # 错误日志控制
+        # 错误日志控制与请求参数
         no_error_log = kwargs.pop("no_error_log", False)
+        timeout = kwargs.pop("timeout", self.request_timeout)
+        max_retries = kwargs.pop("max_retries", self.max_rate_limit_retries)
 
-        try:
-            resp = self.session.request(method, f"{self.base_url}{endpoint}", **kwargs)
-        except requests.exceptions.RequestException as e:
-            logger.error(f"【阿里云盘】{method} 请求 {endpoint} 网络错误: {str(e)}")
-            return None
+        resp = None
+        for attempt in range(max_retries + 1):
+            try:
+                resp = self.session.request(
+                    method,
+                    f"{self.base_url}{endpoint}",
+                    timeout=timeout,
+                    **kwargs,
+                )
+            except requests.exceptions.RequestException as e:
+                logger.error(f"【阿里云盘】{method} 请求 {endpoint} 网络错误: {str(e)}")
+                return None
+
+            if resp is None:
+                logger.warn(f"【阿里云盘】{method} 请求 {endpoint} 失败！")
+                return None
+
+            if resp.status_code == 429:
+                if attempt >= max_retries:
+                    logger.warn(
+                        f"【阿里云盘】{method} 请求 {endpoint} 连续触发 429 限流，重试次数用尽"
+                    )
+                    return None
+                raw_reset = resp.headers.get("X-RateLimit-Reset") or resp.headers.get("Retry-After")
+                wait_seconds = self._parse_rate_limit_wait(
+                    raw_reset, max_wait=self.max_rate_limit_wait
+                )
+                logger.warn(
+                    f"【阿里云盘】{method} 请求 {endpoint} 触发 429 限流，等待 {wait_seconds:.1f}s 后重试 ({attempt + 1}/{max_retries})"
+                )
+                time.sleep(wait_seconds)
+                continue
+            break
 
         if resp is None:
-            logger.warn(f"【阿里云盘】{method} 请求 {endpoint} 失败！")
             return None
 
-        # 处理速率限制
-        if resp.status_code == 429:
-            reset_time = int(resp.headers.get("X-RateLimit-Reset", 60))
-            time.sleep(reset_time + 5)
-            return self._request_api(method, endpoint, result_key, **kwargs)
+        try:
+            ret_data = resp.json()
+        except ValueError as e:
+            logger.error(
+                f"【阿里云盘】{method} {endpoint} 返回非JSON响应(status={resp.status_code}): {e}"
+            )
+            return None
 
-        # 返回数据
-        ret_data = resp.json()
+        if not isinstance(ret_data, dict):
+            logger.error(f"【阿里云盘】{method} {endpoint} 返回异常数据结构")
+            return None
+
         if ret_data.get("code"):
             if not no_error_log:
                 logger.warn(
@@ -345,45 +441,62 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
 
     def list(self, fileitem: schemas.FileItem) -> List[schemas.FileItem]:
         """
-        目录遍历实现
+        目录遍历实现；严格按 `next_marker` 分页并防止重复 marker 死循环，请求失败抛出 StorageQueryError。
         """
         if fileitem.type == "file":
-            item = self.detail(fileitem)
+            item = self.get_item_strict(Path(fileitem.path))
             if item:
                 return [item]
             return []
 
         if fileitem.path == "/":
             parent_file_id = "root"
-            drive_id = self._default_drive_id
+            drive_id = fileitem.drive_id or self._default_drive_id
         else:
             parent_file_id = fileitem.fileid
-            drive_id = fileitem.drive_id
+            drive_id = fileitem.drive_id or self._default_drive_id
+            if not parent_file_id:
+                resolved = self.get_item_strict(Path(fileitem.path))
+                if not resolved:
+                    return []
+                parent_file_id = resolved.fileid
+                drive_id = resolved.drive_id or drive_id
 
         items = []
         next_marker = None
+        seen_markers = set()
 
         while True:
+            payload = {
+                "drive_id": drive_id,
+                "limit": 100,
+                "parent_file_id": parent_file_id,
+            }
+            if next_marker:
+                payload["marker"] = next_marker
             resp = self._request_api(
                 "POST",
                 "/adrive/v1.0/openFile/list",
-                json={
-                    "drive_id": drive_id,
-                    "limit": 100,
-                    "marker": next_marker,
-                    "parent_file_id": parent_file_id,
-                },
+                json=payload,
             )
             if resp is None:
-                raise FileNotFoundError(f"【阿里云盘】{fileitem.path} 检索出错！")
-            if not resp:
-                break
-            next_marker = resp.get("next_marker")
+                raise StorageQueryError(f"【阿里云盘】{fileitem.path} 检索出错！")
+            if isinstance(resp, dict) and resp.get("code"):
+                raise StorageQueryError(
+                    f"【阿里云盘】{fileitem.path} 检索失败：{resp.get('code')} {resp.get('message')}"
+                )
             current_items = resp.get("items") or []
             for item in current_items:
                 items.append(self.__get_fileitem(item, parent=str(fileitem.path)))
-            if len(current_items) < 100:
+            next_marker = resp.get("next_marker")
+            if not next_marker:
                 break
+            if next_marker in seen_markers:
+                logger.warn(
+                    f"【阿里云盘】{fileitem.path} 分页 marker 重复，终止遍历：{next_marker}"
+                )
+                break
+            seen_markers.add(next_marker)
         return items
 
     def _delay_get_item(self, path: Path) -> Optional[schemas.FileItem]:
@@ -634,102 +747,105 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
 
         # 4. 初始化进度条
         logger.info(
-            f"【阿里云盘】开始上传: {local_path} -> {target_path}，分片数：{len(part_info_list)}"
+            f"【阿里云盘】开始上传: {local_path} -> {target_path}，分片数：{len(part_info_list or [])}"
         )
         progress_callback = transfer_process(local_path.as_posix())
 
-        # 5. 分片上传循环
-        uploaded_size = 0
-        with open(local_path, "rb") as f:
-            for part_info in part_info_list:
-                if global_vars.is_transfer_stopped(local_path.as_posix()):
-                    logger.info(f"【阿里云盘】{target_name} 上传已取消！")
-                    return None
+        try:
+            # 5. 分片上传循环
+            uploaded_size = 0
+            with open(local_path, "rb") as f:
+                for part_info in part_info_list or []:
+                    if global_vars.is_transfer_stopped(local_path.as_posix()):
+                        logger.info(f"【阿里云盘】{target_name} 上传已取消！")
+                        return None
 
-                # 计算分片参数
-                part_num = part_info["part_number"]
-                start = (part_num - 1) * chunk_size
-                end = min(start + chunk_size, file_size)
-                current_chunk_size = end - start
+                    # 计算分片参数
+                    part_num = part_info["part_number"]
+                    start = (part_num - 1) * chunk_size
+                    end = min(start + chunk_size, file_size)
+                    current_chunk_size = end - start
 
-                # 更新进度条（已存在的分片）
-                if part_num in uploaded_parts:
-                    uploaded_size += current_chunk_size
-                    progress_callback((uploaded_size * 100) / file_size)
-                    continue
+                    # 更新进度条（已存在的分片）
+                    if part_num in uploaded_parts:
+                        uploaded_size += current_chunk_size
+                        if file_size > 0:
+                            progress_callback((uploaded_size * 100) / file_size)
+                        continue
 
-                # 准备分片数据
-                f.seek(start)
-                data = f.read(current_chunk_size)
+                    # 准备分片数据
+                    f.seek(start)
+                    data = f.read(current_chunk_size)
 
-                # 上传分片（带重试逻辑）
-                success = False
-                for attempt in range(3):  # 最大重试次数
-                    try:
-                        # 获取当前上传地址（可能刷新）
-                        if attempt > 0:
-                            new_urls = self._refresh_upload_urls(
-                                drive_id=target_dir.drive_id,
-                                file_id=file_id,
-                                upload_id=upload_id,
-                                part_numbers=[part_num],
+                    # 上传分片（带重试逻辑）
+                    success = False
+                    for attempt in range(3):  # 最大重试次数
+                        try:
+                            # 获取当前上传地址（可能刷新）
+                            if attempt > 0:
+                                new_urls = self._refresh_upload_urls(
+                                    drive_id=target_dir.drive_id,
+                                    file_id=file_id,
+                                    upload_id=upload_id,
+                                    part_numbers=[part_num],
+                                )
+                                upload_url = new_urls[0]["upload_url"]
+                            else:
+                                upload_url = part_info["upload_url"]
+                            # 执行上传
+                            logger.info(
+                                f"【阿里云盘】开始 第{attempt + 1}次 上传 {target_name} 分片 {part_num} ..."
                             )
-                            upload_url = new_urls[0]["upload_url"]
-                        else:
-                            upload_url = part_info["upload_url"]
-                        # 执行上传
-                        logger.info(
-                            f"【阿里云盘】开始 第{attempt + 1}次 上传 {target_name} 分片 {part_num} ..."
-                        )
-                        response = self._upload_part(upload_url=upload_url, data=data)
-                        if response is None:
-                            continue
-                        if response.status_code == 200:
-                            success = True
-                            break
-                        else:
+                            response = self._upload_part(upload_url=upload_url, data=data)
+                            if response is None:
+                                continue
+                            if response.status_code == 200:
+                                success = True
+                                break
+                            else:
+                                logger.warn(
+                                    f"【阿里云盘】{target_name} 分片 {part_num} 第 {attempt + 1} 次上传失败：{response.text}！"
+                                )
+                        except Exception as e:
                             logger.warn(
-                                f"【阿里云盘】{target_name} 分片 {part_num} 第 {attempt + 1} 次上传失败：{response.text}！"
+                                f"【阿里云盘】{target_name} 分片 {part_num} 上传异常: {str(e)}！"
                             )
-                    except Exception as e:
-                        logger.warn(
-                            f"【阿里云盘】{target_name} 分片 {part_num} 上传异常: {str(e)}！"
+
+                    # 处理上传结果
+                    if success:
+                        uploaded_parts.add(part_num)
+                        uploaded_size += current_chunk_size
+                        if file_size > 0:
+                            progress_callback((uploaded_size * 100) / file_size)
+                    else:
+                        raise Exception(
+                            f"【阿里云盘】{target_name} 分片 {part_num} 上传失败！"
                         )
 
-                # 处理上传结果
-                if success:
-                    uploaded_parts.add(part_num)
-                    uploaded_size += current_chunk_size
-                    progress_callback((uploaded_size * 100) / file_size)
-                else:
-                    raise Exception(
-                        f"【阿里云盘】{target_name} 分片 {part_num} 上传失败！"
-                    )
-
-        # 6. 关闭进度条
-        progress_callback(100)
-
-        # 7. 完成上传
-        result = self._complete_upload(
-            drive_id=target_dir.drive_id, file_id=file_id, upload_id=upload_id
-        )
-        if not result:
-            raise Exception("【阿里云盘】完成上传失败！")
-        if result.get("code"):
-            logger.warn(
-                f"【阿里云盘】{target_name} 上传失败：{result.get('message')}！"
+            # 6. 完成上传
+            result = self._complete_upload(
+                drive_id=target_dir.drive_id, file_id=file_id, upload_id=upload_id
             )
-        return self.__get_fileitem(result, parent=target_dir.path)
+            if not result:
+                raise Exception("【阿里云盘】完成上传失败！")
+            if result.get("code"):
+                logger.warn(
+                    f"【阿里云盘】{target_name} 上传失败：{result.get('message')}！"
+                )
+                return None
+            return self.__get_fileitem(result, parent=target_dir.path)
+        finally:
+            progress_callback(100)
 
     def download(self, fileitem: schemas.FileItem, path: Path = None) -> Optional[Path]:
         """
-        带实时进度显示的下载
+        带实时进度显示的下载；异源 CDN 直链剥离 Authorization 头，取消/异常清理残片并结束进度条。
         """
         download_info = self._request_api(
             "POST",
             "/adrive/v1.0/openFile/getDownloadUrl",
             json={
-                "drive_id": fileitem.drive_id,
+                "drive_id": fileitem.drive_id or self._default_drive_id,
                 "file_id": fileitem.fileid,
             },
         )
@@ -752,9 +868,11 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
         # 初始化进度条
         logger.info(f"【阿里云盘】开始下载: {fileitem.name} -> {local_path}")
         progress_callback = transfer_process(Path(fileitem.path).as_posix())
+        completed = False
+        cancelled = False
 
         try:
-            # 构建请求头，包含必要的认证信息
+            # 构建请求头，异源 CDN 直链不附带 Bearer token
             headers = {
                 "User-Agent": settings.NORMAL_USER_AGENT,
                 "Referer": "https://www.aliyundrive.com/",
@@ -766,11 +884,10 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
                 "Sec-Fetch-Mode": "cors",
                 "Sec-Fetch-Site": "cross-site",
             }
-
-            # 如果有access_token，添加到请求头
-            if self.access_token:
+            if self._is_same_origin(download_url, self.base_url) and self.access_token:
                 headers["Authorization"] = f"Bearer {self.access_token}"
 
+            local_path.parent.mkdir(parents=True, exist_ok=True)
             request_utils = RequestUtils(headers=headers)
             with request_utils.get_stream(download_url, raise_exception=True) as r:
                 r.raise_for_status()
@@ -779,7 +896,8 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
                     for chunk in r.iter_content(chunk_size=self.chunk_size):
                         if global_vars.is_transfer_stopped(fileitem.path):
                             logger.info(f"【阿里云盘】{fileitem.path} 下载已取消！")
-                            return None
+                            cancelled = True
+                            break
                         if chunk:
                             f.write(chunk)
                             # 更新进度
@@ -788,43 +906,90 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
                                 progress = (downloaded_size * 100) / file_size
                                 progress_callback(progress)
 
-                # 完成下载
-                progress_callback(100)
-                logger.info(f"【阿里云盘】下载完成: {fileitem.name}")
-                return local_path
+            if cancelled:
+                return None
+            completed = True
+            logger.info(f"【阿里云盘】下载完成: {fileitem.name}")
+            return local_path
         except Exception as e:
             logger.error(f"【阿里云盘】下载失败: {fileitem.name} - {str(e)}")
-            if local_path.exists():
-                local_path.unlink()
             return None
+        finally:
+            if not completed and local_path.exists():
+                try:
+                    local_path.unlink()
+                except OSError:
+                    pass
+            progress_callback(100)
 
     def check(self) -> bool:
         return self.access_token is not None
 
     def delete(self, fileitem: schemas.FileItem) -> bool:
         """
-        删除文件/目录
+        删除文件/目录；校验参数、防删根目录并严格检查接口返回状态。
         """
+        if not fileitem:
+            return False
+        if fileitem.path:
+            if self._has_parent_traversal(fileitem.path):
+                logger.warn(f"【阿里云盘】拒绝删除非法路径：{fileitem.path}")
+                return False
+            normalized_del = posixpath.normpath(str(fileitem.path).replace("\\", "/"))
+            if normalized_del.startswith("//"):
+                normalized_del = "/" + normalized_del.lstrip("/")
+            if normalized_del in ("/", ".", ".."):
+                logger.warn(f"【阿里云盘】不允许删除根目录：{fileitem.path}")
+                return False
+        file_id = fileitem.fileid
+        drive_id = fileitem.drive_id
+        if not file_id and fileitem.path:
+            resolved = self.get_item(Path(fileitem.path), drive_id=drive_id)
+            if resolved:
+                file_id = resolved.fileid
+                drive_id = drive_id or resolved.drive_id
+        if not file_id:
+            logger.warn(f"【阿里云盘】删除失败：缺少 fileid ({fileitem.path})")
+            return False
         try:
-            self._request_api(
+            resp = self._request_api(
                 "POST",
                 "/adrive/v1.0/openFile/recyclebin/trash",
-                json={"drive_id": fileitem.drive_id, "file_id": fileitem.fileid},
+                json={"drive_id": drive_id or self._default_drive_id, "file_id": file_id},
             )
+            if resp is None:
+                return False
+            if isinstance(resp, dict) and resp.get("code"):
+                logger.warn(f"【阿里云盘】删除失败: {resp.get('code')} {resp.get('message')}")
+                return False
             return True
-        except requests.exceptions.HTTPError:
+        except (requests.exceptions.HTTPError, NoCheckInException, SessionInvalidException) as e:
+            logger.error(f"【阿里云盘】删除失败: {e}")
             return False
 
     def rename(self, fileitem: schemas.FileItem, name: str) -> bool:
         """
         重命名文件/目录
         """
+        if not fileitem or not self._is_safe_single_name(name):
+            logger.warn(f"【阿里云盘】重命名参数非法: {getattr(fileitem, 'path', None)} -> {name}")
+            return False
+        file_id = fileitem.fileid
+        drive_id = fileitem.drive_id
+        if not file_id and fileitem.path:
+            resolved = self.get_item(Path(fileitem.path), drive_id=drive_id)
+            if resolved:
+                file_id = resolved.fileid
+                drive_id = drive_id or resolved.drive_id
+        if not file_id:
+            logger.warn(f"【阿里云盘】重命名失败：缺少 fileid ({fileitem.path})")
+            return False
         resp = self._request_api(
             "POST",
             "/adrive/v1.0/openFile/update",
             json={
-                "drive_id": fileitem.drive_id,
-                "file_id": fileitem.fileid,
+                "drive_id": drive_id or self._default_drive_id,
+                "file_id": file_id,
                 "name": name,
             },
         )
@@ -928,12 +1093,27 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
 
     def copy(self, fileitem: schemas.FileItem, path: Path, new_name: str) -> bool:
         """
-        复制文件到指定路径
+        复制文件到指定路径；判空并校验重命名结果。
         :param fileitem: 要复制的文件项
         :param path: 目标目录路径
         :param new_name: 新文件名
         """
-        dest_fileitem = self.get_item(path, drive_id=fileitem.drive_id)
+        if not fileitem or not self._is_safe_single_name(new_name):
+            logger.warn(f"【阿里云盘】复制参数非法: {getattr(fileitem, 'path', None)} -> {new_name}")
+            return False
+        orig_path = fileitem.path
+        drive_id = fileitem.drive_id
+        if not fileitem.fileid:
+            if not orig_path:
+                return False
+            resolved = self.get_item(Path(orig_path), drive_id=drive_id)
+            if not resolved or not resolved.fileid:
+                logger.warn(f"【阿里云盘】获取源文件 {orig_path} 失败！")
+                return False
+            fileitem = resolved
+            drive_id = drive_id or resolved.drive_id
+        drive_id = drive_id or self._default_drive_id
+        dest_fileitem = self.get_item(path, drive_id=drive_id)
         if not dest_fileitem or dest_fileitem.type != "dir":
             logger.warn(f"【阿里云盘】目标路径 {path} 不存在或不是目录！")
             return False
@@ -941,9 +1121,9 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
             "POST",
             "/adrive/v1.0/openFile/copy",
             json={
-                "drive_id": fileitem.drive_id,
+                "drive_id": drive_id,
                 "file_id": fileitem.fileid,
-                "to_drive_id": fileitem.drive_id,
+                "to_drive_id": drive_id,
                 "to_parent_file_id": dest_fileitem.fileid,
             },
         )
@@ -952,11 +1132,26 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
         if resp.get("code"):
             logger.warn(f"【阿里云盘】复制文件失败: {resp.get('message')}")
             return False
-        # 重命名
-        new_path = Path(path) / fileitem.name
-        new_file = self._delay_get_item(new_path)
-        self.rename(new_file, new_name)
-        return True
+        if fileitem.name == new_name:
+            return True
+        # 重命名：优先使用 copy 响应中的 file_id，否则延迟按路径查找并判空
+        copied_file_id = resp.get("file_id")
+        if copied_file_id:
+            new_file = schemas.FileItem(
+                storage=self.schema.value,
+                fileid=copied_file_id,
+                drive_id=drive_id,
+                path=(Path(path) / (fileitem.name or new_name)).as_posix(),
+                name=fileitem.name,
+                type=fileitem.type,
+            )
+        else:
+            new_path = Path(path) / fileitem.name
+            new_file = self._delay_get_item(new_path)
+        if not new_file:
+            logger.warn(f"【阿里云盘】复制后未找到目标文件，无法重命名为 {new_name}")
+            return False
+        return bool(self.rename(new_file, new_name))
 
     def move(self, fileitem: schemas.FileItem, path: Path, new_name: str) -> bool:
         """
@@ -965,8 +1160,23 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
         :param path: 目标目录路径
         :param new_name: 新文件名
         """
+        if not fileitem or not self._is_safe_single_name(new_name):
+            logger.warn(f"【阿里云盘】移动参数非法: {getattr(fileitem, 'path', None)} -> {new_name}")
+            return False
+        orig_path = fileitem.path
+        drive_id = fileitem.drive_id
+        if not fileitem.fileid:
+            if not orig_path:
+                return False
+            resolved = self.get_item(Path(orig_path), drive_id=drive_id)
+            if not resolved or not resolved.fileid:
+                logger.warn(f"【阿里云盘】获取源文件 {orig_path} 失败！")
+                return False
+            fileitem = resolved
+            drive_id = drive_id or resolved.drive_id
+        drive_id = drive_id or self._default_drive_id
         src_fid = fileitem.fileid
-        target_fileitem = self.get_item(path, drive_id=fileitem.drive_id)
+        target_fileitem = self.get_item(path, drive_id=drive_id)
         if not target_fileitem or target_fileitem.type != "dir":
             logger.warn(f"【阿里云盘】目标路径 {path} 不存在或不是目录！")
             return False
@@ -975,7 +1185,7 @@ class AliPan(StorageBase, metaclass=WeakSingleton):
             "POST",
             "/adrive/v1.0/openFile/move",
             json={
-                "drive_id": fileitem.drive_id,
+                "drive_id": drive_id,
                 "file_id": src_fid,
                 "to_parent_file_id": target_fileitem.fileid,
                 "new_name": new_name,

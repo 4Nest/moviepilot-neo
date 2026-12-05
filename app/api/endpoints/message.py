@@ -7,12 +7,12 @@ from starlette.responses import PlainTextResponse
 
 from app import schemas
 from app.chain.message import MessageChain
-from app.core.security import verify_token, verify_apitoken
+from app.core.security import verify_apitoken
 from app.db import get_async_db
 from app.db.models import User
 from app.db.message_oper import MessageOper
 from app.db.systemconfig_oper import SystemConfigOper
-from app.db.user_oper import get_current_admin
+from app.db.user_oper import get_current_admin, get_current_admin_async
 from app.helper.service import ServiceConfigHelper
 from app.log import logger
 from app.modules.wechat.WXBizMsgCrypt3 import WXBizMsgCrypt
@@ -146,7 +146,7 @@ async def web_message(
 
 @router.get("/web", summary="获取WEB消息", response_model=List[dict])
 async def get_web_message(
-    _: schemas.TokenPayload = Depends(verify_token),
+    _: User = Depends(get_current_admin_async),
     db: AsyncSession = Depends(get_async_db),
     page: Optional[int] = 1,
     count: Optional[int] = 20,
@@ -167,7 +167,7 @@ async def get_web_message(
 
 @router.get("/notification", summary="获取通知消息", response_model=List[schemas.NotificationHistoryItem])
 async def get_notification_message(
-    _: schemas.TokenPayload = Depends(verify_token),
+    _: User = Depends(get_current_admin_async),
     db: AsyncSession = Depends(get_async_db),
     page: Optional[int] = 1,
     count: Optional[int] = 20,
@@ -189,7 +189,7 @@ async def get_notification_message(
 @router.delete("/notification", summary="清理通知消息", response_model=schemas.Response)
 async def clear_notification_message(
     scope: schemas.NotificationClearScope = schemas.NotificationClearScope.All,
-    _: schemas.TokenPayload = Depends(verify_token),
+    _: User = Depends(get_current_admin_async),
 ):
     """
     记录通知中心清理时间，后续通知历史查询会在服务端过滤。

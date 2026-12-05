@@ -1,6 +1,8 @@
 import ast
 import asyncio
 import copy
+import hmac
+import ipaddress
 import os
 import json
 import re
@@ -23,21 +25,31 @@ from anyio import Path as AsyncPath
 from app.helper.sites import SitesHelper  # noqa  # noqa
 from fastapi import APIRouter, Body, Depends, HTTPException, Header, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
-import jwt
 import requests
-from jinja2 import Environment, TemplateSyntaxError
+from jinja2 import TemplateSyntaxError, nodes as jinja_nodes
+from jinja2.sandbox import ImmutableSandboxedEnvironment
 from pydantic import TypeAdapter, ValidationError
 
 from app import schemas
 from app.chain.media import MediaChain
+from app.chain._subscribe_state import (
+    SUBSCRIBE_BACKFILL_FIELDS,
+    normalize_subscribe_media_type,
+)
 from app.chain.mediaserver import MediaServerChain
 from app.chain.search import SearchChain
 from app.chain.system import SystemChain
-from app.core.config import global_vars, settings
+from app.core.config import (
+    SENSITIVE_READ_BLOCKLIST,
+    SENSITIVE_WRITE_BLOCKLIST,
+    global_vars,
+    settings,
+)
 from app.core.event import eventmanager
 from app.core.metainfo import MetaInfo
 from app.core.module import ModuleManager
-from app.core.security import verify_apitoken, verify_resource_token, verify_token
+from app.core import security as core_security
+from app.core.security import verify_apitoken, verify_resource_token
 from app.db.models import User
 from app.db.systemconfig_oper import SystemConfigOper
 from app.db.user_oper import (
@@ -45,6 +57,7 @@ from app.db.user_oper import (
     get_current_admin,
     get_current_admin_async,
 )
+from app.helper.directory import validate_download_save_path
 from app.helper.image import ImageHelper
 from app.helper.locale import LocaleHelper
 from app.helper.log import LogHelper, build_filter_criteria, normalize_scope_identifier
@@ -59,16 +72,29 @@ from app.helper.progress import ProgressHelper
 from app.helper.rule import RuleHelper
 from app.helper.server import MoviePilotServerHelper
 from app.helper.system import SystemHelper
+from app.helper.torrent import normalize_filter_pattern
 from app.log import NonBlockingFileHandler, logger
 from app.scheduler import Scheduler
 from app.schemas import ConfigChangeEventData
-from app.schemas.types import ContentType, SystemConfigKey, EventType
+from app.schemas.subscribe import validate_subscribe_regex_pattern
+from app.schemas.types import ContentType, MediaType, SystemConfigKey, EventType
 from app.utils.crypto import HashUtils
 from app.utils.http import RequestUtils, AsyncRequestUtils
 from app.utils import rust_accel
 from app.utils.security import SecurityUtils
 from app.utils.url import UrlUtils
 from version import APP_VERSION
+
+require_interactive_session = getattr(
+    core_security,
+    "require_interactive_session",
+    lambda *_args, **_kwargs: None,
+)
+verify_resource_admin = getattr(
+    core_security,
+    "verify_resource_admin",
+    verify_resource_token,
+)
 
 router = APIRouter()
 
@@ -111,6 +137,89 @@ _NOTIFICATION_SECRET_FIELDS = {
     },
     "apppush": {"PUSH_RELAY_KEY"},
 }
+_NOTIFICATION_ENDPOINT_FIELDS = {
+    "telegram": ("API_URL",),
+    "wechat": ("WECHAT_PROXY", "WECHAT_BOT_WS_URL"),
+    "apppush": ("PUSH_SERVER_URL",),
+}
+_OFFICIAL_NOTIFICATION_HOSTS = frozenset(
+    {
+        "api.telegram.org",
+        "qyapi.weixin.qq.com",
+    }
+)
+_FORBIDDEN_NOTIFICATION_NETWORKS = (
+    ipaddress.ip_network("169.254.0.0/16"),     # IPv4 链路本地 / AWS/GCP/Azure 元数据
+    ipaddress.ip_network("100.100.100.200/32"),  # 阿里云云元数据
+    ipaddress.ip_network("fe80::/10"),          # IPv6 链路本地
+    ipaddress.ip_network("127.0.0.0/8"),        # IPv4 回环
+    ipaddress.ip_network("::1/128"),            # IPv6 回环
+    ipaddress.ip_network("0.0.0.0/8"),          # 未指定 / 本网络
+    ipaddress.ip_network("::/128"),             # IPv6 未指定
+)
+_TEMPLATE_MAX_LENGTH = 32 * 1024
+_FORBIDDEN_TEMPLATE_NAMES = frozenset(
+    {
+        "__import__",
+        "eval",
+        "exec",
+        "open",
+        "compile",
+        "globals",
+        "locals",
+        "vars",
+        "getattr",
+        "setattr",
+        "delattr",
+        "cycler",
+        "joiner",
+        "namespace",
+        "lipsum",
+        "config",
+        "request",
+        "self",
+    }
+)
+_FORBIDDEN_TEMPLATE_FILTERS = frozenset({"attr", "map"})
+_ALLOWED_TEMPLATE_METHODS = frozenset(
+    {
+        "lower",
+        "upper",
+        "strip",
+        "lstrip",
+        "rstrip",
+        "replace",
+        "split",
+        "rsplit",
+        "join",
+        "startswith",
+        "endswith",
+        "zfill",
+        "title",
+        "capitalize",
+        "get",
+        "keys",
+        "values",
+        "items",
+        "isdigit",
+        "isnumeric",
+        "isalpha",
+        "isalnum",
+        "count",
+    }
+)
+_ALLOWED_TEMPLATE_FUNCTIONS = frozenset({"str", "int", "float", "len", "min", "max", "abs", "round", "bool"})
+_FORBIDDEN_TEMPLATE_NODE_TYPES = (
+    jinja_nodes.Import,
+    jinja_nodes.FromImport,
+    jinja_nodes.Include,
+    jinja_nodes.Extends,
+    jinja_nodes.Macro,
+    jinja_nodes.CallBlock,
+    jinja_nodes.EvalContextModifier,
+    jinja_nodes.ScopedEvalContextModifier,
+)
+_RENAME_TEMPLATE_SETTING_KEYS = frozenset({"MOVIE_RENAME_FORMAT", "TV_RENAME_FORMAT"})
 _NOTIFICATION_TEST_COOLDOWN_SECONDS = 5.0
 _notification_test_slots = threading.BoundedSemaphore(3)
 _notification_test_lock = threading.Lock()
@@ -245,8 +354,239 @@ def _present_notification_settings(value: Any) -> tuple[list[dict], list[dict]]:
     return visible, invalid
 
 
+def _normalize_endpoint_url(value: Any) -> str:
+    """规范化通知渠道的目标服务地址，用于比对是否被篡改。"""
+    if value is None:
+        return ""
+    return str(value).strip().rstrip("/").lower()
+
+
+def _is_forbidden_notification_ip(addr: Any) -> bool:
+    """
+    判断解析出的 IP（含 IPv4-mapped IPv6）是否属于通知测试绝对禁区：
+    云元数据、链路本地、回环、未指定、多播及保留地址均不可被任何配置放行。
+    """
+    candidates = [addr]
+    ipv4_mapped = getattr(addr, "ipv4_mapped", None)
+    if ipv4_mapped is not None:
+        candidates.append(ipv4_mapped)
+    for candidate in candidates:
+        if (
+            candidate.is_loopback
+            or candidate.is_link_local
+            or candidate.is_unspecified
+            or candidate.is_multicast
+            or candidate.is_reserved
+        ):
+            return True
+        if any(candidate in net for net in _FORBIDDEN_NOTIFICATION_NETWORKS):
+            return True
+    return False
+
+
+def _is_ip_in_allowed_private_networks(addr: Any, networks: list) -> bool:
+    """判断单个 IP（含 IPv4-mapped IPv6）是否命中用户显式允许的私网网段。"""
+    if not networks:
+        return False
+    candidates = [addr]
+    ipv4_mapped = getattr(addr, "ipv4_mapped", None)
+    if ipv4_mapped is not None:
+        candidates.append(ipv4_mapped)
+    for candidate in candidates:
+        if any(candidate in net for net in networks):
+            return True
+    return False
+
+
+def _validate_notification_endpoint_url(
+    url: Any,
+    *,
+    allowed_schemes: tuple[str, ...] = ("https", "http"),
+    field_name: str = "服务地址",
+) -> Optional[str]:
+    """
+    校验通知测试与保存中自定义目标服务 URL，阻断非授权协议、凭据嵌套及未授权私网/回环/云元数据 SSRF；
+    支持通过 NOTIFICATION_ALLOWED_PRIVATE_RANGES（兼容 IMAGE_PROXY_ALLOWED_PRIVATE_RANGES）
+    显式放行 NAS/Docker 内网反代等受控私网网段，同时始终拦截云元数据与回环禁区。
+    """
+    if url is None:
+        return None
+    raw = str(url).strip()
+    if not raw:
+        return None
+    parsed = urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in allowed_schemes or not parsed.netloc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{field_name}必须使用 {'/'.join(allowed_schemes)} 协议且包含有效主机",
+        )
+    if parsed.username or parsed.password:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{field_name}不允许携带账号凭据",
+        )
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        raise HTTPException(status_code=422, detail=f"{field_name}主机名无效")
+    if hostname in _OFFICIAL_NOTIFICATION_HOSTS:
+        if scheme != "https":
+            raise HTTPException(status_code=422, detail=f"{field_name}官方地址必须使用 HTTPS")
+        return raw.rstrip("/")
+    if hostname in {"localhost", "localhost.localdomain"}:
+        raise HTTPException(status_code=422, detail=f"{field_name}禁止指向本地或内网地址")
+
+    addresses = SecurityUtils._hostname_addresses(hostname)
+    if not addresses:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{field_name}禁止指向私网、回环或不可解析地址",
+        )
+    if any(_is_forbidden_notification_ip(addr) for addr in addresses):
+        raise HTTPException(
+            status_code=422,
+            detail=f"{field_name}禁止指向回环、链路本地或云元数据地址",
+        )
+    if not all(addr.is_global for addr in addresses):
+        configured_ranges = [
+            *(getattr(settings, "NOTIFICATION_ALLOWED_PRIVATE_RANGES", None) or []),
+            *(getattr(settings, "IMAGE_PROXY_ALLOWED_PRIVATE_RANGES", None) or []),
+        ]
+        allowed_networks = SecurityUtils._parse_ip_networks(configured_ranges)
+        if not allowed_networks or not all(
+            addr.is_global or _is_ip_in_allowed_private_networks(addr, allowed_networks)
+            for addr in addresses
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"{field_name}禁止指向私网、回环或不可解析地址"
+                    "（如为自建内网反代，请将对应网段加入 NOTIFICATION_ALLOWED_PRIVATE_RANGES）"
+                ),
+            )
+    return raw.rstrip("/")
+
+
+def _validate_jinja2_template_safety(template_text: str, label: str) -> None:
+    """
+    使用 ImmutableSandboxedEnvironment 对用户可配置 Jinja2 模板执行 AST 安全审计，
+    禁止 dunder/私有属性遍历、危险内建调用、高危过滤器与模板引入标签，从配置源头阻断 SSTI。
+    """
+    if not isinstance(template_text, str):
+        raise HTTPException(status_code=422, detail=f"{label}必须为字符串")
+    if len(template_text) > _TEMPLATE_MAX_LENGTH:
+        raise HTTPException(status_code=422, detail=f"{label}长度超过上限（{_TEMPLATE_MAX_LENGTH} 字符）")
+
+    sandbox_env = ImmutableSandboxedEnvironment()
+    try:
+        parsed_ast = sandbox_env.parse(template_text)
+    except TemplateSyntaxError as err:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{label} 第 {err.lineno} 行语法错误：{err.message}",
+        ) from err
+
+    for node in parsed_ast.find_all(_FORBIDDEN_TEMPLATE_NODE_TYPES):
+        raise HTTPException(
+            status_code=422,
+            detail=f"{label} 包含不允许的模板指令：{type(node).__name__}",
+        )
+
+    for node in parsed_ast.find_all(jinja_nodes.Name):
+        if node.name.startswith("_") or node.name in _FORBIDDEN_TEMPLATE_NAMES:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{label} 包含不允许的变量引用：{node.name}",
+            )
+
+    for node in parsed_ast.find_all(jinja_nodes.Getattr):
+        if node.attr.startswith("_"):
+            raise HTTPException(
+                status_code=422,
+                detail=f"{label} 禁止访问内部或私有属性：{node.attr}",
+            )
+
+    for node in parsed_ast.find_all(jinja_nodes.Getitem):
+        if isinstance(node.arg, jinja_nodes.Const) and isinstance(node.arg.value, str):
+            key_text = node.arg.value
+            if key_text.startswith("_") or "__" in key_text:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"{label} 禁止通过下标访问内部属性：{key_text}",
+                )
+
+    for node in parsed_ast.find_all(jinja_nodes.Filter):
+        if node.name in _FORBIDDEN_TEMPLATE_FILTERS or node.name.startswith("_"):
+            raise HTTPException(
+                status_code=422,
+                detail=f"{label} 包含不允许的过滤器：{node.name}",
+            )
+
+    for node in parsed_ast.find_all(jinja_nodes.Call):
+        callee = node.node
+        if isinstance(callee, jinja_nodes.Getattr):
+            if callee.attr.startswith("_") or callee.attr not in _ALLOWED_TEMPLATE_METHODS:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"{label} 禁止调用方法：{callee.attr}",
+                )
+        elif isinstance(callee, jinja_nodes.Name):
+            if callee.name not in _ALLOWED_TEMPLATE_FUNCTIONS:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"{label} 禁止调用函数：{callee.name}",
+                )
+        else:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{label} 包含不允许的动态函数调用表达式",
+            )
+
+
+def _sanitize_public_storages(value: Any) -> Any:
+    """
+    脱敏公开读取的存储列表，仅投影 type 与 name 字段，严禁向普通用户返回 config 凭据。
+    """
+    if not isinstance(value, list):
+        return value
+    sanitized = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        sanitized.append(
+            {
+                "type": item.get("type"),
+                "name": item.get("name"),
+            }
+        )
+    return sanitized
+
+
+def _preserve_missing_storage_configs(value: Any, saved_value: Any) -> Any:
+    """
+    保存存储列表时，若某条目未携带 config 字段（为 None），保底沿用库中同 type 原有配置，
+    避免兼容期前端从脱敏公开列表回写时意外清空凭据。
+    """
+    if not isinstance(value, list) or not isinstance(saved_value, list):
+        return value
+    saved_by_type = {
+        item.get("type"): item.get("config")
+        for item in saved_value
+        if isinstance(item, dict) and item.get("type") and isinstance(item.get("config"), dict)
+    }
+    merged = copy.deepcopy(value)
+    for item in merged:
+        if not isinstance(item, dict):
+            continue
+        if item.get("config") is None and item.get("type") in saved_by_type:
+            item["config"] = copy.deepcopy(saved_by_type[item["type"]])
+    return merged
+
+
 def _restore_notification_secrets(value: Any, saved_value: Any) -> list[dict]:
-    """按稳定 ID 恢复遮罩凭证，并拒绝无法绑定到原渠道的遮罩值。"""
+    """
+    按稳定 ID 恢复遮罩凭证，并拒绝无法绑定到原渠道或篡改目标服务地址的遮罩值。
+    """
     if not isinstance(value, list):
         raise HTTPException(status_code=422, detail="通知渠道配置必须是列表")
     value, _ = _ensure_notification_ids(value)
@@ -265,11 +605,25 @@ def _restore_notification_secrets(value: Any, saved_value: Any) -> list[dict]:
             continue
         saved_item = saved_by_id.get(item.get("id"))
         saved_config = saved_item.get("config", {}) if isinstance(saved_item, dict) else {}
-        for field in _NOTIFICATION_SECRET_FIELDS.get(channel_type, set()):
+        secret_fields = _NOTIFICATION_SECRET_FIELDS.get(channel_type, set())
+        uses_masked_secret = any(config.get(field) == _SECRET_MASK for field in secret_fields)
+        if uses_masked_secret:
+            # 若目标服务地址与已保存配置不一致，严禁还原遮罩凭据，防凭据被外发到攻击者主机
+            for endpoint_field in _NOTIFICATION_ENDPOINT_FIELDS.get(channel_type, ()):
+                requested_endpoint = _normalize_endpoint_url(config.get(endpoint_field))
+                saved_endpoint = _normalize_endpoint_url(
+                    saved_config.get(endpoint_field) if isinstance(saved_config, dict) else None
+                )
+                if requested_endpoint != saved_endpoint:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"修改 {endpoint_field} 后必须重新填写明文凭证，禁止复用已保存的遮罩凭证",
+                    )
+        for field in secret_fields:
             if config.get(field) != _SECRET_MASK:
                 continue
             saved_secret = saved_config.get(field) if isinstance(saved_config, dict) else None
-            if not saved_secret or saved_item.get("type") != channel_type:
+            if not saved_secret or not saved_item or saved_item.get("type") != channel_type:
                 raise HTTPException(status_code=422, detail=f"通知渠道 {item.get('name') or item.get('id')} 的凭证已失效，请重新填写")
             config[field] = saved_secret
     return value
@@ -287,8 +641,121 @@ _SETTING_VALUE_ADAPTERS = {
 }
 
 
+_SUBSCRIBE_CONFIG_REGEX_FIELDS = (
+    ("include", "包含"),
+    ("exclude", "排除"),
+    ("quality", "质量"),
+    ("resolution", "分辨率"),
+    ("effect", "特效"),
+    ("filter", "过滤规则"),
+)
+
+
+def _validate_subscribe_rule_mapping(
+    mapping: dict[str, Any],
+    *,
+    prefix: str,
+) -> dict[str, Any]:
+    """校验订阅默认配置或二级分类规则中的正则表达式与保存路径安全性。"""
+    cleaned = dict(mapping)
+    for field_name, field_label in _SUBSCRIBE_CONFIG_REGEX_FIELDS:
+        raw_pattern = cleaned.get(field_name)
+        if raw_pattern is None or (isinstance(raw_pattern, str) and not raw_pattern.strip()):
+            continue
+        if not isinstance(raw_pattern, str):
+            raise HTTPException(status_code=422, detail=f"{prefix}{field_label}必须为字符串")
+        candidate = raw_pattern.strip()
+        if field_name in ("quality", "resolution", "effect"):
+            candidate = normalize_filter_pattern(field_name, candidate) or candidate
+        try:
+            validate_subscribe_regex_pattern(field_label, candidate)
+        except ValueError as err:
+            raise HTTPException(status_code=422, detail=f"{prefix}{err}") from err
+    raw_save_path = cleaned.get("save_path")
+    if raw_save_path is not None:
+        if not isinstance(raw_save_path, str):
+            raise HTTPException(status_code=422, detail=f"{prefix}保存路径必须为字符串")
+        trimmed_path = raw_save_path.strip()
+        if trimmed_path:
+            # 允许配置中的 {name} 模板变量，校验时用安全占位片段验证允许目录范围与穿越防护
+            probe_path = trimmed_path.replace("{name}", "sample")
+            try:
+                validate_download_save_path(probe_path)
+            except ValueError as err:
+                raise HTTPException(status_code=422, detail=f"{prefix}保存路径无效：{err}") from err
+            cleaned["save_path"] = trimmed_path
+        else:
+            cleaned["save_path"] = None
+    return cleaned
+
+
+def _validate_subscribe_setting_value(key: str, value: Any) -> Any:
+    """校验订阅自动填充与默认订阅相关系统配置，拦截非法正则、越权路径与未知回填字段。"""
+    if value is None:
+        return None
+    if key == SystemConfigKey.SubscribeDownloadBackfill.value:
+        if not isinstance(value, list):
+            raise HTTPException(status_code=422, detail="订阅下载回填配置必须是字段列表")
+        allowed = set(SUBSCRIBE_BACKFILL_FIELDS)
+        validated_fields: list[str] = []
+        for item in value:
+            if not isinstance(item, str) or item.strip() not in allowed:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"订阅下载回填包含不支持的字段：{item}",
+                )
+            field_name = item.strip()
+            if field_name not in validated_fields:
+                validated_fields.append(field_name)
+        return validated_fields
+
+    if key in (
+        SystemConfigKey.DefaultMovieSubscribeConfig.value,
+        SystemConfigKey.DefaultTvSubscribeConfig.value,
+    ):
+        if not isinstance(value, dict):
+            raise HTTPException(status_code=422, detail="默认订阅规则必须是字典格式")
+        return _validate_subscribe_rule_mapping(value, prefix="默认订阅规则：")
+
+    if key == SystemConfigKey.SubscribeCategoryRules.value:
+        if not isinstance(value, list):
+            raise HTTPException(status_code=422, detail="分类订阅规则必须是列表格式")
+        validated_rules: list[dict[str, Any]] = []
+        valid_types = {MediaType.MOVIE.value, MediaType.TV.value}
+        for idx, rule in enumerate(value, start=1):
+            if not isinstance(rule, dict):
+                raise HTTPException(status_code=422, detail=f"分类订阅规则第 {idx} 条必须是对象")
+            checked = _validate_subscribe_rule_mapping(rule, prefix=f"分类订阅规则第 {idx} 条：")
+            raw_type = checked.get("type")
+            if raw_type is not None and str(raw_type).strip():
+                normalized_type = normalize_subscribe_media_type(str(raw_type))
+                if normalized_type not in valid_types:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"分类订阅规则第 {idx} 条媒体类型无效：{raw_type}",
+                    )
+                checked["type"] = normalized_type
+            raw_categories = checked.get("categories")
+            if raw_categories is not None and not isinstance(raw_categories, list):
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"分类订阅规则第 {idx} 条分类列表格式无效",
+                )
+            validated_rules.append(checked)
+        return validated_rules
+
+    return value
+
+
 def _validate_setting_value(key: str, value: Any) -> Any:
     """按配置键校验高风险系统设置，并转换为可持久化 JSON 数据。"""
+    if key in (
+        SystemConfigKey.SubscribeCategoryRules.value,
+        SystemConfigKey.DefaultMovieSubscribeConfig.value,
+        SystemConfigKey.DefaultTvSubscribeConfig.value,
+        SystemConfigKey.SubscribeDownloadBackfill.value,
+    ):
+        return _validate_subscribe_setting_value(key, value)
     adapter = _SETTING_VALUE_ADAPTERS.get(key)
     if adapter is None or value is None:
         return value
@@ -317,15 +784,8 @@ def _validate_setting_value(key: str, value: Any) -> Any:
                 detail=f"未知通知模板：{', '.join(sorted(unknown_types))}",
             )
         allowed_fields = {"title", "text", "image", "link"}
-        environment = Environment()
         for template_type, template_content in validated.items():
-            try:
-                environment.parse(template_content)
-            except TemplateSyntaxError as err:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"通知模板 {template_type} 第 {err.lineno} 行语法错误：{err.message}",
-                ) from err
+            _validate_jinja2_template_safety(template_content, f"通知模板 {template_type}")
             try:
                 template_value = ast.literal_eval(template_content)
             except (SyntaxError, ValueError) as err:
@@ -344,12 +804,54 @@ def _validate_setting_value(key: str, value: Any) -> Any:
                     status_code=422,
                     detail=f"通知模板 {template_type} 包含未知字段：{', '.join(sorted(unknown_fields))}",
                 )
+            for field_name, field_tpl in template_value.items():
+                if isinstance(field_tpl, str):
+                    _validate_jinja2_template_safety(
+                        field_tpl,
+                        f"通知模板 {template_type}.{field_name}",
+                    )
 
     return adapter.dump_python(validated, mode="json", exclude_none=True)
 
 
+def _validate_notification_test_endpoints(conf: schemas.NotificationConf) -> None:
+    """在发起测试通知出站连接前校验自定义通知服务地址安全性。"""
+    if conf.type == "telegram":
+        raw_api_url = conf.config.get("API_URL")
+        if raw_api_url:
+            _validate_notification_endpoint_url(
+                raw_api_url,
+                allowed_schemes=("https", "http"),
+                field_name="Telegram API_URL",
+            )
+    elif conf.type == "wechat":
+        raw_proxy = conf.config.get("WECHAT_PROXY")
+        if raw_proxy:
+            _validate_notification_endpoint_url(
+                raw_proxy,
+                allowed_schemes=("https", "http"),
+                field_name="企业微信代理地址 WECHAT_PROXY",
+            )
+        raw_ws = conf.config.get("WECHAT_BOT_WS_URL")
+        if raw_ws:
+            _validate_notification_endpoint_url(
+                raw_ws,
+                allowed_schemes=("wss", "ws"),
+                field_name="企业微信机器人地址 WECHAT_BOT_WS_URL",
+            )
+    elif conf.type == "apppush":
+        raw_push = conf.config.get("PUSH_SERVER_URL")
+        if raw_push:
+            _validate_notification_endpoint_url(
+                raw_push,
+                allowed_schemes=("https", "http"),
+                field_name="AppPush 服务地址 PUSH_SERVER_URL",
+            )
+
+
 def _send_test_notification(conf: schemas.NotificationConf) -> tuple[bool, Optional[str]]:
     """创建一次性客户端并发送测试消息，返回稳定失败原因。"""
+    _validate_notification_test_endpoints(conf)
     if conf.type == "telegram":
         api_url = (conf.config.get("API_URL") or "https://api.telegram.org").rstrip("/")
         token = conf.config["TELEGRAM_TOKEN"]
@@ -362,7 +864,8 @@ def _send_test_notification(conf: schemas.NotificationConf) -> tuple[bool, Optio
                 },
                 proxies=settings.PROXY,
                 timeout=20,
-                verify=False,
+                verify=True,
+                allow_redirects=False,
             )
             payload = response.json() if response.content else {}
             if response.ok and payload.get("ok") is True:
@@ -755,15 +1258,11 @@ def _collect_named_log_files(name: str) -> tuple[list[tuple[Path, str]], str]:
 
 
 def _decode_auth_jwt_payload(token: str) -> schemas.TokenPayload:
-    """校验标准 authentication JWT 令牌并解析载荷。"""
-    try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=["HS256"])
-        token_payload = schemas.TokenPayload(**payload)
-        if token_payload.purpose != "authentication":
-            raise jwt.InvalidTokenError("令牌用途不匹配")
-        return token_payload
-    except (jwt.PyJWTError, ValidationError, ValueError) as err:
-        raise HTTPException(status_code=403, detail="Invalid token") from err
+    """校验标准 authentication JWT 令牌、数据库用户活跃态与改密吊销状态。"""
+    token_payload, raw_payload = core_security._decode_jwt_payload(
+        token=token, purpose="authentication"
+    )
+    return core_security._validate_active_user_for_token(token_payload, raw_payload)
 
 
 def _resolve_log_token_payload(
@@ -780,7 +1279,7 @@ def _resolve_log_token_payload(
 
     query_token = (token or "").strip()
     if query_token:
-        if settings.API_TOKEN and query_token == settings.API_TOKEN:
+        if settings.API_TOKEN and hmac.compare_digest(query_token, settings.API_TOKEN):
             return schemas.TokenPayload(
                 sub=0,
                 username=settings.SUPERUSER,
@@ -810,11 +1309,17 @@ def _verify_log_resource_superuser(
     校验日志资源访问权限。
 
     日志接口同时服务浏览器新窗口下载、EventSource 实时流与管理端查询请求，
-    统一校验资源 Cookie / `?token=...` / Bearer 令牌后强制要求管理员身份，
-    防止普通登录用户读取敏感运行日志。
+    统一校验资源 Cookie / `?token=...` / Bearer 令牌后强制要求数据库活跃的 canonical admin，
+    防止普通登录用户或已禁用账号读取敏感运行日志。
     """
-    if not token_payload.super_user:
+    if not getattr(token_payload, "super_user", False):
         raise HTTPException(status_code=403, detail="用户权限不足")
+    sub = getattr(token_payload, "sub", None)
+    if sub not in (None, 0):
+        return core_security._validate_active_user_for_token(
+            token_payload,
+            require_admin=True,
+        )
     return token_payload
 
 
@@ -1001,6 +1506,7 @@ async def fetch_image(
     use_cache: bool = False,
     if_none_match: Optional[str] = None,
     cookies: Optional[str | dict] = None,
+    headers: Optional[dict] = None,
     allowed_domains: Optional[set[str]] = None,
 ) -> Optional[Response]:
     """
@@ -1021,28 +1527,38 @@ async def fetch_image(
     ):
         return None
 
-    image_result = await ImageHelper().async_fetch_image_with_mime_type(
-        url=fetch_url,
-        proxy=proxy,
-        use_cache=use_cache,
-        cookies=cookies,
-    )
+    effective_headers = headers
+    if effective_headers is None:
+        effective_headers = MediaServerChain().get_image_headers(
+            server=None, image_url=fetch_url
+        )
+
+    fetch_kwargs: dict[str, Any] = {
+        "url": fetch_url,
+        "proxy": proxy,
+        "use_cache": use_cache,
+        "cookies": cookies,
+    }
+    if effective_headers:
+        fetch_kwargs["headers"] = effective_headers
+
+    image_result = await ImageHelper().async_fetch_image_with_mime_type(**fetch_kwargs)
 
     if image_result:
         content, media_type = image_result
 
         # 检查 If-None-Match
         etag = HashUtils.md5(content)
-        headers = RequestUtils.generate_cache_headers(etag, max_age=86400 * 7)
-        headers["Content-Type"] = media_type
-        headers["X-Content-Type-Options"] = "nosniff"
+        resp_headers = RequestUtils.generate_cache_headers(etag, max_age=86400 * 7)
+        resp_headers["Content-Type"] = media_type
+        resp_headers["X-Content-Type-Options"] = "nosniff"
         if if_none_match == etag:
-            return Response(status_code=304, headers=headers)
+            return Response(status_code=304, headers=resp_headers)
         # 返回缓存图片
         return Response(
             content=content,
             media_type=media_type,
-            headers=headers,
+            headers=resp_headers,
         )
     return None
 
@@ -1060,16 +1576,21 @@ async def proxy_img(
     图片代理，可选是否使用代理服务器，支持 HTTP 缓存
     """
     allowed_domains = set(settings.SECURITY_IMAGE_DOMAINS)
+    clean_imgurl = SecurityUtils.strip_url_signature(imgurl)
     cookies = (
-        MediaServerChain().get_image_cookies(server=None, image_url=imgurl)
+        MediaServerChain().get_image_cookies(server=None, image_url=clean_imgurl)
         if use_cookies
         else None
+    )
+    headers = MediaServerChain().get_image_headers(
+        server=None, image_url=clean_imgurl
     )
     return await fetch_image(
         url=imgurl,
         proxy=proxy,
         use_cache=cache,
         cookies=cookies,
+        headers=headers,
         if_none_match=if_none_match,
         allowed_domains=allowed_domains,
     )
@@ -1096,7 +1617,7 @@ def get_global_setting(token: str):
     查询非敏感系统设置（默认鉴权）
     仅包含登录前UI初始化必需的字段
     """
-    if token != "moviepilot":
+    if not token or not hmac.compare_digest(str(token), "moviepilot"):
         raise HTTPException(status_code=403, detail="Forbidden")
 
     # 白名单模式，仅包含登录前UI初始化必需的字段
@@ -1159,14 +1680,19 @@ async def get_user_global_setting(
     return schemas.Response(success=True, data=info)
 
 
-@router.get("/env", summary="查询系统配置", response_model=schemas.Response)
+@router.get(
+    "/env",
+    summary="查询系统配置",
+    response_model=schemas.Response,
+    dependencies=[Depends(require_interactive_session)],
+)
 async def get_env_setting(
     _: User = Depends(get_current_admin_async),
 ) -> schemas.Response:
     """
-    查询系统环境变量，包括当前版本号（仅管理员）
+    查询系统环境变量，包括当前版本号（仅管理员交互会话，自动排除核心敏感凭据）
     """
-    info = settings.model_dump(exclude={"SECRET_KEY", "RESOURCE_SECRET_KEY"})
+    info = settings.model_dump(exclude=set(SENSITIVE_READ_BLOCKLIST))
     info.update(
         {
             "VERSION": APP_VERSION,
@@ -1200,13 +1726,29 @@ async def ping(_: User = Depends(get_current_active_user_async)) -> schemas.Resp
     return schemas.Response(success=True)
 
 
-@router.post("/env", summary="更新系统配置", response_model=schemas.Response)
+@router.post(
+    "/env",
+    summary="更新系统配置",
+    response_model=schemas.Response,
+    dependencies=[Depends(require_interactive_session)],
+)
 async def set_env_setting(
     env: dict, _: User = Depends(get_current_admin_async)
 ):
     """
-    更新系统环境变量（仅管理员）
+    更新系统环境变量（仅管理员交互会话）
     """
+    if not isinstance(env, dict):
+        raise HTTPException(status_code=422, detail="配置载荷必须是字典")
+    blocked_keys = [k for k in env if k in SENSITIVE_WRITE_BLOCKLIST]
+    if blocked_keys:
+        raise HTTPException(
+            status_code=403,
+            detail=f"安全配置项禁止通过接口修改：{', '.join(sorted(blocked_keys))}",
+        )
+    for tpl_key in _RENAME_TEMPLATE_SETTING_KEYS:
+        if tpl_key in env and env[tpl_key] is not None:
+            _validate_jinja2_template_safety(env[tpl_key], f"重命名模板 {tpl_key}")
 
     result = settings.update_settings(env=env)
     # 统计成功和失败的结果
@@ -1216,7 +1758,7 @@ async def set_env_setting(
     if failed_updates:
         return schemas.Response(
             success=False,
-            message=f"{', '.join([v[1] for v in failed_updates.values()])}",
+            message=", ".join(v[1] for v in failed_updates.values()),
             data={"success_updates": success_updates, "failed_updates": failed_updates},
         )
 
@@ -1240,10 +1782,10 @@ async def set_env_setting(
 async def get_progress(
     request: Request,
     process_type: str,
-    _: schemas.TokenPayload = Depends(verify_resource_token),
+    _: schemas.TokenPayload = Depends(verify_resource_admin),
 ):
     """
-    实时获取处理进度，返回格式为SSE
+    实时获取处理进度，返回格式为SSE（仅管理员资源会话）
     """
     progress = ProgressHelper(process_type)
     locale = LocaleHelper.get_current_locale()
@@ -1267,13 +1809,17 @@ async def get_public_setting(
     key: str, _: User = Depends(get_current_active_user_async)
 ) -> schemas.Response:
     """
-    查询普通用户可读取的非敏感系统设置
+    查询普通用户可读取的非敏感系统设置。
+
+    Storages 仅返回脱敏后的 {type, name} 投影，绝不暴露网盘/SMB/Alist 的 config 明文凭据。
     """
     if key in _PUBLIC_SETTINGS_KEYS:
         return schemas.Response(success=True, data={"value": getattr(settings, key)})
     if key not in _PUBLIC_SYSTEM_CONFIG_KEYS:
         raise HTTPException(status_code=404, detail="配置项不存在")
     value = SystemConfigOper().get(_PUBLIC_SYSTEM_CONFIG_KEYS[key])
+    if key == SystemConfigKey.Storages.value:
+        value = _sanitize_public_storages(value)
     return schemas.Response(success=True, data={"value": value})
 
 
@@ -1344,14 +1890,21 @@ async def sync_plugin_market_from_wiki(
     )
 
 
-@router.get("/setting/{key}", summary="查询系统设置", response_model=schemas.Response)
+@router.get(
+    "/setting/{key}",
+    summary="查询系统设置",
+    response_model=schemas.Response,
+    dependencies=[Depends(require_interactive_session)],
+)
 async def get_setting(
     key: str, _: User = Depends(get_current_admin_async)
 ) -> schemas.Response:
-    """查询系统设置（仅管理员）。"""
+    """查询系统设置（仅管理员交互会话，禁止读取敏感只读配置项与非字段属性）。"""
+    if key in SENSITIVE_READ_BLOCKLIST:
+        raise HTTPException(status_code=403, detail=f"敏感安全配置 '{key}' 不支持读取")
     if key == SystemConfigKey.AppPushCredentials.value:
         return schemas.Response(success=False, message="该内部凭据不支持直接读取")
-    if hasattr(settings, key):
+    if key in type(settings).model_fields:
         value = getattr(settings, key)
     else:
         value = SystemConfigOper().get(key)
@@ -1364,14 +1917,23 @@ async def get_setting(
     return schemas.Response(success=True, data={"value": value})
 
 
-@router.post("/setting/{key}", summary="更新系统设置", response_model=schemas.Response)
+@router.post(
+    "/setting/{key}",
+    summary="更新系统设置",
+    response_model=schemas.Response,
+    dependencies=[Depends(require_interactive_session)],
+)
 async def set_setting(
     key: str,
     value: Annotated[Union[list, dict, bool, int, str] | None, Body()] = None,
     _: User = Depends(get_current_admin_async),
 ):
-    """更新系统设置（仅管理员）。"""
-    if hasattr(settings, key):
+    """更新系统设置（仅管理员交互会话，严格拦截敏感安全配置覆写与危险模板注入）。"""
+    if key in SENSITIVE_WRITE_BLOCKLIST:
+        raise HTTPException(status_code=403, detail=f"安全配置项 '{key}' 禁止修改")
+    if key in type(settings).model_fields:
+        if key in _RENAME_TEMPLATE_SETTING_KEYS and value is not None:
+            _validate_jinja2_template_safety(value, f"重命名模板 {key}")
         success, message = settings.update_setting(key=key, value=value)
         if success:
             await eventmanager.async_send_event(
@@ -1389,6 +1951,9 @@ async def set_setting(
     if key == SystemConfigKey.Notifications.value:
         saved_value = SystemConfigOper().get(key)
         value = _restore_notification_secrets(value, saved_value)
+    elif key == SystemConfigKey.Storages.value:
+        saved_value = SystemConfigOper().get(key)
+        value = _preserve_missing_storage_configs(value, saved_value)
     value = _validate_setting_value(key, value)
     if key == SystemConfigKey.WordsSyncSources.value:
         from app.chain.words import WordsSyncChain
@@ -1412,6 +1977,7 @@ async def set_setting(
     "/notification/test",
     summary="发送测试通知",
     response_model=schemas.Response,
+    dependencies=[Depends(require_interactive_session)],
 )
 async def test_notification(
     notification_payload: Annotated[Any, Body()],
@@ -1424,6 +1990,7 @@ async def test_notification(
             SystemConfigOper().get(SystemConfigKey.Notifications),
         )[0]
         notification = schemas.NotificationConf.model_validate(restored_payload)
+        _validate_notification_test_endpoints(notification)
     except ValidationError as err:
         raise HTTPException(
             status_code=422,
@@ -1435,6 +2002,8 @@ async def test_notification(
         return _notification_test_response("RATE_LIMITED", status_code=429)
     try:
         success, reason = await anyio.to_thread.run_sync(_send_test_notification, notification)
+    except HTTPException:
+        raise
     except Exception as err:
         reason = _classify_notification_test_error(err)
         logger.error(f"发送测试通知失败：{type(err).__name__}")
@@ -1449,10 +2018,10 @@ async def test_notification(
 @router.get("/message", summary="实时消息")
 async def get_message(
     request: Request,
-    _: schemas.TokenPayload = Depends(verify_resource_token),
+    _: schemas.TokenPayload = Depends(verify_resource_admin),
 ):
     """
-    实时获取系统消息，返回格式为SSE
+    实时获取系统消息，返回格式为SSE（仅管理员资源会话，防止普通用户破坏性消费管理员系统队列）
     """
     message = MessageHelper()
 
@@ -1606,10 +2175,20 @@ async def get_logging(
                 if await request.is_disconnected():
                     break
 
-                try:
-                    path_stat = await log_path.stat()
-                except FileNotFoundError:
-                    # 轮转瞬间新文件尚未就位，先读尽旧句柄残留行后短暂等待
+                # 若上一轮轮转期间关闭了旧句柄且新文件暂未出现，先尝试重新打开，禁止对 None 调用 readline
+                if f is None:
+                    try:
+                        f = await aiofiles.open(log_path, mode="rb")
+                    except FileNotFoundError:
+                        now = time.monotonic()
+                        if now - last_emit_time >= _LOG_SSE_HEARTBEAT_INTERVAL:
+                            last_emit_time = now
+                            yield ": keepalive\n\n"
+                        await asyncio.sleep(_LOG_SSE_POLL_INTERVAL)
+                        continue
+                    new_stat = os.fstat(f.fileno())
+                    current_ino = new_stat.st_ino
+                    offset = 0
                     while True:
                         raw_line = await f.readline()
                         if not raw_line:
@@ -1619,6 +2198,22 @@ async def get_logging(
                         if line:
                             last_emit_time = time.monotonic()
                             yield f"data: {line}\n\n"
+                    continue
+
+                try:
+                    path_stat = await log_path.stat()
+                except FileNotFoundError:
+                    # 轮转瞬间新文件尚未就位，先读尽旧句柄残留行后短暂等待
+                    if f is not None:
+                        while True:
+                            raw_line = await f.readline()
+                            if not raw_line:
+                                break
+                            offset = await f.tell()
+                            line = raw_line.decode("utf-8", errors="replace").strip()
+                            if line:
+                                last_emit_time = time.monotonic()
+                                yield f"data: {line}\n\n"
                     await asyncio.sleep(_LOG_SSE_POLL_INTERVAL)
                     continue
 
@@ -1627,7 +2222,7 @@ async def get_logging(
 
                 if inode_changed or truncated:
                     # 发生 rollover 时先排空旧句柄残留行，避免旧卷末尾日志丢失
-                    if inode_changed:
+                    if inode_changed and f is not None:
                         while True:
                             raw_line = await f.readline()
                             if not raw_line:
@@ -1638,8 +2233,9 @@ async def get_logging(
                                 last_emit_time = time.monotonic()
                                 yield f"data: {line}\n\n"
 
-                    await f.close()
-                    f = None
+                    if f is not None:
+                        await f.close()
+                        f = None
                     try:
                         f = await aiofiles.open(log_path, mode="rb")
                     except FileNotFoundError:
@@ -1943,9 +2539,9 @@ async def download_logging(
 @router.get(
     "/versions", summary="查询Github所有Release版本", response_model=schemas.Response
 )
-async def latest_version(_: schemas.TokenPayload = Depends(verify_token)):
+async def latest_version(_: User = Depends(get_current_admin_async)):
     """
-    查询Github所有Release版本
+    查询Github所有Release版本（仅管理员）
     """
     version_res = await AsyncRequestUtils(
         proxies=settings.PROXY, headers=settings.GITHUB_HEADERS
@@ -1960,10 +2556,10 @@ async def latest_version(_: schemas.TokenPayload = Depends(verify_token)):
 @router.post("/words/sync", summary="手动同步远程词表", response_model=schemas.Response)
 def sync_remote_words(
     source_url: Optional[str] = None,
-    _: schemas.TokenPayload = Depends(verify_token),
+    _: User = Depends(get_current_admin),
 ):
     """
-    立即同步远程词表。source_url 指定单个源,缺省同步全部源。
+    立即同步远程词表（仅管理员）。source_url 指定单个源,缺省同步全部源。
     远程内容追加合并到本地词表,不覆盖本地编辑。
     """
     from app.chain.words import WordsSyncChain
@@ -1976,15 +2572,15 @@ def sync_remote_words(
 
 
 @router.get("/words/sync/status", summary="查询词表同步状态", response_model=schemas.Response)
-def remote_words_sync_status(_: schemas.TokenPayload = Depends(verify_token)):
-    """返回同步源列表与各词表远程行数统计。"""
+def remote_words_sync_status(_: User = Depends(get_current_admin)):
+    """返回同步源列表与各词表远程行数统计（仅管理员）。"""
     from app.chain.words import WordsSyncChain
     return schemas.Response(success=True, data=WordsSyncChain.status())
 
 
 @router.get("/words/synced", summary="查询远程同步词表内容", response_model=schemas.Response)
-def remote_synced_words(_: schemas.TokenPayload = Depends(verify_token)):
-    """返回各类词表的远程同步内容(按源分组),供前端单独展示。"""
+def remote_synced_words(_: User = Depends(get_current_admin)):
+    """返回各类词表的远程同步内容(按源分组),供前端单独展示（仅管理员）。"""
     from app.chain.words import WordsSyncChain
     from app.chain.words import WORDS_TABLE_IDS
     data = {
@@ -2002,7 +2598,7 @@ def ruletest(
     title: str,
     rulegroup_name: str,
     subtitle: Optional[str] = None,
-    _: schemas.TokenPayload = Depends(verify_token),
+    _: User = Depends(get_current_admin),
 ):
     """
     过滤规则测试，规则类型 1-订阅，2-洗版，3-搜索
@@ -2071,9 +2667,9 @@ def ruletest(
 @router.get(
     "/nettest/targets", summary="获取网络测试目标", response_model=schemas.Response
 )
-async def nettest_targets(_: schemas.TokenPayload = Depends(verify_token)):
+async def nettest_targets(_: User = Depends(get_current_admin_async)):
     """
-    获取网络测试目标。
+    获取网络测试目标（仅管理员）。
 
     这里只返回前端渲染所需的最小信息，避免把可请求 URL、内容校验规则和
     跳转白名单暴露给客户端。
@@ -2094,7 +2690,7 @@ async def nettest_targets(_: schemas.TokenPayload = Depends(verify_token)):
 @router.get("/nettest", summary="测试网络连通性")
 async def nettest(
     target_id: str,
-    _: schemas.TokenPayload = Depends(verify_token),
+    _: User = Depends(get_current_admin_async),
 ):
     """
     按服务端下发的目标 ID 测试网络连通性。
@@ -2180,9 +2776,9 @@ async def nettest(
 @router.get(
     "/modulelist", summary="查询已加载的模块ID列表", response_model=schemas.Response
 )
-def modulelist(_: schemas.TokenPayload = Depends(verify_token)):
+def modulelist(_: User = Depends(get_current_admin)):
     """
-    查询已加载的模块ID列表
+    查询已加载的模块ID列表（仅管理员）
     """
     modules = []
     for module_id, module in ModuleManager().get_modules().items():
@@ -2204,18 +2800,23 @@ def modulelist(_: schemas.TokenPayload = Depends(verify_token)):
 @router.get(
     "/moduletest/{moduleid}", summary="模块可用性测试", response_model=schemas.Response
 )
-def moduletest(moduleid: str, _: schemas.TokenPayload = Depends(verify_token)):
+def moduletest(moduleid: str, _: User = Depends(get_current_admin)):
     """
-    模块可用性测试接口
+    模块可用性测试接口（仅管理员）
     """
     state, errmsg = ModuleManager().test(moduleid)
     return schemas.Response(success=state, message=errmsg)
 
 
-@router.get("/restart", summary="重启系统", response_model=schemas.Response)
+@router.get(
+    "/restart",
+    summary="重启系统",
+    response_model=schemas.Response,
+    dependencies=[Depends(require_interactive_session)],
+)
 def restart_system(_: User = Depends(get_current_admin)):
     """
-    重启系统（仅管理员）
+    重启系统（仅管理员交互会话）
     """
     if not SystemHelper.can_restart():
         return schemas.Response(success=False, message="当前运行环境不支持重启操作！")
@@ -2223,7 +2824,12 @@ def restart_system(_: User = Depends(get_current_admin)):
     return schemas.Response(success=ret, message=msg)
 
 
-@router.post("/upgrade", summary="升级并重启系统", response_model=schemas.Response)
+@router.post(
+    "/upgrade",
+    summary="升级并重启系统",
+    response_model=schemas.Response,
+    dependencies=[Depends(require_interactive_session)],
+)
 def upgrade_system(
     mode: Annotated[str | None, Body()] = None,
     _: User = Depends(get_current_admin),

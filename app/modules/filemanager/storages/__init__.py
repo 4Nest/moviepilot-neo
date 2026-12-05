@@ -1,6 +1,7 @@
 from abc import ABCMeta, abstractmethod
 from pathlib import Path, PurePosixPath
 from typing import Optional, List, Dict, Tuple, Callable, Union
+from urllib.parse import urlparse
 
 from tqdm import tqdm
 
@@ -8,7 +9,10 @@ from app import schemas
 from app.helper.progress import ProgressHelper
 from app.helper.storage import StorageHelper
 from app.log import logger
+from app.schemas.exception import StorageQueryError
 from app.utils.crypto import HashUtils
+
+__all__ = ["StorageBase", "StorageQueryError", "transfer_process"]
 
 
 def transfer_process(path: str) -> Callable[[int | float], None]:
@@ -18,11 +22,15 @@ def transfer_process(path: str) -> Callable[[int | float], None]:
     pbar = tqdm(total=100, desc="进度", unit="%")
     progress = ProgressHelper(HashUtils.md5(path))
     progress.start()
+    closed = False
 
     def update_progress(percent: Union[int, float]) -> None:
         """
-        更新进度百分比
+        更新进度百分比（重复调用 100 时保持幂等）
         """
+        nonlocal closed
+        if closed:
+            return
         percent_value = round(percent, 2) if isinstance(percent, float) else percent
         pbar.n = percent_value
         # 更新进度
@@ -30,6 +38,7 @@ def transfer_process(path: str) -> Callable[[int | float], None]:
         progress.update(value=percent_value, text=f"{path} 进度：{percent_value}%")
         # 完成时结束
         if percent_value >= 100:
+            closed = True
             progress.end()
             pbar.close()
 
@@ -104,6 +113,48 @@ class StorageBase(metaclass=ABCMeta):
         """
         self.storagehelper.reset_storage(self.schema.value)
         self.init_storage()
+
+    @staticmethod
+    def _is_safe_single_name(name: Optional[str]) -> bool:
+        """
+        校验文件名或目录名是否为单一安全名称，拒绝空名、路径分隔符与目录穿越段。
+        """
+        if not name or not isinstance(name, str):
+            return False
+        if name in (".", ".."):
+            return False
+        if "/" in name or "\\" in name or "\x00" in name:
+            return False
+        return True
+
+    @staticmethod
+    def _is_same_origin(url: str, base_url: str) -> bool:
+        """
+        判断目标下载 URL 与存储服务基础 URL 是否同源，防止向第三方 CDN/直链泄露鉴权头。
+        """
+        if not url or not base_url:
+            return False
+        parsed_url = urlparse(url)
+        parsed_base = urlparse(base_url)
+        if not parsed_url.scheme or not parsed_url.hostname:
+            return False
+        if not parsed_base.scheme or not parsed_base.hostname:
+            return False
+
+        def _effective_port(parsed) -> Optional[int]:
+            if parsed.port is not None:
+                return parsed.port
+            if parsed.scheme.lower() == "https":
+                return 443
+            if parsed.scheme.lower() == "http":
+                return 80
+            return None
+
+        return (
+            parsed_url.scheme.lower() == parsed_base.scheme.lower()
+            and parsed_url.hostname.lower() == parsed_base.hostname.lower()
+            and _effective_port(parsed_url) == _effective_port(parsed_base)
+        )
 
     @staticmethod
     def _safe_download_name(name: Optional[str]) -> Optional[str]:
@@ -282,51 +333,56 @@ class StorageBase(metaclass=ABCMeta):
         """
         pass
 
-    def snapshot(self, path: Path, last_snapshot_time: float = None, max_depth: int = 5) -> Dict[str, Dict]:
+    def snapshot(
+        self, path: Path, last_snapshot_time: float = None, max_depth: int = 5
+    ) -> Optional[Dict[str, Dict]]:
         """
-        快照文件系统，输出所有层级文件信息（不含目录）
+        快照文件系统，输出所有层级文件信息（不含目录）。
+        根路径不可达或遍历出错时返回 None，避免调用方把失败结果误当作空目录基线。
         :param path: 路径
         :param last_snapshot_time: 上次快照时间，用于增量快照
         :param max_depth: 最大递归深度，避免过深遍历
         """
-        files_info = {}
+        files_info: Dict[str, Dict] = {}
 
-        def __snapshot_file(_fileitm: schemas.FileItem, current_depth: int = 0):
+        def __snapshot_file(_fileitm: schemas.FileItem, current_depth: int = 0) -> None:
             """
             递归获取文件信息
             """
-            try:
-                if _fileitm.type == "dir":
-                    # 检查递归深度限制
-                    if current_depth >= max_depth:
-                        return
+            if _fileitm.type == "dir":
+                # 检查递归深度限制
+                if current_depth >= max_depth:
+                    return
 
-                    # 增量检查：如果目录修改时间早于上次快照，跳过
-                    if (self.snapshot_check_folder_modtime and
-                            last_snapshot_time and
-                            _fileitm.modify_time and
-                            _fileitm.modify_time <= last_snapshot_time):
-                        return
+                # 增量检查：如果目录修改时间早于上次快照，跳过
+                if (
+                    self.snapshot_check_folder_modtime
+                    and last_snapshot_time
+                    and _fileitm.modify_time
+                    and _fileitm.modify_time <= last_snapshot_time
+                ):
+                    return
 
-                    # 遍历子文件
-                    sub_files = self.list(_fileitm)
-                    for sub_file in sub_files:
-                        __snapshot_file(sub_file, current_depth + 1)
-                else:
-                    # 记录文件的完整信息用于比对（始终包含所有文件，由 compare_snapshots 负责检测变化）
-                    files_info[_fileitm.path] = {
-                        'size': _fileitm.size or 0,
-                        'modify_time': getattr(_fileitm, 'modify_time', 0),
-                        'type': _fileitm.type
-                    }
+                # 遍历子文件
+                sub_files = self.list(_fileitm)
+                for sub_file in sub_files:
+                    __snapshot_file(sub_file, current_depth + 1)
+            else:
+                # 记录文件的完整信息用于比对（始终包含所有文件，由 compare_snapshots 负责检测变化）
+                files_info[_fileitm.path] = {
+                    'size': _fileitm.size or 0,
+                    'modify_time': getattr(_fileitm, 'modify_time', 0),
+                    'type': _fileitm.type,
+                }
 
-            except Exception as e:
-                logger.debug(f"Snapshot error for {_fileitm.path}: {e}")
+        try:
+            fileitem = self.get_item_strict(path)
+            if not fileitem:
+                logger.warn(f"Snapshot target unavailable for {path}")
+                return None
 
-        fileitem = self.get_item(path)
-        if not fileitem:
-            return {}
-
-        __snapshot_file(fileitem)
-
-        return files_info
+            __snapshot_file(fileitem)
+            return files_info
+        except Exception as e:
+            logger.warn(f"Snapshot error for {path}: {e}")
+            return None

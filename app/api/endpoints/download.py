@@ -4,7 +4,7 @@ import re
 from typing import Any, List, Annotated, Literal, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from fastapi import APIRouter, Depends, Body
+from fastapi import APIRouter, Depends, Body, HTTPException
 from torrentool.api import Torrent
 
 from app import schemas
@@ -26,6 +26,20 @@ from app.utils.media import normalize_media_source, resolve_media_identity
 router = APIRouter()
 MediaSource = Literal["themoviedb", "douban", "bangumi", "anilist"]
 _IMDB_ID_PATTERN = re.compile(r"^tt\d+$", re.IGNORECASE)
+_TORRENT_HASH_PATTERN = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
+
+
+def _validate_torrent_hash(hash_string: str) -> str:
+    """校验单个下载任务 InfoHash，拒绝 all、| 拼接及任意非十六进制输入。"""
+    normalized = (hash_string or "").strip()
+    if (
+        not normalized
+        or normalized.lower() == "all"
+        or "|" in normalized
+        or not _TORRENT_HASH_PATTERN.fullmatch(normalized)
+    ):
+        raise HTTPException(status_code=400, detail="无效的任务 Hash")
+    return normalized
 
 
 def _prepare_manual_torrent(
@@ -238,8 +252,6 @@ def download(
     # 种子信息
     torrentinfo = TorrentInfo()
     torrentinfo.from_dict(torrent_in.model_dump())
-    # 手动下载始终使用选择的下载器
-    torrentinfo.site_downloader = downloader
     # 上下文
     context = Context(
         meta_info=metainfo, media_info=mediainfo, torrent_info=torrentinfo
@@ -247,6 +259,7 @@ def download(
     did = DownloadChain().download_single(
         context=context,
         username=current_user.name,
+        downloader=downloader,
         save_path=save_path,
         source="Manual",
     )
@@ -374,26 +387,28 @@ def add(
 def start(
     hashString: str,
     name: Optional[str] = None,
-    _: schemas.TokenPayload = Depends(verify_token),
+    _: User = Depends(get_current_admin),
 ) -> Any:
     """
-    开如下载任务
+    开始下载任务
     """
-    ret = DownloadChain().set_downloading(hashString, "start", name=name)
-    return schemas.Response(success=True if ret else False)
+    validated_hash = _validate_torrent_hash(hashString)
+    ret = DownloadChain().set_downloading(validated_hash, "start", name=name)
+    return schemas.Response(success=bool(ret))
 
 
 @router.get("/stop/{hashString}", summary="暂停任务", response_model=schemas.Response)
 def stop(
     hashString: str,
     name: Optional[str] = None,
-    _: schemas.TokenPayload = Depends(verify_token),
+    _: User = Depends(get_current_admin),
 ) -> Any:
     """
     暂停下载任务
     """
-    ret = DownloadChain().set_downloading(hashString, "stop", name=name)
-    return schemas.Response(success=True if ret else False)
+    validated_hash = _validate_torrent_hash(hashString)
+    ret = DownloadChain().set_downloading(validated_hash, "stop", name=name)
+    return schemas.Response(success=bool(ret))
 
 
 @router.get("/clients", summary="查询可用下载器", response_model=List[dict])
@@ -440,10 +455,11 @@ def paths(_: schemas.TokenPayload = Depends(verify_token)) -> Any:
 def delete(
     hashString: str,
     name: Optional[str] = None,
-    _: schemas.TokenPayload = Depends(verify_token),
+    _: User = Depends(get_current_admin),
 ) -> Any:
     """
     删除下载任务
     """
-    ret = DownloadChain().remove_downloading(hashString, name=name)
-    return schemas.Response(success=True if ret else False)
+    validated_hash = _validate_torrent_hash(hashString)
+    ret = DownloadChain().remove_downloading(validated_hash, name=name)
+    return schemas.Response(success=bool(ret))

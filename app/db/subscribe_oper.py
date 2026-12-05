@@ -1,7 +1,11 @@
+import asyncio
+from contextlib import asynccontextmanager, contextmanager
+import copy
+import threading
 import time
-from typing import Any, Tuple, List, Optional
+from typing import Any, Dict, Tuple, List, Optional
 
-from sqlalchemy import delete as sqlalchemy_delete, select, update
+from sqlalchemy import delete as sqlalchemy_delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -10,9 +14,98 @@ from app.db import DbOper, async_db_update, db_update
 from app.db.models.subscribe import Subscribe, _UNSET as _EPISODE_GROUP_UNSET
 from app.db.models.subscribehistory import SubscribeHistory
 from app.helper.torrent import normalize_filter_payload
-from app.utils.media import MEDIA_SOURCE_ID_FIELDS, parse_media_key, resolve_media_identity
+from app.utils.media import MEDIA_SOURCE_ID_FIELDS, normalize_media_source, parse_media_key, resolve_media_identity
 
 INTEGER_FLAG_FIELDS = ("best_version", "best_version_full", "search_imdbid", "manual_total_episode", "skip_library_check")
+
+_ADD_SYNC_LOCKS_GUARD = threading.Lock()
+_ADD_SYNC_LOCKS: Dict[Tuple[Any, ...], List[Any]] = {}
+_ADD_ASYNC_LOCKS_GUARD = threading.Lock()
+_ADD_ASYNC_LOCKS: Dict[Tuple[Any, ...], List[Any]] = {}
+
+
+def _build_subscribe_add_lock_key(
+    identity_params: dict,
+    owner_username: Optional[str],
+    payload_username: Optional[str],
+) -> Tuple[Any, ...]:
+    """按规范化媒体身份、媒体类型、季号与剧集组构造新增订阅互斥锁键。"""
+    source = normalize_media_source(identity_params.get("media_source")) if identity_params.get("media_source") else None
+    media_id = _normalize_optional_text(identity_params.get("media_id"))
+    tmdbid = identity_params.get("tmdbid")
+    doubanid = _normalize_optional_text(identity_params.get("doubanid"))
+    bangumiid = identity_params.get("bangumiid")
+    anilistid = identity_params.get("anilistid")
+
+    if tmdbid is not None and not isinstance(tmdbid, bool) and str(tmdbid).strip() not in ("", "0"):
+        primary_id = ("tmdb", int(tmdbid))
+    elif source == "themoviedb" and media_id and media_id.lstrip("-").isdigit():
+        primary_id = ("tmdb", int(media_id))
+    elif doubanid and doubanid != "0":
+        primary_id = ("douban", doubanid)
+    elif source == "douban" and media_id:
+        primary_id = ("douban", media_id)
+    elif bangumiid is not None and not isinstance(bangumiid, bool) and str(bangumiid).strip() not in ("", "0"):
+        primary_id = ("bangumi", int(bangumiid))
+    elif source == "bangumi" and media_id and media_id.lstrip("-").isdigit():
+        primary_id = ("bangumi", int(media_id))
+    elif anilistid is not None and not isinstance(anilistid, bool) and str(anilistid).strip() not in ("", "0"):
+        primary_id = ("anilist", int(anilistid))
+    elif source == "anilist" and media_id and media_id.lstrip("-").isdigit():
+        primary_id = ("anilist", int(media_id))
+    elif source and media_id:
+        primary_id = (source, media_id)
+    else:
+        primary_id = ("unknown", None)
+
+    return (
+        primary_id,
+        identity_params.get("mtype"),
+        identity_params.get("season"),
+        identity_params.get("episode_group"),
+        owner_username or payload_username or "",
+    )
+
+
+@contextmanager
+def _acquire_sync_add_lock(lock_key: Tuple[Any, ...]):
+    """获取按身份键隔离的同步互斥锁，并在无等待者时回收锁条目。"""
+    with _ADD_SYNC_LOCKS_GUARD:
+        entry = _ADD_SYNC_LOCKS.get(lock_key)
+        if entry is None:
+            entry = [threading.RLock(), 0]
+            _ADD_SYNC_LOCKS[lock_key] = entry
+        entry[1] += 1
+        lock = entry[0]
+    try:
+        with lock:
+            yield
+    finally:
+        with _ADD_SYNC_LOCKS_GUARD:
+            entry[1] -= 1
+            if entry[1] <= 0 and _ADD_SYNC_LOCKS.get(lock_key) is entry:
+                _ADD_SYNC_LOCKS.pop(lock_key, None)
+
+
+@asynccontextmanager
+async def _acquire_async_add_lock(lock_key: Tuple[Any, ...]):
+    """获取按事件循环与身份键隔离的异步互斥锁，并在无等待者时回收锁条目。"""
+    loop_key = (id(asyncio.get_running_loop()), lock_key)
+    with _ADD_ASYNC_LOCKS_GUARD:
+        entry = _ADD_ASYNC_LOCKS.get(loop_key)
+        if entry is None:
+            entry = [asyncio.Lock(), 0]
+            _ADD_ASYNC_LOCKS[loop_key] = entry
+        entry[1] += 1
+        lock = entry[0]
+    try:
+        async with lock:
+            yield
+    finally:
+        with _ADD_ASYNC_LOCKS_GUARD:
+            entry[1] -= 1
+            if entry[1] <= 0 and _ADD_ASYNC_LOCKS.get(loop_key) is entry:
+                _ADD_ASYNC_LOCKS.pop(loop_key, None)
 
 def _normalize_optional_text(value: Optional[str]) -> Optional[str]:
     """将空字符串或纯空白字符串归一化为 None。"""
@@ -40,10 +133,12 @@ def _normalize_integer_flags(payload: dict, fields: Tuple[str, ...] = INTEGER_FL
             normalized_payload["save_path"]
         )
     if "version_rules" in normalized_payload and normalized_payload["version_rules"] is not None:
-        normalized_payload["version_mode"] = "all" if normalized_payload["version_rules"] else "any"
-        for rule in normalized_payload["version_rules"]:
+        version_rules = copy.deepcopy(normalized_payload["version_rules"])
+        normalized_payload["version_rules"] = version_rules
+        normalized_payload["version_mode"] = "all" if version_rules else "any"
+        for rule in version_rules:
             if isinstance(rule, dict) and isinstance(rule.get("settings"), dict):
-                rule_settings = rule["settings"]
+                rule_settings = normalize_filter_payload(rule["settings"])
                 for field in fields:
                     if isinstance(rule_settings.get(field), bool):
                         rule_settings[field] = int(rule_settings[field])
@@ -55,6 +150,7 @@ def _normalize_integer_flags(payload: dict, fields: Tuple[str, ...] = INTEGER_FL
                     rule_settings["save_path"] = _normalize_optional_text(
                         rule_settings["save_path"]
                     )
+                rule["settings"] = rule_settings
     return normalized_payload
 
 class SubscribeOper(DbOper):
@@ -150,99 +246,103 @@ class SubscribeOper(DbOper):
 
     def add(self, mediainfo: MediaInfo, **kwargs) -> Tuple[int, str]:
         """
-        新增订阅
+        新增订阅（按规范化媒体身份加锁防止并发重复插入）
         """
         owner_username, result_meta, identity_params, payload = self._prepare_add_context(
             mediainfo, kwargs
         )
         payload_username = _normalize_optional_text(payload.get("username"))
-        other_owner_occupied = False
-        if owner_username:
-            subscribe = Subscribe.exists_by_username(
-                self._db, username=owner_username, **identity_params
-            )
-        else:
-            subscribe = Subscribe.exists(self._db, **identity_params)
-            if self._is_other_user_record(subscribe, payload_username):
-                other_owner_occupied = True
-                subscribe = Subscribe.exists_by_username(
-                    self._db, username=payload_username, **identity_params
-                )
-        if not subscribe:
-            created_subscribe = Subscribe(**payload)
-            created_subscribe.create(self._db)
+        lock_key = _build_subscribe_add_lock_key(identity_params, owner_username, payload_username)
+        with _acquire_sync_add_lock(lock_key):
+            other_owner_occupied = False
             if owner_username:
                 subscribe = Subscribe.exists_by_username(
                     self._db, username=owner_username, **identity_params
-                )
-            elif other_owner_occupied and payload_username:
-                subscribe = Subscribe.exists_by_username(
-                    self._db, username=payload_username, **identity_params
                 )
             else:
                 subscribe = Subscribe.exists(self._db, **identity_params)
                 if self._is_other_user_record(subscribe, payload_username):
+                    other_owner_occupied = True
                     subscribe = Subscribe.exists_by_username(
                         self._db, username=payload_username, **identity_params
                     )
+            if not subscribe:
+                created_subscribe = Subscribe(**payload)
+                created_subscribe.create(self._db)
+                if owner_username:
+                    subscribe = Subscribe.exists_by_username(
+                        self._db, username=owner_username, **identity_params
+                    )
+                elif other_owner_occupied and payload_username:
+                    subscribe = Subscribe.exists_by_username(
+                        self._db, username=payload_username, **identity_params
+                    )
+                else:
+                    subscribe = Subscribe.exists(self._db, **identity_params)
+                    if self._is_other_user_record(subscribe, payload_username):
+                        subscribe = Subscribe.exists_by_username(
+                            self._db, username=payload_username, **identity_params
+                        )
+                return self._finalize_add_outcome(
+                    subscribe or created_subscribe,
+                    created=True,
+                    result_meta=result_meta,
+                )
             return self._finalize_add_outcome(
-                subscribe or created_subscribe,
-                created=True,
+                subscribe,
+                created=False,
                 result_meta=result_meta,
             )
-        return self._finalize_add_outcome(
-            subscribe,
-            created=False,
-            result_meta=result_meta,
-        )
 
     async def async_add(self, mediainfo: MediaInfo, **kwargs) -> Tuple[int, str]:
         """
-        异步新增订阅
+        异步新增订阅（按规范化媒体身份加锁防止并发重复插入）
         """
         owner_username, result_meta, identity_params, payload = self._prepare_add_context(
             mediainfo, kwargs
         )
         payload_username = _normalize_optional_text(payload.get("username"))
-        other_owner_occupied = False
-        if owner_username:
-            subscribe = await Subscribe.async_exists_by_username(
-                self._db, username=owner_username, **identity_params
-            )
-        else:
-            subscribe = await Subscribe.async_exists(self._db, **identity_params)
-            if self._is_other_user_record(subscribe, payload_username):
-                other_owner_occupied = True
-                subscribe = await Subscribe.async_exists_by_username(
-                    self._db, username=payload_username, **identity_params
-                )
-        if not subscribe:
-            created_subscribe = Subscribe(**payload)
-            await created_subscribe.async_create(self._db)
+        lock_key = _build_subscribe_add_lock_key(identity_params, owner_username, payload_username)
+        async with _acquire_async_add_lock(lock_key):
+            other_owner_occupied = False
             if owner_username:
                 subscribe = await Subscribe.async_exists_by_username(
                     self._db, username=owner_username, **identity_params
                 )
-            elif other_owner_occupied and payload_username:
-                subscribe = await Subscribe.async_exists_by_username(
-                    self._db, username=payload_username, **identity_params
-                )
             else:
                 subscribe = await Subscribe.async_exists(self._db, **identity_params)
                 if self._is_other_user_record(subscribe, payload_username):
+                    other_owner_occupied = True
                     subscribe = await Subscribe.async_exists_by_username(
                         self._db, username=payload_username, **identity_params
                     )
+            if not subscribe:
+                created_subscribe = Subscribe(**payload)
+                await created_subscribe.async_create(self._db)
+                if owner_username:
+                    subscribe = await Subscribe.async_exists_by_username(
+                        self._db, username=owner_username, **identity_params
+                    )
+                elif other_owner_occupied and payload_username:
+                    subscribe = await Subscribe.async_exists_by_username(
+                        self._db, username=payload_username, **identity_params
+                    )
+                else:
+                    subscribe = await Subscribe.async_exists(self._db, **identity_params)
+                    if self._is_other_user_record(subscribe, payload_username):
+                        subscribe = await Subscribe.async_exists_by_username(
+                            self._db, username=payload_username, **identity_params
+                        )
+                return self._finalize_add_outcome(
+                    subscribe or created_subscribe,
+                    created=True,
+                    result_meta=result_meta,
+                )
             return self._finalize_add_outcome(
-                subscribe or created_subscribe,
-                created=True,
+                subscribe,
+                created=False,
                 result_meta=result_meta,
             )
-        return self._finalize_add_outcome(
-            subscribe,
-            created=False,
-            result_meta=result_meta,
-        )
 
     def exists(
             self, tmdbid: Optional[int] = None, doubanid: Optional[str] = None,
@@ -554,24 +654,53 @@ class SubscribeOper(DbOper):
     @async_db_update
     async def _async_complete_in_session(db: AsyncSession, sid: int, history_payload: dict) -> bool:
         """
-        在同一异步事务中确认订阅存在且非暂停/待定态后，写入完成历史并删除原订阅。
+        在同一异步事务中锁定并确认订阅存在且非暂停/待定态后，写入完成历史并删除原订阅。
         """
-        record = (
+        bind = db.get_bind() if hasattr(db, "get_bind") else None
+        dialect_name = bind.dialect.name if bind is not None else ""
+        active_state_cond = or_(Subscribe.state.is_(None), Subscribe.state.notin_(["P", "S"]))
+        await db.flush()
+        if dialect_name == "sqlite":
+            locked = (
+                await db.execute(
+                    update(Subscribe)
+                    .where(Subscribe.id == sid, active_state_cond)
+                    .values(state=Subscribe.state)
+                    .returning(Subscribe.id)
+                    .execution_options(synchronize_session=False)
+                )
+            ).scalar_one_or_none()
+            if locked is None:
+                return False
+            deleted_id = (
+                await db.execute(
+                    sqlalchemy_delete(Subscribe)
+                    .where(Subscribe.id == sid, active_state_cond)
+                    .returning(Subscribe.id)
+                )
+            ).scalar_one_or_none()
+            if deleted_id is None:
+                return False
+        else:
+            record = (
+                await db.execute(
+                    select(Subscribe)
+                    .where(Subscribe.id == sid)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            if record is None or record.state in ("P", "S"):
+                return False
             await db.execute(
-                select(Subscribe).where(Subscribe.id == sid)
+                sqlalchemy_delete(Subscribe).where(Subscribe.id == sid)
             )
-        ).scalar_one_or_none()
-        if record is None or record.state in ("P", "S"):
-            return False
 
         kwargs = {k: v for k, v in history_payload.items() if hasattr(SubscribeHistory, k)}
         kwargs = _normalize_integer_flags(kwargs)
         kwargs["date"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
         kwargs.pop("id", None)
         db.add(SubscribeHistory(**kwargs))
-        await db.execute(
-            sqlalchemy_delete(Subscribe).where(Subscribe.id == sid)
-        )
         return True
 
     def complete(self, sid: int, history_payload: dict) -> bool:
@@ -602,8 +731,16 @@ class SubscribeOper(DbOper):
             mtype: Optional[str] = None,
     ) -> bool:
         """
-        按媒体身份、类型、季号及可选剧集组判断订阅历史是否存在。
+        按媒体身份、类型、季号及可选剧集组判断订阅历史是否存在，兼容存量无 media_source 记录。
         """
+        norm_source = normalize_media_source(media_source) if media_source else None
+        norm_media_id = (
+            str(media_id).strip()
+            if media_id is not None and str(media_id).strip() not in ("", "0")
+            else None
+        )
+        norm_episode_group = _normalize_optional_text(episode_group)
+        norm_mtype = mtype.value if hasattr(mtype, "value") else mtype
         identity_params = {
             "tmdbid": tmdbid,
             "doubanid": doubanid,
@@ -612,7 +749,47 @@ class SubscribeOper(DbOper):
             "media_source": media_source,
             "media_id": media_id,
             "season": season,
-            "episode_group": _normalize_optional_text(episode_group),
-            "mtype": mtype.value if hasattr(mtype, "value") else mtype,
+            "episode_group": norm_episode_group,
+            "mtype": norm_mtype,
         }
-        return bool(SubscribeHistory.exists(self._db, **identity_params))
+        if SubscribeHistory.exists(self._db, **identity_params):
+            return True
+        # 存量历史记录可能仅填 tmdbid/doubanid/bangumiid/anilistid 而未写 media_source/media_id
+        fallback_checks = []
+        eff_tmdb = tmdbid
+        if eff_tmdb is None and norm_source == "themoviedb" and norm_media_id and norm_media_id.lstrip("-").isdigit():
+            eff_tmdb = int(norm_media_id)
+        if eff_tmdb is not None and not isinstance(eff_tmdb, bool) and str(eff_tmdb).strip() not in ("", "0"):
+            fallback_checks.append({"tmdbid": int(eff_tmdb)})
+        eff_douban = _normalize_optional_text(doubanid)
+        if not eff_douban and norm_source == "douban" and norm_media_id:
+            eff_douban = norm_media_id
+        if eff_douban and eff_douban != "0":
+            fallback_checks.append({"doubanid": eff_douban})
+        eff_bangumi = bangumiid
+        if eff_bangumi is None and norm_source == "bangumi" and norm_media_id and norm_media_id.lstrip("-").isdigit():
+            eff_bangumi = int(norm_media_id)
+        if eff_bangumi is not None and not isinstance(eff_bangumi, bool) and str(eff_bangumi).strip() not in ("", "0"):
+            fallback_checks.append({"bangumiid": int(eff_bangumi)})
+        eff_anilist = anilistid
+        if eff_anilist is None and norm_source == "anilist" and norm_media_id and norm_media_id.lstrip("-").isdigit():
+            eff_anilist = int(norm_media_id)
+        if eff_anilist is not None and not isinstance(eff_anilist, bool) and str(eff_anilist).strip() not in ("", "0"):
+            fallback_checks.append({"anilistid": int(eff_anilist)})
+
+        if media_source and media_id:
+            for check_kwargs in fallback_checks:
+                hit = SubscribeHistory.exists(
+                    self._db,
+                    season=season,
+                    episode_group=norm_episode_group,
+                    mtype=norm_mtype,
+                    **check_kwargs,
+                )
+                if hit:
+                    hit_source = normalize_media_source(getattr(hit, "media_source", None)) if getattr(hit, "media_source", None) else None
+                    hit_mid = _normalize_optional_text(getattr(hit, "media_id", None))
+                    if norm_source and norm_media_id and hit_source == norm_source and hit_mid and hit_mid != norm_media_id:
+                        continue
+                    return True
+        return False

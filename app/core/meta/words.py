@@ -11,6 +11,7 @@ import regex as re
 
 from app.helper.words import WordsHelper
 from app.log import logger
+from app.schemas.subscribe import has_regex_redos_risk
 from app.schemas.types import SystemConfigKey
 from app.utils.singleton import Singleton
 
@@ -23,7 +24,7 @@ _COMBINED_WORD_RE = re.compile(r'^\s*(.*?)\s*=>\s*(.*?)\s*&&\s*(.*?)\s*<>\s*(.*?
 _LEADING_ZERO_RE = re.compile(r"^0+")
 _EP_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_])EP(?![A-Za-z0-9_])")
 _IMPLICIT_EP_EXPRESSION_RE = re.compile(r"(?:\d|\))\s*EP|EP\s*(?:\d|\()")
-_OFFSET_NUM_RE = re.compile(r"[0-9一二三四五六七八九十]+")
+_OFFSET_NUM_RE = re.compile(r"[0-9一二三四五六七八九十两兩〇]+")
 _NON_EPISODE_SUFFIX_RE = re.compile(
     r"^(?:[pPiIkK](?![A-Za-z0-9])|fps(?![A-Za-z0-9])|bits?(?![A-Za-z0-9])|hz(?![A-Za-z0-9])|audios?(?![A-Za-z0-9]))",
     re.IGNORECASE,
@@ -34,13 +35,17 @@ _NON_EPISODE_PREFIX_RE = re.compile(
 )
 _EXPLICIT_EPISODE_PREFIX_RE = re.compile(r"(?:EP?|第|-)\s*$", re.IGNORECASE)
 _SUBTITLE_EPISODE_RANGE_RE = re.compile(
-    r"(?<!\d)\[?\s*(?P<begin>\d{1,4})\s*-\s*(?P<end>\d{1,4})\s*"
+    r"(?<!\d)\[?\s*(?P<begin>\d{1,4})\s*[-~～–—至]\s*(?P<end>\d{1,4})\s*"
     r"(?:(?:Fin|End)(?![a-z0-9])|完[结結](?![\u4e00-\u9fff]))"
     r"(?:\s*\](?!\d)|(?!\s*(?:\]\d|\d))\s*)",
     re.IGNORECASE,
 )
+# 移除「期」避免误改季号（如第二期），并支持集数区间双端与中文特殊数字
 _SUBTITLE_EPISODE_RE = re.compile(
-    r"(?<![全共])(?P<episode>[0-9一二三四五六七八九十百零]+)\s*[集话話期幕](?!\s*[全共])",
+    r"(?<![0-9一二三四五六七八九十百零两兩〇])"
+    r"(?P<begin>[0-9一二三四五六七八九十百零两兩〇]+)"
+    r"(?:\s*[集话話幕]?\s*[-~～–—至]\s*第?\s*(?P<end>[0-9一二三四五六七八九十百零两兩〇]+))?"
+    r"\s*[集话話幕](?!\s*[全共](?!\s*[0-9一二三四五六七八九十百零两兩〇]))",
     re.IGNORECASE,
 )
 _SUBTITLE_EPISODE_TITLE_RE = re.compile(
@@ -48,9 +53,11 @@ _SUBTITLE_EPISODE_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 _SUBTITLE_EPISODE_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:EP|E)(?P<episode>\d{1,4})(?![A-Za-z0-9_])",
+    r"(?<![A-Za-z0-9_])(?:EP|E)(?P<begin>\d{1,4})"
+    r"(?:\s*[-~～–—]\s*(?:EP|E)?(?P<end>\d{1,4}))?(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
+_CN_DIGIT_NORMALIZE_MAP = str.maketrans({"两": "二", "兩": "二", "〇": "零"})
 _EPISODE_OFFSET_OPS = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
@@ -83,8 +90,10 @@ class _NonPositiveEpisodeOffsetError(ValueError):
 @lru_cache(maxsize=8192)
 def _compile_custom_word_regex(pattern: str):
     """
-    编译自定义识别词正则，缓存重复识别链路中反复使用的同一规则。
+    编译自定义识别词正则，缓存重复识别链路中反复使用的同一规则，并拦截 ReDoS 高危模式。
     """
+    if has_regex_redos_risk(pattern):
+        raise ValueError(f"自定义识别词正则存在 ReDoS 回溯风险：{pattern}")
     return re.compile(pattern)
 
 
@@ -266,7 +275,7 @@ def _compile_offset_regexes(
             span_re = _compile_custom_word_regex(r'(?:%s)(?P<mid>.*?)(?:%s)' % (front, back))
             return front_re, back_re, span_re, None, None
         offset_re = _compile_custom_word_regex(
-            r'(?<=%s.*?)[0-9一二三四五六七八九十]+(?=.*?%s)' % (front, back)
+            r'(?<=%s.*?)[0-9一二三四五六七八九十两兩〇]+(?=.*?%s)' % (front, back)
         )
         return front_re, back_re, None, offset_re, None
     except Exception as err:  # pylint: disable=broad-exception-caught
@@ -563,6 +572,30 @@ class WordsMatcher(metaclass=Singleton):
         prepared_title, _, appley_words = self.__prepare(title, None, custom_words)
         return prepared_title, appley_words
 
+    def prepare_subtitle_replacements(
+        self,
+        subtitle: Optional[str],
+        custom_words: List[str] = None,
+    ) -> Tuple[Optional[str], List[str]]:
+        """
+        仅对副标题执行替换词与屏蔽词，不执行集数偏移规则。
+
+        用于向 Rust 传递副标题前清理描述性范围词，同时避免集数偏移在 Python 与 Rust 双侧重复执行。
+        """
+        if not isinstance(subtitle, str) or not subtitle:
+            return subtitle, []
+        words: List[str] = self.resolve_words(custom_words)
+        non_offset_words = [
+            word
+            for word in words
+            if word and not word.startswith("#") and not (" <> " in word and " >> " in word)
+        ]
+        if not non_offset_words:
+            return subtitle, []
+        bundle = _compile_words_bundle(tuple(non_offset_words))
+        prepared_subtitle, _, applied = bundle.prepare(subtitle, None)
+        return prepared_subtitle, applied
+
     def prepare_with_subtitle(
         self,
         title: Optional[str],
@@ -751,7 +784,9 @@ class WordsMatcher(metaclass=Singleton):
                 def _replace_episode(match: re.Match[str]) -> str:
                     """计算单个集数偏移，跳过技术参数数字并拦截非正结果。"""
                     episode_num_str = match.group(0)
-                    episode_num_int = int(cn2an.cn2an(episode_num_str, "smart"))
+                    episode_num_int = int(
+                        cn2an.cn2an(episode_num_str.translate(_CN_DIGIT_NORMALIZE_MAP), "smart")
+                    )
                     if _is_non_episode_number_context(
                         source_text,
                         match.start(),
@@ -845,17 +880,32 @@ class WordsMatcher(metaclass=Singleton):
             return False
 
     @staticmethod
+    def _is_excluded_subtitle_episode_prefix(subtitle: str, match_start: int) -> bool:
+        """判断副标题集数匹配前是否存在「全/共/不含/不包括/不包含」等总集或排除前缀。"""
+        prefix = subtitle[:match_start].rstrip()
+        before_ordinal = re.sub(r"(?i)(?:EP|E)$", "", prefix).rstrip()
+        before_di = before_ordinal[:-1].rstrip() if before_ordinal.endswith("第") else before_ordinal
+        return (
+            prefix.endswith(("全", "共"))
+            or before_di.endswith(("全", "共", "不包含", "不包括", "不含"))
+        )
+
+    @staticmethod
     def __subtitle_episode_spans(subtitle: str) -> List[Tuple[int, int]]:
-        """提取副标题中会被 MetaBase 识别为集数的数字范围。"""
+        """提取副标题中会被 MetaBase 识别为集数的数字范围（支持双端范围并排除总集/否定说明）。"""
         spans: List[Tuple[int, int]] = []
         patterns = (
-            (_SUBTITLE_EPISODE_RANGE_RE, ("begin", "end")),
-            (_SUBTITLE_EPISODE_RE, ("episode",)),
-            (_SUBTITLE_EPISODE_TITLE_RE, ("episode",)),
-            (_SUBTITLE_EPISODE_TOKEN_RE, ("episode",)),
+            (_SUBTITLE_EPISODE_RANGE_RE, ("begin", "end"), False),
+            (_SUBTITLE_EPISODE_RE, ("begin", "end"), True),
+            (_SUBTITLE_EPISODE_TITLE_RE, ("episode",), False),
+            (_SUBTITLE_EPISODE_TOKEN_RE, ("begin", "end"), False),
         )
-        for pattern, group_names in patterns:
+        for pattern, group_names, check_excluded in patterns:
             for match in pattern.finditer(subtitle):
+                if check_excluded and WordsMatcher._is_excluded_subtitle_episode_prefix(
+                    subtitle, match.start()
+                ):
+                    continue
                 for group_name in group_names:
                     start, end = match.span(group_name)
                     if start < 0 or end < 0:
@@ -874,7 +924,9 @@ class WordsMatcher(metaclass=Singleton):
             replacements = []
             for start, end in spans:
                 episode_num_str = subtitle[start:end]
-                episode_num_int = int(cn2an.cn2an(episode_num_str, "smart"))
+                episode_num_int = int(
+                    cn2an.cn2an(episode_num_str.translate(_CN_DIGIT_NORMALIZE_MAP), "smart")
+                )
                 episode_num_offset_int = _calculate_episode_offset(offset, episode_num_int)
                 if episode_num_offset_int <= 0:
                     raise _NonPositiveEpisodeOffsetError(

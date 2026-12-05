@@ -27,6 +27,8 @@ def test_announcement_preserves_notes_with_readable_layout() -> None:
     assert '• 修复 <CHS>、A&B 和 [资源] 识别。\n\n• 支持 "引号" 与 `latest`。' in _display_text(payload["text"])
     assert "<CHS>" not in payload["text"]
     assert "<code>docker pull 4nest/moviepilot-neo:latest</code>" in payload["text"]
+    assert "<b>🏷 标签</b> <code>latest</code> · <code>v2.15.15</code> · amd64" in payload["text"]
+    assert "arm64" not in payload["text"]
     assert payload["parse_mode"] == "HTML"
     assert payload["link_preview_options"] == {"is_disabled": True}
     assert payload["reply_markup"]["inline_keyboard"] == [[

@@ -360,9 +360,194 @@
     "用户未启用": "User is inactive",
     "该内部凭据不支持直接读取": "This internal credential cannot be read directly",
     "该内部凭据不支持直接修改": "This internal credential cannot be modified directly",
-    "当前没有处于熔断或异常状态的站点": "No sites are currently in circuit-open or abnormal state"
+    "当前没有处于熔断或异常状态的站点": "No sites are currently in circuit-open or abnormal state",
+    "无效的任务 Hash": "Invalid torrent hash",
+    "分页参数无效": "Invalid pagination parameters",
+    "记录ID不能为空": "Record ID cannot be empty",
+    "保存分类策略配置失败": "Failed to save category strategy configuration",
+    "未找到指定的媒体服务器": "Specified media server not found",
+    "无权查询其他用户的二次验证状态": "Permission denied to view another user's two-factor authentication status",
+    "已开启二次验证，请先关闭后再重新绑定": "Two-factor authentication is already enabled; please disable it before rebinding",
+    "验证码绑定会话已失效，请重新生成二维码": "Verification binding session has expired; please generate a new QR code",
+    "验证密钥无效或已过期，请重新生成二维码": "Verification secret is invalid or expired; please generate a new QR code",
+    "已开启二次验证，请先关闭或提供正确的当前登录密码": "Two-factor authentication is already enabled; please disable it or provide your current password",
+    "文件不存在或下载失败": "File does not exist or download failed",
+    "图片不存在或读取出错": "Image does not exist or failed to read",
+    "图片文件过大，超过预览限制": "Image file is too large for preview",
+    "配置载荷必须是字典": "Configuration payload must be a JSON object",
+    "订阅下载回填配置必须是字段列表": "Subscription download backfill configuration must be a list of fields",
+    "默认订阅规则必须是字典格式": "Default subscription rules must be a JSON object",
+    "分类订阅规则必须是列表格式": "Category subscription rules must be a list",
+    "头像文件不能为空": "Avatar file cannot be empty",
+    "头像文件大小不能超过 2MB": "Avatar file size cannot exceed 2MB",
+    "不支持的头像图片格式": "Unsupported avatar image format",
+    "Webhook token 校验不通过": "Webhook token verification failed",
+    "重复事件已忽略": "Duplicate event ignored",
+    "Webhook 请求过于频繁，请稍后重试": "Too many webhook requests, please try again later",
+    "无效的 Content-Length 请求头": "Invalid Content-Length header",
+    "无效的表单请求体": "Invalid form request body"
   },
   "message_patterns": [
+    {
+      "source": "{field} 第 {line} 行语法错误：{reason}",
+      "target": "{field} syntax error at line {line}: {reason}"
+    },
+    {
+      "source": "{field} 包含不允许的模板指令：{tag}",
+      "target": "{field} contains a disallowed template directive: {tag}"
+    },
+    {
+      "source": "{field} 包含不允许的变量引用：{name}",
+      "target": "{field} contains a disallowed variable reference: {name}"
+    },
+    {
+      "source": "{field} 禁止访问内部或私有属性：{attr}",
+      "target": "{field} forbids accessing internal or private attribute: {attr}"
+    },
+    {
+      "source": "{field} 禁止通过下标访问内部属性：{attr}",
+      "target": "{field} forbids subscript access to internal attribute: {attr}"
+    },
+    {
+      "source": "{field} 包含不允许的过滤器：{name}",
+      "target": "{field} contains a disallowed filter: {name}"
+    },
+    {
+      "source": "{field} 禁止调用方法：{name}",
+      "target": "{field} forbids calling method: {name}"
+    },
+    {
+      "source": "{field} 禁止调用函数：{name}",
+      "target": "{field} forbids calling function: {name}"
+    },
+    {
+      "source": "{field} 包含不允许的动态函数调用表达式",
+      "target": "{field} contains a disallowed dynamic function call expression"
+    },
+    {
+      "source": "{field}必须使用 {schemes} 协议且包含有效主机",
+      "target": "{field} must use {schemes} protocol with a valid host"
+    },
+    {
+      "source": "{field}不允许携带账号凭据",
+      "target": "{field} must not include embedded credentials"
+    },
+    {
+      "source": "{field}官方地址必须使用 HTTPS",
+      "target": "{field} official URL must use HTTPS"
+    },
+    {
+      "source": "{field}主机名无效",
+      "target": "{field} has an invalid hostname"
+    },
+    {
+      "source": "{field}禁止指向私网、回环或不可解析地址",
+      "target": "{field} must not point to a private, loopback, or unresolvable address"
+    },
+    {
+      "source": "{field}禁止指向回环、链路本地或云元数据地址",
+      "target": "{field} must not point to a loopback, link-local, or cloud metadata address"
+    },
+    {
+      "source": "{field}禁止指向私网、回环或不可解析地址（如为自建内网反代，请将对应网段加入 NOTIFICATION_ALLOWED_PRIVATE_RANGES）",
+      "target": "{field} must not point to a private, loopback, or unresolvable address (for a self-hosted LAN reverse proxy, add its subnet to NOTIFICATION_ALLOWED_PRIVATE_RANGES)"
+    },
+    {
+      "source": "{field}禁止指向本地或内网地址",
+      "target": "{field} must not point to a local or internal network address"
+    },
+    {
+      "source": "{field}长度超过上限（{limit} 字符）",
+      "target": "{field} exceeds maximum length ({limit} characters)"
+    },
+    {
+      "source": "{field}保存路径必须为字符串",
+      "target": "{field} save path must be a string"
+    },
+    {
+      "source": "{field}保存路径无效：{reason}",
+      "target": "{field} save path is invalid: {reason}"
+    },
+    {
+      "source": "{field}必须为字符串",
+      "target": "{field} must be a string"
+    },
+    {
+      "source": "修改 {field} 后必须重新填写明文凭证，禁止复用已保存的遮罩凭证",
+      "target": "After changing {field}, re-enter plaintext credentials instead of reusing masked values"
+    },
+    {
+      "source": "安全配置项禁止通过接口修改：{keys}",
+      "target": "Security settings cannot be modified via API: {keys}"
+    },
+    {
+      "source": "敏感安全配置 '{key}' 不支持读取",
+      "target": "Sensitive security setting '{key}' cannot be read"
+    },
+    {
+      "source": "安全配置项 '{key}' 禁止通过接口修改",
+      "target": "Security setting '{key}' cannot be modified via API"
+    },
+    {
+      "source": "安全配置项 '{key}' 禁止修改",
+      "target": "Security setting '{key}' cannot be modified"
+    },
+    {
+      "source": "订阅下载回填包含不支持的字段：{fields}",
+      "target": "Subscription download backfill contains unsupported fields: {fields}"
+    },
+    {
+      "source": "分类订阅规则第 {index} 条必须是对象",
+      "target": "Category subscription rule #{index} must be an object"
+    },
+    {
+      "source": "分类订阅规则第 {index} 条媒体类型无效：{mtype}",
+      "target": "Category subscription rule #{index} has an invalid media type: {mtype}"
+    },
+    {
+      "source": "分类订阅规则第 {index} 条分类列表格式无效",
+      "target": "Category subscription rule #{index} has an invalid category list format"
+    },
+    {
+      "source": "无效的媒体类型：{mtype}",
+      "target": "Invalid media type: {mtype}"
+    },
+    {
+      "source": "无效的媒体类型: {mtype}",
+      "target": "Invalid media type: {mtype}"
+    },
+    {
+      "source": "无效的媒体ID：{mediaid}",
+      "target": "Invalid media ID: {mediaid}"
+    },
+    {
+      "source": "无效的季数参数：{season}",
+      "target": "Invalid season parameter: {season}"
+    },
+    {
+      "source": "无效的站点ID参数：{sites}",
+      "target": "Invalid site ID parameter: {sites}"
+    },
+    {
+      "source": "count 必须在 {min_val} 到 {max_val} 之间",
+      "target": "count must be between {min_val} and {max_val}"
+    },
+    {
+      "source": "不支持 {storage} 的二维码生成",
+      "target": "QR code generation is not supported for {storage}"
+    },
+    {
+      "source": "不支持 {storage} 的登录确认",
+      "target": "Login confirmation is not supported for {storage}"
+    },
+    {
+      "source": "整理记录缺少源文件信息，ID：{history_id}",
+      "target": "Transfer history record is missing source file info (ID: {history_id})"
+    },
+    {
+      "source": "Webhook 请求体超过大小上限（{limit} 字节）",
+      "target": "Webhook request body exceeds size limit ({limit} bytes)"
+    },
     {
       "source": "已解除 {domain} 的熔断与异常状态",
       "target": "Cleared circuit breaker and abnormal state for {domain}"

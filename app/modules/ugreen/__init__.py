@@ -1,4 +1,4 @@
-from typing import Any, Generator, List, Optional, Tuple, Union
+from typing import Any, Dict, Generator, List, Optional, Tuple, Union
 
 from app import schemas
 from app.core.context import MediaInfo
@@ -105,11 +105,23 @@ class UgreenModule(_ModuleBase, _MediaServerBase[Ugreen]):
                     return result
         return None
 
+    @staticmethod
+    def _is_matching_movie_item(movie: schemas.MediaServerItem, mediainfo: MediaInfo) -> bool:
+        """校验按 itemid 查回的电影条目类型与 TMDB ID 是否与目标电影一致。"""
+        raw_type = str(movie.item_type or "").strip().lower()
+        if raw_type and raw_type not in {"movie", "电影", "video"}:
+            return False
+        if mediainfo.tmdb_id and movie.tmdbid and str(mediainfo.tmdb_id) != str(movie.tmdbid):
+            return False
+        return True
+
     def media_exists(
         self,
         mediainfo: MediaInfo,
         itemid: Optional[str] = None,
         server: Optional[str] = None,
+        *,
+        raise_on_query_failure: bool = False,
     ) -> Optional[schemas.ExistMediaInfo]:
         """
         判断媒体文件是否存在
@@ -119,13 +131,17 @@ class UgreenModule(_ModuleBase, _MediaServerBase[Ugreen]):
         else:
             servers = self.get_instances().items()
 
+        query_failure = None
+        failed_servers: List[str] = []
+        combined_result: Optional[schemas.ExistMediaInfo] = None
+        combined_seasons: Dict[int, set] = {}
         for name, s in servers:
             if not s:
                 continue
             if mediainfo.type == MediaType.MOVIE:
                 if itemid:
                     movie = s.get_iteminfo(itemid)
-                    if movie:
+                    if movie and self._is_matching_movie_item(movie, mediainfo):
                         logger.info(f"媒体库 {name} 中找到了 {movie}")
                         return schemas.ExistMediaInfo(
                             type=MediaType.MOVIE,
@@ -138,6 +154,16 @@ class UgreenModule(_ModuleBase, _MediaServerBase[Ugreen]):
                     year=mediainfo.year,
                     tmdb_id=mediainfo.tmdb_id,
                 )
+                if movies is None:
+                    logger.warning(f"{mediainfo.title_year} 在媒体库 {name} 中的电影查询失败")
+                    failed_servers.append(str(name))
+                    query_failure = schemas.ExistMediaInfo(
+                        type=MediaType.MOVIE,
+                        server_type="ugreen",
+                        server=name,
+                        query_failed=True,
+                    )
+                    continue
                 if not movies:
                     logger.info(f"{mediainfo.title_year} 没有在媒体库 {name} 中")
                     continue
@@ -149,24 +175,54 @@ class UgreenModule(_ModuleBase, _MediaServerBase[Ugreen]):
                     itemid=movies[0].item_id,
                 )
 
-            itemid, tvs = s.get_tv_episodes(
+            resolved_itemid, tvs = s.get_tv_episodes(
                 title=mediainfo.title,
                 year=mediainfo.year,
                 tmdb_id=mediainfo.tmdb_id,
                 item_id=itemid,
             )
+            if tvs is None:
+                logger.warning(f"{mediainfo.title_year} 在媒体库 {name} 中的季集查询失败")
+                failed_servers.append(str(name))
+                query_failure = schemas.ExistMediaInfo(
+                    type=MediaType.TV,
+                    server_type="ugreen",
+                    server=name,
+                    query_failed=True,
+                )
+                continue
             if not tvs:
                 logger.info(f"{mediainfo.title_year} 没有在媒体库 {name} 中")
                 continue
             logger.info(f"{mediainfo.title_year} 在媒体库 {name} 中找到了这些季集：{tvs}")
-            return schemas.ExistMediaInfo(
+            found = schemas.ExistMediaInfo(
                 type=MediaType.TV,
                 seasons=tvs,
                 server_type="ugreen",
                 server=name,
-                itemid=itemid,
+                itemid=resolved_itemid,
+                query_failed=query_failure is not None,
             )
-        return None
+            if not raise_on_query_failure:
+                return found
+            combined_result = combined_result or found
+            for season_index, episodes in tvs.items():
+                combined_seasons.setdefault(season_index, set()).update(episodes)
+        if failed_servers and raise_on_query_failure:
+            raise schemas.MediaServerQueryError(
+                f"媒体库查询失败，未能确认 {mediainfo.title_year} 是否已入库：{', '.join(failed_servers)}"
+            )
+        if combined_result is not None:
+            return combined_result.model_copy(
+                update={
+                    "seasons": {
+                        season_index: sorted(episodes)
+                        for season_index, episodes in combined_seasons.items()
+                    },
+                    "query_failed": False,
+                }
+            )
+        return query_failure
 
     def media_statistic(
         self, server: Optional[str] = None
@@ -255,6 +311,8 @@ class UgreenModule(_ModuleBase, _MediaServerBase[Ugreen]):
         if not server_obj:
             return None
         _, seasoninfo = server_obj.get_tv_episodes(item_id=str(item_id))
+        if seasoninfo is None:
+            return None
         if not seasoninfo:
             return []
         return [
@@ -334,4 +392,25 @@ class UgreenModule(_ModuleBase, _MediaServerBase[Ugreen]):
         for server_obj in self.get_instances().values():
             if cookies := server_obj.get_image_cookies(image_url):
                 return cookies
+        return None
+
+    def mediaserver_image_headers(
+        self,
+        server: Optional[str] = None,
+        image_url: Optional[str] = None,
+        **kwargs,
+    ) -> Optional[Dict[str, str]]:
+        """
+        获取绿联影视服务器同源图片的服务端鉴权请求头。
+        """
+        if not image_url:
+            return None
+        if server:
+            server_obj: Optional[Ugreen] = self.get_instance(server)
+            if not server_obj:
+                return None
+            return server_obj.get_image_headers(image_url)
+        for server_obj in self.get_instances().values():
+            if server_obj and (headers := server_obj.get_image_headers(image_url)):
+                return headers
         return None

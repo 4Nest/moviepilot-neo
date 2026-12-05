@@ -8,6 +8,7 @@ from app.core.meta.customization import CustomizationMatcher
 from app.core.meta.metabase import (
     MetaBase, DESCRIPTION_INFO_RE, DESCRIPTION_NOISE_RE,
     SUBTITLE_SEASON_RE, SUBTITLE_EPISODE_RE, SUBTITLE_EPISODE_ALL_RE,
+    title_case_en_name,
 )
 from app.core.meta.releasegroup import ReleaseGroupsMatcher
 from app.schemas.types import MediaType
@@ -47,18 +48,33 @@ SEASON_SUFFIX_RE = re.compile(r"SEASON$", re.IGNORECASE)
 # 独立的 #数字 是 Raws 类发布常见的集号写法，例如 [AI-Raws] 标题 #10 (BD ...)
 # 要求左侧为空白或开头，避免误伤 C# 之类的名称
 HASH_EPISODE_RE = re.compile(r'(?<!\S)#(\d{1,4})(?=[\s.\[(]|$)')
-# 小数集/总集篇标记（如 S01E13.5、EP13.5、- 08.5、[08.5]、第13.5集），避开 5.1/7.1/2.0 声道与 2.5D
+# 小数集/总集篇标记（如 S01E13.5、EP13.5、- 08.5、[08.5]、第13.5集），排除 5.1/7.1/2.0 等声道（后接 .0/.1 单数字）且保留 .1080p/.2160p 分辨率后缀
 DECIMAL_EPISODE_RE = re.compile(
     r"(?i)(?:"
     r"(?<![A-Za-z0-9])(?P<season_prefix>S\d{1,2}\s*)?EP?0*(?P<ep_explicit>\d{1,4})\.(?P<dec_explicit>[1-9]\d?)"
-    r"(?=$|[\s._\-\]】)）])"
+    r"(?!\.[01](?![0-9]))(?=$|[\s._\-\]】)）])"
     r"|"
     r"(?:(?<=[\s])-\s*|(?<=[\[【]))0*(?P<ep_dash>\d{1,4})\.(?P<dec_dash>5)"
-    r"(?=$|[\s._\-\]】)）])"
+    r"(?!\.[01](?![0-9]))(?=$|[\s._\-\]】)）])"
     r"|"
     r"第\s*0*(?P<ep_cn>\d{1,4})\.(?P<dec_cn>[1-9]\d?)\s*[集话話期]"
     r")"
 )
+# 独立特典/特别篇后缀（如 " - SP01"、" - OVA"、" - OVA01"、" - OAD02"、" - NCOP01"、"[SP01]"），避免污染片名同时不误伤点分隔片名词
+SPECIAL_EXTRA_TAG_RE = re.compile(
+    r"(?i)(?:"
+    r"\s+-\s+(?:SP\d{0,3}|OVA\d{0,3}|OAD\d{0,3}|OAV\d{0,3}|NCOP\d{0,3}|NCED\d{0,3})"
+    r"|"
+    r"[\[【]\s*(?:SP\d{0,3}|OVA\d{0,3}|OAD\d{0,3}|OAV\d{0,3}|NCOP\d{0,3}|NCED\d{0,3})\s*[\]】]"
+    r")(?=$|[\s._\-\[【(（\]】)）])"
+)
+# 显式季集连字符/波浪号范围（用于单文件 3+ 集区间对齐 Rust）
+EXPLICIT_EPISODE_RANGE_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:S\d{1,4})?EP?(\d{1,4})\s*[-~–]\s*(?:S\d{1,4})?EP?(\d{1,4})(?![A-Za-z0-9])"
+)
+# 声道标记数字集合（避免 S01E01.5.1 / S01E01.2.0 把声道主数字当成结束集）
+_AUDIO_CHANNEL_MAJOR_TOKENS = frozenset({"2", "5", "6", "7"})
+_AUDIO_CHANNEL_MINOR_TOKENS = frozenset({"0", "1"})
 # 电影三部曲/系列合集关键词与显式剧集标记，用于拦截 2001-2003 Trilogy 误截断为单部 2001 电影
 MOVIE_COLLECTION_WORD_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:Trilogy|Quadrilogy|Pentalogy|Hexalogy|Heptalogy|Octology|"
@@ -68,7 +84,7 @@ MOVIE_COLLECTION_WORD_RE = re.compile(
 )
 EXPLICIT_TV_MARKER_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:S\d{1,3}(?:E\d{1,4})?|Season[\s._-]*\d{1,2}|EP?\d{1,4})(?![A-Za-z0-9])|"
-    r"第\s*[0-9一二三四五六七八九十百零]+\s*[季集话話]",
+    r"第\s*[0-9一二三四五六七八九十百零两兩〇]+\s*[季集话話]",
     re.IGNORECASE,
 )
 # 连播加号/波浪号集号规整（如 E01+E02 -> E01-E02，EP01~EP12 -> E01-E12）
@@ -88,6 +104,14 @@ RESOLUTION_EPISODE_NUMS = frozenset({480, 576, 720, 1080, 1440, 2160, 4320})
 PLAIN_SEASON_NUMBER_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])Season[\s._]+([1-9]\d?)(?=$|[\s._\-\]】)）])(?![\s._-]*bits?(?![A-Za-z0-9]))"
 )
+# 需要精确大小写匹配的高危流媒体平台短码（避免普通英文词 It 误识为 iTunes）
+_CASE_SENSITIVE_PLATFORM_TOKENS = {"IT": "iT"}
+# 易与普通英文词或音轨/版本标记冲突的平台短码，仅在全大写时作为流媒体平台识别
+_UPPERCASE_ONLY_PLATFORM_TOKENS = frozenset({
+    "AS", "MA", "CC", "SE", "AO", "FREE", "PLAY", "NOW", "LIFE", "FOOD", "STAN", "TEN",
+})
+_AUDIO_PREFIX_FOR_MA = frozenset({"HD", "DTS", "DTSHD"})
+_WEB_SOURCE_FOLLOW_TOKENS = frozenset({"WEB", "WEBDL", "WEBRIP"})
 # 首方括号后紧跟季集/年份/分辨率或结束时，说明首方括号本身大概率是片名而非字幕组
 _LEADING_META_AFTER_BRACKET_RE = re.compile(
     r"^(?:$|S\d{1,2}(?:E\d{1,4})?|EP?\d{1,4}|(?:19|20)\d{2}|(?:480|576|720|1080|1440|2160|4320)[pi]|[248]K)(?=$|[\s._\-\[(])",
@@ -228,7 +252,7 @@ class MetaVideo(MetaBase):
     _part_re = r"(^PART[0-9ABI]{0,2}$|^CD[0-9]{0,2}$|^DVD[0-9]{0,2}$|^DISK[0-9]{0,2}$|^DISC[0-9]{0,2}$)"
     _roman_numerals = r"^(?=[MDCLXVI])M*(C[MD]|D?C{0,3})(X[CL]|L?X{0,3})(I[XV]|V?I{0,3})$"
     _source_re = r"^BLURAY$|^HDTV$|^UHDTV$|^HDDVD$|^WEBRIP$|^DVDRIP$|^BDRIP$|^BLU$|^WEB$|^BD$|^HDRip$|^REMUX$|^UHD$"
-    _effect_re = r"^SDR$|^HDR\d*$|^HDRVIVID$|^DOLBY$|^DOVI$|^DV$|^3D$|^REPACK$|^HLG$|^HDR10(\+|Plus)$|^HDR10P$|^VIVID$|^EDR$|^HQ$"
+    _effect_re = r"^SDR$|^HDR\d*$|^HDRVIVID$|^DOLBYVISION$|^DOLBY$|^DOVI$|^DV$|^3D$|^REPACK$|^HLG$|^HDR10(\+|Plus)$|^HDR10P$|^VIVID$|^EDR$|^HQ$"
     _resources_type_re = r"%s|%s" % (_source_re, _effect_re)
     _name_no_begin_re = r"^[\[【].+?[\]】]"
     _name_no_chinese_re = r".*版|.*字幕"
@@ -236,10 +260,10 @@ class MetaVideo(MetaBase):
     _name_movie_words = ['剧场版', '劇場版', '电影版', '電影版']
     _name_nostring_re = r"^PTS|^JADE|^AOD|^CHC|^[A-Z]{1,4}TV[\-0-9UVHDK]*" \
                         r"|\d{1,2}th|\d{1,2}bit|IMAX|^3D|\s+3D|\s+DC$" \
-                        r"|[第\s共]+[0-9一二三四五六七八九十\-\s]+季" \
-                        r"|[第\s共]+[0-9一二三四五六七八九十百零\-\s]+[集话話]" \
+                        r"|[第\s共]+[0-9一二三四五六七八九十两兩〇\-\s]+季" \
+                        r"|[第\s共]+[0-9一二三四五六七八九十百零两兩〇\-\s]+[集话話]" \
                         r"|连载|日剧|美剧|电视剧|动画片|动漫|欧美|西德|日韩|超高清|高清|无水印|下载|蓝光|翡翠台|梦幻天堂·龙网|★?\d*月?新番" \
-                        r"|最终季|合集|[多中国英葡法俄日韩德意西印泰台港粤双文语简繁体特效内封官译外挂]+字幕|版本|出品|台版|港版|\w+字幕组|\w+字幕社" \
+                        r"|最[终終]季|合集|[多中国英葡法俄日韩德意西印泰台港粤双文语简繁体特效内封官译外挂]+字幕|版本|出品|台版|港版|\w+字幕组|\w+字幕社" \
                         r"|未删减版|UNCUT$|UNRATE$|WITH EXTRAS$|RERIP$|SUBBED$|PROPER$|REPACK$|SEASON$|EPISODE$|Complete$|Extended$|Extended Version$" \
                         r"|EP?(?:19|20)\d{6}" \
                         r"|S\d{2}\s*-\s*S\d{2}|S\d{2}|\s+S\d{1,2}|EP?\d{1,4}\s*[-~～+]\s*EP?\d{1,4}|EP?\d{2,4}|\s+EP?\d{1,4}" \
@@ -322,7 +346,7 @@ class MetaVideo(MetaBase):
                 and _LEADING_META_AFTER_BRACKET_RE.match(_after_bracket.strip())
                 and not _bracket_content.strip().isdigit()
                 and not BRACKET_RESOURCE_RE.fullmatch(_bracket_content.strip())
-                and not ReleaseGroupsMatcher().match(_bracket_content.strip())
+                and not ReleaseGroupsMatcher().match(f"[{_bracket_content.strip()}]")
             ):
                 title = f"{_bracket_content.strip()} {_after_bracket.strip()}".strip()
             else:
@@ -351,6 +375,8 @@ class MetaVideo(MetaBase):
                 lambda m: f" {m.group('season_prefix').strip()} " if m.group("season_prefix") else " ",
                 title,
             )
+        # 剥离独立 SP/OVA/OAD/NCOP/NCED 特典后缀（如 " - SP01"、" - OVA01"、" - NCOP01"），避免拼入片名
+        title = SPECIAL_EXTRA_TAG_RE.sub(" ", title)
         # 把大小去掉
         title = FILE_SIZE_RE.sub("", title)
         # 把年月日去掉
@@ -464,18 +490,18 @@ class MetaVideo(MetaBase):
             self.total_episode = 0
         # 去掉名字中不需要的干扰字符，过短的纯数字不要
         self.cn_name = self.__fix_name(self.cn_name)
-        self.en_name = StringUtils.str_title(self.__fix_name(self.en_name))
+        self.en_name = title_case_en_name(self.__fix_name(self.en_name))
         # 首方括号剥离后片名为空时，若首括号不是发布组或技术标签则回填为片名（如 [Oshi no Ko] S01E01）
         if not self.name and _stripped_first_bracket:
             if (
                 not _stripped_first_bracket.isdigit()
                 and not BRACKET_RESOURCE_RE.fullmatch(_stripped_first_bracket)
-                and not ReleaseGroupsMatcher().match(_stripped_first_bracket)
+                and not ReleaseGroupsMatcher().match(f"[{_stripped_first_bracket}]")
             ):
                 if StringUtils.is_chinese(_stripped_first_bracket):
                     self.cn_name = self.__fix_name(_stripped_first_bracket)
                 else:
-                    self.en_name = StringUtils.str_title(self.__fix_name(_stripped_first_bracket))
+                    self.en_name = title_case_en_name(self.__fix_name(_stripped_first_bracket))
         # 处理part
         if self.part and self.part.upper() == "PART":
             self.part = None
@@ -724,6 +750,7 @@ class MetaVideo(MetaBase):
             if has_index:
                 self.part = "%s%s" % (self.part, nextv)
                 tokens.get_next()
+                self._index += 1
             self._last_token_type = "part"
             self._continue_flag = False
             # self._stop_name_flag = False
@@ -846,6 +873,21 @@ class MetaVideo(MetaBase):
         elif self.type == MediaType.TV and self.begin_season is None:
             self.begin_season = 1
 
+    def _has_explicit_episode_range(self, begin: int, end: int) -> bool:
+        """判断原标题中是否存在显式连字符/波浪号集数区间（如 S01E01-E03、S01E01-03）。"""
+        for match in EXPLICIT_EPISODE_RANGE_RE.finditer(self._original_title_text or ""):
+            if int(match.group(1)) == begin and int(match.group(2)) == end:
+                return True
+        return False
+
+    def _is_audio_channel_digit(self, token: str, next_token: Optional[str]) -> bool:
+        """判断紧跟集号后的数字是否为 5.1/7.1/2.0 等声道标记而非结束集号。"""
+        if token not in _AUDIO_CHANNEL_MAJOR_TOKENS or next_token not in _AUDIO_CHANNEL_MINOR_TOKENS:
+            return False
+        return bool(
+            re.search(rf"(?<![0-9]){re.escape(token)}\.{re.escape(next_token)}(?![0-9])", self._original_title_text or "")
+        )
+
     def _apply_explicit_episodes(
         self, token: str, re_res: Sequence[Union[str, tuple[str, ...]]]
     ) -> None:
@@ -871,7 +913,11 @@ class MetaVideo(MetaBase):
             elif se_val > self.begin_episode:
                 self.end_episode = se_val
                 self.total_episode = (self.end_episode - self.begin_episode) + 1
-                if self.isfile and self.total_episode > 2:
+                if (
+                    self.isfile
+                    and self.total_episode > 2
+                    and not self._has_explicit_episode_range(self.begin_episode, se_val)
+                ):
                     self.end_episode = None
                     self.total_episode = 1
 
@@ -892,6 +938,8 @@ class MetaVideo(MetaBase):
             except ValueError:
                 return
             next_token = tokens.cur() if tokens else None
+            if self._is_audio_channel_digit(token, next_token):
+                return
             if (
                 ep_val in RESOLUTION_EPISODE_NUMS
                 and (
@@ -907,7 +955,11 @@ class MetaVideo(MetaBase):
                     and self._last_token_type == "episode":
                 self.end_episode = ep_val
                 self.total_episode = (self.end_episode - self.begin_episode) + 1
-                if self.isfile and self.total_episode > 2:
+                if (
+                    self.isfile
+                    and self.total_episode > 2
+                    and not self._has_explicit_episode_range(self.begin_episode, ep_val)
+                ):
                     self.end_episode = None
                     self.total_episode = 1
                 self._continue_flag = False
@@ -974,13 +1026,40 @@ class MetaVideo(MetaBase):
             self._source = "UHD BluRay"
             self._continue_flag = False
             return
+        # Dolby Vision / HDR Vivid 拆词合并，避免退化为孤立 Dolby 或倒序 Vivid HDR
+        if token.upper() == "VISION" \
+                and self._last_token_type == "effect" \
+                and self._last_token == "DOLBY":
+            if self._effect and self._effect[-1].upper() == "DOLBY":
+                self._effect.pop()
+            if not any(item.casefold() == "dolby vision" for item in self._effect):
+                self._effect.append("Dolby Vision")
+            self._last_token = "DOLBY VISION"
+            self._continue_flag = False
+            self._stop_name_flag = True
+            return
+        if token.upper() == "VIVID" \
+                and self._last_token_type == "effect" \
+                and self._last_token == "HDR":
+            if self._effect and self._effect[-1].upper() == "HDR":
+                self._effect.pop()
+            if not any(item.casefold() == "hdrvivid" for item in self._effect):
+                self._effect.append("HDRVivid")
+            self._last_token = "HDRVIVID"
+            self._continue_flag = False
+            self._stop_name_flag = True
+            return
         source_res = self._source_pattern.search(token)
         if source_res:
             self._last_token_type = "source"
             self._continue_flag = False
             self._stop_name_flag = True
             if not self._source:
-                self._source = source_res.group(1)
+                source_val = source_res.group(1)
+                # 统一 BDRip/BDRIP 大小写，与 MetaAnime 及 Rust 保持一致
+                if source_val.upper() == "BDRIP":
+                    source_val = "BDRIP"
+                self._source = source_val
                 self._last_token = self._source.upper()
             return
         effect_res = self._effect_pattern.search(token)
@@ -989,60 +1068,88 @@ class MetaVideo(MetaBase):
             self._continue_flag = False
             self._stop_name_flag = True
             effect = effect_res.group(1)
-            if effect not in self._effect:
+            if effect.upper() == "DOLBYVISION":
+                effect = "Dolby Vision"
+            elif effect.upper() == "HDRVIVID":
+                effect = "HDRVivid"
+            if not any(item.casefold() == effect.casefold() for item in self._effect):
                 self._effect.append(effect)
             self._last_token = effect.upper()
 
+    @staticmethod
+    def _is_valid_single_platform_token(
+        token: str,
+        prev_token: Optional[str],
+        next_token: Optional[str],
+    ) -> bool:
+        """
+        校验单个流媒体平台候选词，避免普通英文词（It/Free/Play）或音频词（MA 5.1）误匹配。
+        """
+        upper = token.upper()
+        expected_exact = _CASE_SENSITIVE_PLATFORM_TOKENS.get(upper)
+        if expected_exact and token != expected_exact:
+            return False
+        if upper in _UPPERCASE_ONLY_PLATFORM_TOKENS and token != upper:
+            return False
+        if upper == "MA":
+            if prev_token and prev_token.upper() in _AUDIO_PREFIX_FOR_MA:
+                return False
+            if next_token and next_token.isdigit():
+                return False
+        return True
+
     def __init_web_source(self, token: str, tokens: Tokens, streaming_platforms: StreamingPlatforms):
         """
-        识别流媒体平台
+        识别流媒体平台（仅在进入元数据区且紧邻 WEB-DL/WEBRip 之前触发）。
         """
-        if not self.name:
+        if not self.name or self.web_source:
+            return
+        if not self._stop_name_flag \
+                and not self.year \
+                and not self.resource_pix \
+                and not self.resource_type \
+                and self.begin_season is None \
+                and self.begin_episode is None:
             return
 
-        platform_name = None
-        query_range = 1
+        current_idx = self._index - 1
+        prev_token = tokens.prev()
+        next_token = tokens.cur()
 
-        prev_token = None
-        prev_idx = self._index - 2
-        if 0 <= prev_idx < len(tokens.tokens):
-            prev_token = tokens.tokens[prev_idx]
+        def _is_followed_by_web(after_idx: int) -> bool:
+            if 0 <= after_idx < len(tokens.tokens):
+                follow = tokens.tokens[after_idx]
+                return bool(follow and follow.upper() in _WEB_SOURCE_FOLLOW_TOKENS)
+            return False
 
-        next_token = tokens.peek()
-
-        if streaming_platforms.is_streaming_platform(token):
-            platform_name = streaming_platforms.get_streaming_platform_name(token)
-        else:
-            for adjacent_token, is_next in [(prev_token, False), (next_token, True)]:
-                if not adjacent_token or platform_name:
-                    continue
-
-                for separator in [" ", "-"]:
-                    if is_next:
-                        combined_token = f"{token}{separator}{adjacent_token}"
-                    else:
-                        combined_token = f"{adjacent_token}{separator}{token}"
-
-                    if streaming_platforms.is_streaming_platform(combined_token):
-                        platform_name = streaming_platforms.get_streaming_platform_name(combined_token)
-                        query_range = 2
-                        if is_next:
-                            tokens.get_next()
-                        break
-
-        if not platform_name:
-            return
-
-        web_tokens = ["WEB", "DL", "WEBDL", "WEBRIP"]
-        match_start_idx = self._index - query_range
-        match_end_idx = self._index - 1
-        start_index = max(0, match_start_idx - query_range)
-        end_index = min(len(tokens.tokens), match_end_idx + 1 + query_range)
-        tokens_to_check = tokens.tokens[start_index:end_index]
-
-        if any(tok and tok.upper() in web_tokens for tok in tokens_to_check):
-            self.web_source = platform_name
+        if (
+            self._is_valid_single_platform_token(token, prev_token, next_token)
+            and streaming_platforms.is_streaming_platform(token)
+            and _is_followed_by_web(current_idx + 1)
+        ):
+            self.web_source = streaming_platforms.get_streaming_platform_name(token)
             self._continue_flag = False
+            return
+
+        for adjacent_token, is_next in [(prev_token, False), (next_token, True)]:
+            if not adjacent_token:
+                continue
+            after_idx = current_idx + 2 if is_next else current_idx + 1
+            if not _is_followed_by_web(after_idx):
+                continue
+            for separator in [" ", "-"]:
+                combined_token = (
+                    f"{token}{separator}{adjacent_token}"
+                    if is_next
+                    else f"{adjacent_token}{separator}{token}"
+                )
+                if streaming_platforms.is_streaming_platform(combined_token):
+                    self.web_source = streaming_platforms.get_streaming_platform_name(combined_token)
+                    if is_next:
+                        tokens.get_next()
+                        self._index += 1
+                    self._continue_flag = False
+                    return
 
     def __init_video_encode(self, token: str):
         """

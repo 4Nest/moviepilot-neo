@@ -1228,7 +1228,9 @@ def _reconcile_users_and_plugindata(
             if canonical_name != configured_super:
                 if "SUPERUSER" not in os.environ:
                     if not dry_run:
-                        ok, _ = settings.update_setting("SUPERUSER", canonical_name)
+                        ok, _ = settings.update_setting(
+                            "SUPERUSER", canonical_name, allow_security_keys=True
+                        )
                         report.superuser_env_updated = bool(ok)
                     else:
                         report.superuser_env_updated = True

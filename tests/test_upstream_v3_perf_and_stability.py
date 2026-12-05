@@ -332,12 +332,15 @@ def test_mediaserver_oper_and_remote_exists_resolve_known_tmdb_mappings(monkeypa
         assert hit is not None
         assert hit.item_id == "emby-sp-1"
 
-        # 2. POST /mediaserver/exists_remote 在原来源未命中时复用已知映射复查，且不带入来源标题/年份
+        # 2. POST /mediaserver/exists_remote 在原来源未命中时复用已知映射复查，
+        # 从本地媒体库缓存补齐目标 server/item_id/title/year，不带入来源标题/年份
         queried_medias = []
+        queried_kwargs = []
 
         class _FakeChain:
-            def media_exists(self, mediainfo):
+            def media_exists(self, mediainfo, **kwargs):
                 queried_medias.append(mediainfo)
+                queried_kwargs.append(kwargs)
                 if mediainfo.tmdb_id == 209867:
                     return ExistMediaInfo(
                         type=MediaType.TV,
@@ -362,7 +365,9 @@ def test_mediaserver_oper_and_remote_exists_resolve_known_tmdb_mappings(monkeypa
         assert len(queried_medias) == 2
         assert queried_medias[1].tmdb_id == 209867
         assert queried_medias[1].season == 0
-        assert queried_medias[1].title is None
+        assert queried_medias[1].title == "葬送的芙莉莲"
+        assert queried_medias[1].year is None
+        assert queried_kwargs[1] == {"itemid": "emby-sp-1", "server": "emby"}
         assert queried_medias[1].year is None
     finally:
         MediaServerOper.clear_tmdb_mapping_cache()

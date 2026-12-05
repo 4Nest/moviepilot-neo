@@ -1,5 +1,6 @@
+import threading
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional, Tuple, Union
+from typing import Any, Dict, Generator, List, Optional, Set, Tuple, Union
 
 import app.modules.trimemedia.api as fnapi
 from app import schemas
@@ -23,6 +24,16 @@ class TrimeMedia:
 
     _api: Optional[fnapi.Api] = None
     _version: Optional[fnapi.Version] = None
+    _ITEMS_PAGE_SIZE = 100
+    _ITEMS_MAX_PAGES = 10000
+
+    def _get_lock(self) -> threading.RLock:
+        """延迟初始化可重入锁，兼容 __new__ 绕过 __init__ 的测试实例。"""
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._lock = lock
+        return lock
 
     def __init__(
         self,
@@ -134,41 +145,65 @@ class TrimeMedia:
 
     def reconnect(self):
         """
-        重连
+        重连（加锁保护，新会话就绪后再原子切换，避免并发线程看到 _api=None）。
         """
         if not self.is_configured():
             return False
-        self.disconnect()
-        if result := self.__create_api(self._host, self._access_code):
-            self._api = result.api
-            self._version = result.version
-            # 版本号:0.8.53, 服务版本:0.8.23
-            # 版本号:0.8.56, 服务版本:0.8.23 接口/memory/user/list改为/manager/user/list
+        with self._get_lock():
+            result = self.__create_api(self._host, self._access_code)
+            if not result:
+                self.disconnect()
+                return False
+            new_api = result.api
+            new_version = result.version
             logger.debug(
-                f"版本号:{result.version.frontend}, 服务版本:{result.version.backend}"
+                f"版本号:{new_version.frontend}, 服务版本:{new_version.backend}"
             )
-        else:
-            return False
-        if self._api.login(self._username, self._password) is None:
-            return False
-        self._userinfo = self._api.user_info()
-        if self._userinfo is None:
-            return False
-        logger.debug(f"{self._username} 成功登录飞牛影视")
-        # 刷新媒体库列表
-        self.get_librarys()
-        return True
+            if new_api.login(self._username, self._password) is None:
+                new_api.close()
+                self.disconnect()
+                return False
+            new_userinfo = new_api.user_info()
+            if new_userinfo is None:
+                new_api.logout()
+                new_api.close()
+                self.disconnect()
+                return False
+            old_api = self._api
+            self._api = new_api
+            self._version = new_version
+            self._userinfo = new_userinfo
+            if old_api and old_api is not new_api:
+                try:
+                    old_api.logout()
+                except Exception:
+                    pass
+                try:
+                    old_api.close()
+                except Exception:
+                    pass
+            logger.debug(f"{self._username} 成功登录飞牛影视")
+            # 刷新媒体库列表
+            self.get_librarys()
+            return True
 
     def disconnect(self):
         """
         断开与飞牛的连接
         """
-        if self._api:
-            self._api.logout()
-            self._api.close()
-            self._api = None
-            self._userinfo = None
-            logger.debug(f"{self._username} 已断开飞牛影视")
+        with self._get_lock():
+            if self._api:
+                try:
+                    self._api.logout()
+                except Exception:
+                    pass
+                try:
+                    self._api.close()
+                except Exception:
+                    pass
+                self._api = None
+                self._userinfo = None
+                logger.debug(f"{self._username} 已断开飞牛影视")
 
     def get_librarys(
         self, hidden: Optional[bool] = False
@@ -254,49 +289,104 @@ class TrimeMedia:
             return None
         if not self.is_configured():
             return None
-        if result := self.__create_api(self._host):
+        if result := self.__create_api(self._host, self._access_code):
             try:
                 return result.api.login(username, password)
             finally:
                 result.api.logout()
                 result.api.close()
+        return None
 
     def get_movies(
         self, title: str, year: Optional[str] = None, tmdb_id: Optional[int] = None
     ) -> Optional[List[schemas.MediaServerItem]]:
         """
-        根据标题和年份，检查电影是否在飞牛中存在，存在则返回列表
+        根据标题和年份，检查电影是否在飞牛中存在，存在则返回列表；查询失败返回 None。
 
         :param title: 标题
         :param year: 年份，为空则不过滤
         :param tmdb_id: TMDB ID
-        :return: 含title、year属性的字典列表
+        :return: 匹配的电影列表，查询失败返回 None
         """
-        if not self.is_authenticated():
+        if not self.is_authenticated() or not self._api:
+            return None
+        if not title:
+            return []
+        items = self._api.search_list(keywords=title)
+        if items is None:
             return None
         movies = []
-        items = self._api.search_list(keywords=title) or []
+        target_year = str(year) if year is not None and str(year).strip() else None
         for item in items:
             if item.type != fnapi.Type.MOVIE:
                 continue
-            if (
-                (not tmdb_id or tmdb_id == item.tmdb_id)
-                and title in [item.title, item.original_title]
-                and (not year or (item.release_date and item.release_date[:4] == year))
-            ):
-                movies.append(self.__build_media_server_item(item))
+            candidate_titles = [t for t in (item.title, item.original_title) if t]
+            if title not in candidate_titles:
+                continue
+            if target_year and (not item.release_date or str(item.release_date)[:4] != target_year):
+                continue
+            if tmdb_id and (item.tmdb_id is None or str(tmdb_id) != str(item.tmdb_id)):
+                continue
+            movies.append(self.__build_media_server_item(item))
         return movies
 
-    def __get_series_id_by_name(self, name: str, year: str) -> Optional[str]:
-        items = self._api.search_list(keywords=name) or []
+    def __get_series_id_by_name(self, name: str, year: Optional[str]) -> Optional[str]:
+        """按名称查询剧集 ID：查询失败返回 None，未找到返回空串。"""
+        if not self._api:
+            return None
+        if not name:
+            return ""
+        items = self._api.search_list(keywords=name)
+        if items is None:
+            return None
+        target_year = str(year) if year is not None and str(year).strip() else None
         for item in items:
             if item.type != fnapi.Type.TV:
                 continue
-            # 可惜搜索接口不下发original_title 也不能指定分类、年份
-            if name in [item.title, item.original_title]:
-                if not year or (item.air_date and item.air_date[:4] == year):
+            candidate_titles = [t for t in (item.title, item.original_title) if t]
+            if name in candidate_titles:
+                if not target_year or (item.air_date and str(item.air_date)[:4] == target_year):
                     return item.guid
-        return None
+        return ""
+
+    def __find_series_id_by_candidates(
+        self,
+        name: str,
+        year: Optional[str],
+        tmdb_id: Optional[int],
+        exclude_ids: Optional[Set[str]] = None,
+    ) -> Optional[str]:
+        """遍历全部同名剧集候选，按归一化 TMDB ID 与年份精准定位目标剧集 GUID。"""
+        if not self._api:
+            return None
+        if not name:
+            return ""
+        items = self._api.search_list(keywords=name)
+        if items is None:
+            return None
+        excluded = exclude_ids or set()
+        target_year = str(year) if year is not None and str(year).strip() else None
+        fallback_id = ""
+        for item in items:
+            if item.type != fnapi.Type.TV:
+                continue
+            if not item.guid or str(item.guid) in excluded:
+                continue
+            candidate_titles = [t for t in (item.title, item.original_title) if t]
+            if name not in candidate_titles:
+                continue
+            if target_year and (not item.air_date or str(item.air_date)[:4] != target_year):
+                continue
+            if tmdb_id:
+                if item.tmdb_id is not None:
+                    if str(item.tmdb_id) == str(tmdb_id):
+                        return str(item.guid)
+                    continue
+                if not fallback_id:
+                    fallback_id = str(item.guid)
+            else:
+                return str(item.guid)
+        return fallback_id
 
     def get_tv_episodes(
         self,
@@ -314,16 +404,21 @@ class TrimeMedia:
         :param year: 年份
         :param tmdb_id: TMDBID
         :param season: 季
-        :return: 集号的列表
+        :return: (命中的剧集ID, 集号映射)；未找到返回 (None, {})，查询失败返回 (None, None)
         """
-        if not self.is_authenticated():
+        if not self.is_authenticated() or not self._api:
             return None, None
 
         cached_item_id = item_id
+        tried_ids: Set[str] = set()
         if not item_id:
+            if not title:
+                return None, {}
             item_id = self.__get_series_id_by_name(title, year)
             if item_id is None:
                 return None, None
+            if not item_id:
+                return None, {}
 
         item_info = self.get_iteminfo(item_id)
         if not item_info and cached_item_id and title:
@@ -332,18 +427,36 @@ class TrimeMedia:
             item_id = self.__get_series_id_by_name(title, year)
             if item_id is None:
                 return None, None
+            if not item_id:
+                return None, {}
             item_info = self.get_iteminfo(item_id)
         if not item_info:
-            return None, {}
+            return None, None
 
-        if tmdb_id and item_info.tmdbid:
-            if tmdb_id != item_info.tmdbid:
+        if tmdb_id and item_info.tmdbid and str(tmdb_id) != str(item_info.tmdbid):
+            if not title:
+                return None, {}
+            tried_ids.add(str(item_id))
+            alt_id = self.__find_series_id_by_candidates(
+                title, year, tmdb_id, exclude_ids=tried_ids
+            )
+            if alt_id is None:
+                return None, None
+            if not alt_id:
+                return None, {}
+            item_id = alt_id
+            item_info = self.get_iteminfo(item_id)
+            if not item_info:
+                return None, None
+            if item_info.tmdbid and str(tmdb_id) != str(item_info.tmdbid):
                 return None, {}
 
         seasons = self._api.season_list(item_id)
-        if not seasons:
+        if seasons is None:
             # 季列表获取失败
-            return None, {}
+            return None, None
+        if not seasons:
+            return item_id, {}
 
         if season is not None:
             for item in seasons:
@@ -352,12 +465,16 @@ class TrimeMedia:
                     break
             else:
                 # 没有匹配的季
-                return None, {}
+                return item_id, {}
 
-        season_episodes = {}
+        season_episodes: Dict[int, list] = {}
         for item in seasons:
             episodes = self._api.episode_list(item.guid)
-            for episode in episodes or []:
+            if episodes is None:
+                return None, None
+            for episode in episodes:
+                if episode.season_number is None or episode.episode_number is None:
+                    continue
                 if episode.season_number not in season_episodes:
                     season_episodes[episode.season_number] = []
                 season_episodes[episode.season_number].append(episode.episode_number)
@@ -425,8 +542,13 @@ class TrimeMedia:
             return None
         for lib in self._libraries.values():
             for d in lib.dir_list or []:
-                if is_subpath(path, Path(d)):
-                    return lib
+                if not d:
+                    continue
+                try:
+                    if is_subpath(path, Path(d)):
+                        return lib
+                except (TypeError, ValueError, OSError):
+                    continue
         return None
 
     def get_webhook_message(self, body: Any) -> Optional[schemas.WebhookEventInfo]:
@@ -511,7 +633,7 @@ class TrimeMedia:
             title=title,
             subtitle=subtitle,
             type=types,
-            image=f"{self._api.host}{item.poster}",
+            image=f"{self._api.host}{item.poster}" if item.poster else None,
             link=self.__build_play_url(self._playhost or self._api.host, item),
             percent=(
                 item.ts / item.duration * 100.0
@@ -551,25 +673,77 @@ class TrimeMedia:
 
         :return: 返回一个生成器对象，用于逐步获取媒体服务器中的项目
         """
-        if not self.is_authenticated():
+        if not parent:
+            raise ValueError("飞牛影视媒体库 ID 不能为空")
+        if not self.is_authenticated() or not self._api:
+            raise ConnectionError("飞牛影视服务器未连接或未认证")
+
+        skip = max(0, start_index or 0)
+        unlimited = limit is None or limit == -1
+        if not unlimited and limit <= 0:
             return None
-        if (page_size := limit) is None:
-            page_size = -1
-        items = (
-            self._api.item_list(
+
+        target_types = [fnapi.Type.MOVIE, fnapi.Type.TV, fnapi.Type.DIRECTORY]
+        if unlimited:
+            items = self._api.item_list(
                 guid=parent,
-                page=start_index + 1,
-                page_size=page_size,
-                types=[fnapi.Type.MOVIE, fnapi.Type.TV, fnapi.Type.DIRECTORY],
+                page=1,
+                page_size=-1,
+                types=target_types,
             )
-            or []
-        )
-        for item in items:
-            if item.type == fnapi.Type.DIRECTORY:
-                for items in self.get_items(parent=item.guid):
-                    yield items
-            elif item.type in [fnapi.Type.MOVIE, fnapi.Type.TV]:
-                yield self.__build_media_server_item(item)
+            if items is None:
+                raise ConnectionError(f"读取飞牛影视媒体库 {parent} 失败")
+            emitted_skip = skip
+            for item in items:
+                if item.type == fnapi.Type.DIRECTORY:
+                    for sub_item in self.get_items(parent=item.guid):
+                        if emitted_skip > 0:
+                            emitted_skip -= 1
+                            continue
+                        yield sub_item
+                elif item.type in [fnapi.Type.MOVIE, fnapi.Type.TV]:
+                    if emitted_skip > 0:
+                        emitted_skip -= 1
+                        continue
+                    yield self.__build_media_server_item(item)
+            return None
+
+        # 显式分页按固定页大小换算 start_index -> (page, drop)，避免将偏移误作页码跳页漏拉
+        remaining = int(limit)
+        page_size = self._ITEMS_PAGE_SIZE
+        page = skip // page_size + 1
+        drop = skip % page_size
+        pages_fetched = 0
+        while remaining > 0:
+            if pages_fetched >= self._ITEMS_MAX_PAGES:
+                raise RuntimeError(f"读取飞牛影视媒体库 {parent} 分页超过上限")
+            items = self._api.item_list(
+                guid=parent,
+                page=page,
+                page_size=page_size,
+                types=target_types,
+            )
+            if items is None:
+                raise ConnectionError(f"分页读取飞牛影视媒体库 {parent} 第 {page} 页失败")
+            pages_fetched += 1
+            if not items:
+                break
+            for item in items[drop:]:
+                if remaining <= 0:
+                    return None
+                if item.type == fnapi.Type.DIRECTORY:
+                    for sub_item in self.get_items(parent=item.guid):
+                        if remaining <= 0:
+                            return None
+                        yield sub_item
+                        remaining -= 1
+                elif item.type in [fnapi.Type.MOVIE, fnapi.Type.TV]:
+                    yield self.__build_media_server_item(item)
+                    remaining -= 1
+            if len(items) < page_size:
+                break
+            drop = 0
+            page += 1
         return None
 
     def get_play_url(self, item_id: str) -> Optional[str]:
@@ -593,59 +767,67 @@ class TrimeMedia:
 
         :param num: 列表大小，None不限制数量
         """
-        if not self.is_authenticated():
+        if not self.is_authenticated() or not self._api:
             return None
+        if num is not None and num <= 0:
+            return []
         items = self._api.play_list()
         if items is None:
             return None
         ret_resume = []
         for item in items:
-            if len(ret_resume) == num:
+            if num is not None and len(ret_resume) == num:
                 break
             if self.__is_library_blocked(item.ancestor_guid):
                 continue
             ret_resume.append(self.__build_media_server_play_item(item))
         return ret_resume
 
-    def get_latest(self, num=20) -> Optional[List[schemas.MediaServerPlayItem]]:
+    def get_latest(self, num: Optional[int] = 20) -> Optional[List[schemas.MediaServerPlayItem]]:
         """
         获取最近更新列表
         """
-        if not self.is_authenticated():
+        if not self.is_authenticated() or not self._api:
             return None
+        limit_num = 20 if num is None else int(num)
+        if limit_num <= 0:
+            return []
         items = self._api.item_list(
             page=1,
-            page_size=max(100, num * 5),
+            page_size=max(100, limit_num * 5),
             types=[fnapi.Type.MOVIE, fnapi.Type.TV],
         )
         if items is None:
             return None
         latest = []
         for item in items:
-            if len(latest) == num:
+            if len(latest) == limit_num:
                 break
             if self.__is_library_blocked(item.ancestor_guid):
                 continue
             latest.append(self.__build_media_server_play_item(item))
         return latest
 
-    def get_latest_backdrops(self, num=20, remote=False) -> Optional[List[str]]:
+    def get_latest_backdrops(self, num: Optional[int] = 20, remote: bool = False) -> Optional[List[str]]:
         """
         获取最近更新的媒体Backdrop图片
         """
-        if not self.is_authenticated():
+        if not self.is_authenticated() or not self._api:
             return None
+        limit_num = 20 if num is None else int(num)
+        if limit_num <= 0:
+            return []
         items = (
             self._api.item_list(
                 page=1,
-                page_size=max(100, num * 5),
+                page_size=max(100, limit_num * 5),
                 types=[fnapi.Type.MOVIE, fnapi.Type.TV],
             )
             or []
         )
         backdrops = []
         for item in items:
-            if len(backdrops) == num:
+            if len(backdrops) == limit_num:
                 break
             if self.__is_library_blocked(item.ancestor_guid):
                 continue
@@ -664,6 +846,8 @@ class TrimeMedia:
                     if item_details.posters
                     else item_details.poster
                 )
+            if not item_image:
+                continue
             backdrops.append(f"{img_host}{item_image}")
         return backdrops
 

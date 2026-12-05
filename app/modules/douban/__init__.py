@@ -761,22 +761,25 @@ class DoubanModule(_ModuleBase):
             raw_items = (infos or {}).get("items") or []
             return self._filter_douban_discover_items(raw_items, tags, False) if raw_items else []
 
-        # 开启剧集短剧过滤时使用确定性双分片窗口（每页最多扫描 2x50 条），避免高密度短剧页过滤后卡片寥寥无几或空页断流
-        chunk_size = max(min(target_count, 50), 50)
-        base_start = (page_num - 1) * (chunk_size * 2)
-        first_infos = self.doubanapi.tv_recommend(start=base_start, count=chunk_size, sort=sort, tags=tags)
-        first_items = (first_infos or {}).get("items") or []
-        if not first_items:
-            return []
-        merged = self._filter_douban_discover_items(first_items, tags, True)
-        if len(merged) < target_count and len(first_items) >= 30:
-            second_infos = self.doubanapi.tv_recommend(
-                start=base_start + chunk_size, count=chunk_size, sort=sort, tags=tags
+        # 开启剧集短剧过滤时从起点顺序分片扫描，避免跳过 50..99 区间并按 target_count 精确截断
+        chunk_size = 50
+        offset = (page_num - 1) * target_count
+        needed = offset + target_count
+        max_chunks = max(page_num * 2 + 2, 4)
+        collected_raw: List[dict] = []
+        merged: List[MediaInfo] = []
+        for chunk_idx in range(max_chunks):
+            infos = self.doubanapi.tv_recommend(
+                start=chunk_idx * chunk_size, count=chunk_size, sort=sort, tags=tags
             )
-            second_items = (second_infos or {}).get("items") or []
-            if second_items:
-                merged = self._filter_douban_discover_items(first_items + second_items, tags, True)
-        return merged
+            batch_items = (infos or {}).get("items") or []
+            if not batch_items:
+                break
+            collected_raw.extend(batch_items)
+            merged = self._filter_douban_discover_items(collected_raw, tags, True)
+            if len(merged) >= needed or len(batch_items) < chunk_size:
+                break
+        return merged[offset:needed]
 
     async def async_douban_discover(self, mtype: MediaType, sort: str, tags: str,
                                     page: int = 1, count: int = 30,
@@ -810,23 +813,24 @@ class DoubanModule(_ModuleBase):
             raw_items = (infos or {}).get("items") or []
             return self._filter_douban_discover_items(raw_items, tags, False) if raw_items else []
 
-        chunk_size = max(min(target_count, 50), 50)
-        base_start = (page_num - 1) * (chunk_size * 2)
-        first_infos = await self.doubanapi.async_tv_recommend(
-            start=base_start, count=chunk_size, sort=sort, tags=tags
-        )
-        first_items = (first_infos or {}).get("items") or []
-        if not first_items:
-            return []
-        merged = self._filter_douban_discover_items(first_items, tags, True)
-        if len(merged) < target_count and len(first_items) >= 30:
-            second_infos = await self.doubanapi.async_tv_recommend(
-                start=base_start + chunk_size, count=chunk_size, sort=sort, tags=tags
+        chunk_size = 50
+        offset = (page_num - 1) * target_count
+        needed = offset + target_count
+        max_chunks = max(page_num * 2 + 2, 4)
+        collected_raw: List[dict] = []
+        merged: List[MediaInfo] = []
+        for chunk_idx in range(max_chunks):
+            infos = await self.doubanapi.async_tv_recommend(
+                start=chunk_idx * chunk_size, count=chunk_size, sort=sort, tags=tags
             )
-            second_items = (second_infos or {}).get("items") or []
-            if second_items:
-                merged = self._filter_douban_discover_items(first_items + second_items, tags, True)
-        return merged
+            batch_items = (infos or {}).get("items") or []
+            if not batch_items:
+                break
+            collected_raw.extend(batch_items)
+            merged = self._filter_douban_discover_items(collected_raw, tags, True)
+            if len(merged) >= needed or len(batch_items) < chunk_size:
+                break
+        return merged[offset:needed]
 
     def movie_showing(self, page: int = 1, count: int = 30) -> List[MediaInfo]:
         """
@@ -854,7 +858,7 @@ class DoubanModule(_ModuleBase):
         """
         infos = self.doubanapi.tv_chinese_best_weekly(start=(page - 1) * count,
                                                       count=count)
-        if infos:
+        if infos and infos.get("subject_collection_items"):
             return [MediaInfo(douban_info=info) for info in infos.get("subject_collection_items")]
         return []
 
@@ -864,7 +868,7 @@ class DoubanModule(_ModuleBase):
         """
         infos = await self.doubanapi.async_tv_chinese_best_weekly(start=(page - 1) * count,
                                                                   count=count)
-        if infos:
+        if infos and infos.get("subject_collection_items"):
             return [MediaInfo(douban_info=info) for info in infos.get("subject_collection_items")]
         return []
 
@@ -1006,15 +1010,27 @@ class DoubanModule(_ModuleBase):
         if not name:
             return []
         result = self.doubanapi.person_search(keyword=name)
-        if result and result.get('items'):
-            return [MediaPerson(source='douban', **{
-                'id': item.get('target_id'),
-                'name': item.get('target', {}).get('title'),
-                'url': item.get('target', {}).get('url'),
-                'images': item.get('target', {}).get('cover', {}),
-                'avatar': (item.get('target', {}).get('cover_img', {}).get('url')
-                           or '').replace("/l/public/", "/s/public/"),
-            }) for item in result.get('items') if name in item.get('target', {}).get('title')]
+        if isinstance(result, dict) and result.get('items'):
+            persons = []
+            for item in result.get('items') or []:
+                if not isinstance(item, dict):
+                    continue
+                target = item.get('target') or {}
+                if not isinstance(target, dict):
+                    continue
+                title = target.get('title') or ''
+                if name not in title:
+                    continue
+                cover_img = target.get('cover_img') or {}
+                avatar_url = cover_img.get('url') if isinstance(cover_img, dict) else ''
+                persons.append(MediaPerson(source='douban', **{
+                    'id': item.get('target_id'),
+                    'name': title,
+                    'url': target.get('url'),
+                    'images': target.get('cover') or {},
+                    'avatar': (avatar_url or '').replace("/l/public/", "/s/public/"),
+                }))
+            return persons
         return []
 
     async def async_search_persons(
@@ -1033,15 +1049,27 @@ class DoubanModule(_ModuleBase):
         if not name:
             return []
         result = await self.doubanapi.async_person_search(keyword=name)
-        if result and result.get('items'):
-            return [MediaPerson(source='douban', **{
-                'id': item.get('target_id'),
-                'name': item.get('target', {}).get('title'),
-                'url': item.get('target', {}).get('url'),
-                'images': item.get('target', {}).get('cover', {}),
-                'avatar': (item.get('target', {}).get('cover_img', {}).get('url')
-                           or '').replace("/l/public/", "/s/public/"),
-            }) for item in result.get('items') if name in item.get('target', {}).get('title')]
+        if isinstance(result, dict) and result.get('items'):
+            persons = []
+            for item in result.get('items') or []:
+                if not isinstance(item, dict):
+                    continue
+                target = item.get('target') or {}
+                if not isinstance(target, dict):
+                    continue
+                title = target.get('title') or ''
+                if name not in title:
+                    continue
+                cover_img = target.get('cover_img') or {}
+                avatar_url = cover_img.get('url') if isinstance(cover_img, dict) else ''
+                persons.append(MediaPerson(source='douban', **{
+                    'id': item.get('target_id'),
+                    'name': title,
+                    'url': target.get('url'),
+                    'images': target.get('cover') or {},
+                    'avatar': (avatar_url or '').replace("/l/public/", "/s/public/"),
+                }))
+            return persons
         return []
 
     @staticmethod
@@ -1090,30 +1118,34 @@ class DoubanModule(_ModuleBase):
             return {}
 
         for item_obj in result.get("items"):
+            if not isinstance(item_obj, dict):
+                continue
             type_name = item_obj.get("type_name")
             if type_name not in [MediaType.TV.value, MediaType.MOVIE.value]:
                 continue
             if mtype and mtype.value != type_name:
                 continue
-            if mtype and mtype == MediaType.TV and season is None:
-                season = 1
-            item = item_obj.get("target")
+            item = item_obj.get("target") or {}
             title = item.get("title")
             if not title:
                 continue
             meta = MetaInfo(title)
+            expected_season = season
             if type_name == MediaType.TV.value:
                 meta.type = MediaType.TV
                 meta.begin_season = meta.begin_season if meta.begin_season is not None else 1
+                if expected_season is None:
+                    expected_season = 1
             if meta.name == name \
-                    and ((season is None and meta.begin_season is None) or meta.begin_season == season) \
-                    and (not year or item.get('year') == year):
+                    and ((expected_season is None and meta.begin_season is None)
+                         or meta.begin_season == expected_season) \
+                    and (not year or str(item.get('year') or '') == str(year)):
                 logger.info(f"{name} 匹配到豆瓣信息：{item.get('id')} {item.get('title')}")
                 return item
         return {}
 
-    @retry(Exception, 5, 3, 3, logger=logger)
     @rate_limit_exponential(source="match_doubaninfo")
+    @retry(Exception, 5, 3, 3, logger=logger)
     def match_doubaninfo(self, name: str, imdbid: str = None,
                          mtype: MediaType = None, year: str = None, season: int = None,
                          raise_exception: bool = False) -> dict:
@@ -1139,8 +1171,8 @@ class DoubanModule(_ModuleBase):
         result = self.doubanapi.search(f"{name} {year or ''}".strip())
         return self._process_search_results(result, name, mtype, year, season)
 
-    @retry(Exception, 5, 3, 3, logger=logger)
     @rate_limit_exponential(source="match_doubaninfo")
+    @retry(Exception, 5, 3, 3, logger=logger)
     async def async_match_doubaninfo(self, name: str, imdbid: str = None,
                                      mtype: MediaType = None, year: str = None, season: int = None,
                                      raise_exception: bool = False) -> dict:
@@ -1208,20 +1240,25 @@ class DoubanModule(_ModuleBase):
         return self.scraper.get_metadata_img(mediainfo=mediainfo, season=season, episode=episode)
 
     @staticmethod
-    def _validate_douban_obtain_images_params(mediainfo: MediaInfo) -> Optional[MediaInfo]:
+    def _validate_douban_obtain_images_params(
+        mediainfo: MediaInfo,
+    ) -> Tuple[bool, Optional[MediaInfo]]:
         """
-        验证豆瓣 obtain_images 参数
-        :param mediainfo: 媒体信息
-        :return: None 表示不处理，MediaInfo 表示继续处理
+        验证豆瓣 obtain_images 参数。
+        返回 ``(should_fetch, early_return)``：
+        - ``(True, None)`` 表示校验通过，需要调用豆瓣接口补充图片；
+        - ``(False, early_return)`` 表示跳过接口调用并直接返回 ``early_return``。
         """
+        if not mediainfo:
+            return False, None
         if mediainfo.source != "douban" and settings.RECOGNIZE_SOURCE != "douban":
-            return None
+            return False, None
         if not mediainfo.douban_id:
-            return None
+            return False, None
         if mediainfo.backdrop_path:
             # 没有图片缺失
-            return mediainfo
-        return None
+            return False, mediainfo
+        return True, None
 
     @staticmethod
     def _process_douban_images(mediainfo: MediaInfo, info: dict) -> MediaInfo:
@@ -1248,8 +1285,8 @@ class DoubanModule(_ModuleBase):
         :return: 更新后的媒体信息
         """
         # 验证参数
-        result = self._validate_douban_obtain_images_params(mediainfo)
-        if result is not None:
+        should_fetch, result = self._validate_douban_obtain_images_params(mediainfo)
+        if not should_fetch:
             return result
 
         # 调用图片接口
@@ -1268,8 +1305,8 @@ class DoubanModule(_ModuleBase):
         :return: 更新后的媒体信息
         """
         # 验证参数
-        result = self._validate_douban_obtain_images_params(mediainfo)
-        if result is not None:
+        should_fetch, result = self._validate_douban_obtain_images_params(mediainfo)
+        if not should_fetch:
             return result
 
         # 调用图片接口
@@ -1311,8 +1348,8 @@ class DoubanModule(_ModuleBase):
         :param doubanid:  豆瓣ID
         """
         recommend = self.doubanapi.movie_recommendations(subject_id=doubanid)
-        if recommend:
-            return [MediaInfo(douban_info=info) for info in recommend]
+        if isinstance(recommend, list):
+            return [MediaInfo(douban_info=info) for info in recommend if isinstance(info, dict)]
         return []
 
     def douban_tv_recommend(self, doubanid: str) -> List[MediaInfo]:
@@ -1321,8 +1358,8 @@ class DoubanModule(_ModuleBase):
         :param doubanid:  豆瓣ID
         """
         recommend = self.doubanapi.tv_recommendations(subject_id=doubanid)
-        if recommend:
-            return [MediaInfo(douban_info=info) for info in recommend]
+        if isinstance(recommend, list):
+            return [MediaInfo(douban_info=info) for info in recommend if isinstance(info, dict)]
         return []
 
     def douban_person_detail(self, person_id: int) -> schemas.MediaPerson:
@@ -1331,19 +1368,21 @@ class DoubanModule(_ModuleBase):
         :param person_id:  豆瓣人物ID
         """
         detail = self.doubanapi.person_detail(person_id)
-        if detail:
+        if isinstance(detail, dict) and detail:
             also_known_as = []
-            infos = detail.get("extra", {}).get("info")
+            extra = detail.get("extra") if isinstance(detail.get("extra"), dict) else {}
+            infos = extra.get("info")
             if infos:
                 also_known_as = ["：".join(info) for info in infos]
-            image = detail.get("cover_img", {}).get("url")
+            cover_img = detail.get("cover_img") if isinstance(detail.get("cover_img"), dict) else {}
+            image = cover_img.get("url")
             if image:
                 image = image.replace("/l/public/", "/s/public/")
             return schemas.MediaPerson(source='douban', **{
                 "id": detail.get("id"),
                 "name": detail.get("title"),
                 "avatar": image,
-                "biography": detail.get("extra", {}).get("short_info"),
+                "biography": extra.get("short_info"),
                 "also_known_as": also_known_as,
             })
         return schemas.MediaPerson(source='douban')
@@ -1356,18 +1395,22 @@ class DoubanModule(_ModuleBase):
         """
         # 获取人物参演作品集
         personinfo = self.doubanapi.person_detail(person_id)
-        if not personinfo:
+        if not isinstance(personinfo, dict) or not personinfo:
             return []
         collection_id = None
-        for module in personinfo.get("modules"):
-            if module.get("type") == "work_collections":
-                collection_id = module.get("payload", {}).get("id")
+        for module in personinfo.get("modules") or []:
+            if isinstance(module, dict) and module.get("type") == "work_collections":
+                collection_id = (module.get("payload") or {}).get("id")
         # 查询作品集内容
         if collection_id:
             collections = self.doubanapi.person_work(subject_id=collection_id, start=(page - 1) * 20, count=20)
-            if collections:
-                works = collections.get("works")
-                return [MediaInfo(douban_info=work.get("subject")) for work in works]
+            if isinstance(collections, dict):
+                works = collections.get("works") or []
+                return [
+                    MediaInfo(douban_info=work.get("subject"))
+                    for work in works
+                    if isinstance(work, dict) and isinstance(work.get("subject"), dict)
+                ]
         return []
 
     @staticmethod
@@ -1377,7 +1420,7 @@ class DoubanModule(_ModuleBase):
         :param result: API返回的演职员表数据
         :return: 处理后的演员列表
         """
-        if not result:
+        if not isinstance(result, dict) or not result:
             return []
         ret_list = result.get("actors") or []
         if ret_list:
@@ -1409,8 +1452,8 @@ class DoubanModule(_ModuleBase):
         :param doubanid:  豆瓣ID
         """
         recommend = await self.doubanapi.async_movie_recommendations(subject_id=doubanid)
-        if recommend:
-            return [MediaInfo(douban_info=info) for info in recommend]
+        if isinstance(recommend, list):
+            return [MediaInfo(douban_info=info) for info in recommend if isinstance(info, dict)]
         return []
 
     async def async_douban_tv_recommend(self, doubanid: str) -> List[MediaInfo]:
@@ -1419,8 +1462,8 @@ class DoubanModule(_ModuleBase):
         :param doubanid:  豆瓣ID
         """
         recommend = await self.doubanapi.async_tv_recommendations(subject_id=doubanid)
-        if recommend:
-            return [MediaInfo(douban_info=info) for info in recommend]
+        if isinstance(recommend, list):
+            return [MediaInfo(douban_info=info) for info in recommend if isinstance(info, dict)]
         return []
 
     async def async_douban_person_detail(self, person_id: int) -> schemas.MediaPerson:
@@ -1429,19 +1472,21 @@ class DoubanModule(_ModuleBase):
         :param person_id:  豆瓣人物ID
         """
         detail = await self.doubanapi.async_person_detail(person_id)
-        if detail:
+        if isinstance(detail, dict) and detail:
             also_known_as = []
-            infos = detail.get("extra", {}).get("info")
+            extra = detail.get("extra") if isinstance(detail.get("extra"), dict) else {}
+            infos = extra.get("info")
             if infos:
                 also_known_as = ["：".join(info) for info in infos]
-            image = detail.get("cover_img", {}).get("url")
+            cover_img = detail.get("cover_img") if isinstance(detail.get("cover_img"), dict) else {}
+            image = cover_img.get("url")
             if image:
                 image = image.replace("/l/public/", "/s/public/")
             return schemas.MediaPerson(source='douban', **{
                 "id": detail.get("id"),
                 "name": detail.get("title"),
                 "avatar": image,
-                "biography": detail.get("extra", {}).get("short_info"),
+                "biography": extra.get("short_info"),
                 "also_known_as": also_known_as,
             })
         return schemas.MediaPerson(source='douban')
@@ -1454,17 +1499,21 @@ class DoubanModule(_ModuleBase):
         """
         # 获取人物参演作品集
         personinfo = await self.doubanapi.async_person_detail(person_id)
-        if not personinfo:
+        if not isinstance(personinfo, dict) or not personinfo:
             return []
         collection_id = None
-        for module in personinfo.get("modules"):
-            if module.get("type") == "work_collections":
-                collection_id = module.get("payload", {}).get("id")
+        for module in personinfo.get("modules") or []:
+            if isinstance(module, dict) and module.get("type") == "work_collections":
+                collection_id = (module.get("payload") or {}).get("id")
         # 查询作品集内容
         if collection_id:
             collections = await self.doubanapi.async_person_work(subject_id=collection_id, start=(page - 1) * 20,
                                                                  count=20)
-            if collections:
-                works = collections.get("works")
-                return [MediaInfo(douban_info=work.get("subject")) for work in works]
+            if isinstance(collections, dict):
+                works = collections.get("works") or []
+                return [
+                    MediaInfo(douban_info=work.get("subject"))
+                    for work in works
+                    if isinstance(work, dict) and isinstance(work.get("subject"), dict)
+                ]
         return []

@@ -631,7 +631,7 @@ class DownloadChain(ChainBase):
         """
         解析 [base64]url 换票配方，失败时返回已脱敏的换票诊断。
         """
-        match = re.search(r"\[(.*)](.*)", url)
+        match = re.search(r"\[([^\]]*)\](.*)", url)
         if not match:
             return None, "换票失败：请求编码无效"
         encoded_params, request_url = match.groups()
@@ -719,11 +719,27 @@ class DownloadChain(ChainBase):
         result_path = request_params.get("result_path")
         result_query_param = request_params.get("result_query_param")
         if result_path and result_query_param:
+            raw_base_url = request_params.get("result_base_url")
+            if not isinstance(raw_base_url, str) or not raw_base_url.strip():
+                return None, self._indirect_download_failure_reason(
+                    response, payload, request_params, original_cookie, "换票配置缺少有效的 result_base_url",
+                )
+            parsed_base = urlparse(raw_base_url.strip())
+            if parsed_base.scheme not in ("http", "https") or not parsed_base.netloc:
+                return None, self._indirect_download_failure_reason(
+                    response, payload, request_params, original_cookie, "接口未返回有效下载地址",
+                )
             result_url = urljoin(
-                f"{str(request_params.get('result_base_url')).rstrip('/')}/",
+                f"{raw_base_url.strip().rstrip('/')}/",
                 str(result_path).lstrip('/'),
             )
-            return f"{result_url}?{urlencode({result_query_param: data})}", ""
+            final_url = f"{result_url}?{urlencode({result_query_param: data})}"
+            parsed_final = urlparse(final_url)
+            if parsed_final.scheme not in ("http", "https") or not parsed_final.netloc:
+                return None, self._indirect_download_failure_reason(
+                    response, payload, request_params, original_cookie, "接口未返回有效下载地址",
+                )
+            return final_url, ""
         if not isinstance(data, str):
             return None, self._indirect_download_failure_reason(
                 response, payload, request_params, original_cookie, "站点未返回有效下载地址",
@@ -1113,60 +1129,66 @@ class DownloadChain(ChainBase):
             )
 
         if _hash:
+            # 创建子文件夹（单文件种子在 Subfolder 布局下 qB 会以去扩展名的文件名建立子目录）
+            if _layout == "Subfolder" and not _folder_name:
+                if _file_list:
+                    subfolder_name = Path(_file_list[0]).stem
+                    _save_path = download_dir / subfolder_name
+                    download_path = _save_path / _file_list[0]
+                else:
+                    download_path = download_dir / str(_hash)
+                    _save_path = download_path
             # `不创建子文件夹` 或 `不存在子文件夹`
-            if _layout == "NoSubfolder" or not _folder_name:
+            elif _layout == "NoSubfolder" or not _folder_name:
                 if _file_list:
                     # 下载路径记录至文件
                     download_path = download_dir / _file_list[0]
                 else:
                     # 磁力链等缺少 .torrent 文件清单的场景使用稳定 hash 子路径，防止多个任务碰撞共享下载根目录
                     download_path = download_dir / str(_hash)
-            # 原始布局
-            elif _folder_name:
-                download_path = download_dir / _folder_name
-            # 创建子文件夹
+                _save_path = download_dir
+            # 原始布局 / 已有子文件夹
             else:
-                download_path = download_dir / Path(_file_list[0]).stem if _file_list else download_dir / str(_hash)
-            # 文件保存路径
-            _save_path = download_dir if _layout == "NoSubfolder" or not _folder_name else download_path
+                download_path = download_dir / _folder_name
+                _save_path = download_path
 
-            # 登记下载记录
+            # 登记下载记录与下载文件（优先单事务合并同 hash 历史并去重文件）
             downloadhis = DownloadHistoryOper()
             media_source, media_id = resolve_media_identity(media=_media)
-            downloadhis.add(
-                path=download_path.as_posix(),
-                type=_media.type.value,
-                title=_media.title,
-                year=_media.year,
-                tmdbid=_media.tmdb_id,
-                imdbid=_media.imdb_id,
-                tvdbid=_media.tvdb_id,
-                doubanid=_media.douban_id,
-                bangumiid=_media.bangumi_id,
-                anilistid=_media.anilist_id,
-                media_source=media_source,
-                media_id=media_id,
-                seasons=_meta.season,
-                episodes=download_episodes or _meta.episode,
-                image=_media.get_backdrop_image(),
-                poster=_media.get_poster_image(),
-                downloader=_downloader,
-                download_hash=_hash,
-                torrent_name=_torrent.title,
-                torrent_description=_torrent.description,
-                torrent_site=_torrent.site_name,
-                userid=userid,
-                username=username,
-                channel=channel.value if channel else None,
-                date=time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
-                media_category=_media.category,
-                episode_group=_media.episode_group,
-                note={"source": source},
-                custom_words=custom_words,
-                subscribe_id=subscribe_id,
-                version_rule_id=version_rule_id,
-                version_settings=version_settings,
-            )
+            history_payload = {
+                "path": download_path.as_posix(),
+                "type": _media.type.value,
+                "title": _media.title,
+                "year": _media.year,
+                "tmdbid": _media.tmdb_id,
+                "imdbid": _media.imdb_id,
+                "tvdbid": _media.tvdb_id,
+                "doubanid": _media.douban_id,
+                "bangumiid": _media.bangumi_id,
+                "anilistid": _media.anilist_id,
+                "media_source": media_source,
+                "media_id": media_id,
+                "seasons": _meta.season,
+                "episodes": download_episodes or _meta.episode,
+                "image": _media.get_backdrop_image(),
+                "poster": _media.get_poster_image(),
+                "downloader": _downloader,
+                "download_hash": _hash,
+                "torrent_name": _torrent.title,
+                "torrent_description": _torrent.description,
+                "torrent_site": _torrent.site_name,
+                "userid": userid,
+                "username": username,
+                "channel": channel.value if channel else None,
+                "date": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+                "media_category": _media.category,
+                "episode_group": _media.episode_group,
+                "note": {"source": source},
+                "custom_words": custom_words,
+                "subscribe_id": subscribe_id,
+                "version_rule_id": version_rule_id,
+                "version_settings": version_settings,
+            }
 
             # 登记下载文件（支持多集单文件全部集数、E00、季集映射、无集号附件与唯一视频兜底）
             files_to_add = []
@@ -1196,8 +1218,17 @@ class DownloadChain(ChainBase):
                     allow_single_fallback=media_file_count == 1,
                 )
                 files_to_add = [files_to_add[index] for index in wanted]
-            if files_to_add:
-                downloadhis.add_files(files_to_add)
+
+            if (
+                isinstance(DownloadHistoryOper, type)
+                and isinstance(downloadhis, DownloadHistoryOper)
+                and callable(getattr(downloadhis, "add_with_files", None))
+            ):
+                downloadhis.add_with_files(history_payload, files_to_add)
+            else:
+                downloadhis.add(**history_payload)
+                if files_to_add:
+                    downloadhis.add_files(files_to_add)
 
             # 下载成功发送消息
             self.post_message(
@@ -1754,7 +1785,6 @@ class DownloadChain(ChainBase):
                                         if sea_eps and (
                                             (sea_target and sea_target.issubset(sea_eps))
                                             or (not sea_target and (not sea_total or len(sea_eps) >= sea_total))
-                                            or (sea_total and len(sea_eps) >= sea_total)
                                         ):
                                             covered_seasons.append(sea)
                                             if sea_target and not sea_target.issubset(sea_eps):
@@ -2181,6 +2211,7 @@ class DownloadChain(ChainBase):
                            *,
                            totals_are_episode_numbers: bool = False,
                            raise_on_query_failure: bool = False,
+                           start_episodes: Optional[Dict[int, int]] = None,
                            ) -> Tuple[bool, Dict[Union[int, str], Dict[int, NotExistMediaInfo]]]:
         """
         检查媒体库，查询是否存在，对于剧集同时返回不存在的季集信息。
@@ -2299,20 +2330,44 @@ class DownloadChain(ChainBase):
                 if not episodes or (meta.sea and season not in meta.season_list):
                     continue
                 checked_seasons.add(season)
-                first = min(episodes)
+                sub_start = start_episodes.get(season) if isinstance(start_episodes, dict) else None
+                added_e00 = sub_start == 0 and 0 not in episodes
+                effective_episodes = [0, *episodes] if added_e00 else list(episodes)
+                first = min(effective_episodes)
+                max_media_ep = max(effective_episodes)
                 total_override = max(totals.get(season) or 0, 0)
-                season_total = total_override or len(episodes)
-                episode_end = total_override if totals_are_episode_numbers and total_override >= first else 0
+                if total_override:
+                    season_total = total_override
+                elif 0 in effective_episodes and max_media_ep > 0:
+                    season_total = max_media_ep
+                else:
+                    season_total = len(effective_episodes)
+                if totals_are_episode_numbers and total_override >= first:
+                    episode_end = total_override
+                elif 0 in effective_episodes and total_override:
+                    if (
+                        0 in episodes
+                        and total_override == len(episodes)
+                        and max_media_ep == total_override - 1
+                    ):
+                        episode_end = max_media_ep
+                    else:
+                        episode_end = total_override
+                else:
+                    episode_end = 0
                 exist_episodes = existing_seasons.get(season)
                 if exist_episodes:
                     episode_range = range(first, (episode_end or first + season_total - 1) + 1)
-                    target_episodes = episode_range if total_override else episodes
+                    target_episodes = episode_range if total_override else effective_episodes
                     lack_episodes = sorted(set(target_episodes).difference(set(exist_episodes)))
                     if not lack_episodes:
                         continue
                     first = lack_episodes[0]
+                elif added_e00:
+                    range_end = episode_end or max_media_ep
+                    lack_episodes = list(range(0, range_end + 1))
                 else:
-                    lack_episodes = self._whole_season_missing(episodes, season_total, episode_end)
+                    lack_episodes = self._whole_season_missing(effective_episodes, season_total, episode_end)
                 __append_no_exists(
                     _season=season,
                     _episodes=lack_episodes,
@@ -2920,11 +2975,25 @@ class DownloadChain(ChainBase):
         # 先查询种子
         torrents: List[schemas.DownloaderTorrent] = self.list_torrents(hashs=[hash_str])
         if torrents:
-            self.remove_torrents(hashs=[hash_str], delete_file=False)
-            # 发出下载任务删除事件，如需处理辅种，可监听该事件
-            self.eventmanager.send_event(EventType.DownloadDeleted, {
-                "hash": hash_str,
-                    "torrents": [torrent.model_dump() for torrent in torrents]
-            })
+            grouped: Dict[Optional[str], List[schemas.DownloaderTorrent]] = {}
+            for torrent in torrents:
+                grouped.setdefault(getattr(torrent, "downloader", None), []).append(torrent)
+            deleted_torrents: List[schemas.DownloaderTorrent] = []
+            for dl_name, dl_torrents in grouped.items():
+                removed = self.remove_torrents(
+                    hashs=[hash_str],
+                    delete_file=False,
+                    downloader=dl_name,
+                )
+                if removed:
+                    deleted_torrents.extend(dl_torrents)
+                else:
+                    logger.warning(f"下载器 {dl_name or '默认'} 删除下载任务 {hash_str} 失败")
+            if deleted_torrents:
+                # 发出下载任务删除事件，如需处理辅种，可监听该事件
+                self.eventmanager.send_event(EventType.DownloadDeleted, {
+                    "hash": hash_str,
+                    "torrents": [torrent.model_dump() for torrent in deleted_torrents]
+                })
         else:
             logger.info(f"没有在下载器中查询到 {hash_str} 对应的下载任务")

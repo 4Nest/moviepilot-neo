@@ -5,12 +5,15 @@ import re
 import threading
 import time
 import traceback
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from cachetools import TTLCache
+from fastapi.concurrency import run_in_threadpool
 
 from app.helper.site import SiteHealthSentinel, SitesHelper
+from app.utils.crypto import HashUtils
 
 from app.chain import ChainBase
 from app.chain.media import MediaChain
@@ -40,8 +43,74 @@ _RSS_RENEW_RETRY_INITIAL = 5 * 60
 _RSS_RENEW_RETRY_MAX = 3600
 _rss_renew_lock = threading.Lock()
 _rss_renew_states: TTLCache = TTLCache(maxsize=512, ttl=_RSS_RENEW_STATE_TTL)
-_torrents_cache_lock = threading.RLock()
+_torrents_cache_lock = threading.Lock()
 _rss_health_local = threading.local()
+
+
+@asynccontextmanager
+async def async_torrents_cache_lock():
+    """
+    与同步 `TorrentsChain` 缓存读写共享同一把互斥锁，防止异步接口与定时刷新并发互相覆盖。
+    """
+    await run_in_threadpool(_torrents_cache_lock.acquire)
+    try:
+        yield
+    finally:
+        _torrents_cache_lock.release()
+
+
+def build_torrent_cache_hash(torrent: Optional[TorrentInfo]) -> str:
+    """
+    生成种子缓存唯一哈希，纳入 enclosure 与 size，防止同标题多版本碰撞误删。
+    """
+    if not torrent:
+        return HashUtils.md5("")
+    title = getattr(torrent, "title", None) or ""
+    description = getattr(torrent, "description", None) or ""
+    enclosure = (getattr(torrent, "enclosure", None) or "").strip()
+    size = getattr(torrent, "size", None) or 0
+    return HashUtils.md5(f"{title}\x1f{description}\x1f{enclosure}\x1f{size}")
+
+
+def build_legacy_torrent_cache_hash(torrent: Optional[TorrentInfo]) -> str:
+    """
+    兼容旧版仅基于 title+description 的 MD5 哈希，仅在精确哈希未命中时回退匹配。
+    """
+    if not torrent:
+        return HashUtils.md5("")
+    return HashUtils.md5(
+        f"{getattr(torrent, 'title', None)}{getattr(torrent, 'description', None)}"
+    )
+
+
+def slim_mediainfo_for_cache(mediainfo: Optional[MediaInfo]) -> Optional[MediaInfo]:
+    """
+    构造用于缓存落盘的媒体信息轻量副本，不原地修改入参，
+    同时保留 FilterModule.__match_tmdb 依赖的轻量元数据字段。
+    """
+    if not mediainfo:
+        return mediainfo
+    slim = copy.copy(mediainfo)
+    slim.tmdb_info = {}
+    slim.douban_info = {}
+    slim.bangumi_info = {}
+    slim.anilist_info = {}
+    slim.seasons = {}
+    slim.season_info = []
+    slim.names = []
+    slim.actors = []
+    slim.directors = []
+    slim.production_companies = []
+    slim.networks = []
+    slim.next_episode_to_air = {}
+    slim.episode_groups = []
+    if getattr(mediainfo, "production_countries", None) is not None:
+        slim.production_countries = copy.deepcopy(mediainfo.production_countries)
+    if getattr(mediainfo, "genres", None) is not None:
+        slim.genres = copy.deepcopy(mediainfo.genres)
+    if getattr(mediainfo, "spoken_languages", None) is not None:
+        slim.spoken_languages = copy.deepcopy(mediainfo.spoken_languages)
+    return slim
 
 
 def reset_rss_renew_state_for_tests() -> None:
@@ -434,32 +503,9 @@ class TorrentsChain(ChainBase):
     @staticmethod
     def _slim_mediainfo_for_cache(mediainfo: Optional[MediaInfo]) -> Optional[MediaInfo]:
         """
-        构造用于缓存落盘的媒体信息轻量副本，不原地修改入参，
-        同时保留 FilterModule.__match_tmdb 依赖的轻量元数据字段。
+        构造用于缓存落盘的媒体信息轻量副本，委托模块级实现供外部复用。
         """
-        if not mediainfo:
-            return mediainfo
-        slim = copy.copy(mediainfo)
-        slim.tmdb_info = {}
-        slim.douban_info = {}
-        slim.bangumi_info = {}
-        slim.anilist_info = {}
-        slim.seasons = {}
-        slim.season_info = []
-        slim.names = []
-        slim.actors = []
-        slim.directors = []
-        slim.production_companies = []
-        slim.networks = []
-        slim.next_episode_to_air = {}
-        slim.episode_groups = []
-        if getattr(mediainfo, "production_countries", None) is not None:
-            slim.production_countries = copy.deepcopy(mediainfo.production_countries)
-        if getattr(mediainfo, "genres", None) is not None:
-            slim.genres = copy.deepcopy(mediainfo.genres)
-        if getattr(mediainfo, "spoken_languages", None) is not None:
-            slim.spoken_languages = copy.deepcopy(mediainfo.spoken_languages)
-        return slim
+        return slim_mediainfo_for_cache(mediainfo)
 
     @staticmethod
     def _context_signature(context: Optional[Context]) -> Tuple[str, str]:
@@ -558,13 +604,28 @@ class TorrentsChain(ChainBase):
             if changed:
                 self.save_cache(current_cache, cache_file)
 
+    @staticmethod
+    def build_cache_hash(torrent: Optional[TorrentInfo]) -> str:
+        """
+        生成种子缓存唯一哈希，纳入 enclosure 与 size，防止同标题多版本碰撞误删。
+        """
+        return build_torrent_cache_hash(torrent)
+
+    @staticmethod
+    def build_legacy_cache_hash(torrent: Optional[TorrentInfo]) -> str:
+        """
+        兼容旧版仅基于 title+description 的 MD5 哈希，仅在精确哈希未命中时回退匹配。
+        """
+        return build_legacy_torrent_cache_hash(torrent)
+
     def clear_torrents(self):
         """
         清理种子缓存数据
         """
         logger.info(f'开始清理种子缓存数据 ...')
-        self.remove_cache(self._spider_file)
-        self.remove_cache(self._rss_file)
+        with _torrents_cache_lock:
+            self.remove_cache(self._spider_file)
+            self.remove_cache(self._rss_file)
         logger.info(f'种子缓存数据清理完成')
 
     async def async_clear_torrents(self):
@@ -572,8 +633,9 @@ class TorrentsChain(ChainBase):
         异步清理种子缓存数据
         """
         logger.info(f'开始异步清理种子缓存数据 ...')
-        await self.async_remove_cache(self._spider_file)
-        await self.async_remove_cache(self._rss_file)
+        async with async_torrents_cache_lock():
+            await self.async_remove_cache(self._spider_file)
+            await self.async_remove_cache(self._rss_file)
         logger.info(f'异步种子缓存数据清理完成')
 
     def browse(self, domain: str, keyword: Optional[str] = None, cat: Optional[str] = None,

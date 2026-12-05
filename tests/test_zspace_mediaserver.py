@@ -130,15 +130,22 @@ class ZSpaceMediaServerTest(unittest.TestCase):
         client._playhost = "http://play.zspace.local/"
         client._apikey = "zspace-token"
 
+        backdrop = client.get_backdrop_url("item-id", "tag-id")
+        remote_backdrop = client.get_backdrop_url("item-id", "tag-id", remote=True)
+        primary = client._ZSpace__get_local_image_by_id("item-id")
+
         self.assertEqual(
-            client.get_backdrop_url("item-id", "tag-id"),
-            "http://zspace.local/emby/Items/item-id/Images/Backdrop?tag=tag-id&api_key=zspace-token",
+            backdrop,
+            "http://zspace.local/emby/Items/item-id/Images/Backdrop?tag=tag-id",
         )
         self.assertEqual(
-            client.get_backdrop_url("item-id", "tag-id", remote=True),
-            "http://play.zspace.local/emby/Items/item-id/Images/Backdrop?tag=tag-id&api_key=zspace-token",
+            remote_backdrop,
+            "http://play.zspace.local/emby/Items/item-id/Images/Backdrop?tag=tag-id",
         )
         self.assertEqual(
-            client._ZSpace__get_local_image_by_id("item-id"),
-            "http://zspace.local/emby/Items/item-id/Images/Primary?api_key=zspace-token",
+            primary,
+            "http://zspace.local/emby/Items/item-id/Images/Primary",
         )
+        for url in (backdrop, remote_backdrop, primary):
+            self.assertNotIn("api_key", url)
+            self.assertNotIn("zspace-token", url)

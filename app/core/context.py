@@ -481,6 +481,12 @@ class MediaInfo:
                 # 年份
                 self.year = self.release_date[:4]
             # 所有发行日期
+            release_dates_info = info.get("release_dates") or {}
+            release_results = (
+                release_dates_info.get("results")
+                if isinstance(release_dates_info, dict)
+                else []
+            ) or []
             self.release_dates = [
                 {
                     "date": release_date.get("release_date"),
@@ -488,9 +494,10 @@ class MediaInfo:
                     "note": release_date.get("note"),
                     "type": release_date.get("type"),
                 }
-                for result in info.get("release_dates", {}).get("results", [])
-                for release_date in result.get("release_dates", [])
-                if release_date.get("release_date")
+                for result in release_results
+                if isinstance(result, dict)
+                for release_date in (result.get("release_dates") or [])
+                if isinstance(release_date, dict) and release_date.get("release_date")
             ]
         else:
             # 电视剧
@@ -506,20 +513,28 @@ class MediaInfo:
             if info.get('seasons'):
                 self.season_info = info.get('seasons')
                 for seainfo in info.get('seasons'):
+                    if not isinstance(seainfo, dict):
+                        continue
                     # 季
                     season = seainfo.get("season_number")
                     if season is None:
                         continue
                     # 集
                     episode_count = seainfo.get("episode_count")
-                    self.seasons[season] = list(range(1, episode_count + 1))
+                    if isinstance(episode_count, int) and episode_count > 0:
+                        self.seasons[season] = list(range(1, episode_count + 1))
+                    else:
+                        self.seasons[season] = []
                     # 年份
                     air_date = seainfo.get("air_date")
                     if air_date:
-                        self.season_years[season] = air_date[:4]
-            # 剧集组
-            if info.get("episode_groups"):
-                self.episode_groups = info.pop("episode_groups").get("results") or []
+                        self.season_years[season] = str(air_date)[:4]
+            # 剧集组（禁止原地 pop 破坏共享缓存字典）
+            raw_episode_groups = info.get("episode_groups")
+            if isinstance(raw_episode_groups, dict):
+                self.episode_groups = raw_episode_groups.get("results") or []
+            elif isinstance(raw_episode_groups, list):
+                self.episode_groups = list(raw_episode_groups)
 
         # 海报
         if path := info.get('poster_path'):
@@ -533,7 +548,7 @@ class MediaInfo:
         self.names = info.get('names') or []
         # 剩余属性赋值
         for key, value in info.items():
-            if not value:
+            if key in {"episode_groups", "release_dates"} or not value:
                 continue
             if not hasattr(self, key):
                 continue
@@ -569,7 +584,8 @@ class MediaInfo:
         # 本体
         self.douban_info = info
         # 豆瓣ID
-        self.douban_id = str(info.get("id"))
+        raw_id = info.get("id")
+        self.douban_id = str(raw_id) if raw_id is not None and str(raw_id).strip() else None
         # 类型
         if not self.type:
             if isinstance(info.get('media_type'), MediaType):
@@ -579,9 +595,14 @@ class MediaInfo:
             elif info.get("target_type"):
                 self.type = MediaType.MOVIE if info.get("target_type") == "movie" else MediaType.TV
             elif info.get("type_name"):
-                self.type = MediaType(info.get("type_name"))
+                raw_type_name = str(info.get("type_name"))
+                if raw_type_name == MediaType.MOVIE.value:
+                    self.type = MediaType.MOVIE
+                else:
+                    # 兼容“电视剧”“综艺”“纪录片”“动画”等豆瓣细分类型，避免 MediaType() 抛 ValueError
+                    self.type = MediaType.TV
             elif info.get("uri"):
-                self.type = MediaType.MOVIE if "/movie/" in info.get("uri") else MediaType.TV
+                self.type = MediaType.MOVIE if "/movie/" in str(info.get("uri")) else MediaType.TV
             elif info.get("type") and info.get("type") in ["movie", "tv"]:
                 self.type = MediaType.MOVIE if info.get("type") == "movie" else MediaType.TV
         # 标题
@@ -595,14 +616,19 @@ class MediaInfo:
             self.original_title = info.get("original_title")
         # 年份
         if not self.year:
-            self.year = info.get("year")[:4] if info.get("year") else None
-            if not self.year and info.get("extra"):
-                self.year = info.get("extra").get("year")
+            raw_year = info.get("year")
+            if raw_year is not None and str(raw_year).strip():
+                self.year = str(raw_year).strip()[:4]
+            if not self.year and isinstance(info.get("extra"), dict):
+                extra_year = info.get("extra").get("year")
+                if extra_year is not None and str(extra_year).strip():
+                    self.year = str(extra_year).strip()[:4]
         # 识别标题中的季
-        meta = MetaInfo(info.get("title"))
+        title_str = info.get("title") if isinstance(info.get("title"), str) else ""
+        meta = MetaInfo(title_str) if title_str else None
         # 季
         if self.season is None:
-            self.season = meta.begin_season
+            self.season = meta.begin_season if meta else None
             if self.season is not None:
                 self.type = MediaType.TV
             elif not self.type:
@@ -610,9 +636,10 @@ class MediaInfo:
         # 评分
         if not self.vote_average:
             rating = info.get("rating")
-            if rating:
-                vote_average = float(rating.get("value"))
-            else:
+            raw_rating = rating.get("value") if isinstance(rating, dict) else rating
+            try:
+                vote_average = float(raw_rating) if raw_rating is not None else 0
+            except (TypeError, ValueError):
                 vote_average = 0
             self.vote_average = vote_average
         # 发行日期
@@ -622,34 +649,46 @@ class MediaInfo:
             elif info.get("pubdate") and isinstance(info.get("pubdate"), list):
                 release_date = info.get("pubdate")[0]
                 if release_date:
-                    match = re.search(r'\d{4}-\d{2}-\d{2}', release_date)
+                    match = re.search(r'\d{4}-\d{2}-\d{2}', str(release_date))
                     if match:
                         self.release_date = match.group()
         # 海报
         if not self.poster_path:
-            if info.get("pic"):
-                self.poster_path = info.get("pic", {}).get("large")
-            if not self.poster_path and info.get("cover_url"):
+            pic = info.get("pic")
+            if isinstance(pic, dict):
+                self.poster_path = pic.get("large") or pic.get("normal")
+            elif isinstance(pic, str):
+                self.poster_path = pic
+            if not self.poster_path and isinstance(info.get("cover_url"), str):
                 # imageView2/0/q/80/w/9999/h/120/format/webp ->  imageView2/1/w/500/h/750/format/webp
-                self.poster_path = re.sub(r'imageView2/\d/q/\d+/w/\d+/h/\d+/format/webp', 'imageView2/1/w/500/h/750/format/webp', info.get("cover_url"))
+                self.poster_path = re.sub(
+                    r'imageView2/\d/q/\d+/w/\d+/h/\d+/format/webp',
+                    'imageView2/1/w/500/h/750/format/webp',
+                    info.get("cover_url"),
+                )
             if not self.poster_path and info.get("cover"):
-                if info.get("cover").get("url"):
-                    self.poster_path = info.get("cover").get("url")
-                else:
-                    self.poster_path = info.get("cover").get("large", {}).get("url")
+                cover = info.get("cover")
+                if isinstance(cover, str):
+                    self.poster_path = cover
+                elif isinstance(cover, dict):
+                    if cover.get("url"):
+                        self.poster_path = cover.get("url")
+                    elif isinstance(cover.get("large"), dict):
+                        self.poster_path = cover.get("large").get("url")
         # 简介
         if not self.overview:
             self.overview = info.get("intro") or info.get("card_subtitle") or ""
             if not self.overview:
-                if info.get("extra", {}).get("info"):
-                    extra_info = info.get("extra").get("info")
+                extra = info.get("extra")
+                if isinstance(extra, dict) and extra.get("info"):
+                    extra_info = extra.get("info")
                     if extra_info:
                         self.overview = "，".join(["：".join(item) for item in extra_info])
-        # 从简介中提取年份
+        # 从简介中提取年份（限定 19xx/20xx，避免误提编号等普通四位数字）
         if self.overview and not self.year:
-            match = re.search(r'\d{4}', self.overview)
+            match = re.search(r'(?<!\d)((?:19|20)\d{2})(?!\d)', str(self.overview))
             if match:
-                self.year = match.group()
+                self.year = match.group(1)
         # 导演和演员
         if not self.directors:
             self.directors = info.get("directors") or []
@@ -662,10 +701,9 @@ class MediaInfo:
                 self.names = [re.sub(r'\([港台豆友译名]+\)', "", aka) for aka in akas]
         # 剧集
         if self.type == MediaType.TV and not self.seasons:
-            meta = MetaInfo(info.get("title"))
-            season = meta.begin_season if meta.begin_season is not None else 1
+            season = meta.begin_season if meta and meta.begin_season is not None else 1
             episodes_count = info.get("episodes_count")
-            if episodes_count:
+            if isinstance(episodes_count, int) and episodes_count > 0:
                 self.seasons[season] = list(range(1, episodes_count + 1))
         # 季年份
         if self.type == MediaType.TV and not self.season_years:
@@ -687,7 +725,7 @@ class MediaInfo:
             self.production_countries = [{"id": country, "name": country} for country in info.get("countries") or []]
         # 剩余属性赋值
         for key, value in info.items():
-            if not value:
+            if key in {"episode_groups", "release_dates"} or not value:
                 continue
             if not hasattr(self, key):
                 continue
@@ -904,12 +942,15 @@ class MediaInfo:
             )
         )
 
-        self.release_date = self.release_date or self._anilist_date(info.get("startDate") or {})
+        start_date = info.get("startDate") if isinstance(info.get("startDate"), dict) else {}
+        end_date = info.get("endDate") if isinstance(info.get("endDate"), dict) else {}
+        self.release_date = self.release_date or self._anilist_date(start_date)
         self.first_air_date = self.first_air_date or self.release_date
-        self.last_air_date = self.last_air_date or self._anilist_date(info.get("endDate") or {})
+        self.last_air_date = self.last_air_date or self._anilist_date(end_date)
+        start_year = start_date.get("year")
         self.year = self.year or (
-            str(info.get("startDate", {}).get("year"))
-            if info.get("startDate", {}).get("year")
+            str(start_year)
+            if start_year
             else str(info.get("seasonYear")) if info.get("seasonYear") else None
         )
 
@@ -936,10 +977,11 @@ class MediaInfo:
         self.origin_country = self.origin_country or (
             [info.get("countryOfOrigin")] if info.get("countryOfOrigin") else []
         )
+        studios = info.get("studios") if isinstance(info.get("studios"), dict) else {}
         self.production_companies = self.production_companies or [
             {"name": studio.get("name")}
-            for studio in info.get("studios", {}).get("nodes") or []
-            if studio.get("name")
+            for studio in studios.get("nodes") or []
+            if isinstance(studio, dict) and studio.get("name")
         ]
         self.genres = self.genres or [
             {"id": genre, "name": genre} for genre in info.get("genres") or []
@@ -959,6 +1001,8 @@ class MediaInfo:
                 self.season_years[season] = self.year
 
         for external_link in info.get("externalLinks") or []:
+            if not isinstance(external_link, dict):
+                continue
             if str(external_link.get("site") or "").casefold() != "anidb":
                 continue
             match = re.search(r"\d+", external_link.get("url") or "")

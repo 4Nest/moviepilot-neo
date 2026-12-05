@@ -1,13 +1,13 @@
 import ast
-import base64
 import contextvars
 import copy
+import dataclasses
 import inspect
-import pickle
 import threading
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
+from enum import Enum
 from time import sleep
 from typing import Any, Callable, List, Optional, Tuple
 
@@ -26,23 +26,87 @@ from app.workflow import WorkFlowManager
 ARTIFACT_FIELDS = {"torrents", "medias", "fileitems", "downloads", "sites", "subscribes"}
 DEFAULT_WORKFLOW_MAX_WORKERS = 4
 CIRCULAR_REFERENCE_PLACEHOLDER = "[Circular]"
+_WORKFLOW_RUN_LOCKS_GUARD = threading.Lock()
+_WORKFLOW_RUN_LOCKS: dict[int, threading.Lock] = {}
+
+
+def _get_workflow_run_lock(workflow_id: int) -> threading.Lock:
+    """获取指定工作流 ID 的进程内互斥锁，防止定时/事件/手动并发执行互相覆写状态。"""
+    with _WORKFLOW_RUN_LOCKS_GUARD:
+        lock = _WORKFLOW_RUN_LOCKS.get(workflow_id)
+        if lock is None:
+            lock = threading.Lock()
+            _WORKFLOW_RUN_LOCKS[workflow_id] = lock
+        return lock
+
+
+def _replace_logical_operators_outside_literals(expression: str) -> str:
+    """
+    仅在字符串字面量之外将 && / || 替换为 Python 逻辑运算符 and / or，
+    避免篡改如 last.title == "Tom && Jerry" 之类的字符串常量内容。
+    """
+    result: List[str] = []
+    idx = 0
+    length = len(expression)
+    quote: Optional[str] = None
+    while idx < length:
+        ch = expression[idx]
+        if quote is not None:
+            result.append(ch)
+            if ch == "\\" and idx + 1 < length:
+                idx += 1
+                result.append(expression[idx])
+            elif expression.startswith(quote, idx):
+                if len(quote) == 3:
+                    result.append(expression[idx + 1])
+                    result.append(expression[idx + 2])
+                    idx += 2
+                quote = None
+            idx += 1
+            continue
+
+        if expression.startswith("'''", idx) or expression.startswith('"""', idx):
+            quote = expression[idx:idx + 3]
+            result.append(quote)
+            idx += 3
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            result.append(ch)
+            idx += 1
+            continue
+        if expression.startswith("&&", idx):
+            result.append(" and ")
+            idx += 2
+            continue
+        if expression.startswith("||", idx):
+            result.append(" or ")
+            idx += 2
+            continue
+        result.append(ch)
+        idx += 1
+    return "".join(result)
 
 
 def _serialize_workflow_key(key: Any) -> Any:
     """将映射键转换为 JSON 安全值。"""
     if key is None or isinstance(key, (str, int, float, bool)):
         return key
+    if isinstance(key, Enum):
+        return _serialize_workflow_key(key.value)
     return str(key)
 
 
 def _serialize_workflow_value(value: Any, stack: Optional[set[int]] = None) -> Any:
-    """把工作流上下文和值转换为可持久化的 JSON 结构。"""
+    """把工作流上下文和值（含 Pydantic 模型、dataclass 与提供 to_dict() 的业务对象）转换为可持久化 JSON 结构。"""
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
+    if isinstance(value, Enum):
+        return _serialize_workflow_value(value.value, stack)
     if isinstance(value, (date, datetime)):
         return value.isoformat()
 
-    stack = stack or set()
+    stack = stack if stack is not None else set()
     object_id = id(value)
     if object_id in stack:
         return CIRCULAR_REFERENCE_PLACEHOLDER
@@ -73,6 +137,29 @@ def _serialize_workflow_value(value: Any, stack: Optional[set[int]] = None) -> A
             return [_serialize_workflow_value(item, stack) for item in value]
         finally:
             stack.remove(object_id)
+
+    if not isinstance(value, type):
+        to_dict_fn = getattr(value, "to_dict", None)
+        if callable(to_dict_fn):
+            stack.add(object_id)
+            try:
+                converted = to_dict_fn()
+                if isinstance(converted, dict):
+                    return _serialize_workflow_value(converted, stack)
+            except Exception:
+                pass
+            finally:
+                stack.remove(object_id)
+
+        if dataclasses.is_dataclass(value):
+            stack.add(object_id)
+            try:
+                return {
+                    field.name: _serialize_workflow_value(getattr(value, field.name, None), stack)
+                    for field in dataclasses.fields(value)
+                }
+            finally:
+                stack.remove(object_id)
 
     return str(value)
 
@@ -173,6 +260,18 @@ class WorkflowExecutor:
         self.context = self.restore_context()
         self.ensure_context_partitions()
 
+        # Kahn 拓扑环路检测，避免存在有向环路时静默跳过所有节点并误报成功
+        cycle_nodes = self._detect_cycle_nodes()
+        if cycle_nodes:
+            cycle_names = "、".join(
+                self.actions[node_id].name or node_id for node_id in cycle_nodes
+            )
+            self.success = False
+            self.has_failure = True
+            self.errmsg = f"工作流存在有向环路，无法执行，涉及节点：{cycle_names}"
+            logger.error(self.errmsg)
+            return
+
         # 恢复工作流
         global_vars.workflow_resume(self.workflow.id)
         # 恢复时重新释放已终态节点的出边，使后继节点能继续执行或保持跳过传播。
@@ -185,6 +284,31 @@ class WorkflowExecutor:
         for action_id in self.actions:
             if self.node_states.get(action_id) == "pending" and not self.incoming_flows.get(action_id):
                 self.enqueue_node(action_id)
+
+    def _detect_cycle_nodes(self) -> List[str]:
+        """使用 Kahn 算法检测动作图中的有向环路，返回环路涉及的节点 ID 列表。"""
+        if not self.actions:
+            return []
+        in_degree = {action_id: 0 for action_id in self.actions}
+        adjacency = defaultdict(list)
+        for flow in self.flows:
+            if flow.source in self.actions and flow.target in self.actions:
+                adjacency[flow.source].append(flow.target)
+                in_degree[flow.target] += 1
+
+        ready = deque(node_id for node_id, degree in in_degree.items() if degree == 0)
+        visited = 0
+        while ready:
+            current = ready.popleft()
+            visited += 1
+            for nxt in adjacency.get(current, []):
+                in_degree[nxt] -= 1
+                if in_degree[nxt] == 0:
+                    ready.append(nxt)
+
+        if visited == len(self.actions):
+            return []
+        return [node_id for node_id in self.actions if in_degree[node_id] > 0]
 
     def get_workflow_max_workers(self) -> int:
         """
@@ -243,19 +367,28 @@ class WorkflowExecutor:
 
     def restore_context(self) -> ActionContext:
         """
-        恢复工作流上下文，兼容旧版 Base64 Pickle 存储格式。
+        恢复结构化工作流上下文（已移除不安全的 pickle 反序列化）。
         """
         context = ActionContext()
         if self.workflow.context:
             if self.workflow.current_action:
                 logger.info(f"工作流已执行动作：{self.workflow.current_action}")
             try:
-                if isinstance(self.workflow.context, dict) and self.workflow.context.get("content"):
-                    decoded_data = base64.b64decode(self.workflow.context["content"])
-                    context = pickle.loads(decoded_data)
-                elif isinstance(self.workflow.context, dict):
-                    context = ActionContext.model_validate(self.workflow.context)
-            except Exception:
+                if isinstance(self.workflow.context, dict):
+                    raw_context = dict(self.workflow.context)
+                    if (
+                        raw_context.get("content")
+                        and not any(
+                            key in raw_context
+                            for key in ("workflow_context", "node_outputs", "runtime_state", "artifacts", "execute_history")
+                        )
+                    ):
+                        # 拒绝历史 Base64 Pickle 载荷，仅保留安全空上下文
+                        logger.warning("检测到已废弃的序列化工作流上下文，已忽略并使用空上下文恢复")
+                    else:
+                        context = ActionContext.model_validate(raw_context)
+            except Exception as err:
+                logger.warning(f"恢复工作流上下文失败，已回退空上下文：{err}")
                 context = ActionContext()
         outputs = self.restored_execution_state.get("outputs") if isinstance(self.restored_execution_state, dict) else {}
         if outputs and not getattr(context, "node_outputs", None):
@@ -328,6 +461,7 @@ class WorkflowExecutor:
             while True:
                 should_sleep = False
                 node_id = None
+                context_snapshot = None
                 with self.lock:
                     if global_vars.is_workflow_stopped(self.workflow.id):
                         self.success = False
@@ -350,6 +484,9 @@ class WorkflowExecutor:
                         node_id = self.pop_dispatchable_node()
                         if not node_id:
                             should_sleep = True
+                        else:
+                            # 在锁内拷贝上下文快照，避免与 on_node_complete 并行写 self.context 产生竞态
+                            context_snapshot = copy.deepcopy(self.context)
 
                 if should_sleep:
                     sleep(0.1)
@@ -365,7 +502,7 @@ class WorkflowExecutor:
                     self.execute_node,
                     self.workflow.id,
                     node_id,
-                    copy.deepcopy(self.context)
+                    context_snapshot,
                 )
                 future.add_done_callback(self.on_node_complete)
         finally:
@@ -830,7 +967,7 @@ class WorkflowExecutor:
         value = item
         for part in identity.split("."):
             value = self.read_value(value, int(part) if part.isdigit() else part)
-        return self.make_hashable_identity(item)
+        return self.make_hashable_identity(value)
 
     @staticmethod
     def make_hashable_identity(value: Any) -> Any:
@@ -963,7 +1100,7 @@ class WorkflowExecutor:
         expression = condition.strip()
         if not expression:
             return True
-        expression = expression.replace("&&", " and ").replace("||", " or ")
+        expression = _replace_logical_operators_outside_literals(expression)
         try:
             tree = ast.parse(expression, mode="eval")
         except SyntaxError as err:
@@ -975,18 +1112,30 @@ class WorkflowExecutor:
         递归计算受限 AST 节点，避免执行任意代码。
         """
         if isinstance(node, ast.BoolOp):
-            values = [bool(self.evaluate_condition_node(value)) for value in node.values]
             if isinstance(node.op, ast.And):
-                return all(values)
+                for value in node.values:
+                    if not bool(self.evaluate_condition_node(value)):
+                        return False
+                return True
             if isinstance(node.op, ast.Or):
-                return any(values)
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-            return not bool(self.evaluate_condition_node(node.operand))
+                for value in node.values:
+                    if bool(self.evaluate_condition_node(value)):
+                        return True
+                return False
+        if isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, ast.Not):
+                return not bool(self.evaluate_condition_node(node.operand))
+            if isinstance(node.op, ast.USub):
+                return -self.evaluate_condition_node(node.operand)
+            if isinstance(node.op, ast.UAdd):
+                return +self.evaluate_condition_node(node.operand)
         if isinstance(node, ast.Compare):
             return self.evaluate_compare_node(node)
         if isinstance(node, ast.Name):
             return self.resolve_condition_name(node.id)
         if isinstance(node, ast.Attribute):
+            if node.attr.startswith("_"):
+                raise ValueError(f"禁止访问私有属性：{node.attr}")
             return self.read_value(self.evaluate_condition_node(node.value), node.attr)
         if isinstance(node, ast.Subscript):
             return self.read_subscript_node(node)
@@ -1073,14 +1222,20 @@ class WorkflowExecutor:
     @staticmethod
     def read_value(value: Any, key: Any) -> Any:
         """
-        从 dict、对象或序列中读取属性值。
+        从 dict、对象或序列中读取属性值（禁止访问以下划线开头的私有/双下划线属性）。
         """
         if value is None:
             return None
+        if isinstance(key, str) and key.startswith("_"):
+            raise ValueError(f"禁止访问私有属性：{key}")
+        if isinstance(value, dict):
+            if key in value:
+                return value[key]
+            if isinstance(key, str) and key in ("count", "length"):
+                return len(value)
+            return None
         if isinstance(key, str) and key in ("count", "length") and hasattr(value, "__len__"):
             return len(value)
-        if isinstance(value, dict):
-            return value.get(key)
         if isinstance(value, (list, tuple)):
             if isinstance(key, int) and 0 <= key < len(value):
                 return value[key]
@@ -1111,6 +1266,10 @@ class WorkflowExecutor:
                 return left in right
             if isinstance(operator, ast.NotIn):
                 return left not in right
+            if isinstance(operator, ast.Is):
+                return left is right
+            if isinstance(operator, ast.IsNot):
+                return left is not right
         except TypeError:
             return False
         raise ValueError(f"不支持的比较操作符：{operator.__class__.__name__}")
@@ -1199,53 +1358,70 @@ class WorkflowChain(ChainBase):
                     },
                 )
 
-        with log_context(
-            scope=LogScope.WORKFLOW,
-            workflow_id=workflow_id,
-            trace_id=get_log_context().trace_id or new_trace_id(),
-        ):
-            # 重置工作流
-            if from_begin:
-                workflowoper.reset(workflow_id)
+        wf_lock = _get_workflow_run_lock(workflow_id)
+        if not wf_lock.acquire(blocking=False):
+            logger.warn(f"工作流 {workflow_id} 正在执行中，跳过并发重复触发")
+            return False, "工作流正在执行中"
 
-            # 查询工作流数据
-            workflow = workflowoper.get(workflow_id)
-            if not workflow:
-                logger.warn(f"工作流 {workflow_id} 不存在")
-                return False, "工作流不存在"
-            if not workflow.actions:
-                logger.warn(f"工作流 {workflow.name} 无动作")
-                return False, "工作流无动作"
-            if not workflow.flows:
-                logger.warn(f"工作流 {workflow.name} 无流程")
-                return False, "工作流无流程"
+        try:
+            with log_context(
+                scope=LogScope.WORKFLOW,
+                workflow_id=workflow_id,
+                trace_id=get_log_context().trace_id or new_trace_id(),
+            ):
+                # 先检查当前工作流是否存在及运行状态，防止并发覆写运行中状态
+                existing_workflow = workflowoper.get(workflow_id)
+                if not existing_workflow:
+                    logger.warn(f"工作流 {workflow_id} 不存在")
+                    return False, "工作流不存在"
+                if getattr(existing_workflow, "state", None) == "R":
+                    logger.warn(f"工作流 {existing_workflow.name} 正在运行中，跳过重复执行")
+                    return False, "工作流正在执行中"
 
-            logger.info(f"开始执行工作流 {workflow.name}，共 {len(workflow.actions)} 个动作 ...")
-            if progress_callback:
-                progress_callback(
-                    value=0,
-                    text=f"开始执行工作流 {workflow.name} ...",
-                    data={"total": len(workflow.actions), "finished": 0},
-                )
-            workflowoper.start(workflow_id)
+                # 重置工作流
+                if from_begin:
+                    workflowoper.reset(workflow_id)
 
-            # 执行工作流
-            executor = WorkflowExecutor(workflow, step_callback=save_step)
-            executor.execute()
+                # 查询工作流数据
+                workflow = workflowoper.get(workflow_id)
+                if not workflow:
+                    logger.warn(f"工作流 {workflow_id} 不存在")
+                    return False, "工作流不存在"
+                if not workflow.actions:
+                    logger.warn(f"工作流 {workflow.name} 无动作")
+                    return False, "工作流无动作"
+                if not workflow.flows:
+                    logger.warn(f"工作流 {workflow.name} 无流程")
+                    return False, "工作流无流程"
 
-            if executor.stopped:
-                logger.info(f"工作流 {workflow.name} 已停止")
-                return False, executor.errmsg
+                logger.info(f"开始执行工作流 {workflow.name}，共 {len(workflow.actions)} 个动作 ...")
+                if progress_callback:
+                    progress_callback(
+                        value=0,
+                        text=f"开始执行工作流 {workflow.name} ...",
+                        data={"total": len(workflow.actions), "finished": 0},
+                    )
+                workflowoper.start(workflow_id)
 
-            if not executor.success or executor.has_failure:
-                logger.info(f"工作流 {workflow.name} 执行失败：{executor.errmsg}")
-                workflowoper.fail(workflow_id, result=executor.errmsg)
-                return False, executor.errmsg
-            logger.info(f"工作流 {workflow.name} 执行完成")
-            workflowoper.success(workflow_id)
-            if progress_callback:
-                progress_callback(value=100, text=f"工作流 {workflow.name} 执行完成")
-            return True, ""
+                # 执行工作流
+                executor = WorkflowExecutor(workflow, step_callback=save_step)
+                executor.execute()
+
+                if executor.stopped:
+                    logger.info(f"工作流 {workflow.name} 已停止")
+                    return False, executor.errmsg
+
+                if not executor.success or executor.has_failure:
+                    logger.info(f"工作流 {workflow.name} 执行失败：{executor.errmsg}")
+                    workflowoper.fail(workflow_id, result=executor.errmsg)
+                    return False, executor.errmsg
+                logger.info(f"工作流 {workflow.name} 执行完成")
+                workflowoper.success(workflow_id)
+                if progress_callback:
+                    progress_callback(value=100, text=f"工作流 {workflow.name} 执行完成")
+                return True, ""
+        finally:
+            wf_lock.release()
 
     @staticmethod
     def get_workflows() -> List[Workflow]:

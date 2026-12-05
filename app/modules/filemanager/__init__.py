@@ -14,6 +14,7 @@ from app.modules import _ModuleBase
 from app.modules.filemanager.storages import StorageBase
 from app.modules.filemanager.transhandler import TransHandler
 from app.schemas import TransferInfo, ExistMediaInfo, TmdbEpisode, TransferDirectoryConf, FileItem, StorageUsage
+from app.schemas.exception import StorageQueryError
 from app.schemas.types import MediaType, ModuleType, OtherModulesType
 from app.utils.system import SystemUtils
 
@@ -247,6 +248,8 @@ class FileManagerModule(_ModuleBase):
             递归处理
             """
             _items = storage_oper.list(_item)
+            if _items is None:
+                raise StorageQueryError(f"存储 {fileitem.storage} 列表查询返回空状态：{_item.path}")
             if _items:
                 if _r:
                     for t in _items:
@@ -259,13 +262,17 @@ class FileManagerModule(_ModuleBase):
 
         # 返回结果
         result = []
-        __get_files(fileitem, recursion)
+        try:
+            __get_files(fileitem, recursion)
+        except StorageQueryError as err:
+            logger.warn(f"浏览【{fileitem.storage}】{fileitem.path} 失败：{err}")
+            return None
 
         return result
 
     def any_files(self, fileitem: FileItem, extensions: list = None) -> Optional[bool]:
         """
-        查询当前目录下是否存在指定扩展名任意文件
+        查询当前目录下是否存在指定扩展名任意文件；查询失败时返回 None 以阻断空目录误删
         """
         if fileitem.storage not in self._support_storages:
             return None
@@ -274,23 +281,39 @@ class FileManagerModule(_ModuleBase):
             logger.error(f"不支持 {fileitem.storage} 的文件浏览")
             return None
 
-        def __any_file(_item: FileItem):
+        normalized_exts = (
+            {ext.lower() for ext in extensions}
+            if extensions
+            else None
+        )
+
+        def __any_file(_item: FileItem) -> Optional[bool]:
             """
-            递归处理
+            递归处理；遇到查询异常时向上返回 None，绝不误判为空目录
             """
-            _items = storage_oper.list(_item)
+            try:
+                _items = storage_oper.list(_item)
+            except StorageQueryError as err:
+                logger.warn(f"检查目录【{fileitem.storage}】{_item.path} 失败，阻断空目录判定：{err}")
+                return None
+            if _items is None:
+                return None
+            has_unknown = False
             if _items:
-                if not extensions:
+                if not normalized_exts:
                     return True
                 for t in _items:
                     if (t.type == "file"
                             and t.extension
-                            and f".{t.extension.lower()}" in extensions):
+                            and f".{t.extension.lower()}" in normalized_exts):
                         return True
                     elif t.type == "dir":
-                        if __any_file(t):
+                        sub_res = __any_file(t)
+                        if sub_res is True:
                             return True
-            return False
+                        if sub_res is None:
+                            has_unknown = True
+            return None if has_unknown else False
 
         # 返回结果
         return __any_file(fileitem)
@@ -454,8 +477,8 @@ class FileManagerModule(_ModuleBase):
             return TransferInfo(success=False,
                                 fileitem=fileitem,
                                 message=f"{fileitem.path} 不存在")
-        # 目标路径不能是文件
-        if target_path and target_path.is_file():
+        # 目标路径不能是文件（仅当目标存储为本地时检查本地文件系统）
+        if target_path and (not target_storage or target_storage == "local") and target_path.is_file():
             logger.error(f"整理目标路径 {target_path} 是一个文件")
             return TransferInfo(success=False,
                                 fileitem=fileitem,
@@ -504,10 +527,17 @@ class FileManagerModule(_ModuleBase):
                                 message="未找到有效的媒体库目录")
         # 整理方式
         if not transfer_type:
-            logger.error(f"{target_directory.name} 未设置整理方式")
+            target_label = (
+                target_directory.name
+                if target_directory and target_directory.name
+                else str(target_path)
+                if target_path
+                else "目标目录"
+            )
+            logger.error(f"{target_label} 未设置整理方式")
             return TransferInfo(success=False,
                                 fileitem=fileitem,
-                                message=f"{target_directory.name} 未设置整理方式")
+                                message=f"{target_label} 未设置整理方式")
 
         # 源操作对象
         if not source_oper:
@@ -608,7 +638,10 @@ class FileManagerModule(_ModuleBase):
                 continue
             if media_files:
                 for media_file in media_files:
-                    if f".{media_file.extension.lower()}" in settings.RMT_MEDIAEXT:
+                    if (
+                        media_file.extension
+                        and f".{media_file.extension.lower()}" in settings.RMT_MEDIAEXT
+                    ):
                         if media_file not in ret_fileitems:
                             ret_fileitems.append(media_file)
         return ret_fileitems
@@ -639,18 +672,21 @@ class FileManagerModule(_ModuleBase):
             logger.info(f"{mediainfo.title_year} 在本地文件系统中找到了")
             return ExistMediaInfo(type=MediaType.MOVIE)
         else:
-            # 电视剧检索集数
+            # 电视剧检索集数（保留 E00 以及多集连播文件的全部集号）
             seasons: Dict[int, list] = {}
             for fileitem in fileitems:
-                file_meta = MetaInfo(fileitem.basename)
+                file_meta = MetaInfo(fileitem.basename or fileitem.name or "")
                 season_index = file_meta.begin_season if file_meta.begin_season is not None else 1
-                episode_index = file_meta.begin_episode
-                if not episode_index:
+                episodes = list(file_meta.episode_list or [])
+                if not episodes and file_meta.begin_episode is not None:
+                    episodes = [file_meta.begin_episode]
+                if not episodes:
                     continue
                 if season_index not in seasons:
                     seasons[season_index] = []
-                if episode_index not in seasons[season_index]:
-                    seasons[season_index].append(episode_index)
+                for episode_index in episodes:
+                    if episode_index not in seasons[season_index]:
+                        seasons[season_index].append(episode_index)
             # 返回剧集情况
             logger.info(f"{mediainfo.title_year} 在本地文件系统中找到了这些季集：{seasons}")
             return ExistMediaInfo(type=MediaType.TV, seasons=seasons)

@@ -290,6 +290,7 @@ class RousiSpider:
                 'Authorization': f'Bearer {self._apikey}',
                 'Accept': 'application/json'
             },
+            'proxy': bool(self._proxy),
             'result': 'data.download_url'
         }
         base64_str = base64.b64encode(json.dumps(params).encode('utf-8')).decode('utf-8')

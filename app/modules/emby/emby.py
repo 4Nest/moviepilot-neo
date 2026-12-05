@@ -3,7 +3,8 @@ import re
 import traceback
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Union, Dict, Generator, Tuple, Any
+from typing import List, Optional, Union, Dict, Generator, Tuple, Any, Set
+from urllib.parse import quote
 
 from requests import Response
 
@@ -55,12 +56,81 @@ class Emby:
             return False
         return True if not self.user else False
 
+    _SAFE_ITEM_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+    @classmethod
+    def _sanitize_item_id(cls, item_id: Any) -> Optional[str]:
+        """校验单段 Emby 条目 ID，阻断路径穿越与查询参数注入。"""
+        if item_id is None:
+            return None
+        raw = str(item_id)
+        if not raw or raw in (".", ".."):
+            return None
+        if any(ch in raw for ch in ("/", "\\", "?", "#", "%", "\r", "\n", "\x00")):
+            return None
+        if not cls._SAFE_ITEM_ID_RE.fullmatch(raw):
+            return None
+        return quote(raw, safe="")
+
+    @staticmethod
+    def _parse_optional_int(value: Any) -> Optional[int]:
+        """安全解析非布尔整数，脏数据返回 None 避免抛异常丢弃整条媒体。"""
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            text = str(value).strip()
+            return int(text) if text else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _parse_last_played_date(value: Any) -> Optional[str]:
+        """安全解析 Emby ISO 时间（兼容整秒 Z、小数秒与时区后缀）。"""
+        if not value:
+            return None
+        raw = str(value).strip()
+        if not raw:
+            return None
+        try:
+            normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+            if "." in normalized:
+                head, tail = normalized.split(".", 1)
+                tz_match = re.search(r"([+-]\d{2}:?\d{2})$", tail)
+                frac = tail[: tz_match.start()] if tz_match else tail
+                tz_part = tz_match.group(1) if tz_match else ""
+                normalized = f"{head}.{frac[:6]}{tz_part}" if frac else f"{head}{tz_part}"
+            return datetime.fromisoformat(normalized).strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            core = re.split(r"[.Z+-]", raw, maxsplit=1)[0]
+            try:
+                return datetime.strptime(core, "%Y-%m-%dT%H:%M:%S").strftime("%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                return None
+
+    @staticmethod
+    def _is_path_in_folders(item_path: Any, folders: List[str]) -> bool:
+        """按完整路径段前缀校验媒体路径是否落在允许的媒体库目录下，防前缀碰撞。"""
+        if not item_path or not folders:
+            return True
+        norm_item = str(item_path).replace("\\", "/").rstrip("/") or "/"
+        for folder in folders:
+            if not folder:
+                continue
+            norm_folder = str(folder).replace("\\", "/").rstrip("/") or "/"
+            if norm_folder == "/":
+                if norm_item.startswith("/"):
+                    return True
+            elif norm_item == norm_folder or norm_item.startswith(norm_folder + "/"):
+                return True
+        return False
+
     def reconnect(self):
         """
-        重连
+        重连并刷新用户、媒体库目录与服务器标识。
         """
-        self.user = self.get_user()
+        self.user = self.get_user(self._username or settings.SUPERUSER)
         self.folders = self.get_emby_folders()
+        self.serverid = self.get_server_id()
 
     def get_emby_folders(self) -> List[dict]:
         """
@@ -96,18 +166,22 @@ class Emby:
         try:
             res = RequestUtils().get_res(url, params)
             if res:
-                library_items = res.json().get("Items")
+                library_items = (res.json() or {}).get("Items") or []
                 librarys = []
                 for library_item in library_items:
+                    if not isinstance(library_item, dict):
+                        continue
                     library_id = library_item.get('ItemId')
                     library_name = library_item.get('Name')
-                    pathInfos = library_item.get('LibraryOptions', {}).get('PathInfos')
+                    library_options = library_item.get('LibraryOptions') or {}
+                    pathInfos = library_options.get('PathInfos') or [] if isinstance(library_options, dict) else []
                     library_paths = []
                     for path in pathInfos:
-                        if path.get('NetworkPath'):
-                            library_paths.append(path.get('NetworkPath'))
-                        else:
-                            library_paths.append(path.get('Path'))
+                        if not isinstance(path, dict):
+                            continue
+                        candidate_path = path.get('NetworkPath') or path.get('Path')
+                        if candidate_path:
+                            library_paths.append(candidate_path)
 
                     if library_name and library_paths:
                         librarys.append({
@@ -630,20 +704,23 @@ class Emby:
         """
         if not self._host or not self._apikey:
             return None
+        if not name:
+            return ""
         url = f"{self._host}emby/Items"
         params = {
             "IncludeItemTypes": "Series",
-            "Fields": "ProductionYear",
+            "Fields": "ProductionYear,ProviderIds,OriginalTitle",
             "StartIndex": 0,
             "Recursive": "true",
             "SearchTerm": name,
-            "Limit": 10,
+            "Limit": 50,
             "IncludeSearchTypes": "false",
             "api_key": self._apikey
         }
         try:
             for res_item in read_emby_query_items(RequestUtils(), url, params):
-                if res_item.get('Name') == name and (
+                candidate_titles = [t for t in (res_item.get('Name'), res_item.get('OriginalTitle')) if t]
+                if name in candidate_titles and (
                         not year or str(res_item.get('ProductionYear')) == str(year)):
                     return res_item.get('Id')
         except Exception as e:
@@ -651,19 +728,74 @@ class Emby:
             return None
         return ""
 
+    def __find_emby_series_id_by_candidates(
+        self,
+        name: str,
+        year: Optional[str],
+        tmdb_id: Optional[int],
+        exclude_ids: Optional[Set[str]] = None,
+    ) -> Optional[str]:
+        """遍历全部同名剧集候选，按归一化 TMDB ID 与年份精准定位目标剧集 ID。"""
+        if not self._host or not self._apikey:
+            return None
+        if not name:
+            return ""
+        excluded = exclude_ids or set()
+        url = f"{self._host}emby/Items"
+        params = {
+            "IncludeItemTypes": "Series",
+            "Fields": "ProductionYear,ProviderIds,OriginalTitle",
+            "StartIndex": 0,
+            "Recursive": "true",
+            "SearchTerm": name,
+            "Limit": 50,
+            "IncludeSearchTypes": "false",
+            "api_key": self._apikey,
+        }
+        try:
+            fallback_id = ""
+            for res_item in read_emby_query_items(RequestUtils(), url, params):
+                candidate_id = res_item.get("Id")
+                if not candidate_id or str(candidate_id) in excluded:
+                    continue
+                candidate_titles = [t for t in (res_item.get("Name"), res_item.get("OriginalTitle")) if t]
+                if name not in candidate_titles:
+                    continue
+                if year and str(res_item.get("ProductionYear")) != str(year):
+                    continue
+                provider_ids = res_item.get("ProviderIds") or {}
+                item_tmdb = self._parse_optional_int(
+                    provider_ids.get("Tmdb") if isinstance(provider_ids, dict) else None
+                )
+                if tmdb_id:
+                    if item_tmdb is not None:
+                        if str(item_tmdb) == str(tmdb_id):
+                            return str(candidate_id)
+                        continue
+                    if not fallback_id:
+                        fallback_id = str(candidate_id)
+                else:
+                    return str(candidate_id)
+            return fallback_id
+        except Exception as e:
+            logger.error(f"连接Items出错：{e}")
+            return None
+
     def get_movies(self,
                    title: str,
                    year: Optional[str] = None,
                    tmdb_id: Optional[int] = None) -> Optional[List[schemas.MediaServerItem]]:
         """
-        根据标题和年份，检查电影是否在Emby中存在，存在则返回列表
+        根据标题和年份，检查电影是否在Emby中存在，存在则返回列表；查询失败返回 None。
         :param title: 标题
         :param year: 年份，可以为空，为空时不按年份过滤
         :param tmdb_id: TMDB ID
-        :return: 含title、year属性的字典列表
+        :return: 匹配的电影列表，未找到返回空列表，请求失败返回 None
         """
         if not self._host or not self._apikey:
             return None
+        if not title:
+            return []
         url = f"{self._host}emby/Items"
         params = {
             "IncludeItemTypes": "Movie",
@@ -671,30 +803,47 @@ class Emby:
             "StartIndex": 0,
             "Recursive": "true",
             "SearchTerm": title,
-            "Limit": 10,
+            "Limit": 50,
             "IncludeSearchTypes": "false",
             "api_key": self._apikey
         }
         try:
             res = RequestUtils().get_res(url, params)
-            if res:
-                res_items = res.json().get("Items")
-                if res_items:
-                    ret_movies = []
-                    for item in res_items:
-                        if not item:
-                            continue
-                        mediaserver_item = self.__format_item_info(item)
-                        if mediaserver_item:
-                            if (not tmdb_id or mediaserver_item.tmdbid == tmdb_id) and \
-                                    mediaserver_item.title == title and \
-                                    (not year or str(mediaserver_item.year) == str(year)):
-                                ret_movies.append(mediaserver_item)
-                    return ret_movies
+            if not res or getattr(res, "status_code", 200) != 200:
+                return None
+            payload = res.json()
+            if not isinstance(payload, dict):
+                return None
+            res_items = payload.get("Items")
+            if not isinstance(res_items, list):
+                return None
+            ret_movies = []
+            for item in res_items:
+                if not isinstance(item, dict):
+                    continue
+                mediaserver_item = self.__format_item_info(item)
+                if not mediaserver_item:
+                    continue
+                candidate_titles = [
+                    t for t in (mediaserver_item.title, mediaserver_item.original_title) if t
+                ]
+                tmdb_matched = (
+                    not tmdb_id
+                    or (
+                        mediaserver_item.tmdbid is not None
+                        and str(mediaserver_item.tmdbid) == str(tmdb_id)
+                    )
+                )
+                if (
+                    tmdb_matched
+                    and title in candidate_titles
+                    and (not year or str(mediaserver_item.year) == str(year))
+                ):
+                    ret_movies.append(mediaserver_item)
+            return ret_movies
         except Exception as e:
             logger.error(f"连接Items出错：" + str(e))
             return None
-        return []
 
     def get_tv_episodes(self,
                         item_id: Optional[str] = None,
@@ -715,6 +864,7 @@ class Emby:
         if not self._host or not self._apikey:
             return None, None
         cached_item_id = item_id
+        tried_ids: Set[str] = set()
         # 电视剧
         if not item_id:
             item_id = self.__get_emby_series_id_by_name(title, year)
@@ -736,15 +886,28 @@ class Emby:
         if not item_info:
             # 无法读取条目详情时，不能确认该媒体已经从库中删除。
             return None, None
-        if item_info:
-            if tmdb_id and item_info.tmdbid:
-                if str(tmdb_id) != str(item_info.tmdbid):
-                    return None, {}
-        # 查集的信息
-        if season is None:
-            season = None
+        if tmdb_id and item_info.tmdbid and str(tmdb_id) != str(item_info.tmdbid):
+            if not title:
+                return None, {}
+            tried_ids.add(str(item_id))
+            alt_id = self.__find_emby_series_id_by_candidates(
+                title, year, tmdb_id, exclude_ids=tried_ids
+            )
+            if alt_id is None:
+                return None, None
+            if not alt_id:
+                return None, {}
+            item_id = alt_id
+            item_info = self.get_iteminfo(item_id)
+            if not item_info:
+                return None, None
+            if item_info.tmdbid and str(tmdb_id) != str(item_info.tmdbid):
+                return None, {}
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not safe_item_id:
+            return None, {}
         try:
-            url = f"{self._host}emby/Shows/{item_id}/Episodes"
+            url = f"{self._host}emby/Shows/{safe_item_id}/Episodes"
             params = {
                 "Season": season,
                 "IsMissing": "false",
@@ -776,10 +939,11 @@ class Emby:
         :param season: 季号
         :return: {集号: episode_item_id}
         """
-        if not item_id or not self._host or not self._apikey:
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not safe_item_id or not self._host or not self._apikey:
             return {}
         try:
-            url = f"{self._host}emby/Shows/{item_id}/Episodes"
+            url = f"{self._host}emby/Shows/{safe_item_id}/Episodes"
             params = {
                 "Season": season,
                 "IsMissing": "false",
@@ -807,9 +971,10 @@ class Emby:
         :param image_type: 图片的类弄地，poster或者backdrop等
         :return: 图片对应在TMDB中的URL
         """
-        if not self._host or not self._apikey:
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not safe_item_id or not self._host or not self._apikey:
             return None
-        url = f"{self._host}emby/Items/{item_id}/RemoteImages"
+        url = f"{self._host}emby/Items/{safe_item_id}/RemoteImages"
         params = {
             "api_key": self._apikey
         }
@@ -835,11 +1000,14 @@ class Emby:
         :param image_type: 图片类型，如Backdrop、Primary
         :return: 图片对应在外网播放器中的URL
         """
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not safe_item_id:
+            return None
         if not self._playhost:
             logger.error("Emby外网播放地址未能获取或为空")
             return None
 
-        url = f"{self._playhost}Items/{item_id}/Images/{image_type}"
+        url = f"{self._playhost}Items/{safe_item_id}/Images/{quote(str(image_type), safe='')}"
         try:
             res = RequestUtils().get_res(url)
             if res and res.status_code != 404:
@@ -856,9 +1024,10 @@ class Emby:
         """
         通知Emby刷新一个项目的媒体库
         """
-        if not self._host or not self._apikey:
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not safe_item_id or not self._host or not self._apikey:
             return False
-        url = f"{self._host}emby/Items/{item_id}/Refresh"
+        url = f"{self._host}emby/Items/{safe_item_id}/Refresh"
         params = {
             "Recursive": "true",
             "api_key": self._apikey
@@ -927,60 +1096,77 @@ class Emby:
         """
         if not item.title or not item.year or not item.type:
             return None
-        if item.type != MediaType.MOVIE.value:
-            item_id = self.__get_emby_series_id_by_name(item.title, item.year)
+        is_movie = item.type in (MediaType.MOVIE, MediaType.MOVIE.value)
+        if not is_movie:
+            item_id = self.__get_emby_series_id_by_name(item.title, str(item.year))
             if item_id:
                 # 存在电视剧，则直接刷新这个电视剧就行
                 return item_id
         else:
-            if self.get_movies(item.title, item.year):
-                # 已存在，不用刷新
-                return None
-        # 查找需要刷新的媒体库ID
-        item_path = Path(item.target_path)
+            movies = self.get_movies(item.title, str(item.year))
+            if movies and movies[0].item_id:
+                # 电影洗版/重入库，刷新对应电影条目
+                return str(movies[0].item_id)
+        folders = self.folders or []
         # 匹配子目录
-        for folder in self.folders:
-            for subfolder in folder.get("SubFolders"):
-                try:
-                    # 匹配子目录
-                    subfolder_path = Path(subfolder.get("Path"))
-                    if item_path.is_relative_to(subfolder_path):
+        if item.target_path:
+            item_path = Path(item.target_path)
+            for folder in folders:
+                if not isinstance(folder, dict):
+                    continue
+                for subfolder in folder.get("SubFolders") or []:
+                    if not isinstance(subfolder, dict) or not subfolder.get("Path"):
+                        continue
+                    try:
+                        subfolder_path = Path(subfolder.get("Path"))
+                        if item_path.is_relative_to(subfolder_path):
+                            return folder.get("Id")
+                    except Exception as err:
+                        logger.debug(f"匹配子目录出错：{err} - {traceback.format_exc()}")
+        # 找不到时按非空分类目录精确路径段匹配，避免正则注入与空串误命中首库
+        category = str(item.category).strip() if item.category else ""
+        if category:
+            for folder in folders:
+                if not isinstance(folder, dict):
+                    continue
+                for subfolder in folder.get("SubFolders") or []:
+                    if not isinstance(subfolder, dict):
+                        continue
+                    sub_path = subfolder.get("Path")
+                    if not sub_path:
+                        continue
+                    segments = [seg for seg in re.split(r"[/\\]+", str(sub_path)) if seg]
+                    if category in segments:
                         return folder.get("Id")
-                except Exception as err:
-                    logger.debug(f"匹配子目录出错：{err} - {traceback.format_exc()}")
-        # 如果找不到，只要路径中有分类目录名就命中
-        for folder in self.folders:
-            for subfolder in folder.get("SubFolders"):
-                if subfolder.get("Path") and re.search(r"[/\\]%s" % item.category,
-                                                       subfolder.get("Path")):
-                    return folder.get("Id")
         # 刷新根目录
         return "/"
 
-    @staticmethod
-    def __format_item_info(item) -> Optional[schemas.MediaServerItem]:
+    @classmethod
+    def __format_item_info(cls, item) -> Optional[schemas.MediaServerItem]:
         """
         格式化item
         """
+        if not isinstance(item, dict):
+            return None
         try:
-            user_data = item.get("UserData", {})
-            if not user_data:
+            user_data = item.get("UserData")
+            if not isinstance(user_data, dict) or not user_data:
                 user_state = None
             else:
-                resume = item.get("UserData", {}).get("PlaybackPositionTicks") and item.get("UserData", {}).get(
-                    "PlaybackPositionTicks") > 0
-                last_played_date = item.get("UserData", {}).get("LastPlayedDate")
-                if last_played_date is not None and "." in last_played_date:
-                    last_played_date = last_played_date.split(".")[0]
-                user_state = schemas.MediaServerItemUserState(
-                    played=item.get("UserData", {}).get("Played"),
-                    resume=resume,
-                    last_played_date=datetime.strptime(last_played_date, "%Y-%m-%dT%H:%M:%S").strftime(
-                        "%Y-%m-%d %H:%M:%S") if last_played_date else None,
-                    play_count=item.get("UserData", {}).get("PlayCount"),
-                    percentage=item.get("UserData", {}).get("PlayedPercentage"),
+                playback_ticks = user_data.get("PlaybackPositionTicks")
+                resume = bool(
+                    isinstance(playback_ticks, (int, float))
+                    and not isinstance(playback_ticks, bool)
+                    and playback_ticks > 0
                 )
-            tmdbid = item.get("ProviderIds", {}).get("Tmdb")
+                user_state = schemas.MediaServerItemUserState(
+                    played=user_data.get("Played"),
+                    resume=resume,
+                    last_played_date=cls._parse_last_played_date(user_data.get("LastPlayedDate")),
+                    play_count=user_data.get("PlayCount"),
+                    percentage=user_data.get("PlayedPercentage"),
+                )
+            provider_ids = item.get("ProviderIds") if isinstance(item.get("ProviderIds"), dict) else {}
             return schemas.MediaServerItem(
                 server="emby",
                 library=item.get("ParentId"),
@@ -990,12 +1176,11 @@ class Emby:
                 title=item.get("Name"),
                 original_title=item.get("OriginalTitle"),
                 year=item.get("ProductionYear"),
-                tmdbid=int(tmdbid) if tmdbid else None,
-                imdbid=item.get("ProviderIds", {}).get("Imdb"),
-                tvdbid=item.get("ProviderIds", {}).get("Tvdb"),
+                tmdbid=cls._parse_optional_int(provider_ids.get("Tmdb")),
+                imdbid=provider_ids.get("Imdb"),
+                tvdbid=provider_ids.get("Tvdb"),
                 path=item.get("Path"),
                 user_state=user_state
-
             )
         except Exception as e:
             logger.error(e)
@@ -1005,11 +1190,12 @@ class Emby:
         """
         获取单个项目详情
         """
-        if not itemid:
+        safe_item_id = self._sanitize_item_id(itemid)
+        if not safe_item_id:
             return None
         if not self._host or not self._apikey:
             return None
-        url = f"{self._host}emby/Users/{self.user}/Items/{itemid}"
+        url = f"{self._host}emby/Users/{self.user}/Items/{safe_item_id}"
         params = {
             "api_key": self._apikey
         }
@@ -1386,72 +1572,100 @@ class Emby:
         if not form and not args:
             return None
         try:
-            if form and form.get("data"):
+            if form and hasattr(form, "get") and form.get("data"):
                 result = form.get("data")
             else:
                 result = json.dumps(dict(args))
-            message = json.loads(result)
+            message = json.loads(result) if isinstance(result, (str, bytes, bytearray)) else result
         except Exception as e:
             logger.debug(f"解析emby webhook报文出错：" + str(e))
             return None
+        if not isinstance(message, dict):
+            return None
         eventType = message.get('Event')
-        if not eventType:
+        if not eventType or not isinstance(eventType, str):
             return None
         logger.debug(f"接收到emby webhook：{message}")
         eventItem = schemas.WebhookEventInfo(event=eventType, channel="emby")
-        if message.get('Item'):
-            eventItem.media_type = message.get('Item', {}).get('Type')
-            if message.get('Item', {}).get('Type') == 'Episode' \
-                    or message.get('Item', {}).get('Type') == 'Series' \
-                    or message.get('Item', {}).get('Type') == 'Season':
+        item_data = message.get('Item')
+        if isinstance(item_data, dict) and item_data:
+            item_type_raw = item_data.get('Type')
+            eventItem.media_type = item_type_raw
+            if item_type_raw in ('Episode', 'Series', 'Season'):
                 eventItem.item_type = "TV"
-                if message.get('Item', {}).get('SeriesName') \
-                        and message.get('Item', {}).get('ParentIndexNumber') \
-                        and message.get('Item', {}).get('IndexNumber'):
+                if item_data.get('SeriesName') \
+                        and item_data.get('ParentIndexNumber') is not None \
+                        and item_data.get('IndexNumber') is not None:
                     eventItem.item_name = "%s %s%s %s" % (
-                        message.get('Item', {}).get('SeriesName'),
-                        "S" + str(message.get('Item', {}).get('ParentIndexNumber')),
-                        "E" + str(message.get('Item', {}).get('IndexNumber')),
-                        message.get('Item', {}).get('Name'))
-                elif message.get('Item', {}).get('SeriesName'):
+                        item_data.get('SeriesName'),
+                        "S" + str(item_data.get('ParentIndexNumber')),
+                        "E" + str(item_data.get('IndexNumber')),
+                        item_data.get('Name'))
+                elif item_data.get('SeriesName'):
                     eventItem.item_name = "%s %s" % (
-                        message.get('Item', {}).get('SeriesName'),
-                        message.get('Item', {}).get('Name'))
+                        item_data.get('SeriesName'),
+                        item_data.get('Name'))
                 else:
-                    eventItem.item_name = message.get('Item', {}).get('Name')
-                eventItem.item_id = message.get('Item', {}).get('SeriesId')
-                eventItem.season_id = message.get('Item', {}).get('ParentIndexNumber')
-                eventItem.episode_id = message.get('Item', {}).get('IndexNumber')
-            elif message.get('Item', {}).get('Type') == 'Audio':
+                    eventItem.item_name = item_data.get('Name')
+                eventItem.item_id = item_data.get('SeriesId')
+                eventItem.season_id = (
+                    str(item_data.get('ParentIndexNumber'))
+                    if item_data.get('ParentIndexNumber') is not None else None
+                )
+                eventItem.episode_id = (
+                    str(item_data.get('IndexNumber'))
+                    if item_data.get('IndexNumber') is not None else None
+                )
+            elif item_type_raw == 'Audio':
                 eventItem.item_type = "AUD"
-                album = message.get('Item', {}).get('Album')
-                file_name = message.get('Item', {}).get('FileName')
+                album = item_data.get('Album')
+                file_name = item_data.get('FileName')
                 eventItem.item_name = album
                 eventItem.overview = file_name
-                eventItem.item_id = message.get('Item', {}).get('AlbumId')
+                eventItem.item_id = item_data.get('AlbumId')
             else:
                 eventItem.item_type = "MOV"
                 eventItem.item_name = "%s %s" % (
-                    message.get('Item', {}).get('Name'), "(" + str(message.get('Item', {}).get('ProductionYear')) + ")")
-                eventItem.item_id = message.get('Item', {}).get('Id')
+                    item_data.get('Name'), "(" + str(item_data.get('ProductionYear')) + ")")
+                eventItem.item_id = item_data.get('Id')
 
-            eventItem.item_path = message.get('Item', {}).get('Path')
-            eventItem.tmdb_id = message.get('Item', {}).get('ProviderIds', {}).get('Tmdb')
-            if message.get('Item', {}).get('Overview') and len(message.get('Item', {}).get('Overview')) > 100:
-                eventItem.overview = str(message.get('Item', {}).get('Overview'))[:100] + "..."
-            else:
-                eventItem.overview = message.get('Item', {}).get('Overview')
-            eventItem.percentage = message.get('TranscodingInfo', {}).get('CompletionPercentage')
+            eventItem.item_path = item_data.get('Path')
+            provider_ids = item_data.get('ProviderIds') if isinstance(item_data.get('ProviderIds'), dict) else {}
+            eventItem.tmdb_id = provider_ids.get('Tmdb')
+            raw_overview = item_data.get('Overview')
+            if raw_overview is not None:
+                overview_text = str(raw_overview)
+                eventItem.overview = overview_text[:100] + "..." if len(overview_text) > 100 else overview_text
+            elif item_type_raw != 'Audio':
+                eventItem.overview = None
+            transcoding_info = (
+                message.get('TranscodingInfo')
+                if isinstance(message.get('TranscodingInfo'), dict) else {}
+            )
+            playback_info = (
+                message.get('PlaybackInfo')
+                if isinstance(message.get('PlaybackInfo'), dict) else {}
+            )
+            eventItem.percentage = transcoding_info.get('CompletionPercentage')
             if not eventItem.percentage:
-                if message.get('PlaybackInfo', {}).get('PositionTicks') and message.get('Item', {}).get('RunTimeTicks'):
-                    eventItem.percentage = message.get('PlaybackInfo', {}).get('PositionTicks') / \
-                                           message.get('Item', {}).get('RunTimeTicks') * 100
-        if message.get('Session'):
-            eventItem.ip = message.get('Session').get('RemoteEndPoint')
-            eventItem.device_name = message.get('Session').get('DeviceName')
-            eventItem.client = message.get('Session').get('Client')
-        if message.get("User"):
-            eventItem.user_name = message.get("User").get('Name')
+                position_ticks = playback_info.get('PositionTicks')
+                runtime_ticks = item_data.get('RunTimeTicks')
+                if (
+                    isinstance(position_ticks, (int, float))
+                    and not isinstance(position_ticks, bool)
+                    and isinstance(runtime_ticks, (int, float))
+                    and not isinstance(runtime_ticks, bool)
+                    and runtime_ticks > 0
+                ):
+                    eventItem.percentage = position_ticks / runtime_ticks * 100
+        session_data = message.get('Session')
+        if isinstance(session_data, dict):
+            eventItem.ip = session_data.get('RemoteEndPoint')
+            eventItem.device_name = session_data.get('DeviceName')
+            eventItem.client = session_data.get('Client')
+        user_data = message.get("User")
+        if isinstance(user_data, dict):
+            eventItem.user_name = user_data.get('Name')
         if message.get("item_isvirtual"):
             eventItem.item_isvirtual = message.get("item_isvirtual")
             eventItem.item_type = message.get("item_type")
@@ -1513,39 +1727,42 @@ class Emby:
         :param item_id: 媒体的的ID
         :param server_id: 媒体服务器ID
         """
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not safe_item_id:
+            return ""
         server_id = server_id or self.serverid
-        server_query = f"&serverId={server_id}" if server_id else ""
+        server_query = f"&serverId={quote(str(server_id), safe='')}" if server_id else ""
         return f"{self._playhost or self._host}web/index.html#!" \
-               f"/item?id={item_id}&context=home{server_query}"
+               f"/item?id={safe_item_id}&context=home{server_query}"
 
     def get_backdrop_url(self, item_id: str, image_tag: str, remote: Optional[bool] = False) -> str:
         """
-        获取Emby的Backdrop图片地址
+        获取Emby的Backdrop图片地址（不携带静态管理员 API Key）。
         :param: item_id: 在Emby中的ID
         :param: image_tag: 图片的tag
         :param: remote 是否远程使用，TG微信等客户端调用应为True
         """
         if not self._host or not self._apikey:
             return ""
-        if not image_tag or not item_id:
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not image_tag or not safe_item_id:
             return ""
         if remote:
             host_url = self._playhost or self._host
         else:
             host_url = self._host
-        return f"{host_url}Items/{item_id}/" \
-               f"Images/Backdrop?tag={image_tag}&api_key={self._apikey}"
+        return f"{host_url}Items/{safe_item_id}/" \
+               f"Images/Backdrop?tag={quote(str(image_tag), safe='')}"
 
     def __get_local_image_by_id(self, item_id: str) -> str:
         """
-        根据ItemId从媒体服务器查询本地图片地址
+        根据ItemId从媒体服务器查询本地图片地址（不携带静态管理员 API Key）。
         :param: item_id: 在Emby中的ID
-        :param: remote 是否远程使用，TG微信等客户端调用应为True
-        :param: inner 是否NT内部调用，为True是会使用NT中转
         """
-        if not self._host or not self._apikey:
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not self._host or not self._apikey or not safe_item_id:
             return ""
-        return "%sItems/%s/Images/Primary" % (self._host, item_id)
+        return "%sItems/%s/Images/Primary" % (self._host, safe_item_id)
 
     def get_resume(self, num: Optional[int] = 12, username: Optional[str] = None) -> Optional[
         List[schemas.MediaServerPlayItem]]:
@@ -1574,14 +1791,17 @@ class Emby:
                 ret_resume = []
                 # 用户媒体库文件夹列表（排除黑名单）
                 library_folders = self.get_user_library_folders()
+                if num is not None and num <= 0:
+                    return []
                 for item in result:
-                    if len(ret_resume) == num:
+                    if num is not None and len(ret_resume) == num:
                         break
                     if item.get("Type") not in ["Movie", "Episode"]:
                         continue
                     item_path = item.get("Path")
-                    if item_path and library_folders and not any(
-                            str(item_path).startswith(folder) for folder in library_folders):
+                    if item_path and library_folders and not self._is_path_in_folders(
+                        item_path, library_folders
+                    ):
                         continue
                     item_type = MediaType.MOVIE.value if item.get("Type") == "Movie" else MediaType.TV.value
                     server_id = item.get("ServerId") or self.serverid
@@ -1649,14 +1869,17 @@ class Emby:
                 ret_latest = []
                 # 用户媒体库文件夹列表（排除黑名单）
                 library_folders = self.get_user_library_folders()
+                if num is not None and num <= 0:
+                    return []
                 for item in result:
-                    if len(ret_latest) == num:
+                    if num is not None and len(ret_latest) == num:
                         break
                     if item.get("Type") not in ["Movie", "Series"]:
                         continue
                     item_path = item.get("Path")
-                    if item_path and library_folders and not any(
-                            str(item_path).startswith(folder) for folder in library_folders):
+                    if item_path and library_folders and not self._is_path_in_folders(
+                        item_path, library_folders
+                    ):
                         continue
                     item_type = MediaType.MOVIE.value if item.get("Type") == "Movie" else MediaType.TV.value
                     server_id = item.get("ServerId") or self.serverid
@@ -1689,7 +1912,11 @@ class Emby:
             return []
         library_folders = []
         for library in self.get_emby_virtual_folders() or []:
-            if self._sync_libraries and library.get("Id") not in self._sync_libraries:
+            if (
+                self._sync_libraries
+                and "all" not in self._sync_libraries
+                and str(library.get("Id")) not in {str(x) for x in self._sync_libraries}
+            ):
                 continue
-            library_folders += [folder for folder in library.get("Path")]
+            library_folders += [folder for folder in (library.get("Path") or []) if folder]
         return library_folders

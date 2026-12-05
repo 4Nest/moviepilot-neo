@@ -1291,7 +1291,8 @@ class SiteChain(ChainBase):
         else:
             res = RequestUtils(cookies=site_cookie,
                                ua=ua,
-                               proxies=proxies
+                               proxies=proxies,
+                               timeout=timeout
                                ).get_res(url=site_url)
             # 判断登录状态
             if res and res.status_code in [200, 500, 403]:

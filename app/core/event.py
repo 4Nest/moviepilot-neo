@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import importlib
 import inspect
 import random
@@ -6,6 +7,7 @@ import threading
 import time
 import traceback
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from queue import Empty, PriorityQueue
@@ -78,7 +80,7 @@ class Event:
         self.event_id = str(uuid.uuid4())  # 事件ID
         self.event_type = event_type  # 事件类型
         self.event_data = event_data or {}  # 事件数据
-        self.priority = priority  # 事件优先级
+        self.priority = DEFAULT_EVENT_PRIORITY if priority is None else priority  # 事件优先级
         # 记录发布事件时的链路追踪上下文，跨广播消费线程时仅透传 trace_id/job_id 而不强覆盖消费者自身板块
         current_log_ctx = get_log_context()
         self._trace_id: Optional[str] = current_log_ctx.trace_id
@@ -96,7 +98,9 @@ class Event:
         定义事件对象的比较规则，基于优先级比较
         优先级小的事件会被认为“更小”，优先级高的事件将被认为“更大”
         """
-        return self.priority < other.priority
+        self_priority = DEFAULT_EVENT_PRIORITY if self.priority is None else self.priority
+        other_priority = DEFAULT_EVENT_PRIORITY if other.priority is None else other.priority
+        return self_priority < other_priority
 
     @staticmethod
     def get_event_kind(event_type: Union[EventType, ChainEventType]) -> str:
@@ -128,8 +132,8 @@ class EventManager(metaclass=Singleton):
         self.__disabled_handlers = set()
         # 禁用的事件处理器类集合
         self.__disabled_classes = set()
-        # 线程锁
-        self.__lock = threading.Lock()
+        # 可重入线程锁，保护订阅表与禁用状态集合的并发读写
+        self.__lock = threading.RLock()
         # 退出事件
         self.__event = threading.Event()
 
@@ -164,17 +168,17 @@ class EventManager(metaclass=Singleton):
         :param etype: 事件类型 (EventType 或 ChainEventType)
         :return: 返回是否存在可用的处理器
         """
-        if isinstance(etype, ChainEventType):
-            handlers = self.__chain_subscribers.get(etype, {})
+        with self.__lock:
+            if isinstance(etype, ChainEventType):
+                handlers = list(self.__chain_subscribers.get(etype, {}).values())
+                return any(
+                    self.__is_handler_enabled(handler)
+                    for _, handler in handlers
+                )
+            handlers = list(self.__broadcast_subscribers.get(etype, {}).values())
             return any(
                 self.__is_handler_enabled(handler)
-                for _, handler in handlers.values()
-            )
-        else:
-            handlers = self.__broadcast_subscribers.get(etype, {})
-            return any(
-                self.__is_handler_enabled(handler)
-                for handler in handlers.values()
+                for handler in handlers
             )
 
     def send_event(self, etype: Union[EventType, ChainEventType], data: Optional[Union[Dict, ChainEventData]] = None,
@@ -222,6 +226,7 @@ class EventManager(metaclass=Singleton):
         :param handler: 处理器
         :param priority: 可选，链式事件的优先级，默认为 10；广播事件不需要优先级
         """
+        priority = DEFAULT_EVENT_PRIORITY if priority is None else priority
         with self.__lock:
             handler_identifier = self.__get_handler_identifier(handler)
 
@@ -268,33 +273,108 @@ class EventManager(metaclass=Singleton):
                 self.__broadcast_subscribers[event_type].pop(handler_identifier, None)
                 logger.debug(f"Unsubscribed from broadcast event: {event_type.value} - {handler_identifier}")
 
+    def remove_event_listeners_by_class(
+        self,
+        target: Optional[Union[type, str]] = None,
+        module_prefix: Optional[str] = None,
+    ) -> int:
+        """
+        按类对象、类标识符或模块前缀注销全部已注册的广播与链式事件处理器，
+        并清理对应的禁用记录，防止热重载或卸载后旧监听器泄漏或复活。
+        """
+        target_class_id: Optional[str] = None
+        if isinstance(target, type):
+            target_class_id = self.__get_handler_identifier(target)
+        elif isinstance(target, str) and target:
+            target_class_id = target
+
+        normalized_prefix = module_prefix.rstrip(".") if module_prefix else None
+
+        def _matches(handler_id: str, handler: Callable) -> bool:
+            if target_class_id:
+                class_id = self.__get_class_from_callable(handler)
+                if class_id == target_class_id:
+                    return True
+                if "." not in target_class_id:
+                    class_name, _ = self.__parse_handler_names(handler)
+                    if class_name == target_class_id:
+                        return True
+            if normalized_prefix:
+                if handler_id == normalized_prefix or handler_id.startswith(normalized_prefix + "."):
+                    return True
+                module = inspect.getmodule(handler)
+                mod_name = module.__name__ if module else ""
+                if mod_name == normalized_prefix or mod_name.startswith(normalized_prefix + "."):
+                    return True
+            return False
+
+        removed = 0
+        with self.__lock:
+            for subscribers in self.__broadcast_subscribers.values():
+                stale_ids = [
+                    hid for hid, handler in list(subscribers.items())
+                    if _matches(hid, handler)
+                ]
+                for hid in stale_ids:
+                    subscribers.pop(hid, None)
+                    self.__disabled_handlers.discard(hid)
+                    removed += 1
+
+            for subscribers in self.__chain_subscribers.values():
+                stale_ids = [
+                    hid for hid, (_, handler) in list(subscribers.items())
+                    if _matches(hid, handler)
+                ]
+                for hid in stale_ids:
+                    subscribers.pop(hid, None)
+                    self.__disabled_handlers.discard(hid)
+                    removed += 1
+
+            if target_class_id:
+                self.__disabled_classes.discard(target_class_id)
+            if normalized_prefix:
+                for cls_id in list(self.__disabled_classes):
+                    if cls_id == normalized_prefix or cls_id.startswith(normalized_prefix + "."):
+                        self.__disabled_classes.discard(cls_id)
+                for hid in list(self.__disabled_handlers):
+                    if hid == normalized_prefix or hid.startswith(normalized_prefix + "."):
+                        self.__disabled_handlers.discard(hid)
+
+        if removed:
+            logger.debug(
+                f"Removed {removed} event listener(s) for target={target_class_id}, prefix={normalized_prefix}"
+            )
+        return removed
+
     def disable_event_handler(self, target: Union[Callable, type]):
         """
         禁用指定的事件处理器或事件处理器类
         :param target: 处理器函数或类
         """
-        identifier = self.__get_handler_identifier(target)
-        if identifier in self.__disabled_handlers or identifier in self.__disabled_classes:
-            return
-        if isinstance(target, type):
-            self.__disabled_classes.add(identifier)
-            logger.debug(f"Disabled event handler class - {identifier}")
-        else:
-            self.__disabled_handlers.add(identifier)
-            logger.debug(f"Disabled event handler - {identifier}")
+        with self.__lock:
+            identifier = self.__get_handler_identifier(target)
+            if identifier in self.__disabled_handlers or identifier in self.__disabled_classes:
+                return
+            if isinstance(target, type):
+                self.__disabled_classes.add(identifier)
+                logger.debug(f"Disabled event handler class - {identifier}")
+            else:
+                self.__disabled_handlers.add(identifier)
+                logger.debug(f"Disabled event handler - {identifier}")
 
     def enable_event_handler(self, target: Union[Callable, type]):
         """
         启用指定的事件处理器或事件处理器类
         :param target: 处理器函数或类
         """
-        identifier = self.__get_handler_identifier(target)
-        if isinstance(target, type):
-            self.__disabled_classes.discard(identifier)
-            logger.debug(f"Enabled event handler class - {identifier}")
-        else:
-            self.__disabled_handlers.discard(identifier)
-            logger.debug(f"Enabled event handler - {identifier}")
+        with self.__lock:
+            identifier = self.__get_handler_identifier(target)
+            if isinstance(target, type):
+                self.__disabled_classes.discard(identifier)
+                logger.debug(f"Enabled event handler class - {identifier}")
+            else:
+                self.__disabled_handlers.discard(identifier)
+                logger.debug(f"Enabled event handler - {identifier}")
 
     def visualize_handlers(self) -> List[Dict]:
         """
@@ -313,22 +393,30 @@ class EventManager(metaclass=Singleton):
             return None, data
 
         handler_info = []
-        # 统一处理广播事件和链式事件
-        for event_type, subscribers in {**self.__broadcast_subscribers, **self.__chain_subscribers}.items():
-            for handler_identifier, handler_data in subscribers.items():
-                # 解析优先级和处理器
-                priority, handler = parse_handler_data(handler_data)
-                # 检查处理器的启用状态
-                status = "enabled" if self.__is_handler_enabled(handler) else "disabled"
-                # 构建处理器信息字典
-                handler_dict = {
-                    "event_type": event_type.value,
-                    "handler_identifier": handler_identifier,
-                    "status": status
-                }
-                if priority is not None:
-                    handler_dict["priority"] = priority
-                handler_info.append(handler_dict)
+        with self.__lock:
+            snapshot = [
+                (event_type, list(subscribers.items()))
+                for event_type, subscribers in {
+                    **self.__broadcast_subscribers,
+                    **self.__chain_subscribers,
+                }.items()
+            ]
+            # 统一处理广播事件和链式事件
+            for event_type, items in snapshot:
+                for handler_identifier, handler_data in items:
+                    # 解析优先级和处理器
+                    priority, handler = parse_handler_data(handler_data)
+                    # 检查处理器的启用状态
+                    status = "enabled" if self.__is_handler_enabled(handler) else "disabled"
+                    # 构建处理器信息字典
+                    handler_dict = {
+                        "event_type": event_type.value,
+                        "handler_identifier": handler_identifier,
+                        "status": status
+                    }
+                    if priority is not None:
+                        handler_dict["priority"] = priority
+                    handler_info.append(handler_dict)
         return handler_info
 
     @classmethod
@@ -384,7 +472,16 @@ class EventManager(metaclass=Singleton):
         class_id = self.__get_class_from_callable(handler)
 
         # 检查处理器或类是否被禁用，只要其中之一被禁用则返回 False
-        if handler_id in self.__disabled_handlers or (class_id is not None and class_id in self.__disabled_classes):
+        lock = getattr(self, "_EventManager__lock", None)
+        if lock is not None:
+            with lock:
+                if handler_id in self.__disabled_handlers or (
+                    class_id is not None and class_id in self.__disabled_classes
+                ):
+                    return False
+        elif handler_id in self.__disabled_handlers or (
+            class_id is not None and class_id in self.__disabled_classes
+        ):
             return False
 
         return True
@@ -428,21 +525,24 @@ class EventManager(metaclass=Singleton):
         同步方式调度链式事件，按优先级顺序逐个调用事件处理器，并记录每个处理器的处理时间
         :param event: 要调度的事件对象
         """
-        handlers = self.__chain_subscribers.get(event.event_type, {})
+        with self.__lock:
+            handlers = list(self.__chain_subscribers.get(event.event_type, {}).items())
+            enabled_handlers = [
+                (handler_id, priority, handler)
+                for handler_id, (priority, handler) in handlers
+                if self.__is_handler_enabled(handler)
+            ]
+
         if not handlers:
             logger.debug(f"No handlers found for chain event: {event}")
             return False
-
-        # 过滤出启用的处理器
-        enabled_handlers = {handler_id: (priority, handler) for handler_id, (priority, handler) in handlers.items()
-                            if self.__is_handler_enabled(handler)}
 
         if not enabled_handlers:
             logger.debug(f"No enabled handlers found for chain event: {event}. Skipping execution.")
             return False
 
         self.__log_event_lifecycle(event, "Started")
-        for handler_id, (priority, handler) in enabled_handlers.items():
+        for _, priority, handler in enabled_handlers:
             start_time = time.time()
             self.__safe_invoke_handler(handler, event)
             logger.debug(
@@ -457,21 +557,24 @@ class EventManager(metaclass=Singleton):
         异步方式调度链式事件，按优先级顺序逐个调用事件处理器，并记录每个处理器的处理时间
         :param event: 要调度的事件对象
         """
-        handlers = self.__chain_subscribers.get(event.event_type, {})
+        with self.__lock:
+            handlers = list(self.__chain_subscribers.get(event.event_type, {}).items())
+            enabled_handlers = [
+                (handler_id, priority, handler)
+                for handler_id, (priority, handler) in handlers
+                if self.__is_handler_enabled(handler)
+            ]
+
         if not handlers:
             logger.debug(f"No handlers found for chain event: {event}")
             return False
-
-        # 过滤出启用的处理器
-        enabled_handlers = {handler_id: (priority, handler) for handler_id, (priority, handler) in handlers.items()
-                            if self.__is_handler_enabled(handler)}
 
         if not enabled_handlers:
             logger.debug(f"No enabled handlers found for chain event: {event}. Skipping execution.")
             return False
 
         self.__log_event_lifecycle(event, "Started")
-        for handler_id, (priority, handler) in enabled_handlers.items():
+        for _, priority, handler in enabled_handlers:
             start_time = time.time()
             await self.__safe_invoke_handler_async(handler, event)
             logger.debug(
@@ -486,7 +589,8 @@ class EventManager(metaclass=Singleton):
         异步方式调度广播事件，通过线程池逐个调用事件处理器
         :param event: 要调度的事件对象
         """
-        handlers = self.__broadcast_subscribers.get(event.event_type, {})
+        with self.__lock:
+            handlers = list(self.__broadcast_subscribers.get(event.event_type, {}).items())
         if not handlers:
             logger.debug(f"No handlers found for broadcast event: {event}")
             return
@@ -494,7 +598,7 @@ class EventManager(metaclass=Singleton):
         if event.event_type == EventType.MessageAction and isinstance(event.event_data, dict):
             target_plugin_id = event.event_data.get("__mp_target_plugin_id")
         # 为每个处理器提供独立的事件实例，防止某个处理器对 event_data 的修改影响其他处理器
-        for handler_id, handler in handlers.items():
+        for handler_id, handler in handlers:
             if target_plugin_id and not self.__should_dispatch_to_target_plugin(
                     handler, handler_id, str(target_plugin_id)
             ):
@@ -512,10 +616,21 @@ class EventManager(metaclass=Singleton):
             isolated_event._job_id = event._job_id
             if inspect.iscoroutinefunction(handler):
                 # 对于异步函数，在事件循环中恢复发布时的追踪上下文后执行
-                asyncio.run_coroutine_threadsafe(
-                    self.__invoke_broadcast_handler_async(handler, isolated_event),
-                    global_vars.loop
-                )
+                loop = global_vars.loop
+                if loop is not None and not loop.is_closed() and loop.is_running():
+                    asyncio.run_coroutine_threadsafe(
+                        self.__invoke_broadcast_handler_async(handler, isolated_event),
+                        loop,
+                    )
+                else:
+                    with log_context(
+                        trace_id=isolated_event._trace_id,
+                        job_id=isolated_event._job_id,
+                    ):
+                        self.__executor.submit(
+                            self.__run_coro_sync,
+                            self.__invoke_broadcast_handler_async(handler, isolated_event),
+                        )
             else:
                 # 对于同步函数，将发布时的 trace_id/job_id 带入线程池工作线程
                 with log_context(
@@ -586,6 +701,48 @@ class EventManager(metaclass=Singleton):
         with system_error_handling_scope(event.event_type):
             await self.__invoke_handler_by_type_async(handler, event)
 
+    @staticmethod
+    def __resolve_plugin_display_name(plugin: Any, class_name: str) -> str:
+        """安全获取插件展示名称，避免访问不存在的 plugin.name 属性。"""
+        plugin_name = getattr(plugin, "plugin_name", None)
+        if plugin_name:
+            return str(plugin_name)
+        get_name = getattr(plugin, "get_name", None)
+        if callable(get_name):
+            try:
+                resolved = get_name()
+                if resolved:
+                    return str(resolved)
+            except Exception:
+                pass
+        return class_name
+
+    @staticmethod
+    def __run_coro_sync(coro: Any) -> Any:
+        """在同步调用链中可靠执行协程处理器，避免协程未被 await 而静默丢弃。"""
+        try:
+            asyncio.get_running_loop()
+            in_running_loop = True
+        except RuntimeError:
+            in_running_loop = False
+
+        if not in_running_loop:
+            loop = global_vars.loop
+            if loop is not None and not loop.is_closed() and loop.is_running():
+                return asyncio.run_coroutine_threadsafe(coro, loop).result()
+            return asyncio.run(coro)
+
+        ctx = contextvars.copy_context()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(ctx.run, asyncio.run, coro).result()
+
+    @classmethod
+    def __invoke_callable_sync(cls, func: Callable, event: Event) -> None:
+        """同步调用事件处理器，兼容 async def 协程处理器。"""
+        result = func(event)
+        if inspect.isawaitable(result):
+            cls.__run_coro_sync(result)
+
     def __invoke_handler_by_type_sync(self, handler: Callable, event: Event):
         """
         同步方式根据处理器类型调用相应的方法
@@ -610,11 +767,16 @@ class EventManager(metaclass=Singleton):
                 return
             try:
                 with log_context(plugin_id=class_name):
-                    method(event)
+                    self.__invoke_callable_sync(method, event)
             except Exception as e:
                 with log_context(plugin_id=class_name):
-                    self.__handle_event_error(event=event, module_name=plugin.name,
-                                              class_name=class_name, method_name=method_name, e=e)
+                    self.__handle_event_error(
+                        event=event,
+                        module_name=self.__resolve_plugin_display_name(plugin, class_name),
+                        class_name=class_name,
+                        method_name=method_name,
+                        e=e,
+                    )
         elif class_name in module_manager.get_module_ids():
             # 模块处理器
             module = module_manager.get_running_module(class_name)
@@ -624,7 +786,7 @@ class EventManager(metaclass=Singleton):
             if not method:
                 return
             try:
-                method(event)
+                self.__invoke_callable_sync(method, event)
             except Exception as e:
                 self.__handle_event_error(event=event, module_name=module.get_name(),
                                           class_name=class_name, method_name=method_name, e=e)
@@ -632,7 +794,7 @@ class EventManager(metaclass=Singleton):
             # 全局处理器
             if not class_name:
                 try:
-                    handler(event)
+                    self.__invoke_callable_sync(handler, event)
                 except Exception as e:
                     self.__handle_event_error(event=event, module_name=self.__get_handler_identifier(handler),
                                               class_name=class_name, method_name=method_name, e=e)
@@ -644,7 +806,7 @@ class EventManager(metaclass=Singleton):
             if not method:
                 return
             try:
-                method(event)
+                self.__invoke_callable_sync(method, event)
             except Exception as e:
                 self.__handle_event_error(event=event, module_name=class_name,
                                           class_name=class_name, method_name=method_name, e=e)
@@ -711,8 +873,13 @@ class EventManager(metaclass=Singleton):
                     await run_in_threadpool(method, event)
         except Exception as e:
             with log_context(plugin_id=class_name):
-                self.__handle_event_error(event=event, module_name=plugin.name,
-                                          class_name=class_name, method_name=method_name, e=e)
+                self.__handle_event_error(
+                    event=event,
+                    module_name=self.__resolve_plugin_display_name(plugin, class_name),
+                    class_name=class_name,
+                    method_name=method_name,
+                    e=e,
+                )
 
     async def __invoke_module_method_async(self, handler: Any, class_name: str, method_name: str, event: Event):
         """
@@ -807,12 +974,14 @@ class EventManager(metaclass=Singleton):
                                                      enable_logging=False)
         while self.__event.is_set():
             try:
-                priority, event = self.__event_queue.get(timeout=rate_limiter.current_wait)
+                _, event = self.__event_queue.get(timeout=rate_limiter.current_wait)
                 rate_limiter.reset()
                 self.__dispatch_broadcast_event(event)
             except Empty:
                 rate_limiter.current_wait = rate_limiter.current_wait * random.uniform(1, 1 + jitter_factor)
                 rate_limiter.trigger_limit()
+            except Exception as err:
+                logger.error(f"广播事件消费异常：{str(err)} - {traceback.format_exc()}")
 
     @staticmethod
     def __log_event_lifecycle(event: Event, stage: str):

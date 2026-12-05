@@ -6,13 +6,17 @@ from unittest.mock import patch
 
 import pytest
 
-from app.core.metainfo import MetaInfo, MetaInfoPath, find_metainfo
+from app.core.config import settings
+from app.core.metainfo import MetaInfo, MetaInfoPath, clear_rust_parse_options_cache, find_metainfo
+from app.core.meta.customization import CustomizationMatcher
 from app.core.meta.metaanime import MetaAnime
 from app.core.meta.metabase import MetaBase
 from app.core.meta.metavideo import MetaVideo
+from app.core.meta.releasegroup import ReleaseGroupsMatcher
 from app.helper.torrent import TorrentHelper
 from app.helper.message import TemplateContextBuilder
-from app.schemas.types import MediaType
+from app.helper.words import WordsHelper
+from app.schemas.types import MediaType, SystemConfigKey
 from app.utils import rust_accel
 from app.utils.tokens import Tokens
 from tests.cases.meta import meta_cases
@@ -1108,3 +1112,312 @@ def test_python_fallback_keeps_single_zero_sequel_title(
 
     with patch("app.utils.rust_accel.parse_metainfo", return_value=None):
         assert _identity(MetaInfo(title)) == expected
+
+
+@pytest.mark.parametrize("use_rust", [True, False])
+def test_animef_and_animes_do_not_trigger_category_wipe(use_rust: bool) -> None:
+    """AnimeF@ADE / AnimeS@ADWeb 不得触发 CATEGORY_TAG_RE 整串抹空（Rust + Python 双端）。"""
+    cases = [
+        ("Witch Hat Atelier - 01 [AnimeF@ADE].mkv", "Witch Hat Atelier", 1, None, "ADE", "AnimeF@ADE"),
+        (
+            "Witch Hat Atelier - 01 - AnimeF@ADE [1080p].mkv",
+            "Witch Hat Atelier",
+            1,
+            "1080p",
+            "ADE",
+            "AnimeF@ADE",
+        ),
+        (
+            "Shuiro no Kamen - 09 - AnimeS@ADWeb [1080p].mkv",
+            "Shuiro No Kamen",
+            9,
+            "1080p",
+            "ADWeb",
+            "AnimeS@ADWeb",
+        ),
+        (
+            "Witch Hat Atelier - 01v2 1080p WEB-DL-AnimeF@ADE [CHS].mkv",
+            "Witch Hat Atelier",
+            1,
+            "1080p",
+            "ADE",
+            "AnimeF@ADE",
+        ),
+    ]
+    for title, expected_name, expected_ep, expected_pix, expected_team, expected_rg in cases:
+        meta = _parse_meta_with_backend(title, "", use_rust)
+        assert meta.name == expected_name, title
+        assert meta.begin_episode == expected_ep, title
+        if expected_pix:
+            assert meta.resource_pix == expected_pix, title
+        assert meta.resource_team == expected_team, title
+        context = TemplateContextBuilder().build(meta=meta)
+        assert context["releaseGroup"] == expected_rg, title
+
+
+@pytest.mark.parametrize("use_rust", [True, False])
+def test_anime_leading_bracket_at_group_preserved_without_diy(use_rust: bool) -> None:
+    """动漫首括号 [AnimeF@ADE] 保留完整前缀避免截断悖论，[DIY@ADE] 仍排除 DIY。"""
+    meta = _parse_meta_with_backend(
+        "[AnimeF@ADE] Witch Hat Atelier - 01 [1080p].mkv", "", use_rust
+    )
+    assert meta.name == "Witch Hat Atelier"
+    assert meta.begin_episode == 1
+    assert meta.resource_team == "AnimeF@ADE"
+    assert TemplateContextBuilder().build(meta=meta)["releaseGroup"] == "AnimeF@ADE"
+
+    diy_meta = _parse_meta_with_backend(
+        "[DIY@ADE] Witch Hat Atelier - 01 [1080p].mkv", "", use_rust
+    )
+    assert diy_meta.resource_team == "ADE"
+    assert TemplateContextBuilder().build(meta=diy_meta)["releaseGroup"] == "ADE"
+
+
+@pytest.mark.parametrize(
+    ("title", "resource_team", "expected"),
+    [
+        ("Show.S01E01.2026.1080p.WEB-DL.H265-AnimeF@ADE.mkv", "ADE", "AnimeF@ADE"),
+        ("Show.S01E01.2026.1080p.WEB-DL.H265-AnimeF@ADWeb.mkv", "ADWeb", "AnimeF@ADWeb"),
+        ("Show.S01E01.2026.1080p.WEB-DL.H265-Ansgwrt@ADWeb.mkv", "ADWeb", "Ansgwrt@ADWeb"),
+        ("Show.S01E01.2026.1080p.WEB-DL.H265-Nest@ADWeb.mkv", "ADWeb", "Nest@ADWeb"),
+        ("Show.S01E01.2026.1080p.WEB-DL.H265-Fusae@ADE.mkv", "ADE", "Fusae@ADE"),
+        ("Show.S01E01.2026.1080p.WEB-DL.H265-LINGMENG@CHDWEB.mkv", "CHDWEB", "LINGMENG@CHDWEB"),
+        ("Show.S01E01.2026.1080p.WEB-DL.H265-sh@CHDBits.mkv", "CHDBits", "sh@CHDBits"),
+        ("Show.S01E01.2026.1080p.WEB-DL.H265-Thor@HDSky.mkv", "HDSky", "Thor@HDSky"),
+        ("Show.S01E01.2026.1080p.BluRay.HEVC-DIY@ADE.mkv", "ADE", None),
+        ("Bluey S03 2021 2160p WEB-DL H.265 AAC 2.0-CMCT@制作者", "CMCT", None),
+        ("Show.S01E01.2026.1080p.WEB-DL-1080p@ADWeb.mkv", "ADWeb", None),
+        ("Show.S01E01.2026.1080p.WEB-DL-H265@ADWeb.mkv", "ADWeb", None),
+        ("Show.S01E01.2026.1080p.WEB-DL-HDR@ADWeb.mkv", "ADWeb", None),
+        ("Show.S01E01.2026.1080p.WEB-DL-WEB-DL@ADWeb.mkv", "ADWeb", None),
+        ("Show.S01E01.2026.1080p.WEB-DL-AAC@ADWeb.mkv", "ADWeb", None),
+        ("Anime.S01E01.1080p-DMG&VCB-Studio@ADWeb", "DMG&VCB-Studio@ADWeb", None),
+        ("Dead-Zone S01E01 2026 1080p CR WEB-DL x264 AAC-AnimeF@ADE", "Zone@ADE", "AnimeF@ADE"),
+    ],
+)
+def test_original_at_group_contract(
+    title: str, resource_team: str, expected: Optional[str]
+) -> None:
+    """original_at_group 精准恢复紧邻已知官组左侧的压制者，排除 DIY/技术词与官组在左形态。"""
+    assert ReleaseGroupsMatcher.original_at_group(title, resource_team) == expected
+
+
+@pytest.mark.parametrize("use_rust", [True, False])
+def test_release_group_template_filters_cross_position_zone_and_keeps_at_group(
+    use_rust: bool,
+) -> None:
+    """{releaseGroup} 优先恢复真实压制者@官组并过滤跨位置误拼的 Zone@ADE / ADWeb@Zone。"""
+    at_meta = _parse_meta_with_backend(
+        "Dead-Zone S01E01 2026 1080p CR WEB-DL x264 AAC-AnimeF@ADE", "", use_rust
+    )
+    assert TemplateContextBuilder().build(meta=at_meta)["releaseGroup"] == "AnimeF@ADE"
+
+    plain_meta = _parse_meta_with_backend(
+        "Dead-Zone S01E01 2026 1080p CR WEB-DL x264 AAC-ADE", "", use_rust
+    )
+    assert TemplateContextBuilder().build(meta=plain_meta)["releaseGroup"] == "ADE"
+
+    leading_meta = _parse_meta_with_backend(
+        "[ADWeb] War-Zone S01E01 2026 2160p WEB-DL H265", "", use_rust
+    )
+    assert TemplateContextBuilder().build(meta=leading_meta)["releaseGroup"] == "ADWeb"
+
+
+@pytest.mark.parametrize("use_rust", [True, False])
+@pytest.mark.parametrize(
+    ("title", "expected_type", "expected_team"),
+    [
+        ("[2026] 某番剧 - 01 [1080P][WEB-DL].mkv", "WEB-DL", None),
+        ("[1080P] 某番剧 - 01 [WEB-DL][CHS&CHT].mkv", "WEB-DL", None),
+        ("[Team(1)] Special Show - 01 [1080p][WEB-DL][H265].mkv", "WEB-DL", "Team(1)"),
+        ("[国创连载] 凡人修仙传 第01集 [2160p][WEB-DL][H265].mp4", "WEB-DL", None),
+        ("[7月新番] 某番剧 - 01 [1080p][WEB-DL].mkv", "WEB-DL", None),
+        ("[完结] 某番剧 - 01 [1080p][WEB-DL].mkv", "WEB-DL", None),
+        ("[简繁内封] 某番剧 - 01 [1080p][WEB-DL].mkv", "WEB-DL", None),
+        ("[BDRip] 某番剧 - 01 [1080p].mkv", "BDRIP", None),
+    ],
+)
+def test_anime_resource_type_and_team_blacklist(
+    use_rust: bool,
+    title: str,
+    expected_type: str,
+    expected_team: Optional[str],
+) -> None:
+    """MetaAnime 补认 WEB-DL/BDRIP，且兜底 release_group 过滤技术/分类/状态/字幕标签。"""
+    meta = _parse_meta_with_backend(title, "", use_rust)
+    assert meta.resource_type == expected_type, title
+    assert meta.resource_team == expected_team, title
+
+
+@pytest.mark.parametrize("use_rust", [True, False])
+def test_dolby_vision_and_hdr_vivid_variants(use_rust: bool) -> None:
+    """Dolby Vision 与 HDR Vivid 各种分隔与连写变体在 Rust/Python 双端均归一化一致。"""
+    for title in (
+        "Movie.2026.2160p.WEB-DL.Dolby.Vision.H265-ADWeb",
+        "Movie 2026 2160p WEB-DL Dolby Vision H265-ADWeb",
+        "Movie.2026.2160p.WEB-DL.Dolby-Vision.H265-ADWeb",
+        "Movie.2026.2160p.WEB-DL.DolbyVision.H265-ADWeb",
+    ):
+        meta = _parse_meta_with_backend(title, "", use_rust)
+        assert meta.resource_effect == "Dolby Vision", title
+
+    for title in (
+        "Test.Show.S01E01.2026.2160p.WEB-DL.H265.HDR.Vivid-ADWeb",
+        "Test Show S01E01 2026 2160p WEB-DL H265 HDR Vivid-ADWeb",
+        "Test.Show.S01E01.2026.2160p.WEB-DL.H265.HDR-Vivid-ADWeb",
+        "Test.Show.S01E01.2026.2160p.WEB-DL.H265.HDRVivid-ADWeb",
+    ):
+        meta = _parse_meta_with_backend(title, "", use_rust)
+        assert meta.resource_effect == "HDRVivid", title
+
+
+@pytest.mark.parametrize("use_rust", [True, False])
+def test_web_source_rejects_ordinary_and_post_web_words(use_rust: bool) -> None:
+    """web_source 不得误识普通片名词、音轨词或 WEB-DL 后置标签，同时保留前置平台识别。"""
+    for false_positive in (
+        "As.We.See.It.WEB-DL.1080p.H264-ADWeb",
+        "Show.S01E01.2026.1080p.WEB-DL.MA.5.1.H264-ADWeb",
+        "Show.S01E01.2026.1080p.WEB-DL.CC.H264-ADWeb",
+        "Show.S01E01.2026.1080p.WEB-DL.SE.H264-ADWeb",
+        "Show.S01E01.2026.1080p.WEB-DL.Free.H264-ADWeb",
+        "Show.S01E01.2026.1080p.WEB-DL.Play.H264-ADWeb",
+        "Show.S01E01.2026.1080p.WEB-DL.Core.H264-ADWeb",
+        "Show.S01E01.2026.1080p.WEB-DL.AO.H264-ADWeb",
+    ):
+        meta = _parse_meta_with_backend(false_positive, "", use_rust)
+        assert meta.web_source is None, false_positive
+
+    for title, expected_source in (
+        ("Show.S01E01.2026.1080p.iT.WEB-DL.H264-ADWeb", "iTunes"),
+        ("Show.S01E01.2026.1080p.MA.WEB-DL.H264-ADWeb", "Movies Anywhere"),
+        ("Show.S01E01.2026.2160p.Bravia.Core.WEB-DL.H265-ADWeb", "Bravia Core"),
+    ):
+        meta = _parse_meta_with_backend(title, "", use_rust)
+        assert meta.web_source == expected_source, title
+
+
+@pytest.mark.parametrize("use_rust", [True, False])
+def test_release_group_hygiene_dedup_leading_bracket_and_invalid_custom_regex(
+    monkeypatch, use_rust: bool
+) -> None:
+    """验证 TrollHD 无尾随空格、ade@ADE 去重、[ADWeb] 不误判片名、非法自定义正则不崩溃。"""
+    troll = _parse_meta_with_backend(
+        "Bluey S03 2021 2160p WEB-DL H.265 AAC 2.0-TrollHD", "", use_rust
+    )
+    assert troll.resource_team == "TrollHD"
+
+    dedup = _parse_meta_with_backend(
+        "Foo.Bar-ade.2026.1080p.WEB-DL-AnimeF@ADE", "", use_rust
+    )
+    assert dedup.resource_team and "@" not in dedup.resource_team
+    assert dedup.resource_team.casefold() == "ade"
+    assert TemplateContextBuilder().build(meta=dedup)["releaseGroup"] == "AnimeF@ADE"
+
+    leading_group_only = _parse_meta_with_backend("[ADWeb] S01E01.mkv", "", use_rust)
+    assert not leading_group_only.name
+    assert leading_group_only.begin_season == 1
+    assert leading_group_only.begin_episode == 1
+    assert leading_group_only.resource_team == "ADWeb"
+
+    monkeypatch.setattr(
+        WordsHelper,
+        "get_merged_words",
+        lambda key: (
+            ["Team[Unclosed", "HQ"]
+            if key in (SystemConfigKey.CustomReleaseGroups, SystemConfigKey.Customization)
+            else []
+        ),
+    )
+    clear_rust_parse_options_cache()
+    try:
+        assert ReleaseGroupsMatcher().match("Show.2026.1080p.WEB-DL-Team[Unclosed") == "Team[Unclosed"
+        assert ReleaseGroupsMatcher().match("Show.2026.1080p.WEB-DL-ADWeb") == "ADWeb"
+        assert CustomizationMatcher().match("Show.2026.HQ.Team[Unclosed.mkv") == "Team[Unclosed@HQ"
+        safe_meta = _parse_meta_with_backend("Show.2026.1080p.HQ.WEB-DL-ADWeb", "", use_rust)
+        assert safe_meta.resource_team == "ADWeb"
+        assert safe_meta.customization == "HQ"
+    finally:
+        clear_rust_parse_options_cache()
+
+
+@pytest.mark.parametrize(
+    ("custom_word", "subtitle", "expected_subtitle"),
+    [
+        (r"E(\d+) => E0\1", "某剧 E1", "某剧 E01"),
+        ("ab", "aabb 某剧", "ab 某剧"),
+        ("A => AA", "A 某剧", "AA 某剧"),
+    ],
+)
+def test_subtitle_non_idempotent_custom_words_single_pass_parity(
+    monkeypatch,
+    custom_word: str,
+    subtitle: str,
+    expected_subtitle: str,
+) -> None:
+    """非幂等副标题自定义词在 RUST_ACCEL=True/False 双端均仅单次应用且输出完全一致。"""
+    title = "Test.Show.2026.1080p.WEB-DL.H265-ADWeb"
+    monkeypatch.setattr(WordsHelper, "get_merged_words", lambda key: [])
+    results = {}
+    clear_rust_parse_options_cache()
+    try:
+        for use_rust in (True, False):
+            monkeypatch.setattr(settings, "RUST_ACCEL", use_rust)
+            clear_rust_parse_options_cache()
+            meta = MetaInfo(title=title, subtitle=subtitle, custom_words=[custom_word])
+            assert meta.subtitle == expected_subtitle
+            assert meta.apply_words == [custom_word]
+            results[use_rust] = (
+                meta.subtitle,
+                meta.apply_words,
+                meta.name,
+                meta.begin_season,
+                meta.begin_episode,
+            )
+    finally:
+        clear_rust_parse_options_cache()
+
+    assert results[True] == results[False]
+
+
+def test_subtitle_words_dispatch_respects_rust_revision(monkeypatch) -> None:
+    """revision >= 6 直接透传原始副标题给 Rust；旧版 revision < 6 保留 Python 预跑兼容路径。"""
+    title = "Test.Show.2026.1080p.WEB-DL.H265-ADWeb"
+    monkeypatch.setattr(WordsHelper, "get_merged_words", lambda key: [])
+    monkeypatch.setattr(settings, "RUST_ACCEL", True)
+
+    seen_subtitles: list[Optional[str]] = []
+
+    def _fake_parse(raw_title: str, raw_subtitle: Optional[str], _options: dict) -> dict:
+        seen_subtitles.append(raw_subtitle)
+        return {
+            "kind": "video",
+            "title": raw_title,
+            "org_string": raw_title,
+            "subtitle": raw_subtitle,
+            "type": MediaType.MOVIE.value,
+            "en_name": "Test Show",
+            "year": "2026",
+            "apply_words": [],
+        }
+
+    monkeypatch.setattr(rust_accel, "parse_metainfo", _fake_parse)
+    clear_rust_parse_options_cache()
+    try:
+        monkeypatch.setattr(
+            rust_accel,
+            "_moviepilot_rust",
+            SimpleNamespace(is_available=lambda: True, BT_PT_RECOGNITION_REVISION=6),
+        )
+        MetaInfo(title=title, subtitle="aabb 某剧", custom_words=["ab"])
+        assert seen_subtitles[-1] == "aabb 某剧"
+
+        monkeypatch.setattr(
+            rust_accel,
+            "_moviepilot_rust",
+            SimpleNamespace(is_available=lambda: True, BT_PT_RECOGNITION_REVISION=5),
+        )
+        legacy_meta = MetaInfo(title=title, subtitle="aabb 某剧", custom_words=["ab"])
+        assert seen_subtitles[-1] == "ab 某剧"
+        assert legacy_meta.apply_words == ["ab"]
+    finally:
+        clear_rust_parse_options_cache()

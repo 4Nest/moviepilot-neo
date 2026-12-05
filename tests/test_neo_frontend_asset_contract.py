@@ -38,3 +38,13 @@ def test_neo_image_publishes_clean_manifest_to_ghcr_and_dockerhub() -> None:
     assert "images: ${{ steps.dockerhub.outputs.images }}" in workflow
     assert "org.opencontainers.image.version=${{ steps.identity.outputs.version }}" in workflow
     assert "docker buildx imagetools create" not in workflow
+
+
+def test_docker_rust_wheel_download_has_direct_url_fallback() -> None:
+    """Dockerfile 拉取 Rust wheel 须在匿名 GitHub API 失败时具备确定命名的直链兜底，且保持当前版本。"""
+    dockerfile = DOCKERFILE.read_text(encoding="utf-8")
+
+    assert 'RUST_VERSION="0.2.9+neo.7"' in dockerfile
+    assert "api.github.com/repos/4Nest/MoviePilot-Rust/releases/tags/${RUST_TAG}" in dockerfile
+    assert "releases/download/v${RUST_VERSION_ENCODED}/moviepilot_rust-${RUST_VERSION_ENCODED}-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl" in dockerfile
+    assert 'RUST_FALLBACK_URL' in dockerfile

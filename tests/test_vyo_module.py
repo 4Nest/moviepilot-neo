@@ -112,7 +112,7 @@ def test_get_items_always_requests_full_pages():
 
 
 def test_get_items_stops_when_request_fails():
-    """中途请求失败时停止产出，不把失败当成遍历结束的空库。"""
+    """中途请求失败时抛出异常中止同步，防止误执行 delete_stale 清空缓存。"""
     rows = [_item_row(i) for i in range(150)]
     calls = {"n": 0}
 
@@ -123,7 +123,12 @@ def test_get_items_stops_when_request_fails():
         return _paged_items(rows)(params, None)
 
     client = _client({"/items": flaky})
-    assert len([*client.get_items("lib-1")]) == 100
+    gen = client.get_items("lib-1")
+    collected = []
+    with pytest.raises(ConnectionError):
+        for item in gen:
+            collected.append(item)
+    assert len(collected) == 100
 
 
 # ── 媒体库与统计 ────────────────────────────────────────────────────

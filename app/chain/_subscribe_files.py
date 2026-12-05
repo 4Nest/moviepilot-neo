@@ -1,5 +1,6 @@
 """订阅相关下载与媒体库文件统计及剧集分桶聚合子模块。"""
 
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app import schemas
@@ -15,7 +16,7 @@ from app.chain.tmdb import TmdbChain
 from app.core.config import settings
 from app.core.context import MediaInfo
 from app.core.meta import MetaBase
-from app.core.metainfo import MetaInfo
+from app.core import metainfo as _metainfo_module
 from app.db.downloadhistory_oper import DownloadHistoryOper
 from app.db.models.subscribe import Subscribe
 from app.helper.mediaserver import MediaServerHelper
@@ -76,6 +77,11 @@ def build_subscribe_episodes(
             info.title = f"第 {i} 集"
             episodes[i] = info
 
+    if subscribe.start_episode == 0 and 0 not in episodes:
+        info = schemas.SubscribeEpisodeInfo()
+        info.title = "第 0 集"
+        episodes = {0: info, **episodes}
+
     return episodes
 
 
@@ -90,7 +96,8 @@ def match_episode_bucket(
     if not is_tv:
         target = episodes.get(0)
         return [target] if target is not None else []
-    file_meta = MetaInfo(filepath)
+    meta_path_fn = getattr(_metainfo_module, "MetaInfoPath", None)
+    file_meta = meta_path_fn(Path(filepath)) if callable(meta_path_fn) else _metainfo_module.MetaInfo(filepath)
     season_list = list(getattr(file_meta, "season_list", None) or [])
     season_number = file_meta.begin_season
     if subscribe.season is not None:

@@ -1,6 +1,6 @@
-from typing import Optional
+from typing import Any, Optional
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from app.workflow.actions import BaseAction
 from app.core.config import global_vars
@@ -15,6 +15,14 @@ class FilterMediasParams(ActionParams):
     type: Optional[str] = Field(default=None, description="媒体类型 (电影/电视剧)")
     vote: Optional[float] = Field(default=None, description="评分（支持小数）")
     year: Optional[str] = Field(default=None, description="年份")
+
+    @field_validator("vote", mode="before")
+    @classmethod
+    def _empty_vote_to_none(cls, value: Any) -> Any:
+        """将前端清空评分框提交的空字符串转换为 None。"""
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
 
 class FilterMediasAction(BaseAction):
@@ -60,7 +68,7 @@ class FilterMediasAction(BaseAction):
                 break
             if params.type and media.type != params.type:
                 continue
-            if params.vote is not None and media.vote_average < params.vote:
+            if params.vote is not None and (media.vote_average or 0) < params.vote:
                 continue
             if params.year and media.year != params.year:
                 continue

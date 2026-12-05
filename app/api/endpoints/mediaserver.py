@@ -1,11 +1,12 @@
-from typing import Any, List, Dict, Optional
+import re
+from typing import Annotated, Any, List, Dict, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import schemas
 from app.chain.download import DownloadChain
-from app.chain.mediaserver import MediaServerChain
+from app.chain.mediaserver import MediaServerChain, strip_url_credentials
 from app.core.context import MediaInfo
 from app.core.metainfo import MetaInfo
 from app.core.security import verify_token
@@ -19,6 +20,46 @@ from app.schemas.types import SystemConfigKey
 from app.utils.media import build_media_key, resolve_media_identity
 
 router = APIRouter()
+
+_SINGLE_SEGMENT_ITEM_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_PLEX_METADATA_ITEM_ID_RE = re.compile(
+    r"^/?library/metadata/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?$"
+)
+_MIN_LIST_COUNT = 1
+_MAX_LIST_COUNT = 200
+
+
+def _validate_play_item_id(itemid: Optional[str]) -> Optional[str]:
+    """
+    严格校验在线播放接口传入的 itemid，阻断路径穿越、查询参数注入及非法路径段。
+    """
+    if not itemid or not isinstance(itemid, str):
+        return None
+    if any(ch in itemid for ch in ("?", "#", "\\", "%", "\r", "\n", "\x00")) or "://" in itemid:
+        return None
+    cleaned = itemid.strip()
+    if not cleaned or cleaned != itemid:
+        return None
+    segments = [seg for seg in cleaned.split("/") if seg]
+    if not segments or any(seg in (".", "..") for seg in segments):
+        return None
+    if "/" not in cleaned:
+        return cleaned if _SINGLE_SEGMENT_ITEM_ID_RE.fullmatch(cleaned) else None
+    return cleaned if _PLEX_METADATA_ITEM_ID_RE.fullmatch(cleaned) else None
+
+
+def _validate_list_count(count: Optional[int], default: int) -> int:
+    """
+    校验 /latest 与 /playing 列表查询数量边界，兼容 HTTP 查询参数与直接函数调用。
+    """
+    if count is None:
+        return default
+    if isinstance(count, bool) or not isinstance(count, int) or count < _MIN_LIST_COUNT or count > _MAX_LIST_COUNT:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"count 必须在 {_MIN_LIST_COUNT} 到 {_MAX_LIST_COUNT} 之间",
+        )
+    return count
 
 
 def _require_mediaserver_result(result: Optional[List[Any]]) -> List[Any]:
@@ -35,27 +76,36 @@ def _require_mediaserver_result(result: Optional[List[Any]]) -> List[Any]:
 
 @router.get("/play/{itemid:path}", summary="在线播放")
 def play_item(
-    itemid: str, _: schemas.TokenPayload = Depends(verify_token)
+    itemid: str,
+    server: Optional[str] = None,
+    _: schemas.TokenPayload = Depends(verify_token),
 ) -> schemas.Response:
     """
-    获取媒体服务器播放页面地址
+    获取媒体服务器播放页面地址；校验 itemid 防路径穿越，并支持按 server 精准定向查询。
     """
-    if not itemid:
+    safe_itemid = _validate_play_item_id(itemid)
+    if not safe_itemid:
         return schemas.Response(success=False, message="参数错误")
     configs = MediaServerHelper().get_configs()
     if not configs:
         return schemas.Response(success=False, message="未配置媒体服务器")
+    if server:
+        if server not in configs:
+            return schemas.Response(success=False, message="未找到指定的媒体服务器")
+        target_servers = [server]
+    else:
+        target_servers = list(configs.keys())
     media_chain = MediaServerChain()
-    for name in configs.keys():
-        item = media_chain.iteminfo(server=name, item_id=itemid)
+    for name in target_servers:
+        item = media_chain.iteminfo(server=name, item_id=safe_itemid)
         if item:
-            play_url = media_chain.get_play_url(server=name, item_id=itemid)
+            play_url = media_chain.get_play_url(server=name, item_id=safe_itemid)
             if play_url:
                 return schemas.Response(
                     success=True,
                     data={
-                        "url": play_url,
-                        "item_id": item.item_id or itemid,
+                        "url": strip_url_credentials(play_url),
+                        "item_id": item.item_id or safe_itemid,
                         "server_id": item.server_id,
                         "server_type": item.server,
                     },
@@ -128,7 +178,8 @@ def _resolve_mapped_remote_exists(
     if not source or str(source) == "themoviedb" or not media_id:
         return None, media_in.season
     raw_type = media_in.type or (mediainfo.type.value if mediainfo.type else None)
-    mapping = MediaServerOper().resolve_tmdb_mapping(
+    oper = MediaServerOper()
+    mapping = oper.resolve_tmdb_mapping(
         str(source),
         str(media_id),
         mtype=raw_type,
@@ -147,12 +198,43 @@ def _resolve_mapped_remote_exists(
         if target_type == MediaType.MOVIE
         else (mapping.get("season") if mapping.get("season") is not None else media_in.season)
     )
-    mapped_media = MediaInfo(
-        tmdb_id=int(mapping["tmdbid"]),
-        type=target_type,
+    mapped_tmdbid = int(mapping["tmdbid"])
+    # 先查本地缓存补齐映射后目标的 server/item_id/title/year，不带入来源标题与年份
+    cached_item = oper.exists(
+        tmdbid=mapped_tmdbid,
+        mtype=target_type.value if target_type else target_type_val,
         season=target_season,
     )
-    return MediaServerChain().media_exists(mediainfo=mapped_media), target_season
+    if not cached_item and target_season is not None:
+        cached_item = oper.exists(
+            tmdbid=mapped_tmdbid,
+            mtype=target_type.value if target_type else target_type_val,
+        )
+    cached_server = cached_item.server if cached_item and cached_item.server else None
+    cached_item_id = str(cached_item.item_id) if cached_item and cached_item.item_id else None
+    cached_title = cached_item.title if cached_item and cached_item.title else None
+    cached_year = (
+        str(cached_item.year)
+        if cached_item and cached_item.year is not None and str(cached_item.year).strip()
+        else None
+    )
+    mapped_media = MediaInfo(
+        tmdb_id=mapped_tmdbid,
+        type=target_type,
+        season=target_season,
+        title=cached_title,
+        year=cached_year,
+    )
+    media_chain = MediaServerChain()
+    if cached_item_id or cached_server:
+        result = media_chain.media_exists(
+            mediainfo=mapped_media,
+            itemid=cached_item_id,
+            server=cached_server,
+        )
+        if result or not cached_server:
+            return result, target_season
+    return media_chain.media_exists(mediainfo=mapped_media), target_season
 
 
 @router.post(
@@ -197,7 +279,13 @@ def not_exists(
     """
     # 媒体信息
     meta = MetaInfo(title=media_in.title)
-    mtype = MediaType(media_in.type) if media_in.type else None
+    try:
+        mtype = MediaType(media_in.type) if media_in.type else None
+    except ValueError as err:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"无效的媒体类型: {media_in.type}",
+        ) from err
     if mtype:
         meta.type = mtype
     if media_in.season is not None:
@@ -208,14 +296,17 @@ def not_exists(
     # 转化为媒体信息对象
     mediainfo = MediaInfo()
     mediainfo.from_dict(media_in.model_dump())
-    exist_flag, no_exists = DownloadChain().get_no_exists_info(
-        meta=meta, mediainfo=mediainfo
-    )
-    if mediainfo.type == MediaType.TV and not exist_flag and not no_exists:
+    try:
+        exist_flag, no_exists = DownloadChain().get_no_exists_info(
+            meta=meta,
+            mediainfo=mediainfo,
+            raise_on_query_failure=True,
+        )
+    except schemas.MediaServerQueryError as err:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="媒体服务器请求失败",
-        )
+        ) from err
     media_source, media_id = resolve_media_identity(media=mediainfo)
     mediakey = build_media_key(media_source, media_id)
     if mediainfo.type == MediaType.MOVIE:
@@ -232,16 +323,17 @@ def not_exists(
 )
 def latest(
     server: str,
-    count: Optional[int] = 20,
+    count: Annotated[Optional[int], Query(ge=_MIN_LIST_COUNT, le=_MAX_LIST_COUNT)] = 20,
     userinfo: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
     获取媒体服务器最新入库条目
     """
+    validated_count = _validate_list_count(count, default=20)
     return _require_mediaserver_result(
         MediaServerChain().latest(
             server=server,
-            count=count,
+            count=validated_count,
             username=userinfo.username,
         )
     )
@@ -252,16 +344,17 @@ def latest(
 )
 def playing(
     server: str,
-    count: Optional[int] = 12,
+    count: Annotated[Optional[int], Query(ge=_MIN_LIST_COUNT, le=_MAX_LIST_COUNT)] = 12,
     userinfo: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
     获取媒体服务器正在播放条目
     """
+    validated_count = _validate_list_count(count, default=12)
     return _require_mediaserver_result(
         MediaServerChain().playing(
             server=server,
-            count=count,
+            count=validated_count,
             username=userinfo.username,
         )
     )

@@ -85,11 +85,23 @@ class VyoModule(_ModuleBase, _MediaServerBase[Vyo]):
 
 
 
+    @staticmethod
+    def _is_matching_movie_item(movie: schemas.MediaServerItem, mediainfo: MediaInfo) -> bool:
+        """校验按 itemid 查回的电影条目类型与 TMDB ID 是否与目标电影一致。"""
+        raw_type = str(movie.item_type or "").strip().lower()
+        if raw_type and raw_type not in {"movie", "电影", "video"}:
+            return False
+        if mediainfo.tmdb_id and movie.tmdbid and str(mediainfo.tmdb_id) != str(movie.tmdbid):
+            return False
+        return True
+
     def media_exists(
         self,
         mediainfo: MediaInfo,
         itemid: Optional[str] = None,
         server: Optional[str] = None,
+        *,
+        raise_on_query_failure: bool = False,
     ) -> Optional[schemas.ExistMediaInfo]:
         """
         判断媒体文件是否存在
@@ -97,19 +109,25 @@ class VyoModule(_ModuleBase, _MediaServerBase[Vyo]):
         :param mediainfo:  识别的媒体信息
         :param itemid:  媒体服务器ItemID
         :param server:  媒体服务器名称
-        :return: 如不存在返回None，存在时返回信息，包括每季已存在所有集{type: movie/tv, seasons: {season: [episodes]}}
+        :param raise_on_query_failure: 查询失败时抛 MediaServerQueryError 而不是返回 query_failed 标记
+        :return: 如不存在返回 None；查询失败返回带 query_failed 标记的信息；存在时返回已有季集或电影信息
+        :raises MediaServerQueryError: 查询失败且 raise_on_query_failure 为 True 时
         """
         if server:
             servers = [(server, self.get_instance(server))]
         else:
             servers = self.get_instances().items()
+        query_failure = None
+        failed_servers: List[str] = []
+        combined_result: Optional[schemas.ExistMediaInfo] = None
+        combined_seasons: Dict[int, set] = {}
         for name, s in servers:
             if not s:
                 continue
             if mediainfo.type == MediaType.MOVIE:
                 if itemid:
                     movie = s.get_iteminfo(itemid)
-                    if movie:
+                    if movie and self._is_matching_movie_item(movie, mediainfo):
                         logger.info(f"媒体库 {name} 中找到了 {movie}")
                         return schemas.ExistMediaInfo(
                             type=MediaType.MOVIE,
@@ -122,39 +140,77 @@ class VyoModule(_ModuleBase, _MediaServerBase[Vyo]):
                     year=mediainfo.year,
                     tmdb_id=mediainfo.tmdb_id,
                 )
-                if not movies:
-                    logger.info(f"{mediainfo.title_year} 没有在媒体库 {name} 中")
-                    continue
-                else:
-                    logger.info(f"媒体库 {name} 中找到了 {movies}")
-                    return schemas.ExistMediaInfo(
+                if movies is None:
+                    logger.warning(f"{mediainfo.title_year} 在媒体库 {name} 中的电影查询失败")
+                    failed_servers.append(str(name))
+                    query_failure = schemas.ExistMediaInfo(
                         type=MediaType.MOVIE,
                         server_type="mediavault",
                         server=name,
-                        itemid=movies[0].item_id,
+                        query_failed=True,
                     )
+                    continue
+                if not movies:
+                    logger.info(f"{mediainfo.title_year} 没有在媒体库 {name} 中")
+                    continue
+                logger.info(f"媒体库 {name} 中找到了 {movies}")
+                return schemas.ExistMediaInfo(
+                    type=MediaType.MOVIE,
+                    server_type="mediavault",
+                    server=name,
+                    itemid=movies[0].item_id,
+                )
             else:
-                itemid, tvs = s.get_tv_episodes(
+                resolved_itemid, tvs = s.get_tv_episodes(
                     title=mediainfo.title,
                     year=mediainfo.year,
                     tmdb_id=mediainfo.tmdb_id,
                     item_id=itemid,
                 )
+                if tvs is None:
+                    logger.warning(f"{mediainfo.title_year} 在媒体库 {name} 中的季集查询失败")
+                    failed_servers.append(str(name))
+                    query_failure = schemas.ExistMediaInfo(
+                        type=MediaType.TV,
+                        server_type="mediavault",
+                        server=name,
+                        query_failed=True,
+                    )
+                    continue
                 if not tvs:
                     logger.info(f"{mediainfo.title_year} 没有在媒体库 {name} 中")
                     continue
-                else:
-                    logger.info(
-                        f"{mediainfo.title_year} 在媒体库 {name} 中找到了这些季集：{tvs}"
-                    )
-                    return schemas.ExistMediaInfo(
-                        type=MediaType.TV,
-                        seasons=tvs,
-                        server_type="mediavault",
-                        server=name,
-                        itemid=itemid,
-                    )
-        return None
+                logger.info(
+                    f"{mediainfo.title_year} 在媒体库 {name} 中找到了这些季集：{tvs}"
+                )
+                found = schemas.ExistMediaInfo(
+                    type=MediaType.TV,
+                    seasons=tvs,
+                    server_type="mediavault",
+                    server=name,
+                    itemid=resolved_itemid,
+                    query_failed=query_failure is not None,
+                )
+                if not raise_on_query_failure:
+                    return found
+                combined_result = combined_result or found
+                for season_index, episodes in tvs.items():
+                    combined_seasons.setdefault(season_index, set()).update(episodes)
+        if failed_servers and raise_on_query_failure:
+            raise schemas.MediaServerQueryError(
+                f"媒体库查询失败，未能确认 {mediainfo.title_year} 是否已入库：{', '.join(failed_servers)}"
+            )
+        if combined_result is not None:
+            return combined_result.model_copy(
+                update={
+                    "seasons": {
+                        season_index: sorted(episodes)
+                        for season_index, episodes in combined_seasons.items()
+                    },
+                    "query_failed": False,
+                }
+            )
+        return query_failure
 
     def media_statistic(
         self, server: Optional[str] = None
@@ -239,6 +295,8 @@ class VyoModule(_ModuleBase, _MediaServerBase[Vyo]):
         if not server_obj:
             return None
         _, seasoninfo = server_obj.get_tv_episodes(item_id=str(item_id))
+        if seasoninfo is None:
+            return None
         if not seasoninfo:
             return []
         return [

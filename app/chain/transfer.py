@@ -67,8 +67,8 @@ from app.utils.system import SystemUtils
 
 # 下载器锁
 downloader_lock = threading.Lock()
-# 作业锁
-job_lock = threading.Lock()
+# 作业锁（可重入，保证 migrate_task 等组合操作在同一锁作用域内原子执行）
+job_lock = threading.RLock()
 # 任务锁
 task_lock = threading.Lock()
 # 测试兼容注入点：生产运行保持 None，旧下载历史直接通过 SubscribeOper 反查，避免顶层强耦合 SubscribeChain
@@ -279,22 +279,36 @@ class JobManager:
 
     def migrate_task(self, task: TransferTask) -> bool:
         """
-        将任务从 meta 作业迁移到 media 作业
+        将任务从 meta 作业迁移到 media 作业（单次持锁原子完成，消除并发无锁间隙）
         """
-        curr_task, source_job_id = self.__remove_task_with_job_id(
-            task.fileitem, preserve_execution=True
-        )
-        if not self.add_task(task, state=curr_task.state if curr_task else "waiting"):
-            return False
-        if curr_task and task.mediainfo:
-            metaid = self.__get_meta_id(
-                meta=task.meta, season=task.meta.begin_season
+        with job_lock:
+            curr_task, source_job_id = self.__remove_task_with_job_id(
+                task.fileitem, preserve_execution=True
             )
-            mediaid = self.__get_id(task)
-            if source_job_id == metaid and mediaid != metaid:
-                with job_lock:
+            if not self.add_task(task, state=curr_task.state if curr_task else "waiting"):
+                return False
+            if curr_task and task.mediainfo:
+                metaid = self.__get_meta_id(
+                    meta=task.meta, season=task.meta.begin_season
+                )
+                mediaid = self.__get_id(task)
+                if source_job_id == metaid and mediaid != metaid:
                     self._meta_to_media_ids.setdefault(metaid, set()).add(mediaid)
-        return True
+            return True
+
+    def has_task(self, fileitem: FileItem) -> bool:
+        """
+        检查指定文件对应的整理任务是否仍在作业视图中。
+        """
+        file_key = self.__get_file_key(fileitem)
+        if not file_key:
+            return False
+        with job_lock:
+            return any(
+                self.__get_file_key(t.fileitem) == file_key
+                for job in self._job_view.values()
+                for t in job.tasks
+            )
 
     def __is_job_done(self, job_id: Tuple) -> bool:
         """
@@ -422,51 +436,54 @@ class JobManager:
         """
         设置任务为运行中，并刷新外部异步任务的状态心跳。
         """
+        target_key = self.__get_file_key(task.fileitem) if task else None
+        if not target_key:
+            return
         with job_lock:
             __mediaid__ = self.__get_id(task)
             if __mediaid__ not in self._job_view:
                 return
-            # 更新状态
+            # 按归一化文件键匹配，避免路径尾斜杠或字段变化导致状态卡死
             for t in self._job_view[__mediaid__].tasks:
-                if t.fileitem == task.fileitem:
+                if self.__get_file_key(t.fileitem) == target_key:
                     t.state = "running"
-                    file_key = self.__get_file_key(t.fileitem)
-                    if file_key:
-                        self._task_state_changed_at[file_key] = monotonic()
+                    self._task_state_changed_at[target_key] = monotonic()
                     break
 
     def finish_task(self, task: TransferTask):
         """
         设置任务为完成/成功
         """
+        target_key = self.__get_file_key(task.fileitem) if task else None
+        if not target_key:
+            return
         with job_lock:
             __mediaid__ = self.__get_id(task)
             if __mediaid__ not in self._job_view:
                 return
-            # 更新状态
+            # 按归一化文件键匹配，避免路径尾斜杠或字段变化导致状态卡死
             for t in self._job_view[__mediaid__].tasks:
-                if t.fileitem == task.fileitem:
+                if self.__get_file_key(t.fileitem) == target_key:
                     t.state = "completed"
-                    file_key = self.__get_file_key(t.fileitem)
-                    if file_key:
-                        self._task_state_changed_at[file_key] = monotonic()
+                    self._task_state_changed_at[target_key] = monotonic()
                     break
 
     def fail_task(self, task: TransferTask):
         """
         设置任务为失败
         """
+        target_key = self.__get_file_key(task.fileitem) if task else None
+        if not target_key:
+            return
         with job_lock:
             __mediaid__ = self.__get_id(task)
             if __mediaid__ not in self._job_view:
                 return
-            # 更新状态
+            # 按归一化文件键匹配，避免路径尾斜杠或字段变化导致状态卡死
             for t in self._job_view[__mediaid__].tasks:
-                if t.fileitem == task.fileitem:
+                if self.__get_file_key(t.fileitem) == target_key:
                     t.state = "failed"
-                    file_key = self.__get_file_key(t.fileitem)
-                    if file_key:
-                        self._task_state_changed_at[file_key] = monotonic()
+                    self._task_state_changed_at[target_key] = monotonic()
                     break
             # 移除剧集信息
             if __mediaid__ in self._season_episodes:
@@ -1024,6 +1041,107 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         )
         return fileitem.storage or "local", normalized_path
 
+    def _get_cancelled_file_keys(self) -> set[Tuple[str, str]]:
+        """
+        惰性获取已取消排队文件键集合，兼容测试跳过 __init__ 构造的实例。
+        """
+        cancelled = getattr(self, "_cancelled_file_keys", None)
+        if cancelled is None:
+            cancelled = set()
+            self._cancelled_file_keys = cancelled
+        return cancelled
+
+    def _mark_file_cancelled(self, fileitem: Optional[FileItem]) -> None:
+        """
+        标记指定文件的排队任务已取消。
+        """
+        file_key = self._normalize_transient_file_key(fileitem)
+        if not file_key:
+            return
+        with job_lock:
+            self._get_cancelled_file_keys().add(file_key)
+
+    def _clear_file_cancelled(self, fileitem: Optional[FileItem]) -> None:
+        """
+        清除指定文件的排队取消标记。
+        """
+        file_key = self._normalize_transient_file_key(fileitem)
+        if not file_key:
+            return
+        with job_lock:
+            self._get_cancelled_file_keys().discard(file_key)
+        if fileitem and fileitem.path and fileitem.path in global_vars.EMERGENCY_STOP_TRANSFER:
+            try:
+                global_vars.EMERGENCY_STOP_TRANSFER.remove(fileitem.path)
+            except ValueError:
+                pass
+
+    def _is_file_cancelled(self, fileitem: Optional[FileItem]) -> bool:
+        """
+        检查指定文件的排队任务是否已被取消。
+        """
+        if not fileitem:
+            return False
+        file_key = self._normalize_transient_file_key(fileitem)
+        cancelled_in_queue = False
+        if file_key:
+            with job_lock:
+                cancelled_in_queue = file_key in self._get_cancelled_file_keys()
+        if cancelled_in_queue:
+            return True
+        return bool(fileitem.path and global_vars.is_transfer_stopped(fileitem.path))
+
+    def _get_pending_dest_cleanups(self) -> Dict[Tuple[str, str], FileItem]:
+        """
+        惰性获取后台整理待清理旧目标映射（仅在新转移真正成功后才执行清理）。
+        """
+        pending = getattr(self, "_pending_dest_cleanups", None)
+        if pending is None:
+            pending = {}
+            self._pending_dest_cleanups = pending
+        return pending
+
+    def _register_pending_dest_cleanup(
+        self, fileitem: Optional[FileItem], dest_fileitem: Optional[FileItem]
+    ) -> None:
+        """
+        登记后台整理成功后才执行的旧目标清理项。
+        """
+        file_key = self._normalize_transient_file_key(fileitem)
+        if not file_key or not dest_fileitem:
+            return
+        with job_lock:
+            self._get_pending_dest_cleanups()[file_key] = dest_fileitem
+
+    def _pop_pending_dest_cleanup(
+        self, fileitem: Optional[FileItem]
+    ) -> Optional[FileItem]:
+        """
+        弹出并返回指定源文件关联的待清理旧目标。
+        """
+        file_key = self._normalize_transient_file_key(fileitem)
+        if not file_key:
+            return None
+        with job_lock:
+            return self._get_pending_dest_cleanups().pop(file_key, None)
+
+    @staticmethod
+    def _is_same_fileitem_target(
+        item_a: Optional[FileItem], item_b: Optional[FileItem]
+    ) -> bool:
+        """
+        判断两个 FileItem 是否指向同一存储下的同一规范化路径。
+        """
+        if not item_a or not item_b or not item_a.path or not item_b.path:
+            return False
+        storage_a = item_a.storage or "local"
+        storage_b = item_b.storage or "local"
+        if storage_a != storage_b:
+            return False
+        path_a = Path(str(item_a.path).replace("\\", "/")).as_posix().rstrip("/") or "/"
+        path_b = Path(str(item_b.path).replace("\\", "/")).as_posix().rstrip("/") or "/"
+        return path_a == path_b
+
     def _record_transient_retry(
             self,
             task: TransferTask,
@@ -1048,15 +1166,47 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                     float(self.TRANSIENT_RETRY_BACKOFF_BASE) * (2 ** (fail_count - 1)),
                     0.0,
                 )
-                states[file_key] = {
+                entry: Dict[str, Any] = {
                     "count": fail_count,
                     "next_retry_at": monotonic() + delay,
                     "download_hash": task.download_hash,
                     "message": message,
                 }
+                # 非下载器后台任务保存任务副本，供后台整理线程到期自动重投，避免落入重试黑洞
+                if not task.download_hash and task.background:
+                    entry["retry_task"] = task.model_copy(deep=False)
+                states[file_key] = entry
                 return True, fail_count, delay
             states.pop(file_key, None)
             return False, fail_count, 0.0
+
+    def _requeue_due_transient_retries(self) -> int:
+        """
+        扫描并重新投递已到期退避的非下载器瞬态重试任务。
+
+        :return: 本次重新入队的任务数量
+        """
+        now = monotonic()
+        due_tasks: List[TransferTask] = []
+        with job_lock:
+            states = self._get_transient_retry_states()
+            for state in states.values():
+                retry_task = state.get("retry_task")
+                if not retry_task:
+                    continue
+                if now < float(state.get("next_retry_at") or 0.0):
+                    continue
+                # 取出一次后清空 retry_task 防止同轮重复入队；若本次重投再次瞬态失败会由 _record_transient_retry 刷新
+                state["retry_task"] = None
+                due_tasks.append(retry_task)
+        requeued = 0
+        for retry_task in due_tasks:
+            if self.put_to_queue(retry_task):
+                requeued += 1
+                logger.info(
+                    f"瞬态退避到期，自动重新入队整理：{retry_task.fileitem.path}"
+                )
+        return requeued
 
     def _clear_transient_retry(self, fileitem: Optional[FileItem]) -> None:
         """
@@ -1135,6 +1285,10 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         self._scrape_batches: Dict[str, Dict[str, Any]] = {}
         # 瞬态可重试失败的退避状态表
         self._transient_retry_states: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        # 已取消的排队整理任务文件键集合
+        self._cancelled_file_keys: set[Tuple[str, str]] = set()
+        # 后台整理成功后才执行的旧目标清理映射
+        self._pending_dest_cleanups: Dict[Tuple[str, str], FileItem] = {}
         # 整理进度进度
         self._progress = ProgressHelper(ProgressKey.FileTransfer)
         # 队列相关状态
@@ -1319,8 +1473,9 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 and ("跳过正片集数整理" in err_message or "已跳过以避免衍生文件误覆盖正片" in err_message)
             )
             is_existing_overwrite_skip = (
-                transferinfo.target_item is not None
-                and "当前覆盖模式为不覆盖" in err_message
+                "当前覆盖模式为不覆盖" in err_message
+                or "插件决定不覆盖已有文件" in err_message
+                or "按大覆盖小模式跳过覆盖" in err_message
             )
             if transferinfo.is_transient is True:
                 is_transient_error = True
@@ -1330,7 +1485,16 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 is_transient_error = self.is_transient_transfer_error(
                     message=transferinfo.message
                 )
-            if not task.manual and not task.preview and is_transient_error:
+            # 仅对可被下载器轮询重入或可由后台整理线程到期重投的任务启用静默退避，避免无主任务落入黑洞
+            can_schedule_transient_retry = bool(task.download_hash) or (
+                bool(task.background) and bool(getattr(self, "_queue_active", False))
+            )
+            if (
+                not task.manual
+                and not task.preview
+                and is_transient_error
+                and can_schedule_transient_retry
+            ):
                 can_retry, retry_count, delay = self._record_transient_retry(
                     task,
                     transferinfo.message or "",
@@ -1349,6 +1513,8 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 )
             else:
                 self._clear_transient_retry(task.fileitem)
+            # 失败时绝不删除旧目标，直接清理待办清理记录
+            self._pop_pending_dest_cleanup(task.fileitem)
             logger.warn(f"{task.fileitem.name} 入库失败：{transferinfo.message}")
 
             # 新增转移失败历史记录
@@ -1444,9 +1610,14 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         else:
             # 转移成功，清除该文件的瞬态失败重试状态
             self._clear_transient_retry(task.fileitem)
+            is_size_overwrite_skip = (
+                transferinfo.target_item is None
+                and not transferinfo.file_list_new
+                and "已跳过覆盖" in (transferinfo.message or "")
+            )
             logger.info(f"{task.fileitem.name} 入库成功：{target_dir_path or ''}")
 
-            # 新增task转移成功历史记录
+            # 新增task转移成功历史记录（size 策略性跳过时 target_item 为 None，绝不污染 dest_fileitem）
             history = transferhis.add_success(
                 fileitem=task.fileitem,
                 mode=transferinfo.transfer_type if transferinfo else "",
@@ -1457,67 +1628,84 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 transferinfo=transferinfo,
             )
 
-            # task整理完成事件
-            if self.__is_media_file(task.fileitem):
-                # 主要媒体文件整理完成事件
-                self.eventmanager.send_event(
-                    EventType.TransferComplete,
-                    {
-                        "fileitem": task.fileitem,
-                        "meta": task.meta,
-                        "mediainfo": task.mediainfo,
-                        "transferinfo": transferinfo,
-                        "downloader": task.downloader,
-                        "download_hash": task.download_hash,
-                        "transfer_history_id": history.id if history else None,
-                    },
-                )
-            elif self.__is_subtitle_file(task.fileitem):
-                # 字幕整理完成事件
-                self.eventmanager.send_event(
-                    EventType.SubtitleTransferComplete,
-                    {
-                        "fileitem": task.fileitem,
-                        "meta": task.meta,
-                        "mediainfo": task.mediainfo,
-                        "transferinfo": transferinfo,
-                        "downloader": task.downloader,
-                        "download_hash": task.download_hash,
-                        "transfer_history_id": history.id if history else None,
-                    },
-                )
-            elif self.__is_audio_file(task.fileitem):
-                # 音频文件整理完成事件
-                self.eventmanager.send_event(
-                    EventType.AudioTransferComplete,
-                    {
-                        "fileitem": task.fileitem,
-                        "meta": task.meta,
-                        "mediainfo": task.mediainfo,
-                        "transferinfo": transferinfo,
-                        "downloader": task.downloader,
-                        "download_hash": task.download_hash,
-                        "transfer_history_id": history.id if history else None,
-                    },
-                )
+            if is_size_overwrite_skip:
+                # 策略性跳过未新建或改动目标文件，不误发入库完成/刮削事件，也不删旧目标
+                self._pop_pending_dest_cleanup(task.fileitem)
+                self.jobview.finish_task(task)
+            else:
+                # 新转移已真实成功落盘，若存在后台待清理旧目标且路径与新目标不同，安全清理旧产物
+                pending_cleanup = self._pop_pending_dest_cleanup(task.fileitem)
+                if pending_cleanup and not self._is_same_fileitem_target(
+                    pending_cleanup, transferinfo.target_item
+                ):
+                    try:
+                        StorageChain().delete_media_file(pending_cleanup)
+                    except Exception as cleanup_err:
+                        logger.warn(
+                            f"清理旧整理目标失败（新文件已入库）：{pending_cleanup.path} - {cleanup_err}"
+                        )
 
-            # task登记转移成功文件清单
-            target_files = list(transferinfo.file_list_new or [])
-            if target_dir_path:
-                with job_lock:
-                    if self._success_target_files.get(target_dir_path):
-                        self._success_target_files[target_dir_path].extend(target_files)
-                    else:
-                        self._success_target_files[target_dir_path] = list(target_files)
+                # task整理完成事件
+                if self.__is_media_file(task.fileitem):
+                    # 主要媒体文件整理完成事件
+                    self.eventmanager.send_event(
+                        EventType.TransferComplete,
+                        {
+                            "fileitem": task.fileitem,
+                            "meta": task.meta,
+                            "mediainfo": task.mediainfo,
+                            "transferinfo": transferinfo,
+                            "downloader": task.downloader,
+                            "download_hash": task.download_hash,
+                            "transfer_history_id": history.id if history else None,
+                        },
+                    )
+                elif self.__is_subtitle_file(task.fileitem):
+                    # 字幕整理完成事件
+                    self.eventmanager.send_event(
+                        EventType.SubtitleTransferComplete,
+                        {
+                            "fileitem": task.fileitem,
+                            "meta": task.meta,
+                            "mediainfo": task.mediainfo,
+                            "transferinfo": transferinfo,
+                            "downloader": task.downloader,
+                            "download_hash": task.download_hash,
+                            "transfer_history_id": history.id if history else None,
+                        },
+                    )
+                elif self.__is_audio_file(task.fileitem):
+                    # 音频文件整理完成事件
+                    self.eventmanager.send_event(
+                        EventType.AudioTransferComplete,
+                        {
+                            "fileitem": task.fileitem,
+                            "meta": task.meta,
+                            "mediainfo": task.mediainfo,
+                            "transferinfo": transferinfo,
+                            "downloader": task.downloader,
+                            "download_hash": task.download_hash,
+                            "transfer_history_id": history.id if history else None,
+                        },
+                    )
 
-            # 设置任务成功
-            self.jobview.finish_task(task)
+                # task登记转移成功文件清单
+                target_files = list(transferinfo.file_list_new or [])
+                if target_dir_path:
+                    with job_lock:
+                        if self._success_target_files.get(target_dir_path):
+                            self._success_target_files[target_dir_path].extend(target_files)
+                        else:
+                            self._success_target_files[target_dir_path] = list(target_files)
 
-            # 登记批次级刮削目标
-            self.__record_scrape_target(task, transferinfo)
-            # 立即模式下每个主媒体任务成功结算即发送刮削事件，不等整批或同作业剩余任务结束（#7415）
-            if self.__should_scrape_immediately(task):
-                self.__send_metadata_scrape_event(task, transferinfo)
+                # 设置任务成功
+                self.jobview.finish_task(task)
+
+                # 登记批次级刮削目标
+                self.__record_scrape_target(task, transferinfo)
+                # 立即模式下每个主媒体任务成功结算即发送刮削事件，不等整批或同作业剩余任务结束（#7415）
+                if self.__should_scrape_immediately(task):
+                    self.__send_metadata_scrape_event(task, transferinfo)
 
         # 全部整理完成且有成功的任务时，通过原子领奖确保只发送一次完成通知
         finish_snapshot = self.jobview.claim_job_finish(task)
@@ -1606,6 +1794,8 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         """
         if not task:
             return False
+        # 新入队时清除历史取消标记，避免重新提交同文件被误拦
+        self._clear_file_cancelled(task.fileitem)
         # 维护整理任务视图，如果任务已存在则不添加到队列
         if not self.__put_to_jobview(task):
             return False
@@ -1850,10 +2040,12 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
 
     def remove_from_queue(self, fileitem: FileItem):
         """
-        从待整理队列移除
+        从待整理队列移除并标记取消，阻止工作线程继续执行已出队/排队中的旧任务
         """
         if not fileitem:
             return
+        self._mark_file_cancelled(fileitem)
+        self._pop_pending_dest_cleanup(fileitem)
         self.jobview.remove_task(fileitem)
 
     def __start_job_execution(self, task: TransferTask):
@@ -1910,6 +2102,20 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
 
                 # 文件信息
                 fileitem = task.fileitem
+                # 取出后立即检查取消标记与作业视图存在性，确保已从队列删除的任务不会再执行
+                has_in_jobview = (
+                    self.jobview.has_task(fileitem)
+                    if hasattr(self.jobview, "has_task")
+                    else True
+                )
+                if self._is_file_cancelled(fileitem) or not has_in_jobview:
+                    logger.info(f"整理任务已取消或移出队列，跳过执行：{fileitem.path}")
+                    self._clear_file_cancelled(fileitem)
+                    self._pop_pending_dest_cleanup(fileitem)
+                    self.jobview.remove_task(fileitem)
+                    self.__finish_scrape_batch_task(task)
+                    self._queue.task_done()
+                    continue
 
                 with task_lock:
                     # 获取当前最新总数
@@ -1995,6 +2201,7 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 # 即使队列空了，如果还有任务在运行，也不应该结束进度
                 # 这部分逻辑已经在 finally 的 active_tasks == 0 中处理了
                 self.__expire_stale_transfer_tasks()
+                self._requeue_due_transient_retries()
                 continue
             except Exception as e:
                 logger.error(f"整理队列处理出现错误：{e} - {traceback.format_exc()}")
@@ -2258,6 +2465,12 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         处理整理任务
         """
         try:
+            if not task.preview and self._is_file_cancelled(task.fileitem):
+                logger.info(f"整理任务已取消，终止处理：{task.fileitem.path}")
+                self._clear_file_cancelled(task.fileitem)
+                self._pop_pending_dest_cleanup(task.fileitem)
+                self.jobview.remove_task(task.fileitem)
+                return False, f"{task.fileitem.name} 已取消"
             # 识别
             if preview_cache is not None:
                 opers_cache = preview_cache.setdefault("opers", {})
@@ -3452,9 +3665,10 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             history: TransferHistory,
             transfer_history_oper: TransferHistoryOper,
     ) -> Tuple[bool, str]:
-        """删除手动重整历史；非成功移动记录同时清理可能存在的旧目标。"""
+        """删除手动重整历史；仅对成功且非移动的历史记录清理旧目标，严禁在 status=0 记录上删除 dest_fileitem。"""
         if (
-                history.dest_fileitem
+                history.status
+                and history.dest_fileitem
                 and not TransferChain._is_successful_move_history(history)
         ):
             dest_fileitem = FileItem(**history.dest_fileitem)
@@ -3852,15 +4066,21 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             if single_file_mode:
                 current_item, current_bluray_dir = items[0]
                 if current_item.type == "file":
-                    sibling_main_items, sibling_extra_items = _get_single_file_sibling_items(
-                        current_item
-                    )
                     current_dir_key = self.__get_file_parent_key(current_item)
                     if not current_bluray_dir and self.__is_media_file(current_item):
+                        # sync_extra_files=False 时严禁扫描并附带未选中的同目录伴随字幕/音轨
+                        if not sync_extra_files:
+                            return list(items), inherited_map
+                        _, sibling_extra_items = _get_single_file_sibling_items(
+                            current_item
+                        )
                         main_items = [(current_item, current_bluray_dir)]
                         main_items_by_dir[current_dir_key] = [current_item]
                         extra_items_by_dir[current_dir_key] = sibling_extra_items
                     elif self.__is_subtitle_file(current_item) or self.__is_audio_file(current_item):
+                        sibling_main_items, _ = _get_single_file_sibling_items(
+                            current_item
+                        )
                         related_main_file_key = self.__get_related_main_file_key(
                             extra_fileitem=current_item,
                             main_fileitems=sibling_main_items,
@@ -3998,10 +4218,13 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         file_items, inherited_meta_map = _plan_file_items(file_items)
 
         planned_file_count = len(file_items)
-        if cleanup_dest_fileitem and planned_file_count and not preview:
-            state = StorageChain().delete_media_file(cleanup_dest_fileitem)
-            if not state:
-                return False, f"{cleanup_dest_fileitem.path} 删除失败"
+        # 旧目标清理延后到新转移真实成功后执行，避免新整理失败/中断导致旧文件提前被删
+        pending_cleanup_dest: Optional[FileItem] = (
+            cleanup_dest_fileitem
+            if (cleanup_dest_fileitem and planned_file_count and not preview)
+            else None
+        )
+        pending_cleanup_registered = False
 
         if preview:
             logger.info(f"正在预览 {planned_file_count} 个文件的整理路径...")
@@ -4154,6 +4377,11 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 )
                 if background:
                     if self.put_to_queue(task=transfer_task):
+                        if pending_cleanup_dest and not pending_cleanup_registered:
+                            self._register_pending_dest_cleanup(
+                                transfer_task.fileitem, pending_cleanup_dest
+                            )
+                            pending_cleanup_registered = True
                         queued_count += 1
                         logger.info(f"{file_path.name} 已添加到整理队列")
                     else:
@@ -4167,6 +4395,11 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                     else:
                         logger.debug(f"{file_path.name} 已在整理列表中，跳过")
         except OperationInterrupted:
+            for remaining_task in transfer_tasks:
+                self.jobview.remove_task(remaining_task.fileitem)
+                self.jobview.try_remove_job(remaining_task)
+                self.__finish_scrape_batch_task(remaining_task)
+            transfer_tasks.clear()
             return False, f"{fileitem.name} 已取消"
         finally:
             file_items.clear()
@@ -4209,6 +4442,17 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             fail_num = 0
             # 已完成文件
             finished_files = []
+            # 记录本次同步整理实际产出的目标文件，避免同路径覆盖后误删刚落盘的新文件
+            produced_target_items: List[FileItem] = []
+            handled_task_indices: set[int] = set()
+            interrupted = False
+
+            def _sync_default_callback(
+                task: TransferTask, transferinfo: TransferInfo
+            ) -> Tuple[bool, str]:
+                if transferinfo and transferinfo.success and transferinfo.target_item:
+                    produced_target_items.append(transferinfo.target_item)
+                return self.__default_callback(task, transferinfo)
 
             progress = None
             if not preview:
@@ -4223,11 +4467,14 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 and self._supports_preview_cache(self.__handle_transfer)
             )
             try:
-                for transfer_task in transfer_tasks:
+                for task_idx, transfer_task in enumerate(transfer_tasks):
                     if global_vars.is_system_stopped:
+                        interrupted = True
                         break
                     if continue_callback and not continue_callback():
+                        interrupted = True
                         break
+                    handled_task_indices.add(task_idx)
                     if not preview:
                         # 更新进度
                         __process_msg = f"正在整理 （{processed_num + fail_num + 1}/{total_num}）{transfer_task.fileitem.name} ..."
@@ -4247,7 +4494,7 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                             "callback": (
                                 _preview_callback
                                 if preview
-                                else self.__default_callback
+                                else _sync_default_callback
                             ),
                         }
                         if pass_preview_cache:
@@ -4301,6 +4548,13 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                     # 记录已完成
                     finished_files.append(Path(transfer_task.fileitem.path).as_posix())
             finally:
+                # 同步循环因中断提前退出时，必须回收未执行任务的队列视图、已终态作业与刮削批次计数
+                for task_idx, remaining_task in enumerate(transfer_tasks):
+                    if task_idx in handled_task_indices:
+                        continue
+                    self.jobview.remove_task(remaining_task.fileitem)
+                    self.jobview.try_remove_job(remaining_task)
+                    self.__finish_scrape_batch_task(remaining_task)
                 transfer_tasks.clear()
                 del transfer_tasks
 
@@ -4312,6 +4566,22 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 logger.info(__end_msg)
                 progress.update(value=100, text=__end_msg, data={})
                 progress.end()
+
+            # 同步模式仅在全部新整理成功且未中断后，再清理不同的旧目标文件
+            if (
+                pending_cleanup_dest
+                and not background
+                and not interrupted
+                and all_success
+                and processed_num > 0
+                and not any(
+                    self._is_same_fileitem_target(pending_cleanup_dest, produced_item)
+                    for produced_item in produced_target_items
+                )
+            ):
+                cleanup_state = StorageChain().delete_media_file(pending_cleanup_dest)
+                if not cleanup_state:
+                    return False, f"{pending_cleanup_dest.path} 删除失败"
 
         # 下载器任务在这一轮可能因为全部命中历史或无法识别元数据而没有实际入队，
         # 这里补打一遍已整理标签，避免同一种子被重复扫描（#6909）。
@@ -4459,9 +4729,27 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         if not history:
             logger.error(f"整理记录不存在，ID：{logid}")
             return False, "整理记录不存在"
-        # 按源目录路径重新整理
-        src_path = Path(history.src)
-        if not src_path.exists():
+        # 按源存储统一校验源文件/目录存在性（兼容本地、网盘、SMB、Alist、Rclone）
+        src_fileitem_data = getattr(history, "src_fileitem", None)
+        if isinstance(src_fileitem_data, dict):
+            src_fileitem = FileItem(**src_fileitem_data)
+        elif getattr(history, "src", None):
+            raw_src_path = Path(history.src)
+            src_fileitem = FileItem(
+                storage=getattr(history, "src_storage", None) or "local",
+                path=raw_src_path.as_posix(),
+                name=raw_src_path.name,
+                basename=raw_src_path.stem,
+                type="file",
+                extension=raw_src_path.suffix.lstrip(".") or None,
+            )
+        else:
+            return False, "历史记录缺少源文件信息"
+        src_path = Path(src_fileitem.path)
+        exists_result = StorageChain().exists(src_fileitem)
+        if exists_result is None and (src_fileitem.storage or "local") == "local":
+            exists_result = src_path.exists()
+        if not exists_result:
             return False, f"源目录不存在：{src_path}"
         # 查询媒体信息
         if mtype and mediaid:
@@ -4498,25 +4786,29 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         # 重新执行整理
         logger.info(f"{src_path.name} 识别为：{mediainfo.title_year}")
 
-        # 删除旧的已整理文件
-        if history.dest_fileitem:
-            # 解析目标文件对象
-            dest_fileitem = FileItem(**history.dest_fileitem)
-            StorageChain().delete_file(dest_fileitem)
+        # 仅在历史记录成功且非移动模式时，将旧目标交给 do_transfer 在新整理成功后安全清理；
+        # 严禁在 status=0 失败记录上或新整理执行前直接删除 dest_fileitem。
+        cleanup_dest_fileitem: Optional[FileItem] = None
+        if (
+            getattr(history, "status", None)
+            and not self._is_successful_move_history(history)
+            and isinstance(getattr(history, "dest_fileitem", None), dict)
+        ):
+            cleanup_dest_fileitem = FileItem(**history.dest_fileitem)
 
         # 强制整理
-        if history.src_fileitem:
-            state, errmsg = self.do_transfer(
-                fileitem=FileItem(**history.src_fileitem),
-                mediainfo=mediainfo,
-                downloader=history.downloader,
-                download_hash=history.download_hash,
-                force=True,
-                background=False,
-                manual=True,
-            )
-            if not state:
-                return False, errmsg
+        state, errmsg = self.do_transfer(
+            fileitem=src_fileitem,
+            mediainfo=mediainfo,
+            downloader=history.downloader,
+            download_hash=history.download_hash,
+            force=True,
+            background=False,
+            manual=True,
+            cleanup_dest_fileitem=cleanup_dest_fileitem,
+        )
+        if not state:
+            return False, errmsg
 
         return True, ""
 
@@ -4740,12 +5032,13 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 torrent_files = torrent_files.data
 
             # 检查是否有媒体文件未被屏蔽且存在
+            allowed_exts = {ext.lower() for ext in (self._allowed_exts or [])}
             save_path = torrents[0].path.parent
             for file in torrent_files:
                 file_path = save_path / file.name
-                # 如果存在未被屏蔽的媒体文件，则不删除种子
+                # 如果存在未被屏蔽的媒体文件（不区分大小写，防 .MKV/.MP4 误删），则不删除种子
                 if (
-                        file_path.suffix in self._allowed_exts
+                        file_path.suffix.lower() in allowed_exts
                         and not self._is_blocked_by_exclude_words(
                     file_path.as_posix(), transfer_exclude_words
                 )

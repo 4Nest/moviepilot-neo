@@ -161,17 +161,25 @@ class TmdbChain(ChainBase):
         """
         return self.run_module("tmdb_person_credits", person_id=person_id, page=page)
 
+    @staticmethod
+    def _extract_backdrop_path(info) -> Optional[str]:
+        """从 MediaInfo 对象或字典条目安全提取 backdrop_path。"""
+        if isinstance(info, dict):
+            return info.get("backdrop_path") or None
+        return getattr(info, "backdrop_path", None) or None
+
     def get_random_wallpager(self) -> Optional[str]:
         """
         获取随机壁纸，缓存1个小时
         """
         infos = self.tmdb_trending()
         if infos:
-            # 随机一个电影
-            while True:
-                info = random.choice(infos)
-                if info and info.backdrop_path:
-                    return info.backdrop_path
+            candidates = [
+                path for info in infos
+                if (path := self._extract_backdrop_path(info))
+            ]
+            if candidates:
+                return random.choice(candidates)
         return None
 
     def get_trending_wallpapers(self, num: Optional[int] = 10) -> List[str]:
@@ -180,7 +188,10 @@ class TmdbChain(ChainBase):
         """
         infos = self.tmdb_trending()
         if infos:
-            return [info.backdrop_path for info in infos if info and info.backdrop_path][:num]
+            return [
+                path for info in infos
+                if (path := self._extract_backdrop_path(info))
+            ][:num]
         return []
 
     async def async_tmdb_discover(self, mtype: MediaType,
@@ -341,11 +352,12 @@ class TmdbChain(ChainBase):
         """
         infos = await self.async_tmdb_trending()
         if infos:
-            # 随机一个电影
-            while True:
-                info = random.choice(infos)
-                if info and info.backdrop_path:
-                    return info.backdrop_path
+            candidates = [
+                path for info in infos
+                if (path := self._extract_backdrop_path(info))
+            ]
+            if candidates:
+                return random.choice(candidates)
         return None
 
     async def async_get_trending_wallpapers(self, num: Optional[int] = 10) -> List[str]:
@@ -354,5 +366,8 @@ class TmdbChain(ChainBase):
         """
         infos = await self.async_tmdb_trending()
         if infos:
-            return [info.backdrop_path for info in infos if info and info.backdrop_path][:num]
+            return [
+                path for info in infos
+                if (path := self._extract_backdrop_path(info))
+            ][:num]
         return []

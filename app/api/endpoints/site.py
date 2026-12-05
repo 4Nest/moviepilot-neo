@@ -152,7 +152,7 @@ async def add_site(
     site_in.id = None
     site_in.public = 1 if site_info.get("public") else 0
     site = Site(**site_in.model_dump())
-    site.create(db)
+    await site.async_create(db)
     # 通知站点更新
     await eventmanager.async_send_event(EventType.SiteUpdated, {"domain": domain})
     return schemas.Response(success=True)
@@ -702,12 +702,13 @@ def auth_site(
     if not auth_info or not auth_info.site or not auth_info.params:
         return schemas.Response(success=False, message="请输入认证站点和认证参数")
     status, msg = SitesHelper().check_user(auth_info.site, auth_info.params)
-    SystemConfigOper().set(SystemConfigKey.UserSiteAuthParams, auth_info.model_dump())
-    # 认证成功后，重新初始化插件
-    PluginManager().init_config()
-    Scheduler().init_plugin_jobs()
-    Command().init_commands()
-    register_plugin_api()
+    if status:
+        SystemConfigOper().set(SystemConfigKey.UserSiteAuthParams, auth_info.model_dump())
+        # 认证成功后，重新初始化插件
+        PluginManager().init_config()
+        Scheduler().init_plugin_jobs()
+        Command().init_commands()
+        register_plugin_api()
     return schemas.Response(success=status, message=msg)
 
 

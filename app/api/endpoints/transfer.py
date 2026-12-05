@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 from typing import Any, List, Annotated, Optional
 
@@ -249,10 +250,10 @@ def preview_name(
 
 
 @router.get("/queue", summary="查询整理队列", response_model=List[schemas.TransferJob])
-async def query_queue(_: schemas.TokenPayload = Depends(verify_token)) -> Any:
+async def query_queue(_: User = Depends(get_current_admin)) -> Any:
     """
     查询整理队列
-    :param _: Token校验
+    :param _: 管理员校验
     """
     return TransferChain().get_queue_tasks()
 
@@ -261,12 +262,12 @@ async def query_queue(_: schemas.TokenPayload = Depends(verify_token)) -> Any:
     "/queue", summary="从整理队列中删除任务", response_model=schemas.Response
 )
 async def remove_queue(
-    fileitem: schemas.FileItem, _: schemas.TokenPayload = Depends(verify_token)
+    fileitem: schemas.FileItem, _: User = Depends(get_current_admin)
 ) -> Any:
     """
-    查询整理队列
+    从整理队列中删除任务
     :param fileitem: 文件项
-    :param _: Token校验
+    :param _: 管理员校验
     """
     TransferChain().remove_from_queue(fileitem)
     # 取消整理
@@ -274,13 +275,79 @@ async def remove_queue(
     return schemas.Response(success=True)
 
 
-def _get_history_source_fileitem(history: TransferHistory) -> FileItem:
+def _parse_history_season(raw_season: Any) -> Optional[int]:
+    """
+    安全解析历史记录季号字段（兼容 S01、S01-S02、纯数字及脏值）。
+    """
+    if raw_season is None:
+        return None
+    match = re.search(r"(\d+)", str(raw_season))
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def _parse_history_episodes(raw_episodes: Any) -> Optional[str]:
+    """
+    安全解析历史记录集数字段（兼容 E01、E01-E03、E01,E03、E01-E03,E05 等格式）。
+    """
+    if not raw_episodes:
+        return None
+    text = str(raw_episodes).strip()
+    if not text:
+        return None
+    # 兼容单一简单格式 E01 -> "01"
+    if "," not in text and "-" not in text:
+        cleaned = re.sub(r"^[Ee]+", "", text).strip()
+        return cleaned if cleaned.isdigit() else None
+    episodes: list[int] = []
+    for part in text.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            bounds = token.split("-", 1)
+            start_match = re.search(r"(\d+)", bounds[0])
+            end_match = re.search(r"(\d+)", bounds[1])
+            if not start_match or not end_match:
+                continue
+            start_ep = int(start_match.group(1))
+            end_ep = int(end_match.group(1))
+            if end_ep < start_ep or (end_ep - start_ep) > 2000:
+                continue
+            episodes.extend(range(start_ep, end_ep + 1))
+        else:
+            ep_match = re.search(r"(\d+)", token)
+            if ep_match:
+                episodes.append(int(ep_match.group(1)))
+    if not episodes:
+        return None
+    return ",".join(str(ep) for ep in episodes)
+
+
+def _get_history_source_fileitem(history: TransferHistory) -> Optional[FileItem]:
     """
     根据整理历史推导重新整理的源文件项：成功移动的记录使用目的文件，其余使用原始源文件。
     """
-    if history.status and ("move" in history.mode):
-        return FileItem(**history.dest_fileitem)
-    return FileItem(**history.src_fileitem)
+    mode = str(getattr(history, "mode", None) or "")
+    dest_fileitem = getattr(history, "dest_fileitem", None)
+    if history.status and ("move" in mode) and isinstance(dest_fileitem, dict):
+        return FileItem(**dest_fileitem)
+    src_fileitem = getattr(history, "src_fileitem", None)
+    if isinstance(src_fileitem, dict):
+        return FileItem(**src_fileitem)
+    raw_src = getattr(history, "src", None)
+    if raw_src:
+        src_path = Path(str(raw_src))
+        return FileItem(
+            storage=getattr(history, "src_storage", None) or "local",
+            path=src_path.as_posix(),
+            name=src_path.name,
+            basename=src_path.stem,
+            type="file",
+            extension=src_path.suffix.lstrip(".") or None,
+        )
+    return None
 
 
 def _resolve_manual_transfer_source_fileitems(
@@ -295,14 +362,20 @@ def _resolve_manual_transfer_source_fileitems(
             history: TransferHistory = TransferHistory.get(db, logid)
             if not history:
                 return [], f"整理记录不存在，ID：{logid}"
-            fileitems.append(_get_history_source_fileitem(history))
+            resolved_item = _get_history_source_fileitem(history)
+            if not resolved_item:
+                return [], f"整理记录缺少源文件信息，ID：{logid}"
+            fileitems.append(resolved_item)
         return fileitems, None
 
     if transer_item.logid:
         history: TransferHistory = TransferHistory.get(db, transer_item.logid)
         if not history:
             return [], f"整理记录不存在，ID：{transer_item.logid}"
-        return [_get_history_source_fileitem(history)], None
+        resolved_item = _get_history_source_fileitem(history)
+        if not resolved_item:
+            return [], f"整理记录缺少源文件信息，ID：{transer_item.logid}"
+        return [resolved_item], None
 
     if transer_item.fileitems:
         return [fileitem for fileitem in transer_item.fileitems if fileitem], None
@@ -354,9 +427,12 @@ def _build_manual_transfer_options(
     if history is None:
         return options
 
+    # 仅对成功且非移动模式的历史记录安排旧目标清理，严禁在 status=0 失败记录上删除目标文件
+    history_mode = str(getattr(history, "mode", None) or "")
     if (
-        not (history.status and ("move" in history.mode))
-        and history.dest_fileitem
+        history.status
+        and not ("move" in history_mode)
+        and isinstance(history.dest_fileitem, dict)
         and not transer_item.preview
         and not transer_item.reorganize
     ):
@@ -369,7 +445,10 @@ def _build_manual_transfer_options(
     options["downloader"] = history.downloader
     options["download_hash"] = history.download_hash
     options["type_name"] = history.type if history.type else transer_item.type_name
-    options["tmdbid"] = int(history.tmdbid) if history.tmdbid else transer_item.tmdbid
+    try:
+        options["tmdbid"] = int(history.tmdbid) if history.tmdbid else transer_item.tmdbid
+    except (TypeError, ValueError):
+        options["tmdbid"] = transer_item.tmdbid
     options["doubanid"] = (
         str(history.doubanid) if history.doubanid else transer_item.doubanid
     )
@@ -377,26 +456,12 @@ def _build_manual_transfer_options(
     options["anilistid"] = history.anilistid or transer_item.anilistid
     options["media_source"] = history.media_source or transer_item.media_source
     options["media_id"] = history.media_id or transer_item.media_id
-    options["season"] = (
-        int(str(history.seasons).replace("S", ""))
-        if history.seasons
-        else transer_item.season
-    )
+    parsed_season = _parse_history_season(history.seasons)
+    options["season"] = parsed_season if parsed_season is not None else transer_item.season
     options["episode_group"] = history.episode_group or transer_item.episode_group
-    if history.episodes:
-        if "-" in str(history.episodes):
-            # E01-E03多集合并
-            episode_start, episode_end = str(history.episodes).split("-")
-            episode_list: list[int] = list(
-                range(
-                    int(episode_start.replace("E", "")),
-                    int(episode_end.replace("E", "")) + 1,
-                )
-            )
-            options["episode_detail"] = ",".join(str(e) for e in episode_list)
-        else:
-            # E01单集
-            options["episode_detail"] = str(history.episodes).replace("E", "")
+    parsed_episodes = _parse_history_episodes(history.episodes)
+    if parsed_episodes is not None:
+        options["episode_detail"] = parsed_episodes
     return options
 
 
@@ -570,9 +635,15 @@ def manual_transfer(
         if error_message:
             return schemas.Response(success=False, message=error_message)
         for history in histories:
+            resolved_item = _get_history_source_fileitem(history)
+            if not resolved_item:
+                return schemas.Response(
+                    success=False,
+                    message=f"整理记录缺少源文件信息，ID：{getattr(history, 'id', '')}",
+                )
             sources.append(
                 {
-                    "fileitem": _get_history_source_fileitem(history),
+                    "fileitem": resolved_item,
                     # 历史记录来源强制转移
                     "force": True,
                     "options": _build_manual_transfer_options(transer_item, history),

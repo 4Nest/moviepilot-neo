@@ -380,11 +380,16 @@ def _extract_main_series_title(clean_title: str) -> str:
 
 def parse_discover_title_and_season(
     raw_title: str,
+    mtype: Optional[MediaType] = None,
 ) -> Tuple[str, Optional[int], str]:
     """
     清洗流媒体探索源标题中的平台修饰词，并提取季号与主系列名称。
 
+    电影类型（MediaType.MOVIE）仅剥离平台修饰词，禁止按季号规则剥离续集末尾数字
+    （如“哪吒2”“流浪地球2”“战狼2”“长津湖2”）。
+
     :param raw_title: 平台原始标题（如“间谍过家家 第二季（中配）”、“庆余年2”、“凡人修仙传 星海飞驰篇”）
+    :param mtype: 可选媒体类型
     :return: (clean_title, season, main_series_title) 三元组
     """
     if not raw_title or not str(raw_title).strip():
@@ -400,6 +405,10 @@ def parse_discover_title_and_season(
         if updated == working:
             break
         working = updated
+
+    if mtype == MediaType.MOVIE:
+        clean_title = re.sub(r"\s{2,}", " ", working).strip() or str(raw_title).strip()
+        return clean_title, None, clean_title
 
     season: Optional[int] = None
 
@@ -494,7 +503,12 @@ def _build_search_meta(
         meta.year = str(year).strip()[:4]
     if mtype:
         meta.type = mtype
-    if season is not None and mtype != MediaType.MOVIE:
+    if mtype == MediaType.MOVIE:
+        meta.begin_season = None
+        meta.end_season = None
+        meta.begin_episode = None
+        meta.end_episode = None
+    elif season is not None:
         meta.begin_season = season
         if not meta.type or meta.type == MediaType.UNKNOWN:
             meta.type = MediaType.TV
@@ -548,7 +562,7 @@ def resolve_external_media(
             cached_season = cached_season if cached_season is not None else detail.get("season")
 
     clean_title, parsed_season, main_series_title = (
-        parse_discover_title_and_season(title) if title else ("", None, "")
+        parse_discover_title_and_season(title, mtype=mtype) if title else ("", None, "")
     )
     effective_season = (
         season
@@ -681,7 +695,7 @@ async def async_resolve_external_media(
             cached_season = cached_season if cached_season is not None else detail.get("season")
 
     clean_title, parsed_season, main_series_title = (
-        parse_discover_title_and_season(title) if title else ("", None, "")
+        parse_discover_title_and_season(title, mtype=mtype) if title else ("", None, "")
     )
     effective_season = (
         season

@@ -1,33 +1,92 @@
 import fnmatch
 import math
+import mimetypes
+import posixpath
 import re
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Iterator, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from starlette.responses import FileResponse, Response
+from starlette.background import BackgroundTask
+from starlette.responses import FileResponse, StreamingResponse
 
 from app import schemas
 from app.chain.media import MediaChain
 from app.chain.storage import StorageChain
 from app.chain.transfer import TransferChain
 from app.core.config import settings
-from app.core.security import verify_token
 from app.db.models import User
 from app.db.user_oper import get_current_admin, get_current_admin_async
 from app.helper.progress import ProgressHelper
-from app.schemas.types import ProgressKey
+from app.log import logger
+from app.schemas.types import ProgressKey, StorageSchema
 from app.utils.string import StringUtils
 
 router = APIRouter()
 
+# 图片预览最大允许体积（20MB），避免大文件整块读入引发 OOM
+_MAX_IMAGE_PREVIEW_BYTES = 20 * 1024 * 1024
+_STREAM_CHUNK_SIZE = 64 * 1024
+_WINDOWS_DRIVE_ROOT_RE = re.compile(r"^[A-Za-z]:/?$")
+
+
+def _cleanup_temp_file(path: Optional[Path]) -> None:
+    """
+    安全清理远程存储下载产生的本地临时文件。
+    """
+    if not path:
+        return
+    try:
+        if path.exists() and path.is_file():
+            path.unlink()
+    except OSError as err:
+        logger.debug(f"清理临时文件失败 {path}: {err}")
+
+
+def _iter_file_chunks(path: Path, cleanup: bool) -> Iterator[bytes]:
+    """
+    分块流式读取文件内容，结束后按需清理临时文件。
+    """
+    try:
+        with open(path, "rb") as file_handler:
+            while True:
+                chunk = file_handler.read(_STREAM_CHUNK_SIZE)
+                if not chunk:
+                    break
+                yield chunk
+    finally:
+        if cleanup:
+            _cleanup_temp_file(path)
+
+
+def _validate_delete_path(raw_path: Optional[str]) -> Optional[str]:
+    """
+    校验删除接口传入路径，拦截空路径、目录穿越段及根目录删除请求。
+    """
+    if not raw_path or not str(raw_path).strip():
+        return "路径不能为空"
+    normalized_raw = str(raw_path).replace("\\", "/")
+    raw_parts = [part for part in normalized_raw.split("/") if part]
+    if any(part == ".." for part in raw_parts):
+        return "路径包含非法上级目录引用，禁止删除"
+    if _WINDOWS_DRIVE_ROOT_RE.match(normalized_raw.strip()):
+        return "不允许删除根目录"
+    collapsed = re.sub(r"/+", "/", normalized_raw)
+    normalized = posixpath.normpath(collapsed)
+    if normalized in ("/", "//", ".", "..") or _WINDOWS_DRIVE_ROOT_RE.match(normalized):
+        return "不允许删除根目录"
+    return None
+
 
 @router.get("/qrcode/{name}", summary="生成二维码内容", response_model=schemas.Response)
-def qrcode(name: str, _: schemas.TokenPayload = Depends(verify_token)) -> Any:
+def qrcode(name: str, _: User = Depends(get_current_admin)) -> Any:
     """
     生成二维码
     """
-    qrcode_data, errmsg = StorageChain().generate_qrcode(name)
+    result = StorageChain().generate_qrcode(name)
+    if not result:
+        return schemas.Response(success=False, message=f"不支持 {name} 的二维码生成")
+    qrcode_data, errmsg = result
     if qrcode_data:
         return schemas.Response(success=True, data=qrcode_data, message=errmsg)
     return schemas.Response(success=False, message=errmsg)
@@ -36,11 +95,14 @@ def qrcode(name: str, _: schemas.TokenPayload = Depends(verify_token)) -> Any:
 @router.get(
     "/auth_url/{name}", summary="获取 OAuth2 授权 URL", response_model=schemas.Response
 )
-def auth_url(name: str, _: schemas.TokenPayload = Depends(verify_token)) -> Any:
+def auth_url(name: str, _: User = Depends(get_current_admin)) -> Any:
     """
     获取 OAuth2 授权 URL
     """
-    auth_data, errmsg = StorageChain().generate_auth_url(name)
+    result = StorageChain().generate_auth_url(name)
+    if not result:
+        return schemas.Response(success=False, message=f"不支持 {name} 的 OAuth2 授权")
+    auth_data, errmsg = result
     if auth_data:
         return schemas.Response(success=True, data=auth_data)
     return schemas.Response(success=False, message=errmsg)
@@ -51,15 +113,22 @@ def check(
     name: str,
     ck: Optional[str] = None,
     t: Optional[str] = None,
-    _: schemas.TokenPayload = Depends(verify_token),
+    _: User = Depends(get_current_admin),
 ) -> Any:
     """
     二维码登录确认
     """
+    storage_chain = StorageChain()
     if ck or t:
-        data, errmsg = StorageChain().check_login(name, ck=ck, t=t)
+        try:
+            result = storage_chain.check_login(name, ck=ck, t=t)
+        except TypeError:
+            result = storage_chain.check_login(name)
     else:
-        data, errmsg = StorageChain().check_login(name)
+        result = storage_chain.check_login(name)
+    if not result:
+        return schemas.Response(success=False, message=f"不支持 {name} 的登录确认")
+    data, errmsg = result
     if data:
         return schemas.Response(success=True, data=data)
     return schemas.Response(success=False, message=errmsg)
@@ -99,14 +168,15 @@ def list_files(
     :return: 所有目录和文件
     """
     file_list = StorageChain().list_files(fileitem)
-    if file_list:
-        if keyword:
-            _pat = re.compile(fnmatch.translate(keyword), re.IGNORECASE)
-            file_list = [f for f in file_list if _pat.match(f.name or "")]
-        if sort == "name":
-            file_list.sort(key=lambda x: StringUtils.natural_sort_key(x.name or ""))
-        else:
-            file_list.sort(key=lambda x: x.modify_time or -math.inf, reverse=True)
+    if not file_list:
+        return []
+    if keyword:
+        _pat = re.compile(fnmatch.translate(keyword), re.IGNORECASE)
+        file_list = [f for f in file_list if _pat.match(f.name or "")]
+    if sort == "name":
+        file_list.sort(key=lambda x: StringUtils.natural_sort_key(x.name or ""))
+    else:
+        file_list.sort(key=lambda x: x.modify_time or -math.inf, reverse=True)
     return file_list
 
 
@@ -139,6 +209,9 @@ def delete(
     :param fileitem: 文件项
     :param _: token
     """
+    err_msg = _validate_delete_path(fileitem.path)
+    if err_msg:
+        return schemas.Response(success=False, message=err_msg)
     result = StorageChain().delete_file(fileitem)
     if result:
         return schemas.Response(success=True)
@@ -155,10 +228,18 @@ def download(
     :param _: token
     """
     # 临时目录
+    is_temp = (fileitem.storage or StorageSchema.Local.value) != StorageSchema.Local.value
     tmp_file = StorageChain().download_file(fileitem)
-    if tmp_file:
-        return FileResponse(path=tmp_file)
-    return schemas.Response(success=False)
+    if not tmp_file or not tmp_file.exists() or not tmp_file.is_file():
+        if is_temp:
+            _cleanup_temp_file(tmp_file)
+        return schemas.Response(success=False, message="文件不存在或下载失败")
+    background = BackgroundTask(_cleanup_temp_file, tmp_file) if is_temp else None
+    return FileResponse(
+        path=tmp_file,
+        filename=fileitem.name or tmp_file.name,
+        background=background,
+    )
 
 
 @router.post("/image", summary="预览图片")
@@ -171,10 +252,30 @@ def image(
     :param _: token
     """
     # 临时目录
+    is_temp = (fileitem.storage or StorageSchema.Local.value) != StorageSchema.Local.value
     tmp_file = StorageChain().download_file(fileitem)
-    if not tmp_file:
-        raise HTTPException(status_code=500, detail="图片读取出错")
-    return Response(content=tmp_file.read_bytes(), media_type="image/jpeg")
+    if not tmp_file or not tmp_file.exists() or not tmp_file.is_file():
+        if is_temp:
+            _cleanup_temp_file(tmp_file)
+        raise HTTPException(status_code=404, detail="图片不存在或读取出错")
+    try:
+        file_size = tmp_file.stat().st_size
+    except OSError as err:
+        if is_temp:
+            _cleanup_temp_file(tmp_file)
+        raise HTTPException(status_code=500, detail="图片读取出错") from err
+    if file_size > _MAX_IMAGE_PREVIEW_BYTES:
+        if is_temp:
+            _cleanup_temp_file(tmp_file)
+        raise HTTPException(status_code=413, detail="图片文件过大，超过预览限制")
+    media_type, _ = mimetypes.guess_type(fileitem.name or tmp_file.name)
+    if not media_type or not media_type.startswith("image/"):
+        media_type = "image/jpeg"
+    return StreamingResponse(
+        _iter_file_chunks(tmp_file, cleanup=is_temp),
+        media_type=media_type,
+        headers={"Content-Length": str(file_size)},
+    )
 
 
 @router.post("/rename", summary="重命名文件或目录", response_model=schemas.Response)
@@ -199,51 +300,54 @@ def rename(
         transferchain = TransferChain()
         media_exts = settings.RMT_MEDIAEXT + settings.RMT_SUBEXT + settings.RMT_AUDIOEXT
         # 递归修改目录内文件（智能识别命名）
-        sub_files: List[schemas.FileItem] = StorageChain().list_files(fileitem)
+        sub_files: Optional[List[schemas.FileItem]] = StorageChain().list_files(fileitem)
         if sub_files:
             # 开始进度
             progress = ProgressHelper(ProgressKey.BatchRename)
             progress.start()
-            total = len(sub_files)
-            handled = 0
-            for sub_file in sub_files:
-                handled += 1
-                progress.update(
-                    value=handled / total * 100, text=f"正在处理 {sub_file.name} ..."
-                )
-                if sub_file.type == "dir":
-                    continue
-                if not sub_file.extension:
-                    continue
-                if f".{sub_file.extension.lower()}" not in media_exts:
-                    continue
-                sub_path = Path(f"{fileitem.path}{sub_file.name}")
-                context = MediaChain().recognize_by_path(
-                    sub_path,
-                    obtain_images=False,
-                )
-                if not context or not context.media_info:
-                    progress.end()
-                    return schemas.Response(
-                        success=False, message=f"{sub_path.name} 未识别到媒体信息"
+            try:
+                total = len(sub_files)
+                handled = 0
+                for sub_file in sub_files:
+                    handled += 1
+                    progress.update(
+                        value=handled / total * 100, text=f"正在处理 {sub_file.name} ..."
                     )
-                new_path = transferchain.recommend_name(
-                    meta=context.meta_info, mediainfo=context.media_info
-                )
-                if not new_path:
-                    progress.end()
-                    return schemas.Response(
-                        success=False, message=f"{sub_path.name} 未识别到新名称"
+                    if sub_file.type == "dir":
+                        continue
+                    if not sub_file.extension:
+                        continue
+                    if f".{sub_file.extension.lower()}" not in media_exts:
+                        continue
+                    sub_path = (
+                        Path(sub_file.path)
+                        if sub_file.path
+                        else Path(fileitem.path) / (sub_file.name or "")
                     )
-                ret: schemas.Response = rename(
-                    fileitem=sub_file, new_name=Path(new_path).name, recursive=False
-                )
-                if not ret.success:
-                    progress.end()
-                    return schemas.Response(
-                        success=False, message=f"{sub_path.name} 重命名失败！"
+                    context = MediaChain().recognize_by_path(
+                        sub_path,
+                        obtain_images=False,
                     )
-            progress.end()
+                    if not context or not context.media_info:
+                        return schemas.Response(
+                            success=False, message=f"{sub_path.name} 未识别到媒体信息"
+                        )
+                    new_path = transferchain.recommend_name(
+                        meta=context.meta_info, mediainfo=context.media_info
+                    )
+                    if not new_path:
+                        return schemas.Response(
+                            success=False, message=f"{sub_path.name} 未识别到新名称"
+                        )
+                    ret: schemas.Response = rename(
+                        fileitem=sub_file, new_name=Path(new_path).name, recursive=False
+                    )
+                    if not ret.success:
+                        return schemas.Response(
+                            success=False, message=f"{sub_path.name} 重命名失败！"
+                        )
+            finally:
+                progress.end()
     # 重命名自己
     result = StorageChain().rename_file(fileitem, new_name)
     if result:

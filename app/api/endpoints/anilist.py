@@ -125,7 +125,7 @@ async def anilist_recommendations(
 @router.get(
     "/person/{person_id}",
     summary="查询 AniList 人物详情",
-    response_model=schemas.MediaPerson,
+    response_model=Optional[schemas.MediaPerson],
 )
 async def anilist_person(
     person_id: int,

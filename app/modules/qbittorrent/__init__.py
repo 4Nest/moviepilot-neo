@@ -435,16 +435,53 @@ class QbittorrentModule(_ModuleBase, _DownloaderBase[Qbittorrent]):
             return None
 
         expected_hash = _extract_expected_torrent_hash(torrent_from_file, content)
+        # 若已知 expected_hash，先查重避免已有整季全选任务被误判为新任务而修改/删除原任务
+        if expected_hash:
+            existing_res = server.get_torrents(ids=expected_hash)
+            if isinstance(existing_res, tuple) and len(existing_res) == 2:
+                existing_torrents, existing_error = existing_res
+                if not existing_error and existing_torrents:
+                    matched_existing = None
+                    for torrent in existing_torrents:
+                        if not isinstance(torrent, dict):
+                            continue
+                        existing_hash = str(torrent.get("hash") or "").strip()
+                        if existing_hash.lower() == expected_hash:
+                            matched_existing = dict(torrent)
+                            break
+                    if matched_existing is not None:
+                        torrent_hash = str(matched_existing.get("hash") or expected_hash).strip()
+                        torrent_tags = [
+                            str(tag).strip()
+                            for tag in (matched_existing.get("tags") or "").split(",")
+                            if str(tag).strip()
+                        ]
+                        logger.warn(f"下载器中已存在该种子任务：{torrent_hash} - {matched_existing.get('name')}")
+                        return self._handle_existing_torrent(
+                            server=server,
+                            torrent_hash=torrent_hash,
+                            torrent_tags=torrent_tags,
+                            downloader=downloader,
+                            episodes=episodes,
+                            custom_words=custom_words,
+                            episode_selection=episode_selection,
+                        )
+
         # 仅当无法预知种子 Hash 时才生成随机临时标签，避免下载器残留无意义标签
         temp_tag = None if expected_hash else StringUtils.generate_random_str(10)
+        tags: List[str] = []
+        if temp_tag:
+            tags.append(temp_tag)
         if label:
-            tags = [t.strip() for t in label.split(',') if t.strip()]
-            if temp_tag:
-                tags.append(temp_tag)
-        elif settings.TORRENT_TAG:
-            tags = [temp_tag, settings.TORRENT_TAG] if temp_tag else [settings.TORRENT_TAG]
-        else:
-            tags = [temp_tag] if temp_tag else []
+            for item in label.split(","):
+                cleaned = item.strip()
+                if cleaned and cleaned not in tags:
+                    tags.append(cleaned)
+        if settings.TORRENT_TAG:
+            for item in str(settings.TORRENT_TAG).split(","):
+                cleaned = item.strip()
+                if cleaned and cleaned not in tags:
+                    tags.append(cleaned)
         # 如果要选择文件则先暂停
         is_paused = True if episodes else False
         # 添加任务
@@ -567,6 +604,12 @@ class QbittorrentModule(_ModuleBase, _DownloaderBase[Qbittorrent]):
             dlspeed = torrent_data.get('dlspeed') or 0
             total_size = torrent_data.get('total_size') or 0
             completed_size = torrent_data.get('completed') or 0
+            amount_left = torrent_data.get('amount_left')
+            remaining_size = (
+                max(amount_left, 0)
+                if amount_left is not None
+                else max(total_size - completed_size, 0)
+            )
             return DownloaderTorrent(
                 downloader=downloader_name,
                 title=torrent_data.get('name'),
@@ -591,7 +634,7 @@ class QbittorrentModule(_ModuleBase, _DownloaderBase[Qbittorrent]):
                 dlspeed=StringUtils.str_filesize(dlspeed),
                 upspeed=StringUtils.str_filesize(torrent_data.get('upspeed')),
                 left_time=StringUtils.str_secends(
-                    (total_size - completed_size) / dlspeed
+                    remaining_size / dlspeed
                 ) if dlspeed > 0 else '',
             )
 
@@ -611,8 +654,13 @@ class QbittorrentModule(_ModuleBase, _DownloaderBase[Qbittorrent]):
                 torrents = server.get_completed_torrents(tags=query_tags) or []
                 try:
                     for torrent_info in torrents:
-                        tags = torrent_info.get("tags") or []
-                        if "已整理" in tags:
+                        raw_tags = torrent_info.get("tags") or ""
+                        tag_list = (
+                            [t.strip() for t in raw_tags.split(",") if t.strip()]
+                            if isinstance(raw_tags, str)
+                            else [str(t).strip() for t in raw_tags if str(t).strip()]
+                        )
+                        if "已整理" in tag_list:
                             continue
                         ret_torrents.append(__build_torrent(name, torrent_info))
                 finally:
@@ -737,8 +785,7 @@ class QbittorrentModule(_ModuleBase, _DownloaderBase[Qbittorrent]):
         server: Qbittorrent = self.get_instance(downloader)
         if not server:
             return None
-        server.set_torrents_tag(ids=hashs, tags=tags)
-        return True
+        return bool(server.set_torrents_tag(ids=hashs, tags=tags))
 
     def update_torrent(
             self,

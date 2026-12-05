@@ -3,7 +3,8 @@ import re
 import traceback
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Union, Dict, Generator, Tuple, Any
+from typing import List, Optional, Union, Dict, Generator, Tuple, Any, Set
+from urllib.parse import quote
 
 from requests import Response
 
@@ -47,6 +48,74 @@ class ZSpace:
         self.serverid = None
         if not self.reconnect():
             logger.error(f"请检查极影视服务端地址 {host}")
+
+    _SAFE_ITEM_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+    @classmethod
+    def _sanitize_item_id(cls, item_id: Any) -> Optional[str]:
+        """校验单段极影视条目 ID，阻断路径穿越与查询参数注入。"""
+        if item_id is None:
+            return None
+        raw = str(item_id)
+        if not raw or raw in (".", ".."):
+            return None
+        if any(ch in raw for ch in ("/", "\\", "?", "#", "%", "\r", "\n", "\x00")):
+            return None
+        if not cls._SAFE_ITEM_ID_RE.fullmatch(raw):
+            return None
+        return quote(raw, safe="")
+
+    @staticmethod
+    def _parse_optional_int(value: Any) -> Optional[int]:
+        """安全解析非布尔整数，脏数据返回 None 避免抛异常丢弃整条媒体。"""
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            text = str(value).strip()
+            return int(text) if text else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _parse_last_played_date(value: Any) -> Optional[str]:
+        """安全解析极影视 ISO 时间（兼容整秒 Z、小数秒与时区后缀）。"""
+        if not value:
+            return None
+        raw = str(value).strip()
+        if not raw:
+            return None
+        try:
+            normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+            if "." in normalized:
+                head, tail = normalized.split(".", 1)
+                tz_match = re.search(r"([+-]\d{2}:?\d{2})$", tail)
+                frac = tail[: tz_match.start()] if tz_match else tail
+                tz_part = tz_match.group(1) if tz_match else ""
+                normalized = f"{head}.{frac[:6]}{tz_part}" if frac else f"{head}{tz_part}"
+            return datetime.fromisoformat(normalized).strftime("%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            core = re.split(r"[.Z+-]", raw, maxsplit=1)[0]
+            try:
+                return datetime.strptime(core, "%Y-%m-%dT%H:%M:%S").strftime("%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                return None
+
+    @staticmethod
+    def _is_path_in_folders(item_path: Any, folders: List[str]) -> bool:
+        """按完整路径段前缀校验媒体路径是否落在允许的媒体库目录下，防前缀碰撞。"""
+        if not item_path or not folders:
+            return True
+        norm_item = str(item_path).replace("\\", "/").rstrip("/") or "/"
+        for folder in folders:
+            if not folder:
+                continue
+            norm_folder = str(folder).replace("\\", "/").rstrip("/") or "/"
+            if norm_folder == "/":
+                if norm_item.startswith("/"):
+                    return True
+            elif norm_item == norm_folder or norm_item.startswith(norm_folder + "/"):
+                return True
+        return False
 
     @staticmethod
     def __get_client_authorization() -> str:
@@ -163,18 +232,25 @@ class ZSpace:
         try:
             res = self.__request_utils().get_res(url)
             if res:
-                library_items = res.json().get("Items")
+                library_items = (res.json() or {}).get("Items") or []
                 libraries = []
-                for library_item in library_items or []:
+                for library_item in library_items:
+                    if not isinstance(library_item, dict):
+                        continue
                     library_id = library_item.get('ItemId')
                     library_name = library_item.get('Name')
-                    path_infos = library_item.get('LibraryOptions', {}).get('PathInfos')
+                    library_options = library_item.get('LibraryOptions') or {}
+                    path_infos = (
+                        library_options.get('PathInfos') or []
+                        if isinstance(library_options, dict) else []
+                    )
                     library_paths = []
-                    for path in path_infos or []:
-                        if path.get('NetworkPath'):
-                            library_paths.append(path.get('NetworkPath'))
-                        else:
-                            library_paths.append(path.get('Path'))
+                    for path in path_infos:
+                        if not isinstance(path, dict):
+                            continue
+                        candidate_path = path.get('NetworkPath') or path.get('Path')
+                        if candidate_path:
+                            library_paths.append(candidate_path)
 
                     if library_name and library_paths:
                         libraries.append({
@@ -482,43 +558,122 @@ class ZSpace:
         """
         if not self._host or not self._apikey:
             return None
+        if not name:
+            return ""
         url = f"{self._host}emby/Items"
         params = {
             "IncludeItemTypes": "Series",
-            "Fields": "ProductionYear",
+            "Fields": "ProductionYear,ProviderIds,OriginalTitle",
             "StartIndex": 0,
             "Recursive": "true",
             "SearchTerm": name,
-            "Limit": 10,
+            "Limit": 50,
             "IncludeSearchTypes": "false"
         }
         try:
             res = self.__request_utils().get_res(url, params=params)
-            if res:
-                res_items = res.json().get("Items")
-                if res_items:
-                    for res_item in res_items:
-                        if res_item.get('Name') == name and (
-                                not year or str(res_item.get('ProductionYear')) == str(year)):
-                            return res_item.get('Id')
+            if not res or getattr(res, "status_code", 200) != 200:
+                return None
+            payload = res.json()
+            if not isinstance(payload, dict):
+                return None
+            res_items = payload.get("Items")
+            if not isinstance(res_items, list):
+                return None
+            for res_item in res_items:
+                if not isinstance(res_item, dict):
+                    continue
+                candidate_titles = [
+                    t for t in (res_item.get('Name'), res_item.get('OriginalTitle')) if t
+                ]
+                if name in candidate_titles and (
+                        not year or str(res_item.get('ProductionYear')) == str(year)):
+                    return res_item.get('Id')
+            return ""
         except Exception as e:
             logger.error(f"连接Items出错：{e}")
             return None
-        return ""
+
+    def __find_series_id_by_candidates(
+        self,
+        name: str,
+        year: Optional[str],
+        tmdb_id: Optional[int],
+        exclude_ids: Optional[Set[str]] = None,
+    ) -> Optional[str]:
+        """遍历全部同名剧集候选，按归一化 TMDB ID 与年份精准定位目标剧集 ID。"""
+        if not self._host or not self._apikey:
+            return None
+        if not name:
+            return ""
+        excluded = exclude_ids or set()
+        url = f"{self._host}emby/Items"
+        params = {
+            "IncludeItemTypes": "Series",
+            "Fields": "ProductionYear,ProviderIds,OriginalTitle",
+            "StartIndex": 0,
+            "Recursive": "true",
+            "SearchTerm": name,
+            "Limit": 50,
+            "IncludeSearchTypes": "false",
+        }
+        try:
+            res = self.__request_utils().get_res(url, params=params)
+            if not res or getattr(res, "status_code", 200) != 200:
+                return None
+            payload = res.json()
+            if not isinstance(payload, dict):
+                return None
+            res_items = payload.get("Items")
+            if not isinstance(res_items, list):
+                return None
+            fallback_id = ""
+            for res_item in res_items:
+                if not isinstance(res_item, dict):
+                    continue
+                candidate_id = res_item.get("Id")
+                if not candidate_id or str(candidate_id) in excluded:
+                    continue
+                candidate_titles = [
+                    t for t in (res_item.get("Name"), res_item.get("OriginalTitle")) if t
+                ]
+                if name not in candidate_titles:
+                    continue
+                if year and str(res_item.get("ProductionYear")) != str(year):
+                    continue
+                provider_ids = res_item.get("ProviderIds") or {}
+                item_tmdb = self._parse_optional_int(
+                    provider_ids.get("Tmdb") if isinstance(provider_ids, dict) else None
+                )
+                if tmdb_id:
+                    if item_tmdb is not None:
+                        if str(item_tmdb) == str(tmdb_id):
+                            return str(candidate_id)
+                        continue
+                    if not fallback_id:
+                        fallback_id = str(candidate_id)
+                else:
+                    return str(candidate_id)
+            return fallback_id
+        except Exception as e:
+            logger.error(f"连接Items出错：{e}")
+            return None
 
     def get_movies(self,
                    title: str,
                    year: Optional[str] = None,
                    tmdb_id: Optional[int] = None) -> Optional[List[schemas.MediaServerItem]]:
         """
-        根据标题和年份，检查电影是否在极影视中存在，存在则返回列表
+        根据标题和年份，检查电影是否在极影视中存在，存在则返回列表；查询失败返回 None。
         :param title: 标题
         :param year: 年份，可以为空，为空时不按年份过滤
         :param tmdb_id: TMDB ID
-        :return: 含title、year属性的字典列表
+        :return: 匹配的电影列表，未找到返回空列表，请求失败返回 None
         """
         if not self._host or not self._apikey:
             return None
+        if not title:
+            return []
         url = f"{self._host}emby/Items"
         params = {
             "IncludeItemTypes": "Movie",
@@ -526,29 +681,46 @@ class ZSpace:
             "StartIndex": 0,
             "Recursive": "true",
             "SearchTerm": title,
-            "Limit": 10,
+            "Limit": 50,
             "IncludeSearchTypes": "false"
         }
         try:
             res = self.__request_utils().get_res(url, params=params)
-            if res:
-                res_items = res.json().get("Items")
-                if res_items:
-                    ret_movies = []
-                    for item in res_items:
-                        if not item:
-                            continue
-                        mediaserver_item = self.__format_item_info(item)
-                        if mediaserver_item:
-                            if (not tmdb_id or mediaserver_item.tmdbid == tmdb_id) and \
-                                    mediaserver_item.title == title and \
-                                    (not year or str(mediaserver_item.year) == str(year)):
-                                ret_movies.append(mediaserver_item)
-                    return ret_movies
+            if not res or getattr(res, "status_code", 200) != 200:
+                return None
+            payload = res.json()
+            if not isinstance(payload, dict):
+                return None
+            res_items = payload.get("Items")
+            if not isinstance(res_items, list):
+                return None
+            ret_movies = []
+            for item in res_items:
+                if not isinstance(item, dict):
+                    continue
+                mediaserver_item = self.__format_item_info(item)
+                if not mediaserver_item:
+                    continue
+                candidate_titles = [
+                    t for t in (mediaserver_item.title, mediaserver_item.original_title) if t
+                ]
+                tmdb_matched = (
+                    not tmdb_id
+                    or (
+                        mediaserver_item.tmdbid is not None
+                        and str(mediaserver_item.tmdbid) == str(tmdb_id)
+                    )
+                )
+                if (
+                    tmdb_matched
+                    and title in candidate_titles
+                    and (not year or str(mediaserver_item.year) == str(year))
+                ):
+                    ret_movies.append(mediaserver_item)
+            return ret_movies
         except Exception as e:
             logger.error(f"连接Items出错：{e}")
             return None
-        return []
 
     def get_tv_episodes(self,
                         item_id: Optional[str] = None,
@@ -564,11 +736,12 @@ class ZSpace:
         :param year: 年份
         :param tmdb_id: TMDBID
         :param season: 季
-        :return: 每一季的已有集数
+        :return: 每一季的已有集数；未找到返回空字典，查询失败返回 None
         """
         if not self._host or not self._apikey:
             return None, None
         cached_item_id = item_id
+        tried_ids: Set[str] = set()
         if not item_id:
             item_id = self.__get_series_id_by_name(title, year)
             if item_id is None:
@@ -585,40 +758,61 @@ class ZSpace:
                 return None, {}
             item_info = self.get_iteminfo(item_id)
         if not item_info:
-            return None, {}
-        if item_info and tmdb_id and item_info.tmdbid:
-            if str(tmdb_id) != str(item_info.tmdbid):
+            return None, None
+        if tmdb_id and item_info.tmdbid and str(tmdb_id) != str(item_info.tmdbid):
+            if not title:
                 return None, {}
-        if season is None:
-            season = None
+            tried_ids.add(str(item_id))
+            alt_id = self.__find_series_id_by_candidates(
+                title, year, tmdb_id, exclude_ids=tried_ids
+            )
+            if alt_id is None:
+                return None, None
+            if not alt_id:
+                return None, {}
+            item_id = alt_id
+            item_info = self.get_iteminfo(item_id)
+            if not item_info:
+                return None, None
+            if item_info.tmdbid and str(tmdb_id) != str(item_info.tmdbid):
+                return None, {}
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not safe_item_id:
+            return None, {}
         try:
-            url = f"{self._host}emby/Shows/{item_id}/Episodes"
+            url = f"{self._host}emby/Shows/{safe_item_id}/Episodes"
             params = {
                 "Season": season,
                 "IsMissing": "false"
             }
             res_json = self.__request_utils().get_res(url, params=params)
-            if res_json:
-                tv_item = res_json.json()
-                res_items = tv_item.get("Items")
-                season_episodes = {}
-                for res_item in res_items or []:
-                    season_index = res_item.get("ParentIndexNumber")
-                    if season_index is None:
-                        continue
-                    if season is not None and season != season_index:
-                        continue
-                    episode_index = res_item.get("IndexNumber")
-                    if episode_index is None:
-                        continue
-                    if season_index not in season_episodes:
-                        season_episodes[season_index] = []
-                    season_episodes[season_index].append(episode_index)
-                return item_id, season_episodes
+            if not res_json or getattr(res_json, "status_code", 200) != 200:
+                return None, None
+            tv_item = res_json.json()
+            if not isinstance(tv_item, dict):
+                return None, None
+            res_items = tv_item.get("Items")
+            if not isinstance(res_items, list):
+                return None, None
+            season_episodes = {}
+            for res_item in res_items:
+                if not isinstance(res_item, dict):
+                    continue
+                season_index = res_item.get("ParentIndexNumber")
+                if season_index is None:
+                    continue
+                if season is not None and season != season_index:
+                    continue
+                episode_index = res_item.get("IndexNumber")
+                if episode_index is None:
+                    continue
+                if season_index not in season_episodes:
+                    season_episodes[season_index] = []
+                season_episodes[season_index].append(episode_index)
+            return item_id, season_episodes
         except Exception as e:
             logger.error(f"连接Shows/Id/Episodes出错：{e}")
             return None, None
-        return None, {}
 
     def get_remote_image_by_id(self, item_id: str, image_type: str) -> Optional[str]:
         """
@@ -627,9 +821,10 @@ class ZSpace:
         :param image_type: 图片类型，poster或者backdrop等
         :return: 图片对应在TMDB中的URL
         """
-        if not self._host or not self._apikey:
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not safe_item_id or not self._host or not self._apikey:
             return None
-        url = f"{self._host}emby/Items/{item_id}/RemoteImages"
+        url = f"{self._host}emby/Items/{safe_item_id}/RemoteImages"
         try:
             res = self.__request_utils(timeout=10).get_res(url)
             if res:
@@ -651,11 +846,14 @@ class ZSpace:
         :param image_type: 图片类型，如Backdrop、Primary
         :return: 图片对应在外网播放器中的URL
         """
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not safe_item_id:
+            return None
         if not self._playhost:
             logger.error("极影视外网播放地址未能获取或为空")
             return None
 
-        url = f"{self._playhost}emby/Items/{item_id}/Images/{image_type}"
+        url = f"{self._playhost}emby/Items/{safe_item_id}/Images/{quote(str(image_type), safe='')}"
         try:
             res = self.__request_utils().get_res(url)
             if res and res.status_code != 404:
@@ -677,9 +875,10 @@ class ZSpace:
         因此该方法目前必然失败。保留实现以便兼容层补齐后自动复用，并把端点
         缺失的常态情况降级为 debug，避免污染主日志。
         """
-        if not self._host or not self._apikey:
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not safe_item_id or not self._host or not self._apikey:
             return False
-        url = f"{self._host}emby/Items/{item_id}/Refresh"
+        url = f"{self._host}emby/Items/{safe_item_id}/Refresh"
         params = {
             "Recursive": "true"
         }
@@ -741,53 +940,73 @@ class ZSpace:
         """
         if not item.title or not item.year or not item.type:
             return None
-        if item.type != MediaType.MOVIE.value:
-            item_id = self.__get_series_id_by_name(item.title, item.year)
+        is_movie = item.type in (MediaType.MOVIE, MediaType.MOVIE.value)
+        if not is_movie:
+            item_id = self.__get_series_id_by_name(item.title, str(item.year))
             if item_id:
                 return item_id
         else:
-            if self.get_movies(item.title, item.year):
-                return None
-        item_path = Path(item.target_path)
-        for folder in self.folders:
-            for subfolder in folder.get("SubFolders") or []:
-                try:
-                    subfolder_path = Path(subfolder.get("Path"))
-                    if item_path.is_relative_to(subfolder_path):
+            movies = self.get_movies(item.title, str(item.year))
+            if movies and movies[0].item_id:
+                # 电影洗版/重入库，刷新对应电影条目
+                return str(movies[0].item_id)
+        folders = self.folders or []
+        if item.target_path:
+            item_path = Path(item.target_path)
+            for folder in folders:
+                if not isinstance(folder, dict):
+                    continue
+                for subfolder in folder.get("SubFolders") or []:
+                    if not isinstance(subfolder, dict) or not subfolder.get("Path"):
+                        continue
+                    try:
+                        subfolder_path = Path(subfolder.get("Path"))
+                        if item_path.is_relative_to(subfolder_path):
+                            return folder.get("Id")
+                    except Exception as err:
+                        logger.debug(f"匹配子目录出错：{err} - {traceback.format_exc()}")
+        category = str(item.category).strip() if item.category else ""
+        if category:
+            for folder in folders:
+                if not isinstance(folder, dict):
+                    continue
+                for subfolder in folder.get("SubFolders") or []:
+                    if not isinstance(subfolder, dict):
+                        continue
+                    sub_path = subfolder.get("Path")
+                    if not sub_path:
+                        continue
+                    segments = [seg for seg in re.split(r"[/\\]+", str(sub_path)) if seg]
+                    if category in segments:
                         return folder.get("Id")
-                except Exception as err:
-                    logger.debug(f"匹配子目录出错：{err} - {traceback.format_exc()}")
-        for folder in self.folders:
-            for subfolder in folder.get("SubFolders") or []:
-                if subfolder.get("Path") and re.search(r"[/\\]%s" % item.category,
-                                                       subfolder.get("Path")):
-                    return folder.get("Id")
         return "/"
 
-    @staticmethod
-    def __format_item_info(item) -> Optional[schemas.MediaServerItem]:
+    @classmethod
+    def __format_item_info(cls, item) -> Optional[schemas.MediaServerItem]:
         """
         格式化item
         """
+        if not isinstance(item, dict):
+            return None
         try:
-            user_data = item.get("UserData", {})
-            if not user_data:
+            user_data = item.get("UserData")
+            if not isinstance(user_data, dict) or not user_data:
                 user_state = None
             else:
-                resume = item.get("UserData", {}).get("PlaybackPositionTicks") and item.get("UserData", {}).get(
-                    "PlaybackPositionTicks") > 0
-                last_played_date = item.get("UserData", {}).get("LastPlayedDate")
-                if last_played_date is not None and "." in last_played_date:
-                    last_played_date = last_played_date.split(".")[0]
-                user_state = schemas.MediaServerItemUserState(
-                    played=item.get("UserData", {}).get("Played"),
-                    resume=resume,
-                    last_played_date=datetime.strptime(last_played_date, "%Y-%m-%dT%H:%M:%S").strftime(
-                        "%Y-%m-%d %H:%M:%S") if last_played_date else None,
-                    play_count=item.get("UserData", {}).get("PlayCount"),
-                    percentage=item.get("UserData", {}).get("PlayedPercentage"),
+                playback_ticks = user_data.get("PlaybackPositionTicks")
+                resume = bool(
+                    isinstance(playback_ticks, (int, float))
+                    and not isinstance(playback_ticks, bool)
+                    and playback_ticks > 0
                 )
-            tmdbid = item.get("ProviderIds", {}).get("Tmdb")
+                user_state = schemas.MediaServerItemUserState(
+                    played=user_data.get("Played"),
+                    resume=resume,
+                    last_played_date=cls._parse_last_played_date(user_data.get("LastPlayedDate")),
+                    play_count=user_data.get("PlayCount"),
+                    percentage=user_data.get("PlayedPercentage"),
+                )
+            provider_ids = item.get("ProviderIds") if isinstance(item.get("ProviderIds"), dict) else {}
             return schemas.MediaServerItem(
                 server="zspace",
                 library=item.get("ParentId"),
@@ -796,12 +1015,11 @@ class ZSpace:
                 title=item.get("Name"),
                 original_title=item.get("OriginalTitle"),
                 year=item.get("ProductionYear"),
-                tmdbid=int(tmdbid) if tmdbid else None,
-                imdbid=item.get("ProviderIds", {}).get("Imdb"),
-                tvdbid=item.get("ProviderIds", {}).get("Tvdb"),
+                tmdbid=cls._parse_optional_int(provider_ids.get("Tmdb")),
+                imdbid=provider_ids.get("Imdb"),
+                tvdbid=provider_ids.get("Tvdb"),
                 path=item.get("Path"),
                 user_state=user_state
-
             )
         except Exception as e:
             logger.error(e)
@@ -811,11 +1029,12 @@ class ZSpace:
         """
         获取单个项目详情
         """
-        if not itemid:
+        safe_item_id = self._sanitize_item_id(itemid)
+        if not safe_item_id:
             return None
         if not self._host or not self._apikey or not self.user:
             return None
-        url = f"{self._host}emby/Users/{self.user}/Items/{itemid}"
+        url = f"{self._host}emby/Users/{self.user}/Items/{safe_item_id}"
         try:
             res = self.__request_utils().get_res(url)
             if res and res.status_code == 200:
@@ -862,8 +1081,10 @@ class ZSpace:
 
         :return: 返回一个生成器对象，用于逐步获取媒体服务器中的项目
         """
-        if not parent or not self._host or not self._apikey or not self.user:
-            return None
+        if not parent:
+            raise ValueError("极影视媒体库 ID 不能为空")
+        if not self._host or not self._apikey or not self.user:
+            raise ConnectionError("极影视服务器未连接或未认证")
         url = f"{self._host}emby/Users/{self.user}/Items"
         fetch_all = limit is None or limit == -1
         page_size = DEFAULT_ITEMS_PAGE_SIZE if fetch_all else limit
@@ -879,12 +1100,25 @@ class ZSpace:
             }
             try:
                 res = self.__request_utils().get_res(url, params=params)
-                if not res or res.status_code != 200:
-                    return None
-                result = res.json() or {}
+                if not res or getattr(res, "status_code", 200) != 200:
+                    status_code = getattr(res, "status_code", None) if res is not None else "无响应"
+                    if res is not None and callable(getattr(res, "close", None)):
+                        res.close()
+                    raise ConnectionError(
+                        f"分页读取极影视媒体库 {parent} 失败，状态码：{status_code}"
+                    )
+                try:
+                    result = res.json()
+                finally:
+                    if callable(getattr(res, "close", None)):
+                        res.close()
+                if not isinstance(result, dict):
+                    raise ValueError(f"分页读取极影视媒体库 {parent} 响应格式无效")
                 items = result.get("Items") or []
+                if not isinstance(items, list):
+                    raise ValueError(f"分页读取极影视媒体库 {parent} 条目列表格式无效")
                 for item in items:
-                    if not item:
+                    if not isinstance(item, dict):
                         continue
                     if item.get("Type") == "BoxSet" and item.get("Id"):
                         for sub_item in self.get_items(parent=item.get("Id")):
@@ -895,7 +1129,7 @@ class ZSpace:
                         continue
                     provider_ids = item.get("ProviderIds") or {}
                     needs_detail = (
-                        not provider_ids.get("Tmdb")
+                        not (isinstance(provider_ids, dict) and provider_ids.get("Tmdb"))
                         or not item.get("ProductionYear")
                         or not item.get("Path")
                     )
@@ -907,7 +1141,7 @@ class ZSpace:
                     yield self.__format_item_info(item)
             except Exception as e:
                 logger.error(f"连接Users/Items出错：{e}")
-                return None
+                raise
 
             if not fetch_all:
                 break
@@ -928,72 +1162,100 @@ class ZSpace:
         if not form and not args:
             return None
         try:
-            if form and form.get("data"):
+            if form and hasattr(form, "get") and form.get("data"):
                 result = form.get("data")
             else:
                 result = json.dumps(dict(args))
-            message = json.loads(result)
+            message = json.loads(result) if isinstance(result, (str, bytes, bytearray)) else result
         except Exception as e:
             logger.debug(f"解析极影视 webhook报文出错：{e}")
             return None
+        if not isinstance(message, dict):
+            return None
         event_type = message.get('Event')
-        if not event_type:
+        if not event_type or not isinstance(event_type, str):
             return None
         logger.debug(f"接收到极影视 webhook：{message}")
         event_item = schemas.WebhookEventInfo(event=event_type, channel="zspace")
-        if message.get('Item'):
-            event_item.media_type = message.get('Item', {}).get('Type')
-            if message.get('Item', {}).get('Type') == 'Episode' \
-                    or message.get('Item', {}).get('Type') == 'Series' \
-                    or message.get('Item', {}).get('Type') == 'Season':
+        item_data = message.get('Item')
+        if isinstance(item_data, dict) and item_data:
+            item_type_raw = item_data.get('Type')
+            event_item.media_type = item_type_raw
+            if item_type_raw in ('Episode', 'Series', 'Season'):
                 event_item.item_type = "TV"
-                if message.get('Item', {}).get('SeriesName') \
-                        and message.get('Item', {}).get('ParentIndexNumber') \
-                        and message.get('Item', {}).get('IndexNumber'):
+                if item_data.get('SeriesName') \
+                        and item_data.get('ParentIndexNumber') is not None \
+                        and item_data.get('IndexNumber') is not None:
                     event_item.item_name = "%s %s%s %s" % (
-                        message.get('Item', {}).get('SeriesName'),
-                        "S" + str(message.get('Item', {}).get('ParentIndexNumber')),
-                        "E" + str(message.get('Item', {}).get('IndexNumber')),
-                        message.get('Item', {}).get('Name'))
-                elif message.get('Item', {}).get('SeriesName'):
+                        item_data.get('SeriesName'),
+                        "S" + str(item_data.get('ParentIndexNumber')),
+                        "E" + str(item_data.get('IndexNumber')),
+                        item_data.get('Name'))
+                elif item_data.get('SeriesName'):
                     event_item.item_name = "%s %s" % (
-                        message.get('Item', {}).get('SeriesName'),
-                        message.get('Item', {}).get('Name'))
+                        item_data.get('SeriesName'),
+                        item_data.get('Name'))
                 else:
-                    event_item.item_name = message.get('Item', {}).get('Name')
-                event_item.item_id = message.get('Item', {}).get('SeriesId')
-                event_item.season_id = message.get('Item', {}).get('ParentIndexNumber')
-                event_item.episode_id = message.get('Item', {}).get('IndexNumber')
-            elif message.get('Item', {}).get('Type') == 'Audio':
+                    event_item.item_name = item_data.get('Name')
+                event_item.item_id = item_data.get('SeriesId')
+                event_item.season_id = (
+                    str(item_data.get('ParentIndexNumber'))
+                    if item_data.get('ParentIndexNumber') is not None else None
+                )
+                event_item.episode_id = (
+                    str(item_data.get('IndexNumber'))
+                    if item_data.get('IndexNumber') is not None else None
+                )
+            elif item_type_raw == 'Audio':
                 event_item.item_type = "AUD"
-                album = message.get('Item', {}).get('Album')
-                file_name = message.get('Item', {}).get('FileName')
+                album = item_data.get('Album')
+                file_name = item_data.get('FileName')
                 event_item.item_name = album
                 event_item.overview = file_name
-                event_item.item_id = message.get('Item', {}).get('AlbumId')
+                event_item.item_id = item_data.get('AlbumId')
             else:
                 event_item.item_type = "MOV"
                 event_item.item_name = "%s %s" % (
-                    message.get('Item', {}).get('Name'), "(" + str(message.get('Item', {}).get('ProductionYear')) + ")")
-                event_item.item_id = message.get('Item', {}).get('Id')
+                    item_data.get('Name'), "(" + str(item_data.get('ProductionYear')) + ")")
+                event_item.item_id = item_data.get('Id')
 
-            event_item.item_path = message.get('Item', {}).get('Path')
-            event_item.tmdb_id = message.get('Item', {}).get('ProviderIds', {}).get('Tmdb')
-            if message.get('Item', {}).get('Overview') and len(message.get('Item', {}).get('Overview')) > 100:
-                event_item.overview = str(message.get('Item', {}).get('Overview'))[:100] + "..."
-            else:
-                event_item.overview = message.get('Item', {}).get('Overview')
-            event_item.percentage = message.get('TranscodingInfo', {}).get('CompletionPercentage')
+            event_item.item_path = item_data.get('Path')
+            provider_ids = item_data.get('ProviderIds') if isinstance(item_data.get('ProviderIds'), dict) else {}
+            event_item.tmdb_id = provider_ids.get('Tmdb')
+            raw_overview = item_data.get('Overview')
+            if raw_overview is not None:
+                overview_text = str(raw_overview)
+                event_item.overview = overview_text[:100] + "..." if len(overview_text) > 100 else overview_text
+            elif item_type_raw != 'Audio':
+                event_item.overview = None
+            transcoding_info = (
+                message.get('TranscodingInfo')
+                if isinstance(message.get('TranscodingInfo'), dict) else {}
+            )
+            playback_info = (
+                message.get('PlaybackInfo')
+                if isinstance(message.get('PlaybackInfo'), dict) else {}
+            )
+            event_item.percentage = transcoding_info.get('CompletionPercentage')
             if not event_item.percentage:
-                if message.get('PlaybackInfo', {}).get('PositionTicks') and message.get('Item', {}).get('RunTimeTicks'):
-                    event_item.percentage = message.get('PlaybackInfo', {}).get('PositionTicks') / \
-                                            message.get('Item', {}).get('RunTimeTicks') * 100
-        if message.get('Session'):
-            event_item.ip = message.get('Session').get('RemoteEndPoint')
-            event_item.device_name = message.get('Session').get('DeviceName')
-            event_item.client = message.get('Session').get('Client')
-        if message.get("User"):
-            event_item.user_name = message.get("User").get('Name')
+                position_ticks = playback_info.get('PositionTicks')
+                runtime_ticks = item_data.get('RunTimeTicks')
+                if (
+                    isinstance(position_ticks, (int, float))
+                    and not isinstance(position_ticks, bool)
+                    and isinstance(runtime_ticks, (int, float))
+                    and not isinstance(runtime_ticks, bool)
+                    and runtime_ticks > 0
+                ):
+                    event_item.percentage = position_ticks / runtime_ticks * 100
+        session_data = message.get('Session')
+        if isinstance(session_data, dict):
+            event_item.ip = session_data.get('RemoteEndPoint')
+            event_item.device_name = session_data.get('DeviceName')
+            event_item.client = session_data.get('Client')
+        user_data = message.get("User")
+        if isinstance(user_data, dict):
+            event_item.user_name = user_data.get('Name')
         if message.get("item_isvirtual"):
             event_item.item_isvirtual = message.get("item_isvirtual")
             event_item.item_type = message.get("item_type")
@@ -1052,35 +1314,41 @@ class ZSpace:
         拼装媒体播放链接
         :param item_id: 媒体的ID
         """
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not safe_item_id:
+            return ""
+        server_query = f"&serverId={quote(str(self.serverid), safe='')}" if self.serverid else ""
         return f"{self._playhost or self._host}web/index.html#!" \
-               f"/item?id={item_id}&context=home&serverId={self.serverid}"
+               f"/item?id={safe_item_id}&context=home{server_query}"
 
     def get_backdrop_url(self, item_id: str, image_tag: str, remote: Optional[bool] = False) -> str:
         """
-        获取极影视的Backdrop图片地址
+        获取极影视的Backdrop图片地址（不携带访问令牌）。
         :param item_id: 在极影视中的ID
         :param image_tag: 图片的tag
         :param remote: 是否远程使用，TG微信等客户端调用应为True
         """
         if not self._host or not self._apikey:
             return ""
-        if not image_tag or not item_id:
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not image_tag or not safe_item_id:
             return ""
         if remote:
             host_url = self._playhost or self._host
         else:
             host_url = self._host
-        return f"{host_url}emby/Items/{item_id}/" \
-               f"Images/Backdrop?tag={image_tag}&api_key={self._apikey}"
+        return f"{host_url}emby/Items/{safe_item_id}/" \
+               f"Images/Backdrop?tag={quote(str(image_tag), safe='')}"
 
     def __get_local_image_by_id(self, item_id: str) -> str:
         """
-        根据ItemId从媒体服务器查询本地图片地址
+        根据ItemId从媒体服务器查询本地图片地址（不携带访问令牌）。
         :param item_id: 在极影视中的ID
         """
-        if not self._host or not self._apikey:
+        safe_item_id = self._sanitize_item_id(item_id)
+        if not self._host or not self._apikey or not safe_item_id:
             return ""
-        return f"{self._host}emby/Items/{item_id}/Images/Primary?api_key={self._apikey}"
+        return f"{self._host}emby/Items/{safe_item_id}/Images/Primary"
 
     def get_resume(self, num: Optional[int] = 12, username: Optional[str] = None) -> Optional[
         List[schemas.MediaServerPlayItem]]:
@@ -1107,14 +1375,17 @@ class ZSpace:
                 result = res.json().get("Items") or []
                 ret_resume = []
                 library_folders = self.get_user_library_folders()
+                if num is not None and num <= 0:
+                    return []
                 for item in result:
-                    if len(ret_resume) == num:
+                    if num is not None and len(ret_resume) == num:
                         break
                     if item.get("Type") not in ["Movie", "Episode"]:
                         continue
                     item_path = item.get("Path")
-                    if item_path and library_folders and not any(
-                            str(item_path).startswith(folder) for folder in library_folders):
+                    if item_path and library_folders and not self._is_path_in_folders(
+                        item_path, library_folders
+                    ):
                         continue
                     item_type = MediaType.MOVIE.value if item.get("Type") == "Movie" else MediaType.TV.value
                     link = self.get_play_url(item.get("Id"))
@@ -1190,14 +1461,17 @@ class ZSpace:
                     result = payload or []
                 ret_latest = []
                 library_folders = self.get_user_library_folders()
+                if num is not None and num <= 0:
+                    return []
                 for item in result:
-                    if len(ret_latest) == num:
+                    if num is not None and len(ret_latest) == num:
                         break
                     if item.get("Type") not in ["Movie", "Series"]:
                         continue
                     item_path = item.get("Path")
-                    if item_path and library_folders and not any(
-                            str(item_path).startswith(folder) for folder in library_folders):
+                    if item_path and library_folders and not self._is_path_in_folders(
+                        item_path, library_folders
+                    ):
                         continue
                     item_type = MediaType.MOVIE.value if item.get("Type") == "Movie" else MediaType.TV.value
                     link = self.get_play_url(item.get("Id"))
@@ -1227,9 +1501,13 @@ class ZSpace:
             return []
         library_folders = []
         for library in self.get_virtual_folders() or []:
-            if self._sync_libraries and library.get("Id") not in self._sync_libraries:
+            if (
+                self._sync_libraries
+                and "all" not in self._sync_libraries
+                and str(library.get("Id")) not in {str(x) for x in self._sync_libraries}
+            ):
                 continue
-            library_folders += [folder for folder in library.get("Path")]
+            library_folders += [folder for folder in (library.get("Path") or []) if folder]
         return library_folders
 
     def __login(self, username: Optional[str], password: Optional[str]) -> Tuple[Optional[str], Optional[str]]:

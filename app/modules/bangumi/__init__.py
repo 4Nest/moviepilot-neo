@@ -1,3 +1,4 @@
+from difflib import SequenceMatcher
 from typing import List, Optional, Tuple, Union
 
 from app import schemas
@@ -10,6 +11,7 @@ from app.modules import _ModuleBase
 from app.modules.bangumi.bangumi import BangumiApi
 from app.schemas.types import MediaRecognizeType, MediaType, ModuleType
 from app.utils.http import RequestUtils
+from app.utils.string import StringUtils
 
 
 class BangumiModule(_ModuleBase):
@@ -48,9 +50,14 @@ class BangumiModule(_ModuleBase):
 
     def test(self) -> Tuple[bool, str]:
         """
-        测试模块连接性
+        测试模块连接性（使用当前配置的 API 基址，兼容代理域名）
         """
-        ret = RequestUtils(proxies=settings.PROXY).get_res("https://api.bgm.tv/")
+        base_url = (
+            self.bangumiapi.base_url
+            if self.bangumiapi
+            else BangumiApi().base_url
+        )
+        ret = RequestUtils(proxies=settings.PROXY).get_res(base_url)
         if ret and ret.status_code == 200:
             return True, ""
         elif ret:
@@ -161,10 +168,66 @@ class BangumiModule(_ModuleBase):
 
         return None
 
+    _TITLE_SIMILARITY_THRESHOLD = 0.6
+
     @staticmethod
-    def _matches_meta(meta: MetaBase, info: dict) -> bool:
+    def _extract_candidate_titles(info: dict) -> List[str]:
+        """提取 Bangumi 候选项主名、中文名与 infobox 别名列表。"""
+        titles: List[str] = []
+        for key in ("name", "name_cn"):
+            val = info.get(key)
+            if isinstance(val, str) and val.strip():
+                titles.append(val.strip())
+        for entry in info.get("infobox") or []:
+            if not isinstance(entry, dict) or entry.get("key") != "别名":
+                continue
+            raw_val = entry.get("value")
+            if isinstance(raw_val, str) and raw_val.strip():
+                titles.append(raw_val.strip())
+            elif isinstance(raw_val, list):
+                for alias in raw_val:
+                    if isinstance(alias, dict) and isinstance(alias.get("v"), str) and alias["v"].strip():
+                        titles.append(alias["v"].strip())
+                    elif isinstance(alias, str) and alias.strip():
+                        titles.append(alias.strip())
+        return titles
+
+    @classmethod
+    def _title_similarity(cls, meta: MetaBase, info: dict) -> float:
+        """计算查询元数据与 Bangumi 候选项之间的最高标题相似度。"""
+        queries = list(
+            dict.fromkeys(
+                q.strip()
+                for q in (meta.name, meta.cn_name, meta.en_name)
+                if isinstance(q, str) and q.strip()
+            )
+        )
+        candidates = cls._extract_candidate_titles(info)
+        if not queries or not candidates:
+            return 0.0
+        best = 0.0
+        for query in queries:
+            q_norm = StringUtils.clear(query).casefold()
+            if not q_norm:
+                continue
+            for cand in candidates:
+                c_norm = StringUtils.clear(cand).casefold()
+                if not c_norm:
+                    continue
+                if q_norm == c_norm:
+                    return 1.0
+                if len(q_norm) >= 2 and len(c_norm) >= 2 and (q_norm in c_norm or c_norm in q_norm):
+                    score = max(0.85, SequenceMatcher(None, q_norm, c_norm).ratio())
+                else:
+                    score = SequenceMatcher(None, q_norm, c_norm).ratio()
+                if score > best:
+                    best = score
+        return best
+
+    @classmethod
+    def _matches_meta(cls, meta: MetaBase, info: dict) -> bool:
         """
-        判断Bangumi候选项是否符合标题解析出的类型与年份。
+        判断Bangumi候选项是否符合标题解析出的类型、年份与标题相似度门限。
 
         :param meta: 标题解析元数据
         :param info: Bangumi候选项详情
@@ -176,7 +239,9 @@ class BangumiModule(_ModuleBase):
         ):
             return False
         release_date = info.get("date") or info.get("air_date") or ""
-        return not meta.year or not release_date or release_date[:4] == str(meta.year)
+        if meta.year and release_date and release_date[:4] != str(meta.year):
+            return False
+        return cls._title_similarity(meta, info) >= cls._TITLE_SIMILARITY_THRESHOLD
 
     def _match_by_meta(self, meta: MetaBase) -> Optional[dict]:
         """
@@ -185,11 +250,18 @@ class BangumiModule(_ModuleBase):
         :param meta: 标题解析元数据
         :return: Bangumi媒体详情
         """
+        best_info: Optional[dict] = None
+        best_score = 0.0
         for item in (self.bangumiapi.search(meta.name) or [])[:10]:
             info = self.bangumiapi.detail(item.get("id")) if item.get("id") else None
             if info and self._matches_meta(meta, info):
-                return info
-        return None
+                score = self._title_similarity(meta, info)
+                if score >= 1.0:
+                    return info
+                if score > best_score:
+                    best_score = score
+                    best_info = info
+        return best_info
 
     async def _async_match_by_meta(self, meta: MetaBase) -> Optional[dict]:
         """
@@ -198,11 +270,18 @@ class BangumiModule(_ModuleBase):
         :param meta: 标题解析元数据
         :return: Bangumi媒体详情
         """
+        best_info: Optional[dict] = None
+        best_score = 0.0
         for item in (await self.bangumiapi.async_search(meta.name) or [])[:10]:
             info = await self.bangumiapi.async_detail(item.get("id")) if item.get("id") else None
             if info and self._matches_meta(meta, info):
-                return info
-        return None
+                score = self._title_similarity(meta, info)
+                if score >= 1.0:
+                    return info
+                if score > best_score:
+                    best_score = score
+                    best_info = info
+        return best_info
 
     def search_medias(
         self, meta: MetaBase, source: Optional[str] = None

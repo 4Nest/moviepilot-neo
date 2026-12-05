@@ -26,8 +26,9 @@ class TorrentLeech:
 
     def __init__(self, indexer: dict):
         self._indexer = indexer
-        if indexer.get('proxy'):
-            self._proxy = settings.PROXY
+        if indexer:
+            if indexer.get('proxy'):
+                self._proxy = settings.PROXY
             self._timeout = indexer.get('timeout') or 15
 
     def __parse_result(self, results: List[dict]) -> List[dict]:
@@ -62,8 +63,8 @@ class TorrentLeech:
         搜索种子
         """
         if StringUtils.is_chinese(keyword):
-            # 不支持中文
-            return True, []
+            # 不支持中文搜索，返回无结果而非站点故障，避免误触发站点熔断
+            return False, []
 
         if keyword:
             url = self._searchurl % (self._indexer.get('domain'), quote(keyword))
@@ -94,8 +95,8 @@ class TorrentLeech:
         异步搜索种子
         """
         if StringUtils.is_chinese(keyword):
-            # 不支持中文
-            return True, []
+            # 不支持中文搜索，返回无结果而非站点故障，避免误触发站点熔断
+            return False, []
 
         if keyword:
             url = self._searchurl % (self._indexer.get('domain'), quote(keyword))

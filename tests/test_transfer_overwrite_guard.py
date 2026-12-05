@@ -4,9 +4,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from app.modules.filemanager.storages import StorageBase
 from app.modules.filemanager.storages.alipan import AliPan
 from app.modules.filemanager.storages.local import LocalStorage
-from app.modules.filemanager.storages.rclone import Rclone
 from app.modules.filemanager.storages.u115 import U115Pan
 from app.schemas.exception import StorageQueryError
 
@@ -231,9 +231,58 @@ def test_alipan_strict_returns_item(monkeypatch):
 
 def test_storage_base_strict_defaults_to_get_item():
     """
-    未覆写的存储沿用 get_item 判定，行为不变。
+    未覆写 get_item_strict 的存储沿用 get_item 判定，行为不变。
     """
-    storage = object.__new__(Rclone)
+    class _DummyStorage(StorageBase):
+        def init_storage(self):
+            pass
+
+        def list(self, fileitem):
+            return []
+
+        def create_folder(self, fileitem, name):
+            return None
+
+        def get_folder(self, path):
+            return None
+
+        def get_item(self, path):
+            return None
+
+        def detail(self, fileitem):
+            return None
+
+        def delete(self, fileitem):
+            return False
+
+        def rename(self, fileitem, name):
+            return False
+
+        def download(self, fileitem, path=None):
+            return None
+
+        def upload(self, fileitem, path, new_name=None):
+            return None
+
+        def copy(self, fileitem, path, new_name=None):
+            return False
+
+        def move(self, fileitem, path, new_name=None):
+            return False
+
+        def link(self, fileitem, target_file):
+            return False
+
+        def softlink(self, fileitem, target_file):
+            return False
+
+        def check(self):
+            return True
+
+        def usage(self):
+            return None
+
+    storage = object.__new__(_DummyStorage)
     storage.get_item = MagicMock(return_value=None)
 
     assert storage.get_item_strict(Path("/movie.mkv")) is None

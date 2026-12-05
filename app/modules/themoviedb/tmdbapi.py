@@ -44,6 +44,18 @@ class TmdbApi:
                 ret_infos.append(multi)
         return ret_infos
 
+    @staticmethod
+    def _matches_search_title(query: str, *candidates: Optional[str]) -> bool:
+        """大小写不敏感比对搜索词与标题/原标题，兼容缺失或空标题。"""
+        target = (query or "").strip().casefold()
+        if not target:
+            return False
+        return any(
+            isinstance(cand, str) and target in cand.casefold()
+            for cand in candidates
+            if cand
+        )
+
     def search_movies(self, title: str, year: str) -> List[dict]:
         """
         查询模糊匹配的所有电影TMDB信息
@@ -56,7 +68,9 @@ class TmdbApi:
         else:
             movies = self.search.movies(term=title) or []
         for movie in movies:
-            if title in movie.get("title"):
+            if self._matches_search_title(
+                title, movie.get("title"), movie.get("original_title")
+            ):
                 movie['media_type'] = MediaType.MOVIE
                 ret_infos.append(movie)
         return ret_infos
@@ -73,7 +87,9 @@ class TmdbApi:
         else:
             tvs = self.search.tv_shows(term=title) or []
         for tv in tvs:
-            if title in tv.get("name"):
+            if self._matches_search_title(
+                title, tv.get("name"), tv.get("original_name")
+            ):
                 tv['media_type'] = MediaType.TV
                 ret_infos.append(tv)
         return ret_infos
@@ -481,7 +497,7 @@ class TmdbApi:
                         if not episodes:
                             continue
                         first_date = episodes[0].get("air_date")
-                        if re.match(r"^\d{4}-\d{2}-\d{2}$", first_date):
+                        if first_date and re.match(r"^\d{4}-\d{2}-\d{2}$", first_date):
                             if str(_season_year) == str(first_date).split("-")[0]:
                                 return True
                 else:
@@ -517,26 +533,37 @@ class TmdbApi:
                 key=lambda x: x.get('first_air_date') or '0000-00-00',
                 reverse=True
             )
+            target_season = int(season_number) if season_number is not None else None
             for tv in tvs:
-                # 使用年份、名称匹配
+                # 使用年份、名称匹配；仅首播季（S01 或未指定季）允许跳过季号校验直接按首播年快返
                 tv_year = tv.get('first_air_date')[0:4] if tv.get('first_air_date') else None
-                if (self.__compare_names(name, tv.get('name'))
-                    or self.__compare_names(name, tv.get('original_name'))) \
-                        and (tv_year == str(season_year)):
+                title_matched = (
+                    self.__compare_names(name, tv.get('name'))
+                    or self.__compare_names(name, tv.get('original_name'))
+                )
+                if title_matched and tv_year == str(season_year) and (
+                    target_season is None or target_season == 1
+                ):
                     return tv
-                # 获取别名、译名重新匹配
-                if not tv.get("names"):
+                # 获取别名、译名及完整季列表重新匹配
+                if not tv.get("seasons") or (not title_matched and not tv.get("names")):
                     tv = self.get_info(mtype=MediaType.TV, tmdbid=tv.get("id"))
                 if not tv or not (
                     self.__compare_names(name, tv.get("name"))
                     or self.__compare_names(name, tv.get("original_name"))
-                    or self.__compare_names(name, tv.get("names"))):
+                    or self.__compare_names(name, tv.get("names"))
+                ):
                     continue
-                if tv_year == str(season_year):
-                    return tv
-                # 季年份匹配
+                tv_year = tv.get('first_air_date')[0:4] if tv.get('first_air_date') else tv_year
+                # 优先精确校验季年份与季号
                 if __season_match(tv_info=tv, _season_year=season_year):
                     return tv
+                # 首播年与目标年份一致时，必须校验目标季确实存在（防同名新剧劫持老剧续季）
+                if tv_year == str(season_year):
+                    if target_season is None or target_season == 1:
+                        return tv
+                    if target_season in self.__get_tv_seasons(tv):
+                        return tv
         return {}
 
     @staticmethod
@@ -1634,7 +1661,7 @@ class TmdbApi:
                         if not episodes:
                             continue
                         first_date = episodes[0].get("air_date")
-                        if re.match(r"^\d{4}-\d{2}-\d{2}$", first_date):
+                        if first_date and re.match(r"^\d{4}-\d{2}-\d{2}$", first_date):
                             if str(_season_year) == str(first_date).split("-")[0]:
                                 return True
                 else:
@@ -1670,20 +1697,37 @@ class TmdbApi:
                 key=lambda x: x.get('first_air_date') or '0000-00-00',
                 reverse=True
             )
+            target_season = int(season_number) if season_number is not None else None
             for tv in tvs:
-                # 年份
+                # 年份；仅首播季（S01 或未指定季）允许跳过季号校验直接按首播年快返
                 tv_year = tv.get('first_air_date')[0:4] if tv.get('first_air_date') else None
-                if (self.__compare_names(name, tv.get('name'))
-                    or self.__compare_names(name, tv.get('original_name'))) \
-                        and (tv_year == str(season_year)):
+                title_matched = (
+                    self.__compare_names(name, tv.get('name'))
+                    or self.__compare_names(name, tv.get('original_name'))
+                )
+                if title_matched and tv_year == str(season_year) and (
+                    target_season is None or target_season == 1
+                ):
                     return tv
-                # 匹配别名、译名
-                if not tv.get("names"):
+                # 获取别名、译名及完整季列表重新匹配
+                if not tv.get("seasons") or (not title_matched and not tv.get("names")):
                     tv = await self.async_get_info(mtype=MediaType.TV, tmdbid=tv.get("id"))
-                if not tv or not self.__compare_names(name, tv.get("names")):
+                if not tv or not (
+                    self.__compare_names(name, tv.get("name"))
+                    or self.__compare_names(name, tv.get("original_name"))
+                    or self.__compare_names(name, tv.get("names"))
+                ):
                     continue
+                tv_year = tv.get('first_air_date')[0:4] if tv.get('first_air_date') else tv_year
+                # 优先精确校验季年份与季号
                 if __season_match(tv_info=tv, _season_year=season_year):
                     return tv
+                # 首播年与目标年份一致时，必须校验目标季确实存在（防同名新剧劫持老剧续季）
+                if tv_year == str(season_year):
+                    if target_season is None or target_season == 1:
+                        return tv
+                    if target_season in self.__get_tv_seasons(tv):
+                        return tv
         return {}
 
     async def __async_get_movie_detail(self,
@@ -1763,7 +1807,9 @@ class TmdbApi:
         else:
             movies = await self.search.async_movies(term=title) or []
         for movie in movies:
-            if title in movie.get("title"):
+            if self._matches_search_title(
+                title, movie.get("title"), movie.get("original_title")
+            ):
                 movie['media_type'] = MediaType.MOVIE
                 ret_infos.append(movie)
         return ret_infos
@@ -1780,7 +1826,9 @@ class TmdbApi:
         else:
             tvs = await self.search.async_tv_shows(term=title) or []
         for tv in tvs:
-            if title in tv.get("name"):
+            if self._matches_search_title(
+                title, tv.get("name"), tv.get("original_name")
+            ):
                 tv['media_type'] = MediaType.TV
                 ret_infos.append(tv)
         return ret_infos

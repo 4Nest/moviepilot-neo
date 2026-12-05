@@ -6,11 +6,37 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
 from app.db import db_query, db_update, get_id_column, Base, async_db_query
+from app.utils.media import normalize_media_source
 
 
 def _title_like(column, title: str):
     """构造跨数据库大小写不敏感的标题匹配条件。"""
     return column.ilike(f"%{title}%")
+
+
+def _normalize_download_hash(download_hash: Optional[str]) -> Optional[str]:
+    """将下载任务 InfoHash 归一化为小写字符串。"""
+    if download_hash is None:
+        return None
+    normalized = str(download_hash).strip().lower()
+    return normalized or None
+
+
+def _hash_lookup_variants(download_hash: Optional[str]) -> List[str]:
+    """返回兼容历史大小写入库的 InfoHash 查询变体列表。"""
+    if not download_hash:
+        return []
+    raw = str(download_hash).strip()
+    if not raw:
+        return []
+    return list(dict.fromkeys((raw, raw.lower(), raw.upper())))
+
+
+def _sanitize_page_params(page: Optional[int], count: Optional[int]) -> tuple[int, int]:
+    """规范化分页参数，防止非正数页码导致负 offset 报错。"""
+    safe_page = max(int(page) if page is not None else 1, 1)
+    safe_count = max(int(count) if count is not None else 30, 1)
+    return safe_page, safe_count
 
 
 class DownloadHistory(Base):
@@ -83,10 +109,13 @@ class DownloadHistory(Base):
     @classmethod
     @db_query
     def get_by_hash(cls, db: Session, download_hash: str):
+        variants = _hash_lookup_variants(download_hash)
+        if not variants:
+            return None
         return (
             db.query(DownloadHistory)
-            .filter(DownloadHistory.download_hash == download_hash)
-            .order_by(DownloadHistory.date.desc())
+            .filter(DownloadHistory.download_hash.in_(variants))
+            .order_by(DownloadHistory.date.desc(), DownloadHistory.id.desc())
             .first()
         )
 
@@ -210,34 +239,42 @@ class DownloadHistory(Base):
     @db_query
     def get_by_hashes(cls, db: Session, download_hashes: List[str]):
         """
-        批量查询多个下载任务的最新历史记录，避免在上层形成 N+1 查询。
+        批量查询多个下载任务的最新历史记录（大小写不敏感兼容历史记录），避免在上层形成 N+1 查询。
         """
-        normalized_hashes = []
-        seen_hashes = set()
+        ordered_lower_hashes: List[str] = []
+        seen_lower: set[str] = set()
+        query_variants: List[str] = []
+        seen_variants: set[str] = set()
         for download_hash in download_hashes or []:
-            if not download_hash or download_hash in seen_hashes:
+            lowered = _normalize_download_hash(download_hash)
+            if not lowered or lowered in seen_lower:
                 continue
-            seen_hashes.add(download_hash)
-            normalized_hashes.append(download_hash)
+            seen_lower.add(lowered)
+            ordered_lower_hashes.append(lowered)
+            for variant in _hash_lookup_variants(download_hash):
+                if variant not in seen_variants:
+                    seen_variants.add(variant)
+                    query_variants.append(variant)
 
-        if not normalized_hashes:
+        if not ordered_lower_hashes:
             return []
 
         histories = (
             db.query(DownloadHistory)
-            .filter(DownloadHistory.download_hash.in_(normalized_hashes))
-            .order_by(DownloadHistory.download_hash, DownloadHistory.date.desc())
+            .filter(DownloadHistory.download_hash.in_(query_variants))
+            .order_by(DownloadHistory.date.desc(), DownloadHistory.id.desc())
             .all()
         )
         latest_histories = {}
         for history in histories:
-            if history.download_hash and history.download_hash not in latest_histories:
-                latest_histories[history.download_hash] = history
+            lowered = _normalize_download_hash(history.download_hash)
+            if lowered and lowered not in latest_histories:
+                latest_histories[lowered] = history
 
         return [
-            latest_histories[download_hash]
-            for download_hash in normalized_hashes
-            if download_hash in latest_histories
+            latest_histories[lowered]
+            for lowered in ordered_lower_hashes
+            if lowered in latest_histories
         ]
 
     @classmethod
@@ -248,33 +285,101 @@ class DownloadHistory(Base):
             anilistid: Optional[int] = None, media_source: Optional[str] = None,
             media_id: Optional[str] = None,
     ):
-        """按统一媒体身份或兼容 ID 查询下载历史。"""
-        query = db.query(DownloadHistory)
-        if media_source and media_id:
-            return query.filter(
-                DownloadHistory.media_source == media_source,
-                DownloadHistory.media_id == str(media_id),
-            ).all()
-        if tmdbid is not None:
-            return query.filter(DownloadHistory.tmdbid == tmdbid).all()
-        if doubanid:
-            return query.filter(DownloadHistory.doubanid == doubanid).all()
-        if bangumiid is not None:
-            return query.filter(DownloadHistory.bangumiid == bangumiid).all()
-        if anilistid is not None:
-            return query.filter(DownloadHistory.anilistid == anilistid).all()
-        return []
+        """按多源联合身份查询下载历史，兼容存量仅写专用 ID（media_source 为空）的历史记录。"""
+        raw_media_source = str(media_source).strip() if media_source else None
+        norm_media_source = normalize_media_source(media_source) if media_source else None
+        norm_media_id = (
+            str(media_id).strip()
+            if media_id is not None and str(media_id).strip() not in ("", "0")
+            else None
+        )
+        norm_tmdb = (
+            int(tmdbid)
+            if tmdbid is not None and not isinstance(tmdbid, bool) and str(tmdbid).strip() not in ("", "0")
+            else None
+        )
+        norm_douban = (
+            str(doubanid).strip()
+            if doubanid is not None and str(doubanid).strip() not in ("", "0")
+            else None
+        )
+        norm_bangumi = (
+            int(bangumiid)
+            if bangumiid is not None and not isinstance(bangumiid, bool) and str(bangumiid).strip() not in ("", "0")
+            else None
+        )
+        norm_anilist = (
+            int(anilistid)
+            if anilistid is not None and not isinstance(anilistid, bool) and str(anilistid).strip() not in ("", "0")
+            else None
+        )
+
+        if norm_media_source == "themoviedb" and norm_media_id and norm_media_id.lstrip("-").isdigit() and norm_tmdb is None:
+            norm_tmdb = int(norm_media_id)
+        elif norm_media_source == "douban" and norm_media_id and norm_douban is None:
+            norm_douban = norm_media_id
+        elif norm_media_source == "bangumi" and norm_media_id and norm_media_id.lstrip("-").isdigit() and norm_bangumi is None:
+            norm_bangumi = int(norm_media_id)
+        elif norm_media_source == "anilist" and norm_media_id and norm_media_id.lstrip("-").isdigit() and norm_anilist is None:
+            norm_anilist = int(norm_media_id)
+
+        identity_filters = []
+        if norm_media_source and norm_media_id:
+            identity_filters.append(
+                (DownloadHistory.media_source == norm_media_source)
+                & (DownloadHistory.media_id == norm_media_id)
+            )
+            if raw_media_source and raw_media_source != norm_media_source:
+                identity_filters.append(
+                    (DownloadHistory.media_source == raw_media_source)
+                    & (DownloadHistory.media_id == norm_media_id)
+                )
+        if norm_tmdb is not None:
+            identity_filters.append(DownloadHistory.tmdbid == norm_tmdb)
+        if norm_douban:
+            identity_filters.append(DownloadHistory.doubanid == norm_douban)
+        if norm_bangumi is not None:
+            identity_filters.append(DownloadHistory.bangumiid == norm_bangumi)
+        if norm_anilist is not None:
+            identity_filters.append(DownloadHistory.anilistid == norm_anilist)
+
+        if not identity_filters:
+            return []
+
+        records = db.query(DownloadHistory).filter(or_(*identity_filters)).all()
+        filtered = []
+        for record in records:
+            rec_source = normalize_media_source(record.media_source) if record.media_source else None
+            if (
+                norm_media_source
+                and norm_media_id
+                and rec_source == norm_media_source
+                and record.media_id
+                and str(record.media_id).strip() != norm_media_id
+            ):
+                continue
+            if norm_tmdb is not None and record.tmdbid and int(record.tmdbid) != norm_tmdb:
+                continue
+            if norm_douban and record.doubanid and str(record.doubanid).strip() != norm_douban:
+                continue
+            if norm_bangumi is not None and record.bangumiid and int(record.bangumiid) != norm_bangumi:
+                continue
+            if norm_anilist is not None and record.anilistid and int(record.anilistid) != norm_anilist:
+                continue
+            filtered.append(record)
+        return filtered
 
     @classmethod
     @db_query
     def list_by_page(
         cls, db: Session, page: Optional[int] = 1, count: Optional[int] = 30
     ):
+        safe_page, safe_count = _sanitize_page_params(page, count)
         return (
             db.query(DownloadHistory)
             .order_by(DownloadHistory.date.desc(), DownloadHistory.id.desc())
-            .offset((page - 1) * count)
-            .limit(count)
+            .offset((safe_page - 1) * safe_count)
+            .limit(safe_count)
             .all()
         )
 
@@ -283,11 +388,12 @@ class DownloadHistory(Base):
     async def async_list_by_page(
         cls, db: AsyncSession, page: Optional[int] = 1, count: Optional[int] = 30
     ):
+        safe_page, safe_count = _sanitize_page_params(page, count)
         result = await db.execute(
             select(cls)
             .order_by(cls.date.desc(), cls.id.desc())
-            .offset((page - 1) * count)
-            .limit(count)
+            .offset((safe_page - 1) * safe_count)
+            .limit(safe_count)
         )
         return result.scalars().all()
 
@@ -300,10 +406,11 @@ class DownloadHistory(Base):
         page: Optional[int] = 1,
         count: Optional[int] = 30,
     ):
+        safe_page, safe_count = _sanitize_page_params(page, count)
         query = (
             select(cls).filter(_title_like(cls.title, title)).order_by(cls.date.desc())
         )
-        query = query.offset((page - 1) * count).limit(count)
+        query = query.offset((safe_page - 1) * safe_count).limit(safe_count)
         result = await db.execute(query)
         return result.scalars().all()
 
@@ -551,14 +658,16 @@ class DownloadFiles(Base):
     @classmethod
     @db_query
     def get_by_hash(cls, db: Session, download_hash: str, state: Optional[int] = None):
+        variants = _hash_lookup_variants(download_hash)
+        if not variants:
+            return []
         if state is not None:
             return (
                 db.query(cls)
-                .filter(cls.download_hash == download_hash, cls.state == state)
+                .filter(cls.download_hash.in_(variants), cls.state == state)
                 .all()
             )
-        else:
-            return db.query(cls).filter(cls.download_hash == download_hash).all()
+        return db.query(cls).filter(cls.download_hash.in_(variants)).all()
 
     @classmethod
     @db_query
@@ -605,7 +714,7 @@ class DownloadFiles(Base):
         """
         parent_exists = exists(
             select(DownloadHistory.id).where(
-                DownloadHistory.download_hash == cls.download_hash
+                func.lower(DownloadHistory.download_hash) == func.lower(cls.download_hash)
             )
         )
         ids = [

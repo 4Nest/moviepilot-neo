@@ -1,15 +1,16 @@
 import hashlib
 import json
+import posixpath
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, List
+from typing import Optional, List, Tuple
 
 from app import schemas
 from app.core.cache import cached
 from app.core.config import settings, global_vars
 from app.log import logger
-from app.modules.filemanager.storages import StorageBase, transfer_process
+from app.modules.filemanager.storages import StorageBase, StorageQueryError, transfer_process
 from app.schemas.exception import OperationInterrupted
 from app.schemas.types import StorageSchema
 from app.utils.http import RequestUtils
@@ -42,15 +43,46 @@ class Alist(StorageBase, metaclass=WeakSingleton):
 
     def __init__(self):
         super().__init__()
+        self._last_login_cache_key: Optional[tuple] = None
+
+    def _invalidate_login_token(self) -> None:
+        """
+        清除当前实例缓存的临时登录令牌（同时清理旧配置键与当前配置键，不影响其他子类实例）。
+        """
+        last_key = getattr(self, "_last_login_cache_key", None)
+        if last_key:
+            self.__login_token.cache_delete(self, *last_key)  # noqa
+            self._last_login_cache_key = None
+        conf = self.get_conf()
+        self.__login_token.cache_delete(  # noqa
+            self, self.__get_base_url, conf.get("username"), conf.get("password")
+        )
 
     def init_storage(self):
         """
         初始化
         """
-        conf = self.get_conf()
-        self.__login_token.cache_delete(  # noqa
-            self, self.__get_base_url, conf.get("username"), conf.get("password")
-        )
+        self._invalidate_login_token()
+
+    @staticmethod
+    def _format_item_path(path: Path, is_dir: bool) -> str:
+        """
+        规范化 FileItem 路径，根目录统一为 '/'（避免拼出 '//'），非根目录项以 '/' 结尾。
+        """
+        path_str = posixpath.normpath(path.as_posix())
+        if path_str.startswith("//"):
+            path_str = "/" + path_str.lstrip("/")
+        if not path_str.startswith("/"):
+            path_str = f"/{path_str}"
+        if is_dir:
+            return "/" if path_str == "/" else f"{path_str.rstrip('/')}/"
+        return path_str
+
+    @staticmethod
+    def _has_parent_traversal(raw_path: Optional[str]) -> bool:
+        if not raw_path:
+            return False
+        return any(part == ".." for part in str(raw_path).replace("\\", "/").split("/"))
 
     def _delay_get_item(
         self, path: Path, /, refresh: bool = False
@@ -76,9 +108,7 @@ class Alist(StorageBase, metaclass=WeakSingleton):
         根据目标路径构造文件项，用于 OpenList 操作成功但元数据短时间不可见的场景。
         目录项路径需要遵循 FileItem 以斜杠结尾的约定。
         """
-        target_path_str = target_path.as_posix()
-        if source_item.type == "dir" and not target_path_str.endswith("/"):
-            target_path_str = f"{target_path_str}/"
+        target_path_str = self._format_item_path(target_path, source_item.type == "dir")
 
         return schemas.FileItem(
             storage=self.schema.value,
@@ -128,9 +158,9 @@ class Alist(StorageBase, metaclass=WeakSingleton):
         token = conf.get("token")
         if token:
             return str(token)
-        return self.__login_token(
-            self.__get_base_url, conf.get("username"), conf.get("password")
-        )
+        cache_key = (self.__get_base_url, conf.get("username"), conf.get("password"))
+        self._last_login_cache_key = cache_key
+        return self.__login_token(*cache_key)
 
     @cached(maxsize=8, ttl=60 * 60 * 24 * 2 - 60 * 5, skip_empty=True)
     def __login_token(
@@ -149,20 +179,6 @@ class Alist(StorageBase, metaclass=WeakSingleton):
                 }
             ),
         )
-        """
-        {
-            "username": "{{alist_username}}",
-            "password": "{{alist_password}}"
-        }
-        ======================================
-        {
-            "code": 200,
-            "message": "success",
-            "data": {
-                "token": "abcd"
-            }
-        }
-        """
 
         if resp is None:
             logger.warning("【OpenList】请求登录失败，无法连接alist服务")
@@ -174,20 +190,65 @@ class Alist(StorageBase, metaclass=WeakSingleton):
             )
             return ""
 
-        result = resp.json()
+        try:
+            result = resp.json()
+        except ValueError as err:
+            logger.warning(f"【OpenList】更新令牌响应解析失败：{err}")
+            return ""
 
-        if result["code"] != 200:
-            logger.critical(f"【OpenList】更新令牌，错误信息：{result['message']}")
+        if not isinstance(result, dict) or result.get("code") != 200:
+            logger.critical(
+                f"【OpenList】更新令牌，错误信息：{result.get('message') if isinstance(result, dict) else result}"
+            )
+            return ""
+
+        token_data = result.get("data")
+        if not isinstance(token_data, dict) or not token_data.get("token"):
+            logger.critical("【OpenList】更新令牌响应缺少 token 字段")
             return ""
 
         logger.debug("【OpenList】AList获取令牌成功")
-        return result["data"]["token"]
+        return token_data["token"]
 
     def __get_header_with_token(self) -> dict:
         """
         获取带有token的header
         """
         return {"Authorization": self.__get_valuable_toke}
+
+    def _uses_permanent_token(self) -> bool:
+        return bool((self.get_conf() or {}).get("token"))
+
+    def _post_api(self, endpoint: str, payload: dict) -> Tuple[Optional[object], Optional[dict]]:
+        """
+        调用 OpenList POST API；使用临时登录令牌遇到 HTTP 401 或业务 code=401 时失效缓存并重试一次。
+        """
+        for attempt in range(2):
+            resp = RequestUtils(headers=self.__get_header_with_token()).post_res(
+                self.__get_api_url(endpoint),
+                json=payload,
+            )
+            if resp is None:
+                return None, None
+            if resp.status_code == 401 and attempt == 0 and not self._uses_permanent_token():
+                logger.info("【OpenList】临时令牌已失效(HTTP 401)，尝试刷新令牌后重试")
+                self._invalidate_login_token()
+                continue
+            if resp.status_code != 200:
+                return resp, None
+            try:
+                result = resp.json()
+            except ValueError as err:
+                logger.warn(f"【OpenList】接口 {endpoint} 响应 JSON 解析失败：{err}")
+                return resp, None
+            if not isinstance(result, dict):
+                return resp, None
+            if result.get("code") == 401 and attempt == 0 and not self._uses_permanent_token():
+                logger.info("【OpenList】临时令牌已失效(code=401)，尝试刷新令牌后重试")
+                self._invalidate_login_token()
+                continue
+            return resp, result
+        return None, None
 
     def check(self) -> bool:
         """
@@ -204,7 +265,7 @@ class Alist(StorageBase, metaclass=WeakSingleton):
         refresh: bool = False,
     ) -> List[schemas.FileItem]:
         """
-        浏览文件
+        浏览文件；网络失败、HTTP 非 200 或业务错误码时抛出 StorageQueryError，绝不伪装为空目录。
         :param fileitem: 文件项
         :param password: 路径密码
         :param page: 页码
@@ -213,7 +274,7 @@ class Alist(StorageBase, metaclass=WeakSingleton):
         :return: 文件列表
         """
         if fileitem.type == "file":
-            item = self.get_item(Path(fileitem.path))
+            item = self.get_item_strict(Path(fileitem.path))
             if item:
                 return [item]
             return []
@@ -222,9 +283,9 @@ class Alist(StorageBase, metaclass=WeakSingleton):
         auto_page = per_page <= 0
         effective_per_page = OPENLIST_MAX_LIST_PAGE_SIZE if auto_page else per_page
         while True:
-            resp = RequestUtils(headers=self.__get_header_with_token()).post_res(
-                self.__get_api_url("/api/fs/list"),
-                json={
+            resp, result = self._post_api(
+                "/api/fs/list",
+                {
                     "path": fileitem.path,
                     "password": password,
                     "page": current_page,
@@ -232,76 +293,54 @@ class Alist(StorageBase, metaclass=WeakSingleton):
                     "refresh": refresh,
                 },
             )
-            """
-            {
-                "path": "/t",
-                "password": "",
-                "page": 1,
-                "per_page": 0,
-                "refresh": false
-            }
-            ======================================
-            {
-                "code": 200,
-                "message": "success",
-                "data": {
-                    "content": [
-                    {
-                        "name": "Alist V3.md",
-                        "size": 1592,
-                        "is_dir": false,
-                        "modified": "2024-05-17T13:47:55.4174917+08:00",
-                        "created": "2024-05-17T13:47:47.5725906+08:00",
-                        "sign": "",
-                        "thumb": "",
-                        "type": 4,
-                        "hashinfo": "null",
-                        "hash_info": null
-                    }
-                    ],
-                    "total": 1,
-                    "readme": "",
-                    "header": "",
-                    "write": true,
-                    "provider": "Local"
-                }
-            }
-            """
 
             if resp is None:
                 logger.warn(
                     f"【OpenList】请求获取目录 {fileitem.path} 的文件列表失败，无法连接alist服务"
                 )
-                return []
+                raise StorageQueryError(
+                    f"【OpenList】请求获取目录 {fileitem.path} 失败，无法连接服务"
+                )
             if resp.status_code != 200:
                 logger.warn(
                     f"【OpenList】请求获取目录 {fileitem.path} 的文件列表失败，状态码：{resp.status_code}"
                 )
-                return []
-
-            result = resp.json()
-
-            if result["code"] != 200:
-                logger.warn(
-                    f"【OpenList】获取目录 {fileitem.path} 的文件列表失败，错误信息：{result['message']}"
+                raise StorageQueryError(
+                    f"【OpenList】请求获取目录 {fileitem.path} 失败，状态码：{resp.status_code}"
                 )
-                return []
+            if not isinstance(result, dict):
+                raise StorageQueryError(
+                    f"【OpenList】获取目录 {fileitem.path} 响应格式异常"
+                )
+            if result.get("code") != 200:
+                logger.warn(
+                    f"【OpenList】获取目录 {fileitem.path} 的文件列表失败，错误信息：{result.get('message')}"
+                )
+                raise StorageQueryError(
+                    f"【OpenList】获取目录 {fileitem.path} 失败：{result.get('code')} {result.get('message')}"
+                )
 
-            page_data = result["data"]
+            page_data = result.get("data")
+            if not isinstance(page_data, dict):
+                raise StorageQueryError(
+                    f"【OpenList】获取目录 {fileitem.path} 返回数据异常"
+                )
             page_content = page_data.get("content") or []
             items.extend(
                 [
                     schemas.FileItem(
                         storage=self.schema.value,
                         type="dir" if item["is_dir"] else "file",
-                        path=(Path(fileitem.path) / item["name"]).as_posix()
-                        + ("/" if item["is_dir"] else ""),
+                        path=self._format_item_path(
+                            Path(fileitem.path) / item["name"],
+                            bool(item["is_dir"]),
+                        ),
                         name=item["name"],
                         basename=Path(item["name"]).stem,
                         extension=Path(item["name"]).suffix[1:] if not item["is_dir"] else None,
                         size=item["size"] if not item["is_dir"] else None,
-                        modify_time=self.__parse_timestamp(item["modified"]),
-                        thumbnail=item["thumb"],
+                        modify_time=self.__parse_timestamp(item.get("modified")),
+                        thumbnail=item.get("thumb"),
                     )
                     for item in page_content
                 ]
@@ -329,22 +368,11 @@ class Alist(StorageBase, metaclass=WeakSingleton):
         :param name: 目录名
         :return: 目录项
         """
+        if not self._is_safe_single_name(name):
+            logger.warn(f"【OpenList】拒绝创建非法目录名：{name}")
+            return None
         path = Path(fileitem.path) / name
-        resp = RequestUtils(headers=self.__get_header_with_token()).post_res(
-            self.__get_api_url("/api/fs/mkdir"),
-            json={"path": path.as_posix()},
-        )
-        """
-        {
-            "path": "/tt"
-        }
-        ======================================
-        {
-            "code": 200,
-            "message": "success",
-            "data": null
-        }
-        """
+        resp, result = self._post_api("/api/fs/mkdir", {"path": path.as_posix()})
         if resp is None:
             logger.warn(f"【OpenList】请求创建目录 {path} 失败，无法连接alist服务")
             return None
@@ -353,11 +381,9 @@ class Alist(StorageBase, metaclass=WeakSingleton):
                 f"【OpenList】请求创建目录 {path} 失败，状态码：{resp.status_code}"
             )
             return None
-
-        result = resp.json()
-        if result["code"] != 200:
+        if not isinstance(result, dict) or result.get("code") != 200:
             logger.warn(
-                f"【OpenList】创建目录 {path} 失败，错误信息：{result['message']}"
+                f"【OpenList】创建目录 {path} 失败，错误信息：{result.get('message') if isinstance(result, dict) else '响应异常'}"
             )
             return None
 
@@ -397,6 +423,64 @@ class Alist(StorageBase, metaclass=WeakSingleton):
             )
         return folder
 
+    def __get_item_internal(
+        self,
+        path: Path,
+        password: Optional[str] = "",
+        page: int = 1,
+        per_page: int = 0,
+        refresh: bool = False,
+    ) -> Optional[schemas.FileItem]:
+        """
+        获取文件或目录；确认不存在返回 None，网络或服务端错误抛出 StorageQueryError。
+        """
+        resp, result = self._post_api(
+            "/api/fs/get",
+            {
+                "path": path.as_posix(),
+                "password": password,
+                "page": page,
+                "per_page": per_page,
+                "refresh": refresh,
+            },
+        )
+        if resp is None:
+            logger.warn(f"【OpenList】请求获取文件 {path} 失败，无法连接alist服务")
+            raise StorageQueryError(f"【OpenList】请求获取文件 {path} 失败，无法连接服务")
+        if resp.status_code != 200:
+            logger.warn(
+                f"【OpenList】请求获取文件 {path} 失败，状态码：{resp.status_code}"
+            )
+            raise StorageQueryError(
+                f"【OpenList】请求获取文件 {path} 失败，状态码：{resp.status_code}"
+            )
+        if not isinstance(result, dict):
+            raise StorageQueryError(f"【OpenList】获取文件 {path} 响应格式异常")
+        code = result.get("code")
+        if code != 200:
+            message = str(result.get("message") or "")
+            logger.debug(f"【OpenList】获取文件 {path} 失败，错误信息：{message}")
+            if code == 404 or "not found" in message.lower() or "no such file" in message.lower():
+                return None
+            raise StorageQueryError(f"【OpenList】获取文件 {path} 失败：{code} {message}")
+
+        data = result.get("data")
+        if not isinstance(data, dict):
+            raise StorageQueryError(f"【OpenList】获取文件 {path} 返回数据异常")
+        is_dir = bool(data.get("is_dir"))
+        name = data.get("name") or path.name
+        return schemas.FileItem(
+            storage=self.schema.value,
+            type="dir" if is_dir else "file",
+            path=self._format_item_path(path, is_dir),
+            name=name,
+            basename=Path(name).stem if name else "",
+            extension=Path(name).suffix[1:] if (name and not is_dir) else None,
+            size=data.get("size") if not is_dir else None,
+            modify_time=self.__parse_timestamp(data.get("modified")),
+            thumbnail=data.get("thumb"),
+        )
+
     def get_item(
         self,
         path: Path,
@@ -414,83 +498,32 @@ class Alist(StorageBase, metaclass=WeakSingleton):
         :param refresh: 是否刷新
         :return: 文件项
         """
-        resp = RequestUtils(headers=self.__get_header_with_token()).post_res(
-            self.__get_api_url("/api/fs/get"),
-            json={
-                "path": path.as_posix(),
-                "password": password,
-                "page": page,
-                "per_page": per_page,
-                "refresh": refresh,
-            },
-        )
-        """
-        {
-            "path": "/t",
-            "password": "",
-            "page": 1,
-            "per_page": 0,
-            "refresh": false
-        }
-        ======================================
-        {
-            "code": 200,
-            "message": "success",
-            "data": {
-                "name": "Alist V3.md",
-                "size": 2618,
-                "is_dir": false,
-                "modified": "2024-05-17T16:05:36.4651534+08:00",
-                "created": "2024-05-17T16:05:29.2001008+08:00",
-                "sign": "",
-                "thumb": "",
-                "type": 4,
-                "hashinfo": "null",
-                "hash_info": null,
-                "raw_url": "http://127.0.0.1:5244/p/local/Alist%20V3.md",
-                "readme": "",
-                "header": "",
-                "provider": "Local",
-                "related": null
-            }
-        }
-        """
-        if resp is None:
-            logger.warn(f"【OpenList】请求获取文件 {path} 失败，无法连接alist服务")
-            return None
-        if resp.status_code != 200:
-            logger.warn(
-                f"【OpenList】请求获取文件 {path} 失败，状态码：{resp.status_code}"
+        try:
+            return self.__get_item_internal(
+                path,
+                password=password,
+                page=page,
+                per_page=per_page,
+                refresh=refresh,
             )
+        except Exception as err:
+            logger.debug(f"【OpenList】获取文件 {path} 异常：{err}")
             return None
 
-        result = resp.json()
-        if result["code"] != 200:
-            logger.debug(
-                f"【OpenList】获取文件 {path} 失败，错误信息：{result['message']}"
-            )
-            return None
-
-        return schemas.FileItem(
-            storage=self.schema.value,
-            type="dir" if result["data"]["is_dir"] else "file",
-            path=path.as_posix() + ("/" if result["data"]["is_dir"] else ""),
-            name=result["data"]["name"],
-            basename=Path(result["data"]["name"]).stem,
-            extension=Path(result["data"]["name"]).suffix[1:],
-            size=result["data"]["size"],
-            modify_time=self.__parse_timestamp(result["data"]["modified"]),
-            thumbnail=result["data"]["thumb"],
-        )
+    def get_item_strict(self, path: Path) -> Optional[schemas.FileItem]:
+        """
+        获取文件或目录，确认不存在返回 None，无法确认状态时抛出 StorageQueryError。
+        """
+        return self.__get_item_internal(path)
 
     def get_parent(self, fileitem: schemas.FileItem) -> Optional[schemas.FileItem]:
         """
-        获取父目录
+        获取父目录（仅查询，避免不存在时反向创建目录）
 
         :param fileitem: 文件项
         :return: 父目录项
         """
-        return self.get_folder(Path(fileitem.path).parent)
+        return self.get_item(Path(fileitem.path).parent)
 
     def delete(self, fileitem: schemas.FileItem) -> bool:
         """
@@ -499,15 +532,24 @@ class Alist(StorageBase, metaclass=WeakSingleton):
         :param fileitem: 文件项
         :return: 是否删除成功
         """
-        path = Path(fileitem.path)
+        if not fileitem or not fileitem.path or self._has_parent_traversal(fileitem.path):
+            logger.warn(f"【OpenList】删除路径 {getattr(fileitem, 'path', None)} 非法")
+            return False
+        normalized = posixpath.normpath(str(fileitem.path).replace("\\", "/"))
+        if normalized.startswith("//"):
+            normalized = "/" + normalized.lstrip("/")
+        if normalized in ("/", ".", ".."):
+            logger.warn(f"【OpenList】不允许删除根目录：{fileitem.path}")
+            return False
+        path = Path(normalized)
         name = fileitem.name or path.name
-        if not name:
+        if not name or not self._is_safe_single_name(name):
             logger.warn(f"【OpenList】删除路径 {fileitem.path} 无效")
             return False
 
-        resp = RequestUtils(headers=self.__get_header_with_token()).post_res(
-            self.__get_api_url("/api/fs/remove"),
-            json={
+        resp, result = self._post_api(
+            "/api/fs/remove",
+            {
                 "dir": path.parent.as_posix(),
                 "names": [name],
             },
@@ -522,10 +564,9 @@ class Alist(StorageBase, metaclass=WeakSingleton):
                 f"【OpenList】请求删除文件 {fileitem.path} 失败，状态码：{resp.status_code}"
             )
             return False
-        result = resp.json()
-        if result["code"] != 200:
+        if not isinstance(result, dict) or result.get("code") != 200:
             logger.warn(
-                f"【OpenList】删除文件 {fileitem.path} 失败，错误信息：{result['message']}"
+                f"【OpenList】删除文件 {fileitem.path} 失败，错误信息：{result.get('message') if isinstance(result, dict) else '响应异常'}"
             )
             return False
         return True
@@ -538,25 +579,16 @@ class Alist(StorageBase, metaclass=WeakSingleton):
         :param name: 新文件名
         :return: 是否重命名成功
         """
-        resp = RequestUtils(headers=self.__get_header_with_token()).post_res(
-            self.__get_api_url("/api/fs/rename"),
-            json={
+        if not fileitem or not fileitem.path or not self._is_safe_single_name(name):
+            logger.warn(f"【OpenList】重命名参数非法：{getattr(fileitem, 'path', None)} -> {name}")
+            return False
+        resp, result = self._post_api(
+            "/api/fs/rename",
+            {
                 "name": name,
                 "path": fileitem.path,
             },
         )
-        """
-        {
-            "name": "test3",
-            "path": "/阿里云盘/test2"
-        }
-        ======================================
-        {
-            "code": 200,
-            "message": "success",
-            "data": null
-        }
-        """
         if not resp:
             logger.warn(
                 f"【OpenList】请求重命名文件 {fileitem.path} 失败，无法连接alist服务"
@@ -567,11 +599,9 @@ class Alist(StorageBase, metaclass=WeakSingleton):
                 f"【OpenList】请求重命名文件 {fileitem.path} 失败，状态码：{resp.status_code}"
             )
             return False
-
-        result = resp.json()
-        if result["code"] != 200:
+        if not isinstance(result, dict) or result.get("code") != 200:
             logger.warn(
-                f"【OpenList】重命名文件 {fileitem.path} 失败，错误信息：{result['message']}"
+                f"【OpenList】重命名文件 {fileitem.path} 失败，错误信息：{result.get('message') if isinstance(result, dict) else '响应异常'}"
             )
             return False
 
@@ -584,15 +614,16 @@ class Alist(StorageBase, metaclass=WeakSingleton):
         password: Optional[str] = "",
     ) -> Optional[Path]:
         """
-        下载文件，保存到本地，返回本地临时文件地址
-        :param fileitem: 文件项
-        :param path: 文件保存路径
-        :param password: 文件密码
-        :return: 本地临时文件地址
+        下载文件，保存到本地，返回本地临时文件地址；
+        使用安全落盘路径，异常/取消清理残片并返回 None，异源直链剥离 Authorization 头。
         """
-        resp = RequestUtils(headers=self.__get_header_with_token()).post_res(
-            self.__get_api_url("/api/fs/get"),
-            json={
+        local_path = self._build_download_path(fileitem, path or settings.TEMP_PATH)
+        if not local_path:
+            return None
+
+        resp, result = self._post_api(
+            "/api/fs/get",
+            {
                 "path": fileitem.path,
                 "password": password,
                 "page": 1,
@@ -600,60 +631,40 @@ class Alist(StorageBase, metaclass=WeakSingleton):
                 "refresh": False,
             },
         )
-        """
-        {
-            "code": 200,
-            "message": "success",
-            "data": {
-                "name": "[ANi]輝夜姬想讓人告白～天才們的戀愛頭腦戰～[01][1080P][Baha][WEB-DL].mp4",
-                "size": 924933111,
-                "is_dir": false,
-                "modified": "1970-01-01T00:00:00Z",
-                "created": "1970-01-01T00:00:00Z",
-                "sign": "1v0xkMQz_uG8fkEOQ7-l58OnbB-g4GkdBlUBcrsApCQ=:0",
-                "thumb": "",
-                "type": 2,
-                "hashinfo": "null",
-                "hash_info": null,
-                "raw_url": "xxxxxx",
-                "readme": "",
-                "header": "",
-                "provider": "UrlTree",
-                "related": null
-            }
-        }
-        """
         if not resp:
-            logger.warn(f"【OpenList】请求获取文件 {path} 失败，无法连接alist服务")
+            logger.warn(f"【OpenList】请求获取文件 {fileitem.path} 失败，无法连接alist服务")
             return None
         if resp.status_code != 200:
             logger.warn(
-                f"【OpenList】请求获取文件 {path} 失败，状态码：{resp.status_code}"
+                f"【OpenList】请求获取文件 {fileitem.path} 失败，状态码：{resp.status_code}"
             )
             return None
-
-        result = resp.json()
-        if result["code"] != 200:
+        if not isinstance(result, dict) or result.get("code") != 200:
             logger.warn(
-                f"【OpenList】获取文件 {path} 失败，错误信息：{result['message']}"
+                f"【OpenList】获取文件 {fileitem.path} 失败，错误信息：{result.get('message') if isinstance(result, dict) else '响应异常'}"
             )
             return None
 
-        if result["data"]["raw_url"]:
-            download_url = result["data"]["raw_url"]
+        data = result.get("data") or {}
+        if data.get("raw_url"):
+            download_url = data["raw_url"]
         else:
             download_url = UrlUtils.adapt_request_url(
                 self.__get_base_url, f"/d{fileitem.path}"
             )
-            if result["data"]["sign"]:
-                download_url = download_url + "?sign=" + result["data"]["sign"]
+            if data.get("sign"):
+                download_url = download_url + "?sign=" + data["sign"]
 
-        if not path:
-            local_path = settings.TEMP_PATH / fileitem.name
-        else:
-            local_path = path / fileitem.name
-
-        request_utils = RequestUtils(headers=self.__get_header_with_token())
+        # 仅当下载目标与 OpenList 服务同源时携带 Authorization，异源直链/CDN 剥离认证头
+        download_headers = (
+            self.__get_header_with_token()
+            if self._is_same_origin(download_url, self.__get_base_url)
+            else {}
+        )
+        request_utils = RequestUtils(headers=download_headers)
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        cancelled = False
+        completed = False
         try:
             with request_utils.get_stream(download_url, raise_exception=True) as r:
                 r.raise_for_status()
@@ -661,14 +672,23 @@ class Alist(StorageBase, metaclass=WeakSingleton):
                     for chunk in r.iter_content(chunk_size=8192):
                         if global_vars.is_transfer_stopped(fileitem.path):
                             logger.info(f"【OpenList】{fileitem.path} 下载已取消！")
-                            return None
-                        f.write(chunk)
+                            cancelled = True
+                            break
+                        if chunk:
+                            f.write(chunk)
+            if cancelled:
+                return None
+            completed = True
+            return local_path
         except Exception as e:
             logger.error(f"【OpenList】下载文件 {fileitem.path} 失败：{e}")
-            if local_path.exists():
-                return local_path
-
-        return local_path
+            return None
+        finally:
+            if not completed and local_path.exists():
+                try:
+                    local_path.unlink()
+                except OSError:
+                    pass
 
     def upload(
         self,
@@ -685,9 +705,13 @@ class Alist(StorageBase, metaclass=WeakSingleton):
         :param task: 是否为任务，默认为False避免未完成上传时对文件进行操作
         :return: 上传后的文件项
         """
+        progress_callback = None
         try:
             # 获取文件大小
             target_name = new_name or path.name
+            if not self._is_safe_single_name(target_name):
+                logger.warn(f"【OpenList】上传文件名非法：{target_name}")
+                return None
             target_path = Path(fileitem.path) / target_name
             stat = path.stat()
 
@@ -722,7 +746,7 @@ class Alist(StorageBase, metaclass=WeakSingleton):
                     chunk = self.file.read(size)
                     if chunk:
                         self.uploaded_size += len(chunk)
-                        if self.callback:
+                        if self.callback and self.file_size > 0:
                             percent = (self.uploaded_size * 100) / self.file_size
                             self.callback(percent)
                     return chunk
@@ -745,28 +769,36 @@ class Alist(StorageBase, metaclass=WeakSingleton):
             if resp is None:
                 logger.warn(f"【OpenList】请求上传文件 {path} 失败")
                 return None
+            if resp.status_code == 401 and not self._uses_permanent_token():
+                self._invalidate_login_token()
             if resp.status_code != 200:
                 logger.warn(
                     f"【OpenList】请求上传文件 {path} 失败，状态码：{resp.status_code}"
                 )
                 return None
 
-            # 完成上传
-            progress_callback(100)
+            try:
+                result = resp.json()
+            except ValueError as err:
+                logger.warn(f"【OpenList】上传文件 {path} 响应解析失败：{err}")
+                return None
+            if not isinstance(result, dict) or result.get("code") != 200:
+                if isinstance(result, dict) and result.get("code") == 401 and not self._uses_permanent_token():
+                    self._invalidate_login_token()
+                logger.warn(
+                    f"【OpenList】上传文件 {path} 失败，错误信息：{result.get('message') if isinstance(result, dict) else result}"
+                )
+                return None
 
-            # 获取上传后的文件项
-            new_item = self._delay_get_item(target_path, refresh=True)
-            if new_item and new_name and new_name != path.name:
-                if self.rename(new_item, new_name):
-                    return self._delay_get_item(
-                        Path(new_item.path).with_name(new_name), refresh=True
-                    )
-
-            return new_item
+            # 获取上传后的文件项（File-Path 已直接使用 target_name，无需重复自改名）
+            return self._delay_get_item(target_path, refresh=True)
 
         except Exception as e:
             logger.error(f"【OpenList】上传文件 {path} 失败：{e}")
             return None
+        finally:
+            if progress_callback:
+                progress_callback(100)
 
     @staticmethod
     def __get_upload_hash_headers(path: Path) -> dict:
@@ -804,29 +836,17 @@ class Alist(StorageBase, metaclass=WeakSingleton):
         :param new_name: 新文件名
         :return: 是否复制成功
         """
-        resp = RequestUtils(headers=self.__get_header_with_token()).post_res(
-            self.__get_api_url("/api/fs/copy"),
-            json={
+        if not self._is_safe_single_name(new_name):
+            logger.warn(f"【OpenList】复制目标文件名非法：{new_name}")
+            return False
+        resp, result = self._post_api(
+            "/api/fs/copy",
+            {
                 "src_dir": Path(fileitem.path).parent.as_posix(),
                 "dst_dir": path.as_posix(),
                 "names": [fileitem.name],
             },
         )
-        """
-        {
-            "src_dir": "string",
-            "dst_dir": "string",
-            "names": [
-                "string"
-            ]
-        }
-        ======================================
-        {
-            "code": 200,
-            "message": "success",
-            "data": null
-        }
-        """
         if resp is None:
             logger.warn(
                 f"【OpenList】请求复制文件 {fileitem.path} 失败，无法连接alist服务"
@@ -837,18 +857,17 @@ class Alist(StorageBase, metaclass=WeakSingleton):
                 f"【OpenList】请求复制文件 {fileitem.path} 失败，状态码：{resp.status_code}"
             )
             return False
-
-        result = resp.json()
-        if result["code"] != 200:
+        if not isinstance(result, dict) or result.get("code") != 200:
             logger.warn(
-                f"【OpenList】复制文件 {fileitem.path} 失败，错误信息：{result['message']}"
+                f"【OpenList】复制文件 {fileitem.path} 失败，错误信息：{result.get('message') if isinstance(result, dict) else '响应异常'}"
             )
             return False
         # 重命名
         if fileitem.name != new_name:
             new_item = self._delay_get_item(path / fileitem.name, refresh=True)
-            if new_item:
-                self.rename(new_item, new_name)
+            if new_item and not self.rename(new_item, new_name):
+                logger.warn(f"【OpenList】复制后重命名失败：{new_item.path} -> {new_name}")
+                return False
         return True
 
     def copy_item(
@@ -875,54 +894,64 @@ class Alist(StorageBase, metaclass=WeakSingleton):
 
     def move(self, fileitem: schemas.FileItem, path: Path, new_name: str) -> bool:
         """
-        移动文件
+        移动文件；若需先重命名，重命名失败立即中止防止误移同名无关文件，移动失败则回滚原名。
         :param fileitem: 文件项
         :param path: 目标目录
         :param new_name: 新文件名
         :return: 是否移动成功
         """
-        # 先重命名
+        if not self._is_safe_single_name(new_name):
+            logger.warn(f"【OpenList】移动目标文件名非法：{new_name}")
+            return False
+        src_dir = Path(fileitem.path).parent
+        renamed = False
         if fileitem.name != new_name:
-            self.rename(fileitem, new_name)
-        resp = RequestUtils(headers=self.__get_header_with_token()).post_res(
-            self.__get_api_url("/api/fs/move"),
-            json={
-                "src_dir": Path(fileitem.path).parent.as_posix(),
+            if not self.rename(fileitem, new_name):
+                logger.warn(
+                    f"【OpenList】移动前重命名失败，取消移动：{fileitem.path} -> {new_name}"
+                )
+                return False
+            renamed = True
+
+        resp, result = self._post_api(
+            "/api/fs/move",
+            {
+                "src_dir": src_dir.as_posix(),
                 "dst_dir": path.as_posix(),
                 "names": [new_name],
             },
         )
-        """
-        {
-            "src_dir": "string",
-            "dst_dir": "string",
-            "names": [
-                "string"
-            ]
-        }
-        ======================================
-        {
-            "code": 200,
-            "message": "success",
-            "data": null
-        }
-        """
-        if resp is None:
-            logger.warn(
-                f"【OpenList】请求移动文件 {fileitem.path} 失败，无法连接alist服务"
-            )
-            return False
-        if resp.status_code != 200:
-            logger.warn(
-                f"【OpenList】请求移动文件 {fileitem.path} 失败，状态码：{resp.status_code}"
-            )
-            return False
-
-        result = resp.json()
-        if result["code"] != 200:
-            logger.warn(
-                f"【OpenList】移动文件 {fileitem.path} 失败，错误信息：{result['message']}"
-            )
+        move_ok = (
+            resp is not None
+            and resp.status_code == 200
+            and isinstance(result, dict)
+            and result.get("code") == 200
+        )
+        if not move_ok:
+            if resp is None:
+                logger.warn(
+                    f"【OpenList】请求移动文件 {fileitem.path} 失败，无法连接alist服务"
+                )
+            elif resp.status_code != 200:
+                logger.warn(
+                    f"【OpenList】请求移动文件 {fileitem.path} 失败，状态码：{resp.status_code}"
+                )
+            else:
+                logger.warn(
+                    f"【OpenList】移动文件 {fileitem.path} 失败，错误信息：{result.get('message') if isinstance(result, dict) else '响应异常'}"
+                )
+            if renamed and fileitem.name:
+                renamed_path = self._format_item_path(src_dir / new_name, fileitem.type == "dir")
+                renamed_item = schemas.FileItem(
+                    storage=self.schema.value,
+                    type=fileitem.type,
+                    path=renamed_path,
+                    name=new_name,
+                )
+                if not self.rename(renamed_item, fileitem.name):
+                    logger.warn(
+                        f"【OpenList】移动失败后回滚文件名失败：{renamed_path} -> {fileitem.name}"
+                    )
             return False
         return True
 
@@ -958,8 +987,13 @@ class Alist(StorageBase, metaclass=WeakSingleton):
         pass
 
     @staticmethod
-    def __parse_timestamp(time_str: str) -> float:
+    def __parse_timestamp(time_str: Optional[str]) -> Optional[float]:
         """
-        直接使用 ISO 8601 格式解析时间
+        直接使用 ISO 8601 格式解析时间，空串或格式错误返回 None
         """
-        return datetime.fromisoformat(time_str).timestamp()
+        if not time_str:
+            return None
+        try:
+            return datetime.fromisoformat(str(time_str).replace("Z", "+00:00")).timestamp()
+        except (ValueError, TypeError):
+            return None

@@ -91,6 +91,9 @@ class TransferFileAction(BaseAction):
                 if self.check_cache(workflow_id, cache_key):
                     logger.info(f"{download.path} 已整理过，跳过")
                     continue
+                if not download.path:
+                    logger.info(f"下载任务 {download.download_id} 缺少本地路径，跳过")
+                    continue
                 fileitem = storagechain.get_file_item(storage="local", path=Path(download.path))
                 if not fileitem:
                     logger.info(f"文件 {download.path} 不存在")
@@ -113,6 +116,9 @@ class TransferFileAction(BaseAction):
             for fileitem in copy.deepcopy(context.fileitems):
                 if not check_continue():
                     break
+                if not fileitem.path:
+                    logger.info("文件项缺少路径，跳过")
+                    continue
                 # 检查缓存
                 cache_key = f"{fileitem.path}"
                 if self.check_cache(workflow_id, cache_key):
@@ -136,9 +142,9 @@ class TransferFileAction(BaseAction):
                 # 记录已整理的文件
                 self.save_cache(workflow_id, cache_key)
 
-        if self._fileitems:
+        if params.source == "downloads" and self._fileitems:
             context.fileitems.extend(self._fileitems)
-        elif _failed_count:
+        elif not self._fileitems and _failed_count:
             self._has_error = True
 
         self.job_done(f"整理成功 {len(self._fileitems)} 个文件，失败 {_failed_count} 个")

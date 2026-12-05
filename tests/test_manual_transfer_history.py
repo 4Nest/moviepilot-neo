@@ -275,7 +275,7 @@ def test_successful_move_history_is_found_by_current_destination():
 
 
 def test_manual_transfer_removes_failed_history_before_retry(monkeypatch):
-    """失败历史不应阻塞手动整理，并应在重试前清理旧目标和记录。"""
+    """失败历史不应阻塞手动整理，且只清理失败历史记录，绝不删除可能指向受保护正片的旧目标。"""
     chain = make_transfer_chain()
     fileitem = make_fileitem("/downloads/Test.Show.S01E01.mkv")
     old_dest = make_fileitem("/library/Test Show/Test.Show.S01E01.mkv")
@@ -308,7 +308,6 @@ def test_manual_transfer_removes_failed_history_before_retry(monkeypatch):
     assert state is True
     assert message == ""
     assert deleted == [
-        ("target", old_dest.path),
         ("history", history.id),
     ]
     assert planned == [fileitem.path]

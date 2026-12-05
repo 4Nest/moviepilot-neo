@@ -219,9 +219,8 @@ class TheMovieDbModule(_ModuleBase):
         # 每季年份
         if season_years:
             mediainfo.season_years = season_years
-        # 所有剧集组
+        # 当前选中的剧集组（保留 mediainfo.episode_groups 原有的全部剧集组列表不被单组季列表覆写）
         mediainfo.episode_group = episode_group
-        mediainfo.episode_groups = group_seasons
 
     @staticmethod
     def _build_search_medias_result(meta: MetaBase, results: Optional[List[dict]]) -> List[MediaInfo]:
@@ -1184,22 +1183,29 @@ class TheMovieDbModule(_ModuleBase):
         self.cache.save()
 
     @staticmethod
-    def _validate_obtain_images_params(mediainfo: MediaInfo) -> Optional[MediaInfo]:
+    def _validate_obtain_images_params(
+        mediainfo: MediaInfo,
+    ) -> Tuple[bool, Optional[MediaInfo]]:
         """
-        验证 obtain_images 参数
-        :param mediainfo: 媒体信息
-        :return: None 表示不处理，MediaInfo 表示继续处理
+        验证 obtain_images 参数。
+        返回 ``(should_fetch, early_return)``：
+        - ``(True, None)`` 表示校验通过，需要调用 TMDB 接口补充图片；
+        - ``(False, early_return)`` 表示跳过接口调用并直接返回 ``early_return``。
         """
+        if not mediainfo:
+            return False, None
         if mediainfo.source != "themoviedb" and settings.RECOGNIZE_SOURCE != "themoviedb":
-            return None
+            return False, None
         if not mediainfo.tmdb_id:
-            return mediainfo
-        if mediainfo.logo_path \
-                and mediainfo.poster_path \
-                and mediainfo.backdrop_path:
+            return False, None
+        if (
+            mediainfo.logo_path
+            and mediainfo.poster_path
+            and mediainfo.backdrop_path
+        ):
             # 没有图片缺失
-            return mediainfo
-        return None
+            return False, mediainfo
+        return True, None
 
     @staticmethod
     def _pick_best_tmdb_image(images: list) -> Optional[str]:
@@ -1227,7 +1233,9 @@ class TheMovieDbModule(_ModuleBase):
         :return: 更新后的媒体信息
         """
         if isinstance(images, list):
-            images = images[0]
+            images = images[0] if images else {}
+        if not isinstance(images, dict):
+            return mediainfo
         # 背景图
         if not mediainfo.backdrop_path:
             if image_path := cls._pick_best_tmdb_image(images.get("backdrops")):
@@ -1249,8 +1257,8 @@ class TheMovieDbModule(_ModuleBase):
         :return: 更新后的媒体信息
         """
         # 验证参数
-        result = self._validate_obtain_images_params(mediainfo)
-        if result is not None:
+        should_fetch, result = self._validate_obtain_images_params(mediainfo)
+        if not should_fetch:
             return result
 
         # 调用TMDB图片接口
@@ -1277,8 +1285,8 @@ class TheMovieDbModule(_ModuleBase):
         :return: 更新后的媒体信息
         """
         # 验证参数
-        result = self._validate_obtain_images_params(mediainfo)
-        if result is not None:
+        should_fetch, result = self._validate_obtain_images_params(mediainfo)
+        if not should_fetch:
             return result
 
         # 调用TMDB图片接口

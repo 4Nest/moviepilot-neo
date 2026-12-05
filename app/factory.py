@@ -59,6 +59,24 @@ async def localized_http_exception_handler(
     )
 
 
+def _resolve_cors_policy() -> tuple[list[str], bool]:
+    """
+    解析安全的 CORS 来源与凭据策略。
+
+    当 ALLOWED_HOSTS 包含通配符 "*" 或为空时，必须关闭 allow_credentials，
+    避免 Starlette CORSMiddleware 反射任意 Origin 并允许跨站附带 Cookie；
+    仅在显式配置白名单来源列表时启用 allow_credentials=True。
+    """
+    raw_hosts = [
+        str(host).strip()
+        for host in (settings.ALLOWED_HOSTS or [])
+        if str(host).strip()
+    ]
+    if not raw_hosts or "*" in raw_hosts:
+        return ["*"], False
+    return raw_hosts, True
+
+
 def create_app() -> FastAPI:
     """
     创建并配置 FastAPI 应用实例。
@@ -78,10 +96,11 @@ def create_app() -> FastAPI:
     _app.add_exception_handler(HTTPException, localized_http_exception_handler)
 
     # 配置 CORS 中间件
+    allow_origins, allow_credentials = _resolve_cors_policy()
     _app.add_middleware(
         CORSMiddleware,  # noqa
-        allow_origins=settings.ALLOWED_HOSTS,
-        allow_credentials=True,
+        allow_origins=allow_origins,
+        allow_credentials=allow_credentials,
         allow_methods=["*"],
         allow_headers=["*"],
     )

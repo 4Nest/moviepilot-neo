@@ -6,7 +6,13 @@ from fastapi import APIRouter, Depends
 from app import schemas
 from app.chain.download import DownloadChain
 from app.chain.media import MediaChain
-from app.chain.torrents import TorrentsChain
+from app.chain.torrents import (
+    TorrentsChain,
+    async_torrents_cache_lock,
+    build_legacy_torrent_cache_hash,
+    build_torrent_cache_hash,
+    slim_mediainfo_for_cache,
+)
 from app.core.config import settings
 from app.core.context import MediaInfo
 from app.core.metainfo import MetaInfo
@@ -16,10 +22,22 @@ from app.db.user_oper import (
     get_current_admin_async,
 )
 from app.log import logger
-from app.utils.crypto import HashUtils
 from app.utils.media import resolve_media_identity
 
 router = APIRouter()
+
+
+def _find_matching_cache_index(contexts: list, torrent_hash: str) -> Optional[int]:
+    """
+    优先按包含 enclosure/size 的精确哈希定位单条缓存，未命中时再向后兼容旧版 title+description 哈希。
+    """
+    for idx, context in enumerate(contexts):
+        if build_torrent_cache_hash(context.torrent_info) == torrent_hash:
+            return idx
+    for idx, context in enumerate(contexts):
+        if build_legacy_torrent_cache_hash(context.torrent_info) == torrent_hash:
+            return idx
+    return None
 
 
 @router.get("/cache", summary="获取种子缓存", response_model=schemas.Response)
@@ -42,9 +60,7 @@ async def torrents_cache(_: User = Depends(get_current_admin_async)):
     torrent_data = []
     for domain, contexts in cache_info.items():
         for context in contexts:
-            torrent_hash = HashUtils.md5(
-                f"{context.torrent_info.title}{context.torrent_info.description}"
-            )
+            torrent_hash = build_torrent_cache_hash(context.torrent_info)
             torrent_data.append(
                 {
                     "hash": torrent_hash,
@@ -102,28 +118,24 @@ async def delete_cache(
     torrents_chain = TorrentsChain()
 
     try:
-        # 获取当前缓存
-        cache_data = await torrents_chain.async_get_torrents()
+        async with async_torrents_cache_lock():
+            # 持锁获取并更新当前缓存，防止与定时 refresh() 并发互相覆盖
+            cache_data = await torrents_chain.async_get_torrents()
 
-        if domain not in cache_data:
-            return schemas.Response(success=False, message=f"站点 {domain} 缓存不存在")
+            if domain not in cache_data:
+                return schemas.Response(success=False, message=f"站点 {domain} 缓存不存在")
 
-        # 查找并删除指定种子
-        original_count = len(cache_data[domain])
-        cache_data[domain] = [
-            context
-            for context in cache_data[domain]
-            if HashUtils.md5(
-                f"{context.torrent_info.title}{context.torrent_info.description}"
-            )
-            != torrent_hash
-        ]
+            # 查找并仅删除命中的目标种子，避免同标题不同版本被连坐误删
+            domain_contexts = list(cache_data[domain])
+            target_idx = _find_matching_cache_index(domain_contexts, torrent_hash)
+            if target_idx is None:
+                return schemas.Response(success=False, message="未找到指定的种子")
 
-        if len(cache_data[domain]) == original_count:
-            return schemas.Response(success=False, message="未找到指定的种子")
+            domain_contexts.pop(target_idx)
+            cache_data[domain] = domain_contexts
 
-        # 保存更新后的缓存
-        await torrents_chain.async_save_cache(cache_data, torrents_chain.cache_file)
+            # 保存更新后的缓存
+            await torrents_chain.async_save_cache(cache_data, torrents_chain.cache_file)
 
         return schemas.Response(success=True, message="种子删除成功")
     except Exception as e:
@@ -201,31 +213,23 @@ async def reidentify_cache(
     media_chain = MediaChain()
 
     try:
-        # 获取当前缓存
-        cache_data = await torrents_chain.async_get_torrents()
-
-        if domain not in cache_data:
-            return schemas.Response(success=False, message=f"站点 {domain} 缓存不存在")
-
-        # 查找指定种子
-        target_context = None
-        for context in cache_data[domain]:
-            if (
-                HashUtils.md5(
-                    f"{context.torrent_info.title}{context.torrent_info.description}"
-                )
-                == torrent_hash
-            ):
-                target_context = context
-                break
-
-        if not target_context:
-            return schemas.Response(success=False, message="未找到指定的种子")
+        # 先在锁保护下定位目标种子信息（将耗时远端识别放到锁外执行）
+        async with async_torrents_cache_lock():
+            cache_snapshot = await torrents_chain.async_get_torrents()
+            if domain not in cache_snapshot:
+                return schemas.Response(success=False, message=f"站点 {domain} 缓存不存在")
+            target_idx = _find_matching_cache_index(cache_snapshot[domain], torrent_hash)
+            if target_idx is None:
+                return schemas.Response(success=False, message="未找到指定的种子")
+            target_snapshot = cache_snapshot[domain][target_idx]
+            target_title = target_snapshot.torrent_info.title
+            target_description = target_snapshot.torrent_info.description
+            target_exact_hash = build_torrent_cache_hash(target_snapshot.torrent_info)
 
         # 重新识别
         meta = MetaInfo(
-            title=target_context.torrent_info.title,
-            subtitle=target_context.torrent_info.description,
+            title=target_title,
+            subtitle=target_description,
         )
         if tmdbid or doubanid or bangumiid or anilistid or media_source or media_id:
             # 手动指定媒体信息
@@ -246,26 +250,34 @@ async def reidentify_cache(
             # 创建空的媒体信息
             mediainfo = MediaInfo()
         else:
-            # 清理多余数据
-            mediainfo.clear()
+            # 裁剪重字段但保留 production_countries/genres/spoken_languages 等过滤规则字段
+            mediainfo = slim_mediainfo_for_cache(mediainfo)
 
         media_source_value, recognized_id = resolve_media_identity(media=mediainfo)
         recognized = bool(media_source_value and recognized_id)
 
-        # 保存修改前上下文快照，以便同步清除前后身份对应的普通下载失败冷却
-        original_context = copy.copy(target_context)
-
-        # 更新上下文中的媒体信息及识别状态
-        target_context.meta_info = meta
-        target_context.media_info = mediainfo
-        target_context.match_source = str(media_source_value) if recognized else "unknown"
-        target_context.candidate_recognized = recognized
-        target_context.media_info_is_target = False
-        target_context.media_recognize_fail_count = 0 if recognized else 1
-
-        # 保存更新后的缓存
+        # 持锁重新读取最新缓存合并写回，避免覆盖并发 refresh() 写入的新种子
         try:
-            await torrents_chain.async_save_cache(cache_data, torrents_chain.cache_file)
+            async with async_torrents_cache_lock():
+                cache_data = await torrents_chain.async_get_torrents()
+                if domain not in cache_data:
+                    return schemas.Response(success=False, message=f"站点 {domain} 缓存不存在")
+                latest_idx = _find_matching_cache_index(cache_data[domain], target_exact_hash)
+                if latest_idx is None:
+                    latest_idx = _find_matching_cache_index(cache_data[domain], torrent_hash)
+                if latest_idx is None:
+                    return schemas.Response(success=False, message="未找到指定的种子")
+                target_context = cache_data[domain][latest_idx]
+                # 保存修改前上下文快照，以便同步清除前后身份对应的普通下载失败冷却
+                original_context = copy.copy(target_context)
+                # 更新上下文中的媒体信息及识别状态
+                target_context.meta_info = meta
+                target_context.media_info = mediainfo
+                target_context.match_source = str(media_source_value) if recognized else "unknown"
+                target_context.candidate_recognized = recognized
+                target_context.media_info_is_target = False
+                target_context.media_recognize_fail_count = 0 if recognized else 1
+                await torrents_chain.async_save_cache(cache_data, torrents_chain.cache_file)
         except Exception as save_err:
             logger.error(f"重新识别后保存种子缓存失败：{save_err}")
             return schemas.Response(success=False, message="种子缓存保存失败，请稍后重试")

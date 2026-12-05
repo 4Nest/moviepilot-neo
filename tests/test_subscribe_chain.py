@@ -295,6 +295,8 @@ def _load_subscribe_chain_class():
     helper_torrent_module.TorrentHelper = type("TorrentHelper", (), {})
     if not hasattr(helper_torrent_module, "normalize_filter_pattern"):
         helper_torrent_module.normalize_filter_pattern = lambda field, pattern: pattern
+    if not hasattr(helper_torrent_module, "resolve_runtime_filter_pattern"):
+        helper_torrent_module.resolve_runtime_filter_pattern = lambda field, pattern: pattern
     if not hasattr(helper_torrent_module, "is_non_video_audio_torrent"):
         helper_torrent_module.is_non_video_audio_torrent = lambda *args, **kwargs: False
 
@@ -486,15 +488,15 @@ class SubscribeChainTest(TestCase):
     def test_match_title_fallback_calls_torrent_match_from_class(self):
         """确保标题兜底匹配不依赖 TorrentHelper 实例绑定。"""
 
-        class _ReachedTitleMatch(Exception):
-            """标记测试已经进入标题匹配函数体。"""
+        reached = []
 
         class _PlainTorrentHelper:
             """模拟需要按类调用的 TorrentHelper 形态。"""
 
             def match_torrent(mediainfo, torrent_meta, torrent):
                 """标记类级调用已经正确进入匹配逻辑。"""
-                raise _ReachedTitleMatch
+                reached.append((mediainfo, torrent_meta, torrent))
+                return False
 
             def filter_torrent(self, *args, **kwargs):
                 """保持订阅匹配后续过滤流程可继续执行。"""
@@ -546,13 +548,16 @@ class SubscribeChainTest(TestCase):
                 season=subscribe.season, episodes=[1], total_episode=subscribe.total_episode,
             )},
         })
+        chain.finish_subscribe_or_not = lambda **kwargs: None
 
         with patch.object(SUBSCRIBE_CHAIN_MODULE, "SubscribeOper", _SubscribeOper), patch.object(
             SUBSCRIBE_CHAIN_MODULE,
             "TorrentHelper",
             _PlainTorrentHelper,
-        ), self.assertRaises(_ReachedTitleMatch):
+        ):
             chain.match({"test.example": [context]})
+
+        self.assertEqual(len(reached), 1)
 
     def test_match_accepts_special_season_zero_candidate(self):
         """S0 订阅应允许 S00 候选资源进入下载候选，不能按未指定季处理。"""

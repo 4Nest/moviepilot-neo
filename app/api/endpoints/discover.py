@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Annotated, Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, Query
 
@@ -21,6 +21,8 @@ from app.schemas import DiscoverSourceEventData
 from app.schemas.types import ChainEventType, MediaType
 
 router = APIRouter()
+PageParam = Annotated[int, Query(ge=1)]
+CountParam = Annotated[int, Query(ge=1)]
 
 
 def _extract_bangumi_weekday(media: MediaInfo) -> Optional[int]:
@@ -73,8 +75,8 @@ async def bangumi(
     cat: Optional[int] = None,
     sort: Optional[str] = "rank",
     year: Optional[str] = None,
-    page: Optional[int] = 1,
-    count: Optional[int] = 30,
+    page: PageParam = 1,
+    count: CountParam = 30,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
@@ -134,8 +136,8 @@ async def bilibili(
     _copyright: Optional[str] = Query(default=None, alias="_copyright"),
     year: Optional[str] = None,
     exclude_short_drama: Optional[bool] = False,
-    page: Optional[int] = 1,
-    count: Optional[int] = 30,
+    page: PageParam = 1,
+    count: CountParam = 30,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
@@ -172,8 +174,8 @@ async def tencentvideo(
     ipay: Optional[str] = None,
     characteristic: Optional[str] = None,
     exclude_short_drama: Optional[bool] = False,
-    page: Optional[int] = 1,
-    count: Optional[int] = 30,
+    page: PageParam = 1,
+    count: CountParam = 30,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
@@ -203,8 +205,8 @@ async def mangguo(
     year: Optional[str] = None,
     chargeInfo: Optional[str] = None,
     exclude_short_drama: Optional[bool] = False,
-    page: Optional[int] = 1,
-    count: Optional[int] = 30,
+    page: PageParam = 1,
+    count: CountParam = 30,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
@@ -230,8 +232,8 @@ async def mangguo(
 async def douban_movies(
     sort: Optional[str] = "R",
     tags: Optional[str] = "",
-    page: Optional[int] = 1,
-    count: Optional[int] = 30,
+    page: PageParam = 1,
+    count: CountParam = 30,
     exclude_short_drama: Optional[bool] = False,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
@@ -259,8 +261,8 @@ async def douban_movies(
 async def douban_tvs(
     sort: Optional[str] = "R",
     tags: Optional[str] = "",
-    page: Optional[int] = 1,
-    count: Optional[int] = 30,
+    page: PageParam = 1,
+    count: CountParam = 30,
     exclude_short_drama: Optional[bool] = False,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
@@ -298,7 +300,7 @@ async def tmdb_movies(
     with_networks: Optional[str] = "",
     with_runtime_gte: Optional[int] = 0,
     exclude_short_drama: Optional[bool] = False,
-    page: Optional[int] = 1,
+    page: PageParam = 1,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
@@ -337,7 +339,7 @@ async def tmdb_tvs(
     with_networks: Optional[str] = "",
     with_runtime_gte: Optional[int] = 0,
     exclude_short_drama: Optional[bool] = False,
-    page: Optional[int] = 1,
+    page: PageParam = 1,
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """

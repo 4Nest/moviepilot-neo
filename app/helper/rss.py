@@ -1,5 +1,6 @@
 from collections import deque
 from html import unescape
+from html.entities import html5 as _HTML5_ENTITIES
 from io import BytesIO
 import math
 import re
@@ -36,6 +37,15 @@ _XML_DECL_ENCODING_RE = re.compile(
     r"(^\s*\ufeff?<\?xml\b[^>]*?\bencoding\s*=\s*)([\"'])[^\"']+\2",
     re.IGNORECASE,
 )
+_XML_BUILTIN_ENTITIES = frozenset({"amp", "lt", "gt", "quot", "apos"})
+_HTML_NAMED_ENTITY_RE = re.compile(r"&([A-Za-z][A-Za-z0-9]{1,31});")
+_CDATA_SPLIT_RE = re.compile(r"(<!\[CDATA\[.*?\]\]>)", re.DOTALL)
+_STANDARD_FEED_NAMESPACES = frozenset({
+    "",
+    "http://www.w3.org/2005/Atom",
+    "http://purl.org/rss/1.0/",
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+})
 # 控制字符清洗：删除不可见非法控制符（与 lxml XML recover 一致），标题中的制表/换行归一为空格。
 _INVALID_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
 _TITLE_WHITESPACE_CTRL_RE = re.compile(r"[\t\r\n]+")
@@ -63,6 +73,61 @@ def _rewrite_xml_encoding_utf8(xml_text: str) -> str:
     if "<?xml" not in xml_text[:128].lower():
         return xml_text
     return _XML_DECL_ENCODING_RE.sub(r'\1"utf-8"', xml_text, count=1)
+
+
+def _normalize_html_named_entities_for_xml(xml_text: str) -> str:
+    """
+    将 XML 非 CDATA 区域中的 HTML 命名实体（如 &mdash;、&nbsp;）安全转换为数值字符引用，
+    防止 lxml 在 resolve_entities=False 模式下丢失实体或截断后续文本，同时避免触发外部实体解析。
+    """
+    if not xml_text or "&" not in xml_text:
+        return xml_text
+
+    def _replace_entity(match: re.Match) -> str:
+        name = match.group(1)
+        if name in _XML_BUILTIN_ENTITIES:
+            return match.group(0)
+        resolved = _HTML5_ENTITIES.get(f"{name};")
+        if not resolved:
+            return match.group(0)
+        return "".join(f"&#{ord(ch)};" for ch in resolved)
+
+    parts = _CDATA_SPLIT_RE.split(xml_text)
+    for idx in range(0, len(parts), 2):
+        if "&" in parts[idx]:
+            parts[idx] = _HTML_NAMED_ENTITY_RE.sub(_replace_entity, parts[idx])
+    return "".join(parts)
+
+
+def _select_direct_child_nodes(item_node, local_names: Tuple[str, ...]) -> list:
+    """
+    从 <item>/<entry> 直接子节点按 local-name 查找匹配节点，避免误抓嵌套 <source><title>
+    或扩展命名空间 <media:title>，同时完整兼容 Atom/RDF 默认命名空间。
+    """
+    primary: list = []
+    fallback: list = []
+    targets = frozenset(name.lower() for name in local_names)
+    for child in item_node:
+        if not isinstance(child.tag, str):
+            continue
+        qname = etree.QName(child)
+        if qname.localname.lower() not in targets:
+            continue
+        namespace = qname.namespace or ""
+        if namespace in _STANDARD_FEED_NAMESPACES:
+            primary.append(child)
+        else:
+            fallback.append(child)
+    return primary or fallback
+
+
+def _extract_xml_node_text(node) -> str:
+    """
+    提取 XML 节点的完整文本（覆盖内联标签、CDATA 及注释分割文本），避免 node.text 截断。
+    """
+    if node is None:
+        return ""
+    return "".join(node.itertext())
 
 
 def _sanitize_rss_title(title: Any) -> str:
@@ -643,18 +708,19 @@ class RssHelper:
     @staticmethod
     def _extract_xml_item_identity(item_node) -> Tuple[str, str, str]:
         """提取单个 XML <item>/<entry> 节点的标准化 (title, link, enclosure) 标识，用于按内容精准对齐。"""
-        title_nodes = item_node.xpath(".//title")
-        raw_title = title_nodes[0].text if title_nodes and title_nodes[0].text else ""
+        title_nodes = _select_direct_child_nodes(item_node, ("title",))
+        raw_title = _extract_xml_node_text(title_nodes[0]) if title_nodes else ""
         norm_title = _sanitize_rss_title(raw_title)
 
-        link_nodes = item_node.xpath(".//link")
+        link_nodes = _select_direct_child_nodes(item_node, ("link",))
         link = ""
         atom_enclosure = ""
         for link_node in link_nodes:
             href = (link_node.get("href") or "").strip()
             if not href:
-                if not link and link_node.text:
-                    link = link_node.text.strip()
+                link_text = _extract_xml_node_text(link_node).strip()
+                if not link and link_text:
+                    link = link_text
                 continue
             relation = (link_node.get("rel") or "").strip().lower()
             if relation == "enclosure":
@@ -663,7 +729,7 @@ class RssHelper:
             elif not link and relation in ("", "alternate"):
                 link = href
 
-        enclosure_nodes = item_node.xpath(".//enclosure")
+        enclosure_nodes = _select_direct_child_nodes(item_node, ("enclosure",))
         enclosure = atom_enclosure
         if not enclosure and enclosure_nodes:
             enclosure = (enclosure_nodes[0].get("url") or "").strip()
@@ -673,16 +739,18 @@ class RssHelper:
 
     @staticmethod
     def _extract_xml_item_pubdate(item_node):
-        """从 XML 节点容错提取并转换发布时间（兼容星期几写错的 RFC 2822 日期）。"""
-        pubdate_nodes = item_node.xpath("./pubDate | ./published | ./updated")
+        """从 XML 节点容错提取并转换发布时间（兼容星期几写错的 RFC 2822 日期与默认命名空间）。"""
+        pubdate_nodes = _select_direct_child_nodes(item_node, ("pubDate", "published", "updated"))
         if not pubdate_nodes:
             pubdate_nodes = item_node.xpath(
-                './/*[local-name()="pubDate"] | .//*[local-name()="published"] | .//*[local-name()="updated"]'
+                './/*[local-name()="pubDate" or local-name()="published" or local-name()="updated"]'
             )
-        if pubdate_nodes and pubdate_nodes[0].text:
-            parsed = StringUtils.get_time(pubdate_nodes[0].text)
-            if parsed is not None:
-                return parsed.astimezone(tz=None)
+        if pubdate_nodes:
+            pubdate_text = _extract_xml_node_text(pubdate_nodes[0]).strip()
+            if pubdate_text:
+                parsed = StringUtils.get_time(pubdate_text)
+                if parsed is not None:
+                    return parsed.astimezone(tz=None)
         return ""
 
     @classmethod
@@ -706,7 +774,7 @@ class RssHelper:
         parser = None
         root = None
         try:
-            normalized_xml = _rewrite_xml_encoding_utf8(ret_xml)
+            normalized_xml = _normalize_html_named_entities_for_xml(_rewrite_xml_encoding_utf8(ret_xml))
             parser = etree.XMLParser(
                 recover=True,
                 strip_cdata=False,
@@ -717,7 +785,7 @@ class RssHelper:
             root = etree.fromstring(normalized_xml.encode("utf-8"), parser=parser)
             if root is None:
                 return
-            xml_items = root.xpath(".//item | .//entry")
+            xml_items = root.xpath('.//*[local-name()="item" or local-name()="entry"]')
             by_triple: dict[Tuple[str, str, str], deque[int]] = {}
             by_enclosure: dict[str, deque[int]] = {}
             by_link: dict[str, deque[int]] = {}
@@ -928,12 +996,29 @@ class RssHelper:
     def _response_status(self, response, url: str) -> Literal["valid", "expired", "error"]:
         """
         在解析前统一检查响应体积、登录/过期特征与 HTTP 状态码。
+        先通过编码检测解码原始字节，避免 403/401 无 charset 头时中文过期提示乱码导致漏判。
         """
         raw_data = getattr(response, "content", None) or b""
         if len(raw_data) > self.MAX_RSS_SIZE:
             logger.warning(f"RSS文件过大: {len(raw_data) / 1024 / 1024:.1f}MB，跳过解析")
             return "error"
-        text = getattr(response, "text", None) or ""
+        text = ""
+        if raw_data:
+            try:
+                text = RequestUtils.get_decoded_xml_content(
+                    response,
+                    performance_mode=settings.ENCODING_DETECTION_PERFORMANCE_MODE,
+                    confidence_threshold=settings.ENCODING_DETECTION_MIN_CONFIDENCE,
+                ) or ""
+            except Exception:
+                text = ""
+            if not text:
+                try:
+                    text = raw_data.decode("utf-8", errors="ignore")
+                except Exception:
+                    text = ""
+        if not text:
+            text = getattr(response, "text", None) or ""
         status_code = getattr(response, "status_code", 0)
         if status_code in (200, 401, 403) or "rss" in text.casefold() or "login" in text.casefold():
             if is_rss_expired_text(text):
@@ -1013,7 +1098,8 @@ class RssHelper:
                 # 使用lxml.etree解析XML
                 parser = None
                 try:
-                    # 创建解析器，禁用网络访问以提高安全性和性能
+                    # 创建解析器，禁用网络访问以提高安全性和性能；先转换 HTML 命名实体防止截断
+                    lxml_xml = _normalize_html_named_entities_for_xml(ret_xml)
                     parser = etree.XMLParser(
                         recover=True,  # 容错模式
                         strip_cdata=False,  # 保留CDATA
@@ -1021,15 +1107,15 @@ class RssHelper:
                         no_network=True,  # 禁用网络访问
                         huge_tree=False  # 禁用大文档解析，避免内存问题
                     )
-                    root = etree.fromstring(ret_xml.encode('utf-8'), parser=parser)
+                    root = etree.fromstring(lxml_xml.encode('utf-8'), parser=parser)
                 except etree.XMLSyntaxError as xml_error:
                     logger.debug(f"XML解析失败：{str(xml_error)}，尝试HTML解析")
                     # 如果XML解析失败，尝试作为HTML解析
                     try:
                         root = etree.HTML(_strip_xml_declaration(ret_xml))
                         if root is not None:
-                            # 查找RSS根节点
-                            rss_root = root.xpath('//rss | //feed')
+                            # 查找RSS根节点（兼容默认命名空间及 RDF）
+                            rss_root = root.xpath('//*[local-name()="rss" or local-name()="feed" or local-name()="rdf"]')
                             if rss_root:
                                 root = rss_root[0]
                     except Exception as e:
@@ -1050,8 +1136,8 @@ class RssHelper:
                     logger.error("无法解析RSS内容")
                     return False
 
-                # 查找所有item或entry节点
-                items = root.xpath('.//item | .//entry')
+                # 查找所有item或entry节点（使用 local-name 兼容 Atom/RDF 默认命名空间）
+                items = root.xpath('.//*[local-name()="item" or local-name()="entry"]')
 
                 # 限制处理的条目数量
                 items_count = min(len(items), self.MAX_RSS_ITEMS)
@@ -1060,28 +1146,29 @@ class RssHelper:
                 try:
                     for item in items[:items_count]:
                         try:
-                            # 使用xpath提取信息，更高效
-                            title_nodes = item.xpath('.//title')
-                            title = title_nodes[0].text if title_nodes and title_nodes[0].text else ""
+                            # 仅提取直接子节点并兼容命名空间，防止 <source><title> / <media:title> 抢占主标题
+                            title_nodes = _select_direct_child_nodes(item, ("title",))
+                            title = _extract_xml_node_text(title_nodes[0]).strip() if title_nodes else ""
                             if not title:
                                 continue
 
-                            # 描述
-                            desc_nodes = item.xpath('.//description | .//summary')
-                            description = desc_nodes[0].text if desc_nodes and desc_nodes[0].text else ""
+                            # 描述（使用 itertext 完整保留内联 HTML 标签及注释间文本）
+                            desc_nodes = _select_direct_child_nodes(item, ("description", "summary"))
+                            description = _extract_xml_node_text(desc_nodes[0]).strip() if desc_nodes else ""
 
                             # 种子页面；Atom 详情与下载链接可能同时存在，不能按标签顺序覆盖
-                            link_nodes = item.xpath('.//link')
+                            link_nodes = _select_direct_child_nodes(item, ("link",))
                             link = ""
                             atom_enclosure = ""
                             atom_size = 0
                             for link_node in link_nodes:
-                                href = link_node.get('href', '')
+                                href = (link_node.get('href') or '').strip()
                                 if not href:
-                                    if not link:
-                                        link = link_node.text or ""
+                                    link_text = _extract_xml_node_text(link_node).strip()
+                                    if not link and link_text:
+                                        link = link_text
                                     continue
-                                relation = link_node.get('rel', '').strip().lower()
+                                relation = (link_node.get('rel') or '').strip().lower()
                                 if relation == 'enclosure':
                                     if not atom_enclosure:
                                         atom_enclosure = href
@@ -1090,10 +1177,10 @@ class RssHelper:
                                     link = href
 
                             # 种子链接
-                            enclosure_nodes = item.xpath('.//enclosure')
+                            enclosure_nodes = _select_direct_child_nodes(item, ("enclosure",))
                             enclosure = atom_enclosure
                             if not enclosure and enclosure_nodes:
-                                enclosure = enclosure_nodes[0].get('url', '')
+                                enclosure = (enclosure_nodes[0].get('url') or '').strip()
                             if not enclosure and not link:
                                 continue
                             # 部分RSS只有link没有enclosure
@@ -1106,20 +1193,11 @@ class RssHelper:
                                 size = _parse_rss_non_negative_int(enclosure_nodes[0].get('length'))
 
                             # 发布日期
-                            pubdate_nodes = item.xpath('./pubDate | ./published | ./updated')
-                            if not pubdate_nodes:
-                                pubdate_nodes = item.xpath('.//*[local-name()="pubDate"] | .//*[local-name()="published"] | .//*[local-name()="updated"]')
-
-                            pubdate = ""
-                            if pubdate_nodes and pubdate_nodes[0].text:
-                                pubdate = StringUtils.get_time(pubdate_nodes[0].text)
-                                if pubdate is not None:
-                                    # 转为本地时区
-                                    pubdate = pubdate.astimezone(tz=None)
+                            pubdate = self._extract_xml_item_pubdate(item)
 
                             # 获取豆瓣昵称
                             nickname_nodes = item.xpath('.//*[local-name()="creator"]')
-                            nickname = nickname_nodes[0].text if nickname_nodes and nickname_nodes[0].text else ""
+                            nickname = _extract_xml_node_text(nickname_nodes[0]).strip() if nickname_nodes else ""
 
                             ext_attrs = self._extract_item_extensions(item)
                             attr_size = ext_attrs.pop("attr_size", None)

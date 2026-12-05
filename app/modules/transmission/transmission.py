@@ -2,6 +2,7 @@ import base64
 import json
 import time
 from typing import Optional, Union, Tuple, List
+from urllib.parse import urlparse
 
 import transmission_rpc
 from transmission_rpc import Client, Torrent, File
@@ -11,16 +12,26 @@ from app.log import logger
 from app.utils.url import UrlUtils
 
 
+def _normalize_tr_tags(tags: Optional[Union[str, list]]) -> List[str]:
+    """统一拆分并清洗标签列表（strip + 去空）。"""
+    if not tags:
+        return []
+    raw_items = tags.split(",") if isinstance(tags, str) else list(tags)
+    return [str(t).strip() for t in raw_items if str(t).strip()]
+
+
 class Transmission:
     """
     Transmission下载器
     """
     # 参考transmission web，仅查询需要的参数，加速种子搜索
-    _trarg = ["id", "name", "status", "labels", "hashString", "totalSize", "percentDone", "addedDate", "trackerList",
-              "trackerStats",
-              "leftUntilDone", "rateDownload", "rateUpload", "recheckProgress", "rateDownload", "rateUpload",
-              "peersGettingFromUs", "peersSendingToUs", "uploadRatio", "uploadedEver", "downloadedEver", "downloadDir",
-              "error", "errorString", "doneDate", "queuePosition", "activityDate", "trackers"]
+    _trarg = [
+        "id", "name", "status", "labels", "hashString", "totalSize", "percentDone", "addedDate",
+        "trackerList", "trackerStats", "leftUntilDone", "rateDownload", "rateUpload", "recheckProgress",
+        "peersGettingFromUs", "peersSendingToUs", "uploadRatio", "uploadedEver", "downloadedEver",
+        "downloadDir", "error", "errorString", "doneDate", "queuePosition", "activityDate", "trackers",
+        "downloadLimit", "uploadLimit", "seedRatioLimit", "seedIdleLimit",
+    ]
 
     def __init__(self, host: Optional[str] = None, port: Optional[int] = None,
                  username: Optional[str] = None, password: Optional[str] = None,
@@ -29,12 +40,26 @@ class Transmission:
         若不设置参数，则创建配置文件设置的下载器
         """
         self.trc = None
+        self._path: Optional[str] = kwargs.get("path") or None
         if host and port:
             self._protocol, self._host, self._port = kwargs.get("protocol", "http"), host, port
+            if ":" in str(self._host) and not str(self._host).startswith("["):
+                self._host = f"[{self._host}]"
         elif host:
-            result = UrlUtils.parse_url_params(url=host)
+            raw_url = str(host).strip()
+            result = UrlUtils.parse_url_params(url=raw_url)
             if result:
-                self._protocol, self._host, self._port, path = result
+                self._protocol, parsed_host, self._port, parsed_path = result
+                self._host = (
+                    f"[{parsed_host}]"
+                    if parsed_host and ":" in parsed_host and not parsed_host.startswith("[")
+                    else parsed_host
+                )
+                raw_path = urlparse(raw_url if "://" in raw_url else f"http://{raw_url}").path
+                if raw_path and raw_path != "/":
+                    self._path = raw_path
+                elif parsed_path and parsed_path != "/":
+                    self._path = parsed_path
             else:
                 logger.error("Transmission配置不正确！")
                 return
@@ -75,13 +100,22 @@ class Transmission:
             return None
         try:
             # 登录
-            logger.info(f"正在连接 transmission：{self._protocol}://{self._host}:{self._port}")
-            trt = transmission_rpc.Client(protocol=self._protocol, # noqa
-                                          host=self._host,
-                                          port=self._port,
-                                          username=self._username,
-                                          password=self._password,
-                                          timeout=60)
+            custom_path = getattr(self, "_path", None)
+            logger.info(
+                f"正在连接 transmission：{self._protocol}://{self._host}:{self._port}"
+                f"{custom_path or '/transmission/rpc'}"
+            )
+            client_kwargs = {
+                "protocol": self._protocol,
+                "host": self._host,
+                "port": self._port,
+                "username": self._username,
+                "password": self._password,
+                "timeout": 60,
+            }
+            if custom_path:
+                client_kwargs["path"] = custom_path
+            trt = transmission_rpc.Client(**client_kwargs)  # noqa
             self.__sync_incomplete_file_suffix(trt, enabled=bool(self._rename_partial_files))
             return trt
         except Exception as err:
@@ -90,11 +124,19 @@ class Transmission:
 
     def is_inactive(self) -> bool:
         """
-        判断是否需要重连
+        判断是否需要重连（包含轻量探活，检测运行期连接失效）
         """
-        if not self._host or not self._port:
+        if not getattr(self, "_host", None) or not getattr(self, "_port", None):
             return False
-        return True if not self.trc else False
+        if not self.trc:
+            return True
+        try:
+            self.trc.session_stats()
+            return False
+        except Exception as err:
+            logger.warning(f"transmission 探活失败，标记连接失效：{err}")
+            self.trc = None
+            return True
 
     def reconnect(self):
         """
@@ -131,8 +173,7 @@ class Transmission:
                 return [], True
         if status and not isinstance(status, list):
             status = [status]
-        if tags and not isinstance(tags, list):
-            tags = tags.split(',')
+        expected_tags = _normalize_tr_tags(tags)
         ret_torrents = []
         try:
             for torrent in torrents:
@@ -140,9 +181,9 @@ class Transmission:
                 if status and torrent.status not in status:
                     continue
                 # 种子标签
-                labels = [str(tag).strip()
-                          for tag in torrent.labels] if hasattr(torrent, "labels") else []
-                if tags and not set(tags).issubset(set(labels)):
+                raw_labels = getattr(torrent, "labels", None) or []
+                labels = _normalize_tr_tags(raw_labels)
+                if expected_tags and not set(expected_tags).issubset(set(labels)):
                     continue
                 ret_torrents.append(torrent)
         finally:
@@ -150,17 +191,45 @@ class Transmission:
             del torrents
         return ret_torrents, False
 
+    @staticmethod
+    def _is_torrent_completed(torrent: Torrent) -> bool:
+        """判断 Transmission 任务是否已完成（包含做种、等待做种以及下载满 100% 后停种的任务）。"""
+        torrent_status = str(getattr(torrent, "status", "") or "").strip().lower()
+        if torrent_status in ("seeding", "seed_pending"):
+            return True
+        if torrent_status == "stopped":
+            percent_done = None
+            for attr in ("percent_done", "percentDone"):
+                try:
+                    val = getattr(torrent, attr)
+                    if val is not None:
+                        percent_done = float(val)
+                        break
+                except (AttributeError, KeyError, TypeError, ValueError):
+                    continue
+            if percent_done is not None and percent_done >= 1.0:
+                return True
+            try:
+                progress = getattr(torrent, "progress", None)
+                if progress is not None and float(progress) >= 100.0:
+                    return True
+            except (AttributeError, KeyError, TypeError, ValueError):
+                pass
+        return False
+
     def get_completed_torrents(self, ids: Union[str, list] = None,
                                tags: Union[str, list] = None) -> Optional[List[Torrent]]:
         """
-        获取已完成的种子列表
+        获取已完成的种子列表（兼容停种但 percentDone >= 1.0 的任务）
         return 种子列表, 发生错误时返回None
         """
         if not self.trc:
             return None
         try:
-            torrents, error = self.get_torrents(status=["seeding", "seed_pending"], ids=ids, tags=tags)
-            return None if error else torrents or []
+            torrents, error = self.get_torrents(ids=ids, tags=tags)
+            if error:
+                return None
+            return [torrent for torrent in (torrents or []) if self._is_torrent_completed(torrent)]
         except Exception as err:
             logger.error(f"获取已完成的种子列表出错：{str(err)}")
             return None
@@ -182,16 +251,19 @@ class Transmission:
             logger.error(f"获取正在下载的种子列表出错：{str(err)}")
             return None
 
-    def set_torrent_tag(self, ids: str, tags: list, org_tags: list = None) -> bool:
+    def set_torrent_tag(self, ids: str, tags: Optional[list], org_tags: list = None) -> bool:
         """
-        设置种子标签，注意TR默认会覆盖原有标签，如需追加需传入原有标签
+        设置种子标签（允许传空列表 [] 清空标签）；TR 默认会覆盖原有标签，如需追加需传入 org_tags
         """
         if not self.trc:
             return False
-        if not ids or not tags:
+        if not ids or tags is None:
             return False
         try:
-            self.trc.change_torrent(labels=list(set((org_tags or []) + tags)), ids=ids)
+            merged_tags = list(
+                dict.fromkeys(_normalize_tr_tags(org_tags) + _normalize_tr_tags(tags))
+            )
+            self.trc.change_torrent(labels=merged_tags, ids=ids)
             return True
         except Exception as err:
             logger.error(f"设置种子标签出错：{str(err)}")
@@ -207,9 +279,7 @@ class Transmission:
             torrents = self.trc.get_torrents(ids=ids, arguments=self._trarg)
             if len(torrents):
                 torrent = torrents[0]
-                labels = [str(tag).strip()
-                          for tag in torrent.labels] if hasattr(torrent, "labels") else []
-                return labels
+                return _normalize_tr_tags(getattr(torrent, "labels", None) or [])
         except Exception as err:
             logger.error(f"获取种子标签出错：{str(err)}")
             return []
@@ -383,9 +453,9 @@ class Transmission:
 
     def set_files(self, tid: str, file_ids: list) -> bool:
         """
-        设置下载文件的状态
+        设置需要下载的文件列表；空列表拒绝提交，避免触发 Transmission RPC 全选语义
         """
-        if not self.trc:
+        if not self.trc or not tid or not file_ids:
             return False
         try:
             self.trc.change_torrent(ids=tid, files_wanted=file_ids)
@@ -396,10 +466,12 @@ class Transmission:
 
     def set_unwanted_files(self, tid: str, file_ids: list) -> bool:
         """
-        设置下载文件的状态
+        设置不下载的文件列表；空列表直接无操作返回 True，避免触发 RPC files-unwanted=[] 全不选语义
         """
-        if not self.trc:
+        if not self.trc or not tid:
             return False
+        if not file_ids:
+            return True
         try:
             self.trc.change_torrent(ids=tid, files_unwanted=file_ids)
             return True
@@ -422,20 +494,24 @@ class Transmission:
     def set_speed_limit(self, download_limit: float = None, upload_limit: float = None) -> bool:
         """
         设置速度限制
-        :param download_limit: 下载速度限制，单位KB/s
-        :param upload_limit: 上传速度限制，单位kB/s
+        :param download_limit: 下载速度限制，单位KB/s；None 表示不修改该方向限速
+        :param upload_limit: 上传速度限制，单位KB/s；None 表示不修改该方向限速
         """
         if not self.trc:
             return False
         try:
-            download_limit_enabled = True if download_limit else False
-            upload_limit_enabled = True if upload_limit else False
-            self.trc.set_session(
-                speed_limit_down=int(download_limit),
-                speed_limit_up=int(upload_limit),
-                speed_limit_down_enabled=download_limit_enabled,
-                speed_limit_up_enabled=upload_limit_enabled
-            )
+            session_kwargs = {}
+            if download_limit is not None:
+                dl_val = int(download_limit)
+                session_kwargs["speed_limit_down"] = dl_val
+                session_kwargs["speed_limit_down_enabled"] = dl_val > 0
+            if upload_limit is not None:
+                ul_val = int(upload_limit)
+                session_kwargs["speed_limit_up"] = ul_val
+                session_kwargs["speed_limit_up_enabled"] = ul_val > 0
+            if not session_kwargs:
+                return True
+            self.trc.set_session(**session_kwargs)
             return True
         except Exception as err:
             logger.error(f"设置速度限制出错：{str(err)}")
@@ -453,9 +529,28 @@ class Transmission:
         download_limit = 0
         upload_limit = 0
         try:
-            download_limit = self.trc.get_session().get('speed_limit_down')
-            upload_limit = self.trc.get_session().get('speed_limit_up')
+            session = self.trc.get_session()
+            getter = getattr(session, "get", None)
+            dl_enabled = getattr(session, "speed_limit_down_enabled", None)
+            if dl_enabled is None and callable(getter):
+                dl_enabled = getter("speed-limit-down-enabled")
+            ul_enabled = getattr(session, "speed_limit_up_enabled", None)
+            if ul_enabled is None and callable(getter):
+                ul_enabled = getter("speed-limit-up-enabled")
 
+            raw_dl = getattr(session, "speed_limit_down", None)
+            if raw_dl is None and callable(getter):
+                raw_dl = getter("speed-limit-down")
+                if raw_dl is None:
+                    raw_dl = getter("speed_limit_down")
+            raw_ul = getattr(session, "speed_limit_up", None)
+            if raw_ul is None and callable(getter):
+                raw_ul = getter("speed-limit-up")
+                if raw_ul is None:
+                    raw_ul = getter("speed_limit_up")
+
+            download_limit = 0 if dl_enabled is False else (raw_dl or 0)
+            upload_limit = 0 if ul_enabled is False else (raw_ul or 0)
         except Exception as err:
             logger.error(f"获取速度限制出错：{str(err)}")
 
@@ -536,14 +631,24 @@ class Transmission:
 
     def update_tracker(self, hash_string: str, tracker_list: list = None) -> bool:
         """
-        tr4.0及以上弃用直接设置tracker 共用change方法
+        tr4.0及以上弃用直接设置tracker 共用change方法；transmission-rpc 要求二维 List[List[str]]
         https://github.com/trim21/transmission-rpc/blob/8eb82629492a0eeb0bb565f82c872bf9ccdcb313/transmission_rpc/client.py#L654
         """
         if not self.trc:
             return False
         try:
+            normalized_tiers: Optional[List[List[str]]] = None
+            if tracker_list is not None:
+                normalized_tiers = []
+                for entry in tracker_list:
+                    if isinstance(entry, (list, tuple)):
+                        tier = [str(u).strip() for u in entry if str(u).strip()]
+                        if tier:
+                            normalized_tiers.append(tier)
+                    elif entry and str(entry).strip():
+                        normalized_tiers.append([str(entry).strip()])
             self.trc.change_torrent(ids=hash_string,
-                                    tracker_list=tracker_list)
+                                    tracker_list=normalized_tiers)
             return True
         except Exception as err:
             logger.error(f"修改tracker出错：{str(err)}")
@@ -551,7 +656,7 @@ class Transmission:
 
     def get_trackers(self, hash_string: str) -> Optional[List[str]]:
         """
-        获取种子Tracker列表。
+        获取种子Tracker列表（兼容 TR 4.0+ tracker_list 与 TR < 4.0 trackers 对象/字典）。
         :param hash_string: 种子Hash
         :return: Tracker URL列表
         """
@@ -562,17 +667,36 @@ class Transmission:
             if not torrents:
                 return []
             torrent = torrents[0]
-            tracker_list = getattr(torrent, "tracker_list", None) \
-                or getattr(torrent, "trackerList", None) \
-                or []
+            tracker_list = []
+            for attr in ("tracker_list", "trackerList"):
+                try:
+                    val = getattr(torrent, attr, None)
+                    if val:
+                        tracker_list = list(val)
+                        break
+                except KeyError:
+                    continue
             if tracker_list:
-                return list(tracker_list)
-            trackers = getattr(torrent, "trackers", None) or []
-            return [
-                tracker.get("announce")
-                for tracker in trackers
-                if isinstance(tracker, dict) and tracker.get("announce")
-            ]
+                result: List[str] = []
+                for item in tracker_list:
+                    if isinstance(item, (list, tuple)):
+                        result.extend(str(u).strip() for u in item if str(u).strip())
+                    elif item and str(item).strip():
+                        result.append(str(item).strip())
+                return result
+            try:
+                trackers = getattr(torrent, "trackers", None) or []
+            except KeyError:
+                trackers = []
+            result = []
+            for tracker in trackers:
+                if isinstance(tracker, dict):
+                    announce = tracker.get("announce")
+                else:
+                    announce = getattr(tracker, "announce", None)
+                if announce:
+                    result.append(str(announce))
+            return result
         except Exception as err:
             logger.error(f"获取tracker出错：{str(err)}")
             return None

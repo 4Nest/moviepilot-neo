@@ -7,6 +7,7 @@ import time
 import uuid
 import base64
 from typing import Optional, List, Dict, Tuple, Set
+from urllib.parse import quote
 
 import websocket
 from Crypto.Cipher import AES
@@ -59,9 +60,10 @@ class WeChatBot:
         self._heartbeat_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
         self._authenticated = threading.Event()
-        self._send_lock = threading.Lock()
+        self._send_lock = threading.RLock()
         self._acks_lock = threading.Lock()
         self._pending_acks: Dict[str, dict] = {}
+        self._reconnect_attempt = 0
 
         if not self._bot_id or not self._bot_secret:
             logger.error("企业微信智能机器人配置不完整！")
@@ -164,7 +166,7 @@ class WeChatBot:
 
     def _run_gateway(self) -> None:
         reconnect_delays = [1, 2, 5, 10, 30, 60]
-        attempt = 0
+        self._reconnect_attempt = 0
 
         while not self._stop_event.is_set():
             self._authenticated.clear()
@@ -187,8 +189,8 @@ class WeChatBot:
             if self._stop_event.is_set():
                 break
 
-            delay = reconnect_delays[min(attempt, len(reconnect_delays) - 1)]
-            attempt += 1
+            delay = reconnect_delays[min(self._reconnect_attempt, len(reconnect_delays) - 1)]
+            self._reconnect_attempt += 1
             logger.info(f"企业微信智能机器人将在 {delay}s 后重连：{self._config_name}")
             for _ in range(delay * 10):
                 if self._stop_event.is_set():
@@ -236,6 +238,7 @@ class WeChatBot:
         if not cmd:
             if str(req_id).startswith("aibot_subscribe"):
                 if payload.get("errcode") == 0:
+                    self._reconnect_attempt = 0
                     self._authenticated.set()
                     logger.info(f"企业微信智能机器人订阅成功：{self._config_name}")
                 else:
@@ -267,9 +270,10 @@ class WeChatBot:
         pending["event"].set()
 
     def _send_raw(self, payload: dict) -> None:
-        if not self._ws_app or not self._ws_app.sock or not self._ws_app.sock.connected:
-            raise RuntimeError("企业微信智能机器人未连接")
-        self._ws_app.send(json.dumps(payload, ensure_ascii=False))
+        with self._send_lock:
+            if not self._ws_app or not self._ws_app.sock or not self._ws_app.sock.connected:
+                raise RuntimeError("企业微信智能机器人未连接")
+            self._ws_app.send(json.dumps(payload, ensure_ascii=False))
 
     def _send_with_ack(self, payload: dict) -> bool:
         req_id = (payload.get("headers") or {}).get("req_id")
@@ -502,9 +506,10 @@ class WeChatBot:
     def _forward_to_message_chain(self, payload: dict) -> None:
         def _run():
             try:
-                # 回调
+                # 回调（对 source 做 URL 编码，避免渠道名含 & / # 等字符截断参数）
+                encoded_source = quote(self._config_name, safe="")
                 RequestUtils(timeout=15).post_res(
-                    f"http://127.0.0.1:{settings.PORT}/api/v1/message?token={settings.API_TOKEN}&source={self._config_name}",
+                    f"http://127.0.0.1:{settings.PORT}/api/v1/message?token={settings.API_TOKEN}&source={encoded_source}",
                     json=payload
                 )
             except Exception as err:

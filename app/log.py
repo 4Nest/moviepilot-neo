@@ -85,9 +85,13 @@ class LogSettings(BaseSettings, LogConfigModel):
     @property
     def LOG_MAX_FILE_SIZE_BYTES(self) -> int:
         """
-        将日志文件大小转换为字节（MB -> Bytes）
+        将日志文件大小转换为字节（MB -> Bytes），保底 >= 1MB，防止配置 <= 0 禁用轮转撑爆磁盘。
         """
-        return self.LOG_MAX_FILE_SIZE * 1024 * 1024
+        try:
+            size_mb = int(self.LOG_MAX_FILE_SIZE)
+        except (TypeError, ValueError):
+            size_mb = 5
+        return max(1, size_mb) * 1024 * 1024
 
     model_config = ConfigDict(
         case_sensitive=True,
@@ -301,15 +305,40 @@ def log_context(
         _LOG_CONTEXT.reset(token)
 
 
+_SAFE_LOG_FILENAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
 def _sanitize_inline_tag(value: str) -> str:
-    """清理范围标签分段中的换行注入与结构分隔字符，防止伪造日志头或劫持 scope 标签。"""
+    """清理范围标签分段中的换行注入、结构分隔字符及路径穿越符号，防止伪造日志头或越界写盘。"""
     first_line = value.replace("\r\n", "\n").replace("\r", "\n").split("\n", 1)[0]
-    return (
+    cleaned = (
         first_line.replace("[", "_")
         .replace("]", "_")
         .replace("|", "_")
+        .replace("/", "_")
+        .replace("\\", "_")
+        .replace("..", "_")
         .strip()
     )
+    return cleaned
+
+
+def _resolve_safe_child_log_path(parent_dir: Path, raw_stem: str) -> Optional[Path]:
+    """
+    将插件/独立日志名称严格归一化为 ^[A-Za-z0-9_-]+$ 并校验解析路径严格落在目标目录内。
+    """
+    normalized = _sanitize_inline_tag(str(raw_stem or ""))
+    if not normalized or not _SAFE_LOG_FILENAME_RE.fullmatch(normalized):
+        return None
+    candidate = parent_dir / f"{normalized}.log"
+    try:
+        resolved_parent = parent_dir.resolve()
+        resolved_candidate = candidate.resolve()
+        if resolved_parent not in resolved_candidate.parents:
+            return None
+    except OSError:
+        return None
+    return candidate
 
 
 def _sanitize_multiline_message(text: str) -> str:
@@ -1326,11 +1355,11 @@ class NonBlockingFileHandler:
         :return: 本次清理删除的归档日志文件数量
         """
         target_root = log_root or log_settings.LOG_PATH
-        limit_mb = (
-            quota_mb
-            if quota_mb is not None
-            else int(getattr(log_settings, "LOG_TOTAL_MAX_SIZE_MB", 200) or 200)
-        )
+        if quota_mb is not None:
+            limit_mb = int(quota_mb)
+        else:
+            raw_quota = getattr(log_settings, "LOG_TOTAL_MAX_SIZE_MB", 200)
+            limit_mb = 200 if raw_quota is None else int(raw_quota)
         if limit_mb <= 0 or not target_root.exists() or not target_root.is_dir():
             return 0
         quota_bytes = limit_mb * 1024 * 1024
@@ -1479,54 +1508,80 @@ class NonBlockingFileHandler:
 
     def flush(self, timeout: Optional[float] = 5.0) -> bool:
         """
-        等待当前队列中的全部日志完成落盘并刷新文件缓冲
+        等待当前队列中的全部日志完成落盘并刷新文件缓冲。
+
+        在释放 _state_lock 后执行带超时入队，避免队列满载时长时间持锁阻塞全部生产者线程。
 
         :param timeout: 最长等待秒数，None 表示不限时等待
         :return: 是否在超时时间内完成刷新
         """
         done = threading.Event()
         with self._state_lock:
-            if not self._running or not self._write_thread.is_alive():
-                self._flush_all_handlers()
-                return True
-            try:
-                self._write_queue.put(_FlushSignal(done), timeout=timeout)
-            except queue.Full:
-                return False
+            is_active = self._running and self._write_thread.is_alive()
+        if not is_active:
+            self._flush_all_handlers()
+            return True
+        try:
+            self._write_queue.put(_FlushSignal(done), timeout=timeout)
+        except queue.Full:
+            return False
         return done.wait(timeout=timeout)
 
     def update_handlers(self, timeout: Optional[float] = 5.0) -> bool:
         """
-        通知后台写线程热更新所有已创建文件处理器的滚动参数、格式与日志级别
+        通知后台写线程热更新所有已创建文件处理器的滚动参数、格式与日志级别。
+
+        在释放 _state_lock 后执行带超时入队，避免队列满载时阻塞业务日志生产者。
 
         :param timeout: 等待写线程应用配置的最长秒数
         :return: 是否成功应用更新
         """
         done = threading.Event()
         with self._state_lock:
-            if not self._running or not self._write_thread.is_alive():
-                self._apply_handler_settings()
-                return True
-            try:
-                self._write_queue.put(_ReloadSignal(done), timeout=timeout)
-            except queue.Full:
-                self._apply_handler_settings()
-                return True
+            is_active = self._running and self._write_thread.is_alive()
+        if not is_active:
+            self._apply_handler_settings()
+            return True
+        try:
+            self._write_queue.put(_ReloadSignal(done), timeout=timeout)
+        except queue.Full:
+            self._apply_handler_settings()
+            return True
         return done.wait(timeout=timeout)
 
-    def shutdown(self) -> None:
+    def shutdown(self, timeout: float = 5.0) -> None:
         """
-        排空异步日志并关闭文件处理器
+        排空异步日志并关闭文件处理器。
+
+        仅在持 _state_lock 期间原子置 _running=False，释放锁后再带超时投递停止哨兵并等待写线程退出，
+        避免队列满时在锁内永久阻塞其他线程或卡死停机。
         """
         with self._state_lock:
             if not self._running:
                 return
             self._running = False
-            if hasattr(self, "_write_thread") and self._write_thread.is_alive():
-                # 状态锁保证停止标记之后不会再有生产者入队
-                self._write_queue.put(self._stop_sentinel)
-        if hasattr(self, "_write_thread") and self._write_thread.is_alive():
-            self._write_thread.join()
+            writer = getattr(self, "_write_thread", None)
+        if writer is not None and writer.is_alive():
+            deadline = time.monotonic() + max(0.5, float(timeout))
+            sent = False
+            while writer.is_alive() and not sent:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    self._write_queue.put(self._stop_sentinel, timeout=min(remaining, 0.1))
+                    sent = True
+                except queue.Full:
+                    # 队列持续满载且写线程尚未腾出槽位时，避免无限死等
+                    continue
+            if not sent and writer.is_alive():
+                try:
+                    # 极端拥堵时驱逐 1 条最旧积压条目让停机哨兵入队，保证写线程能够干净收敛
+                    self._write_queue.get_nowait()
+                    self._write_queue.put_nowait(self._stop_sentinel)
+                except (queue.Empty, queue.Full):
+                    pass
+            writer.join(timeout=max(0.5, float(timeout)))
 
         with self._handlers_lock:
             for handler in self._rotating_handlers.values():
@@ -1557,7 +1612,10 @@ class LoggerManager:
         :param name: 日志记录器的名称，也将用作文件名。
         :return: 一个配置好的 logging.Logger 实例。
         """
-        logfile = f"{name}.log"
+        safe_name = _sanitize_inline_tag(str(name or ""))
+        if not safe_name or not _SAFE_LOG_FILENAME_RE.fullmatch(safe_name):
+            raise ValueError(f"非法的独立日志记录器名称：{name!r}")
+        logfile = f"{safe_name}.log"
         with LoggerManager._lock:
             _logger = self._loggers.get(logfile)
             if not _logger:
@@ -1755,14 +1813,18 @@ class LoggerManager:
                 PLUGIN_LOG_MAX_FILE_SIZE_MB * 1024 * 1024,
                 PLUGIN_LOG_BACKUP_COUNT,
             )
-            plugin_file = log_root / "plugins" / f"{effective_plugin_id}.log"
             plugin_scope_file = log_root / LOG_SCOPE_SPEC_MAP[LogScope.PLUGIN.value].rel_path
             plugin_scope_quota = self._resolve_scope_quota(LogScope.PLUGIN.value)
-            ring_scopes = [f"plugin:{effective_plugin_id}", LogScope.PLUGIN.value]
-            disk_targets: List[Tuple[Path, Optional[Tuple[int, int]]]] = [
-                (plugin_file, plugin_quota),
-                (plugin_scope_file, plugin_scope_quota),
-            ]
+            safe_plugin_file = _resolve_safe_child_log_path(
+                log_root / "plugins", effective_plugin_id
+            )
+            disk_targets: List[Tuple[Path, Optional[Tuple[int, int]]]] = []
+            if safe_plugin_file is not None:
+                disk_targets.append((safe_plugin_file, plugin_quota))
+                ring_scopes = [f"plugin:{safe_plugin_file.stem}", LogScope.PLUGIN.value]
+            else:
+                ring_scopes = [LogScope.PLUGIN.value]
+            disk_targets.append((plugin_scope_file, plugin_scope_quota))
             return primary_scope, ring_scopes, disk_targets
 
         # 3. 非插件日志：计算归属板块 + 父业务 WARNING+ 镜像 + 全系统 ERROR+ 镜像 + moviepilot.log INFO+ 汇总

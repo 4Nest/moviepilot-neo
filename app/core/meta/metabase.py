@@ -14,24 +14,28 @@ TITLE_EPISODE_RE = re.compile(
     re.IGNORECASE,
 )
 SUBTITLE_SEASON_RE = re.compile(
-    r"(?<![全共]\s*)(?<!(?:不包含|不包括|不含)\s*)(?:第|[\s\[【])\s*([0-9一二三四五六七八九十百零]+)\s*(?:季?\s*[-~～–—至]\s*第?\s*([0-9一二三四五六七八九十百零]+)\s*)?季",
+    r"(?<![全共]\s*)(?<!(?:不包含|不包括|不含)\s*)(?:第|[\s\[【])\s*([0-9一二三四五六七八九十百零两兩〇]+)\s*(?:季?\s*[-~～–—至]\s*第?\s*([0-9一二三四五六七八九十百零两兩〇]+)\s*)?季",
     re.IGNORECASE,
 )
 SUBTITLE_SEASON_ALL_RE = re.compile(
-    r"[全共]\s*([0-9一二三四五六七八九十百零]+)\s*季",
+    r"[全共]\s*([0-9一二三四五六七八九十百零两兩〇]+)\s*季",
+    re.IGNORECASE,
+)
+SUBTITLE_FINAL_SEASON_RE = re.compile(
+    r"最[终終]季|(?<![A-Za-z0-9])Final[\s._-]+Season(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
 SUBTITLE_EPISODE_RE = re.compile(
-    r"(?<![全共]\s*)(?<!(?:不包含|不包括|不含)\s*)(?:第|[\s\[【])\s*(?:EP?)?([0-9一二三四五六七八九十百零]+)\s*(?:[集话話期幕]?\s*[-~～–—至]\s*第?\s*([0-9一二三四五六七八九十百零]+)\s*)?([集话話期幕])(?!\s*全(?![0-9一二三四五六七八九十百零]))",
+    r"(?<![全共]\s*)(?<!(?:不包含|不包括|不含)\s*)(?:第|[\s\[【])\s*(?:EP?)?([0-9一二三四五六七八九十百零两兩〇]+)\s*(?:[集话話期幕]?\s*[-~～–—至]\s*第?\s*([0-9一二三四五六七八九十百零两兩〇]+)\s*)?([集话話期幕])(?!\s*全(?![0-9一二三四五六七八九十百零两兩〇]))",
     re.IGNORECASE,
 )
 SUBTITLE_JP_SEASON_PERIOD_RE = re.compile(
-    r"(?<![全共]\s*)(?<!(?:不包含|不包括|不含)\s*)第\s*([0-9一二三四五六七八九十百零弐参]+)\s*(?:期?\s*[-~～–—至]\s*第?\s*([0-9一二三四五六七八九十百零弐参]+)\s*)?期(?!\s*[全共](?![0-9一二三四五六七八九十百零弐参]))",
+    r"(?<![全共]\s*)(?<!(?:不包含|不包括|不含)\s*)第\s*([0-9一二三四五六七八九十百零两兩〇弐参]+)\s*(?:期?\s*[-~～–—至]\s*第?\s*([0-9一二三四五六七八九十百零两兩〇弐参]+)\s*)?期(?!\s*[全共](?![0-9一二三四五六七八九十百零两兩〇弐参]))",
     re.IGNORECASE,
 )
 JAPANESE_KANA_RE = re.compile(r"[\u3040-\u30ff]")
 SUBTITLE_EPISODE_ALL_RE = re.compile(
-    r"([0-9一二三四五六七八九十百零]+)\s*集\s*全|[全共]\s*([0-9一二三四五六七八九十百零]+)\s*[集话話期幕]",
+    r"([0-9一二三四五六七八九十百零两兩〇]+)\s*集\s*全|[全共]\s*([0-9一二三四五六七八九十百零两兩〇]+)\s*[集话話期幕]",
     re.IGNORECASE,
 )
 SUBTITLE_EPISODE_RANGE_FIN_RE = re.compile(
@@ -56,11 +60,30 @@ VIDEO_BIT_RE = re.compile(
 )
 
 
-_JP_KANJI_DIGIT_MAP = str.maketrans({"弐": "二", "参": "三"})
+_JP_KANJI_DIGIT_MAP = str.maketrans({"弐": "二", "参": "三", "两": "二", "兩": "二", "〇": "零"})
+
+
+def title_case_en_name(value: Optional[str]) -> Optional[str]:
+    """
+    英文片名首字母大写，与 Rust to_title_case 保持一致：
+    仅在非字母数字边界大写首字符，避免 Se7en 被 str.title() 变成 Se7En。
+    """
+    if not value:
+        return value
+    result = []
+    new_word = True
+    for ch in value:
+        if ch.isalnum():
+            result.append(ch.upper() if new_word else ch.lower())
+            new_word = False
+        else:
+            result.append(ch)
+            new_word = True
+    return "".join(result)
 
 
 def _subtitle_number(value: Optional[str]) -> Optional[int]:
-    """将阿拉伯数字、中文数字或常见日文大写数字转换为整数。"""
+    """将阿拉伯数字、中文数字（含两/兩/〇）或常见日文大写数字转换为整数。"""
     if value is None:
         return None
     try:
@@ -79,7 +102,7 @@ def _is_japanese_season_period(
     """
     判断副标题别名片段中的「第N期」是否代表番剧季号而非综艺单期集数。
 
-    同一 `/` 片段含有日文假名，或不含「第M季」但与前序平行译名片段中的「第N季」同号时按季处理；
+    同一 `/` 片段含有日文假名，或不含「第M季」但与同段其他平行译名片段中的「第N季」同号时按季处理；
     同一片段内直书「第二季 第2期」的国产综艺保持按期数（集数）识别。
     """
     if period_begin is None or not 0 <= period_begin <= 100:
@@ -92,11 +115,33 @@ def _is_japanese_season_period(
     return False
 
 
+def _header_has_explicit_episode_without_period(aliases: List[str]) -> bool:
+    """判断同一副标题段内其他平行片段是否包含明确集/话/幕或显式集数范围（排除仅含「期」的片段）。"""
+    for alias in aliases:
+        padded = f" {alias} "
+        for match in SUBTITLE_EPISODE_RE.finditer(padded):
+            if match.group(3) != "期":
+                return True
+        if (
+            TITLE_EPISODE_RE.search(padded)
+            or SUBTITLE_EPISODE_RANGE_FIN_RE.search(padded)
+            or SUBTITLE_BRACKET_EPISODE_RANGE_RE.search(padded)
+        ):
+            return True
+    return False
+
+
 def needs_subtitle_season_episode_reconcile(subtitle: Optional[str]) -> bool:
-    """判断副标题是否包含可能受自定义识别词或日番「第N期」影响的季集标记。"""
+    """判断副标题是否包含可能受自定义识别词、中文特殊数字或日番「第N期」影响的季集标记。"""
     if not subtitle:
         return False
-    return "期" in subtitle or bool(SUBTITLE_BRACKET_EPISODE_RANGE_RE.search(subtitle))
+    return (
+        "期" in subtitle
+        or "两" in subtitle
+        or "兩" in subtitle
+        or "〇" in subtitle
+        or bool(SUBTITLE_BRACKET_EPISODE_RANGE_RE.search(subtitle))
+    )
 
 @dataclass
 class MetaBase(object):
@@ -173,6 +218,8 @@ class MetaBase(object):
 
     # 副标题解析
     _subtitle_flag = False
+    # 记录提供制作组信息的源标题（如路径识别继承父目录压制者@官组时供模板还原）
+    _release_group_source: Optional[str] = None
 
     def __init__(self, title: str, subtitle: str = None, isfile: bool = False):
         if not title:
@@ -209,10 +256,27 @@ class MetaBase(object):
         """只解析副标题中的资源信息，隔离剧情、更新计划与其他资源说明。"""
         for section in re.split(r"[|｜\n]", description):
             header = DESCRIPTION_INFO_RE.split(section, maxsplit=1)[0]
-            prior_seasons: set[int] = set()
-            for alias in header.split("/"):
-                if not DESCRIPTION_NOISE_RE.search(alias):
-                    self._init_subtitle_alias(alias, prior_alias_seasons=prior_seasons)
+            valid_aliases = [
+                alias for alias in header.split("/") if not DESCRIPTION_NOISE_RE.search(alias)
+            ]
+            # 预扫描整个平行别名段内的「第N季」，防止前序「第2期 / 第二季 第01话」把第2期误抢为集号
+            header_seasons: set[int] = set()
+            for alias in valid_aliases:
+                season_match = SUBTITLE_SEASON_RE.search(f" {alias} ")
+                if season_match:
+                    season_num = _subtitle_number(season_match.group(1))
+                    if season_num is not None and 0 <= season_num <= 100:
+                        header_seasons.add(season_num)
+            defer_period_episode = (
+                len(valid_aliases) > 1
+                and _header_has_explicit_episode_without_period(valid_aliases)
+            )
+            for alias in valid_aliases:
+                self._init_subtitle_alias(
+                    alias,
+                    prior_alias_seasons=header_seasons,
+                    defer_period_episode=defer_period_episode,
+                )
 
     def init_subtitle(self, title_text: str) -> None:
         """按字段补充季集，已确定的单集或范围不与其他描述拼接。"""
@@ -222,6 +286,7 @@ class MetaBase(object):
         self,
         title_text: str,
         prior_alias_seasons: Optional[set] = None,
+        defer_period_episode: bool = False,
     ) -> None:
         """解析单个副标题别名片段中的季号与集数范围。"""
         if not title_text:
@@ -267,6 +332,9 @@ class MetaBase(object):
                     self.total_season = total
                     self.type = MediaType.TV
                     self._subtitle_flag = True
+                elif SUBTITLE_FINAL_SEASON_RE.search(title_text) and self.type == MediaType.UNKNOWN:
+                    self.type = MediaType.TV
+                    self._subtitle_flag = True
         if self.begin_episode is not None or self.total_episode > 0:
             return
 
@@ -278,10 +346,13 @@ class MetaBase(object):
             if begin is None or begin >= 10000 \
                     or (end is not None and not 1 <= begin <= end < 10000):
                 continue
-            if match.group(3) == "期" and end is None and _is_japanese_season_period(
-                title_text, begin, prior_alias_seasons
-            ):
-                continue
+            if match.group(3) == "期":
+                if defer_period_episode:
+                    continue
+                if end is None and _is_japanese_season_period(
+                    title_text, begin, prior_alias_seasons
+                ):
+                    continue
             candidates.append((int(match.group(3) == "期"), match.start(), begin, end,
                                end - begin + 1 if end is not None else 1))
         for match in TITLE_EPISODE_RE.finditer(title_text):
@@ -392,7 +463,10 @@ class MetaBase(object):
         """
         返回集的并列表达方式，用于支持单文件多集
         """
-        return "E%s" % "E".join(str(episode).rjust(2, '0') for episode in self.episode_list)
+        episodes = self.episode_list
+        if not episodes:
+            return ""
+        return "E%s" % "E".join(str(episode).rjust(2, '0') for episode in episodes)
 
     @property
     def episode_seqs(self) -> str:
@@ -532,48 +606,59 @@ class MetaBase(object):
 
     def is_in_episode(self, episode: Union[list, int, str]) -> bool:
         """
-        是否包含集
+        是否包含集（优先检查显式离散集列表）
         """
+        if self._episode_list is not None:
+            meta_episodes = set(self._episode_list)
+            if isinstance(episode, list):
+                return meta_episodes.issuperset(int(ep) for ep in episode)
+            return int(episode) in meta_episodes
         if isinstance(episode, list):
+            if self.begin_episode is None:
+                return False
             if self.end_episode is not None:
-                meta_episode = list(range(self.begin_episode, self.end_episode + 1))
+                meta_episode = set(range(self.begin_episode, self.end_episode + 1))
             else:
-                meta_episode = [self.begin_episode]
-            return set(meta_episode).issuperset(set(episode))
-        else:
-            if self.end_episode is not None:
-                return self.begin_episode <= int(episode) <= self.end_episode
-            else:
-                return int(episode) == self.begin_episode
+                meta_episode = {self.begin_episode}
+            return meta_episode.issuperset(int(ep) for ep in episode)
+        if self.begin_episode is None:
+            return False
+        if self.end_episode is not None:
+            return self.begin_episode <= int(episode) <= self.end_episode
+        return int(episode) == self.begin_episode
 
     def set_season(self, sea: Union[list, int, str]):
         """
-        更新季
+        更新季（兼容第 0 季）
         """
-        if not sea:
+        if sea is None or sea == "" or (isinstance(sea, list) and not sea):
             return
         if isinstance(sea, list):
             if len(sea) == 1 and str(sea[0]).isdigit():
                 self.begin_season = int(sea[0])
                 self.end_season = None
+                self.total_season = 1
             elif len(sea) > 1 and str(sea[0]).isdigit() and str(sea[-1]).isdigit():
                 self.begin_season = int(sea[0])
                 self.end_season = int(sea[-1])
+                self.total_season = (self.end_season - self.begin_season) + 1
         elif str(sea).isdigit():
             self.begin_season = int(sea)
             self.end_season = None
+            self.total_season = 1
 
     def set_episode(self, ep: Union[list, int, str]):
         """
-        更新集
+        更新集（兼容第 0 集）
         """
-        if not ep:
+        if ep is None or ep == "" or (isinstance(ep, list) and not ep):
             return
         if isinstance(ep, list):
             if len(ep) == 1 and str(ep[0]).isdigit():
                 self._episode_list = None
                 self.begin_episode = int(ep[0])
                 self.end_episode = None
+                self.total_episode = 1
             elif len(ep) > 1 and str(ep[0]).isdigit() and str(ep[-1]).isdigit():
                 self._episode_list = None
                 self.begin_episode = int(ep[0])
@@ -583,6 +668,7 @@ class MetaBase(object):
             self._episode_list = None
             self.begin_episode = int(ep)
             self.end_episode = None
+            self.total_episode = 1
 
     def set_episodes(self, begin: int, end: int):
         """
@@ -648,11 +734,19 @@ class MetaBase(object):
         if not self.resource_pix:
             self.resource_pix = meta.resource_pix
         # 制作组/字幕组
-        if not self.resource_team:
+        if not self.resource_team and meta.resource_team:
             self.resource_team = meta.resource_team
+            self._release_group_source = (
+                getattr(meta, "_release_group_source", None)
+                or meta.org_string
+                or meta.title
+            )
         # 自定义占位符
         if not self.customization:
             self.customization = meta.customization
+        # 流媒体平台
+        if not self.web_source and meta.web_source:
+            self.web_source = meta.web_source
         # 特效
         if not self.resource_effect:
             self.resource_effect = meta.resource_effect
@@ -694,6 +788,13 @@ class MetaBase(object):
         # 内容变体
         if not self.content_variant and meta.content_variant:
             self.content_variant = meta.content_variant
+        # 应用的识别词（合并去重保序）
+        if meta.apply_words:
+            merged_words = list(self.apply_words or [])
+            for word in meta.apply_words:
+                if word not in merged_words:
+                    merged_words.append(word)
+            self.apply_words = merged_words
 
     def to_dict(self):
         """

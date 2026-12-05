@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import hmac
 import json
 import pickle
 import re
@@ -84,9 +86,28 @@ def _mask_cache_key(key: Union[str, bytes], *, encoded: bool = False) -> str:
     return _INLINE_CREDENTIAL_PATTERN.sub(r"\1<REDACTED>", masked)
 
 
+_PICKLE_HMAC_PREFIX = b"PICKLE_HMAC"
+_PICKLE_HMAC_DIGEST_SIZE = hashlib.sha256().digest_size
+
+
+def _sign_pickle_payload(payload: bytes) -> bytes:
+    """使用系统 SECRET_KEY 为 pickle 二进制载荷生成 HMAC-SHA256 签名，防共享 Redis 投毒 RCE。"""
+    key = str(settings.SECRET_KEY or "").encode("utf-8")
+    return hmac.new(key, _PICKLE_HMAC_PREFIX + b"\x00" + payload, hashlib.sha256).digest()
+
+
+def _serialize_signed_pickle(value: Any) -> bytes:
+    """将复杂对象序列化为带 HMAC-SHA256 签名的 pickle 载荷。"""
+    payload = pickle.dumps(value)
+    signature = _sign_pickle_payload(payload)
+    return _PICKLE_HMAC_PREFIX + b"\x00" + signature + payload
+
+
 def serialize(value: Any) -> bytes:
     """
-    将值序列化为二进制数据，根据序列化方式标识格式
+    将值序列化为二进制数据，根据序列化方式标识格式。
+
+    复杂对象使用带 HMAC-SHA256 签名的 PICKLE_HMAC 封装，防止未授权篡改 Redis 载荷导致反序列化 RCE。
     """
 
     def _is_container_type(t):
@@ -100,7 +121,7 @@ def serialize(value: Any) -> bytes:
     if not _is_container_type(vt):
         # 如果已知需要复杂序列化
         if vt in _complex_serializable_types:
-            return b"PICKLE" + b"\x00" + pickle.dumps(value)
+            return _serialize_signed_pickle(value)
         # 如果已知可以简单序列化
         if vt in _simple_serializable_types:
             json_data = json.dumps(value).encode("utf-8")
@@ -112,25 +133,36 @@ def serialize(value: Any) -> bytes:
             return b"JSON" + b"\x00" + json_data
         except TypeError:
             _complex_serializable_types.add(vt)
-            return b"PICKLE" + b"\x00" + pickle.dumps(value)
+            return _serialize_signed_pickle(value)
     else:
         # 针对容器类型，每次尝试简单序列化，不使用缓存
         try:
             json_data = json.dumps(value).encode("utf-8")
             return b"JSON" + b"\x00" + json_data
         except TypeError:
-            return b"PICKLE" + b"\x00" + pickle.dumps(value)
+            return _serialize_signed_pickle(value)
 
 
 def deserialize(value: bytes) -> Any:
     """
-    将二进制数据反序列化为原始值，根据格式标识区分序列化方式
+    将二进制数据反序列化为原始值，根据格式标识区分序列化方式。
+
+    严禁反序列化未签名的旧 PICKLE 载荷；PICKLE_HMAC 载荷必须通过恒定时间 HMAC 验签后方可 pickle.loads。
     """
     format_marker, data = value.split(b"\x00", 1)
     if format_marker == b"JSON":
         return json.loads(data.decode("utf-8"))
+    elif format_marker == _PICKLE_HMAC_PREFIX:
+        if len(data) <= _PICKLE_HMAC_DIGEST_SIZE:
+            raise ValueError("Invalid signed pickle payload length")
+        signature = data[:_PICKLE_HMAC_DIGEST_SIZE]
+        payload = data[_PICKLE_HMAC_DIGEST_SIZE:]
+        expected_signature = _sign_pickle_payload(payload)
+        if not hmac.compare_digest(signature, expected_signature):
+            raise ValueError("Invalid HMAC signature for pickled cache payload")
+        return pickle.loads(payload)
     elif format_marker == b"PICKLE":
-        return pickle.loads(data)
+        raise ValueError("Unsigned pickle cache payload rejected")
     else:
         raise ValueError("Unknown serialization format")
 
@@ -224,9 +256,11 @@ class RedisHelper(ConfigReloadMixin, metaclass=Singleton):
     @staticmethod
     def __get_region(region: Optional[str] = None):
         """
-        获取缓存的区
+        获取缓存的区（对 region 执行 URL 编码转义，防止 glob 通配符 * / ? / [ ] / : 注入）
         """
-        return f"region:{region}" if region else "region:DEFAULT"
+        if not region:
+            return "region:DEFAULT"
+        return f"region:{quote(str(region), safe='')}"
 
     def __make_redis_key(self, region: str, key: str) -> str:
         """
@@ -345,7 +379,7 @@ class RedisHelper(ConfigReloadMixin, metaclass=Singleton):
 
     def clear(self, region: Optional[str] = None) -> None:
         """
-        清除指定区域的缓存或全部缓存
+        清除指定区域的缓存或全部本应用命名空间缓存（严禁调用 flushdb() 影响同库其他应用）
 
         :param region: 缓存的区
         """
@@ -353,15 +387,17 @@ class RedisHelper(ConfigReloadMixin, metaclass=Singleton):
             self._connect()
             if region:
                 cache_region = self.__get_region(region)
-                redis_key = f"{cache_region}:key:*"
-                with self.client.pipeline() as pipe:
-                    for key in self.client.scan_iter(redis_key):
-                        pipe.delete(key)
-                    pipe.execute()
+                pattern = f"{cache_region}:key:*"
+            else:
+                pattern = "region:*:key:*"
+            with self.client.pipeline() as pipe:
+                for key in self.client.scan_iter(pattern):
+                    pipe.delete(key)
+                pipe.execute()
+            if region:
                 logger.debug(f"Cleared Redis cache for region: {region}")
             else:
-                self.client.flushdb()
-                logger.info("All Redis cache Cleared！")
+                logger.info("Cleared all MoviePilot Redis cache entries")
         except Exception as e:
             logger.error(f"Failed to clear cache, region: {region}, error: {e}")
 
@@ -376,16 +412,22 @@ class RedisHelper(ConfigReloadMixin, metaclass=Singleton):
             self._connect()
             if region:
                 cache_region = self.__get_region(region)
-                redis_key = f"{cache_region}:key:*"
-                for key in self.client.scan_iter(redis_key):
-                    value = self.client.get(key)
-                    if value is not None:
-                        yield self.__get_original_key(key), deserialize(value)
+                pattern = f"{cache_region}:key:*"
             else:
-                for key in self.client.scan_iter("*"):
-                    value = self.client.get(key)
-                    if value is not None:
-                        yield self.__get_original_key(key), deserialize(value)
+                pattern = "region:*:key:*"
+            for key in self.client.scan_iter(pattern):
+                value = self.client.get(key)
+                if value is None:
+                    continue
+                try:
+                    deserialized = deserialize(value)
+                except ValueError as err:
+                    logger.warning(
+                        f"Skipping invalid Redis cache item: "
+                        f"{_mask_cache_key(key, encoded=True)} in region: {region}, error: {err}"
+                    )
+                    continue
+                yield self.__get_original_key(key), deserialized
         except Exception as e:
             logger.error(f"Failed to get items from Redis, region: {region}, error: {e}")
 
@@ -624,9 +666,11 @@ class AsyncRedisHelper(ConfigReloadMixin, metaclass=Singleton):
     @staticmethod
     def __get_region(region: Optional[str] = "DEFAULT"):
         """
-        获取缓存的区
+        获取缓存的区（对 region 执行 URL 编码转义，防止 glob 通配符注入）
         """
-        return f"region:{region}" if region else "region:DEFAULT"
+        if not region:
+            return "region:DEFAULT"
+        return f"region:{quote(str(region), safe='')}"
 
     def __make_redis_key(self, region: str, key: str) -> str:
         """
@@ -728,7 +772,7 @@ class AsyncRedisHelper(ConfigReloadMixin, metaclass=Singleton):
 
     async def clear(self, region: Optional[str] = None) -> None:
         """
-        异步清除指定区域的缓存或全部缓存
+        异步清除指定区域的缓存或全部本应用命名空间缓存（严禁调用 flushdb() 影响同库其他应用）
 
         :param region: 缓存的区
         """
@@ -736,15 +780,17 @@ class AsyncRedisHelper(ConfigReloadMixin, metaclass=Singleton):
             await self._connect()
             if region:
                 cache_region = self.__get_region(region)
-                redis_key = f"{cache_region}:key:*"
-                async with self.client.pipeline() as pipe:
-                    async for key in self.client.scan_iter(redis_key):
-                        await pipe.delete(key)
-                    await pipe.execute()
+                pattern = f"{cache_region}:key:*"
+            else:
+                pattern = "region:*:key:*"
+            async with self.client.pipeline() as pipe:
+                async for key in self.client.scan_iter(pattern):
+                    await pipe.delete(key)
+                await pipe.execute()
+            if region:
                 logger.debug(f"Cleared Redis cache for region (async): {region}")
             else:
-                await self.client.flushdb()
-                logger.info("Cleared all Redis cache (async)")
+                logger.info("Cleared all MoviePilot Redis cache entries (async)")
         except Exception as e:
             logger.error(f"Failed to clear cache (async), region: {region}, error: {e}")
 
@@ -759,16 +805,22 @@ class AsyncRedisHelper(ConfigReloadMixin, metaclass=Singleton):
             await self._connect()
             if region:
                 cache_region = self.__get_region(region)
-                redis_key = f"{cache_region}:key:*"
-                async for key in self.client.scan_iter(redis_key):
-                    value = await self.client.get(key)
-                    if value is not None:
-                        yield self.__get_original_key(key), deserialize(value)
+                pattern = f"{cache_region}:key:*"
             else:
-                async for key in self.client.scan_iter("*"):
-                    value = await self.client.get(key)
-                    if value is not None:
-                        yield self.__get_original_key(key), deserialize(value)
+                pattern = "region:*:key:*"
+            async for key in self.client.scan_iter(pattern):
+                value = await self.client.get(key)
+                if value is None:
+                    continue
+                try:
+                    deserialized = deserialize(value)
+                except ValueError as err:
+                    logger.warning(
+                        f"Skipping invalid Redis cache item (async): "
+                        f"{_mask_cache_key(key, encoded=True)} in region: {region}, error: {err}"
+                    )
+                    continue
+                yield self.__get_original_key(key), deserialized
         except Exception as e:
             logger.error(f"Failed to get items from Redis, region: {region}, error: {e}")
 

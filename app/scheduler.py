@@ -329,8 +329,13 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
         self._scheduler = None
         # 退出事件
         self._event = threading.Event()
-        # 锁
+        # 任务状态锁（仅保护内存字典与调度器句柄摘取，绝不持锁执行 shutdown 等待）
         self._lock = threading.RLock()
+        # 串行化 init/stop 生命周期切换的独立锁，避免 init() 持 _lock 调 stop() 引发 AB-BA 死锁
+        self._lifecycle_lock = threading.RLock()
+        # 后台协程 Task/Future 强引用集合，防止 GC 提前回收导致任务运行态永久卡死
+        self._background_tasks: set[Any] = set()
+        self._tasks_lock = threading.Lock()
         # 各服务的运行状态
         self._jobs = {}
         # 用户认证失败次数
@@ -461,15 +466,43 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
         target_job["last_finished_at"] = None
         target_job["last_error"] = None
 
+    def _track_background_task(self, task: Any) -> None:
+        """持有后台异步 Task/Future 强引用并在完成后自动移除，避免被 GC 提前回收。"""
+        tasks = getattr(self, "_background_tasks", None)
+        if tasks is None:
+            tasks = set()
+            self._background_tasks = tasks
+        tasks_lock = getattr(self, "_tasks_lock", None)
+        if tasks_lock is None:
+            tasks_lock = threading.Lock()
+            self._tasks_lock = tasks_lock
+
+        with tasks_lock:
+            tasks.add(task)
+
+        def _cleanup(done_task: Any) -> None:
+            with tasks_lock:
+                tasks.discard(done_task)
+
+        if hasattr(task, "add_done_callback"):
+            task.add_done_callback(_cleanup)
+
     def init(self) -> None:
         """
         初始化定时服务
         """
-        with self._lock:
-            # 停止定时服务
+        lifecycle_lock = getattr(self, "_lifecycle_lock", None)
+        if lifecycle_lock is None:
+            lifecycle_lock = threading.RLock()
+            self._lifecycle_lock = lifecycle_lock
+        with lifecycle_lock:
+            # 在获取 self._lock 前停止旧调度器，避免工作线程 __finish_job 抢 self._lock 产生 AB-BA 死锁
             self.stop()
+            self._init_scheduler_locked()
 
-            # 调试模式不启动定时服务
+    def _init_scheduler_locked(self) -> None:
+        """在持有 self._lock 状态下重建任务表与 APScheduler 实例。"""
+        with self._lock:
             if settings.DEV:
                 return
 
@@ -1134,9 +1167,9 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
         job_scope, job_plugin_id = self._resolve_job_log_scope(job_id, job)
         job_trace_id = get_log_context().trace_id or new_trace_id()
 
-        def __start_coro(coro) -> bool:
+        def __start_coro(coro) -> tuple[bool, Any]:
             """
-            启动协程，返回是否由异步回调自行收敛任务状态。
+            启动协程，返回 (是否由异步回调自行收敛任务状态, 同步回退分支的返回值)。
             """
             coro_runner = self.__run_coro_job(
                 coro=coro,
@@ -1152,17 +1185,19 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
                 running_loop = None
             target_loop = global_vars.loop
             if running_loop:
-                asyncio.create_task(coro_runner)
-                return True
+                task = asyncio.create_task(coro_runner)
+                self._track_background_task(task)
+                return True, None
             if target_loop and target_loop.is_running():
-                asyncio.run_coroutine_threadsafe(
+                future = asyncio.run_coroutine_threadsafe(
                     coro_runner,
                     target_loop,
                 )
-                return True
+                self._track_background_task(future)
+                return True, None
             coro_runner.close()
-            asyncio.run(coro)
-            return False
+            result = asyncio.run(coro)
+            return False, result
 
         success = True
         error = None
@@ -1175,8 +1210,9 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
             plugin_id=job_plugin_id,
         ):
             try:
-                if not kwargs:
-                    kwargs = dict(job.get("kwargs") or {})
+                # 合并默认 kwargs 与本次显式传入的覆盖参数，避免额外入参覆盖丢失默认参数（如 workflow_id）
+                default_kwargs = dict(job.get("kwargs") or {})
+                kwargs = {**default_kwargs, **kwargs} if kwargs else default_kwargs
                 func = job.get("func")
                 if not func:
                     return
@@ -1192,7 +1228,10 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
                     )
                 if inspect.iscoroutinefunction(func):
                     # 协程函数
-                    deferred_finish = __start_coro(func(*args, **kwargs))
+                    deferred_finish, coro_result = __start_coro(func(*args, **kwargs))
+                    if not deferred_finish:
+                        error = self.__get_result_error(coro_result)
+                        success = error is None
                 elif run_in_process:
                     # 多进程运行并校验子进程退出码，非零退出码标记失败并记录错误
                     p = multiprocessing.Process(target=func, args=args, kwargs=kwargs)
@@ -1344,6 +1383,7 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
                     "func": WorkflowChain().process,
                     "name": workflow.name,
                     "provider_name": "工作流",
+                    "kwargs": {"workflow_id": workflow.id},
                     "running": False,
                 }
                 self._preserve_running_job_state(job_entry, prev_job)
@@ -1441,8 +1481,8 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
             if not self._scheduler or not self._scheduler.running:
                 return []
             jobs = self._scheduler.get_jobs()
-            # 按照下次运行时间排序
-            jobs.sort(key=lambda x: x.next_run_time)
+            # 按照下次运行时间排序（兼容暂停任务 next_run_time=None，将其排在末尾）
+            jobs.sort(key=lambda x: (x.next_run_time is None, x.next_run_time))
             # 将正在运行的任务提取出来 (保障一次性任务正常显示)
             for job_id, service in self._jobs.items():
                 name = service.get("name")
@@ -1475,8 +1515,12 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
                     continue
                 # 任务状态
                 status = "正在运行" if service.get("running") else "等待"
-                # 下次运行时间
-                next_run = TimerUtils.time_difference(job.next_run_time)
+                # 下次运行时间（暂停任务 next_run_time 可能为 None）
+                next_run = (
+                    TimerUtils.time_difference(job.next_run_time)
+                    if job.next_run_time is not None
+                    else ""
+                )
                 progress = self.get_progress(job_id)
                 schedulers.append(
                     schemas.ScheduleInfo(
@@ -1495,18 +1539,25 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
 
     def stop(self):
         """
-        关闭定时服务
+        关闭定时服务。
+
+        仅在持有 self._lock 期间原子摘取调度器引用并置位退出事件，
+        在释放 self._lock 后再移除任务与执行 shutdown(wait=True)，
+        彻底消除与工作线程 __finish_job() / __prepare_job() 之间的 AB-BA 死锁。
         """
+        scheduler = None
         with self._lock:
+            if self._scheduler:
+                logger.info("正在停止定时任务...")
+                self._event.set()
+                scheduler = self._scheduler
+                self._scheduler = None
+        if scheduler is not None:
             try:
-                if self._scheduler:
-                    logger.info("正在停止定时任务...")
-                    self._event.set()
-                    self._scheduler.remove_all_jobs()
-                    if self._scheduler.running:
-                        self._scheduler.shutdown()
-                    self._scheduler = None
-                    logger.info("定时任务停止完成")
+                scheduler.remove_all_jobs()
+                if scheduler.running:
+                    scheduler.shutdown(wait=True)
+                logger.info("定时任务停止完成")
             except Exception as e:
                 logger.error(f"停止定时任务失败：：{str(e)} - {traceback.format_exc()}")
 

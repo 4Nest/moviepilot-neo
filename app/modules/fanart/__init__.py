@@ -3,6 +3,7 @@ import hashlib
 import threading
 from pathlib import Path
 from typing import Any, Optional, Tuple, Union
+from urllib.parse import urlparse
 
 from cachetools import TTLCache
 
@@ -592,31 +593,67 @@ class FanartModule(_ModuleBase):
             image_name = self.__name(name)
             if image_name.startswith("season"):
                 image_type = image_name[6:]
-                # 季图片，图片格式seasonxx-xxxx/season-specials-xxxx
+                # 季图片按合法数字季号分组，再按语言与赞数优选，过滤 season="all"/"" 等脏值
+                grouped_season_images: dict[int, list[dict[str, Any]]] = {}
                 for image_obj in images:
+                    if not isinstance(image_obj, dict) or not image_obj.get("url"):
+                        continue
                     image_season = image_obj.get("season")
-                    if image_season is not None:
-                        if season is not None and str(image_season) != str(season):
-                            continue
-                        # 包括poster,thumb,banner
-                        if image_season == "0":
-                            season_image = f"season-specials-{image_type}"
-                        else:
-                            season_image = (
-                                f"season{str(image_season).rjust(2, '0')}-{image_type}"
-                            )
-                        if image_url := image_obj.get("url"):
-                            ret.setdefault(
-                                f"{season_image}{Path(image_url).suffix}", image_url
-                            )
+                    if image_season is None or isinstance(image_season, bool):
+                        continue
+                    season_str = str(image_season).strip()
+                    if not season_str.isdigit():
+                        continue
+                    season_num = int(season_str)
+                    if season is not None and season_num != int(season):
+                        continue
+                    grouped_season_images.setdefault(season_num, []).append(image_obj)
+
+                for season_num, season_candidates in grouped_season_images.items():
+                    best_season_img = self.__pick_best_image(season_candidates)
+                    if not best_season_img:
+                        continue
+                    if season_num == 0:
+                        season_image = f"season-specials-{image_type}"
+                    else:
+                        season_image = f"season{season_num:02d}-{image_type}"
+                    if image_url := best_season_img.get("url"):
+                        suffix = self._extract_url_suffix(image_url)
+                        ret.setdefault(f"{season_image}{suffix}", image_url)
             else:
                 if season is not None:
                     continue
                 image_obj = self.__pick_best_image(images)
-                if image_url := image_obj.get("url"):
-                    ret[f"{image_name}{Path(image_url).suffix}"] = image_url
+                if image_obj and (image_url := image_obj.get("url")):
+                    suffix = self._extract_url_suffix(image_url)
+                    ret[f"{image_name}{suffix}"] = image_url
 
         return ret or None
+
+    @staticmethod
+    def _extract_url_suffix(url: str) -> str:
+        """
+        从图片 URL 的 path 段提取文件后缀，避免 QueryString 污染落盘文件名。
+        """
+        if not url:
+            return ""
+        parsed_path = urlparse(str(url)).path
+        return Path(parsed_path).suffix
+
+    @staticmethod
+    def _safe_likes(image_obj: Any) -> int:
+        """
+        安全解析图片点赞数，缺失或非数字时回退为 0。
+        """
+        if not isinstance(image_obj, dict):
+            return 0
+        raw_likes = image_obj.get("likes")
+        if raw_likes is None or isinstance(raw_likes, bool):
+            return 0
+        try:
+            return int(raw_likes)
+        except (TypeError, ValueError):
+            return 0
 
     @staticmethod
     def __mediainfo_image_attr(image_name: str) -> Optional[str]:
@@ -632,30 +669,32 @@ class FanartModule(_ModuleBase):
             return "logo_path"
         return None
 
-    @staticmethod
-    def __pick_best_image(_images: list):
+    @classmethod
+    def __pick_best_image(cls, _images: list) -> Optional[dict[str, Any]]:
         """
         其他图片，优先环境变量指定语言，再like最多
         """
+        valid_images = [
+            img for img in (_images or [])
+            if isinstance(img, dict) and img.get("url")
+        ]
+        if not valid_images:
+            return None
         lang_env = settings.FANART_LANG
         if lang_env:
             langs = [lang.strip() for lang in lang_env.split(",") if lang.strip()]
             for lang in langs:
-                lang_images = [img for img in _images if img.get("lang") == lang]
+                lang_images = [img for img in valid_images if img.get("lang") == lang]
                 if lang_images:
-                    lang_images.sort(key=lambda x: int(x.get("likes", 0)), reverse=True)
-                    return lang_images[0]
+                    return max(lang_images, key=cls._safe_likes)
         # 没设置或没找到，按原逻辑 zh、en、like最多
-        zh_images = [img for img in _images if img.get("lang") == "zh"]
+        zh_images = [img for img in valid_images if img.get("lang") == "zh"]
         if zh_images:
-            zh_images.sort(key=lambda x: int(x.get("likes", 0)), reverse=True)
-            return zh_images[0]
-        en_images = [img for img in _images if img.get("lang") == "en"]
+            return max(zh_images, key=cls._safe_likes)
+        en_images = [img for img in valid_images if img.get("lang") == "en"]
         if en_images:
-            en_images.sort(key=lambda x: int(x.get("likes", 0)), reverse=True)
-            return en_images[0]
-        _images.sort(key=lambda x: int(x.get("likes", 0)), reverse=True)
-        return _images[0]
+            return max(en_images, key=cls._safe_likes)
+        return max(valid_images, key=cls._safe_likes)
 
     _FANART_NAME_MAP = {
         "showbackground": "fanart",

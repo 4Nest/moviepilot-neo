@@ -9,11 +9,7 @@ import re
 from typing import Tuple, Optional, List, Set, Union, Dict, Any
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
-try:
-    from re import _parser as _re_parser  # type: ignore[attr-defined]
-except ImportError:  # pragma: no cover - 兼容旧版 Python
-    import sre_parse as _re_parser  # type: ignore[no-redef]
-
+from lxml import etree
 import requests
 from torrentool.api import Torrent
 
@@ -29,6 +25,7 @@ from app.modules.indexer.spider.fluxtorrent import (
     FluxTorrentSpider,
     is_fluxtorrent_download_url,
 )
+from app.schemas.subscribe import has_regex_redos_risk, strip_empty_regex_branches
 from app.schemas.types import MediaType, SystemConfigKey
 from app.utils.http import RequestUtils
 from app.utils.media import resolve_media_identity
@@ -457,198 +454,32 @@ def validate_torrent_bencode(content: Union[bytes, bytearray], max_depth: int = 
         raise ValueError("种子缺少有效的 info 字典")
 
 
-def _subpattern_has_unbounded_repeat(nodes) -> bool:
-    """检查正则 AST 子树中是否存在可变重复量词（如 +、*、{m,n}）。"""
-    for op, av in nodes:
-        if op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT):
-            min_r, max_r, sub = av
-            if max_r != min_r or max_r == _re_parser.MAXREPEAT:
-                return True
-            if _subpattern_has_unbounded_repeat(sub):
-                return True
-        elif op == _re_parser.SUBPATTERN:
-            if _subpattern_has_unbounded_repeat(av[3]):
-                return True
-        elif op == _re_parser.BRANCH:
-            if any(_subpattern_has_unbounded_repeat(branch) for branch in av[1]):
-                return True
-    return False
-
-
-def _branch_can_match_empty(nodes) -> bool:
-    """判断正则 AST 分支是否可匹配空串。"""
-    for op, av in nodes:
-        if op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT):
-            min_r, _max_r, sub = av
-            if min_r > 0 and not _branch_can_match_empty(sub):
-                return False
-        elif op == _re_parser.SUBPATTERN:
-            if not _branch_can_match_empty(av[3]):
-                return False
-        elif op == _re_parser.BRANCH:
-            if not any(_branch_can_match_empty(branch) for branch in av[1]):
-                return False
-        elif op in (_re_parser.AT, _re_parser.ASSERT, _re_parser.ASSERT_NOT):
-            continue
-        else:
-            return False
-    return True
-
-
-def _branch_first_chars(nodes) -> Optional[Set[int]]:
-    """
-    提取分支可能匹配的首字符码点集合（小写折叠）；返回 None 表示通配或字符集过宽。
-    """
-    for op, av in nodes:
-        if op in (_re_parser.AT, _re_parser.ASSERT, _re_parser.ASSERT_NOT):
-            continue
-        if op == _re_parser.LITERAL:
-            ch = chr(av)
-            return {ord(ch.lower()), ord(ch.upper())}
-        if op == _re_parser.IN:
-            chars: Set[int] = set()
-            for item_op, item_av in av:
-                if item_op == _re_parser.LITERAL:
-                    ch = chr(item_av)
-                    chars.update((ord(ch.lower()), ord(ch.upper())))
-                elif item_op == _re_parser.RANGE:
-                    lo, hi = item_av
-                    if hi - lo > 256:
-                        return None
-                    for code in range(lo, hi + 1):
-                        ch = chr(code)
-                        chars.update((ord(ch.lower()), ord(ch.upper())))
-                else:
-                    return None
-            return chars
-        if op == _re_parser.SUBPATTERN:
-            return _branch_first_chars(av[3])
-        if op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT):
-            min_r, _max_r, sub = av
-            first = _branch_first_chars(sub)
-            if first is None or min_r == 0:
-                return None
-            return first
-        return None
-    return None
-
-
-def _has_overlapping_branch_in_repeat(nodes) -> bool:
-    """检查重复量词内部是否存在可空或首字符重叠的分支（如 (a|aa)+）。"""
-    for op, av in nodes:
-        if op == _re_parser.BRANCH:
-            branches = av[1]
-            seen_sets: List[Optional[Set[int]]] = []
-            for branch in branches:
-                if _branch_can_match_empty(branch):
-                    return True
-                first = _branch_first_chars(branch)
-                if first is None:
-                    return True
-                if any(prev is None or bool(prev.intersection(first)) for prev in seen_sets):
-                    return True
-                seen_sets.append(first)
-        elif op == _re_parser.SUBPATTERN:
-            if _has_overlapping_branch_in_repeat(av[3]):
-                return True
-        elif op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT):
-            if _has_overlapping_branch_in_repeat(av[2]):
-                return True
-    return False
-
-
-def _ast_has_redos_risk(nodes) -> bool:
-    """遍历正则 AST 检测嵌套量词与重复内重叠分支导致的指数回溯 ReDoS 风险。"""
-    for op, av in nodes:
-        if op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT):
-            _min_r, max_r, sub = av
-            is_multi_repeat = max_r == _re_parser.MAXREPEAT or max_r > 1
-            if is_multi_repeat:
-                if _subpattern_has_unbounded_repeat(sub):
-                    return True
-                if _has_overlapping_branch_in_repeat(sub):
-                    return True
-            if _ast_has_redos_risk(sub):
-                return True
-        elif op == _re_parser.SUBPATTERN:
-            if _ast_has_redos_risk(av[3]):
-                return True
-        elif op == _re_parser.BRANCH:
-            if any(_ast_has_redos_risk(branch) for branch in av[1]):
-                return True
-    return False
-
-
-def _sanitize_filter_regex(pattern: str) -> str:
-    """
-    清洗顶层空分支（如 ``a||b``、``|a``、``a|``），防止空串导致全命中或全排除。
-    """
-    if "|" not in pattern:
-        return pattern
-    # 按括号深度和转义状态拆分顶层分支，避免误改分组内部语义
-    parts: List[str] = []
-    buf: List[str] = []
-    depth = 0
-    in_class = False
-    escaped = False
-    for ch in pattern:
-        if escaped:
-            buf.append(ch)
-            escaped = False
-            continue
-        if ch == "\\":
-            buf.append(ch)
-            escaped = True
-            continue
-        if ch == "[" and not in_class:
-            in_class = True
-            buf.append(ch)
-            continue
-        if ch == "]" and in_class:
-            in_class = False
-            buf.append(ch)
-            continue
-        if not in_class:
-            if ch == "(":
-                depth += 1
-            elif ch == ")" and depth > 0:
-                depth -= 1
-            elif ch == "|" and depth == 0:
-                parts.append("".join(buf))
-                buf = []
-                continue
-        buf.append(ch)
-    parts.append("".join(buf))
-    non_empty = [part for part in parts if part]
-    return "|".join(non_empty)
-
-
 @lru_cache(maxsize=512)
 def compile_safe_filter_regex(pattern: str) -> Optional[re.Pattern]:
     """
     安全编译订阅/工作流/规则组过滤正则（忽略大小写）。
 
-    自动清洗顶层空分支、捕获非法正则语法错误并拦截存在指数级回溯（ReDoS）风险的嵌套量词，
-    避免错误或恶意配置导致搜索与匹配链路崩溃或挂死。
+    与 Schema 共享同一套空分支清理与 ReDoS 检测口径，捕获非法正则语法错误并拦截存在
+    潜在指数级回溯（ReDoS）风险的嵌套量词，避免错误或恶意配置导致搜索与匹配链路崩溃或挂死。
 
     :param pattern: 原始正则表达式字符串
     :return: 编译后的正则对象；非法或高危正则返回 None
     """
-    cleaned = _sanitize_filter_regex(pattern)
+    cleaned = strip_empty_regex_branches(pattern)
     if not cleaned:
         return None
     if len(cleaned) > _MAX_FILTER_PATTERN_LENGTH:
         logger.warning(f"过滤正则长度超出安全上限（{len(cleaned)} > {_MAX_FILTER_PATTERN_LENGTH}），已安全忽略")
         return None
     try:
-        parsed_ast = _re_parser.parse(cleaned)
-        if _ast_has_redos_risk(parsed_ast):
-            logger.warning(f"检测到潜在 ReDoS 危险正则 {pattern!r}，已安全降级跳过")
-            return None
-        return re.compile(r"%s" % cleaned, re.I)
+        compiled = re.compile(r"%s" % cleaned, re.I)
     except re.error as err:
         logger.warning(f"过滤正则语法错误 {pattern!r}：{err}，已安全降级跳过")
         return None
+    if has_regex_redos_risk(cleaned):
+        logger.warning(f"检测到潜在 ReDoS 危险正则 {pattern!r}，已安全降级跳过")
+        return None
+    return compiled
 
 
 _compile_filter_pattern = compile_safe_filter_regex
@@ -1007,6 +838,11 @@ class TorrentHelper:
                 logger.error(f"处理缓存的种子文件 {cache_path} 时出错: {err}，将重新下载")
         # 下载种子文件
         current_url = original_url
+        parsed_origin = urlsplit(original_url)
+        origin_host = (parsed_origin.hostname or "").lower()
+        origin_scheme = (parsed_origin.scheme or "").lower()
+        effective_cookie = cookie
+        effective_referer = referer
         effective_ua = (
             FluxTorrentSpider.get_user_agent(ua)
             if is_fluxtorrent_download_url(current_url) and (not ua or ua == settings.USER_AGENT)
@@ -1016,9 +852,9 @@ class TorrentHelper:
             req = self._request_torrent(
                 method="GET",
                 url=current_url,
-                cookie=cookie,
+                cookie=effective_cookie,
                 ua=effective_ua,
-                referer=referer,
+                referer=effective_referer,
                 proxy=proxy,
                 allow_redirects=False,
             )
@@ -1041,6 +877,12 @@ class TorrentHelper:
                 parsed_next = urlsplit(next_url)
                 if parsed_next.scheme.lower() not in ("http", "https") or not parsed_next.netloc:
                     return cache_path, None, "", [], "下载种子重定向地址无效"
+                next_host = (parsed_next.hostname or "").lower()
+                next_scheme = (parsed_next.scheme or "").lower()
+                # 跨主机或 HTTPS->HTTP 降级重定向必须剥离站点 Cookie 与 Referer，防止凭据泄露至第三方 CDN
+                if next_host != origin_host or (origin_scheme == "https" and next_scheme == "http"):
+                    effective_cookie = None
+                    effective_referer = None
                 current_url = next_url
                 effective_ua = (
                     FluxTorrentSpider.get_user_agent(ua)
@@ -1050,9 +892,9 @@ class TorrentHelper:
                 req = self._request_torrent(
                     method="GET",
                     url=current_url,
-                    cookie=cookie,
+                    cookie=effective_cookie,
                     ua=effective_ua,
-                    referer=referer,
+                    referer=effective_referer,
                     proxy=proxy,
                     allow_redirects=False,
                 )
@@ -1066,27 +908,29 @@ class TorrentHelper:
                 # 磁力链接
                 return cache_path, req.text, "", [], "获取到磁力链接"
             if any(marker in req.content for marker in _FIRST_DOWNLOAD_MARKERS):
-                # 首次下载提示页面
+                # 首次下载提示页面：使用 lxml.etree.HTML 解析表单，兼容单双引号与任意属性顺序
                 skip_flag = False
                 try:
-                    forms = re.findall(r'<form.*?action="(.*?)".*?>(.*?)</form>', req.text, re.S)
+                    html_doc = etree.HTML(req.text) if req.text else None
+                    forms = html_doc.xpath("//form") if html_doc is not None else []
                     for form in forms:
-                        action = form[0]
+                        action = (form.get("action") or "").strip()
                         if action != "?":
                             continue
-                        action = current_url
-                        inputs = re.findall(r'<input.*?name="(.*?)".*?value="(.*?)".*?>', form[1], re.S)
-                        if inputs:
-                            data = {}
-                            for item in inputs:
-                                data[item[0]] = item[1]
+                        action_url = current_url
+                        data = {}
+                        for input_el in form.xpath(".//input[@name]"):
+                            input_name = input_el.get("name")
+                            if input_name:
+                                data[input_name] = input_el.get("value") or ""
+                        if data:
                             # 改写req
                             req = self._request_torrent(
                                 method="POST",
-                                url=action,
-                                cookie=cookie,
+                                url=action_url,
+                                cookie=effective_cookie,
                                 ua=effective_ua,
-                                referer=referer,
+                                referer=effective_referer,
                                 proxy=proxy,
                                 data=data,
                             )
@@ -1223,26 +1067,55 @@ class TorrentHelper:
     @staticmethod
     def get_url_filename(req: Any, url: str) -> str:
         """
-        从下载请求中获取种子文件名
+        从下载请求中获取种子文件名，兼容 RFC 5987 filename*= 与 UTF-8/ISO-8859-1 Content-Disposition。
         """
         if not req:
             return ""
-        disposition = req.headers.get('content-disposition') or ""
-        file_name = re.findall(r"filename=\"?(.+)\"?", disposition)
+        headers = getattr(req, "headers", None) or {}
+        disposition = headers.get('content-disposition') or headers.get('Content-Disposition') or ""
+        file_name = ""
+        # 优先解析 RFC 5987 filename*=charset'lang'encoded_value
+        rfc5987_match = re.search(
+            r"filename\*\s*=\s*(?:([A-Za-z0-9_\-]+)'[^']*')?\"?([^;\r\n\"]+)\"?",
+            disposition,
+            re.IGNORECASE,
+        )
+        if rfc5987_match:
+            charset = (rfc5987_match.group(1) or "utf-8").strip()
+            encoded = rfc5987_match.group(2).strip().strip('"').strip("'")
+            try:
+                file_name = unquote(encoded, encoding=charset, errors="replace").strip()
+            except LookupError:
+                file_name = unquote(encoded, encoding="utf-8", errors="replace").strip()
+        if not file_name:
+            plain_match = re.search(
+                r"(?<![A-Za-z0-9_*])filename\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^;\r\n]+))",
+                disposition,
+                re.IGNORECASE,
+            )
+            if plain_match:
+                raw_name = (
+                    plain_match.group(1)
+                    or plain_match.group(2)
+                    or plain_match.group(3)
+                    or ""
+                ).strip()
+                try:
+                    decoded = raw_name.encode("ISO-8859-1").decode("utf-8")
+                except (UnicodeEncodeError, UnicodeDecodeError):
+                    decoded = raw_name
+                file_name = unquote(decoded).strip().strip('"').strip("'")
         if file_name:
-            file_name = unquote(str(file_name[0].encode('ISO-8859-1').decode()).split(";")[0].strip())
-            if file_name.endswith('"'):
-                file_name = file_name[:-1]
-        elif url and url.endswith(".torrent"):
-            file_name = unquote(url.split("/")[-1])
-        else:
-            file_name = str(datetime.datetime.now())
-        return file_name
+            return file_name
+        url_path = urlsplit(url).path if url else ""
+        if url_path and url_path.endswith(".torrent"):
+            return unquote(url_path.split("/")[-1])
+        return str(datetime.datetime.now())
 
     @staticmethod
     def sort_torrents(torrent_list: List[Context]) -> List[Context]:
         """
-        对种子对行排序：torrent、site、upload、seeder
+        对种子进行排序：torrent、site、upload、seeder（数值元组排序键，正确处理负优先级与大 site_order）。
         """
         if not torrent_list:
             return []
@@ -1255,47 +1128,44 @@ class TorrentHelper:
             site.name: site.upload for site in SiteOper().get_userdata_latest()
         }
 
-        def get_sort_str(_context):
+        def get_sort_key(_context: Context) -> tuple:
             """
-            拼装排序字段
+            构造数值元组排序键（reverse=True 降序），消除定长字符串拼接对负数与 >=1000 站点序的颠倒缺陷。
             """
             _meta = _context.meta_info
             _torrent = _context.torrent_info
             _media = _context.media_info
             # 标题
-            _title = str(_media.title).ljust(200, ' ')
-            # 站点优先级
-            _site_order = str(999 - (_torrent.site_order or 0)).rjust(3, '0')
+            _title = str(getattr(_media, "title", "") or "")
+            # 站点优先级：site_order 越小越优先，取负值使降序排前
+            _site_order = -(int(_torrent.site_order) if _torrent.site_order is not None else 0)
             # 站点上传量
-            _site_upload = str(site_uploads.get(_torrent.site_name) or 0).rjust(30, '0')
-            # 资源优先级
-            _torrent_order = str(_torrent.pri_order or 0).rjust(3, '0')
+            _site_upload = float(site_uploads.get(_torrent.site_name) or 0)
+            # 资源优先级：越大越优先（兼容任意负数优先级）
+            _torrent_order = int(_torrent.pri_order) if _torrent.pri_order is not None else 0
             # 资源做种数
-            _torrent_seeders = str(_torrent.seeders or 0).rjust(10, '0')
-            # 季集
-            if not _meta.episode_list:
-                # 无集数的排最前面
-                _season_episode = "%s%s" % (str(len(_meta.season_list)).rjust(3, '0'), "9999")
-            else:
-                # 集数越多的排越前面
-                _season_episode = "%s%s" % (str(len(_meta.season_list)).rjust(3, '0'),
-                                            str(len(_meta.episode_list)).rjust(4, '0'))
-            # 根据下载规则的顺序拼装排序字符串
-            _sort_str = _title
+            _torrent_seeders = int(_torrent.seeders) if _torrent.seeders is not None else 0
+            # 季集：季数越多越前；无集数（整季）排在分集前面，否则集数越多越前
+            season_list = getattr(_meta, "season_list", None) or []
+            episode_list = getattr(_meta, "episode_list", None) or []
+            _season_episode = (
+                len(season_list),
+                (1, 0) if not episode_list else (0, len(episode_list)),
+            )
+            rule_keys = []
             for rule in priority_rule:
                 if rule == "torrent":
-                    _sort_str += _torrent_order
+                    rule_keys.append(_torrent_order)
                 elif rule == "site":
-                    _sort_str += _site_order
+                    rule_keys.append(_site_order)
                 elif rule == "upload":
-                    _sort_str += _site_upload
+                    rule_keys.append(_site_upload)
                 elif rule == "seeder":
-                    _sort_str += _torrent_seeders
-            _sort_str += _season_episode
-            return _sort_str
+                    rule_keys.append(_torrent_seeders)
+            return (_title, *rule_keys, _season_episode)
 
         # 排序
-        return sorted(torrent_list, key=lambda x: get_sort_str(x), reverse=True)
+        return sorted(torrent_list, key=get_sort_key, reverse=True)
 
     def sort_group_torrents(self, torrent_list: List[Context]) -> List[Context]:
         """
@@ -1889,6 +1759,8 @@ _UI_FILTER_PATTERN_ALIASES: Dict[str, Dict[str, str]] = {
         "uhd": "UHD|UltraHD",
         "web-dl": "WEB-?DL|WEB-?RIP",
         "webdl": "WEB-?DL|WEB-?RIP",
+        "web-rip": "WEB-?DL|WEB-?RIP",
+        "webrip": "WEB-?DL|WEB-?RIP",
         "hdtv": "HDTV",
         "h265": "[Hx].?265|HEVC",
         "h.265": "[Hx].?265|HEVC",
@@ -1901,19 +1773,27 @@ _UI_FILTER_PATTERN_ALIASES: Dict[str, Dict[str, str]] = {
         "4k": "4K|2160p|x2160",
         "2160p": "4K|2160p|x2160",
         "1080p": "1080[pi]|x1080",
+        "1080i": "1080[pi]|x1080",
         "720p": "720[pi]|x720",
+        "720i": "720[pi]|x720",
     },
     "effect": {
         "杜比视界": r"Dolby[\s.]+Vision|DOVI|[\s.]+DV[\s.]+",
         "杜比視界": r"Dolby[\s.]+Vision|DOVI|[\s.]+DV[\s.]+",
         "dolby vision": r"Dolby[\s.]+Vision|DOVI|[\s.]+DV[\s.]+",
+        "dolbyvision": r"Dolby[\s.]+Vision|DOVI|[\s.]+DV[\s.]+",
+        "dolby-vision": r"Dolby[\s.]+Vision|DOVI|[\s.]+DV[\s.]+",
         "dovi": r"Dolby[\s.]+Vision|DOVI|[\s.]+DV[\s.]+",
         "dv": r"Dolby[\s.]+Vision|DOVI|[\s.]+DV[\s.]+",
         "杜比全景声": r"Dolby[\s.]*\+?Atmos|Atmos",
         "杜比全景聲": r"Dolby[\s.]*\+?Atmos|Atmos",
         "dolby atmos": r"Dolby[\s.]*\+?Atmos|Atmos",
+        "dolbyatmos": r"Dolby[\s.]*\+?Atmos|Atmos",
+        "dolby-atmos": r"Dolby[\s.]*\+?Atmos|Atmos",
         "atmos": r"Dolby[\s.]*\+?Atmos|Atmos",
         "hdr": r"[\s.]+HDR[\s.]+|HDR10|HDR10\+",
+        "hdr10": r"[\s.]+HDR[\s.]+|HDR10|HDR10\+",
+        "hdr10+": r"[\s.]+HDR[\s.]+|HDR10|HDR10\+",
         "sdr": r"[\s.]+SDR[\s.]+",
     },
 }
@@ -1921,7 +1801,7 @@ _UI_FILTER_PATTERN_ALIASES: Dict[str, Dict[str, str]] = {
 # 运行期标题匹配兼容行首/行尾/连字符等非字母数字边界，同时继续排除 HDRip、DVD 等误命中。
 _RUNTIME_EFFECT_PATTERN_OVERRIDES: Dict[str, str] = {
     r"Dolby[\s.]+Vision|DOVI|[\s.]+DV[\s.]+": (
-        r"Dolby[\s.]+Vision|DOVI|(?<![A-Za-z0-9])DV(?![A-Za-z0-9])"
+        r"Dolby[\s.-]*Vision|DOVI|(?<![A-Za-z0-9])DV(?![A-Za-z0-9])"
     ),
     r"[\s.]+HDR[\s.]+|HDR10|HDR10\+": (
         r"(?<![A-Za-z0-9])HDR(?![A-Za-z0-9])|HDR10|HDR10\+"

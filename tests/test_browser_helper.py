@@ -52,9 +52,11 @@ class _FakePage:
         self.timeout = timeout
 
     def goto(self, url: str, *args, **kwargs) -> _FakeResponse:
-        """记录导航目标。"""
+        """记录导航目标与超时。"""
         self.loaded_url = url
         self.url = url
+        if "timeout" in kwargs:
+            self.goto_timeout = kwargs["timeout"]
         return _FakeResponse()
 
     def wait_for_load_state(self, _state: str, timeout: int) -> None:
@@ -114,6 +116,7 @@ class _FakeContext:
     def __init__(self, pages: Optional[list[_FakePage]] = None) -> None:
         self.pages = pages or [_FakePage()]
         self.closed = False
+        self.added_cookies: list[dict] = []
 
     def new_page(self) -> _FakePage:
         """返回或创建模拟页面。"""
@@ -125,15 +128,17 @@ class _FakeContext:
         """返回空 Cookie 列表。"""
         return []
 
+    def add_cookies(self, cookies: list[dict]) -> None:
+        """记录按域注入的 Cookie。"""
+        self.added_cookies.extend(cookies)
+
     def close(self) -> None:
         """记录上下文关闭状态。"""
         self.closed = True
 
 
-
-
 def test_default_emulation_uses_cloakbrowser_context():
-    """默认浏览器仿真应使用 CloakBrowser 上下文。"""
+    """默认浏览器仿真应使用无头 CloakBrowser 上下文并按域注入 Cookie。"""
     page = _FakePage()
     context = _FakeContext([page])
 
@@ -151,12 +156,14 @@ def test_default_emulation_uses_cloakbrowser_context():
 
     assert source == "<html>ok</html>"
     launch_context.assert_called_once_with(
-        headless=False,
+        headless=True,
         user_agent="UA",
         proxies=None,
     )
-    assert page.headers == {"cookie": "uid=1"}
+    assert page.headers is None
+    assert context.added_cookies == [{"name": "uid", "value": "1", "url": "https://example.com/"}]
     assert page.loaded_url == "https://example.com"
+    assert page.goto_timeout == 3000
     assert page.closed
     assert context.closed
 

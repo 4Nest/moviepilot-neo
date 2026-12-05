@@ -160,20 +160,30 @@ class HddolbySpider:
                 "tags": "gf"
             }
             """
-            # 类别
+            # 类别（405 等跨电影/电视剧重叠分类归为未知，避免动画电影被误杀）
             category_value = result.get('category')
-            if category_value in self._tv_category:
+            in_tv = category_value in self._tv_category
+            in_movie = category_value in self._movie_category
+            if in_tv and not in_movie:
                 category = MediaType.TV.value
-            elif category_value in self._movie_category:
+            elif in_movie and not in_tv:
                 category = MediaType.MOVIE.value
             else:
                 category = MediaType.UNKNOWN.value
-            # 标签
-            torrentLabelIds = result.get('tags', "").split(";") or []
+            # 标签（兼容 tags 为 None 或列表）
+            raw_tags = result.get('tags') or ""
+            torrentLabelIds = raw_tags.split(";") if isinstance(raw_tags, str) else list(raw_tags)
             torrentLabels = []
             for labelId in torrentLabelIds:
                 if self._labels.get(labelId) is not None:
                     torrentLabels.append(self._labels.get(labelId))
+            # 清理占位零日期 "0000-00-00 00:00:00"
+            raw_freedate = result.get('promotion_until')
+            freedate = (
+                None
+                if not raw_freedate or str(raw_freedate).strip().startswith("0000-00-00")
+                else raw_freedate
+            )
             # 种子信息
             torrent = {
                 'title': result.get('name'),
@@ -186,7 +196,7 @@ class HddolbySpider:
                 'grabs': result.get('times_completed'),
                 'downloadvolumefactor': self.__get_downloadvolumefactor(result.get('promotion_time_type')),
                 'uploadvolumefactor': self.__get_uploadvolumefactor(result.get('promotion_time_type')),
-                'freedate': result.get('promotion_until'),
+                'freedate': freedate,
                 'page_url': self._pageurl % result.get('id'),
                 'labels': torrentLabels,
                 'hit_and_run': self._is_hit_and_run(result.get('hr')),
@@ -277,12 +287,13 @@ class HddolbySpider:
     @staticmethod
     def __get_downloadvolumefactor(discount: int) -> float:
         """
-        获取下载系数
+        获取下载系数：2-Free、4-2XFree、5-50%、6-2X50%、7-30%
         """
         discount_dict = {
             2: 0,
+            4: 0,
             5: 0.5,
-            6: 1,
+            6: 0.5,
             7: 0.3
         }
         if discount:

@@ -1,3 +1,4 @@
+import re
 import urllib.parse
 from typing import Tuple, List
 
@@ -91,8 +92,8 @@ class HaiDanSpider:
         else:
             categories = self._movie_category
 
-        # 搜索类型
-        if keyword and keyword.startswith('tt'):
+        # 搜索类型（严格匹配 tt+数字 的 IMDb ID，避免 tt3d 等普通关键词误判）
+        if keyword and re.fullmatch(r"tt\d+", keyword):
             search_area = '4'
         else:
             search_area = '0'
@@ -113,11 +114,13 @@ class HaiDanSpider:
         torrents = []
         data = result.get('data') or {}
         for tid, item in data.items():
-            category_value = result.get('category')
-            if category_value in self._tv_category \
-                    and category_value not in self._movie_category:
+            raw_cat = item.get('category')
+            category_value = str(raw_cat) if raw_cat is not None else ""
+            in_tv = category_value in self._tv_category
+            in_movie = category_value in self._movie_category
+            if in_tv and not in_movie:
                 category = MediaType.TV.value
-            elif category_value in self._movie_category:
+            elif in_movie and not in_tv:
                 category = MediaType.MOVIE.value
             else:
                 category = MediaType.UNKNOWN.value

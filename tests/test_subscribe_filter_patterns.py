@@ -13,10 +13,12 @@ from app.db.models.subscribehistory import SubscribeHistory
 from app.db.subscribe_oper import SubscribeOper
 from app.helper.torrent import (
     TorrentHelper,
+    compile_safe_filter_regex,
     normalize_filter_pattern,
     normalize_filter_payload,
     resolve_runtime_filter_pattern,
 )
+from app.schemas.subscribe import validate_subscribe_regex_pattern
 from app.schemas.types import MediaType
 
 
@@ -25,12 +27,20 @@ from app.schemas.types import MediaType
     [
         ("resolution", "4K", "4K|2160p|x2160"),
         ("resolution", " 1080p ", "1080[pi]|x1080"),
+        ("resolution", "1080i", "1080[pi]|x1080"),
         ("resolution", "720P", "720[pi]|x720"),
+        ("resolution", "720i", "720[pi]|x720"),
         ("quality", "WEB-DL", "WEB-?DL|WEB-?RIP"),
+        ("quality", "web-rip", "WEB-?DL|WEB-?RIP"),
+        ("quality", "webrip", "WEB-?DL|WEB-?RIP"),
         ("quality", "H265", "[Hx].?265|HEVC"),
         ("quality", "蓝光原盘", "Blu-?Ray.+VC-?1|Blu-?Ray.+AVC|UHD.+blu-?ray.+HEVC|MiniBD"),
         ("effect", "杜比视界", r"Dolby[\s.]+Vision|DOVI|[\s.]+DV[\s.]+"),
+        ("effect", "dolbyvision", r"Dolby[\s.]+Vision|DOVI|[\s.]+DV[\s.]+"),
+        ("effect", "dolbyatmos", r"Dolby[\s.]*\+?Atmos|Atmos"),
         ("effect", "HDR", r"[\s.]+HDR[\s.]+|HDR10|HDR10\+"),
+        ("effect", "hdr10", r"[\s.]+HDR[\s.]+|HDR10|HDR10\+"),
+        ("effect", "hdr10+", r"[\s.]+HDR[\s.]+|HDR10|HDR10\+"),
         ("effect", "SDR", r"[\s.]+SDR[\s.]+"),
         ("resolution", "2160p|4K", "2160p|4K"),
         ("quality", "CUSTOM_REGEX.*", "CUSTOM_REGEX.*"),
@@ -75,6 +85,8 @@ def test_normalize_filter_payload_preserves_none_and_unmodified_keys():
         ("DV", "Demo.2026.DVD.x264", False),
         ("SDR", "Demo.2026.1080p.WEB-DL-SDR", True),
         ("杜比视界", "Demo.2026.2160p.DOVI.H265", True),
+        ("杜比视界", "Demo.2026.2160p.DolbyVision.H265", True),
+        ("杜比视界", "Demo.2026.2160p.Dolby-Vision.H265", True),
     ],
 )
 def test_runtime_effect_boundary_matches_edges_and_excludes_false_positives(
@@ -168,3 +180,38 @@ def test_subscribe_oper_normalizes_short_labels_and_prevents_complete_delete_rac
         assert db.query(SubscribeHistory).count() == 1
         assert oper.complete(sid2, snapshot2) is False
         assert db.query(SubscribeHistory).count() == 1
+
+
+@pytest.mark.parametrize(
+    ("pattern", "expect_allowed"),
+    [
+        # 此前 Schema 放行但运行期误拒的 7 类固定次数正则：统一安全放行且运行期可编译
+        ("(?:a|ab){2}", True),
+        ("(?:foo|foobar){2}", True),
+        ("(a+){2}", True),
+        ("(a?){2}", True),
+        ("(.+){2}", True),
+        ("(.*){2}", True),
+        ("(a|){2}", True),
+        # 此前 Schema 拦截但运行期放行的 2 类高危正则及经典 ReDoS：双端统一拦截
+        ("a{1,2000}", False),
+        (".*.*.*.*x", False),
+        ("(a+)+$", False),
+        ("(a|aa)+$", False),
+        ("(A|aa)+$", False),
+        ("(a?)+$", False),
+        ("[unclosed", False),
+    ],
+)
+def test_schema_and_runtime_redos_guard_strictly_aligned(pattern: str, expect_allowed: bool):
+    """Schema 校验与运行期 compile_safe_filter_regex 必须采用同一套 ReDoS 判定口径。"""
+    compile_safe_filter_regex.cache_clear()
+    schema_ok = True
+    try:
+        validated = validate_subscribe_regex_pattern("包含", pattern)
+        schema_ok = validated is not None
+    except ValueError:
+        schema_ok = False
+    runtime_ok = compile_safe_filter_regex(pattern) is not None
+    assert schema_ok is expect_allowed
+    assert runtime_ok is expect_allowed

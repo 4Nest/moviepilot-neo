@@ -64,7 +64,14 @@ async def create_workflow(
         workflow.state = "P"
     if not workflow.trigger_type:
         workflow.trigger_type = "timer"
-    workflow_obj = Workflow(**workflow.model_dump())
+    workflow_data = workflow.model_dump()
+    # 禁止外部在创建时注入运行期上下文或执行状态
+    workflow_data["context"] = {}
+    workflow_data["execution_state"] = {}
+    workflow_data["current_action"] = None
+    workflow_data["result"] = None
+    workflow_data["run_count"] = 0
+    workflow_obj = Workflow(**workflow_data)
     await workflow_obj.async_create(db)
     await db.refresh(workflow_obj, attribute_names=["id"])
     return schemas.Response(success=True, message="创建工作流成功", data={"id": workflow_obj.id})
@@ -75,9 +82,26 @@ def list_plugin_actions(
     plugin_id: str = None, _: User = Depends(get_current_admin)
 ) -> Any:
     """
-    获取所有动作
+    获取所有动作（剔除不可 JSON 序列化的 func 可调用对象）
     """
-    return PluginManager().get_plugin_actions(plugin_id)
+    raw_plugin_actions = PluginManager().get_plugin_actions(plugin_id) or []
+    sanitized_results = []
+    for item in raw_plugin_actions:
+        if not isinstance(item, dict):
+            continue
+        sanitized_actions = []
+        for action in item.get("actions") or []:
+            if not isinstance(action, dict):
+                continue
+            sanitized_actions.append({
+                k: v for k, v in action.items()
+                if k != "func" and not callable(v)
+            })
+        sanitized_results.append({
+            **item,
+            "actions": sanitized_actions,
+        })
+    return sanitized_results
 
 
 @router.get("/actions", summary="所有动作", response_model=List[dict])
@@ -162,17 +186,12 @@ async def workflow_fork(
         return schemas.Response(success=False, message="flows字段JSON格式错误")
 
     try:
-        context = json.loads(workflow.context or "{}")
-    except json.JSONDecodeError:
-        return schemas.Response(success=False, message="context字段JSON格式错误")
-
-    try:
         event_conditions = json.loads(workflow.event_conditions or "{}") if workflow.event_conditions else {}
     except json.JSONDecodeError:
         return schemas.Response(success=False, message="event_conditions字段JSON格式错误")
 
     share_id = workflow.id
-    # 创建工作流
+    # 创建工作流（禁止持久化外部共享载荷中的 context / execution_state，统一置空）
     workflow_dict = {
         "name": workflow.name,
         "description": workflow.description,
@@ -182,7 +201,8 @@ async def workflow_fork(
         "event_conditions": event_conditions,
         "actions": actions,
         "flows": flows,
-        "context": context,
+        "context": {},
+        "execution_state": {},
         "state": "P",  # 默认暂停状态
     }
 
@@ -553,6 +573,7 @@ async def get_workflow(
 
 @router.put("/{workflow_id}", summary="更新工作流", response_model=schemas.Response)
 def update_workflow(
+    workflow_id: int,
     workflow: schemas.Workflow,
     db: Session = Depends(get_db),
     _: User = Depends(get_current_admin),
@@ -560,22 +581,30 @@ def update_workflow(
     """
     更新工作流
     """
-    if not workflow.id:
+    if not workflow_id:
         return schemas.Response(success=False, message="工作流ID不能为空")
     workflow_oper = WorkflowOper(db)
-    wf = workflow_oper.get(workflow.id)
+    wf = workflow_oper.get(workflow_id)
     if not wf:
         return schemas.Response(success=False, message="工作流不存在")
-    if not wf.trigger_type:
-        workflow.trigger_type = "timer"
-    wf.update(db, workflow.model_dump())
+    if not workflow.trigger_type:
+        workflow.trigger_type = wf.trigger_type or WORKFLOW_TRIGGER_TIMER
+    # 以路径 workflow_id 为准，且禁止外部请求覆写运行期 context / execution_state
+    update_payload = workflow.model_dump(exclude={"id", "context", "execution_state"})
+    if update_payload.get("state") is None:
+        update_payload["state"] = wf.state
+    wf.update(db, update_payload)
     # 更新后的工作流对象
-    updated_workflow = workflow_oper.get(workflow.id)
+    updated_workflow = workflow_oper.get(workflow_id)
     scheduler = Scheduler()
     scheduler.remove_workflow_job(updated_workflow)
-    if not updated_workflow.trigger_type or updated_workflow.trigger_type == WORKFLOW_TRIGGER_TIMER:
-        if updated_workflow.timer:
-            scheduler.update_workflow_job(updated_workflow)
+    # 仅非暂停态定时工作流才注册调度，防止保存暂停态配置意外唤醒定时任务
+    if (
+        updated_workflow.state != "P"
+        and (not updated_workflow.trigger_type or updated_workflow.trigger_type == WORKFLOW_TRIGGER_TIMER)
+        and updated_workflow.timer
+    ):
+        scheduler.update_workflow_job(updated_workflow)
     # 更新事件注册
     WorkFlowManager().update_workflow_event(updated_workflow)
     return schemas.Response(success=True, message="更新成功")

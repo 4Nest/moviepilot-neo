@@ -292,7 +292,7 @@ class DirectoryHelper:
         """
         获取所有媒体库目录
         """
-        return sorted([d for d in self.get_dirs() if d.library_path], key=lambda x: x.priority)
+        return sorted([d for d in self.get_dirs() if d.library_path], key=lambda x: x.priority or 0)
 
     def get_local_library_dirs(self) -> List[schemas.TransferDirectoryConf]:
         """
@@ -318,7 +318,9 @@ class DirectoryHelper:
         dirs = self.get_dirs()
 
         # 如果存在源目录，并源目录为任一下载目录的子目录时，则进行源目录匹配，否则，允许源目录按同盘优先的逻辑匹配
-        matching_dirs = [d for d in dirs if src_path.is_relative_to(d.download_path)] if src_path else []
+        matching_dirs = [
+            d for d in dirs if d.download_path and src_path.is_relative_to(d.download_path)
+        ] if src_path else []
         # 根据是否有匹配的源目录，决定要考虑的目录集合
         dirs_to_consider = matching_dirs if matching_dirs else dirs
 
@@ -336,7 +338,7 @@ class DirectoryHelper:
             if target_storage and d.library_storage != target_storage:
                 continue
             # 有目标目录时，目标目录不匹配媒体库目录
-            if dest_path and dest_path != Path(d.library_path):
+            if dest_path and (not d.library_path or dest_path != Path(d.library_path)):
                 continue
             # 目录类型为全部的，符合条件
             if not media_type or not d.media_type:
@@ -354,6 +356,8 @@ class DirectoryHelper:
             if src_path:
                 # 优先源目录同盘
                 for matched_dir in matched_dirs:
+                    if not matched_dir.download_path:
+                        continue
                     matched_path = Path(matched_dir.download_path)
                     if self._is_same_source((src_path, storage or "local"), (matched_path, matched_dir.library_storage)):
                         return matched_dir

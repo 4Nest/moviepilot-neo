@@ -238,9 +238,10 @@ class RtorrentModule(_ModuleBase, _DownloaderBase[Rtorrent]):
             if settings.TORRENT_TAG and settings.TORRENT_TAG not in torrent_tags:
                 logger.info(f"给种子 {torrent_hash} 打上标签：{settings.TORRENT_TAG}")
                 server.set_torrents_tag(ids=torrent_hash, tags=[settings.TORRENT_TAG])
+        normalized_hash = str(torrent_hash or "").strip().lower()
         return (
             downloader or self.get_default_config_name(),
-            torrent_hash,
+            normalized_hash,
             torrent_layout,
             message,
         )
@@ -375,16 +376,59 @@ class RtorrentModule(_ModuleBase, _DownloaderBase[Rtorrent]):
             return None
 
         expected_hash = _extract_expected_torrent_hash(torrent_from_file, content)
+        # rTorrent 始终使用原始种子布局
+        torrent_layout = "Original"
+
+        # 若已知 expected_hash，先查重避免已有整季全选任务被误判为新任务而修改/删除原任务
+        if expected_hash:
+            existing_res = server.get_torrents(ids=expected_hash)
+            if isinstance(existing_res, tuple) and len(existing_res) == 2:
+                existing_torrents, existing_error = existing_res
+                if not existing_error and existing_torrents:
+                    matched_existing = None
+                    for torrent in existing_torrents:
+                        if not isinstance(torrent, dict):
+                            continue
+                        existing_hash = str(torrent.get("hash") or "").strip().lower()
+                        if existing_hash == expected_hash:
+                            matched_existing = dict(torrent)
+                            break
+                    if matched_existing is not None:
+                        torrent_hash = str(matched_existing.get("hash") or expected_hash).strip().lower()
+                        torrent_tags = [
+                            str(t).strip()
+                            for t in (matched_existing.get("tags") or "").split(",")
+                            if str(t).strip()
+                        ]
+                        logger.warn(
+                            f"下载器中已存在该种子任务：{torrent_hash} - {matched_existing.get('name')}"
+                        )
+                        return self._handle_existing_torrent(
+                            server=server,
+                            torrent_hash=torrent_hash,
+                            torrent_tags=torrent_tags,
+                            torrent_layout=torrent_layout,
+                            downloader=downloader,
+                            episodes=episodes,
+                            custom_words=custom_words,
+                            episode_selection=episode_selection,
+                        )
+
         # 仅当无法预知种子 Hash 时才生成随机临时标签，避免 rTorrent 残留无意义标签
         temp_tag = None if expected_hash else StringUtils.generate_random_str(10)
+        tags: List[str] = []
+        if temp_tag:
+            tags.append(temp_tag)
         if label:
-            tags = [t.strip() for t in label.split(",") if t.strip()]
-            if temp_tag:
-                tags.append(temp_tag)
-        elif settings.TORRENT_TAG:
-            tags = [temp_tag, settings.TORRENT_TAG] if temp_tag else [settings.TORRENT_TAG]
-        else:
-            tags = [temp_tag] if temp_tag else []
+            for item in label.split(","):
+                cleaned = item.strip()
+                if cleaned and cleaned not in tags:
+                    tags.append(cleaned)
+        if settings.TORRENT_TAG:
+            for item in str(settings.TORRENT_TAG).split(","):
+                cleaned = item.strip()
+                if cleaned and cleaned not in tags:
+                    tags.append(cleaned)
         # 如果要选择文件则先暂停
         is_paused = True if episodes else False
         # 添加任务
@@ -395,9 +439,6 @@ class RtorrentModule(_ModuleBase, _DownloaderBase[Rtorrent]):
             tags=tags or None,
             cookie=cookie,
         )
-
-        # rTorrent 始终使用原始种子布局
-        torrent_layout = "Original"
 
         if not state:
             # 查询所有下载器的种子
@@ -441,11 +482,12 @@ class RtorrentModule(_ModuleBase, _DownloaderBase[Rtorrent]):
                     del torrents
             return None, None, None, f"添加种子任务失败：{content}"
         else:
-            # 获取种子Hash
+            # 获取种子Hash（统一小写规范）
             if expected_hash:
                 torrent_hash = expected_hash
             else:
-                torrent_hash = server.get_torrent_id_by_tag(tags=temp_tag)
+                raw_tid = server.get_torrent_id_by_tag(tags=temp_tag)
+                torrent_hash = str(raw_tid).strip().lower() if raw_tid else None
             if not torrent_hash:
                 if torrent_from_file:
                     torrents, error = server.get_torrents()
@@ -702,22 +744,20 @@ class RtorrentModule(_ModuleBase, _DownloaderBase[Rtorrent]):
         self, hashs: Union[str, list], downloader: Optional[str] = None
     ) -> None:
         """
-        转移完成后的处理
+        转移完成后的处理（多 hash 逐任务读写标签，避免覆盖清空原标签）
         :param hashs:  种子Hash
         :param downloader:  下载器
         """
         server: Rtorrent = self.get_instance(downloader)
         if not server:
             return None
-        # 获取原标签
-        org_tags = server.get_torrent_tags(ids=hashs)
-        # 种子打上已整理标签
-        if org_tags:
-            tags = org_tags + ["已整理"]
-        else:
-            tags = ["已整理"]
-        # 直接设置完整标签（覆盖）
-        server.set_torrents_tag(ids=hashs, tags=tags, overwrite=True)
+        hash_list = [hashs] if isinstance(hashs, str) else list(hashs or [])
+        for tid in hash_list:
+            if not tid:
+                continue
+            org_tags = server.get_torrent_tags(ids=tid) or []
+            tags = list(dict.fromkeys([*org_tags, "已整理"]))
+            server.set_torrents_tag(ids=tid, tags=tags, overwrite=True)
         return None
 
     def remove_torrents(
@@ -727,7 +767,7 @@ class RtorrentModule(_ModuleBase, _DownloaderBase[Rtorrent]):
         downloader: Optional[str] = None,
     ) -> Optional[bool]:
         """
-        删除下载器种子
+        删除下载器种子（删除文件时透传 path_mapping 映射本地路径）
         :param hashs:  种子Hash
         :param delete_file:  是否删除文件
         :param downloader:  下载器
@@ -736,6 +776,12 @@ class RtorrentModule(_ModuleBase, _DownloaderBase[Rtorrent]):
         server: Rtorrent = self.get_instance(downloader)
         if not server:
             return None
+        if isinstance(server, Rtorrent):
+            return server.delete_torrents(
+                delete_file=delete_file,
+                ids=hashs,
+                path_mapper=lambda raw_path: self.normalize_return_path(Path(raw_path), downloader),
+            )
         return server.delete_torrents(delete_file=delete_file, ids=hashs)
 
     def set_torrents_tag(

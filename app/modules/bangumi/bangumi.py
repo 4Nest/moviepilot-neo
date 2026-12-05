@@ -419,7 +419,10 @@ class BangumiApi:
         """
         搜索媒体信息
         """
-        result = self.__invoke(f"search/subject/{name}")
+        encoded_name = quote(str(name or ""), safe="")
+        if not encoded_name:
+            return []
+        result = self.__invoke(f"search/subject/{encoded_name}")
         if isinstance(result, dict):
             return result.get("list") or []
         return []
@@ -428,7 +431,10 @@ class BangumiApi:
         """
         搜索媒体信息（异步版本）
         """
-        result = await self.__async_invoke(f"search/subject/{name}")
+        encoded_name = quote(str(name or ""), safe="")
+        if not encoded_name:
+            return []
+        result = await self.__async_invoke(f"search/subject/{encoded_name}")
         if isinstance(result, dict):
             return result.get("list") or []
         return []

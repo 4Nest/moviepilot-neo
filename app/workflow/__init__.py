@@ -1,3 +1,4 @@
+import contextvars
 import threading
 from time import monotonic, sleep
 from typing import Any, Dict, List, Optional, Tuple
@@ -158,19 +159,84 @@ class WorkFlowManager(metaclass=Singleton):
             return ActionResult(success=False, message=f"{err}", context=context)
         return action_result
 
+    def _call_action_with_timeout(
+        self,
+        workflow_id: int,
+        action: Action,
+        action_obj: Any,
+        context: ActionContext,
+        inputs: dict,
+        runtime: dict,
+        timeout: Optional[float],
+        total_timeout: Optional[int],
+    ) -> ActionResult:
+        """执行单次动作调用；配置 timeout 时在守护线程中受控计时，超时立即返回失败。"""
+        if not timeout:
+            return self._call_action(
+                workflow_id=workflow_id,
+                action=action,
+                action_obj=action_obj,
+                context=context,
+                inputs=inputs,
+                runtime=runtime,
+            )
+        if timeout <= 0:
+            return ActionResult(
+                success=False,
+                message=f"动作执行超时（{total_timeout or timeout}秒）",
+                context=context,
+            )
+
+        done_event = threading.Event()
+        outcome: Dict[str, Any] = {}
+        ctx = contextvars.copy_context()
+
+        def _worker():
+            try:
+                outcome["result"] = ctx.run(
+                    self._call_action,
+                    workflow_id,
+                    action,
+                    action_obj,
+                    context,
+                    inputs,
+                    runtime,
+                )
+            except BaseException as err:  # pylint: disable=broad-exception-caught
+                outcome["error"] = err
+            finally:
+                done_event.set()
+
+        worker = threading.Thread(target=_worker, daemon=True)
+        worker.start()
+        if not done_event.wait(timeout=timeout):
+            logger.error(f"{action.name} 执行超时（{total_timeout or timeout}秒）")
+            return ActionResult(
+                success=False,
+                message=f"动作执行超时（{total_timeout or timeout}秒）",
+                context=context,
+            )
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["result"]
+
     def _run_action_with_loop(self, workflow_id: int, action: Action, action_obj: Any,
                               context: ActionContext, inputs: dict, runtime: dict,
                               cancel_token: Optional[Any]) -> ActionResult:
         timeout = self._get_action_timeout(action)
         started_at = monotonic()
-        action_result = self._call_action(
+        action_result = self._call_action_with_timeout(
             workflow_id=workflow_id,
             action=action,
             action_obj=action_obj,
             context=context,
             inputs=inputs,
-            runtime=runtime
+            runtime=runtime,
+            timeout=float(timeout) if timeout else None,
+            total_timeout=timeout,
         )
+        if not action_result.success and timeout and monotonic() - started_at >= timeout:
+            return action_result
         loop = self._get_action_data_value(action, "loop")
         loop_interval = self._get_action_data_value(action, "loop_interval")
         while loop and loop_interval and not action_obj.done:
@@ -178,19 +244,32 @@ class WorkFlowManager(metaclass=Singleton):
                 return ActionResult(success=False, message="工作流已取消", context=action_result.context or context)
             if timeout and monotonic() - started_at >= timeout:
                 return ActionResult(success=False, message=f"动作执行超时（{timeout}秒）", context=action_result.context or context)
+            sleep_seconds = float(loop_interval)
+            if timeout:
+                remaining = timeout - (monotonic() - started_at)
+                if remaining <= 0:
+                    return ActionResult(success=False, message=f"动作执行超时（{timeout}秒）", context=action_result.context or context)
+                sleep_seconds = min(sleep_seconds, remaining)
             logger.info(f"{action.name} 等待 {loop_interval} 秒后继续执行 ...")
-            self._sleep_with_cancel(workflow_id, loop_interval, cancel_token)
+            self._sleep_with_cancel(workflow_id, sleep_seconds, cancel_token)
             if self._is_cancelled(workflow_id, cancel_token):
                 return ActionResult(success=False, message="工作流已取消", context=action_result.context or context)
+            if timeout and monotonic() - started_at >= timeout:
+                return ActionResult(success=False, message=f"动作执行超时（{timeout}秒）", context=action_result.context or context)
             logger.info(f"继续执行动作: {action.id} - {action.name}")
-            action_result = self._call_action(
+            remaining_call_timeout = (timeout - (monotonic() - started_at)) if timeout else None
+            action_result = self._call_action_with_timeout(
                 workflow_id=workflow_id,
                 action=action,
                 action_obj=action_obj,
                 context=action_result.context or context,
                 inputs=inputs,
-                runtime=runtime
+                runtime=runtime,
+                timeout=remaining_call_timeout,
+                total_timeout=timeout,
             )
+            if not action_result.success and timeout and monotonic() - started_at >= timeout:
+                return action_result
         return action_result
 
     def _call_action(self, workflow_id: int, action: Action, action_obj: Any,

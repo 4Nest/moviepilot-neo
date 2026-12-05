@@ -1,5 +1,5 @@
 import re
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from cachetools import TTLCache
 from sqlalchemy import or_, select
@@ -198,6 +198,12 @@ class MediaServerOper(DbOper):
         MediaServerItem(**kwargs).create(self._db)
         return True
 
+    def get_by_server_itemid(self, server: str, item_id: str) -> Optional[MediaServerItem]:
+        """按服务器名称与条目 ID 查询单条本地缓存。"""
+        if not server or not item_id:
+            return None
+        return MediaServerItem.get_by_server_itemid(self._db, server, str(item_id))
+
     def empty(self, server: Optional[str] = None):
         """
         清空媒体服务器数据
@@ -248,6 +254,78 @@ class MediaServerOper(DbOper):
         if season in seasoninfo or str(season) in seasoninfo:
             return item
         return None
+
+    @staticmethod
+    def _merge_seasoninfo(items: List[MediaServerItem]) -> Dict[str, List[Any]]:
+        """合并同一剧集在多库/多条目中的分季信息，保持季键归一化与集号有序去重。"""
+        merged: Dict[str, List[Any]] = {}
+        for item in items:
+            raw_info = getattr(item, "seasoninfo", None)
+            if not isinstance(raw_info, dict):
+                continue
+            for season_key, episodes in raw_info.items():
+                norm_key = str(season_key)
+                existing = merged.setdefault(norm_key, [])
+                if isinstance(episodes, (list, tuple, set)):
+                    for ep in episodes:
+                        if ep not in existing:
+                            existing.append(ep)
+        for season_key, episodes in merged.items():
+            try:
+                merged[season_key] = sorted(episodes)
+            except TypeError:
+                pass
+        return merged
+
+    @classmethod
+    def _select_matching_item(
+        cls,
+        items: List[MediaServerItem],
+        season: Optional[int],
+        mtype: Optional[str] = None,
+    ) -> Optional[MediaServerItem]:
+        """
+        遍历全部匹配缓存行：指定季号时匹配首个含该季的条目，多行时合并分季视图且不污染 ORM 会话。
+        """
+        if not items:
+            return None
+        effective_season = None if mtype == "电影" else season
+        if effective_season is not None:
+            primary = next(
+                (item for item in items if cls._matches_season(item, effective_season)),
+                None,
+            )
+            if primary is None:
+                return None
+        else:
+            primary = items[0]
+        if len(items) == 1 or primary.item_type == "电影":
+            return primary
+        # 仅合并同服务器多库（或全量未指定 server 时同剧多行）的分季信息，并构造独立副本避免脏写数据库。
+        same_server_items = [
+            item for item in items if not primary.server or item.server == primary.server
+        ]
+        merge_source = same_server_items if len(same_server_items) > 1 else items
+        merged_seasons = cls._merge_seasoninfo(merge_source)
+        if not merged_seasons:
+            return primary
+        return MediaServerItem(
+            id=primary.id,
+            server=primary.server,
+            library=primary.library,
+            item_id=primary.item_id,
+            item_type=primary.item_type,
+            title=primary.title,
+            original_title=primary.original_title,
+            year=primary.year,
+            tmdbid=primary.tmdbid,
+            imdbid=primary.imdbid,
+            tvdbid=primary.tvdbid,
+            path=primary.path,
+            seasoninfo=merged_seasons,
+            note=primary.note,
+            lst_mod_date=primary.lst_mod_date,
+        )
 
     @staticmethod
     def _build_source_filter(model: Any, media_source: str, media_id: str) -> Any:
@@ -365,16 +443,22 @@ class MediaServerOper(DbOper):
         tmdbid: int,
         mtype: Optional[str],
         season: Optional[int],
+        server: Optional[str] = None,
     ) -> Optional[MediaServerItem]:
-        """按 TMDB ID 及可选类型、季号同步查询本地媒体库缓存。"""
+        """按 TMDB ID 及可选类型、季号、服务器名称同步查询本地媒体库缓存。"""
         candidate_types = [mtype] if mtype else (["电视剧"] if season is not None else ["电视剧", "电影"])
         for candidate_type in candidate_types:
-            item = MediaServerItem.exist_by_tmdbid(
+            items = MediaServerItem.list_by_tmdbid(
                 self._db,
                 tmdbid=tmdbid,
                 mtype=candidate_type,
+                server=server,
+            ) or []
+            matched = self._select_matching_item(
+                items,
+                season=season if candidate_type != "电影" else None,
+                mtype=candidate_type,
             )
-            matched = self._matches_season(item, season if candidate_type != "电影" else None)
             if matched:
                 return matched
         return None
@@ -384,16 +468,22 @@ class MediaServerOper(DbOper):
         tmdbid: int,
         mtype: Optional[str],
         season: Optional[int],
+        server: Optional[str] = None,
     ) -> Optional[MediaServerItem]:
-        """按 TMDB ID 及可选类型、季号异步查询本地媒体库缓存。"""
+        """按 TMDB ID 及可选类型、季号、服务器名称异步查询本地媒体库缓存。"""
         candidate_types = [mtype] if mtype else (["电视剧"] if season is not None else ["电视剧", "电影"])
         for candidate_type in candidate_types:
-            item = await MediaServerItem.async_exist_by_tmdbid(
+            items = await MediaServerItem.async_list_by_tmdbid(
                 self._db,
                 tmdbid=tmdbid,
                 mtype=candidate_type,
+                server=server,
+            ) or []
+            matched = self._select_matching_item(
+                items,
+                season=season if candidate_type != "电影" else None,
+                mtype=candidate_type,
             )
-            matched = self._matches_season(item, season if candidate_type != "电影" else None)
             if matched:
                 return matched
         return None
@@ -486,7 +576,7 @@ class MediaServerOper(DbOper):
 
     def exists(self, **kwargs) -> Optional[MediaServerItem]:
         """
-        判断媒体服务器数据是否存在；原来源未命中时复用已知非 TMDB 到 TMDB 映射回查。
+        判断媒体服务器数据是否存在；支持按 server 隔离，原来源未命中时复用已知非 TMDB 到 TMDB 映射回查。
         """
         tmdbid, media_source, media_id = self._normalize_query_identity(
             kwargs.get("tmdbid"),
@@ -495,20 +585,25 @@ class MediaServerOper(DbOper):
         )
         mtype = _normalize_item_type(kwargs.get("mtype"))
         season = _parse_non_negative_int(kwargs.get("season"))
+        raw_server = kwargs.get("server")
+        server = str(raw_server).strip() if raw_server is not None and str(raw_server).strip() else None
         item: Optional[MediaServerItem] = None
 
         if tmdbid:
             # 优先按TMDBID查
-            item = self._query_by_tmdbid(tmdbid=tmdbid, mtype=mtype, season=season)
+            item = self._query_by_tmdbid(
+                tmdbid=tmdbid, mtype=mtype, season=season, server=server
+            )
         elif kwargs.get("title"):
-            # 按标题、类型、年份查
-            raw_item = MediaServerItem.exists_by_title(
+            # 按标题、类型、年份查全部匹配行，避免多库分季时 .first() 漏报
+            raw_items = MediaServerItem.list_by_title(
                 self._db,
                 title=kwargs.get("title"),
                 mtype=mtype,
                 year=kwargs.get("year"),
-            )
-            item = self._matches_season(raw_item, season)
+                server=server,
+            ) or []
+            item = self._select_matching_item(raw_items, season=season, mtype=mtype)
 
         if item:
             return item
@@ -530,12 +625,13 @@ class MediaServerOper(DbOper):
                     tmdbid=int(mapping["tmdbid"]),
                     mtype=target_mtype,
                     season=target_season,
+                    server=server,
                 )
         return None
 
     async def async_exists(self, **kwargs) -> Optional[MediaServerItem]:
         """
-        异步判断媒体服务器数据是否存在；原来源未命中时复用已知非 TMDB 到 TMDB 映射回查。
+        异步判断媒体服务器数据是否存在；支持按 server 隔离，原来源未命中时复用已知非 TMDB 到 TMDB 映射回查。
         """
         tmdbid, media_source, media_id = self._normalize_query_identity(
             kwargs.get("tmdbid"),
@@ -544,20 +640,25 @@ class MediaServerOper(DbOper):
         )
         mtype = _normalize_item_type(kwargs.get("mtype"))
         season = _parse_non_negative_int(kwargs.get("season"))
+        raw_server = kwargs.get("server")
+        server = str(raw_server).strip() if raw_server is not None and str(raw_server).strip() else None
         item: Optional[MediaServerItem] = None
 
         if tmdbid:
             # 优先按TMDBID查
-            item = await self._async_query_by_tmdbid(tmdbid=tmdbid, mtype=mtype, season=season)
+            item = await self._async_query_by_tmdbid(
+                tmdbid=tmdbid, mtype=mtype, season=season, server=server
+            )
         elif kwargs.get("title"):
-            # 按标题、类型、年份查
-            raw_item = await MediaServerItem.async_exists_by_title(
+            # 按标题、类型、年份查全部匹配行，避免多库分季时 .first() 漏报
+            raw_items = await MediaServerItem.async_list_by_title(
                 self._db,
                 title=kwargs.get("title"),
                 mtype=mtype,
                 year=kwargs.get("year"),
-            )
-            item = self._matches_season(raw_item, season)
+                server=server,
+            ) or []
+            item = self._select_matching_item(raw_items, season=season, mtype=mtype)
 
         if item:
             return item
@@ -579,6 +680,7 @@ class MediaServerOper(DbOper):
                     tmdbid=int(mapping["tmdbid"]),
                     mtype=target_mtype,
                     season=target_season,
+                    server=server,
                 )
         return None
 

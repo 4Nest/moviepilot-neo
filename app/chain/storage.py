@@ -1,4 +1,5 @@
-from pathlib import Path
+import posixpath
+from pathlib import Path, PurePosixPath
 from typing import Optional, Tuple, List, Dict, Sequence
 
 from app import schemas
@@ -6,6 +7,7 @@ from app.chain import ChainBase
 from app.core.config import settings
 from app.helper.directory import DirectoryHelper
 from app.log import logger
+from app.schemas.exception import StorageQueryError
 from app.schemas.types import MediaType
 
 
@@ -170,6 +172,44 @@ class StorageChain(ChainBase):
         )
 
     @staticmethod
+    def _has_parent_traversal(raw_path: Optional[str]) -> bool:
+        """
+        检测原始路径中是否包含 `..` 路径段，避免绕过根目录与边界保护。
+        """
+        if not raw_path:
+            return False
+        parts = str(raw_path).replace("\\", "/").split("/")
+        return any(part == ".." for part in parts)
+
+    @staticmethod
+    def _normalize_cleanup_path(raw_path: Optional[str]) -> Path:
+        """
+        规范化待清理路径，消除 `.`、`..` 与重复斜杠后再做层级深度与归属比较。
+        """
+        if not raw_path:
+            return Path("")
+        normalized = posixpath.normpath(str(raw_path).replace("\\", "/"))
+        if normalized.startswith("//"):
+            normalized = "/" + normalized.lstrip("/")
+        if normalized == ".":
+            return Path("")
+        return Path(normalized)
+
+    @staticmethod
+    def _sanitize_category_parts(category: str) -> Tuple[str, ...]:
+        """
+        清理分类名中的前导斜杠与非法路径段，防止 joinpath 丢弃 root 或目录穿越。
+        """
+        cleaned = str(category).replace("\\", "/").strip("/")
+        if not cleaned:
+            return ()
+        return tuple(
+            part
+            for part in PurePosixPath(cleaned).parts
+            if part not in ("", "/", ".", "..")
+        )
+
+    @staticmethod
     def _collect_category_names(
         media_categories: Optional[Dict[str, Sequence[str]]],
         media_type: Optional[str],
@@ -231,7 +271,10 @@ class StorageChain(ChainBase):
             return root
 
         if fixed_category:
-            category_root = root.joinpath(*Path(str(fixed_category)).parts)
+            fixed_parts = self._sanitize_category_parts(str(fixed_category))
+            if not fixed_parts:
+                return root
+            category_root = root.joinpath(*fixed_parts)
             return category_root if target_dir_path.is_relative_to(category_root) else root
 
         if not media_categories_cache:
@@ -244,7 +287,7 @@ class StorageChain(ChainBase):
 
         matched_roots = [root]
         for category_name in self._collect_category_names(media_categories_cache[0], media_type):
-            category_parts = Path(category_name).parts
+            category_parts = self._sanitize_category_parts(category_name)
             if not category_parts:
                 continue
             category_root = root.joinpath(*category_parts)
@@ -264,7 +307,7 @@ class StorageChain(ChainBase):
         :param fileitem: 待删除的媒体文件项或目录项
         :return: 受保护的共享目录边界；未命中任何配置目录时返回 None
         """
-        fileitem_path = Path(fileitem.path) if fileitem.path else Path("")
+        fileitem_path = self._normalize_cleanup_path(fileitem.path)
         target_dir_path = fileitem_path if fileitem.type == "dir" else fileitem_path.parent
         item_storage = fileitem.storage or "local"
         media_categories_cache: List[Optional[Dict[str, Sequence[str]]]] = []
@@ -278,7 +321,7 @@ class StorageChain(ChainBase):
             for is_library, storage, raw_path in candidates:
                 if not raw_path or (storage or "local") != item_storage:
                     continue
-                root = Path(raw_path)
+                root = self._normalize_cleanup_path(raw_path)
                 if not target_dir_path.is_relative_to(root):
                     continue
                 protected_roots.append(
@@ -301,10 +344,14 @@ class StorageChain(ChainBase):
         防止删空最后一部影片时误删共享分类目录。
         """
         media_exts = settings.RMT_MEDIAEXT + settings.DOWNLOAD_TMPEXT + settings.RMT_SUBEXT + settings.RMT_AUDIOEXT
-        fileitem_path = Path(fileitem.path) if fileitem.path else Path("")
+        if not fileitem or not fileitem.path or self._has_parent_traversal(fileitem.path):
+            logger.warn(f"【{getattr(fileitem, 'storage', None)}】{getattr(fileitem, 'path', None)} 路径非法，不允许删除")
+            return False
+        fileitem_path = self._normalize_cleanup_path(fileitem.path)
         if len(fileitem_path.parts) <= 2:
             logger.warn(f"【{fileitem.storage}】{fileitem.path} 根目录或一级目录不允许删除")
             return False
+        bluray_deleted = False
         if fileitem.type == "dir":
             # 本身是目录
             if self.is_bluray_folder(fileitem):
@@ -312,6 +359,7 @@ class StorageChain(ChainBase):
                 if not self.delete_file(fileitem):
                     logger.warn(f"【{fileitem.storage}】{fileitem.path} 删除失败")
                     return False
+                bluray_deleted = True
 
         elif delete_self:
             # 本身是文件，需要删除文件
@@ -320,8 +368,12 @@ class StorageChain(ChainBase):
                 logger.warn(f"【{fileitem.storage}】{fileitem.path} 删除失败")
                 return False
 
-        # 检查和删除上级空目录
-        dir_item = fileitem if fileitem.type == "dir" else self.get_parent_item(fileitem)
+        # 检查和删除上级空目录（蓝光目录已删除自身，直接从其父目录开始向上清理防双删）
+        dir_item = (
+            self.get_parent_item(fileitem)
+            if (fileitem.type != "dir" or bluray_deleted)
+            else fileitem
+        )
         if not dir_item:
             logger.warn(f"【{fileitem.storage}】{fileitem.path} 上级目录不存在")
             return True
@@ -329,18 +381,33 @@ class StorageChain(ChainBase):
         # 推算同一存储下的受保护共享目录边界（根目录、类型目录及分类目录）
         associated_dir = self._get_media_cleanup_root(fileitem)
 
-        while dir_item and len(Path(dir_item.path).parts) > 2:
+        while dir_item and dir_item.path and not self._has_parent_traversal(dir_item.path):
+            normalized_dir = self._normalize_cleanup_path(dir_item.path)
+            if len(normalized_dir.parts) <= 2:
+                break
+
             # 命中受保护共享目录边界或其祖先目录时立即停止，不删除共享结构
-            if associated_dir and associated_dir.is_relative_to(Path(dir_item.path)):
+            if associated_dir and associated_dir.is_relative_to(normalized_dir):
                 logger.debug(f"【{dir_item.storage}】{dir_item.path} 位于资源或媒体库目录结构中，不删除")
                 break
 
-            elif not associated_dir and self.list_files(dir_item, recursion=False):
-                logger.debug(f"【{dir_item.storage}】{dir_item.path} 不是空目录，不删除")
-                break
+            if not associated_dir:
+                try:
+                    sub_items = self.list_files(dir_item, recursion=False)
+                except StorageQueryError as err:
+                    logger.warn(f"【{dir_item.storage}】{dir_item.path} 目录查询失败，停止向上清理：{err}")
+                    break
+                if sub_items is None or len(sub_items) > 0:
+                    logger.debug(f"【{dir_item.storage}】{dir_item.path} 不是空目录或查询失败，不删除")
+                    break
 
-            if self.any_files(dir_item, extensions=media_exts) is not False:
-                logger.debug(f"【{dir_item.storage}】{dir_item.path} 存在媒体文件，不删除")
+            try:
+                has_media = self.any_files(dir_item, extensions=media_exts)
+            except StorageQueryError as err:
+                logger.warn(f"【{dir_item.storage}】{dir_item.path} 媒体检查失败，停止向上清理：{err}")
+                break
+            if has_media is not False:
+                logger.debug(f"【{dir_item.storage}】{dir_item.path} 存在媒体文件或检查失败，不删除")
                 break
 
             # 删除空目录并继续处理父目录

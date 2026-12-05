@@ -1075,9 +1075,14 @@ class WorkflowSimulator:
                 sub_ctx = act.execute(workflow_id or 0, data, ActionContext())
                 medias_out = list(sub_ctx.medias or [])
                 outputs = {"medias": medias_out}
+                msg = (
+                    f"[演练] 获取到 {len(medias_out)} 条媒体数据"
+                    if act.success
+                    else "[演练] 获取媒体数据失败，请检查数据源或 API 路径"
+                )
                 return (
                     act.success,
-                    f"[演练] 获取到 {len(medias_out)} 条媒体数据",
+                    msg,
                     outputs,
                     self._extract_preview_from_outputs(outputs),
                     False,

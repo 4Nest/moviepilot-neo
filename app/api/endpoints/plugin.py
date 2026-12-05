@@ -90,6 +90,20 @@ PLUGIN_V2_PREFIX = f"{API_V2_STR}/plugin"
 router = APIRouter()
 _plugin_release_refresh_tasks: set[asyncio.Task] = set()
 _plugin_route_lock = threading.RLock()
+_installed_plugins_lock = threading.RLock()
+
+
+def _update_installed_plugins_sync(
+    updater: Callable[[List[str]], List[str]],
+) -> List[str]:
+    """在互斥锁内原子读取并更新已安装插件列表，防止并发安装/卸载互相覆盖。"""
+    with _installed_plugins_lock:
+        config_oper = SystemConfigOper()
+        current = list(config_oper.get(SystemConfigKey.UserInstalledPlugins) or [])
+        updated = updater(list(current))
+        if updated != current:
+            config_oper.set(SystemConfigKey.UserInstalledPlugins, updated)
+        return updated
 
 
 async def _get_market_plugin_from_repo(
@@ -632,8 +646,6 @@ async def install(
     """
     安装插件
     """
-    # 已安装插件
-    install_plugins = SystemConfigOper().get(SystemConfigKey.UserInstalledPlugins) or []
     # 首先检查插件是否已经存在，并且是否强制安装，否则只进行安装统计
     plugin_helper = PluginHelper()
     if not force and plugin_id in PluginManager().get_plugin_ids():
@@ -666,27 +678,28 @@ async def install(
         )
         or plugin_id
     )
-    normalized_installed = [
-        p for p in install_plugins if p.lower() != canonical_id.lower() or p == canonical_id
-    ]
-    if canonical_id not in normalized_installed:
-        normalized_installed.append(canonical_id)
-    if normalized_installed != install_plugins:
-        await SystemConfigOper().async_set(
-            SystemConfigKey.UserInstalledPlugins, normalized_installed
-        )
+
+    def _add_installed(current: List[str]) -> List[str]:
+        normalized = [
+            p for p in current if p.lower() != canonical_id.lower() or p == canonical_id
+        ]
+        if canonical_id not in normalized:
+            normalized.append(canonical_id)
+        return normalized
+
+    await run_in_threadpool(_update_installed_plugins_sync, _add_installed)
     # 重新加载插件
     await run_in_threadpool(reload_plugin, canonical_id)
     return schemas.Response(success=True)
 
 
 @router.get("/remotes", summary="获取插件联邦组件列表", response_model=List[dict])
-async def remotes(token: str) -> Any:
+async def remotes(
+    _: schemas.TokenPayload = Depends(verify_token),
+) -> Any:
     """
     获取插件联邦组件列表
     """
-    if token != "moviepilot":
-        raise HTTPException(status_code=403, detail="Forbidden")
     return PluginManager().get_plugin_remotes()
 
 
@@ -1031,8 +1044,8 @@ def clone_plugin(
         )
 
         if success:
-            # 注册插件服务
-            reload_plugin(message)
+            # PluginManager.clone_plugin 已完成一次 reload_plugin，此处仅注册调度/命令/API 路由
+            register_plugin(message)
             # 将分身插件添加到原插件所在的文件夹中
             _add_clone_to_plugin_folder(plugin_id, message)
             return schemas.Response(success=True, message="插件分身创建成功")
@@ -1077,14 +1090,11 @@ def uninstall_plugin(
     """
     卸载插件
     """
-    config_oper = SystemConfigOper()
-    # 删除已安装信息
-    install_plugins = config_oper.get(SystemConfigKey.UserInstalledPlugins) or []
-    for plugin in install_plugins:
-        if plugin == plugin_id:
-            install_plugins.remove(plugin)
-            break
-    config_oper.set(SystemConfigKey.UserInstalledPlugins, install_plugins)
+    # 删除已安装信息（加锁防并发安装/卸载互相覆盖）
+    def _remove_installed(current: List[str]) -> List[str]:
+        return [plugin for plugin in current if plugin != plugin_id]
+
+    _update_installed_plugins_sync(_remove_installed)
     # 移除插件API
     remove_plugin_api(plugin_id)
     # 移除插件服务
@@ -1108,6 +1118,8 @@ def uninstall_plugin(
     _remove_plugin_from_folders(plugin_id)
     # 移除插件
     plugin_manager.remove_plugin(plugin_id)
+    # 重新初始化命令菜单，移除已卸载插件注册的命令
+    Command().init_commands()
     return schemas.Response(success=True)
 
 

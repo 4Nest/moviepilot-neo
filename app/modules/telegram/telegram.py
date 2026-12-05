@@ -64,6 +64,52 @@ TELEGRAM_RATE_LIMIT_MAX_RETRIES = 2
 # 持续限流期间日志输出间隔，单位为秒
 TELEGRAM_RATE_LIMIT_LOG_INTERVAL_SECONDS = 60.0
 _TELEGRAM_RETRY_AFTER_PATTERN = re.compile(r"retry\s+after\s+(\d+)", re.IGNORECASE)
+_TELEGRAM_DEFAULT_API_URL = "https://api.telegram.org/bot{0}/{1}"
+_TELEGRAM_DEFAULT_FILE_URL = "https://api.telegram.org/file/bot{0}/{1}"
+_TELEGRAM_BOT_URL_PATTERN = re.compile(r"/bot([^/]+)/([^/?#]+)$")
+_TELEGRAM_HTML_TOKEN_PATTERN = re.compile(r"(<[^>]+>|&[a-zA-Z0-9#]+;|[^<&]+|[<&])")
+_TELEGRAM_HTML_VOID_TAGS = frozenset({"br", "hr", "img", "input", "meta", "link"})
+
+# 按 Bot Token 隔离的传输配置表，避免多个 Telegram 实例互相覆盖全局 apihelper.API_URL/FILE_URL/proxy
+_TOKEN_TRANSPORT_LOCK = threading.RLock()
+_TOKEN_TRANSPORT_CONFIGS: Dict[str, Dict[str, Any]] = {}
+
+
+def _resolve_transport_request(
+    request_url: str,
+    proxies: Any,
+) -> tuple[str, Any]:
+    """根据请求 URL 中的 Bot Token 映射到该实例专属的 API 地址和代理配置。"""
+    match = _TELEGRAM_BOT_URL_PATTERN.search(request_url or "")
+    if not match:
+        return request_url, proxies
+    token, method_name = match.group(1), match.group(2)
+    with _TOKEN_TRANSPORT_LOCK:
+        cfg = _TOKEN_TRANSPORT_CONFIGS.get(token)
+    if not cfg:
+        return request_url, proxies
+    api_url_template = cfg.get("api_url") or _TELEGRAM_DEFAULT_API_URL
+    return api_url_template.format(token, method_name), cfg.get("proxy")
+
+
+def _isolated_telegram_request_sender(
+    method: str,
+    request_url: str,
+    params: Any = None,
+    files: Any = None,
+    timeout: Any = None,
+    proxies: Any = None,
+):
+    """TeleBot 自定义请求发送器，按 Token 隔离各实例 API_URL 与代理。"""
+    resolved_url, resolved_proxies = _resolve_transport_request(request_url, proxies)
+    return apihelper._get_req_session().request(  # pylint: disable=protected-access
+        method,
+        resolved_url,
+        params=params,
+        files=files,
+        timeout=timeout,
+        proxies=resolved_proxies,
+    )
 
 
 class RetryException(Exception):
@@ -176,6 +222,16 @@ class Telegram:
         self._telegram_token = TELEGRAM_TOKEN
         self._telegram_chat_id = TELEGRAM_CHAT_ID
         self._polling_thread = None
+        # 实例级 API/文件地址与代理配置，绝不覆写全局 apihelper 属性导致多实例互相污染
+        api_url = kwargs.get("API_URL")
+        if api_url:
+            self._api_url = urljoin(api_url, "/bot{0}/{1}")
+            self._file_url = urljoin(api_url, "/file/bot{0}/{1}")
+            self._proxy = None
+        else:
+            self._api_url = _TELEGRAM_DEFAULT_API_URL
+            self._file_url = _TELEGRAM_DEFAULT_FILE_URL
+            self._proxy = settings.PROXY
         # 同一用户可与多个机器人交互；会话映射和 typing 生命周期必须按渠道隔离。
         self._bot: Optional[TeleBot] = None
         self._bot_username: Optional[str] = None
@@ -193,20 +249,14 @@ class Telegram:
             return
         # 初始化机器人
         if self._telegram_token and self._telegram_chat_id:
-            # telegram bot api 地址，格式：https://api.telegram.org
-            api_url = kwargs.get("API_URL")
-            if api_url:
-                # 如果提供了自定义API地址，使用它
-                apihelper.API_URL = urljoin(api_url, "/bot{0}/{1}")
-                apihelper.FILE_URL = urljoin(api_url, "/file/bot{0}/{1}")
-                # 使用自定义地址时，不设置代理
-                apihelper.proxy = None
-            else:
-                # 使用默认Telegram API地址
-                apihelper.API_URL = "https://api.telegram.org/bot{0}/{1}"
-                apihelper.FILE_URL = "https://api.telegram.org/file/bot{0}/{1}"
-                # 设置代理
-                apihelper.proxy = settings.PROXY
+            with _TOKEN_TRANSPORT_LOCK:
+                _TOKEN_TRANSPORT_CONFIGS[self._telegram_token] = {
+                    "api_url": self._api_url,
+                    "file_url": self._file_url,
+                    "proxy": self._proxy,
+                }
+                if getattr(apihelper, "CUSTOM_REQUEST_SENDER", None) is None:
+                    apihelper.CUSTOM_REQUEST_SENDER = _isolated_telegram_request_sender
             # bot
             _bot = TeleBot(self._telegram_token, parse_mode=TELEGRAM_PARSE_MODE_MARKDOWN)
             # 记录句柄
@@ -335,15 +385,18 @@ class Telegram:
         :param file_id: 文件ID
         :return: 文件字节数据
         """
+        if self._telegram_token:
+            with _TOKEN_TRANSPORT_LOCK:
+                _TOKEN_TRANSPORT_CONFIGS.pop(self._telegram_token, None)
         if not self._bot:
             return None
         try:
             file_info = self._bot.get_file(file_id)
-            file_url = apihelper.FILE_URL.format(
+            file_url = self._file_url.format(
                 self._telegram_token, file_info.file_path
             )
             resp = RequestUtils(
-                proxies=apihelper.proxy, timeout=30
+                proxies=self._proxy, timeout=30
             ).get_res(file_url)
             if resp and resp.content:
                 logger.info(
@@ -358,7 +411,7 @@ class Telegram:
                 file_id,
                 getattr(file_info, "file_path", None),
                 file_url,
-                bool(apihelper.proxy),
+                bool(self._proxy),
             )
         except Exception as e:
             logger.error(f"下载Telegram文件失败: {e}")
@@ -430,13 +483,142 @@ class Telegram:
         return standardize(text)
 
     @staticmethod
-    def _split_plain_text(text: str, limit: int) -> List[str]:
-        """按 Telegram 长度限制拆分普通文本。"""
+    def _split_plain_text(text: str, limit: int, first_limit: Optional[int] = None) -> List[str]:
+        """按 Telegram 长度限制拆分普通文本（支持首块独立限额）。"""
         if not text:
             return []
         if limit <= 0:
             return [text]
         chunks = []
+        remaining = text
+        while remaining:
+            current_limit = first_limit if (not chunks and first_limit and first_limit > 0) else limit
+            if len(remaining) <= current_limit:
+                chunks.append(remaining)
+                break
+            split_at = remaining.rfind("\n", 0, current_limit)
+            if split_at <= 0:
+                split_at = current_limit
+            chunks.append(remaining[:split_at])
+            remaining = remaining[split_at:].lstrip("\n")
+        return chunks
+
+    @staticmethod
+    def _split_html_text(text: str, limit: int, first_limit: Optional[int] = None) -> List[str]:
+        """
+        标签闭合感知的 Telegram HTML 分段：确保每个分块均具备完整成对的开闭标签、
+        不截断 HTML 标签或字符实体，并严格遵守单块字符长度上限。
+        """
+        if not text:
+            return []
+        if limit <= 0:
+            return [text]
+
+        tokens = _TELEGRAM_HTML_TOKEN_PATTERN.findall(text)
+        chunks: List[str] = []
+        open_tags: List[tuple[str, str]] = []
+        current_parts: List[str] = []
+        current_len = 0
+
+        def _closing_suffix() -> str:
+            return "".join(f"</{tag_name}>" for tag_name, _ in reversed(open_tags))
+
+        def _opening_prefix() -> str:
+            return "".join(raw_tag for _, raw_tag in open_tags)
+
+        def _active_limit() -> int:
+            return first_limit if (not chunks and first_limit and first_limit > 0) else limit
+
+        def _flush_chunk() -> None:
+            nonlocal current_parts, current_len
+            if not current_parts:
+                return
+            chunk_text = "".join(current_parts) + _closing_suffix()
+            if chunk_text:
+                chunks.append(chunk_text)
+            prefix = _opening_prefix()
+            current_parts = [prefix] if prefix else []
+            current_len = len(prefix)
+
+        for token in tokens:
+            if token.startswith("<") and token.endswith(">"):
+                tag_match = re.match(r"^<\s*(/?)\s*([a-zA-Z][a-zA-Z0-9-]*)", token)
+                is_closing = bool(tag_match and tag_match.group(1) == "/")
+                tag_name = tag_match.group(2).lower() if tag_match else ""
+                is_self_closing = token.endswith("/>") or tag_name in _TELEGRAM_HTML_VOID_TAGS
+
+                if is_closing and tag_name:
+                    # 闭合标签直接追加入当前块（预留空间已为其保留）
+                    current_parts.append(token)
+                    current_len += len(token)
+                    for idx in range(len(open_tags) - 1, -1, -1):
+                        if open_tags[idx][0] == tag_name:
+                            open_tags.pop(idx)
+                            break
+                elif tag_name and not is_self_closing:
+                    extra_close_len = len(f"</{tag_name}>")
+                    reserved = len(_closing_suffix()) + extra_close_len
+                    if current_parts and current_len + len(token) + reserved > _active_limit():
+                        _flush_chunk()
+                    current_parts.append(token)
+                    current_len += len(token)
+                    open_tags.append((tag_name, token))
+                else:
+                    reserved = len(_closing_suffix())
+                    if current_parts and current_len + len(token) + reserved > _active_limit():
+                        _flush_chunk()
+                    current_parts.append(token)
+                    current_len += len(token)
+                continue
+
+            if token.startswith("&") and token.endswith(";"):
+                reserved = len(_closing_suffix())
+                if current_parts and current_len + len(token) + reserved > _active_limit():
+                    _flush_chunk()
+                current_parts.append(token)
+                current_len += len(token)
+                continue
+
+            # 普通文本：优先在换行处切分，必要时按可用预算安全切分
+            remaining = token
+            while remaining:
+                reserved = len(_closing_suffix())
+                available = _active_limit() - current_len - reserved
+                if available <= 0:
+                    if current_parts and "".join(current_parts) != _opening_prefix():
+                        _flush_chunk()
+                        available = _active_limit() - current_len - len(_closing_suffix())
+                    if available <= 0:
+                        # 极端超深标签嵌套保护，避免死循环
+                        available = max(1, len(remaining))
+                if len(remaining) <= available:
+                    current_parts.append(remaining)
+                    current_len += len(remaining)
+                    break
+                split_at = remaining.rfind("\n", 0, available)
+                if split_at <= 0:
+                    split_at = available
+                piece = remaining[:split_at]
+                if piece:
+                    current_parts.append(piece)
+                    current_len += len(piece)
+                remaining = remaining[split_at:].lstrip("\n")
+                _flush_chunk()
+
+        if current_parts and ("".join(current_parts) != _opening_prefix() or not chunks):
+            chunk_text = "".join(current_parts) + _closing_suffix()
+            if chunk_text:
+                chunks.append(chunk_text)
+        return chunks
+
+    @staticmethod
+    def _split_markdownv2_text(text: str, limit: int) -> List[str]:
+        """按限额安全拆分已转义的 MarkdownV2 文本，避免截断反斜杠转义对。"""
+        if not text:
+            return []
+        if limit <= 0 or len(text) <= limit:
+            return [text]
+        chunks: List[str] = []
         remaining = text
         while remaining:
             if len(remaining) <= limit:
@@ -445,6 +627,14 @@ class Telegram:
             split_at = remaining.rfind("\n", 0, limit)
             if split_at <= 0:
                 split_at = limit
+            # 若切分点前有连续奇数个反斜杠，后退 1 字符避免把转义序列拆成两半
+            backslash_count = 0
+            pos = split_at - 1
+            while pos >= 0 and remaining[pos] == "\\":
+                backslash_count += 1
+                pos -= 1
+            if backslash_count % 2 == 1 and split_at > 1:
+                split_at -= 1
             chunks.append(remaining[:split_at])
             remaining = remaining[split_at:].lstrip("\n")
         return chunks
@@ -844,11 +1034,6 @@ class Telegram:
             logger.error(f"发送语音消息失败：{err}")
             self._stop_typing_if_needed(chat_id, stop_typing)
             return {"success": False}
-        finally:
-            try:
-                voice_file.unlink(missing_ok=True)
-            except Exception as cleanup_err:
-                logger.debug(f"清理语音临时文件失败: {cleanup_err}")
 
     def send_file(
             self,
@@ -1053,13 +1238,17 @@ class Telegram:
         if not self._telegram_token or not self._telegram_chat_id:
             return None
 
+        if not torrents:
+            return False
+
         # 资源列表是搜索交互的常见出口，默认在发送后结束 typing。
         chat_id = self._determine_target_chat_id(userid, original_chat_id)
         parse_mode = self._normalize_parse_mode(parse_mode)
         try:
             index = 1
             caption = self._format_title(title, parse_mode) or ""
-            image = torrents[0].media_info.get_message_image()
+            first_media = getattr(torrents[0], "media_info", None)
+            image = first_media.get_message_image() if first_media else ""
             _ = link
             for context in torrents:
                 torrent = context.torrent_info
@@ -1155,6 +1344,9 @@ class Telegram:
         """
         回应回调查询
         """
+        if self._telegram_token:
+            with _TOKEN_TRANSPORT_LOCK:
+                _TOKEN_TRANSPORT_CONFIGS.pop(self._telegram_token, None)
         if not self._bot:
             return None
 
@@ -1225,6 +1417,9 @@ class Telegram:
         :param parse_mode: Telegram 消息格式类型，默认 MarkdownV2，可传 HTML
         :return: 编辑是否成功
         """
+        if self._telegram_token:
+            with _TOKEN_TRANSPORT_LOCK:
+                _TOKEN_TRANSPORT_CONFIGS.pop(self._telegram_token, None)
         if not self._bot:
             return None
 
@@ -1458,6 +1653,9 @@ class Telegram:
         :param parse_mode: Telegram 消息格式类型，默认 MarkdownV2，可传 HTML
         :return: 编辑是否成功
         """
+        if self._telegram_token:
+            with _TOKEN_TRANSPORT_LOCK:
+                _TOKEN_TRANSPORT_CONFIGS.pop(self._telegram_token, None)
         if not self._bot:
             return None
 
@@ -1565,6 +1763,9 @@ class Telegram:
         # 处理图片
         image = self.__process_image(image)
         caption_limit = 1024 if image else 4096
+        effective_len = len(caption) if self._is_html_parse_mode(parse_mode) else len(
+            self._prepare_text(caption, parse_mode) or ""
+        )
         sent_idx: set[int] = set()
         remaining_budget = TELEGRAM_RATE_LIMIT_MAX_WAIT_SECONDS
         rate_limit_retries = 0
@@ -1579,7 +1780,7 @@ class Telegram:
                 return None
 
             try:
-                if len(caption) < caption_limit:
+                if effective_len <= caption_limit:
                     ret = self.__send_short_message(image, caption,
                                                     disable_web_page_preview=disable_web_page_preview,
                                                     **kwargs)
@@ -1662,7 +1863,7 @@ class Telegram:
                         caption=self._prepare_text(caption, parse_mode),
                         **kwargs,
                     )
-                except (RetryException, _PhotoUploadFailed, _TelegramRateLimitError) as err:
+                except (RetryException, _PhotoUploadFailed) as err:
                     logger.warning(f"Telegram图片发送失败，降级为文本消息：{err}")
                     return self._bot.send_message(
                         text=self._prepare_text(caption, parse_mode),
@@ -1699,7 +1900,19 @@ class Telegram:
         按 Telegram 长度限制发送长文本，通过 sent_idx 在 429 或重试恢复时仅续发未发送分块。
         """
         reply_markup = kwargs.pop("reply_markup", None)
-        chunks = self._split_plain_text(caption, caption_limit)
+        parse_mode = kwargs.get("parse_mode")
+        if self._is_html_parse_mode(parse_mode):
+            chunks = self._split_html_text(
+                caption,
+                limit=4096,
+                first_limit=caption_limit if image else None,
+            )
+        else:
+            chunks = self._split_plain_text(
+                caption,
+                limit=4096,
+                first_limit=caption_limit if image else None,
+            )
         if sent_idx is None:
             sent_idx = set()
         ret = None
@@ -1748,6 +1961,59 @@ class Telegram:
                 ) from err
             raise RetryException("长消息发送失败") from err
 
+    @classmethod
+    def _build_long_markdown_segments(
+        cls,
+        caption: str,
+        has_image: bool,
+    ) -> List[tuple[str, Any, str]]:
+        """
+        将长 Markdown 消息拆分并转换为可直接发送的分段列表：
+        每项为 (kind, item_or_none, rendered_markdown_v2)。
+        带图时首块严格限制 <= 1024 字符，其余纯文本块严格限制 <= 4096 字符。
+        """
+        initial_max = 1024 if has_image else 4096
+
+        def _run_telegramify(text: str, max_len: int) -> list:
+            return (
+                ThreadHelper()
+                .submit(
+                    lambda src, lim: asyncio.run(telegramify(src, max_message_length=lim)),
+                    text,
+                    max_len,
+                )
+                .result()
+            )
+
+        boxs: list[Text | File | Photo] = _run_telegramify(caption, initial_max)
+        # 若首块因 MarkdownV2 反斜杠转义膨胀超过 1024，先按比例缩小限额重试一次
+        if has_image and boxs and boxs[0].content_type == ContentTypes.TEXT:
+            first_rendered = cls._telegramify_item_caption(boxs[0])
+            if len(first_rendered) > 1024:
+                shrunk_limit = max(256, int(1024 * 1024 / max(len(first_rendered), 1)) - 32)
+                boxs = _run_telegramify(caption, shrunk_limit)
+
+        segments: List[tuple[str, Any, str]] = []
+        for idx, item in enumerate(boxs):
+            if item.content_type == ContentTypes.TEXT and (idx != 0 or not has_image):
+                rendered = cls._telegramify_item_text(item)
+                for piece in cls._split_markdownv2_text(rendered, 4096):
+                    segments.append(("text", item, piece))
+            elif item.content_type == ContentTypes.PHOTO or (has_image and idx == 0):
+                rendered = cls._telegramify_item_caption(item)
+                if len(rendered) <= 1024:
+                    segments.append(("photo", item, rendered))
+                else:
+                    parts = cls._split_markdownv2_text(rendered, 1024)
+                    segments.append(("photo", item, parts[0]))
+                    remainder = "\n".join(parts[1:])
+                    for piece in cls._split_markdownv2_text(remainder, 4096):
+                        segments.append(("text", None, piece))
+            elif item.content_type == ContentTypes.FILE:
+                rendered = cls._telegramify_item_caption(item)
+                segments.append(("file", item, rendered[:1024]))
+        return segments
+
     @retry(RetryException, logger=logger)
     def __send_long_message(
             self, image: Optional[bytes], caption: str, sent_idx: set,
@@ -1758,15 +2024,10 @@ class Telegram:
         """
 
         reply_markup = kwargs.pop("reply_markup", None)
-
-        boxs: list[Text | File | Photo] = (
-            ThreadHelper()
-            .submit(lambda x: asyncio.run(telegramify(x)), caption)
-            .result()
-        )
+        segments = self._build_long_markdown_segments(caption, has_image=bool(image))
 
         ret = None
-        for i, item in enumerate(boxs):
+        for i, (kind, item, rendered_text) in enumerate(segments):
             if i in sent_idx:
                 # 跳过已发送消息
                 continue
@@ -1774,17 +2035,17 @@ class Telegram:
             try:
                 current_reply_markup = reply_markup if i == 0 else None
 
-                if item.content_type == ContentTypes.TEXT and (i != 0 or not image):
+                if kind == "text":
                     msg_kwargs = dict(**kwargs)
                     if disable_web_page_preview is not None:
                         msg_kwargs["disable_web_page_preview"] = disable_web_page_preview
                     ret = self._bot.send_message(
                         **msg_kwargs,
-                        text=self._telegramify_item_text(item),
+                        text=rendered_text,
                         reply_markup=current_reply_markup,
                     )
 
-                elif item.content_type == ContentTypes.PHOTO or (image and i == 0):
+                elif kind == "photo":
                     try:
                         ret = self.__send_photo(
                             **kwargs,
@@ -1792,7 +2053,7 @@ class Telegram:
                                 getattr(item, "file_name", ""),
                                 getattr(item, "file_data", image),
                             ),
-                            caption=self._telegramify_item_caption(item),
+                            caption=rendered_text,
                             reply_markup=current_reply_markup,
                         )
                     except (RetryException, _PhotoUploadFailed) as err:
@@ -1802,15 +2063,15 @@ class Telegram:
                             msg_kwargs["disable_web_page_preview"] = disable_web_page_preview
                         ret = self._bot.send_message(
                             **msg_kwargs,
-                            text=self._telegramify_item_caption(item),
+                            text=rendered_text,
                             reply_markup=current_reply_markup,
                         )
 
-                elif item.content_type == ContentTypes.FILE:
+                elif kind == "file":
                     ret = self._bot.send_document(
                         **kwargs,
                         document=(item.file_name, item.file_data),
-                        caption=self._telegramify_item_caption(item),
+                        caption=rendered_text,
                         reply_markup=current_reply_markup,
                     )
 
@@ -1821,11 +2082,11 @@ class Telegram:
             except Exception as e:
                 if _is_rate_limit_error(e):
                     raise _TelegramRateLimitError(
-                        f"消息 [{i + 1}/{len(boxs)}] 触发 429：{e}",
+                        f"消息 [{i + 1}/{len(segments)}] 触发 429：{e}",
                         retry_after=_extract_retry_after_seconds(e),
                     ) from e
                 try:
-                    raise RetryException(f"消息 [{i + 1}/{len(boxs)}] 发送失败") from e
+                    raise RetryException(f"消息 [{i + 1}/{len(segments)}] 发送失败") from e
                 except NameError:
                     raise
 
@@ -1835,6 +2096,9 @@ class Telegram:
         """
         注册菜单命令
         """
+        if self._telegram_token:
+            with _TOKEN_TRANSPORT_LOCK:
+                _TOKEN_TRANSPORT_CONFIGS.pop(self._telegram_token, None)
         if not self._bot:
             return
         # 设置bot命令
@@ -1851,6 +2115,9 @@ class Telegram:
         """
         清理菜单命令
         """
+        if self._telegram_token:
+            with _TOKEN_TRANSPORT_LOCK:
+                _TOKEN_TRANSPORT_CONFIGS.pop(self._telegram_token, None)
         if not self._bot:
             return
         # 清理菜单命令
@@ -1863,6 +2130,9 @@ class Telegram:
         # 停止所有typing任务
         for chat_id in list(self._typing_tasks.keys()):
             self._stop_typing_task(chat_id)
+        if self._telegram_token:
+            with _TOKEN_TRANSPORT_LOCK:
+                _TOKEN_TRANSPORT_CONFIGS.pop(self._telegram_token, None)
         if not self._bot:
             return
 

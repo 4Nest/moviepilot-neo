@@ -691,6 +691,29 @@ def test_logging_scopes_query_stream_download_endpoints_and_auth(
 
     # 5. 鉴权校验：支持 ?token= (API_TOKEN / resource JWT / admin JWT)，拒绝普通用户
     monkeypatch.setattr(settings, "API_TOKEN", "test_api_token_1234567890")
+    from app.db.models.user import User as UserModel
+
+    fake_users = {
+        1: SimpleNamespace(
+            id=1,
+            name=settings.SUPERUSER,
+            is_active=True,
+            is_superuser=True,
+            hashed_password="",
+        ),
+        2: SimpleNamespace(
+            id=2,
+            name="guest",
+            is_active=True,
+            is_superuser=False,
+            hashed_password="",
+        ),
+    }
+    monkeypatch.setattr(
+        UserModel,
+        "get_by_id",
+        classmethod(lambda cls, db, user_id: fake_users.get(user_id)),
+    )
     dummy_req = SimpleNamespace(cookies={}, headers={})
 
     payload_api = system_endpoint._resolve_log_token_payload(
@@ -699,7 +722,7 @@ def test_logging_scopes_query_stream_download_endpoints_and_auth(
     assert payload_api.super_user is True
 
     admin_res_token = create_access_token(
-        userid=1, username="admin", super_user=True, purpose="resource"
+        userid=1, username=settings.SUPERUSER, super_user=True, purpose="resource"
     )
     payload_res = system_endpoint._resolve_log_token_payload(
         dummy_req, token=admin_res_token

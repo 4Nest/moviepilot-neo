@@ -573,23 +573,29 @@ class MessageChain(ChainBase):
 
         # 插件消息的事件回调 [PLUGIN]插件ID|内容
         if callback_data.startswith("[PLUGIN]"):
-            # 提取插件ID和内容
-            plugin_id, content = callback_data.split("|", 1)
-            # 广播给插件处理
-            self.eventmanager.send_event(
-                EventType.MessageAction,
-                {
-                    "plugin_id": plugin_id.replace("[PLUGIN]", ""),
-                    "text": content,
-                    "userid": userid,
-                    "username": username,
-                    "channel": channel,
-                    "source": source,
-                    "original_message_id": original_message_id,
-                    "original_chat_id": original_chat_id,
-                },
-            )
-            return False
+            if "|" not in callback_data:
+                logger.error(f"插件回调数据缺少分隔符：{callback_data}")
+            else:
+                raw_plugin_id, content = callback_data.split("|", 1)
+                target_plugin_id = raw_plugin_id.replace("[PLUGIN]", "", 1).strip()
+                if target_plugin_id:
+                    # 按目标插件定向投递，避免把回调内容广播给其他无关插件
+                    self.eventmanager.send_event(
+                        EventType.MessageAction,
+                        {
+                            "plugin_id": target_plugin_id,
+                            "__mp_target_plugin_id": target_plugin_id,
+                            "text": content,
+                            "userid": userid,
+                            "username": username,
+                            "channel": channel,
+                            "source": source,
+                            "original_message_id": original_message_id,
+                            "original_chat_id": original_chat_id,
+                        },
+                    )
+                    return False
+                logger.error(f"插件回调数据缺少插件ID：{callback_data}")
 
         logger.error(f"回调数据格式错误：{callback_data}")
         self.post_message(
@@ -660,8 +666,6 @@ class MessageChain(ChainBase):
             username=username,
         )
         return True
-
-    @staticmethod
 
     def _update_interaction_message_feedback(
             self,

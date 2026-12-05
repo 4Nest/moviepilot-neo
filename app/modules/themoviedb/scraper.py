@@ -14,6 +14,10 @@ class TmdbScraper:
     _meta_tmdb = None
     _img_tmdb = None
 
+    def __init__(self):
+        self._meta_tmdb = None
+        self._img_tmdb_clients: dict[str, TmdbApi] = {}
+
     @property
     def default_tmdb(self):
         """
@@ -25,11 +29,27 @@ class TmdbScraper:
 
     def original_tmdb(self, mediainfo: Optional[MediaInfo] = None):
         """
-        获取图片TMDB Api
+        获取图片TMDB Api（按语言缓存复用，避免每次新建 TmdbApi 泄漏 Session）
         """
-        if settings.TMDB_SCRAP_ORIGINAL_IMAGE and mediainfo:
-            return TmdbApi(language=mediainfo.original_language)
+        if settings.TMDB_SCRAP_ORIGINAL_IMAGE and mediainfo and mediainfo.original_language:
+            lang = mediainfo.original_language
+            if lang == settings.TMDB_LOCALE:
+                return self.default_tmdb
+            client = self._img_tmdb_clients.get(lang)
+            if client is None:
+                client = TmdbApi(language=lang)
+                self._img_tmdb_clients[lang] = client
+            return client
         return self.default_tmdb
+
+    def close(self) -> None:
+        """释放刮削器持有的 TMDB API 连接池。"""
+        if self._meta_tmdb:
+            self._meta_tmdb.close()
+            self._meta_tmdb = None
+        for client in self._img_tmdb_clients.values():
+            client.close()
+        self._img_tmdb_clients.clear()
 
     def get_metadata_nfo(
         self,
@@ -59,10 +79,10 @@ class TmdbScraper:
                     seasoninfo = self.default_tmdb.get_tv_season_detail(
                         mediainfo.tmdb_id, season=season
                     )
-                if episode:
+                if episode is not None:
                     # 集元数据文件
                     episodeinfo = self.__get_episode_detail(
-                        seasoninfo, meta.begin_episode
+                        seasoninfo, episode
                     )
                     doc = self.__gen_tv_episode_nfo_file(
                         episodeinfo=episodeinfo,
@@ -98,7 +118,7 @@ class TmdbScraper:
         images = {}
         if season is not None:
             # 只需要季集的图片
-            if episode:
+            if episode is not None:
                 # 集的图片
                 if mediainfo.episode_group:
                     seasoninfo = self.original_tmdb(mediainfo).get_tv_group_detail(
@@ -117,10 +137,19 @@ class TmdbScraper:
                         still_url = settings.TMDB_IMAGE_URL(still_path)
                         images[still_name] = still_url
             else:
-                # 季的图片
-                seasoninfo = self.original_tmdb(mediainfo).get_tv_season_detail(
-                    mediainfo.tmdb_id, season
-                )
+                # 季的图片（优先兼容剧集组季详情，若剧集组未提供 poster_path 则回退标准季详情）
+                if mediainfo.episode_group:
+                    seasoninfo = self.original_tmdb(mediainfo).get_tv_group_detail(
+                        mediainfo.episode_group, season
+                    )
+                    if not seasoninfo or not seasoninfo.get("poster_path"):
+                        seasoninfo = self.original_tmdb(mediainfo).get_tv_season_detail(
+                            mediainfo.tmdb_id, season
+                        )
+                else:
+                    seasoninfo = self.original_tmdb(mediainfo).get_tv_season_detail(
+                        mediainfo.tmdb_id, season
+                    )
                 if seasoninfo:
                     # TMDB季poster图片
                     poster_name, poster_url = self.get_season_poster(seasoninfo, season)
@@ -223,10 +252,12 @@ class TmdbScraper:
         return "", ""
 
     @staticmethod
-    def __get_episode_detail(seasoninfo: dict, episode: int) -> dict:
+    def __get_episode_detail(seasoninfo: Optional[dict], episode: int) -> dict:
         """
         根据季信息获取集的信息
         """
+        if not isinstance(seasoninfo, dict):
+            return {}
         for _episode_info in seasoninfo.get("episodes") or []:
             if _episode_info.get("episode_number") == episode:
                 return _episode_info

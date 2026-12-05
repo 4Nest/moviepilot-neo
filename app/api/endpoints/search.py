@@ -4,7 +4,7 @@ import time
 from typing import Any, AsyncIterator, Iterator, List, Optional
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Body, Request
+from fastapi import APIRouter, Depends, Body, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from app import schemas
@@ -37,9 +37,47 @@ _NO_FILTER_RULE_TOKEN = "__none__"
 
 def _parse_site_list(sites: Optional[str]) -> Optional[List[int]]:
     """
-    解析站点ID列表
+    解析站点ID列表，非法数字抛出 HTTP 400 避免 500 未捕获异常。
     """
-    return [int(site) for site in sites.split(",") if site] if sites else None
+    if not sites:
+        return None
+    result: List[int] = []
+    for raw_site in sites.split(","):
+        cleaned = raw_site.strip()
+        if not cleaned:
+            continue
+        try:
+            result.append(int(cleaned))
+        except ValueError as err:
+            raise HTTPException(
+                status_code=400,
+                detail=f"无效的站点ID参数：{cleaned}",
+            ) from err
+    return result or None
+
+
+def _parse_season(season: Optional[str]) -> Optional[int]:
+    """
+    解析季数参数，非法数字或负数抛出 HTTP 400（季 0 表示特别篇，属于有效值）。
+    """
+    if season is None:
+        return None
+    cleaned = str(season).strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = int(cleaned)
+    except ValueError as err:
+        raise HTTPException(
+            status_code=400,
+            detail=f"无效的季数参数：{cleaned}",
+        ) from err
+    if parsed < 0:
+        raise HTTPException(
+            status_code=400,
+            detail=f"无效的季数参数：{cleaned}",
+        )
+    return parsed
 
 
 def _parse_rule_groups(rule_groups: Optional[str]) -> Optional[List[str]]:
@@ -379,7 +417,7 @@ async def search_by_id_stream(
     """
 
     media_type = _parse_media_type(mtype)
-    media_season = int(season) if season else None
+    media_season = _parse_season(season)
     site_list = _parse_site_list(sites)
     parsed_rule_groups = _parse_rule_groups(rule_groups)
     search_chain = SearchChain()
@@ -431,7 +469,9 @@ async def search_by_id(
     根据带来源前缀的媒体 ID 精确搜索站点资源。
     """
     media_type = _parse_media_type(mtype)
-    media_season = int(season) if season else None
+    media_season = _parse_season(season)
+    site_list = _parse_site_list(sites)
+    parsed_rule_groups = _parse_rule_groups(rule_groups)
     search_params, message = await _resolve_media_search_params(
         mediaid=mediaid,
         media_type=media_type,
@@ -446,8 +486,8 @@ async def search_by_id(
         mtype=media_type,
         area=area,
         season=media_season,
-        sites=_parse_site_list(sites),
-        rule_groups=_parse_rule_groups(rule_groups),
+        sites=site_list,
+        rule_groups=parsed_rule_groups,
         cache_local=True,
     )
     if not torrents:

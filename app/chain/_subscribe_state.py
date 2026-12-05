@@ -16,6 +16,7 @@ from app.core.meta.streamingplatform import StreamingPlatforms
 from app.core.metainfo import MetaInfo
 from app.db.models.subscribe import Subscribe
 from app.helper.directory import validate_download_save_path
+from app.helper.torrent import resolve_runtime_filter_pattern
 from app.log import logger
 from app.schemas.event import SubscribeInterceptEventData
 from app.schemas.subscribe import (
@@ -61,22 +62,79 @@ SUBSCRIBE_BACKFILL_FIELDS = ("resolution", "quality", "effect", "web_source", "i
 
 # 回填值必须与订阅编辑页下拉选项的取值完全一致，界面才能显示为选中；按顺序取首个命中
 _BACKFILL_RESOLUTIONS = (
-    (re.compile(r"4K|2160[pi]|x2160", re.IGNORECASE), "4K|2160p|x2160"),
+    (re.compile(r"4K|2160p|x2160", re.IGNORECASE), "4K|2160p|x2160"),
     (re.compile(r"1080[pi]|x1080", re.IGNORECASE), "1080[pi]|x1080"),
     (re.compile(r"720[pi]|x720", re.IGNORECASE), "720[pi]|x720"),
 )
 _BACKFILL_QUALITIES = (
     (re.compile(r"Remux", re.IGNORECASE), "Remux"),
-    (re.compile(r"UHD|UltraHD", re.IGNORECASE), "UHD|UltraHD"),
     (re.compile(r"Blu-?Ray", re.IGNORECASE), "Blu-?Ray"),
+    (re.compile(r"UHD|UltraHD", re.IGNORECASE), "UHD|UltraHD"),
     (re.compile(r"WEB-?DL|WEB-?RIP", re.IGNORECASE), "WEB-?DL|WEB-?RIP"),
     (re.compile(r"HDTV", re.IGNORECASE), "HDTV"),
 )
 _BACKFILL_EFFECTS = (
-    (re.compile(r"Dolby[\s.]*Vision|DOVI|\bDV\b", re.IGNORECASE), r"Dolby[\s.]+Vision|DOVI|[\s.]+DV[\s.]+"),
-    (re.compile(r"HDR", re.IGNORECASE), r"[\s.]+HDR[\s.]+|HDR10|HDR10\+"),
-    (re.compile(r"SDR", re.IGNORECASE), r"[\s.]+SDR[\s.]+"),
+    (
+        re.compile(r"Dolby[\s.-]*Vision|DOVI|(?<![A-Za-z0-9])DV(?![A-Za-z0-9])", re.IGNORECASE),
+        r"Dolby[\s.]+Vision|DOVI|[\s.]+DV[\s.]+",
+    ),
+    # 精确匹配普通 HDR / HDR10 / HDR10+，排除 HDRVivid / Vivid HDR 拆词误填普通 HDR
+    (
+        re.compile(r"^(?!.*vivid).*(?:(?<![A-Za-z0-9])HDR(?![A-Za-z0-9])|HDR10\+?)", re.IGNORECASE),
+        r"[\s.]+HDR[\s.]+|HDR10|HDR10\+",
+    ),
+    (re.compile(r"(?<![A-Za-z0-9])SDR(?![A-Za-z0-9])", re.IGNORECASE), r"[\s.]+SDR[\s.]+"),
 )
+# 仅转义真正具备正则元字符含义的符号，避免把普通连字符 `-` 或空格转成 `\-` / `\ `
+_BACKFILL_REGEX_META_RE = re.compile(r"([.^$*+?{}\[\]\\|()])")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_HDR_VIVID_TITLE_RE = re.compile(r"(?<![A-Za-z0-9])HDR[\s._-]*Vivid(?![A-Za-z0-9])", re.IGNORECASE)
+_MEDIA_FILE_EXT_RE = re.compile(
+    r"\.(?:mkv|mp4|ts|m2ts|avi|rmvb|mov|wmv|flv|webm|iso|strm|srt|ass|ssa|nfo|torrent)$",
+    re.IGNORECASE,
+)
+_SINGLE_TRAILING_BRACKET_RE = re.compile(
+    r"\s*(?:\[([^\[\]]+)\]|【([^【】]+)】|\(([^()]+)\))\s*$"
+)
+_TRAILING_SUBTITLE_TAG_RE = re.compile(
+    r"^(?:chs|cht|sc|tc|gb|big5|jpn|jap|eng|chi|sub|subs|raw|raws|v\d+|fin|final|end|"
+    r"简|繁|日|中|英|双语|雙語|中字|简中|繁中|简繁|簡繁|内封|內封|内嵌|內嵌|外挂|外掛|字幕|完结|完結|"
+    r"[\s&/+-])+$",
+    re.IGNORECASE,
+)
+_AT_ENCODER_EXCLUDED_TOKENS = frozenset({
+    "diy", "remux", "bluray", "bdrip", "webrip", "webdl", "web", "hdtv", "hdrip",
+    "dvdrip", "dvd", "uhd", "ultrahd", "hdr", "hdr10", "hdr10plus", "hdrvivid",
+    "dv", "dovi", "sdr", "hlg", "hevc", "avc", "h264", "h265", "x264", "x265",
+    "av1", "vp9", "vc1", "mpeg", "10bit", "8bit", "aac", "ac3", "eac3", "ddp",
+    "dd", "dts", "dtshd", "truehd", "atmos", "flac", "lpcm", "pcm", "opus",
+    "mp3", "ma", "hq", "chs", "cht", "gb", "big5", "jpn", "eng", "chi", "sub",
+    "raw", "raws",
+})
+_AT_ENCODER_TECH_RE = re.compile(
+    r"^(?:(?:2160|1080|720|576|480)[pi]|4k|8k|h\.?26[45]|x26[45]|ddp?\d(?:\.\d)?|"
+    r"aac\d(?:\.\d)?|\d+(?:fps|bit))$",
+    re.IGNORECASE,
+)
+_WEB_CONTEXT_RE = re.compile(r"(?<![A-Za-z0-9])WEB(?:[-.\s]?(?:DL|RIP))?(?![A-Za-z0-9])", re.IGNORECASE)
+
+# 版本快照中非显式继承字段的默认空态：缺失键时强制重置，防止泄漏父行顶层旧值
+_VERSION_NON_INHERITED_DEFAULTS: Dict[str, Any] = {
+    "filter": None,
+    "include": None,
+    "exclude": None,
+    "quality": None,
+    "resolution": None,
+    "effect": None,
+    "sites": [],
+    "downloader": None,
+    "save_path": None,
+    "search_imdbid": 0,
+    "manual_total_episode": 0,
+    "custom_words": None,
+    "media_category": None,
+    "filter_groups": [],
+}
 
 # 普通非管理员用户禁止提交的订阅特权配置字段
 PRIVILEGED_SUBSCRIBE_WRITE_FIELDS = (
@@ -544,8 +602,66 @@ def merge_subscribe_version_settings(subscribe: Subscribe, rule: dict) -> dict:
     return dict(rule_settings)
 
 
+def _clean_backfill_text(value: Any) -> str:
+    """清洗自动回填文本：折叠控制字符（含 \\t/\\r/\\n）并去除首尾空白。"""
+    if value is None:
+        return ""
+    return _CONTROL_CHARS_RE.sub(" ", str(value)).strip()
+
+
+def _parse_positive_int(value: Any) -> Optional[int]:
+    """将正整数或纯数字字符串解析为正整数，布尔与非法值返回 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    text = str(value).strip()
+    if text.isdigit():
+        parsed = int(text)
+        return parsed if parsed > 0 else None
+    return None
+
+
+def _extract_original_at_group(
+    title: Optional[str],
+    resource_team: Optional[str],
+) -> Optional[str]:
+    """
+    提取标题中真实紧邻已知制作组左侧的 `压制者@官组` 原串。
+
+    优先复用 `ReleaseGroupsMatcher.original_at_group` 契约方法；并行阶段未定义时走本地同类正则兜底，
+    排除 `DIY@`、纯数字与分辨率/编解码等技术词，且不触碰官组在左的 `官组@后缀` 形态。
+    """
+    if not title or not resource_team:
+        return None
+    team_text = _clean_backfill_text(resource_team)
+    if not team_text:
+        return None
+    matcher_fn = getattr(ReleaseGroupsMatcher, "original_at_group", None)
+    if callable(matcher_fn):
+        matched = matcher_fn(title, team_text)
+        cleaned_matched = _clean_backfill_text(matched) if matched else ""
+        return cleaned_matched or None
+    if "@" not in title or "@" in team_text or "&" in team_text:
+        return None
+    pattern = re.compile(
+        rf"(?:^|[-.\s\[￡【&])([A-Za-z0-9_\u4e00-\u9fff]{{1,32}})@({re.escape(team_text)})(?=$|[.\s\]\[】&])",
+        re.IGNORECASE,
+    )
+    for match in pattern.finditer(title):
+        encoder = match.group(1).strip()
+        official_group = match.group(2).strip()
+        if not encoder or encoder.isdigit():
+            continue
+        encoder_lower = encoder.casefold()
+        if encoder_lower in _AT_ENCODER_EXCLUDED_TOKENS or _AT_ENCODER_TECH_RE.match(encoder):
+            continue
+        return f"{encoder}@{official_group}"
+    return None
+
+
 def match_version_rule(context: Context, rule: dict) -> bool:
-    """联合组字面规则要求成员全部参与且顺序不限，其余规则保留正则匹配。"""
+    """联合组及压制者@官组字面规则按原标题完整校验，其余规则保留正则匹配。"""
     release_group = rule.get("release_group") if isinstance(rule, dict) else None
     if not release_group:
         return True
@@ -554,37 +670,68 @@ def match_version_rule(context: Context, rule: dict) -> bool:
         resource_team = getattr(getattr(context, "torrent_info", None), "resource_team", None)
     if not resource_team:
         return False
+    team_str = str(resource_team)
+    candidate_titles = [
+        candidate
+        for source in (getattr(context, "meta_info", None), getattr(context, "torrent_info", None))
+        for candidate in (getattr(source, "org_string", None), getattr(source, "title", None))
+        if candidate
+    ]
     try:
         if re.fullmatch(r"[\w -]+(?:[@&][\w -]+)+", release_group):
             required_groups = {group.strip().casefold() for group in re.split(r"[@&]", release_group)}
             if "" in required_groups:
                 return False
-            members = {group.strip().casefold() for group in re.split(r"[@&]", str(resource_team))}
+            members = {group.strip().casefold() for group in re.split(r"[@&]", team_str)}
             if required_groups.issubset(members):
                 return True
-            for source in (getattr(context, "meta_info", None), getattr(context, "torrent_info", None)):
-                for candidate in (getattr(source, "org_string", None), getattr(source, "title", None)):
-                    original_group = ReleaseGroupsMatcher.original_joint_group(candidate, str(resource_team))
-                    if original_group:
-                        original_members = {
-                            group.strip().casefold() for group in re.split(r"[@&]", original_group)
-                        }
-                        if required_groups.issubset(original_members):
+            is_at_only_rule = "@" in release_group and "&" not in release_group
+            required_at_seq = (
+                [group.strip().casefold() for group in release_group.split("@")]
+                if is_at_only_rule
+                else []
+            )
+            for candidate in candidate_titles:
+                original_group = ReleaseGroupsMatcher.original_joint_group(candidate, team_str)
+                if original_group:
+                    original_members = {
+                        group.strip().casefold() for group in re.split(r"[@&]", original_group)
+                    }
+                    if required_groups.issubset(original_members):
+                        return True
+                original_at = _extract_original_at_group(candidate, team_str)
+                if original_at:
+                    if is_at_only_rule:
+                        at_parts = [part.strip().casefold() for part in original_at.split("@")]
+                        if at_parts == required_at_seq:
+                            return True
+                    else:
+                        at_members = {part.strip().casefold() for part in re.split(r"[@&]", original_at)}
+                        if required_groups.issubset(at_members):
                             return True
             return False
         safe_pattern = validate_subscribe_regex_pattern("制作组", release_group)
         if not safe_pattern:
             return True
-        return bool(re.search(safe_pattern, str(resource_team)))
+        if re.search(safe_pattern, team_str):
+            return True
+        for candidate in candidate_titles:
+            original_at = _extract_original_at_group(candidate, team_str)
+            if original_at and re.search(safe_pattern, original_at):
+                return True
+        return False
     except (re.error, ValueError):
         logger.warning("跳过非法或高风险版本制作组正则: %s", release_group)
         return False
 
 
 def build_subscribe_version_view(subscribe: Subscribe, rule: dict) -> Subscribe:
-    """构造版本独立运行视图，设置和进度都不回退到兄弟版本。"""
+    """构造版本独立运行视图，设置和进度都不回退到兄弟版本，非继承缺失键不泄漏父行旧值。"""
     view = copy.copy(subscribe)
     version_settings = merge_subscribe_version_settings(subscribe, rule)
+    for key, default_value in _VERSION_NON_INHERITED_DEFAULTS.items():
+        if key not in version_settings and hasattr(view, key):
+            setattr(view, key, copy.deepcopy(default_value))
     for key, value in version_settings.items():
         # keyword 属于媒体搜索身份而非版本过滤策略，版本编辑器也无此入口；
         # 快照中的空值必须继承订阅级关键词，否则订阅级 keyword 永远无法生效
@@ -592,7 +739,7 @@ def build_subscribe_version_view(subscribe: Subscribe, rule: dict) -> Subscribe:
             continue
         if key == "total_episode":
             continue
-        if key in ("start_episode", "skip_library_check") and value is None:
+        if key in ("start_episode", "skip_library_check", "best_version", "best_version_full") and value is None:
             continue
         if hasattr(view, key):
             setattr(view, key, copy.deepcopy(value))
@@ -666,6 +813,210 @@ def _extract_backfill_web_source(meta: Any, torrent: Any) -> Optional[str]:
     return StreamingPlatforms().get_streaming_platform_code(web_source, title=raw_title)
 
 
+def _is_bracket_team_match(bracket_text: str, candidate: str) -> bool:
+    """判断方括号内容是否精确等于候选制作组或将其作为联合组完整成员。"""
+    cleaned_bracket = bracket_text.strip()
+    if not cleaned_bracket or not candidate:
+        return False
+    cand_folded = candidate.casefold()
+    if cleaned_bracket.casefold() == cand_folded:
+        return True
+    members = [seg.strip().casefold() for seg in re.split(r"[@&/|]", cleaned_bracket) if seg.strip()]
+    if cand_folded in members:
+        return True
+    return bool(re.search(rf"(?:^|[\s@&/|]){re.escape(candidate)}(?:$|[\s@&/|])", cleaned_bracket, re.IGNORECASE))
+
+
+def _strip_non_tech_trailing_brackets(stem_title: str) -> str:
+    """仅剥离标题末尾纯字幕/语言/状态标签括号，保留分辨率与画质等技术标签括号。"""
+    trimmed = stem_title.strip()
+    while trimmed:
+        match = _SINGLE_TRAILING_BRACKET_RE.search(trimmed)
+        if not match:
+            break
+        inner = (match.group(1) or match.group(2) or match.group(3) or "").strip()
+        if not inner or not _TRAILING_SUBTITLE_TAG_RE.match(inner):
+            break
+        trimmed = trimmed[: match.start()].rstrip()
+    return trimmed
+
+
+def _score_team_position(raw_title: str, candidate: str) -> Tuple[int, int]:
+    """评估候选制作组在原标题中是否处于真实制作组位置，返回 (是否真组位, 是否末尾组位)。"""
+    if not raw_title or not candidate:
+        return 0, 0
+    stem = _MEDIA_FILE_EXT_RE.sub("", raw_title.strip()).strip()
+    if not stem:
+        return 0, 0
+    trimmed = _strip_non_tech_trailing_brackets(stem)
+    escaped = re.escape(candidate)
+    # 1. 末尾连字符组标签（如 -ADWeb / -Nest@ADWeb / - AnimeF@ADE）
+    if re.search(rf"-\s*{escaped}\s*$", trimmed, re.IGNORECASE):
+        return 1, 1
+    # 2. 末尾方括号组标签（如 [AnimeF@ADE].mkv / [1080p][ADWeb]）
+    trailing_bracket = re.search(r"(?:\[([^\[\]]+)\]|【([^【】]+)】)\s*$", stem)
+    if trailing_bracket:
+        inner = trailing_bracket.group(1) or trailing_bracket.group(2) or ""
+        if _is_bracket_team_match(inner, candidate):
+            return 1, 1
+    # 3. 开头方括号组标签（如 [ADWeb] War-Zone ... / [LoliHouse] ...）
+    leading_bracket = re.match(r"^\s*(?:\[([^\[\]]+)\]|【([^【】]+)】)", stem)
+    if leading_bracket:
+        inner = leading_bracket.group(1) or leading_bracket.group(2) or ""
+        if _is_bracket_team_match(inner, candidate):
+            return 1, 0
+    # 4. 标题中独立方括号组标签（如 Infinite.S01E01.[ADWeb].1080p...）
+    for bracket in re.finditer(r"\[([^\[\]]+)\]|【([^【】]+)】", stem):
+        inner = bracket.group(1) or bracket.group(2) or ""
+        if _is_bracket_team_match(inner, candidate):
+            return 1, 0
+    return 0, 0
+
+
+def _build_word_boundary_pattern(part: str) -> re.Pattern:
+    """为候选词构造非字母数字词边界正则，兼容含符号或中文的制作组与平台名。"""
+    prefix = r"(?<![A-Za-z0-9])" if part[0].isascii() and part[0].isalnum() else ""
+    suffix = r"(?![A-Za-z0-9])" if part[-1].isascii() and part[-1].isalnum() else ""
+    return re.compile(rf"{prefix}{re.escape(part)}{suffix}", re.IGNORECASE)
+
+
+def _find_part_span(
+    text: str,
+    part: str,
+    *,
+    prefer_web_context: bool = False,
+) -> Optional[Tuple[int, int]]:
+    """按词边界在文本中定位片段出现区间；平台词多命中时优先紧邻 WEB 标记的位置。"""
+    if not text or not part:
+        return None
+    matches = list(_build_word_boundary_pattern(part).finditer(text))
+    if matches:
+        if prefer_web_context and len(matches) > 1:
+            for match in matches:
+                window_start = max(0, match.start() - 24)
+                window_end = min(len(text), match.end() + 24)
+                if _WEB_CONTEXT_RE.search(text[window_start:window_end]):
+                    return match.span()
+            return matches[-1].span()
+        return matches[0].span()
+    idx = text.casefold().find(part.casefold())
+    if idx >= 0:
+        return idx, idx + len(part)
+    return None
+
+
+def _resolve_backfill_team(
+    team: Optional[str],
+    raw_content: str,
+    raw_title: Optional[str] = None,
+) -> Optional[str]:
+    """
+    清洗待回填制作组：
+    1. 完整保留并优先还原源标题中真实紧邻的 `压制者@官组`（如 Ansgwrt@ADWeb、AnimeF@ADE）；
+    2. 拆解跨位置误拼的 `@` 合成组（如 ADWeb@Zone、LoliHouse@Lee、Zone@Nest@ADWeb）时，
+       优先保留位于真实制作组位置的最长连续串，绝不丢真组留片名伪组。
+    """
+    cleaned = _clean_backfill_text(team)
+    if not cleaned:
+        return None
+    title_target = _clean_backfill_text(raw_title) if raw_title is not None else _clean_backfill_text(raw_content)
+    content_target = _clean_backfill_text(raw_content)
+    if not content_target and not title_target:
+        return cleaned
+    search_target = title_target or content_target
+    content_folded = (content_target or title_target).casefold()
+    title_folded = search_target.casefold()
+
+    if cleaned.casefold() in content_folded:
+        if "@" not in cleaned:
+            restored = _extract_original_at_group(search_target, cleaned)
+            if restored and restored.casefold() in content_folded:
+                return restored
+        return cleaned
+
+    if "@" in cleaned:
+        parts = [part.strip() for part in cleaned.split("@") if part.strip()]
+        candidates: List[Tuple[Tuple[int, int, int, int, int], str]] = []
+        seen_candidates: set[str] = set()
+        for start_idx in range(len(parts)):
+            for end_idx in range(start_idx + 1, len(parts) + 1):
+                segment = "@".join(parts[start_idx:end_idx])
+                if segment.casefold() not in content_folded:
+                    continue
+                resolved = segment
+                if end_idx - start_idx == 1:
+                    restored = _extract_original_at_group(search_target, segment)
+                    if restored and restored.casefold() in content_folded:
+                        resolved = restored
+                folded = resolved.casefold()
+                if folded in seen_candidates:
+                    continue
+                seen_candidates.add(folded)
+                is_true_pos, is_trailing = _score_team_position(search_target, resolved)
+                in_title = 1 if folded in title_folded else 0
+                span_parts = resolved.count("@") + 1
+                pos_span = _find_part_span(search_target, resolved)
+                end_pos = pos_span[1] if pos_span else -1
+                score = (is_true_pos, in_title, span_parts, is_trailing, len(resolved) + (1 if end_pos >= 0 else 0))
+                candidates.append((score, resolved))
+        if candidates:
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            return candidates[0][1]
+    return None
+
+
+def _matches_backfill_source(field: str, pattern: str, raw_title: str, raw_content: str) -> bool:
+    """校验自动回填值能用运行期同等正则匹配触发本次回填的种子本身，防止错填导致后续断更。"""
+    if not raw_title:
+        return True
+    try:
+        if field == "include":
+            return bool(re.search(pattern, raw_content, re.IGNORECASE))
+        runtime_pattern = resolve_runtime_filter_pattern(field, pattern) or pattern
+        return bool(re.search(runtime_pattern, raw_title, re.IGNORECASE))
+    except re.error:
+        return False
+
+
+def _dedupe_backfill_include_parts(
+    parts: List[Tuple[str, bool]],
+    raw_title: str,
+    raw_content: str,
+) -> List[Tuple[str, bool]]:
+    """去除精确重复项以及被更长片段包含且无独立出现的重叠子串（如 customization='AD' 与 team='ADWeb'）。"""
+    unique_parts: List[Tuple[str, bool]] = []
+    seen_folded: set[str] = set()
+    for text, is_web in parts:
+        folded = text.casefold()
+        if folded in seen_folded:
+            continue
+        seen_folded.add(folded)
+        unique_parts.append((text, is_web))
+
+    if len(unique_parts) <= 1:
+        return unique_parts
+
+    search_text = raw_title or raw_content
+    kept: List[Tuple[str, bool]] = []
+    for idx, (text, is_web) in enumerate(unique_parts):
+        folded = text.casefold()
+        superstrings = [
+            other_text
+            for other_idx, (other_text, _) in enumerate(unique_parts)
+            if other_idx != idx and len(other_text) > len(text) and folded in other_text.casefold()
+        ]
+        if superstrings:
+            if not search_text:
+                continue
+            stripped = search_text
+            for super_text in superstrings:
+                stripped = re.sub(re.escape(super_text), " ", stripped, flags=re.IGNORECASE)
+            if not _build_word_boundary_pattern(text).search(stripped):
+                continue
+        kept.append((text, is_web))
+    return kept
+
+
 def build_subscribe_backfill(
     subscribe: Subscribe,
     context: Context,
@@ -686,30 +1037,136 @@ def build_subscribe_backfill(
         return {}
     meta = context.meta_info
     torrent = context.torrent_info
+    raw_title = str(
+        getattr(torrent, "title", None)
+        or getattr(meta, "org_string", None)
+        or getattr(meta, "title", None)
+        or ""
+    ).strip()
+    raw_description = str(getattr(torrent, "description", None) or "").strip()
+    raw_content = f"{raw_title} {raw_description}".strip() if raw_description else raw_title
     update = {}
     if "resolution" in fields and not subscribe.resolution:
         value = _match_backfill_option(getattr(meta, "resource_pix", None), _BACKFILL_RESOLUTIONS)
-        if value:
+        if value and _matches_backfill_source("resolution", value, raw_title, raw_content):
             update["resolution"] = value
+        elif value:
+            logger.warning("跳过与源种子标题不自洽的分辨率回填: %s (title=%s)", value, raw_title)
     if "quality" in fields and not subscribe.quality:
         value = _match_backfill_option(getattr(meta, "resource_type", None), _BACKFILL_QUALITIES)
-        if value:
+        if value and _matches_backfill_source("quality", value, raw_title, raw_content):
             update["quality"] = value
+        elif value:
+            logger.warning("跳过与源种子标题不自洽的质量回填: %s (title=%s)", value, raw_title)
     if "effect" in fields and not subscribe.effect:
         value = _match_backfill_option(getattr(meta, "resource_effect", None), _BACKFILL_EFFECTS)
-        if value:
+        # 二次防线：若原标题仅包含 HDR Vivid 拆词（如 HDR.Vivid）而无独立普通 HDR，禁止回填普通 HDR
+        if (
+            value == r"[\s.]+HDR[\s.]+|HDR10|HDR10\+"
+            and raw_title
+            and _HDR_VIVID_TITLE_RE.search(raw_title)
+        ):
+            stripped_vivid_title = _HDR_VIVID_TITLE_RE.sub(" ", raw_title)
+            if not _matches_backfill_source("effect", value, stripped_vivid_title, stripped_vivid_title):
+                value = None
+        if value and _matches_backfill_source("effect", value, raw_title, raw_content):
             update["effect"] = value
+        elif value:
+            logger.warning("跳过与源种子标题不自洽的特效回填: %s (title=%s)", value, raw_title)
     if ("web_source" in fields or "include" in fields) and not subscribe.include:
-        # 流媒体平台、自定义占位符与制作组按字面匹配，转义正则特殊字符
+        # 流媒体平台、自定义占位符与制作组按字面匹配；多词时按原始标题词边界先后顺序拼接并去重，
+        # 防止单词内部子串命中或制作组在前时顺序倒置导致后续集数无法匹配。
         web_source = _extract_backfill_web_source(meta, torrent) if "web_source" in fields else None
         customization = getattr(meta, "customization", None) if "include" in fields else None
-        team = getattr(meta, "resource_team", None) if "include" in fields else None
-        parts = [re.escape(item) for item in (web_source, customization, team) if item]
-        if parts:
-            update["include"] = ".+".join(parts)
-    if "sites" in fields and not subscribe.sites and torrent and torrent.site:
-        if not rss_sites or torrent.site in rss_sites:
-            update["sites"] = [torrent.site]
+        team = (
+            _resolve_backfill_team(
+                getattr(meta, "resource_team", None),
+                raw_content,
+                raw_title=raw_title,
+            )
+            if "include" in fields
+            else None
+        )
+        content_folded = raw_content.casefold()
+        candidate_items: List[Tuple[str, bool]] = []
+        if web_source is not None:
+            cleaned_web = _clean_backfill_text(web_source)
+            if cleaned_web:
+                candidate_items.append((cleaned_web, True))
+        if customization is not None:
+            cleaned_custom = _clean_backfill_text(customization)
+            if cleaned_custom:
+                if "@" in cleaned_custom and (
+                    not content_folded or cleaned_custom.casefold() not in content_folded
+                ):
+                    for seg in cleaned_custom.split("@"):
+                        cleaned_seg = _clean_backfill_text(seg)
+                        if cleaned_seg:
+                            candidate_items.append((cleaned_seg, False))
+                else:
+                    candidate_items.append((cleaned_custom, False))
+        if team is not None:
+            cleaned_team = _clean_backfill_text(team)
+            if cleaned_team:
+                candidate_items.append((cleaned_team, False))
+
+        filtered_items: List[Tuple[str, bool]] = []
+        for cleaned_text, is_web in candidate_items:
+            if content_folded and cleaned_text.casefold() not in content_folded:
+                continue
+            filtered_items.append((cleaned_text, is_web))
+
+        deduped_items = _dedupe_backfill_include_parts(filtered_items, raw_title, raw_content)
+        if len(deduped_items) > 1 and content_folded:
+            located_title = [
+                _find_part_span(raw_title, part, prefer_web_context=is_web) if raw_title else None
+                for part, is_web in deduped_items
+            ]
+            if all(span is not None for span in located_title):
+                positions = [span[0] for span in located_title if span is not None]
+            else:
+                located_content = [
+                    _find_part_span(raw_content, part, prefer_web_context=is_web)
+                    for part, is_web in deduped_items
+                ]
+                positions = (
+                    [span[0] for span in located_content if span is not None]
+                    if all(span is not None for span in located_content)
+                    else []
+                )
+            if len(positions) == len(deduped_items):
+                deduped_items = [
+                    item
+                    for _, item in sorted(
+                        zip(positions, deduped_items),
+                        key=lambda pair: pair[0],
+                    )
+                ]
+        raw_parts = [part for part, _ in deduped_items]
+        escaped_parts = [_BACKFILL_REGEX_META_RE.sub(r"\\\1", part) for part in raw_parts]
+        if escaped_parts:
+            candidate_include = ".+".join(escaped_parts)
+            try:
+                validated_include = validate_subscribe_regex_pattern("包含", candidate_include)
+            except ValueError:
+                logger.warning("跳过自动回填的非法包含正则: %s", candidate_include)
+                validated_include = None
+            if validated_include and _matches_backfill_source("include", validated_include, raw_title, raw_content):
+                update["include"] = validated_include
+            elif validated_include:
+                logger.warning("跳过与源种子内容不自洽的包含回填: %s (title=%s)", validated_include, raw_title)
+    normalized_site_id = _parse_positive_int(getattr(torrent, "site", None) if torrent else None)
+    if "sites" in fields and not subscribe.sites and normalized_site_id is not None:
+        if not rss_sites:
+            update["sites"] = [normalized_site_id]
+        else:
+            normalized_rss_sites = {
+                parsed
+                for raw_sid in rss_sites
+                if (parsed := _parse_positive_int(raw_sid)) is not None
+            }
+            if normalized_site_id in normalized_rss_sites:
+                update["sites"] = [normalized_site_id]
     return update
 
 
@@ -763,18 +1220,90 @@ def is_best_version_enabled(subscribe: Subscribe) -> bool:
     return bool(getattr(subscribe, "best_version", 0)) or is_full_best_version_enabled(subscribe)
 
 
+def resolve_season_total_episode(season_episodes: Optional[List[int]]) -> int:
+    """
+    根据季集号列表计算订阅总集数口径。
+
+    当季集号自身包含 E00（如 ``[0, 1, ..., 12]``）且存在正片集号时，返回最大集号（12）
+    以与 ``range(start_episode, total_episode + 1)`` 保持一致，避免多出不存在的末集；
+    其余常规季（``[1..12]``）与累计集号季（``[13..24]``）返回集数个数 ``len(season_episodes)``。
+    """
+    if not season_episodes:
+        return 0
+    valid_eps = sorted({
+        int(ep)
+        for ep in season_episodes
+        if ep is not None and not isinstance(ep, bool) and str(ep).lstrip("-").isdigit()
+    })
+    if not valid_eps:
+        return len(season_episodes)
+    if 0 in valid_eps and valid_eps[-1] > 0:
+        return valid_eps[-1]
+    return len(valid_eps)
+
+
 def get_best_version_target_episodes(
     subscribe: Subscribe,
     total_episode: Optional[int] = None,
+    season_episodes: Optional[List[int]] = None,
 ) -> List[int]:
-    """获取洗版订阅目标剧集范围（支持 start_episode=0 的 E00 特别篇）。"""
+    """获取洗版订阅目标剧集范围（支持 start_episode=0 的 E00 特别篇与累计集号剧集）。"""
     if subscribe.type != MediaType.TV.value:
         return []
-    start_episode = _resolve_start_episode(subscribe.start_episode)
-    total_episode = total_episode if total_episode is not None else (subscribe.total_episode or 0)
-    if total_episode <= 0 or total_episode < start_episode:
+    raw_season_episodes = (
+        season_episodes
+        if season_episodes is not None
+        else getattr(subscribe, "_season_episodes", None)
+    )
+    valid_season_eps = sorted({
+        int(ep)
+        for ep in (raw_season_episodes or [])
+        if ep is not None and not isinstance(ep, bool) and str(ep).lstrip("-").isdigit()
+    })
+    eff_total = total_episode if total_episode is not None else (subscribe.total_episode or 0)
+    raw_start = getattr(subscribe, "start_episode", None)
+    has_explicit_start = (
+        raw_start is not None
+        and not isinstance(raw_start, bool)
+        and str(raw_start).strip() != ""
+    )
+    if valid_season_eps:
+        season_min = valid_season_eps[0]
+        season_max = valid_season_eps[-1]
+        if has_explicit_start:
+            start_episode = _resolve_start_episode(raw_start)
+        elif season_min > 1:
+            start_episode = season_min
+        else:
+            start_episode = 1
+        if season_min > 1:
+            if getattr(subscribe, "manual_total_episode", 0) and eff_total >= season_min:
+                end_episode = eff_total
+            elif eff_total > 0:
+                end_episode = season_min + eff_total - 1
+            else:
+                end_episode = season_max
+        else:
+            if eff_total > 0:
+                if (
+                    0 in valid_season_eps
+                    and not getattr(subscribe, "manual_total_episode", 0)
+                    and eff_total == len(valid_season_eps)
+                    and season_max == eff_total - 1
+                ):
+                    end_episode = season_max
+                else:
+                    end_episode = eff_total
+            else:
+                end_episode = season_max
+        if end_episode < start_episode or (eff_total <= 0 and not valid_season_eps):
+            return []
+        return list(range(start_episode, end_episode + 1))
+
+    start_episode = _resolve_start_episode(raw_start)
+    if eff_total <= 0 or eff_total < start_episode:
         return []
-    return list(range(start_episode, total_episode + 1))
+    return list(range(start_episode, eff_total + 1))
 
 
 def get_episode_priority(
@@ -811,11 +1340,10 @@ def get_downloaded_best_version_episodes(
     """
     if subscribe.type != MediaType.TV.value:
         return []
-    start_episode = _resolve_start_episode(subscribe.start_episode)
-    total_episode = total_episode if total_episode is not None else (subscribe.total_episode or 0)
-    if total_episode <= 0 or total_episode < start_episode:
+    target_list = get_best_version_target_episodes(subscribe, total_episode=total_episode)
+    if not target_list:
         return []
-    target_episodes = set(range(start_episode, total_episode + 1))
+    target_episodes = set(target_list)
     downloaded = set()
     for episode in subscribe.note or []:
         try:
@@ -932,11 +1460,11 @@ def compute_lack_episode(
     total_episode = subscribe.total_episode or 0
     if total_episode <= 0:
         return 0
-    start_episode = _resolve_start_episode(subscribe.start_episode)
-    if total_episode < start_episode:
+    target_list = get_best_version_target_episodes(subscribe)
+    if not target_list:
         return 0
 
-    target_episodes = set(range(start_episode, total_episode + 1))
+    target_episodes = set(target_list)
     downloaded: set = set()
     for episode in subscribe.note or []:
         try:
@@ -1109,7 +1637,7 @@ def get_best_version_completed_episodes(subscribe: Subscribe) -> List[int]:
 def get_best_version_interested_episodes(
     subscribe: Subscribe,
     context: Context,
-    priority: int,
+    priority: Optional[int],
 ) -> List[int]:
     """获取当前资源中仍值得继续洗版的剧集。"""
     if subscribe.type != MediaType.TV.value:
@@ -1117,6 +1645,10 @@ def get_best_version_interested_episodes(
     target_episodes = set(get_best_version_target_episodes(subscribe))
     if not target_episodes:
         return []
+    try:
+        effective_priority = int(priority) if priority is not None else 0
+    except (TypeError, ValueError):
+        effective_priority = 0
 
     selected_episodes = getattr(context, "selected_episodes", None)
     if selected_episodes is None:
@@ -1126,7 +1658,7 @@ def get_best_version_interested_episodes(
         return sorted([
             episode
             for episode in target_episodes
-            if episode_priority.get(str(episode)) is None or priority > episode_priority.get(str(episode))
+            if episode_priority.get(str(episode)) is None or effective_priority > episode_priority.get(str(episode))
         ])
 
     interested = []
@@ -1138,7 +1670,7 @@ def get_best_version_interested_episodes(
         if episode_num not in target_episodes:
             continue
         current_priority = episode_priority.get(str(episode_num))
-        if current_priority is None or priority > current_priority:
+        if current_priority is None or effective_priority > current_priority:
             interested.append(episode_num)
     return sorted(set(interested))
 
@@ -1276,7 +1808,9 @@ def resolve_effective_total_episode(subscribe: Subscribe, mediainfo: MediaInfo) 
         return current_total
     if subscribe.season is None:
         return current_total
-    media_total = len((mediainfo.seasons or {}).get(subscribe.season) or [])
+    media_total = resolve_season_total_episode(
+        (mediainfo.seasons or {}).get(subscribe.season) or []
+    )
     if media_total > current_total:
         return media_total
     return current_total
@@ -1290,9 +1824,13 @@ def calculate_subscribe_no_exists(
     total_episode: Optional[int],
     start_episode: Optional[int],
     downloaded_episodes: Optional[List[int]] = None,
+    season_episodes: Optional[List[int]] = None,
 ) -> Tuple[bool, Dict[Union[int, str], Dict[int, schemas.NotExistMediaInfo]]]:
     """
     根据订阅开始集数、总集数与已下载集数裁剪当前订阅的缺失集数映射。
+
+    支持累计集号剧集（如 S02 为 E13-E24、total_episode=12）与 E00 特别篇（start_episode=0），
+    明确区分季总集数（count）与季末集号（end_episode）。
 
     :param subscribe_name: 订阅名称
     :param no_exists: 缺失季集列表
@@ -1301,11 +1839,57 @@ def calculate_subscribe_no_exists(
     :param total_episode: 订阅设定总集数
     :param start_episode: 订阅设定开始集数
     :param downloaded_episodes: 已下载集数
+    :param season_episodes: 可选媒体元数据中该季的真实集号列表
     :return: (是否已全部满足, 更新后的缺失映射)
     """
     if not no_exists or not no_exists.get(mediakey):
         return False, no_exists
     no_exists_item = no_exists.get(mediakey)
+    valid_season_eps = sorted({
+        int(ep)
+        for ep in (season_episodes or [])
+        if ep is not None and not isinstance(ep, bool) and str(ep).lstrip("-").isdigit()
+    })
+    season_min = valid_season_eps[0] if valid_season_eps else None
+    season_max = valid_season_eps[-1] if valid_season_eps else None
+
+    def _resolve_effective_end(
+        *,
+        effective_total_val: Optional[int],
+        season_total_val: Optional[int],
+        original_start_val: int,
+        missing_list: List[int],
+    ) -> Optional[int]:
+        if valid_season_eps and season_min is not None and season_max is not None:
+            if season_min > 1:
+                if effective_total_val is not None:
+                    return season_min + effective_total_val - 1
+                return season_max
+            if (
+                0 in valid_season_eps
+                and effective_total_val is not None
+                and effective_total_val == len(valid_season_eps)
+                and season_max == effective_total_val - 1
+            ):
+                return season_max
+            return effective_total_val if effective_total_val is not None else season_max
+        if effective_total_val is None:
+            return None
+        if not missing_list:
+            # 整季缺失：当季首集号 > 1 时表示累计集号季，末集号为 original_start + count - 1
+            if original_start_val > 1:
+                return original_start_val + effective_total_val - 1
+            return effective_total_val
+        max_missing = max(missing_list)
+        # 部分缺失：若缺失列表最大集号超过元数据季集数，则属于累计集号季
+        if season_total_val is not None and max_missing > season_total_val:
+            if total_episode is not None and total_episode != season_total_val:
+                if total_episode >= min(missing_list):
+                    return max(max_missing, total_episode)
+                return max_missing + (total_episode - season_total_val)
+            return max_missing
+        return effective_total_val
+
     if total_episode or start_episode is not None:
         logger.info(f"订阅 {subscribe_name} 设定的开始集数：{start_episode}、总集数：{total_episode}")
         no_exist_season = no_exists_item.get(begin_season) if begin_season is not None else None
@@ -1316,24 +1900,30 @@ def calculate_subscribe_no_exists(
 
             if not episode_list:
                 # 整季缺失
+                original_start = start if start is not None else (season_min if season_min is not None and season_min > 1 else 1)
                 effective_start = (
                     start_episode
                     if start_episode is not None
-                    else (start if start is not None else 1)
+                    else original_start
                 )
                 effective_total = total_episode or total
-                original_start = start if start is not None else 1
-                if effective_total is not None and effective_start > effective_total:
+                effective_end = _resolve_effective_end(
+                    effective_total_val=effective_total,
+                    season_total_val=total,
+                    original_start_val=original_start,
+                    missing_list=[],
+                )
+                if effective_end is not None and effective_start > effective_end:
                     logger.warning(
-                        f"订阅 {subscribe_name} 开始集数({effective_start})大于总集数({effective_total})，跳过完成判定"
+                        f"订阅 {subscribe_name} 开始集数({effective_start})大于总集数({effective_end})，跳过完成判定"
                     )
                     return False, {}
                 # 空集列表会被下载链解释为整季下载；当订阅开始集裁掉或扩展季初范围（含 E00）时，转成显式集数。
-                if effective_total is not None and effective_total > 0 and effective_start != original_start:
-                    episodes = list(range(effective_start, effective_total + 1))
+                if effective_end is not None and effective_end >= effective_start and effective_start != original_start:
+                    episodes = list(range(effective_start, effective_end + 1))
                     if not episodes:
                         logger.warning(
-                            f"订阅 {subscribe_name} 目标集数范围为空(start={effective_start}, total={effective_total})，跳过完成判定"
+                            f"订阅 {subscribe_name} 目标集数范围为空(start={effective_start}, end={effective_end})，跳过完成判定"
                         )
                         return False, {}
                 else:
@@ -1350,11 +1940,17 @@ def calculate_subscribe_no_exists(
                     else (start if start is not None else 1)
                 )
                 effective_total = total_episode or total
-                if effective_total is None:
+                effective_end = _resolve_effective_end(
+                    effective_total_val=effective_total,
+                    season_total_val=total,
+                    original_start_val=start if start is not None else 1,
+                    missing_list=list(episode_list),
+                )
+                if effective_end is None:
                     episodes = sorted(ep for ep in episode_list if ep >= effective_start)
-                elif effective_start > effective_total:
+                elif effective_start > effective_end:
                     logger.warning(
-                        f"订阅 {subscribe_name} 开始集数({effective_start})大于总集数({effective_total})，跳过完成判定"
+                        f"订阅 {subscribe_name} 开始集数({effective_start})大于总集数({effective_end})，跳过完成判定"
                     )
                     return False, {}
                 else:
@@ -1363,12 +1959,12 @@ def calculate_subscribe_no_exists(
                         if (start_episode == 0 and 0 in episode_list)
                         else max(effective_start, start if start is not None else 1)
                     )
-                    if range_start > effective_total:
+                    if range_start > effective_end:
                         logger.warning(
-                            f"订阅 {subscribe_name} 有效开始集数({range_start})大于总集数({effective_total})，跳过完成判定"
+                            f"订阅 {subscribe_name} 有效开始集数({range_start})大于总集数({effective_end})，跳过完成判定"
                         )
                         return False, {}
-                    new_episodes = list(range(range_start, effective_total + 1))
+                    new_episodes = list(range(range_start, effective_end + 1))
                     episodes = sorted(set(episode_list).intersection(set(new_episodes)))
                 # 目标范围有效但与缺失列表交集为空时，说明目标集数均已入库
                 if not episodes:
@@ -1398,12 +1994,18 @@ def calculate_subscribe_no_exists(
                 else (start_episode if start_episode is not None else 1)
             )
             if not episode_list:
-                if not total or start > total:
+                season_end = _resolve_effective_end(
+                    effective_total_val=total,
+                    season_total_val=total,
+                    original_start_val=start,
+                    missing_list=[],
+                )
+                if not total or season_end is None or start > season_end:
                     logger.warning(
                         f"订阅 {subscribe_name} 集数范围无效(start={start}, total={total})，跳过已下载扣减与完成判定"
                     )
                     return False, {}
-                episode_list = list(range(start, total + 1))
+                episode_list = list(range(start, season_end + 1))
             episodes = sorted(set(episode_list).difference(set(downloaded_episodes)))
             if not episodes:
                 return True, {}
@@ -1768,15 +2370,74 @@ def prepare_update_subscribe_fields(
             if reconciled_progress is not None:
                 payload["version_progress"] = reconciled_progress
     payload["username"] = subscribe.username
+    has_version_rules = bool(
+        payload.get("version_rules")
+        if "version_rules" in fields_set
+        else getattr(subscribe, "version_rules", None)
+    )
     if "total_episode" in fields_set:
+        # 仅当调用方显式提交 total_episode 且相对原值发生变化时维护人工总集数标记
+        if subscribe_in.total_episode != subscribe.total_episode:
+            payload["manual_total_episode"] = 0 if subscribe_in.total_episode is None else 1
+
+    if (
+        not has_version_rules
+        and getattr(subscribe, "type", None) == MediaType.TV.value
+        and (fields_set & {"total_episode", "start_episode", "best_version", "best_version_full"})
+    ):
+        old_total = subscribe.total_episode or 0
+        old_start = _resolve_start_episode(getattr(subscribe, "start_episode", None))
+        candidate = copy.copy(subscribe)
+        for key in ("total_episode", "start_episode", "best_version", "best_version_full"):
+            if key in payload:
+                setattr(candidate, key, payload[key])
+        new_total = candidate.total_episode or 0
+        new_start = _resolve_start_episode(getattr(candidate, "start_episode", None))
+
+        if new_total > 0:
+            if is_best_version_enabled(candidate):
+                reconciled = prepare_best_version_total_change_fields(
+                    candidate,
+                    total_episode=new_total,
+                    old_total_episode=old_total,
+                )
+                for key in ("episode_priority", "current_priority", "lack_episode"):
+                    if key in reconciled:
+                        payload[key] = reconciled[key]
+            else:
+                old_target_count = (
+                    max(old_total - old_start + 1, 0)
+                    if old_total > 0 and old_total >= old_start
+                    else 0
+                )
+                new_target_count = (
+                    max(new_total - new_start + 1, 0)
+                    if new_total >= new_start
+                    else 0
+                )
+                if "total_episode" in fields_set and new_total != old_total:
+                    changed = prepare_total_episode_change_fields(
+                        candidate,
+                        total_episode=new_total,
+                        old_total_episode=old_total,
+                    )
+                    reconciled_lack = changed.get("lack_episode", 0)
+                    if "start_episode" in fields_set and new_start != old_start:
+                        reconciled_lack = max(reconciled_lack + (old_start - new_start), 0)
+                    payload["lack_episode"] = min(max(reconciled_lack, 0), new_target_count)
+                elif "start_episode" in fields_set and new_start != old_start:
+                    old_lack = subscribe.lack_episode or 0
+                    reconciled_lack = max(old_lack + (new_target_count - old_target_count), 0)
+                    payload["lack_episode"] = min(reconciled_lack, new_target_count)
+                elif "best_version" in fields_set or "best_version_full" in fields_set:
+                    old_lack = subscribe.lack_episode if subscribe.lack_episode is not None else new_target_count
+                    payload["lack_episode"] = min(max(old_lack, 0), new_target_count)
+    elif "total_episode" in fields_set:
         if subscribe_in.total_episode and subscribe_in.total_episode > (subscribe.total_episode or 0):
             # 扩大目标范围时，新增加的集数尚无下载事实，应同步计入缺失集数。
             payload["lack_episode"] = (subscribe.lack_episode or 0) + (
                 subscribe_in.total_episode - (subscribe.total_episode or 0)
             )
-        # 仅当调用方显式提交 total_episode 且相对原值发生变化时维护人工总集数标记
-        if subscribe_in.total_episode != subscribe.total_episode:
-            payload["manual_total_episode"] = 0 if subscribe_in.total_episode is None else 1
     return payload
 
 
@@ -2005,32 +2666,17 @@ def filter_subscribe_download_histories(
 
 
 def parse_downloaded_by_season_histories(histories: Optional[List[Any]]) -> Dict[int, set]:
-    """从下载历史列表按季还原已下载集号映射，返回 ``{季号: {集号}}``。"""
+    """从下载历史列表按季还原已下载集号映射，返回 ``{季号: {集号}}``（支持 S01-S02 等多季范围）。"""
     result: Dict[int, set] = {}
     for history in histories or []:
-        season_str = (history.seasons or "").strip().upper()
-        if not season_str.startswith("S"):
+        season_nums = _parse_history_seasons(getattr(history, "seasons", None))
+        if not season_nums:
             continue
-        try:
-            season_num = int(season_str[1:])
-        except ValueError:
-            continue
-        episodes = result.setdefault(season_num, set())
-        for part in (history.episodes or "").upper().split(","):
-            part = part.strip().lstrip("E")
-            if not part:
-                continue
-            if "-" in part:
-                try:
-                    start_s, end_s = part.split("-", 1)
-                    episodes.update(range(int(start_s.lstrip("E")), int(end_s.lstrip("E")) + 1))
-                except ValueError:
-                    continue
-            else:
-                try:
-                    episodes.add(int(part))
-                except ValueError:
-                    continue
+        parsed_episodes = _parse_episode_numbers_text(getattr(history, "episodes", None))
+        for season_num in season_nums:
+            episodes = result.setdefault(season_num, set())
+            if parsed_episodes:
+                episodes.update(parsed_episodes)
     return result
 
 
@@ -2616,7 +3262,13 @@ def resolve_skip_library_missing(
     """在 skip_library_check 模式下，仅按订阅目标范围与自身下载事实计算缺失季集映射。"""
     if meta.type != MediaType.TV:
         return bool(downloaded_episodes), {}
-    start_episode = _resolve_start_episode(subscribe.start_episode)
+    raw_start = getattr(subscribe, "start_episode", None)
+    has_explicit_start = (
+        raw_start is not None
+        and not isinstance(raw_start, bool)
+        and str(raw_start).strip() != ""
+    )
+    start_episode = _resolve_start_episode(raw_start)
     seasons = getattr(mediainfo, "seasons", None) or {}
     if subscribe.season is not None:
         target_seasons: List[Optional[int]] = [subscribe.season]
@@ -2626,30 +3278,49 @@ def resolve_skip_library_missing(
     had_targets = False
     for _season in target_seasons:
         _episodes = seasons.get(_season) if _season is not None else None
-        if (
-            subscribe.season is not None
-            and getattr(subscribe, "manual_total_episode", 0)
-            and effective_total_episode
-        ):
-            total = effective_total_episode
-            candidates = list(range(start_episode, total + 1)) if start_episode <= total else []
-        elif _episodes:
-            media_total = len(_episodes)
-            if subscribe.season is not None and effective_total_episode > media_total:
+        valid_eps = sorted({
+            int(ep)
+            for ep in (_episodes or [])
+            if ep is not None and not isinstance(ep, bool) and str(ep).lstrip("-").isdigit()
+        })
+        if valid_eps:
+            media_min = valid_eps[0]
+            media_max = valid_eps[-1]
+            media_total = resolve_season_total_episode(valid_eps)
+            season_start = start_episode if has_explicit_start else (media_min if media_min > 1 else 1)
+            if (
+                subscribe.season is not None
+                and getattr(subscribe, "manual_total_episode", 0)
+                and effective_total_episode
+            ):
                 total = effective_total_episode
-                candidates = sorted(
-                    {e for e in _episodes if e >= start_episode}
-                    | (set(range(start_episode, total + 1)) if start_episode <= total else set())
-                )
+                if media_min > 1 and total < media_min:
+                    effective_end = media_min + total - 1
+                else:
+                    effective_end = total
+                candidates = list(range(season_start, effective_end + 1)) if season_start <= effective_end else []
+            elif subscribe.season is not None and effective_total_episode > media_total:
+                total = effective_total_episode
+                effective_end = (media_min + total - 1) if media_min > 1 else total
+                base = {e for e in valid_eps if e >= season_start}
+                if season_start <= effective_end:
+                    base |= set(range(season_start, effective_end + 1))
+                candidates = sorted(base)
             else:
                 total = media_total
-                candidates = sorted(e for e in _episodes if e >= start_episode)
+                effective_end = media_max
+                base = {e for e in valid_eps if e >= season_start}
+                if season_start == 0 and 0 not in base:
+                    base.add(0)
+                candidates = sorted(base)
         else:
+            season_start = start_episode
             total = effective_total_episode
-            candidates = list(range(start_episode, total + 1)) if total and start_episode <= total else []
-        if total and start_episode > total:
+            effective_end = total
+            candidates = list(range(season_start, total + 1)) if total and season_start <= total else []
+        if effective_end and season_start > effective_end:
             logger.warning(
-                f"订阅 {subscribe.name} 第{_season}季开始集数({start_episode})大于总集数({total})，跳过完成判定"
+                f"订阅 {subscribe.name} 第{_season}季开始集数({season_start})大于总集数({effective_end})，跳过完成判定"
             )
             continue
         if candidates:
@@ -2661,7 +3332,7 @@ def resolve_skip_library_missing(
                 season=_season,
                 episodes=pending,
                 total_episode=total,
-                start_episode=start_episode,
+                start_episode=season_start,
             )
     if season_map:
         return False, {mediakey: season_map}
@@ -2673,16 +3344,22 @@ def build_check_metadata_update(
     total_episode: Optional[int],
     progress_update: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """构造定时巡检回写订阅表所需的元数据字段，仅使用非空跨源 ID 覆盖避免清空既有绑定。"""
+    """构造定时巡检回写订阅表所需的元数据字段，仅使用非空字段与非空跨源 ID 覆盖避免降级抹空。"""
     update_data: Dict[str, Any] = {
-        "name": mediainfo.title,
-        "year": mediainfo.year,
-        "vote": mediainfo.vote_average,
-        "poster": mediainfo.get_poster_image(),
-        "backdrop": mediainfo.get_backdrop_image(),
-        "description": mediainfo.overview,
         "total_episode": total_episode,
     }
+    for col_name, media_val in (
+        ("name", _normalize_optional_text(mediainfo.title)),
+        ("year", _normalize_optional_text(mediainfo.year)),
+        ("poster", _normalize_optional_text(mediainfo.get_poster_image())),
+        ("backdrop", _normalize_optional_text(mediainfo.get_backdrop_image())),
+        ("description", _normalize_optional_text(mediainfo.overview)),
+    ):
+        if media_val is not None:
+            update_data[col_name] = media_val
+    vote_avg = mediainfo.vote_average
+    if vote_avg is not None and not isinstance(vote_avg, bool) and vote_avg > 0:
+        update_data["vote"] = vote_avg
     for col_name, media_val in (
         ("imdbid", mediainfo.imdb_id),
         ("tvdbid", mediainfo.tvdb_id),

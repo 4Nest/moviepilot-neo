@@ -1,6 +1,5 @@
 import time
 import traceback
-from http.cookies import SimpleCookie
 from typing import Any, Optional, Union, Tuple, List
 from urllib.parse import urlparse
 
@@ -12,6 +11,28 @@ from qbittorrentapi.transfer import TransferInfoDictionary
 
 from app.log import logger
 from app.utils.string import StringUtils
+
+
+def _is_unsafe_torrent_ids(ids: Any) -> bool:
+    """拒绝 qBittorrent 全量/注入控制符（如 all 或 | 拼接）。"""
+    if ids is None:
+        return True
+    items = [ids] if isinstance(ids, str) else (list(ids) if isinstance(ids, (list, tuple, set)) else [str(ids)])
+    if not items:
+        return True
+    for item in items:
+        text = str(item or "").strip()
+        if not text or text.lower() == "all" or "|" in text:
+            return True
+    return False
+
+
+def _normalize_qb_tags(tags: Optional[Union[str, list]]) -> List[str]:
+    """统一拆分并清洗标签列表（strip + 去空）。"""
+    if not tags:
+        return []
+    raw_items = tags.split(",") if isinstance(tags, str) else list(tags)
+    return [str(t).strip() for t in raw_items if str(t).strip()]
 
 
 class Qbittorrent:
@@ -29,10 +50,38 @@ class Qbittorrent:
         若不设置参数，则创建配置文件设置的下载器
         """
         self.qbc = None
+        self._client_port: Optional[int] = None
         if host and port:
             self._host, self._port = host, port
+            self._client_port = port
         elif host:
-            self._host, self._port = StringUtils.get_domain_address(address=host, prefix=True)
+            raw_host = str(host).strip()
+            candidate = raw_host if "://" in raw_host else f"http://{raw_host}"
+            try:
+                parsed = urlparse(candidate)
+            except ValueError:
+                parsed = None
+            if not parsed or not parsed.hostname:
+                logger.error("Qbittorrent配置不正确！")
+                return
+            scheme = parsed.scheme or "http"
+            try:
+                parsed_port = parsed.port
+            except ValueError:
+                logger.error("Qbittorrent端口配置不正确！")
+                return
+            path = parsed.path.rstrip("/") if parsed.path and parsed.path != "/" else ""
+            hostname = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+            if path:
+                # 反代子路径场景向 qbittorrentapi 透传完整 URL，port 交由 URL 内嵌端口或默认端口处理
+                port_part = f":{parsed_port}" if parsed_port else ""
+                self._host = f"{scheme}://{hostname}{port_part}{path}"
+                self._port = parsed_port or (443 if scheme == "https" else 80)
+                self._client_port = None
+            else:
+                self._host = f"{scheme}://{hostname}"
+                self._port = parsed_port or (443 if scheme == "https" else 80)
+                self._client_port = parsed_port if parsed_port else self._port
         else:
             logger.error("Qbittorrent配置不完整！")
             return
@@ -80,20 +129,28 @@ class Qbittorrent:
     @staticmethod
     def __build_site_cookies(url: str, cookie_header: str) -> List[dict]:
         domain = urlparse(url).hostname
-        if not domain:
+        if not domain or not cookie_header:
             return []
 
-        raw_cookies = SimpleCookie()
-        raw_cookies.load(cookie_header)
-        return [
-            {
-                "domain": domain,
-                "path": "/",
-                "name": morsel.key,
-                "value": morsel.value,
-            }
-            for morsel in raw_cookies.values()
-        ]
+        cookies: List[dict] = []
+        for segment in str(cookie_header).split(";"):
+            part = segment.strip()
+            if not part or "=" not in part:
+                continue
+            name, _sep, value = part.partition("=")
+            name = name.strip()
+            value = value.strip()
+            if not name:
+                continue
+            cookies.append(
+                {
+                    "domain": domain,
+                    "path": "/",
+                    "name": name,
+                    "value": value,
+                }
+            )
+        return cookies
 
     def __parse_add_torrent_response(self, response: Any) -> Tuple[bool, List[str]]:
         if not response:
@@ -172,11 +229,19 @@ class Qbittorrent:
 
     def is_inactive(self) -> bool:
         """
-        判断是否需要重连
+        判断是否需要重连（包含轻量探活，检测运行期连接/鉴权失效）
         """
-        if not self._host or not self._port:
+        if not getattr(self, "_host", None) or not getattr(self, "_port", None):
             return False
-        return True if not self.qbc else False
+        if not self.qbc:
+            return True
+        try:
+            self.qbc.app_version()
+            return False
+        except Exception as err:
+            logger.warning(f"qbittorrent 探活失败，标记连接失效：{err}")
+            self.qbc = None
+            return True
 
     def reconnect(self):
         """
@@ -193,15 +258,22 @@ class Qbittorrent:
             return None
         try:
             # 登录
-            logger.info(f"正在连接 qbittorrent：{self._host}:{self._port}")
-            qbt = qbittorrentapi.Client(host=self._host,
-                                        port=self._port,
-                                        username=self._username,
-                                        password=self._password,
-                                        EXTRA_HEADERS={"Authorization": f"Bearer {self._apikey}"}
-                                        if self.__use_api_key_auth() else None,
-                                        VERIFY_WEBUI_CERTIFICATE=False,
-                                        REQUESTS_ARGS={'timeout': (15, 60)})
+            client_port = getattr(self, "_client_port", self._port)
+            endpoint_display = f"{self._host}:{client_port}" if client_port else self._host
+            logger.info(f"正在连接 qbittorrent：{endpoint_display}")
+            client_kwargs: dict = {
+                "host": self._host,
+                "port": client_port,
+                "VERIFY_WEBUI_CERTIFICATE": False,
+                "REQUESTS_ARGS": {'timeout': (15, 60)},
+            }
+            if self.__use_api_key_auth():
+                # 传原生 api_key，避免 403 时 SDK 误回退调用 auth_log_in() 触发 IP 封禁
+                client_kwargs["api_key"] = self._apikey
+            else:
+                client_kwargs["username"] = self._username
+                client_kwargs["password"] = self._password
+            qbt = qbittorrentapi.Client(**client_kwargs)
             try:
                 if self.__use_api_key_auth():
                     qbt.app_version()
@@ -233,14 +305,13 @@ class Qbittorrent:
         try:
             torrents = self.qbc.torrents_info(torrent_hashes=ids,
                                               status_filter=status)
-            if tags:
+            expected_tags = _normalize_qb_tags(tags)
+            if expected_tags:
                 results = []
-                if not isinstance(tags, list):
-                    tags = tags.split(',')
                 try:
                     for torrent in torrents:
-                        torrent_tags = [str(tag).strip() for tag in (torrent.get("tags") or "").split(',')]
-                        if set(tags).issubset(set(torrent_tags)):
+                        torrent_tags = _normalize_qb_tags(torrent.get("tags"))
+                        if set(expected_tags).issubset(set(torrent_tags)):
                             results.append(torrent)
                 finally:
                     torrents.clear()
@@ -338,17 +409,19 @@ class Qbittorrent:
             logger.error(f"移除种子Tag出错：{str(err)}")
             return False
 
-    def set_torrents_tag(self, ids: Union[str, list], tags: list):
+    def set_torrents_tag(self, ids: Union[str, list], tags: list) -> bool:
         """
-        设置种子状态为已整理，以及是否强制做种
+        设置种子标签，返回是否设置成功
         """
-        if not self.qbc:
-            return
+        if not self.qbc or not ids:
+            return False
         try:
             # 打标签
             self.qbc.torrents_add_tags(tags=tags, torrent_hashes=ids)
+            return True
         except Exception as err:
             logger.error(f"设置种子Tag出错：{str(err)}")
+            return False
 
     def is_force_resume(self) -> bool:
         """
@@ -433,6 +506,9 @@ class Qbittorrent:
         if isinstance(content, str):
             urls = content
             torrent_files = None
+        elif isinstance(content, bytes) and content.startswith(b"magnet:"):
+            urls = content.decode("utf-8", errors="ignore")
+            torrent_files = None
         else:
             urls = None
             torrent_files = content
@@ -489,7 +565,7 @@ class Qbittorrent:
         """
         启动种子
         """
-        if not self.qbc:
+        if not self.qbc or _is_unsafe_torrent_ids(ids):
             return False
         try:
             self.qbc.torrents_resume(torrent_hashes=ids)
@@ -502,7 +578,7 @@ class Qbittorrent:
         """
         暂停种子
         """
-        if not self.qbc:
+        if not self.qbc or _is_unsafe_torrent_ids(ids):
             return False
         try:
             self.qbc.torrents_pause(torrent_hashes=ids)
@@ -515,9 +591,7 @@ class Qbittorrent:
         """
         删除种子
         """
-        if not self.qbc:
-            return False
-        if not ids:
+        if not self.qbc or _is_unsafe_torrent_ids(ids):
             return False
         try:
             self.qbc.torrents_delete(delete_files=delete_file, torrent_hashes=ids)
@@ -662,7 +736,7 @@ class Qbittorrent:
             if ratio_limit is not None:
                 self.qbc.torrents_set_share_limits(
                     ratio_limit=round(float(ratio_limit), 2),
-                    seeding_time_limit=int(seeding_time_limit or -1),
+                    seeding_time_limit=int(seeding_time_limit) if seeding_time_limit is not None else -1,
                     inactive_seeding_time_limit=-1,
                     torrent_hashes=hash_string,
                 )
@@ -744,11 +818,15 @@ class Qbittorrent:
 
     def get_content_layout(self) -> Optional[str]:
         """
-        获取内容布局
+        获取内容布局，查询瞬时异常时降级返回 Original
         """
         if not self.qbc:
             return None
-        # 获取下载器全局设置
-        application = self.qbc.application.preferences
-        # 获取种子内容布局: `Original: 原始, Subfolder: 创建子文件夹, NoSubfolder: 不创建子文件夹`
-        return application.get("torrent_content_layout", "Original")
+        try:
+            # 获取下载器全局设置
+            application = self.qbc.application.preferences or {}
+            # 获取种子内容布局: `Original: 原始, Subfolder: 创建子文件夹, NoSubfolder: 不创建子文件夹`
+            return application.get("torrent_content_layout", "Original")
+        except Exception as err:
+            logger.warning(f"获取 qbittorrent 内容布局失败，降级使用 Original：{err}")
+            return "Original"
