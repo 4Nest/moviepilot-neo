@@ -1,11 +1,12 @@
 from pathlib import Path
-from typing import Optional, Tuple, List, Dict
+from typing import Optional, Tuple, List, Dict, Sequence
 
 from app import schemas
 from app.chain import ChainBase
 from app.core.config import settings
 from app.helper.directory import DirectoryHelper
 from app.log import logger
+from app.schemas.types import MediaType
 
 
 class StorageChain(ChainBase):
@@ -168,9 +169,136 @@ class StorageChain(ChainBase):
             for item in fileitems or []
         )
 
+    @staticmethod
+    def _collect_category_names(
+        media_categories: Optional[Dict[str, Sequence[str]]],
+        media_type: Optional[str],
+    ) -> List[str]:
+        """按媒体类型汇总已配置的分类目录名称。"""
+        if not isinstance(media_categories, dict):
+            return []
+        if media_type and media_type in media_categories:
+            return [str(name) for name in (media_categories.get(media_type) or []) if name]
+        result: List[str] = []
+        for names in media_categories.values():
+            for name in names or []:
+                if name and str(name) not in result:
+                    result.append(str(name))
+        return result
+
+    def _resolve_directory_cleanup_root(
+        self,
+        target_dir_path: Path,
+        root: Path,
+        directory: schemas.TransferDirectoryConf,
+        *,
+        is_library: bool,
+        media_categories_cache: List[Optional[Dict[str, Sequence[str]]]],
+    ) -> Path:
+        """
+        推算单条目录配置命中的最深共享目录边界（根目录、类型目录及一级/自动分类目录）。
+
+        :param target_dir_path: 待清理目录路径（文件取其父目录，目录取自身）
+        :param root: 当前命中的配置根路径（下载目录或媒体库目录）
+        :param directory: 目录配置对象
+        :param is_library: True 表示媒体库目录，False 表示下载目录
+        :param media_categories_cache: 惰性加载的分类字典单元素缓存
+        :return: 不得删除的共享目录边界路径
+        """
+        media_type = getattr(directory, "media_type", None)
+        if is_library:
+            type_folder = bool(getattr(directory, "library_type_folder", False))
+        else:
+            type_folder = bool(not media_type and getattr(directory, "download_type_folder", False))
+
+        valid_media_types = {item.value for item in MediaType}
+        relative_parts = target_dir_path.relative_to(root).parts
+        if type_folder and relative_parts:
+            first_part = relative_parts[0]
+            if (media_type and first_part == media_type) or (
+                not media_type and first_part in valid_media_types
+            ):
+                media_type = first_part
+                root = root / first_part
+
+        category_folder = bool(
+            getattr(directory, "library_category_folder", False)
+            if is_library
+            else getattr(directory, "download_category_folder", False)
+        )
+        fixed_category = getattr(directory, "media_category", None)
+        if not category_folder or (fixed_category and not is_library):
+            return root
+
+        if fixed_category:
+            category_root = root.joinpath(*Path(str(fixed_category)).parts)
+            return category_root if target_dir_path.is_relative_to(category_root) else root
+
+        if not media_categories_cache:
+            try:
+                loaded = self.media_category()
+            except Exception as err:
+                logger.debug(f"加载媒体分类策略失败，将按保守一级目录边界保护：{err}")
+                loaded = None
+            media_categories_cache.append(loaded if isinstance(loaded, dict) else {})
+
+        matched_roots = [root]
+        for category_name in self._collect_category_names(media_categories_cache[0], media_type):
+            category_parts = Path(category_name).parts
+            if not category_parts:
+                continue
+            category_root = root.joinpath(*category_parts)
+            if target_dir_path.is_relative_to(category_root):
+                matched_roots.append(category_root)
+        if len(matched_roots) > 1:
+            return max(matched_roots, key=lambda path: len(path.parts))
+
+        # 分类策略可能已改名或删除，保守保留紧邻根目录的第一层共享分类子目录。
+        remaining_parts = target_dir_path.relative_to(root).parts
+        return root / remaining_parts[0] if remaining_parts else root
+
+    def _get_media_cleanup_root(self, fileitem: schemas.FileItem) -> Optional[Path]:
+        """
+        返回同一存储下匹配当前文件项的最深共享根目录、类型目录或分类目录边界。
+
+        :param fileitem: 待删除的媒体文件项或目录项
+        :return: 受保护的共享目录边界；未命中任何配置目录时返回 None
+        """
+        fileitem_path = Path(fileitem.path) if fileitem.path else Path("")
+        target_dir_path = fileitem_path if fileitem.type == "dir" else fileitem_path.parent
+        item_storage = fileitem.storage or "local"
+        media_categories_cache: List[Optional[Dict[str, Sequence[str]]]] = []
+        protected_roots: List[Path] = []
+
+        for directory in DirectoryHelper().get_dirs():
+            candidates = (
+                (False, getattr(directory, "storage", None), getattr(directory, "download_path", None)),
+                (True, getattr(directory, "library_storage", None), getattr(directory, "library_path", None)),
+            )
+            for is_library, storage, raw_path in candidates:
+                if not raw_path or (storage or "local") != item_storage:
+                    continue
+                root = Path(raw_path)
+                if not target_dir_path.is_relative_to(root):
+                    continue
+                protected_roots.append(
+                    self._resolve_directory_cleanup_root(
+                        target_dir_path=target_dir_path,
+                        root=root,
+                        directory=directory,
+                        is_library=is_library,
+                        media_categories_cache=media_categories_cache,
+                    )
+                )
+
+        return max(protected_roots, key=lambda path: len(path.parts), default=None)
+
     def delete_media_file(self, fileitem: schemas.FileItem, delete_self: bool = True) -> bool:
         """
-        删除媒体文件，以及不含媒体文件的目录
+        删除媒体文件，以及不含媒体文件的目录。
+
+        向上清理空目录时止于同一存储的受保护目录集合（配置根目录、类型目录及一级分类目录），
+        防止删空最后一部影片时误删共享分类目录。
         """
         media_exts = settings.RMT_MEDIAEXT + settings.DOWNLOAD_TMPEXT + settings.RMT_SUBEXT + settings.RMT_AUDIOEXT
         fileitem_path = Path(fileitem.path) if fileitem.path else Path("")
@@ -198,20 +326,11 @@ class StorageChain(ChainBase):
             logger.warn(f"【{fileitem.storage}】{fileitem.path} 上级目录不存在")
             return True
 
-        # 查找操作文件项匹配的配置目录(资源目录、媒体库目录)
-        associated_dir = max(
-            (
-                Path(p)
-                for d in DirectoryHelper().get_dirs()
-                for p in (d.download_path, d.library_path)
-                if p and fileitem_path.is_relative_to(p)
-            ),
-            key=lambda path: len(path.parts),
-            default=None,
-        )
+        # 推算同一存储下的受保护共享目录边界（根目录、类型目录及分类目录）
+        associated_dir = self._get_media_cleanup_root(fileitem)
 
         while dir_item and len(Path(dir_item.path).parts) > 2:
-            # 目录是资源目录、媒体库目录的上级，则不处理
+            # 命中受保护共享目录边界或其祖先目录时立即停止，不删除共享结构
             if associated_dir and associated_dir.is_relative_to(Path(dir_item.path)):
                 logger.debug(f"【{dir_item.storage}】{dir_item.path} 位于资源或媒体库目录结构中，不删除")
                 break

@@ -95,6 +95,7 @@ class SubscribeHistory(Base):
     @classmethod
     @db_query
     def list_by_type(cls, db: Session, mtype: str, page: Optional[int] = 1, count: Optional[int] = 30):
+        """按媒体类型倒序分页查询订阅历史。"""
         return db.query(cls).filter(
             cls.type == mtype
         ).order_by(
@@ -104,6 +105,7 @@ class SubscribeHistory(Base):
     @classmethod
     @async_db_query
     async def async_list_by_type(cls, db: AsyncSession, mtype: str, page: Optional[int] = 1, count: Optional[int] = 30):
+        """异步按媒体类型倒序分页查询订阅历史。"""
         result = await db.execute(
             select(cls).filter(
                 cls.type == mtype
@@ -155,6 +157,38 @@ class SubscribeHistory(Base):
             return cls.anilistid == anilistid
         return None
 
+    @staticmethod
+    def _normalize_episode_group(episode_group: Optional[str]) -> Optional[str]:
+        """将空字符串或空白剧集组统一归一化为 None。"""
+        if episode_group is None:
+            return None
+        normalized = str(episode_group).strip()
+        return normalized or None
+
+    @staticmethod
+    def _normalize_media_type(mtype: Optional[str]) -> Optional[str]:
+        """将枚举、英文或中文媒体类型归一化为入库口径。"""
+        if mtype is None:
+            return None
+        value = mtype.value if hasattr(mtype, "value") else str(mtype)
+        normalized = value.strip()
+        if not normalized:
+            return None
+        lowered = normalized.casefold()
+        if lowered in ("movie", "电影"):
+            return "电影"
+        if lowered in ("tv", "电视剧"):
+            return "电视剧"
+        return normalized
+
+    @classmethod
+    def _episode_group_condition(cls, episode_group: Optional[str]):
+        """构造剧集组匹配条件，将历史空串与 NULL 视为同一默认分组。"""
+        normalized = cls._normalize_episode_group(episode_group)
+        if normalized is None:
+            return cls.episode_group.is_(None) | (cls.episode_group == "")
+        return cls.episode_group == normalized
+
     @classmethod
     @db_query
     def exists(
@@ -162,18 +196,23 @@ class SubscribeHistory(Base):
             doubanid: Optional[str] = None, bangumiid: Optional[int] = None,
             anilistid: Optional[int] = None, media_source: Optional[str] = None,
             media_id: Optional[str] = None, season: Optional[int] = None,
-            episode_group: Optional[str] = None,
+            episode_group: Optional[str] = None, mtype: Optional[str] = None,
     ):
-        """按媒体身份、季号及可选剧集组查询订阅历史。"""
+        """按媒体身份、类型、季号及可选剧集组查询订阅历史。"""
         condition = cls._identity_condition(
             media_source, media_id, tmdbid, doubanid, bangumiid, anilistid
         )
         if condition is None:
             return None
         query = db.query(cls).filter(condition)
+        resolved_mtype = cls._normalize_media_type(mtype)
+        if resolved_mtype:
+            query = query.filter(cls.type == resolved_mtype)
         if season is not None:
             query = query.filter(cls.season == season)
-        query = query.filter(cls.episode_group == episode_group)
+        else:
+            query = query.filter(cls.season.is_(None))
+        query = query.filter(cls._episode_group_condition(episode_group))
         return query.first()
 
     @classmethod
@@ -183,17 +222,22 @@ class SubscribeHistory(Base):
             doubanid: Optional[str] = None, bangumiid: Optional[int] = None,
             anilistid: Optional[int] = None, media_source: Optional[str] = None,
             media_id: Optional[str] = None, season: Optional[int] = None,
-            episode_group: Optional[str] = None,
+            episode_group: Optional[str] = None, mtype: Optional[str] = None,
     ):
-        """异步按媒体身份、季号及可选剧集组查询订阅历史。"""
+        """异步按媒体身份、类型、季号及可选剧集组查询订阅历史。"""
         condition = cls._identity_condition(
             media_source, media_id, tmdbid, doubanid, bangumiid, anilistid
         )
         if condition is None:
             return None
         query = select(cls).filter(condition)
+        resolved_mtype = cls._normalize_media_type(mtype)
+        if resolved_mtype:
+            query = query.filter(cls.type == resolved_mtype)
         if season is not None:
             query = query.filter(cls.season == season)
-        query = query.filter(cls.episode_group == episode_group)
+        else:
+            query = query.filter(cls.season.is_(None))
+        query = query.filter(cls._episode_group_condition(episode_group))
         result = await db.execute(query)
         return result.scalars().first()

@@ -27,6 +27,7 @@ class SystemHelper(ConfigReloadMixin):
         "LOG_LEVEL",
         "LOG_MAX_FILE_SIZE",
         "LOG_BACKUP_COUNT",
+        "LOG_TOTAL_MAX_SIZE_MB",
         "LOG_FILE_FORMAT",
         "LOG_CONSOLE_FORMAT",
     }

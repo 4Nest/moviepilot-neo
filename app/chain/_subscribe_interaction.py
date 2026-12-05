@@ -1,0 +1,1005 @@
+"""聊天机器人 /subscribes 交互式管理子模块（分页展示、按钮回调与文本状态机）。"""
+
+import re
+from typing import Any, List, Optional, Tuple, Union
+
+from app import schemas
+from app.core.config import settings
+from app.core.event import eventmanager
+from app.db.models.subscribe import Subscribe
+from app.db.subscribe_oper import SubscribeOper
+from app.helper.interaction import (
+    SlashInteractionManager,
+    build_navigation_buttons,
+    format_markdown_table,
+    page_items,
+    supports_interaction_buttons,
+    supports_markdown,
+    update_or_post_message,
+)
+from app.helper.server import MoviePilotServerHelper
+from app.schemas.types import EventType, MediaType, MessageChannel
+
+# 全局 /subscribes 斜杠命令会话管理器
+subscribe_interaction_manager = SlashInteractionManager()
+
+BUTTON_PAGE_SIZE = 6
+TEXT_PAGE_SIZE = 10
+
+
+def parse_callback(callback_data: str) -> Optional[Tuple[str, str]]:
+    """解析 /subscribes 按钮回调载荷，返回 (request_id, action)。"""
+    if not callback_data.startswith("subscribes:"):
+        return None
+    parts = callback_data.split(":")
+    if len(parts) < 3:
+        return None
+    return parts[1], parts[2]
+
+
+def format_subscribe_state(state: Optional[str]) -> str:
+    """将订阅状态码转换为中文展示文本。"""
+    mapping = {
+        "N": "新建",
+        "R": "订阅中",
+        "P": "待定",
+        "S": "暂停",
+    }
+    return mapping.get(state or "", state or "-")
+
+
+def format_subscribe_progress(subscribe: Subscribe) -> str:
+    """构造订阅的季号和完成进度说明文本。"""
+    if subscribe.type == MediaType.MOVIE.value:
+        return "电影"
+    season = subscribe.season if subscribe.season is not None else 1
+    if subscribe.total_episode:
+        lack_episode = (
+            subscribe.lack_episode
+            if subscribe.lack_episode is not None
+            else subscribe.total_episode
+        )
+        downloaded = max(subscribe.total_episode - lack_episode, 0)
+        return f"第{season}季 [{downloaded}/{subscribe.total_episode}]"
+    return f"第{season}季"
+
+
+def format_subscribe_list(
+    subscribes: List[Subscribe],
+    channel: Optional[MessageChannel],
+) -> str:
+    """根据消息渠道能力格式化订阅列表为 Markdown 表格或纯文本行。"""
+    if supports_markdown(channel):
+        rows = [
+            [
+                subscribe.id,
+                subscribe.name,
+                subscribe.type,
+                subscribe.year or "-",
+                format_subscribe_progress(subscribe),
+                format_subscribe_state(subscribe.state),
+            ]
+            for subscribe in subscribes
+        ]
+        return format_markdown_table(
+            headers=["ID", "名称", "类型", "年份", "季/进度", "状态"],
+            rows=rows,
+        )
+
+    lines = []
+    for subscribe in subscribes:
+        lines.append(
+            f"{subscribe.id}. {subscribe.name}（{subscribe.year or '-'}）"
+            f" | {subscribe.type}"
+            f" | {format_subscribe_progress(subscribe)}"
+            f" | 状态：{format_subscribe_state(subscribe.state)}"
+        )
+    return "\n".join(lines)
+
+
+def subscribe_prompt(awaiting_input: Optional[str]) -> str:
+    """返回当前待输入模式的操作提示。"""
+    if awaiting_input == "search":
+        return "当前操作：搜索订阅，请输入订阅 ID，多个 ID 用空格分隔，或输入 all 搜索全部。"
+    if awaiting_input == "delete":
+        return "当前操作：删除订阅，请输入订阅 ID，多个 ID 用空格分隔。"
+    return ""
+
+
+def subscribe_usage_hint(awaiting_input: Optional[str]) -> str:
+    """返回 /subscribes 交互的文本命令用法说明。"""
+    if awaiting_input == "search":
+        return "输入订阅 ID 或 all；输入 `取消` 返回列表，输入 `退出` 结束交互。"
+    if awaiting_input == "delete":
+        return "输入一个或多个订阅 ID；输入 `取消` 返回列表，输入 `退出` 结束交互。"
+    return "可输入：`搜索 <id...|all>`、`删除 <id...>`、`刷新`、`刷新元数据`、`n`、`p`、`退出`。"
+
+
+def parse_subscribe_ids(arg_str: str) -> List[int]:
+    """从用户输入文本中提取全部数字订阅 ID。"""
+    return [int(item) for item in re.findall(r"\d+", arg_str or "")]
+
+
+# 延迟解析 UserOper，避免极简测试桩环境在导入期触发 cache/security 模块初始化，同时允许测试直接 patch
+UserOper: Any = None
+
+
+def _get_user_oper_cls(user_oper_cls: Any = None) -> Any:
+    """按需解析 UserOper 类型，优先使用显式注入或测试 patch 的类型。"""
+    if user_oper_cls is not None:
+        return user_oper_cls
+    if UserOper is not None:
+        return UserOper
+    from app.db.user_oper import UserOper as RuntimeUserOper
+
+    return RuntimeUserOper
+
+
+def _resolve_bot_actor(
+    channel: Optional[MessageChannel],
+    userid: Optional[Union[str, int]],
+    *,
+    user_oper_cls: Any = None,
+) -> Tuple[bool, Optional[str]]:
+    """
+    将机器人消息中的渠道与 userid 解析为系统账号权限上下文 ``(is_admin, owner_username)``。
+
+    默认 fail-closed：未绑定或已禁用账号返回 ``(False, None)``，仅允许已激活的规范超级管理员
+    获得全局权限，普通绑定用户仅能查询与操作归属自己的订阅。
+    """
+    if userid is None or str(userid).strip() == "":
+        return False, None
+    uid_str = str(userid).strip()
+    user_oper = _get_user_oper_cls(user_oper_cls)()
+    user = None
+
+    channel_name = None
+    if channel is not None:
+        channel_name = (
+            channel.name.lower()
+            if hasattr(channel, "name")
+            else str(channel).strip().lower()
+        )
+    if channel_name:
+        mp_name = user_oper.get_name(**{f"{channel_name}_userid": uid_str})
+        if mp_name:
+            user = user_oper.get_by_name(mp_name)
+
+    if user is None:
+        for candidate in user_oper.list() or []:
+            candidate_settings = getattr(candidate, "settings", None)
+            if not isinstance(candidate_settings, dict):
+                continue
+            if any(
+                str(key).endswith("_userid") and str(val) == uid_str
+                for key, val in candidate_settings.items()
+                if val is not None
+            ):
+                user = candidate
+                break
+
+    if user is None and channel == MessageChannel.Web:
+        user = user_oper.get_by_name(uid_str)
+
+    if user is None or not getattr(user, "is_active", True):
+        return False, None
+
+    user_name = getattr(user, "name", None)
+    is_admin = bool(
+        getattr(user, "is_superuser", False) and user_name == settings.SUPERUSER
+    )
+    return is_admin, user_name
+
+
+def _can_bot_access_subscribe(
+    subscribe: Optional[Subscribe],
+    *,
+    is_admin: bool,
+    owner_username: Optional[str],
+) -> bool:
+    """判断机器人当前操作者是否有权查看、搜索或删除目标订阅。"""
+    if not subscribe:
+        return False
+    if is_admin:
+        return True
+    return bool(owner_username) and getattr(subscribe, "username", None) == owner_username
+
+
+def _list_visible_subscribes(
+    subscribe_oper: Any,
+    *,
+    is_admin: bool,
+    owner_username: Optional[str],
+) -> List[Subscribe]:
+    """按操作者权限范围列出可见订阅（管理员全量，普通用户仅本人，未绑定用户为空）。"""
+    if is_admin:
+        return list(subscribe_oper.list() or [])
+    if not owner_username:
+        return []
+    list_by_user = getattr(subscribe_oper, "list_by_username", None)
+    if callable(list_by_user):
+        return list(list_by_user(owner_username) or [])
+    return [
+        sub
+        for sub in (subscribe_oper.list() or [])
+        if getattr(sub, "username", None) == owner_username
+    ]
+
+
+def _delete_single_subscribe(
+    subscribe_oper: Any,
+    subscribe: Subscribe,
+    subscribe_id: int,
+    *,
+    event_mgr: Any = eventmanager,
+    server_helper: Any = MoviePilotServerHelper,
+) -> None:
+    """删除单条订阅、广播 SubscribeDeleted 事件并上报统计。"""
+    subscribe_info = subscribe.to_dict() if hasattr(subscribe, "to_dict") else {}
+    subscribe_oper.delete(subscribe_id)
+    event_mgr.send_event(
+        EventType.SubscribeDeleted,
+        {"subscribe_id": subscribe_id, "subscribe_info": subscribe_info},
+    )
+    server_helper.sub_done_async(
+        {
+            "tmdbid": subscribe.tmdbid,
+            "doubanid": subscribe.doubanid,
+            "bangumiid": subscribe.bangumiid,
+            "anilistid": subscribe.anilistid,
+            "media_source": subscribe.media_source,
+            "media_id": subscribe.media_id,
+            "season": subscribe.season,
+        }
+    )
+
+
+def render_subscribe_interaction(
+    chain: Any,
+    request: Any,
+    channel: MessageChannel,
+    source: Optional[str],
+    userid: Union[str, int],
+    username: Optional[str],
+    original_message_id: Optional[Union[str, int]] = None,
+    original_chat_id: Optional[str] = None,
+    *,
+    subscribe_oper_cls: Any = SubscribeOper,
+    user_oper_cls: Any = UserOper,
+) -> None:
+    """渲染 /subscribes 当前分页视图与交互按钮（按操作者身份严格隔离可见范围）。"""
+    is_admin, owner_username = _resolve_bot_actor(
+        channel, userid, user_oper_cls=user_oper_cls
+    )
+    subscribes = _list_visible_subscribes(
+        subscribe_oper_cls(),
+        is_admin=is_admin,
+        owner_username=owner_username,
+    )
+    button_page_size = getattr(chain, "_button_page_size", BUTTON_PAGE_SIZE)
+    text_page_size = getattr(chain, "_text_page_size", TEXT_PAGE_SIZE)
+    page_size = button_page_size if supports_interaction_buttons(channel) else text_page_size
+    page_subscribes, page, total_pages = page_items(subscribes, request.page, page_size)
+    request.page = page
+
+    if subscribes:
+        body = format_subscribe_list(page_subscribes, channel=channel)
+        footer = [
+            f"第 {page + 1}/{total_pages} 页，共 {len(subscribes)} 个订阅",
+            subscribe_prompt(request.awaiting_input),
+            subscribe_usage_hint(request.awaiting_input),
+        ]
+        text = "\n\n".join([body, *[line for line in footer if line]])
+    else:
+        text = "当前没有任何订阅。\n\n输入 `退出` 结束交互。"
+
+    buttons = None
+    if supports_interaction_buttons(channel):
+        buttons = build_navigation_buttons("subscribes", request, page, total_pages)
+        action_row = [
+            {
+                "text": "搜索订阅",
+                "callback_data": f"subscribes:{request.request_id}:search",
+            },
+            {
+                "text": "删除订阅",
+                "callback_data": f"subscribes:{request.request_id}:delete",
+            },
+        ]
+        if is_admin:
+            action_row.append(
+                {
+                    "text": "刷新订阅",
+                    "callback_data": f"subscribes:{request.request_id}:refresh",
+                }
+            )
+        second_row = []
+        if is_admin:
+            second_row.append(
+                {
+                    "text": "刷新元数据",
+                    "callback_data": f"subscribes:{request.request_id}:metadata",
+                }
+            )
+        second_row.extend(
+            [
+                {
+                    "text": "刷新列表",
+                    "callback_data": f"subscribes:{request.request_id}:refresh-list",
+                },
+                {
+                    "text": "关闭",
+                    "callback_data": f"subscribes:{request.request_id}:close",
+                },
+            ]
+        )
+        buttons.extend([action_row, second_row])
+
+    update_or_post_message(
+        chain=chain,
+        channel=channel,
+        source=source,
+        userid=userid,
+        username=username,
+        title="订阅管理",
+        text=text,
+        buttons=buttons,
+        original_message_id=original_message_id,
+        original_chat_id=original_chat_id,
+    )
+
+
+def run_refresh_action(
+    chain: Any,
+    channel: MessageChannel,
+    source: str,
+    userid: Union[str, int],
+    username: str,
+) -> None:
+    """触发订阅站点刷新并反馈开始与完成通知。"""
+    chain.post_message(
+        schemas.Notification(
+            channel=channel,
+            source=source,
+            userid=userid,
+            username=username,
+            title="开始刷新订阅...",
+        )
+    )
+    chain.refresh()
+    chain.post_message(
+        schemas.Notification(
+            channel=channel,
+            source=source,
+            userid=userid,
+            username=username,
+            title="订阅刷新执行完成",
+        )
+    )
+
+
+def run_metadata_refresh_action(
+    chain: Any,
+    channel: MessageChannel,
+    source: str,
+    userid: Union[str, int],
+    username: str,
+) -> None:
+    """触发订阅元数据刷新并反馈开始与完成通知。"""
+    chain.post_message(
+        schemas.Notification(
+            channel=channel,
+            source=source,
+            userid=userid,
+            username=username,
+            title="开始刷新订阅元数据...",
+        )
+    )
+    chain.check()
+    chain.post_message(
+        schemas.Notification(
+            channel=channel,
+            source=source,
+            userid=userid,
+            username=username,
+            title="订阅元数据刷新完成",
+        )
+    )
+
+
+def run_search_action(
+    chain: Any,
+    arg_str: str,
+    channel: MessageChannel,
+    source: str,
+    userid: Union[str, int],
+    username: str,
+    *,
+    subscribe_oper_cls: Any = SubscribeOper,
+    user_oper_cls: Any = UserOper,
+    is_admin: Optional[bool] = None,
+    owner_username: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """按用户输入执行全量或指定 ID 的手动订阅搜索（严格隔离非管理员访问范围）。"""
+    if is_admin is None and owner_username is None:
+        is_admin, owner_username = _resolve_bot_actor(
+            channel, userid, user_oper_cls=user_oper_cls
+        )
+    normalized = (arg_str or "").strip()
+    if not normalized or normalized.lower() in {"all", "全部", "所有"}:
+        if is_admin:
+            chain.post_message(
+                schemas.Notification(
+                    channel=channel,
+                    source=source,
+                    userid=userid,
+                    username=username,
+                    title="开始搜索所有订阅...",
+                )
+            )
+            chain.search(state="N,R,P", manual=True)
+            return True, "所有订阅搜索完成"
+        visible_subscribes = [
+            sub
+            for sub in _list_visible_subscribes(
+                subscribe_oper_cls(),
+                is_admin=False,
+                owner_username=owner_username,
+            )
+            if getattr(sub, "state", None) != "S"
+        ]
+        if not visible_subscribes:
+            return False, "当前没有任何可搜索的订阅"
+        searched_names = []
+        for subscribe in visible_subscribes:
+            chain.post_message(
+                schemas.Notification(
+                    channel=channel,
+                    source=source,
+                    userid=userid,
+                    username=username,
+                    title=f"开始搜索订阅【{subscribe.name}】...",
+                )
+            )
+            chain.search(sid=subscribe.id, manual=True)
+            searched_names.append(subscribe.name)
+        return True, f"已完成 {len(searched_names)} 个订阅搜索：{', '.join(searched_names)}"
+
+    subscribe_ids = parse_subscribe_ids(normalized)
+    if not subscribe_ids:
+        return False, "请输入订阅 ID，多个 ID 用空格分隔，或输入 all"
+
+    subscribeoper = subscribe_oper_cls()
+    missing = []
+    searched = []
+    for subscribe_id in dict.fromkeys(subscribe_ids):
+        subscribe = subscribeoper.get(subscribe_id)
+        if not _can_bot_access_subscribe(
+            subscribe,
+            is_admin=bool(is_admin),
+            owner_username=owner_username,
+        ):
+            missing.append(str(subscribe_id))
+            continue
+        if getattr(subscribe, "state", None) == "S":
+            missing.append(str(subscribe_id))
+            continue
+        chain.post_message(
+            schemas.Notification(
+                channel=channel,
+                source=source,
+                userid=userid,
+                username=username,
+                title=f"开始搜索订阅【{subscribe.name}】...",
+            )
+        )
+        chain.search(sid=subscribe_id, manual=True)
+        searched.append(subscribe.name)
+
+    if not searched and missing:
+        return False, f"未找到订阅：{', '.join(missing)}"
+
+    message = f"已完成 {len(searched)} 个订阅搜索"
+    if searched:
+        message += f"：{', '.join(searched)}"
+    if missing:
+        message += f"；未找到：{', '.join(missing)}"
+    return True, message
+
+
+def delete_subscribes(
+    arg_str: str,
+    *,
+    subscribe_oper_cls: Any = SubscribeOper,
+    event_mgr: Any = eventmanager,
+    server_helper: Any = MoviePilotServerHelper,
+    is_admin: Optional[bool] = None,
+    owner_username: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """按空格分隔的订阅 ID 批量删除订阅并广播删除事件；传入权限上下文时严格隔离归属。"""
+    subscribe_ids = parse_subscribe_ids(arg_str)
+    if not subscribe_ids:
+        return False, "请输入至少一个有效的订阅 ID"
+
+    enforce_acl = is_admin is not None or owner_username is not None
+    subscribeoper = subscribe_oper_cls()
+    deleted = []
+    missing = []
+    for subscribe_id in dict.fromkeys(subscribe_ids):
+        subscribe = subscribeoper.get(subscribe_id)
+        if not subscribe:
+            missing.append(str(subscribe_id))
+            continue
+        if enforce_acl and not _can_bot_access_subscribe(
+            subscribe,
+            is_admin=bool(is_admin),
+            owner_username=owner_username,
+        ):
+            missing.append(str(subscribe_id))
+            continue
+        deleted.append(subscribe.name)
+        _delete_single_subscribe(
+            subscribeoper,
+            subscribe,
+            subscribe_id,
+            event_mgr=event_mgr,
+            server_helper=server_helper,
+        )
+
+    if not deleted and missing:
+        return False, f"未找到订阅：{', '.join(missing)}"
+
+    message = f"已删除 {len(deleted)} 个订阅"
+    if deleted:
+        message += f"：{', '.join(deleted)}"
+    if missing:
+        message += f"；未找到：{', '.join(missing)}"
+    return True, message
+
+
+def remote_list(
+    chain: Any,
+    arg_str: str = "",
+    channel: MessageChannel = None,
+    userid: Union[str, int] = None,
+    source: Optional[str] = None,
+    *,
+    subscribe_oper_cls: Any = SubscribeOper,
+    user_oper_cls: Any = UserOper,
+) -> None:
+    """处理 /subscribes 命令入口，支持附带子命令或直接展示分页列表。"""
+    request = subscribe_interaction_manager.create_or_replace(
+        user_id=userid,
+        command="/subscribes",
+        channel=channel,
+        source=source,
+        username=None,
+    )
+    normalized_arg = (arg_str or "").strip()
+    if normalized_arg and chain.handle_text_interaction(
+        channel=channel,
+        source=source,
+        userid=userid,
+        username="",
+        text=normalized_arg,
+    ):
+        return
+    render_subscribe_interaction(
+        chain=chain,
+        request=request,
+        channel=channel,
+        source=source,
+        userid=userid,
+        username="",
+        subscribe_oper_cls=subscribe_oper_cls,
+        user_oper_cls=user_oper_cls,
+    )
+
+
+def handle_callback_interaction(
+    chain: Any,
+    callback_data: str,
+    channel: MessageChannel,
+    source: str,
+    userid: Union[str, int],
+    username: str,
+    original_message_id: Optional[Union[str, int]] = None,
+    original_chat_id: Optional[str] = None,
+    *,
+    subscribe_oper_cls: Any = SubscribeOper,
+    user_oper_cls: Any = UserOper,
+) -> bool:
+    """处理 /subscribes 交互按钮回调。"""
+    parsed = chain.parse_callback(callback_data)
+    if not parsed:
+        return False
+
+    request_id, action = parsed
+    request = subscribe_interaction_manager.get_by_id(request_id, userid)
+    if not request:
+        chain.post_message(
+            schemas.Notification(
+                channel=channel,
+                source=source,
+                userid=userid,
+                username=username,
+                title="订阅交互已失效，请重新发送 /subscribes",
+            )
+        )
+        return True
+
+    request.channel = channel
+    request.source = source
+    request.username = username
+
+    if action == "close":
+        subscribe_interaction_manager.remove(request.request_id)
+        update_or_post_message(
+            chain=chain,
+            channel=channel,
+            source=source,
+            userid=userid,
+            username=username,
+            title="订阅管理",
+            text="订阅交互已结束",
+            original_message_id=original_message_id,
+            original_chat_id=original_chat_id,
+        )
+        return True
+
+    is_admin, _owner = _resolve_bot_actor(
+        channel, userid, user_oper_cls=user_oper_cls
+    )
+    if action == "page-prev":
+        request.page = max(0, request.page - 1)
+        request.awaiting_input = None
+    elif action == "page-next":
+        request.page += 1
+        request.awaiting_input = None
+    elif action in {"search", "delete"}:
+        request.awaiting_input = action
+    elif action == "refresh":
+        request.awaiting_input = None
+        if is_admin:
+            run_refresh_action(chain, channel, source, userid, username)
+        else:
+            chain.post_message(
+                schemas.Notification(
+                    channel=channel,
+                    source=source,
+                    userid=userid,
+                    username=username,
+                    title="仅管理员可执行此操作",
+                )
+            )
+    elif action == "refresh-list":
+        request.awaiting_input = None
+    elif action == "metadata":
+        request.awaiting_input = None
+        if is_admin:
+            run_metadata_refresh_action(chain, channel, source, userid, username)
+        else:
+            chain.post_message(
+                schemas.Notification(
+                    channel=channel,
+                    source=source,
+                    userid=userid,
+                    username=username,
+                    title="仅管理员可执行此操作",
+                )
+            )
+
+    render_subscribe_interaction(
+        chain=chain,
+        request=request,
+        channel=channel,
+        source=source,
+        userid=userid,
+        username=username,
+        original_message_id=original_message_id,
+        original_chat_id=original_chat_id,
+        subscribe_oper_cls=subscribe_oper_cls,
+        user_oper_cls=user_oper_cls,
+    )
+    return True
+
+
+def _notify_and_render(
+    chain: Any,
+    request: Any,
+    *,
+    channel: MessageChannel,
+    source: str,
+    userid: Union[str, int],
+    username: str,
+    title: str,
+    subscribe_oper_cls: Any,
+    user_oper_cls: Any = UserOper,
+) -> None:
+    """发送操作结果反馈消息并重新渲染交互页。"""
+    chain.post_message(
+        schemas.Notification(
+            channel=channel,
+            source=source,
+            userid=userid,
+            username=username,
+            title=title,
+        )
+    )
+    render_subscribe_interaction(
+        chain=chain,
+        request=request,
+        channel=channel,
+        source=source,
+        userid=userid,
+        username=username,
+        subscribe_oper_cls=subscribe_oper_cls,
+        user_oper_cls=user_oper_cls,
+    )
+
+
+def handle_text_interaction(
+    chain: Any,
+    channel: MessageChannel,
+    source: str,
+    userid: Union[str, int],
+    username: str,
+    text: str,
+    *,
+    subscribe_oper_cls: Any = SubscribeOper,
+    user_oper_cls: Any = UserOper,
+    event_mgr: Any = eventmanager,
+    server_helper: Any = MoviePilotServerHelper,
+) -> bool:
+    """处理 /subscribes 会话期间用户的文本补充输入。"""
+    request = subscribe_interaction_manager.get_by_user(userid)
+    if not request:
+        return False
+
+    request.channel = channel
+    request.source = source
+    request.username = username
+
+    normalized = (text or "").strip()
+    lowered = normalized.lower()
+
+    if lowered in {"退出", "关闭", "q", "quit", "exit"}:
+        subscribe_interaction_manager.remove(request.request_id)
+        chain.post_message(
+            schemas.Notification(
+                channel=channel,
+                source=source,
+                userid=userid,
+                username=username,
+                title="订阅交互已结束",
+                save_history=False,
+            )
+        )
+        return True
+
+    if lowered in {"取消", "cancel", "返回", "back", "刷新列表", "列表", "list"}:
+        request.awaiting_input = None
+        render_subscribe_interaction(
+            chain=chain,
+            request=request,
+            channel=channel,
+            source=source,
+            userid=userid,
+            username=username,
+            subscribe_oper_cls=subscribe_oper_cls,
+            user_oper_cls=user_oper_cls,
+        )
+        return True
+
+    is_admin, owner_username = _resolve_bot_actor(
+        channel, userid, user_oper_cls=user_oper_cls
+    )
+
+    if lowered in {"刷新", "refresh"}:
+        request.awaiting_input = None
+        if is_admin:
+            run_refresh_action(chain, channel, source, userid, username)
+        else:
+            chain.post_message(
+                schemas.Notification(
+                    channel=channel,
+                    source=source,
+                    userid=userid,
+                    username=username,
+                    title="仅管理员可执行此操作",
+                )
+            )
+        render_subscribe_interaction(
+            chain=chain,
+            request=request,
+            channel=channel,
+            source=source,
+            userid=userid,
+            username=username,
+            subscribe_oper_cls=subscribe_oper_cls,
+            user_oper_cls=user_oper_cls,
+        )
+        return True
+
+    if lowered in {"元数据", "刷新元数据", "metadata"}:
+        request.awaiting_input = None
+        if is_admin:
+            run_metadata_refresh_action(chain, channel, source, userid, username)
+        else:
+            chain.post_message(
+                schemas.Notification(
+                    channel=channel,
+                    source=source,
+                    userid=userid,
+                    username=username,
+                    title="仅管理员可执行此操作",
+                )
+            )
+        render_subscribe_interaction(
+            chain=chain,
+            request=request,
+            channel=channel,
+            source=source,
+            userid=userid,
+            username=username,
+            subscribe_oper_cls=subscribe_oper_cls,
+            user_oper_cls=user_oper_cls,
+        )
+        return True
+
+    if lowered in {"p", "prev", "上一页", "n", "next", "下一页"}:
+        request.awaiting_input = None
+        if lowered in {"p", "prev", "上一页"}:
+            request.page = max(0, request.page - 1)
+        else:
+            request.page += 1
+        render_subscribe_interaction(
+            chain=chain,
+            request=request,
+            channel=channel,
+            source=source,
+            userid=userid,
+            username=username,
+            subscribe_oper_cls=subscribe_oper_cls,
+            user_oper_cls=user_oper_cls,
+        )
+        return True
+
+    search_match = re.match(r"^(?:搜索|search)\s+(.+)$", normalized, re.IGNORECASE)
+    delete_match = re.match(r"^(?:删除|delete)\s+(.+)$", normalized, re.IGNORECASE)
+
+    if request.awaiting_input == "search":
+        search_arg = search_match.group(1) if search_match else normalized
+        _, message = run_search_action(
+            chain,
+            search_arg,
+            channel,
+            source,
+            userid,
+            username,
+            subscribe_oper_cls=subscribe_oper_cls,
+            user_oper_cls=user_oper_cls,
+            is_admin=is_admin,
+            owner_username=owner_username,
+        )
+        request.awaiting_input = None
+        _notify_and_render(
+            chain, request, channel=channel, source=source, userid=userid,
+            username=username, title=message, subscribe_oper_cls=subscribe_oper_cls,
+            user_oper_cls=user_oper_cls,
+        )
+        return True
+
+    if request.awaiting_input == "delete":
+        delete_arg = delete_match.group(1) if delete_match else normalized
+        _, message = delete_subscribes(
+            delete_arg,
+            subscribe_oper_cls=subscribe_oper_cls,
+            event_mgr=event_mgr,
+            server_helper=server_helper,
+            is_admin=is_admin,
+            owner_username=owner_username,
+        )
+        request.awaiting_input = None
+        _notify_and_render(
+            chain, request, channel=channel, source=source, userid=userid,
+            username=username, title=message, subscribe_oper_cls=subscribe_oper_cls,
+            user_oper_cls=user_oper_cls,
+        )
+        return True
+
+    if search_match:
+        _, message = run_search_action(
+            chain,
+            search_match.group(1),
+            channel,
+            source,
+            userid,
+            username,
+            subscribe_oper_cls=subscribe_oper_cls,
+            user_oper_cls=user_oper_cls,
+            is_admin=is_admin,
+            owner_username=owner_username,
+        )
+        _notify_and_render(
+            chain, request, channel=channel, source=source, userid=userid,
+            username=username, title=message, subscribe_oper_cls=subscribe_oper_cls,
+            user_oper_cls=user_oper_cls,
+        )
+        return True
+
+    if delete_match:
+        _, message = delete_subscribes(
+            delete_match.group(1),
+            subscribe_oper_cls=subscribe_oper_cls,
+            event_mgr=event_mgr,
+            server_helper=server_helper,
+            is_admin=is_admin,
+            owner_username=owner_username,
+        )
+        _notify_and_render(
+            chain, request, channel=channel, source=source, userid=userid,
+            username=username, title=message, subscribe_oper_cls=subscribe_oper_cls,
+            user_oper_cls=user_oper_cls,
+        )
+        return True
+
+    chain.post_message(
+        schemas.Notification(
+            channel=channel,
+            source=source,
+            userid=userid,
+            username=username,
+            title=subscribe_usage_hint(request.awaiting_input),
+        )
+    )
+    return True
+
+
+def remote_delete(
+    chain: Any,
+    arg_str: str,
+    channel: MessageChannel,
+    userid: Union[str, int] = None,
+    source: Optional[str] = None,
+    *,
+    subscribe_oper_cls: Any = SubscribeOper,
+    user_oper_cls: Any = UserOper,
+    event_mgr: Any = eventmanager,
+    server_helper: Any = MoviePilotServerHelper,
+) -> None:
+    """处理 /subscribe_delete 命令：按操作者权限逐条校验并删除，遇单个缺失/无权 ID 不中断后续删除。"""
+    if not arg_str:
+        chain.post_message(
+            schemas.Notification(
+                channel=channel,
+                source=source,
+                title="请输入正确的命令格式：/subscribe_delete [id]，[id]为订阅编号",
+                userid=userid,
+                save_history=False,
+            )
+        )
+        return
+    is_admin, owner_username = _resolve_bot_actor(
+        channel, userid, user_oper_cls=user_oper_cls
+    )
+    ok, message = delete_subscribes(
+        str(arg_str),
+        subscribe_oper_cls=subscribe_oper_cls,
+        event_mgr=event_mgr,
+        server_helper=server_helper,
+        is_admin=is_admin,
+        owner_username=owner_username,
+    )
+    if not ok or "未找到" in message:
+        chain.post_message(
+            schemas.Notification(
+                channel=channel,
+                source=source,
+                title=message,
+                userid=userid,
+                save_history=False,
+            )
+        )
+    if ok:
+        chain.remote_list(channel=channel, userid=userid, source=source)

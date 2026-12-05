@@ -11,6 +11,7 @@ from app import schemas
 from app.core.meta.releasegroup import ReleaseGroupsMatcher
 from app.schemas.types import MediaType
 from app.testing import stub_modules
+from app.testing.stub import restore_modules, snapshot_modules
 
 
 def _load_subscribe_chain_class():
@@ -28,6 +29,7 @@ def _load_subscribe_chain_class():
         return module
 
     chain_module = ensure_module("app.chain", types.ModuleType("app.chain"))
+    chain_module.__path__ = [str(Path(__file__).resolve().parents[1] / "app" / "chain")]
 
     class _ChainBase:
         def __init__(self):
@@ -293,6 +295,8 @@ def _load_subscribe_chain_class():
     helper_torrent_module.TorrentHelper = type("TorrentHelper", (), {})
     if not hasattr(helper_torrent_module, "normalize_filter_pattern"):
         helper_torrent_module.normalize_filter_pattern = lambda field, pattern: pattern
+    if not hasattr(helper_torrent_module, "is_non_video_audio_torrent"):
+        helper_torrent_module.is_non_video_audio_torrent = lambda *args, **kwargs: False
 
     db_model_module = ensure_module("app.db.models.subscribe", types.ModuleType("app.db.models.subscribe"))
 
@@ -374,11 +378,21 @@ def _load_subscribe_chain_class():
     spec = importlib.util.spec_from_file_location(module_name, subscribe_path)
     module = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
-    # 加载期用 stub_modules 精确替换依赖、退出时统一还原；module_name 非桩，缓存入 sys.modules 供复用
+    # 加载期用 snapshot_modules + stub_modules 精确隔离，避免被桩污染的子模块或间接依赖残留到后续测试
+    app_snapshot = snapshot_modules("app.")
     with stub_modules(stub_deps):
-        sys.modules[module_name] = module
-        spec.loader.exec_module(module)
-        module._injected_modules = {name: sys.modules.get(name) for name in stub_deps}
+        for name in (
+            "app.chain._subscribe_state",
+            "app.chain._subscribe_files",
+            "app.chain._subscribe_interaction",
+        ):
+            sys.modules.pop(name, None)
+        try:
+            sys.modules[module_name] = module
+            spec.loader.exec_module(module)
+            module._injected_modules = {name: sys.modules.get(name) for name in stub_deps}
+        finally:
+            restore_modules(app_snapshot, "app.")
     return module, module.SubscribeChain
 
 
@@ -2867,9 +2881,10 @@ class SubscribeProgressConsolidationTest(TestCase):
             manual_total_episode=0,
         )
 
-        payload = SubscribeChain._SubscribeChain__prepare_best_version_total_expansion_fields(
+        payload = SubscribeChain._SubscribeChain__prepare_best_version_total_change_fields(
             subscribe=subscribe,
             total_episode=5,
+            old_total_episode=3,
         )
 
         self.assertEqual(subscribe.current_priority, 0)

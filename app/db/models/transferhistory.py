@@ -1,7 +1,7 @@
 import re
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional, Tuple
 
 from sqlalchemy import Boolean, Column, Index, Integer, JSON, String, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -320,6 +320,24 @@ class TransferHistory(Base):
                                       time.localtime(time.time() - 86400 * days))).subquery()
         return db.query(sub_query.c.date, func.count(sub_query.c.id)).group_by(sub_query.c.date).all()
 
+    @staticmethod
+    def _current_month_date_bounds(
+        now: Optional[time.struct_time] = None,
+    ) -> Tuple[str, str]:
+        """
+        计算当月本地时间的半开日期区间 ``[month_start, next_month_start)``。
+
+        相比 ``date LIKE 'YYYY-MM-%'``，范围谓词可在 PostgreSQL 与 SQLite 上直接命中
+        ``date`` 索引，避免统计查询退化为整表顺序扫描。
+        """
+        current = now or time.localtime()
+        year, month = current.tm_year, current.tm_mon
+        if month == 12:
+            next_year, next_month = year + 1, 1
+        else:
+            next_year, next_month = year, month + 1
+        return f"{year:04d}-{month:02d}-01", f"{next_year:04d}-{next_month:02d}-01"
+
     @classmethod
     @db_query
     def monthly_media_statistics(cls, db: Session):
@@ -329,10 +347,18 @@ class TransferHistory(Base):
         电影和电视剧按媒体身份去重；剧集优先按历史记录中的集数字段计算，
         缺少集数时按单条成功整理记录计数。
         """
-        month_prefix = time.strftime("%Y-%m-", time.localtime())
-        histories = db.query(cls).filter(
+        month_start, next_month_start = cls._current_month_date_bounds()
+        histories = db.query(
+            cls.tmdbid,
+            cls.title,
+            cls.year,
+            cls.type,
+            cls.episodes,
+            cls.files,
+        ).filter(
             cls.status.is_(True),
-            cls.date.like(f"{month_prefix}%"),
+            cls.date >= month_start,
+            cls.date < next_month_start,
             cls.type.in_([MediaType.MOVIE.value, MediaType.TV.value]),
         ).all()
         movie_identities = set()
@@ -351,7 +377,7 @@ class TransferHistory(Base):
         return len(movie_identities), len(tv_identities), episode_count
 
     @staticmethod
-    def _history_episode_count(history: "TransferHistory") -> int:
+    def _history_episode_count(history: Any) -> int:
         """从单条整理历史中估算成功入库的剧集数量。"""
         episode_numbers = [int(value) for value in re.findall(r"\d+", history.episodes or "")]
         if len(episode_numbers) >= 2 and "-" in (history.episodes or ""):
@@ -540,13 +566,13 @@ class TransferHistory(Base):
         limit: Optional[int] = 500,
     ) -> int:
         """
-        分批删除指定时间之前的整理历史。
+        分批删除指定时间之前的整理历史，按 ``(date, id)`` 排序以对齐联合索引。
         """
         ids = [
             row[0]
             for row in db.query(cls.id)
             .filter(cls.date < before_time)
-            .order_by(cls.id.asc())
+            .order_by(cls.date.asc(), cls.id.asc())
             .limit(limit)
             .all()
         ]

@@ -21,12 +21,26 @@ from app.core.meta.infopath import (
     clear_parsed_title_for_parent_merge,
     should_use_parent_title_for_file_stem,
 )
-from app.core.meta.metavideo import has_hash_episode, is_part_value
+from app.core.meta.metavideo import (
+    BRACKET_EPISODE_PACK_RE,
+    BRACKET_RESOURCE_RE,
+    FIRST_BRACKET_RE,
+    PLAIN_SEASON_NUMBER_RE,
+    PLUS_TILDE_EPISODE_RE,
+    extract_bracket_episode_pack,
+    extract_decimal_episode_ints,
+    has_hash_episode,
+    has_integer_episode_outside_decimal,
+    is_movie_year_range_collection,
+    is_part_value,
+    is_resolution_token_in_title,
+)
 from app.core.meta.releasegroup import ReleaseGroupsMatcher
 from app.core.meta.words import WordsMatcher
 from app.log import logger
 from app.schemas.types import MediaType
 from app.utils import rust_accel
+from app.utils.string import StringUtils
 
 
 _ANIME_BRACKET_RE = re.compile(r'【(?!\d+[PI]】)[+0-9XVPI-]+】\s*【', re.IGNORECASE)
@@ -81,6 +95,223 @@ _EXTENDED_MEDIA_ID_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 _RUST_PARSE_OPTIONS_CACHE_KEY = "_cache_key"
+_EXPLICIT_SEASON_ONE_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:S0?1(?![0-9])|Season[\s._]+0?1(?![0-9]))"
+)
+_ORDINAL_SEASON_PREFIX_RE = re.compile(r"(?i)(?:1st|2nd|3rd|\d+th)[\s._-]+$")
+_TRAILING_SEASON_NOISE_RE = re.compile(r"(?i)\s+Season(?:\s+Cour\s*\d+|\s+Part\s*\d+)?\s*$")
+_ZERO_SEQUEL_NEXT_RE = re.compile(
+    r"(?i)^[\s._\-]+0[\s._\-]+(?:S\d{1,2}(?:E\d{1,4})?|EP?\d{1,4}|(?:19|20)\d{2})(?![A-Za-z0-9])"
+)
+
+
+def _has_episode_offset_word(words: Optional[List[str]]) -> bool:
+    """
+    判断生效识别词中是否包含集数偏移规则。
+    """
+    for word in words or ():
+        if word and not word.startswith("#") and " <> " in word and " >> " in word:
+            return True
+    return False
+
+
+def _sanitize_decimal_episodes(meta: MetaBase, prepared_title: Optional[str]) -> None:
+    """
+    拦截小数集/总集篇（如 S01E13.5、- 08.5、EP13.5）被截断冒充正片整数集。
+    """
+    decimal_ints = extract_decimal_episode_ints(prepared_title)
+    if not decimal_ints:
+        return
+    if meta.type == MediaType.UNKNOWN:
+        meta.type = MediaType.TV
+    if (
+        meta.begin_episode in decimal_ints
+        and meta.end_episode is None
+        and not has_integer_episode_outside_decimal(prepared_title, meta.begin_episode)
+    ):
+        meta.begin_episode = None
+        meta.end_episode = None
+        meta.total_episode = 0
+
+
+def _restore_zero_sequel_name(meta: MetaBase, prepared_title: str) -> None:
+    """
+    修复 Rust 路径丢失片名末尾独立 0 续作编号（如 Steins;Gate 0、ID-0）的问题。
+    """
+    if not meta.en_name or meta.en_name.endswith(" 0"):
+        return
+    words = meta.en_name.split()
+    if not words or words[-1].isdigit():
+        return
+    last_word = re.escape(words[-1])
+    for match in re.finditer(rf"(?i)(?<![A-Za-z0-9]){last_word}(?![A-Za-z0-9])", prepared_title):
+        if _ZERO_SEQUEL_NEXT_RE.match(prepared_title[match.end():]):
+            meta.en_name = f"{meta.en_name} 0"
+            return
+
+
+def _reconcile_rust_edge_cases(meta: MetaBase, parsed: dict) -> None:
+    """
+    对 Rust 扩展已知边界瑕疵执行零回退就地纠偏，保持 Rust 与 Python 双端口径一致。
+    """
+    prepared_title = meta.org_string or meta.title or ""
+    if not prepared_title:
+        return
+
+    # 1. 防止 Show - S01E01 - 2160p / 1080p 把分辨率数字误吃成结束集或开始集
+    if is_resolution_token_in_title(prepared_title, meta.end_episode):
+        meta.end_episode = None
+        meta.total_episode = 1 if meta.begin_episode is not None else 0
+    if is_resolution_token_in_title(prepared_title, meta.begin_episode):
+        meta.begin_episode = None
+        meta.end_episode = None
+        meta.total_episode = 0
+
+    # 2. 修复无前导零且无前置年份的 Season N 季号丢失（仅 video 分支）
+    if parsed.get("kind") != "anime":
+        season_match = PLAIN_SEASON_NUMBER_RE.search(prepared_title)
+        if season_match and not _ORDINAL_SEASON_PREFIX_RE.search(prepared_title[:season_match.start()]):
+            season_val = int(season_match.group(1))
+            if (
+                meta.begin_season is None
+                or (
+                    meta.begin_season == 1
+                    and season_val != 1
+                    and not _EXPLICIT_SEASON_ONE_RE.search(prepared_title)
+                )
+            ):
+                meta.begin_season = season_val
+                meta.total_season = 1
+                meta.type = MediaType.TV
+                if meta.en_name:
+                    meta.en_name = _TRAILING_SEASON_NOISE_RE.sub("", meta.en_name).strip()
+
+    # 3. 拦截小数集/总集篇截断冒充正片整数集
+    _sanitize_decimal_episodes(meta, prepared_title)
+
+    # 4. 修复 E01+E02 / EP01~EP12 连播丢首集或污染片名
+    plus_match = PLUS_TILDE_EPISODE_RE.search(prepared_title)
+    if plus_match:
+        ep1, ep2 = int(plus_match.group("ep1")), int(plus_match.group("ep2"))
+        if ep1 < ep2 and (meta.begin_episode != ep1 or meta.end_episode != ep2):
+            meta.begin_episode = ep1
+            meta.end_episode = ep2
+            meta.total_episode = ep2 - ep1 + 1
+            meta.type = MediaType.TV
+        if meta.cn_name:
+            meta.cn_name = PLUS_TILDE_EPISODE_RE.sub("", meta.cn_name).strip()
+        if meta.en_name:
+            meta.en_name = PLUS_TILDE_EPISODE_RE.sub("", meta.en_name).strip()
+
+    # 5. 支持 4 位千集方括号范围 [1001-1150] 与 [1-12合集+OVA]
+    if meta.begin_episode is None:
+        bracket_pack = extract_bracket_episode_pack(prepared_title)
+        if bracket_pack is not None:
+            ep1, ep2 = bracket_pack
+            meta.begin_episode = ep1
+            meta.end_episode = ep2
+            meta.total_episode = ep2 - ep1 + 1
+            meta.type = MediaType.TV
+            if meta.en_name:
+                meta.en_name = re.sub(
+                    rf"\s+{ep1}\s+{ep2}\s*$",
+                    "",
+                    meta.en_name,
+                ).strip()
+                meta.en_name = BRACKET_EPISODE_PACK_RE.sub("", meta.en_name).strip()
+
+    # 6. 拦截 2001-2003 Trilogy / Collection 误截断为单部首年电影
+    if is_movie_year_range_collection(prepared_title) and meta.type != MediaType.TV:
+        meta.type = MediaType.COLLECTION
+        meta.year = None
+
+    # 7. 修复 Steins;Gate 0 等末尾独立 0 续作编号丢失
+    _restore_zero_sequel_name(meta, prepared_title)
+
+    # 8. 修复首方括号片名（如 [Oshi no Ko] S01E01）被清空为空串
+    if not meta.name:
+        first_bracket = FIRST_BRACKET_RE.match(prepared_title)
+        if first_bracket:
+            candidate = first_bracket.group(1).strip()
+            if (
+                candidate
+                and not candidate.isdigit()
+                and not BRACKET_RESOURCE_RE.fullmatch(candidate)
+                and not ReleaseGroupsMatcher().match(candidate)
+            ):
+                if StringUtils.is_chinese(candidate):
+                    meta.cn_name = candidate
+                else:
+                    meta.en_name = StringUtils.str_title(candidate)
+                # 补提取首方括号后紧跟的分辨率（Rust 因无片名提前跳过分辨率识别）
+                if not meta.resource_pix:
+                    pix_match = re.search(
+                        r"(?i)(?<![A-Za-z0-9])(480|576|720|1080|1440|2160|4320)[pi](?![A-Za-z0-9])",
+                        prepared_title[first_bracket.end():],
+                    )
+                    if pix_match:
+                        meta.resource_pix = pix_match.group(0).lower()
+
+    # 9. 修复单 token 纯数字或罗马数字短标题（如 1917、300、9、X）在非文件场景下被清空
+    if (
+        not meta.name
+        and not meta.isfile
+        and meta.begin_season is None
+        and meta.begin_episode is None
+        and not meta.year
+    ):
+        stripped_title = prepared_title.strip()
+        if stripped_title and " " not in stripped_title and re.fullmatch(r"[0-9A-Za-z]+", stripped_title):
+            meta.en_name = stripped_title
+
+
+def _reconcile_numeric_movie_file_path(
+    path: Path,
+    meta: MetaBase,
+    custom_words: Optional[List[str]] = None,
+) -> MetaBase:
+    """
+    结合电影父目录特征纠正纯数字电影文件（如 1917 (2019)/1917.mkv）被误判为电视剧第 N 集。
+    """
+    stem = path.stem
+    parent_name = path.parent.name if path.parent else ""
+    if not (stem and stem.isdigit() and len(stem) < 5 and parent_name):
+        return meta
+    dir_meta = MetaInfo(title=parent_name, custom_words=custom_words)
+    if (
+        dir_meta.type == MediaType.TV
+        or dir_meta.begin_season is not None
+        or dir_meta.begin_episode is not None
+        or not dir_meta.year
+    ):
+        return meta
+    is_year_like_movie = len(stem) == 4 and 1900 <= int(stem) <= 2099
+    matches_parent_title = StringUtils.clear_upper(dir_meta.name or "") == stem
+    if not (is_year_like_movie or matches_parent_title):
+        return meta
+    meta.type = MediaType.MOVIE
+    meta.begin_episode = None
+    meta.end_episode = None
+    meta.total_episode = 0
+    meta.begin_season = None
+    meta.end_season = None
+    meta.total_season = 0
+    meta.cn_name = dir_meta.cn_name
+    meta.en_name = dir_meta.en_name or stem
+    meta.year = dir_meta.year
+    if not meta.tmdbid and dir_meta.tmdbid:
+        meta.tmdbid = dir_meta.tmdbid
+    if not meta.doubanid and dir_meta.doubanid:
+        meta.doubanid = dir_meta.doubanid
+    if not meta.bangumiid and dir_meta.bangumiid:
+        meta.bangumiid = dir_meta.bangumiid
+    if not meta.anilistid and dir_meta.anilistid:
+        meta.anilistid = dir_meta.anilistid
+    if not meta.media_source and dir_meta.media_source:
+        meta.media_source = dir_meta.media_source
+    if not meta.media_id and dir_meta.media_id:
+        meta.media_id = dir_meta.media_id
+    return meta
 
 
 def _empty_metainfo() -> dict:
@@ -280,14 +511,20 @@ def _build_meta_info(
         title: str,
         subtitle: Optional[str] = None,
         custom_words: List[str] = None,
+        apply_custom_words: bool = True,
 ) -> MetaBase:
     """
     根据标题构造元数据
     """
     # 原标题
     org_title = title
-    # 预处理标题
-    title, apply_words = WordsMatcher().prepare(title, custom_words=custom_words)
+    # 预处理标题与副标题（含跨字段集数偏移）
+    if apply_custom_words:
+        title, subtitle, apply_words = WordsMatcher().prepare_with_subtitle(
+            title, subtitle=subtitle, custom_words=custom_words
+        )
+    else:
+        apply_words = []
     # 获取标题中媒体信息
     title, metainfo = find_metainfo(title)
     # 判断是否处理文件
@@ -301,6 +538,8 @@ def _build_meta_info(
         isfile = False
     # 识别
     meta = MetaAnime(title, subtitle, isfile) if is_anime(title) else MetaVideo(title, subtitle, isfile)
+    # 保护 MetaAnime 与 MetaVideo 均不把小数集截断冒充为正片整数集
+    _sanitize_decimal_episodes(meta, title)
     # 记录原标题
     meta.title = org_title
     # 记录使用的识别词
@@ -313,6 +552,16 @@ def _build_meta_info(
             logger.warn("tmdbid 必须是数字")
     if metainfo.get('doubanid'):
         meta.doubanid = metainfo['doubanid']
+    if metainfo.get('bangumiid'):
+        try:
+            meta.bangumiid = int(metainfo['bangumiid'])
+        except (ValueError, TypeError):
+            logger.warn("bangumiid 必须是数字")
+    if metainfo.get('anilistid'):
+        try:
+            meta.anilistid = int(metainfo['anilistid'])
+        except (ValueError, TypeError):
+            logger.warn("anilistid 必须是数字")
     if metainfo.get('media_source'):
         meta.media_source = metainfo['media_source']
     if metainfo.get('media_id'):
@@ -377,10 +626,17 @@ def _rust_custom_parse_options(custom_words: Tuple[str, ...]) -> dict:
 def _rust_parse_options(custom_words: List[str] = None) -> dict:
     """
     收集 Rust Meta 解析所需的运行时配置，避免 Rust 层直接访问数据库和 settings。
+
+    空列表沿用全局规则；传入非空局部识别词时与全局规则合并，全局在前、局部在后。
     """
-    if custom_words is None:
-        return _rust_default_parse_options()
-    return _rust_custom_parse_options(tuple(custom_words or []))
+    default_options = _rust_default_parse_options()
+    if not custom_words:
+        return default_options
+    merged_words = WordsMatcher.merge_words_lists(
+        default_options.get("custom_words"),
+        custom_words,
+    )
+    return _rust_custom_parse_options(tuple(merged_words))
 
 
 def clear_rust_parse_options_cache() -> None:
@@ -441,6 +697,17 @@ def _meta_from_rust(parsed: dict) -> Optional[MetaBase]:
     }
     for key, value in fields.items():
         setattr(meta, key, value)
+    # 显式 [bangumi=...] / [anilist=...] 标签同步回填强类型 ID 字段，保证与 Python 路径一致
+    bangumiid = parsed.get("bangumiid")
+    if bangumiid is None and meta.media_source == "bangumi":
+        bangumiid = meta.media_id
+    if bangumiid is not None and str(bangumiid).isdigit():
+        meta.bangumiid = int(bangumiid)
+    anilistid = parsed.get("anilistid")
+    if anilistid is None and meta.media_source == "anilist":
+        anilistid = meta.media_id
+    if anilistid is not None and str(anilistid).isdigit():
+        meta.anilistid = int(anilistid)
     # Rust 扩展仍统一输出 @，只用其已识别成员重新定位原始分隔符。
     prepared_title = meta.org_string or meta.title
     if meta.resource_team and "&" in prepared_title:
@@ -487,6 +754,7 @@ def _meta_from_rust(parsed: dict) -> Optional[MetaBase]:
     if any(isinstance(ep, int) and 1900 <= ep <= 2099
            for ep in (meta.begin_episode, meta.end_episode)):
         return None
+    _reconcile_rust_edge_cases(meta, parsed)
     return meta
 
 
@@ -522,6 +790,44 @@ def _reconcile_rust_subtitle_season_episode(
     if probe.type == MediaType.TV and meta.type != MediaType.COLLECTION:
         meta.type = MediaType.TV
 
+def _rust_offset_diverges_from_python(
+    title: str,
+    subtitle: Optional[str],
+    subtitle_for_rust: Optional[str],
+    custom_words: Optional[List[str]],
+    rust_raw: Optional[dict],
+    rust_meta: Optional[MetaBase],
+) -> bool:
+    """
+    校验含集数偏移词时 Rust 预处理结果是否与安全 Python 偏移规则漂移。
+
+    旧版预编译 Rust 扩展在跨区间偏移（破坏年份/分辨率）、负集号（产出 E-11）、
+    副标题跨字段偏移及多集空格连写（S01E01 E10）上存在漂移；仅当检测到漂移时
+    才回退 Python，正常单集正向偏移保持直接复用 Rust 解析结果。
+    """
+    if not rust_raw or not rust_meta:
+        return False
+    effective_words = _rust_parse_options(custom_words).get("custom_words")
+    if not _has_episode_offset_word(effective_words):
+        return False
+    expected_title, expected_subtitle, _ = WordsMatcher().prepare_with_subtitle(
+        title, subtitle=subtitle, custom_words=custom_words
+    )
+    rust_org = (rust_raw.get("org_string") or "").strip()
+    if rust_org != expected_title.strip():
+        return True
+    if (expected_subtitle or "").strip() != (subtitle_for_rust or "").strip():
+        return True
+    # 偏移后出现多个独立 Exx（如 S01E02 E11）但 Rust 仅解析出单集时回退 Python
+    if (
+        rust_meta.begin_episode is not None
+        and rust_meta.end_episode is None
+        and len(re.findall(r"(?i)(?<![A-Za-z0-9])(?:S\d{1,2})?EP?\d{1,4}(?![A-Za-z0-9])", expected_title)) >= 2
+    ):
+        return True
+    return False
+
+
 def _requires_python_metainfo(
     title: str,
     custom_words: Optional[List[str]] = None,
@@ -555,31 +861,43 @@ def MetaInfo(title: str, subtitle: Optional[str] = None, custom_words: List[str]
     :param custom_words: 自定义识别词列表
     :return: MetaAnime、MetaVideo
     """
-    # 识别词同时作用于副标题，避免副标题中的描述性集数（如整季跨度）被合并为本次识别的集数范围
-    subtitle, subtitle_apply_words = _apply_words_to_subtitle(subtitle, custom_words)
     rust_meta = None
     rust_options = None
+    subtitle_for_rust = subtitle
+    subtitle_apply_words: List[str] = []
     if not _requires_python_metainfo(title, custom_words):
+        # 识别词同时作用于副标题，避免副标题中的描述性集数（如整季跨度）被合并为本次识别的集数范围
+        subtitle_for_rust, subtitle_apply_words = _apply_words_to_subtitle(subtitle, custom_words)
         rust_options = _rust_parse_options(custom_words)
-        rust_meta = _meta_from_rust(
-            rust_accel.parse_metainfo(title, subtitle, rust_options)
-        )
+        rust_raw = rust_accel.parse_metainfo(title, subtitle_for_rust, rust_options)
+        rust_meta = _meta_from_rust(rust_raw)
+        if _rust_offset_diverges_from_python(
+            title=title,
+            subtitle=subtitle,
+            subtitle_for_rust=subtitle_for_rust,
+            custom_words=custom_words,
+            rust_raw=rust_raw,
+            rust_meta=rust_meta,
+        ):
+            rust_meta = None
     if rust_meta:
-        if subtitle and needs_subtitle_season_episode_reconcile(subtitle):
+        if subtitle_for_rust and needs_subtitle_season_episode_reconcile(subtitle_for_rust):
             _reconcile_rust_subtitle_season_episode(
                 rust_meta,
                 title=title,
-                subtitle=subtitle,
+                subtitle=subtitle_for_rust,
                 rust_options=rust_options,
             )
         if subtitle_apply_words:
             rust_meta.apply_words = _merge_apply_words(rust_meta.apply_words, subtitle_apply_words)
         return rust_meta
     meta = _build_meta_info(title=title, subtitle=subtitle, custom_words=custom_words)
-    if subtitle_apply_words:
-        meta.apply_words = _merge_apply_words(meta.apply_words, subtitle_apply_words)
     if meta.apply_words:
-        original_meta = _build_meta_info(title=title, subtitle=subtitle)
+        original_meta = _build_meta_info(
+            title=title,
+            subtitle=subtitle,
+            apply_custom_words=False,
+        )
         meta.original_name = original_meta.name or meta.name
     else:
         meta.original_name = meta.name
@@ -597,11 +915,20 @@ def MetaInfoPath(path: Path, custom_words: List[str] = None) -> MetaBase:
     )
     rust_meta = None
     if not _requires_python_metainfo(path_context, custom_words):
-        rust_meta = _meta_from_rust(
-            rust_accel.parse_metainfo_path(str(path), _rust_parse_options(custom_words))
-        )
+        rust_options = _rust_parse_options(custom_words)
+        rust_raw = rust_accel.parse_metainfo_path(str(path), rust_options)
+        rust_meta = _meta_from_rust(rust_raw)
+        if _rust_offset_diverges_from_python(
+            title=path.name,
+            subtitle=None,
+            subtitle_for_rust=None,
+            custom_words=custom_words,
+            rust_raw=rust_raw,
+            rust_meta=rust_meta,
+        ):
+            rust_meta = None
     if rust_meta:
-        return rust_meta
+        return _reconcile_numeric_movie_file_path(path, rust_meta, custom_words=custom_words)
     # 文件元数据，不包含后缀
     file_meta = MetaInfo(title=path.name, custom_words=custom_words)
     if should_use_parent_title_for_file_stem(path.stem, path.parent.name, file_meta):
@@ -616,7 +943,7 @@ def MetaInfoPath(path: Path, custom_words: List[str] = None) -> MetaBase:
     if file_meta.type == MediaType.TV or root_meta.type != MediaType.TV:
         # 合并元数据
         file_meta.merge(root_meta)
-    return file_meta
+    return _reconcile_numeric_movie_file_path(path, file_meta, custom_words=custom_words)
 
 
 def is_anime(name: str) -> bool:

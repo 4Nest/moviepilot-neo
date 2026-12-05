@@ -47,6 +47,135 @@ SEASON_SUFFIX_RE = re.compile(r"SEASON$", re.IGNORECASE)
 # 独立的 #数字 是 Raws 类发布常见的集号写法，例如 [AI-Raws] 标题 #10 (BD ...)
 # 要求左侧为空白或开头，避免误伤 C# 之类的名称
 HASH_EPISODE_RE = re.compile(r'(?<!\S)#(\d{1,4})(?=[\s.\[(]|$)')
+# 小数集/总集篇标记（如 S01E13.5、EP13.5、- 08.5、[08.5]、第13.5集），避开 5.1/7.1/2.0 声道与 2.5D
+DECIMAL_EPISODE_RE = re.compile(
+    r"(?i)(?:"
+    r"(?<![A-Za-z0-9])(?P<season_prefix>S\d{1,2}\s*)?EP?0*(?P<ep_explicit>\d{1,4})\.(?P<dec_explicit>[1-9]\d?)"
+    r"(?=$|[\s._\-\]】)）])"
+    r"|"
+    r"(?:(?<=[\s])-\s*|(?<=[\[【]))0*(?P<ep_dash>\d{1,4})\.(?P<dec_dash>5)"
+    r"(?=$|[\s._\-\]】)）])"
+    r"|"
+    r"第\s*0*(?P<ep_cn>\d{1,4})\.(?P<dec_cn>[1-9]\d?)\s*[集话話期]"
+    r")"
+)
+# 电影三部曲/系列合集关键词与显式剧集标记，用于拦截 2001-2003 Trilogy 误截断为单部 2001 电影
+MOVIE_COLLECTION_WORD_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:Trilogy|Quadrilogy|Pentalogy|Hexalogy|Heptalogy|Octology|"
+    r"Anthology|Collection|Saga|Complete[\s._-]+(?:Collection|Boxset|Set)|"
+    r"\d+[\s._-]*Films?)(?![A-Za-z0-9])|三部曲|系列合集|电影合集|電影合集",
+    re.IGNORECASE,
+)
+EXPLICIT_TV_MARKER_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:S\d{1,3}(?:E\d{1,4})?|Season[\s._-]*\d{1,2}|EP?\d{1,4})(?![A-Za-z0-9])|"
+    r"第\s*[0-9一二三四五六七八九十百零]+\s*[季集话話]",
+    re.IGNORECASE,
+)
+# 连播加号/波浪号集号规整（如 E01+E02 -> E01-E02，EP01~EP12 -> E01-E12）
+PLUS_TILDE_EPISODE_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?P<season>S\d{1,2})?EP?(?P<ep1>\d{1,4})\s*[+~～]\s*EP?(?P<ep2>\d{1,4})(?![A-Za-z0-9])"
+)
+# 方括号集数范围（支持 4 位千集与合集后缀，如 [1001-1150]、[1-12合集+OVA]）
+BRACKET_EPISODE_PACK_RE = re.compile(
+    r"(?<!\d)[\[【]\s*(\d{1,4})\s*[-~～–—至]\s*(\d{1,4})\s*"
+    r"(?:(?:Fin|End)(?![A-Za-z0-9])|完[结結]|合集|全集)?"
+    r"(?:\s*\+\s*(?:OVA|OAD|SP|特典|番外|剧场版|劇場版))?\s*[\]】](?!\d)",
+    re.IGNORECASE,
+)
+# 常见分辨率数值，禁止紧跟在集号后时被误吃为结束集（如 Show - S01E01 - 2160p）
+RESOLUTION_EPISODE_NUMS = frozenset({480, 576, 720, 1080, 1440, 2160, 4320})
+# 独立非前导零 Season N（不含 Season - 59 等短横分隔及 10-bit）
+PLAIN_SEASON_NUMBER_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])Season[\s._]+([1-9]\d?)(?=$|[\s._\-\]】)）])(?![\s._-]*bits?(?![A-Za-z0-9]))"
+)
+# 首方括号后紧跟季集/年份/分辨率或结束时，说明首方括号本身大概率是片名而非字幕组
+_LEADING_META_AFTER_BRACKET_RE = re.compile(
+    r"^(?:$|S\d{1,2}(?:E\d{1,4})?|EP?\d{1,4}|(?:19|20)\d{2}|(?:480|576|720|1080|1440|2160|4320)[pi]|[248]K)(?=$|[\s._\-\[(])",
+    re.IGNORECASE,
+)
+
+
+def extract_decimal_episode_ints(title: Optional[str]) -> set[int]:
+    """
+    提取标题中所有小数集/总集篇标记的整数部分集合。
+
+    :param title: 原始标题或文件名
+    :return: 小数集对应的整数集号集合
+    """
+    if not title:
+        return set()
+    values: set[int] = set()
+    for match in DECIMAL_EPISODE_RE.finditer(title):
+        ep_text = match.group("ep_explicit") or match.group("ep_dash") or match.group("ep_cn")
+        if ep_text and ep_text.isdigit():
+            values.add(int(ep_text))
+    return values
+
+
+def has_integer_episode_outside_decimal(title: Optional[str], episode: int) -> bool:
+    """
+    剥离小数集标记后，判断标题是否仍存在对应的正片整数集号。
+
+    :param title: 原始标题或文件名
+    :param episode: 待校验的整数集号
+    :return: 除小数集外是否仍含对应正片整数集号
+    """
+    if not title:
+        return False
+    stripped = DECIMAL_EPISODE_RE.sub(" ", title)
+    explicit_pattern = re.compile(
+        rf"(?i)(?:(?<![A-Za-z0-9])(?:S\d{{1,2}}\s*)?EP?|(?<=[\s])-\s*|(?<=[\[【])|第\s*)0*{episode}(?=$|[\s._\-\]】)）集话話期vV])"
+    )
+    return bool(explicit_pattern.search(stripped))
+
+
+def is_movie_year_range_collection(title: Optional[str]) -> bool:
+    """
+    判断标题是否为带跨年份区间与三部曲/合集关键词的电影合集，避免截断成首部单电影。
+
+    :param title: 原始标题或文件名
+    :return: 是否为电影合集
+    """
+    if not title or EXPLICIT_TV_MARKER_RE.search(title):
+        return False
+    if not MOVIE_COLLECTION_WORD_RE.search(title):
+        return False
+    for match in YEAR_RANGE_RE.finditer(title):
+        start_year, end_year = int(match.group(2)), int(match.group(3))
+        if 1900 <= start_year < end_year <= 2099:
+            return True
+    return False
+
+
+def extract_bracket_episode_pack(title: Optional[str]) -> Optional[tuple[int, int]]:
+    """
+    提取方括号内的非年份集数范围（支持千集长番与合集+OVA 写法）。
+
+    :param title: 原始标题或文件名
+    :return: 合法时返回 (begin_episode, end_episode)，否则返回 None
+    """
+    if not title:
+        return None
+    for match in BRACKET_EPISODE_PACK_RE.finditer(title):
+        begin_ep, end_ep = int(match.group(1)), int(match.group(2))
+        if 1 <= begin_ep < end_ep < 10000 and not (begin_ep >= 1900 and end_ep <= 2155):
+            return begin_ep, end_ep
+    return None
+
+
+def is_resolution_token_in_title(title: Optional[str], value: Optional[int]) -> bool:
+    """
+    判断数值是否来源于标题中的分辨率标记（如 2160p/1080p）而非真实集号。
+
+    :param title: 原始标题或文件名
+    :param value: 待检查的集号数值
+    :return: 若标题中该数值以分辨率后缀出现且无显式 Exxxx 标记则返回 True
+    """
+    if not title or value not in RESOLUTION_EPISODE_NUMS:
+        return False
+    if re.search(rf"(?i)(?<![A-Za-z0-9])EP?0*{value}(?![0-9pPiI])", title):
+        return False
+    return bool(re.search(rf"(?i)(?<![A-Za-z0-9]){value}[pi](?![A-Za-z0-9])", title))
 
 
 def _has_diy_description(description: str) -> bool:
@@ -112,7 +241,8 @@ class MetaVideo(MetaBase):
                         r"|连载|日剧|美剧|电视剧|动画片|动漫|欧美|西德|日韩|超高清|高清|无水印|下载|蓝光|翡翠台|梦幻天堂·龙网|★?\d*月?新番" \
                         r"|最终季|合集|[多中国英葡法俄日韩德意西印泰台港粤双文语简繁体特效内封官译外挂]+字幕|版本|出品|台版|港版|\w+字幕组|\w+字幕社" \
                         r"|未删减版|UNCUT$|UNRATE$|WITH EXTRAS$|RERIP$|SUBBED$|PROPER$|REPACK$|SEASON$|EPISODE$|Complete$|Extended$|Extended Version$" \
-                        r"|S\d{2}\s*-\s*S\d{2}|S\d{2}|\s+S\d{1,2}|EP?\d{2,4}\s*-\s*EP?\d{2,4}|EP?\d{2,4}|\s+EP?\d{1,4}" \
+                        r"|EP?(?:19|20)\d{6}" \
+                        r"|S\d{2}\s*-\s*S\d{2}|S\d{2}|\s+S\d{1,2}|EP?\d{1,4}\s*[-~～+]\s*EP?\d{1,4}|EP?\d{2,4}|\s+EP?\d{1,4}" \
                         r"|CD[\s.]*[1-9]|DVD[\s.]*[1-9]|DISK[\s.]*[1-9]|DISC[\s.]*[1-9]" \
                         r"|[248]K|\d{3,4}[PIX]+" \
                         r"|CD[\s.]*[1-9]|DVD[\s.]*[1-9]|DISK[\s.]*[1-9]|DISC[\s.]*[1-9]|\s+GB"
@@ -155,11 +285,17 @@ class MetaVideo(MetaBase):
         self._effect = []
         self._index = 0
         self._bare_digit_episode = False
+        self._original_title_text = original_title
         # 判断是否纯数字命名
         if isfile \
                 and title.isdigit() \
                 and len(title) < 5:
+            # 4 位年份区间纯数字文件（如 1917.mkv / 2012.mkv）优先视为片名而非第 N 集
+            if len(title) == 4 and 1900 <= int(title) <= 2099:
+                self.en_name = title
+                return
             self.begin_episode = int(title)
+            self.total_episode = 1
             self.type = MediaType.TV
             return
         # 全名为Season xx 及 Sxx 直接返回
@@ -171,18 +307,50 @@ class MetaVideo(MetaBase):
                 self.begin_season = int(season)
                 self.total_season = 1
             return
-        # 去掉名称中第1个[]的内容
+        # 去掉名称中第1个[]的内容；若括号后无片名且括号内容非发布组/技术标签则展开保留（如 [Oshi no Ko] S01E01）
+        _stripped_first_bracket = None
         _first_bracket = FIRST_BRACKET_RE.match(title)
         if _first_bracket:
             _bracket_content = _first_bracket.group(1)
+            _after_bracket = title[_first_bracket.end():]
             # 如果第一个括号内为点分隔的英文发布名格式（含年份+资源类型），保留内容去掉括号
             if BRACKET_DOT_TITLE_RE.search(_bracket_content) \
                     and BRACKET_RESOURCE_RE.search(_bracket_content):
-                title = _bracket_content + title[_first_bracket.end():]
+                title = _bracket_content + _after_bracket
+            elif (
+                _bracket_content.strip()
+                and _LEADING_META_AFTER_BRACKET_RE.match(_after_bracket.strip())
+                and not _bracket_content.strip().isdigit()
+                and not BRACKET_RESOURCE_RE.fullmatch(_bracket_content.strip())
+                and not ReleaseGroupsMatcher().match(_bracket_content.strip())
+            ):
+                title = f"{_bracket_content.strip()} {_after_bracket.strip()}".strip()
             else:
-                title = title[_first_bracket.end():]
-        # 把xxxx-xxxx年份换成前一个年份，常出现在季集上
-        title = YEAR_RANGE_RE.sub(r'\1\2', title)
+                _stripped_first_bracket = _bracket_content.strip()
+                title = _after_bracket
+        # 电影三部曲/系列合集 + 年份区间（如 2001-2003 Trilogy）不可截断为单部首年电影
+        _is_movie_collection = is_movie_year_range_collection(title)
+        if _is_movie_collection:
+            title = YEAR_RANGE_RE.sub(r'\1', title)
+        else:
+            # 把xxxx-xxxx年份换成前一个年份，常出现在季集上
+            title = YEAR_RANGE_RE.sub(r'\1\2', title)
+        # 规整 E01+E02 / EP01~EP12 怪异连播写法，避免丢首集或污染片名
+        title = PLUS_TILDE_EPISODE_RE.sub(
+            lambda m: f"{m.group('season') or ''}E{m.group('ep1')}-E{m.group('ep2')}",
+            title,
+        )
+        # 提取并剥离方括号集数范围（支持千集 [1001-1150] 与 [1-12合集+OVA]），防止数字污染片名
+        _bracket_episode_pack = extract_bracket_episode_pack(title)
+        if _bracket_episode_pack is not None:
+            title = BRACKET_EPISODE_PACK_RE.sub(" ", title)
+        # 识别小数集/总集篇（如 S01E13.5、- 08.5、EP13.5），保留季前缀并剥离小数集避免截断冒充正片
+        _decimal_episode_ints = extract_decimal_episode_ints(original_title)
+        if _decimal_episode_ints:
+            title = DECIMAL_EPISODE_RE.sub(
+                lambda m: f" {m.group('season_prefix').strip()} " if m.group("season_prefix") else " ",
+                title,
+            )
         # 把大小去掉
         title = FILE_SIZE_RE.sub("", title)
         # 把年月日去掉
@@ -218,10 +386,10 @@ class MetaVideo(MetaBase):
                 self.__init_resource_pix(token)
             # 季
             if self._continue_flag:
-                self.__init_season(token)
+                self.__init_season(token, tokens)
             # 集
             if self._continue_flag:
-                self.__init_episode(token)
+                self.__init_episode(token, tokens)
             # 资源类型
             if self._continue_flag:
                 self.__init_resource_type(token)
@@ -243,6 +411,11 @@ class MetaVideo(MetaBase):
             # 取下一个，直到没有为卡
             token = tokens.get_next()
             self._continue_flag = True
+        # 回收单 token 纯数字或罗马数字片名（如 1917、300、9、X）
+        if not self.cn_name and not self.en_name and self._unknown_name_str:
+            if self._unknown_name_str != self.year:
+                self.en_name = self._unknown_name_str
+            self._unknown_name_str = ""
         # 合成质量
         if self._effect:
             self._effect.reverse()
@@ -254,13 +427,55 @@ class MetaVideo(MetaBase):
             if (self.subtitle and _has_diy_description(self.subtitle)) \
                     or DIY_TITLE_RE.search(original_title):
                 self.resource_type = f"{self.resource_type} DIY"
+        # 应用方括号集数包范围（如 [1001-1150]、[1-12合集+OVA]）
+        if _bracket_episode_pack is not None and self.begin_episode is None:
+            self.begin_episode, self.end_episode = _bracket_episode_pack
+            self.total_episode = (self.end_episode - self.begin_episode) + 1
+            self.type = MediaType.TV
+        # 若命中小数集/总集篇标记，保持剧集类型但严禁截断冒充正片整数集
+        if _decimal_episode_ints:
+            if self.type == MediaType.UNKNOWN:
+                self.type = MediaType.TV
+            if (
+                self.begin_episode in _decimal_episode_ints
+                and self.end_episode is None
+                and not has_integer_episode_outside_decimal(original_title, self.begin_episode)
+            ):
+                self.begin_episode = None
+                self.end_episode = None
+                self.total_episode = 0
+        # 电影合集保持 COLLECTION 类型并清空单部年份
+        if _is_movie_collection and self.type != MediaType.TV:
+            self.type = MediaType.COLLECTION
+            self.year = None
         # 解析副标题，只要季和集
         self.init_subtitle(self.org_string)
         if self.subtitle:
             self.init_description(self.subtitle)
+        # 再次保护小数集不被 init_subtitle 二次补回为正片整数集
+        if (
+            _decimal_episode_ints
+            and self.begin_episode in _decimal_episode_ints
+            and self.end_episode is None
+            and not has_integer_episode_outside_decimal(original_title, self.begin_episode)
+        ):
+            self.begin_episode = None
+            self.end_episode = None
+            self.total_episode = 0
         # 去掉名字中不需要的干扰字符，过短的纯数字不要
         self.cn_name = self.__fix_name(self.cn_name)
         self.en_name = StringUtils.str_title(self.__fix_name(self.en_name))
+        # 首方括号剥离后片名为空时，若首括号不是发布组或技术标签则回填为片名（如 [Oshi no Ko] S01E01）
+        if not self.name and _stripped_first_bracket:
+            if (
+                not _stripped_first_bracket.isdigit()
+                and not BRACKET_RESOURCE_RE.fullmatch(_stripped_first_bracket)
+                and not ReleaseGroupsMatcher().match(_stripped_first_bracket)
+            ):
+                if StringUtils.is_chinese(_stripped_first_bracket):
+                    self.cn_name = self.__fix_name(_stripped_first_bracket)
+                else:
+                    self.en_name = StringUtils.str_title(self.__fix_name(_stripped_first_bracket))
         # 处理part
         if self.part and self.part.upper() == "PART":
             self.part = None
@@ -318,6 +533,7 @@ class MetaVideo(MetaBase):
         name = self._name_nostring_pattern.sub('', name).strip()
         name = SPACE_RE.sub(' ', name)
         if name.isdecimal() \
+                and self.isfile \
                 and int(name) < 1800 \
                 and not self.year \
                 and self.begin_season is None \
@@ -426,8 +642,8 @@ class MetaVideo(MetaBase):
             is_roman_digit = self._roman_numerals_pattern.search(token)
             # 阿拉伯数字或者罗马数字
             if token.isdigit() or is_roman_digit:
-                # 第季集后面的不要
-                if self._last_token_type == 'name_se_words':
+                # 第季集 / Season / Episode 后面的数字交给季集识别，避免吞并无前导零季号
+                if self._last_token_type in ("name_se_words", "SEASON", "EPISODE"):
                     return
                 if self.name:
                     # 名字后面以 0 开头的通常是集数，但片名结尾的单个 0 是续作编号
@@ -576,7 +792,7 @@ class MetaVideo(MetaBase):
                 if not self.resource_pix:
                     self.resource_pix = re_res.group(1).lower()
 
-    def __init_season(self, token: str):
+    def __init_season(self, token: str, tokens: Optional[Tokens] = None):
         """
         识别季
         """
@@ -611,18 +827,20 @@ class MetaVideo(MetaBase):
                             self.total_season = 1
         elif token.isdigit():
             try:
-                int(token)
+                season_val = int(token)
             except ValueError:
                 return
             if self._last_token_type == "SEASON" \
                     and self.begin_season is None \
                     and len(token) < 3:
-                self.begin_season = int(token)
-                self.total_season = 1
-                self._last_token_type = "season"
-                self._stop_name_flag = True
-                self._continue_flag = False
-                self.type = MediaType.TV
+                next_token = tokens.cur() if tokens else None
+                if not (next_token and next_token.lower() in ("bit", "bits")):
+                    self.begin_season = season_val
+                    self.total_season = 1
+                    self._last_token_type = "season"
+                    self._stop_name_flag = True
+                    self._continue_flag = False
+                    self.type = MediaType.TV
         elif token.upper() == "SEASON" and self.begin_season is None:
             self._last_token_type = "SEASON"
         elif self.type == MediaType.TV and self.begin_season is None:
@@ -657,7 +875,7 @@ class MetaVideo(MetaBase):
                     self.end_episode = None
                     self.total_episode = 1
 
-    def __init_episode(self, token: str):
+    def __init_episode(self, token: str, tokens: Optional[Tokens] = None):
         """
         识别集
         """
@@ -670,15 +888,24 @@ class MetaVideo(MetaBase):
             self._apply_explicit_episodes(token, re_res)
         elif token.isdigit():
             try:
-                int(token)
+                ep_val = int(token)
             except ValueError:
+                return
+            next_token = tokens.cur() if tokens else None
+            if (
+                ep_val in RESOLUTION_EPISODE_NUMS
+                and (
+                    (next_token and next_token.lower() in ("p", "i"))
+                    or is_resolution_token_in_title(self._original_title_text, ep_val)
+                )
+            ):
                 return
             if self.begin_episode is not None \
                     and self.end_episode is None \
                     and len(token) < 5 \
-                    and int(token) > self.begin_episode \
+                    and ep_val > self.begin_episode \
                     and self._last_token_type == "episode":
-                self.end_episode = int(token)
+                self.end_episode = ep_val
                 self.total_episode = (self.end_episode - self.begin_episode) + 1
                 if self.isfile and self.total_episode > 2:
                     self.end_episode = None
@@ -690,7 +917,7 @@ class MetaVideo(MetaBase):
                     and self._last_token_type != "year" \
                     and self._last_token_type != "videoencode" \
                     and token != self._unknown_name_str:
-                self.begin_episode = int(token)
+                self.begin_episode = ep_val
                 self.total_episode = 1
                 self._bare_digit_episode = True
                 self._last_token_type = "episode"
@@ -700,7 +927,7 @@ class MetaVideo(MetaBase):
             elif self._last_token_type == "EPISODE" \
                     and self.begin_episode is None \
                     and len(token) < 5:
-                self.begin_episode = int(token)
+                self.begin_episode = ep_val
                 self.total_episode = 1
                 self._bare_digit_episode = False
                 self._last_token_type = "episode"
@@ -736,10 +963,10 @@ class MetaVideo(MetaBase):
             self._source = "WEB-DL"
             self._continue_flag = False
             return
-            # UHD REMUX组合
+        # BluRay / UHD BluRay REMUX 组合
         if token.upper() == "REMUX" \
-                and self._source == "BluRay":
-            self._source = "BluRay REMUX"
+                and self._source in ("BluRay", "UHD BluRay"):
+            self._source = f"{self._source} REMUX"
             self._continue_flag = False
             return
         elif token.upper() == "BLURAY" \

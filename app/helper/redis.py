@@ -1,6 +1,7 @@
 import asyncio
 import json
 import pickle
+import re
 import threading
 import time
 import weakref
@@ -12,6 +13,7 @@ from app.core.config import settings
 from app.log import logger
 from app.utils.mixins import ConfigReloadMixin
 from app.utils.singleton import Singleton
+from app.utils.url import mask_url_credentials
 
 if TYPE_CHECKING:
     from redis.asyncio import Redis
@@ -55,6 +57,31 @@ _health_check_interval = 60
 _async_get_failure_base_seconds = 1.0
 _async_get_failure_max_seconds = 30.0
 _async_get_failure_state_limit = 1024
+_INLINE_CREDENTIAL_PATTERN = re.compile(
+    r"(?i)(\b(?:api_?key|access_?token|auth_?token|token|passkey|rsskey|cookie|password|passwd|pwd|secret|sign|signature)\s*=\s*)([^\s&,;#\"']+)"
+)
+
+
+def _mask_cache_key(key: Union[str, bytes], *, encoded: bool = False) -> str:
+    """
+    生成仅供日志输出的脱敏缓存键文本，遮盖键中 URL 凭据与敏感参数。
+
+    缓存读写仍使用原始键，仅在日志输出前对 api_key、token、passkey、cookie、password 等
+    凭据进行脱敏，保留主机、路径与非敏感结构以便排障。
+
+    :param key: 原始缓存键或 Redis 编码键，允许字节串
+    :param encoded: 为 True 时先对键内容做 URL 解码再脱敏
+    :return: 脱敏后的键文本
+    """
+    text = key.decode("utf-8", errors="replace") if isinstance(key, bytes) else str(key)
+    if encoded:
+        if ":key:" in text:
+            prefix, raw_tail = text.split(":key:", 1)
+            text = f"{prefix}:key:{unquote(raw_tail)}"
+        else:
+            text = unquote(text)
+    masked = mask_url_credentials(text)
+    return _INLINE_CREDENTIAL_PATTERN.sub(r"\1<REDACTED>", masked)
 
 
 def serialize(value: Any) -> bytes:
@@ -159,7 +186,9 @@ class RedisHelper(ConfigReloadMixin, metaclass=Singleton):
                 # 测试连接，确保Redis可用
                 client.ping()
                 self.client = client
-                logger.info(f"Successfully connected to Redis：{self.redis_url}")
+                logger.info(
+                    f"Successfully connected to Redis：{mask_url_credentials(self.redis_url)}"
+                )
                 self.set_memory_limit()
         except Exception as e:
             if client:
@@ -218,7 +247,9 @@ class RedisHelper(ConfigReloadMixin, metaclass=Singleton):
             parts = redis_key.split(":key:")
             return unquote(parts[-1])
         except Exception as e:
-            logger.warn(f"Failed to parse redis key: {redis_key}, error: {e}")
+            logger.warn(
+                f"Failed to parse redis key: {_mask_cache_key(redis_key, encoded=True)}, error: {e}"
+            )
             return redis_key
 
     def set(self, key: str, value: Any, ttl: Optional[int] = None,
@@ -240,7 +271,9 @@ class RedisHelper(ConfigReloadMixin, metaclass=Singleton):
             kwargs.pop("maxsize", None)
             self.client.set(redis_key, serialized_value, ex=ttl, **kwargs)
         except Exception as e:
-            logger.error(f"Failed to set key: {key} in region: {region}, error: {e}")
+            logger.error(
+                f"Failed to set key: {_mask_cache_key(key)} in region: {region}, error: {e}"
+            )
 
     def exists(self, key: str, region: Optional[str] = "DEFAULT") -> bool:
         """
@@ -255,7 +288,9 @@ class RedisHelper(ConfigReloadMixin, metaclass=Singleton):
             redis_key = self.__make_redis_key(region, key)
             return self.client.exists(redis_key) == 1
         except Exception as e:
-            logger.error(f"Failed to exists key: {key} region: {region}, error: {e}")
+            logger.error(
+                f"Failed to exists key: {_mask_cache_key(key)} region: {region}, error: {e}"
+            )
             return False
 
     def get(self, key: str, region: Optional[str] = "DEFAULT") -> Optional[Any]:
@@ -274,7 +309,9 @@ class RedisHelper(ConfigReloadMixin, metaclass=Singleton):
                 return deserialize(value)
             return None
         except Exception as e:
-            logger.error(f"Failed to get key: {key} in region: {region}, error: {e}")
+            logger.error(
+                f"Failed to get key: {_mask_cache_key(key)} in region: {region}, error: {e}"
+            )
             return None
 
     def pop(self, key: str, region: Optional[str] = "DEFAULT") -> Optional[Any]:
@@ -286,7 +323,7 @@ class RedisHelper(ConfigReloadMixin, metaclass=Singleton):
             return deserialize(value) if value is not None else None
         except Exception as e:
             logger.error(
-                f"Failed to pop key: {key} in region: {region}, error: {e}"
+                f"Failed to pop key: {_mask_cache_key(key)} in region: {region}, error: {e}"
             )
             return None
 
@@ -302,7 +339,9 @@ class RedisHelper(ConfigReloadMixin, metaclass=Singleton):
             redis_key = self.__make_redis_key(region, key)
             self.client.delete(redis_key)
         except Exception as e:
-            logger.error(f"Failed to delete key: {key} in region: {region}, error: {e}")
+            logger.error(
+                f"Failed to delete key: {_mask_cache_key(key)} in region: {region}, error: {e}"
+            )
 
     def clear(self, region: Optional[str] = None) -> None:
         """
@@ -458,7 +497,7 @@ class AsyncRedisHelper(ConfigReloadMixin, metaclass=Singleton):
         except Exception as e:
             self._record_async_get_failure(identity)
             logger.error(
-                f"Failed to get key (async): {key} in region: {region}, error: {e}"
+                f"Failed to get key (async): {_mask_cache_key(key)} in region: {region}, error: {e}"
             )
             return None
         finally:
@@ -535,7 +574,9 @@ class AsyncRedisHelper(ConfigReloadMixin, metaclass=Singleton):
                 # 测试连接，确保Redis可用
                 await client.ping()
                 self.client = client
-                logger.info(f"Successfully connected to Redis (async)：{self.redis_url}")
+                logger.info(
+                    f"Successfully connected to Redis (async)：{mask_url_credentials(self.redis_url)}"
+                )
                 await self.set_memory_limit()
         except Exception as e:
             if client:
@@ -606,7 +647,9 @@ class AsyncRedisHelper(ConfigReloadMixin, metaclass=Singleton):
             parts = redis_key.split(":key:")
             return unquote(parts[-1])
         except Exception as e:
-            logger.warn(f"Failed to parse redis key: {redis_key}, error: {e}")
+            logger.warn(
+                f"Failed to parse redis key: {_mask_cache_key(redis_key, encoded=True)}, error: {e}"
+            )
             return redis_key
 
     async def set(self, key: str, value: Any, ttl: Optional[int] = None,
@@ -629,7 +672,9 @@ class AsyncRedisHelper(ConfigReloadMixin, metaclass=Singleton):
             await self.client.set(redis_key, serialized_value, ex=ttl, **kwargs)
             self._clear_async_get_failure((self.__get_region(region), key))
         except Exception as e:
-            logger.error(f"Failed to set key (async): {key} in region: {region}, error: {e}")
+            logger.error(
+                f"Failed to set key (async): {_mask_cache_key(key)} in region: {region}, error: {e}"
+            )
 
     async def exists(self, key: str, region: Optional[str] = "DEFAULT") -> bool:
         """
@@ -646,7 +691,9 @@ class AsyncRedisHelper(ConfigReloadMixin, metaclass=Singleton):
             self._clear_async_get_failure((self.__get_region(region), key))
             return result == 1
         except Exception as e:
-            logger.error(f"Failed to exists key (async): {key} region: {region}, error: {e}")
+            logger.error(
+                f"Failed to exists key (async): {_mask_cache_key(key)} region: {region}, error: {e}"
+            )
             return False
 
     async def get(self, key: str, region: Optional[str] = "DEFAULT") -> Optional[Any]:
@@ -675,7 +722,9 @@ class AsyncRedisHelper(ConfigReloadMixin, metaclass=Singleton):
             await self.client.delete(redis_key)
             self._clear_async_get_failure((self.__get_region(region), key))
         except Exception as e:
-            logger.error(f"Failed to delete key (async): {key} in region: {region}, error: {e}")
+            logger.error(
+                f"Failed to delete key (async): {_mask_cache_key(key)} in region: {region}, error: {e}"
+            )
 
     async def clear(self, region: Optional[str] = None) -> None:
         """

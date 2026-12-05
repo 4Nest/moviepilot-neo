@@ -201,10 +201,12 @@ def test_independent_version_growth_survives_download_and_rebuild(
     assert long_progress['note'] == [*range(1, 13), 25]
     assert long_progress['lack_episode'] == 13
     assert long_progress['completed'] is False
-    assert parent.version_progress['short']['total_episode'] == 12
     assert parent.version_progress['short']['lack_episode'] == 1
+    assert 'total_episode' not in parent.version_progress['short']
+    assert build_subscribe_version_view(parent, parent.version_rules[0]).total_episode == 12
     assert build_subscribe_version_view(parent, rule).total_episode == 26
     response = schemas.Subscribe.model_validate(parent)
+    assert compute_subscribe_version_total_episode(response, response.version_rules[0]) == 12
     assert compute_subscribe_version_total_episode(response, response.version_rules[1]) == 26
 
 

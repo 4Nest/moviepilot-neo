@@ -1,12 +1,12 @@
 import re
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
-from typing import List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from app import schemas
 from app.core.context import MediaInfo
 from app.db.systemconfig_oper import SystemConfigOper
 from app.log import logger
-from app.schemas.types import StorageSchema, SystemConfigKey
+from app.schemas.types import MediaType, StorageSchema, SystemConfigKey
 from app.utils.system import SystemUtils
 
 JINJA2_VAR_PATTERN = re.compile(r"\{\{.*?}}", re.DOTALL)
@@ -60,6 +60,115 @@ def build_media_library_path(
     return library_dir
 
 
+def build_download_classification_path(
+    root_path: Path,
+    dir_info: schemas.TransferDirectoryConf,
+    media_info: Optional[MediaInfo],
+) -> Path:
+    """
+    按下载目录配置拼装媒体类型与媒体类别子目录。
+
+    与媒体库路径构造保持单一事实源，仅在目录本身未锁定类型/类别且对应开关开启时追加子目录。
+
+    :param root_path: 下载根目录路径
+    :param dir_info: 下载目录配置
+    :param media_info: 待下载媒体信息
+    :return: 拼装后的媒体下载目录路径
+    """
+    download_dir = root_path
+    if not dir_info or not media_info:
+        return download_dir
+    if not dir_info.media_type and dir_info.download_type_folder and media_info.type:
+        download_dir = download_dir / media_info.type.value
+    if (
+        not dir_info.media_category
+        and dir_info.download_category_folder
+        and media_info.category
+    ):
+        download_dir = download_dir / media_info.category
+    return download_dir
+
+
+def collect_shared_download_roots(
+    file_path: Path,
+    download_dirs: Sequence[schemas.TransferDirectoryConf],
+    category_loader: Optional[Callable[[], Optional[Dict[str, Sequence[str]]]]] = None,
+) -> Set[str]:
+    """
+    按统一下载目录分类口径推算给定文件路径命中的全部共享下载根目录边界。
+
+    父目录兜底回查下载历史时不得越过这些共享边界（下载根目录、自动类型目录、自动类别目录），
+    防止单文件或无子目录种子记录污染同级其它文件。
+
+    :param file_path: 待检查的文件路径
+    :param download_dirs: 已配置的下载目录列表
+    :param category_loader: 可选的媒体分类惰性加载回调，避免 helper 层逆向依赖 chain 层
+    :return: 命中该文件的共享下载根目录 POSIX 路径集合
+    """
+    shared_roots: Set[str] = set()
+    media_type_dirs = {mtype.value for mtype in MediaType}
+    media_categories: Optional[Dict[str, Sequence[str]]] = None
+
+    for dir_info in download_dirs or ():
+        if not dir_info or not dir_info.download_path:
+            continue
+
+        download_root = Path(dir_info.download_path)
+        if not file_path.is_relative_to(download_root):
+            continue
+
+        shared_roots.add(download_root.as_posix())
+        relative_parts = file_path.relative_to(download_root).parts
+        current_root = download_root
+        part_index = 0
+        media_type = dir_info.media_type
+
+        if (
+            not dir_info.media_type
+            and dir_info.download_type_folder
+            and len(relative_parts) > part_index
+            and relative_parts[part_index] in media_type_dirs
+        ):
+            current_root = current_root / relative_parts[part_index]
+            shared_roots.add(current_root.as_posix())
+            media_type = relative_parts[part_index]
+            part_index += 1
+
+        if (
+            not dir_info.media_category
+            and dir_info.download_category_folder
+            and len(relative_parts) > part_index
+        ):
+            category_root = current_root / relative_parts[part_index]
+            shared_roots.add(category_root.as_posix())
+            if media_categories is None:
+                media_categories = (category_loader() if category_loader else None) or {}
+            if media_type:
+                category_names = media_categories.get(media_type, [])
+            else:
+                category_names = {
+                    category
+                    for categories in media_categories.values()
+                    for category in categories
+                }
+            category_paths = sorted(
+                (Path(category).parts for category in category_names if category),
+                key=len,
+            )
+            for category_parts in category_paths:
+                relative_category_parts = tuple(
+                    relative_parts[part_index:part_index + len(category_parts)]
+                )
+                if relative_category_parts != category_parts:
+                    continue
+                category_root = current_root
+                for category_part in category_parts:
+                    category_root = category_root / category_part
+                    shared_roots.add(category_root.as_posix())
+
+    return shared_roots
+
+
 class DirectoryHelper:
     """
     下载目录/媒体库目录帮助类
@@ -103,6 +212,44 @@ class DirectoryHelper:
         获取所有本地的可下载目录
         """
         return [d for d in self.get_download_dirs() if d.storage == "local"]
+
+    @staticmethod
+    def build_download_path(
+        root_path: Path,
+        dir_info: schemas.TransferDirectoryConf,
+        media_info: Optional[MediaInfo],
+    ) -> Path:
+        """
+        按下载目录配置拼接媒体类型与类别子目录。
+
+        :param root_path: 下载根目录路径
+        :param dir_info: 下载目录配置
+        :param media_info: 媒体信息
+        :return: 拼接后的媒体下载目录路径
+        """
+        return build_download_classification_path(
+            root_path=root_path,
+            dir_info=dir_info,
+            media_info=media_info,
+        )
+
+    def get_shared_download_roots(
+        self,
+        file_path: Path,
+        category_loader: Optional[Callable[[], Optional[Dict[str, Sequence[str]]]]] = None,
+    ) -> Set[str]:
+        """
+        基于当前已配置的下载目录推算文件命中的共享下载根目录边界集合。
+
+        :param file_path: 待检查文件路径
+        :param category_loader: 可选的媒体分类惰性加载回调
+        :return: 共享下载根目录 POSIX 路径集合
+        """
+        return collect_shared_download_roots(
+            file_path=file_path,
+            download_dirs=self.get_download_dirs(),
+            category_loader=category_loader,
+        )
 
     def get_download_dir_by_save_path(
             self,
@@ -358,7 +505,7 @@ def _normalize_download_root(dir_info: schemas.TransferDirectoryConf) -> Optiona
         path_style, root_path = _normalize_download_path(dir_info.download_path, storage)
         return storage, path_style, root_path
     except ValueError as err:
-        logger.warn(f"跳过无效下载目录配置：{str(err)}")
+        logger.warning(f"跳过无效下载目录配置：{str(err)}")
         return None
 
 
@@ -370,8 +517,12 @@ def validate_download_save_path(save_path: str) -> str:
     :return: 可直接传给下载接口的规范化保存目录
     """
     value = str(save_path or "").strip()
+    if not value:
+        raise ValueError("保存路径不能为空")
     has_storage_prefix = any(value.startswith(f"{item.value}:") for item in StorageSchema)
     storage, raw_path = _split_file_uri(value)
+    if not str(raw_path or "").strip():
+        raise ValueError("保存路径不能为空")
     target_style, target_path = _normalize_download_path(raw_path, storage)
 
     download_roots = []

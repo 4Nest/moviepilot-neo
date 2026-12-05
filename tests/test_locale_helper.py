@@ -185,7 +185,6 @@ def test_locale_helper_translates_common_backend_response_messages():
         "无法打开网站！": "Unable to open the site!",
         "错误：403 Forbidden": "Error: 403 Forbidden",
         "站点【https://example.com】不存在": "Site [https://example.com] does not exist",
-        "下载字幕文件失败，状态码：404 Not Found": "Failed to download subtitle file, status code: 404 Not Found",
         "未获取到第 2 季的总集数": "Unable to get the total episode count for season 2",
         "电影.mkv 已在整理队列中": "电影.mkv is already in the organization queue",
         "未识别到媒体信息，类型：电视剧，id：123": "Unable to recognize media information, type: 电视剧, id: 123",
@@ -203,12 +202,6 @@ def test_locale_helper_translates_common_backend_response_messages():
         "搜索完成，共 3 个资源": "Search completed, 3 resources",
         "正在搜索关键字，已完成 1 / 6 个请求 ...": (
             "Searching 关键字, completed 1/6 requests ..."
-        ),
-        "正在搜索字幕关键字，已完成 1 / 6 个请求 ...": (
-            "Searching subtitles 关键字, completed 1/6 requests ..."
-        ),
-        "未开启任何支持字幕搜索的有效站点，无法搜索字幕": (
-            "No valid subtitle-search site is enabled, unable to search subtitles"
         ),
         "用户名或密码错误": "Incorrect username or password",
         "工具 'query_schedulers' 未找到": "Tool 'query_schedulers' was not found",

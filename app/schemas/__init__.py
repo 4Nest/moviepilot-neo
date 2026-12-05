@@ -5,6 +5,7 @@ from .event import *
 from .exception import *
 from .file import *
 from .history import *
+from .log import *
 from .mediaserver import *
 from .message import *
 from .monitoring import *

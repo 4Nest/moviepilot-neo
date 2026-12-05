@@ -74,9 +74,9 @@ def test_new_subscribe_search_keeps_state_when_recently_created(monkeypatch) -> 
     assert _SubscribeOper.updates == []
 
 
-def test_new_subscribe_search_marks_state_after_attempt(monkeypatch) -> None:
+def test_new_subscribe_search_keeps_state_when_recognize_fails(monkeypatch) -> None:
     """
-    新增订阅越过保护期并实际尝试搜索后，应从 N 状态收敛为 R。
+    新增订阅识别失败被跳过时，并未真实执行搜索或缺失判断，应保持 N 状态等待后续重试。
     """
     _SubscribeOper.subscribe = _new_subscribe(datetime.now() - timedelta(minutes=2))
     _SubscribeOper.updates = []
@@ -87,4 +87,51 @@ def test_new_subscribe_search_marks_state_after_attempt(monkeypatch) -> None:
         chain.search(state="N", manual=False)
 
     recognize.assert_called_once()
-    assert _SubscribeOper.updates == [(31, {"state": "R"})]
+    assert _SubscribeOper.updates == []
+
+
+def test_new_subscribe_search_marks_state_after_attempt(monkeypatch) -> None:
+    """
+    新增订阅越过保护期并真实完成媒体识别与缺集判断/搜索后，应从 N 状态收敛为 R。
+    """
+    _SubscribeOper.subscribe = _new_subscribe(datetime.now() - timedelta(minutes=2))
+    _SubscribeOper.subscribe.keyword = None
+    _SubscribeOper.subscribe.best_version = 0
+    _SubscribeOper.subscribe.filter_groups = []
+    _SubscribeOper.subscribe.search_imdbid = 0
+    _SubscribeOper.subscribe.sites = []
+    _SubscribeOper.subscribe.include = None
+    _SubscribeOper.subscribe.exclude = None
+    _SubscribeOper.subscribe.quality = None
+    _SubscribeOper.subscribe.resolution = None
+    _SubscribeOper.subscribe.effect = None
+    _SubscribeOper.updates = []
+    monkeypatch.setattr(subscribe_module, "SubscribeOper", _SubscribeOper)
+    monkeypatch.setattr(
+        subscribe_module,
+        "SystemConfigOper",
+        lambda: SimpleNamespace(get=lambda *_args, **_kwargs: None),
+    )
+    monkeypatch.setattr(
+        subscribe_module,
+        "SearchChain",
+        lambda: SimpleNamespace(process=lambda **_kwargs: []),
+    )
+
+    media = SimpleNamespace(
+        type=MediaType.MOVIE,
+        tmdb_id=12345,
+        douban_id=None,
+        bangumi_id=None,
+        anilist_id=None,
+        title="测试电影",
+        title_year="测试电影 (2026)",
+    )
+    with patch.object(SubscribeChain, "recognize_media", return_value=media) as recognize, \
+            patch.object(SubscribeChain, "check_and_handle_existing_media", return_value=(False, {})), \
+            patch.object(SubscribeChain, "finish_subscribe_or_not"):
+        chain = object.__new__(SubscribeChain)
+        chain.search(state="N", manual=False)
+
+    recognize.assert_called_once()
+    assert any(sid == 31 and payload == {"state": "R"} for sid, payload in _SubscribeOper.updates)

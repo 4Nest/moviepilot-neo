@@ -37,18 +37,33 @@ def test_best_version_progress_includes_skipped_episodes(
     assert subscribe.completed_episode == expected
 
 
-@pytest.mark.parametrize("best_version,skip_library_check", [(0, 0), (0, 1), (1, 0)])
-def test_single_version_progress_respects_its_own_start(best_version: int, skip_library_check: int) -> None:
-    """单版本起始集覆盖父设置时也计入前序集，并与下载记录去重。"""
+@pytest.mark.parametrize(
+    "best_version,skip_library_check,episode_priority,expected",
+    [
+        (0, 0, {}, 16),
+        (0, 1, {}, 16),
+        (1, 0, {}, 11),
+        (1, 0, {"12": 100, "13": 80, "14": 100}, 13),
+    ],
+)
+def test_single_version_progress_respects_its_own_start(
+    best_version: int,
+    skip_library_check: int,
+    episode_priority: dict[str, int],
+    expected: int,
+) -> None:
+    """单版本起始集覆盖父设置时计入前序集；洗版版本按 episode_priority==100 统计完成集。"""
     subscribe = schemas.Subscribe(
         name="美人余", type="电视剧", start_episode=1, total_episode=30,
         skip_library_check=skip_library_check,
         version_rules=[{"id": "main", "name": "主版本", "settings": {
             "start_episode": 12, "best_version": best_version,
         }}],
-        version_progress={"main": {"note": list(range(1, 17))}},
+        version_progress={
+            "main": {"note": list(range(1, 17)), "episode_priority": episode_priority}
+        },
     )
-    assert subscribe.completed_episode == 16
+    assert subscribe.completed_episode == expected
 
 
 @pytest.mark.parametrize("start,total,note,expected", [
@@ -71,7 +86,7 @@ def test_version_progress_counts_prefix_without_download_facts(
 
 
 def test_multiple_versions_count_shared_prefix_once() -> None:
-    """主卡片合并版本下载记录时，公共前序集和重复下载都只计算一次。"""
+    """多版本卡片按各启用版本真实完成集数的最小值统计，不再把不同版本 note 取并集虚高进度。"""
     subscribe = schemas.Subscribe(
         type="电视剧", start_episode=12, total_episode=30,
         version_rules=[
@@ -84,11 +99,11 @@ def test_multiple_versions_count_shared_prefix_once() -> None:
             "b": {"note": [14, 15, 16, 31]}, "c": {"note": [17]},
         },
     )
-    assert subscribe.completed_episode == 16
+    assert subscribe.completed_episode == 14
 
 
 def test_multiple_versions_respect_independent_ranges() -> None:
-    """各版本按自己的起始集补齐前序进度，停用版本和范围外记录不参与。"""
+    """各版本独立计算完成推进并取最小折算，不让单版本 start_episode 污染其他版本与全局。"""
     subscribe = schemas.Subscribe(
         type="电视剧", start_episode=1, total_episode=30,
         version_rules=[
@@ -102,4 +117,4 @@ def test_multiple_versions_respect_independent_ranges() -> None:
             "a": {"note": [10, 11, 12]}, "b": {"note": [12, 13, 14, 15, 16, 17]},
         },
     )
-    assert subscribe.completed_episode == 16
+    assert subscribe.completed_episode == 12

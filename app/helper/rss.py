@@ -1,8 +1,10 @@
+from collections import deque
 from html import unescape
 from io import BytesIO
+import math
 import re
 import traceback
-from typing import List, Literal, Optional, Tuple, Union
+from typing import Any, List, Literal, Optional, Tuple, Union
 from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from lxml import etree
@@ -12,7 +14,7 @@ from app.helper.browser import PlaywrightHelper
 from app.helper.site import SiteResourceRegistry
 from app.log import logger
 from app.utils import rust_accel
-from app.utils.http import RequestUtils
+from app.utils.http import RequestUtils, mask_url_credentials, mask_urls_in_text
 from app.utils.string import StringUtils
 
 _RSS_AUTH_PARAMS = frozenset({
@@ -20,6 +22,23 @@ _RSS_AUTH_PARAMS = frozenset({
     "access_token", "apikey", "api_key", "sign", "signature", "par", "uid", "userid", "user_id",
 })
 _RSS_TIME_PARAMS = frozenset({"timestamp", "expires", "expire", "expiry", "exp", "t"})
+# 明确属于站点导航/签到/文档/账号的页面，严禁被默认 faqlink 等 XPath 误当作 RSS 链接入库。
+_NON_RSS_FILENAMES = frozenset({
+    "attendance.php", "api_docs.php", "faq.php", "rules.php", "login.php",
+    "takelogin.php", "logout.php", "userdetails.php", "usercp.php", "messages.php",
+    "forums.php", "torrents.php", "details.php", "offers.php", "requests.php",
+    "donate.php", "staff.php", "topten.php", "log.php", "stats.php",
+    "index.php", "signup.php",
+})
+_RSS_PATH_MARKERS = ("rss", "feed", "torrentrss", "atom", ".xml")
+_XML_DECL_RE = re.compile(r"^\s*\ufeff?<\?xml\b[^>]*\?>", re.IGNORECASE)
+_XML_DECL_ENCODING_RE = re.compile(
+    r"(^\s*\ufeff?<\?xml\b[^>]*?\bencoding\s*=\s*)([\"'])[^\"']+\2",
+    re.IGNORECASE,
+)
+# 控制字符清洗：删除不可见非法控制符（与 lxml XML recover 一致），标题中的制表/换行归一为空格。
+_INVALID_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
+_TITLE_WHITESPACE_CTRL_RE = re.compile(r"[\t\r\n]+")
 _RSS_EXPIRED_MESSAGES = (
     "RSS 链接已过期, 您需要获得一个新的!",
     "RSS Link has expired, You need to get a new one!",
@@ -28,6 +47,60 @@ _RSS_EXPIRED_MESSAGES = (
     "passkey is invalid",
     "passkey error",
 )
+
+
+def _strip_xml_declaration(text: str) -> str:
+    """剥离文本开头的 XML 声明，避免 lxml.etree.HTML 解析带 encoding 声明的 str 抛 ValueError。"""
+    if not text:
+        return ""
+    return _XML_DECL_RE.sub("", text, count=1)
+
+
+def _rewrite_xml_encoding_utf8(xml_text: str) -> str:
+    """将已解码为 UTF-8 str 的 XML 头部声明改写为 utf-8，避免 lxml 按错配编码二次解码。"""
+    if not xml_text:
+        return ""
+    if "<?xml" not in xml_text[:128].lower():
+        return xml_text
+    return _XML_DECL_ENCODING_RE.sub(r'\1"utf-8"', xml_text, count=1)
+
+
+def _sanitize_rss_title(title: Any) -> str:
+    """清除 RSS 标题中的不可见控制字符（如 \\x00/\\x0b）并规整空白，确保 Rust/Python 双端一致。"""
+    if not title:
+        return ""
+    cleaned = _INVALID_CONTROL_CHARS_RE.sub("", str(title))
+    cleaned = _TITLE_WHITESPACE_CTRL_RE.sub(" ", cleaned)
+    return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+
+def _sanitize_rss_text(text: Any) -> str:
+    """清除 RSS 描述文本中的非法控制字符（保留正常换行和制表符）。"""
+    if not text:
+        return ""
+    return _INVALID_CONTROL_CHARS_RE.sub("", str(text))
+
+
+def _parse_rss_number(raw_value: Any) -> Optional[float]:
+    """解析 RSS/Torznab 数值字段，自动剥离千分位逗号并拦截 NaN/Inf。"""
+    if raw_value is None or isinstance(raw_value, bool):
+        return None
+    cleaned = str(raw_value).strip().replace(",", "").replace(" ", "")
+    if not cleaned:
+        return None
+    try:
+        parsed = float(cleaned)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _parse_rss_non_negative_int(raw_value: Any) -> int:
+    """解析 RSS 非负整数（如文件体积/length），支持千分位逗号并将负值钳制为 0。"""
+    parsed = _parse_rss_number(raw_value)
+    if parsed is None or parsed <= 0:
+        return 0
+    return int(parsed)
 
 
 def _normalize_http_url(value: Optional[str]) -> Optional[str]:
@@ -59,8 +132,9 @@ def is_rss_document(content: str) -> bool:
     """
     if not content or not content.strip():
         return False
+    normalized = _rewrite_xml_encoding_utf8(content)
     try:
-        with BytesIO(content.encode("utf-8")) as stream:
+        with BytesIO(normalized.encode("utf-8")) as stream:
             parser = etree.iterparse(
                 stream,
                 events=("start",),
@@ -102,7 +176,8 @@ def is_rss_expired_text(text: str) -> bool:
         return False
     plain_text = text
     if "<" in text:
-        root = etree.HTML(text)
+        html_source = _strip_xml_declaration(text)
+        root = etree.HTML(html_source) if html_source.strip() else None
         if root is not None:
             try:
                 if root.xpath(
@@ -143,8 +218,12 @@ def normalize_rss_link(value: object, base_url: str, *, broad: bool = False) -> 
     if candidate is None:
         return None
     parts = urlsplit(candidate)
+    path_lower = (parts.path or "").lower()
+    path_filename = path_lower.rstrip("/").rsplit("/", 1)[-1]
+    if path_filename in _NON_RSS_FILENAMES:
+        return None
     if broad and not (
-        any(marker in parts.path.lower() for marker in ("rss", "feed"))
+        any(marker in path_lower for marker in _RSS_PATH_MARKERS)
         or any(key.lower() in _RSS_AUTH_PARAMS for key, _val in parse_qsl(parts.query))
     ):
         return None
@@ -206,6 +285,35 @@ class RssHelper:
     _IFREE_CATEGORY_PREFIX_RE = re.compile(
         r"^\s*\[(?:Movie|Movies|TV|Anime|Animations|Documentary|Documentaries|"
         r"Music|Sports|Misc|HQ\s*Audio)[^\]]*\]\s*",
+        re.IGNORECASE,
+    )
+    _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+    _TITLE_TECH_TOKEN_RE = re.compile(
+        r"(?<![A-Za-z0-9])(?:"
+        r"2160[pi]|1080[pi]|720[pi]|576[pi]|480[pi]|4K|8K|UHD|UltraHD|"
+        r"HDR10Plus|HDR10\+?|HDR|SDR|DV|DoVi|HLG|REMUX|Blu-?Ray|WEB-?DL|WEB-?Rip|HDTV|"
+        r"BDRip|DVDRip|BDMV|BDISO|MiniBD|DIY|ISO|HEVC|AVC|AV1|H\.?26[45]|x26[45]|"
+        r"10bit|8bit|AAC|FLAC|DTS(?:-HD)?|MA|TrueHD|Atmos|DDP|DD|AC3|LPCM|"
+        r"CHS|CHT|ENG|JPN|KOR|SUB|DUB|FRDS|mUHD|MNHD|HQ|IMAX|EXTENDED|PROPER|REPACK|"
+        r"BBC|AMC|Discovery|TNT|History|"
+        r"II|III|IV|VI|VII|VIII|IX|XI|XII"
+        r")(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    )
+    _DESC_RELEASE_PREFIX_RE = re.compile(
+        r"^(?:主标题|英文名|英文标题|原名|片名|名称|种子名|文件名|Release(?:\s*Name)?|Title)\s*[:：]\s*",
+        re.IGNORECASE,
+    )
+    _DESC_MEDIAINFO_KV_RE = re.compile(r"^[A-Za-z][A-Za-z0-9\s/_.-]{1,30}\s+:\s+")
+    _DESC_RELEASE_SPEC_RE = re.compile(
+        r"(?<![A-Za-z0-9])(?:"
+        r"2160[pi]|1080[pi]|720[pi]|4K|UHD|Blu-?Ray|WEB-?DL|WEB-?Rip|HDTV|"
+        r"REMUX|BDRip|DVDRip|x26[45]|H\.?26[45]|HEVC|AVC"
+        r")(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    )
+    _DESC_RELEASE_ANCHOR_RE = re.compile(
+        r"(?<![A-Za-z0-9])(?:(?:19|20)\d{2}|S\d{1,2}(?:E\d{1,3})?)(?![A-Za-z0-9])",
         re.IGNORECASE,
     )
     # 各站点RSS链接获取配置
@@ -494,39 +602,31 @@ class RssHelper:
                 attr_map[name] = str(val).strip()
 
         if "seeders" in attr_map:
-            try:
-                ext["seeders"] = max(int(float(attr_map["seeders"])), 0)
-            except ValueError:
-                pass
+            parsed_seeders = _parse_rss_number(attr_map["seeders"])
+            if parsed_seeders is not None:
+                ext["seeders"] = max(int(parsed_seeders), 0)
         if "leechers" in attr_map:
-            try:
-                ext["peers"] = max(int(float(attr_map["leechers"])), 0)
-            except ValueError:
-                pass
+            parsed_leechers = _parse_rss_number(attr_map["leechers"])
+            if parsed_leechers is not None:
+                ext["peers"] = max(int(parsed_leechers), 0)
         elif "peers" in attr_map:
-            try:
-                peers_total = max(int(float(attr_map["peers"])), 0)
+            parsed_peers = _parse_rss_number(attr_map["peers"])
+            if parsed_peers is not None:
+                peers_total = max(int(parsed_peers), 0)
                 ext["peers"] = max(peers_total - ext.get("seeders", 0), 0) if "seeders" in ext else peers_total
-            except ValueError:
-                pass
 
         if "downloadvolumefactor" in attr_map:
-            try:
-                ext["downloadvolumefactor"] = float(attr_map["downloadvolumefactor"])
-            except ValueError:
-                pass
+            parsed_dl = _parse_rss_number(attr_map["downloadvolumefactor"])
+            if parsed_dl is not None:
+                ext["downloadvolumefactor"] = parsed_dl
         if "uploadvolumefactor" in attr_map:
-            try:
-                ext["uploadvolumefactor"] = float(attr_map["uploadvolumefactor"])
-            except ValueError:
-                pass
+            parsed_ul = _parse_rss_number(attr_map["uploadvolumefactor"])
+            if parsed_ul is not None:
+                ext["uploadvolumefactor"] = parsed_ul
         if "size" in attr_map:
-            try:
-                parsed_size = int(float(attr_map["size"]))
-                if parsed_size > 0:
-                    ext["attr_size"] = parsed_size
-            except ValueError:
-                pass
+            parsed_size = _parse_rss_non_negative_int(attr_map["size"])
+            if parsed_size > 0:
+                ext["attr_size"] = parsed_size
         imdb_val = cls._normalize_imdb_attr(attr_map.get("imdb") or attr_map.get("imdbid"))
         if imdb_val:
             ext["imdbid"] = imdb_val
@@ -540,16 +640,73 @@ class RssHelper:
                     ext["freedate"] = freedate
         return ext
 
+    @staticmethod
+    def _extract_xml_item_identity(item_node) -> Tuple[str, str, str]:
+        """提取单个 XML <item>/<entry> 节点的标准化 (title, link, enclosure) 标识，用于按内容精准对齐。"""
+        title_nodes = item_node.xpath(".//title")
+        raw_title = title_nodes[0].text if title_nodes and title_nodes[0].text else ""
+        norm_title = _sanitize_rss_title(raw_title)
+
+        link_nodes = item_node.xpath(".//link")
+        link = ""
+        atom_enclosure = ""
+        for link_node in link_nodes:
+            href = (link_node.get("href") or "").strip()
+            if not href:
+                if not link and link_node.text:
+                    link = link_node.text.strip()
+                continue
+            relation = (link_node.get("rel") or "").strip().lower()
+            if relation == "enclosure":
+                if not atom_enclosure:
+                    atom_enclosure = href
+            elif not link and relation in ("", "alternate"):
+                link = href
+
+        enclosure_nodes = item_node.xpath(".//enclosure")
+        enclosure = atom_enclosure
+        if not enclosure and enclosure_nodes:
+            enclosure = (enclosure_nodes[0].get("url") or "").strip()
+        if not enclosure and link:
+            enclosure = link
+        return norm_title, link, enclosure
+
+    @staticmethod
+    def _extract_xml_item_pubdate(item_node):
+        """从 XML 节点容错提取并转换发布时间（兼容星期几写错的 RFC 2822 日期）。"""
+        pubdate_nodes = item_node.xpath("./pubDate | ./published | ./updated")
+        if not pubdate_nodes:
+            pubdate_nodes = item_node.xpath(
+                './/*[local-name()="pubDate"] | .//*[local-name()="published"] | .//*[local-name()="updated"]'
+            )
+        if pubdate_nodes and pubdate_nodes[0].text:
+            parsed = StringUtils.get_time(pubdate_nodes[0].text)
+            if parsed is not None:
+                return parsed.astimezone(tz=None)
+        return ""
+
     @classmethod
     def _enrich_extended_rss_attrs(cls, ret_xml: str, items: list[dict]) -> None:
-        """为 Rust 快速解析结果补齐 XML 中的 torznab:attr 与促销截止时间扩展字段。"""
-        if not items or not ret_xml:
+        """
+        为 Rust 快速解析结果补齐 XML 扩展字段，并修正负数体积与容错发布时间。
+
+        按标准化 ``(title, link, enclosure)`` 映射匹配 XML 节点而非下标对齐，
+        避免 Rust 跳过缺失标题/链接条目后导致 ``torznab:attr`` 跨种子错位。
+        """
+        if not items:
             return
-        if "attr" not in ret_xml and "promotion_until" not in ret_xml:
+        for item_dict in items:
+            item_dict["size"] = _parse_rss_non_negative_int(item_dict.get("size"))
+        if not ret_xml:
+            return
+        needs_pubdate_fallback = any(not item_dict.get("pubdate") for item_dict in items)
+        has_extensions = ("attr" in ret_xml) or ("promotion_until" in ret_xml)
+        if not has_extensions and not needs_pubdate_fallback:
             return
         parser = None
         root = None
         try:
+            normalized_xml = _rewrite_xml_encoding_utf8(ret_xml)
             parser = etree.XMLParser(
                 recover=True,
                 strip_cdata=False,
@@ -557,20 +714,69 @@ class RssHelper:
                 no_network=True,
                 huge_tree=False,
             )
-            root = etree.fromstring(ret_xml.encode("utf-8"), parser=parser)
+            root = etree.fromstring(normalized_xml.encode("utf-8"), parser=parser)
             if root is None:
                 return
             xml_items = root.xpath(".//item | .//entry")
-            for idx, item_dict in enumerate(items):
-                if idx >= len(xml_items):
-                    break
-                ext = cls._extract_item_extensions(xml_items[idx])
-                if not ext:
+            by_triple: dict[Tuple[str, str, str], deque[int]] = {}
+            by_enclosure: dict[str, deque[int]] = {}
+            by_link: dict[str, deque[int]] = {}
+            by_title: dict[str, deque[int]] = {}
+
+            for xml_idx, node in enumerate(xml_items):
+                x_title, x_link, x_enclosure = cls._extract_xml_item_identity(node)
+                if not x_title or (not x_enclosure and not x_link):
                     continue
-                attr_size = ext.pop("attr_size", None)
-                if not item_dict.get("size") and attr_size:
-                    item_dict["size"] = attr_size
-                item_dict.update(ext)
+                by_triple.setdefault((x_enclosure, x_link, x_title), deque()).append(xml_idx)
+                if x_enclosure:
+                    by_enclosure.setdefault(x_enclosure, deque()).append(xml_idx)
+                if x_link:
+                    by_link.setdefault(x_link, deque()).append(xml_idx)
+                if x_title:
+                    by_title.setdefault(x_title, deque()).append(xml_idx)
+
+            consumed_nodes: set[int] = set()
+
+            def _claim_node(bucket: Optional[deque[int]]) -> Optional[int]:
+                if not bucket:
+                    return None
+                while bucket:
+                    candidate_idx = bucket.popleft()
+                    if candidate_idx not in consumed_nodes:
+                        consumed_nodes.add(candidate_idx)
+                        return candidate_idx
+                return None
+
+            for item_dict in items:
+                i_title = _sanitize_rss_title(item_dict.get("title") or "")
+                i_link = str(item_dict.get("link") or "").strip()
+                i_enclosure = str(item_dict.get("enclosure") or "").strip() or i_link
+                matched_idx = (
+                    _claim_node(by_triple.get((i_enclosure, i_link, i_title)))
+                    if (i_enclosure or i_link or i_title)
+                    else None
+                )
+                if matched_idx is None and i_enclosure:
+                    matched_idx = _claim_node(by_enclosure.get(i_enclosure))
+                if matched_idx is None and i_link:
+                    matched_idx = _claim_node(by_link.get(i_link))
+                if matched_idx is None and i_title:
+                    matched_idx = _claim_node(by_title.get(i_title))
+                if matched_idx is None:
+                    continue
+
+                matched_node = xml_items[matched_idx]
+                if has_extensions:
+                    ext = cls._extract_item_extensions(matched_node)
+                    if ext:
+                        attr_size = ext.pop("attr_size", None)
+                        if not item_dict.get("size") and attr_size:
+                            item_dict["size"] = attr_size
+                        item_dict.update(ext)
+                if not item_dict.get("pubdate"):
+                    fallback_pubdate = cls._extract_xml_item_pubdate(matched_node)
+                    if fallback_pubdate:
+                        item_dict["pubdate"] = fallback_pubdate
         except Exception as err:
             logger.debug(f"补充解析 RSS 扩展属性失败：{err}")
         finally:
@@ -582,8 +788,75 @@ class RssHelper:
             if root is not None:
                 del root
 
+    @staticmethod
+    def _normalize_title_placeholders(title: str) -> str:
+        """
+        安全还原 totheglory 等站点 RSS 标题中的 ``{@}`` 占位符。
+
+        数字小数点（如 ``5{@}1``）与 ``H{@}265`` 还原为 ``.``；带空白包裹的占位符还原为空格，
+        其余紧凑占位符还原为 ``.``。
+        """
+        if "{@}" not in title:
+            return title
+        cleaned = re.sub(r"(?<=\d)\{@\}(?=\d)", ".", title)
+        cleaned = re.sub(r"(?<=[Hh])\{@\}(?=26[45](?![A-Za-z0-9]))", ".", cleaned)
+        cleaned = re.sub(r"\s+\{@\}\s*|\s*\{@\}\s+", " ", cleaned)
+        cleaned = cleaned.replace("{@}", ".")
+        return re.sub(r"\s{2,}", " ", cleaned).strip()
+
+    @classmethod
+    def _is_cjk_subtitle_style_title(cls, title: str) -> bool:
+        """
+        保守判断 RSS 标题是否属于无年份/无英文主片名的纯中文副标题形态（如 keepfrds）。
+        """
+        if not title or not cls._CJK_CHAR_RE.search(title):
+            return False
+        if re.search(r"(?<![A-Za-z0-9])S\d{1,2}E\d{1,3}(?![A-Za-z0-9])", title, re.IGNORECASE):
+            return False
+        residual = cls._TITLE_TECH_TOKEN_RE.sub(" ", title)
+        if re.search(r"[A-Za-z]{3,}", residual):
+            return False
+        return True
+
+    @classmethod
+    def _extract_release_title_from_description(
+        cls,
+        title: str,
+        description: str,
+    ) -> Optional[str]:
+        """
+        当 RSS ``<title>`` 仅为中文副标题且 ``<description>`` 包含标准英文发布名时，
+        保守提取发布名作为识别主标题，不影响已有标准标题的正常站点。
+        """
+        if not description or not cls._is_cjk_subtitle_style_title(title):
+            return None
+        for raw_line in description.splitlines()[:20]:
+            line = raw_line.strip()
+            if not line or "://" in line or cls._DESC_MEDIAINFO_KV_RE.match(line):
+                continue
+            candidate = cls._DESC_RELEASE_PREFIX_RE.sub("", line).strip()
+            if not (12 <= len(candidate) <= 260):
+                continue
+            if cls._CJK_CHAR_RE.search(candidate) or "://" in candidate:
+                continue
+            if not re.match(r"^[A-Za-z0-9]", candidate):
+                continue
+            if not cls._DESC_RELEASE_SPEC_RE.search(candidate):
+                continue
+            anchor_match = cls._DESC_RELEASE_ANCHOR_RE.search(candidate)
+            if not anchor_match:
+                continue
+            prefix_before_anchor = candidate[:anchor_match.start()]
+            # 年份或季号前必须存在有效英文片名词段，避免误匹配纯规格行
+            if not re.search(r"[A-Za-z]{2,}", prefix_before_anchor):
+                continue
+            if len(re.findall(r"[A-Za-z0-9]+", candidate)) < 4:
+                continue
+            return cls._normalize_title_placeholders(candidate)
+        return None
+
     def _normalize_items(self, items: list[dict], url: str) -> list[dict]:
-        """拆分 RSS 副标题并清理 HTML，Python 与 Rust 解析路径共用。"""
+        """拆分 RSS 副标题、还原站点标题占位符并清理 HTML，Python 与 Rust 解析路径共用。"""
         params = parse_qs(urlsplit(url).query)
         include_description = any(
             params.get(key) == ["1"] for key in ("ismalldescr", "itemsmalldescr")
@@ -591,7 +864,11 @@ class RssHelper:
         has_ifree = params.get("ifree") == ["1"]
         suffix_fields = ("iuplder", "isize") if include_description else ()
         for item in items:
-            title = item.get("title") or ""
+            item["size"] = _parse_rss_non_negative_int(item.get("size"))
+            title = self._normalize_title_placeholders(_sanitize_rss_title(item.get("title") or ""))
+            item["title"] = title
+            if item.get("description"):
+                item["description"] = _sanitize_rss_text(item["description"])
             promo_stripped = self._PROMO_TITLE_PREFIX_RE.sub("", title)
             if promo_stripped != title:
                 title = promo_stripped
@@ -634,6 +911,18 @@ class RssHelper:
         for item in items:
             if item.get("description"):
                 item["description"] = StringUtils.strip_html(item["description"])
+            extracted_title = self._extract_release_title_from_description(
+                item.get("title") or "",
+                item.get("description") or "",
+            )
+            if extracted_title:
+                original_title = (item.get("title") or "").strip()
+                item["title"] = extracted_title
+                desc_text = (item.get("description") or "").strip()
+                if original_title and original_title not in desc_text:
+                    item["description"] = (
+                        f"{original_title}\n{desc_text}" if desc_text else original_title
+                    )
         return items
 
     def _response_status(self, response, url: str) -> Literal["valid", "expired", "error"]:
@@ -650,7 +939,7 @@ class RssHelper:
             if is_rss_expired_text(text):
                 return "expired"
         if status_code != 200:
-            logger.error(f"RSS请求失败，状态码: {status_code}, URL: {url}")
+            logger.error(f"RSS请求失败，状态码: {status_code}, URL: {mask_url_credentials(url)}")
             return "error"
         return "valid"
 
@@ -675,10 +964,13 @@ class RssHelper:
                                proxies=settings.PROXY if proxy else None,
                                timeout=timeout or 30, headers=headers).get_res(url)
             if ret is None:
-                logger.error(f"获取RSS失败：请求返回空值，URL: {url}")
+                logger.error(f"获取RSS失败：请求返回空值，URL: {mask_url_credentials(url)}")
                 return False
         except Exception as err:
-            logger.error(f"获取RSS失败：{str(err)} - {traceback.format_exc()}")
+            logger.error(
+                f"获取RSS失败：{mask_urls_in_text(str(err))} - "
+                f"{mask_urls_in_text(traceback.format_exc())}"
+            )
             return False
 
         if ret is not None:
@@ -711,6 +1003,9 @@ class RssHelper:
                     logger.error("RSS内容不是有效的订阅文档，可能是登录页或错误页")
                     return False
 
+                # 已解码为 UTF-8 str，改写 XML 声明为 utf-8 避免 lxml 按错配声明二次解码
+                ret_xml = _rewrite_xml_encoding_utf8(ret_xml)
+
                 rust_items = self.__parse_with_rust(ret_xml)
                 if rust_items is not None:
                     self._enrich_extended_rss_attrs(ret_xml, rust_items)
@@ -731,7 +1026,7 @@ class RssHelper:
                     logger.debug(f"XML解析失败：{str(xml_error)}，尝试HTML解析")
                     # 如果XML解析失败，尝试作为HTML解析
                     try:
-                        root = etree.HTML(ret_xml)
+                        root = etree.HTML(_strip_xml_declaration(ret_xml))
                         if root is not None:
                             # 查找RSS根节点
                             rss_root = root.xpath('//rss | //feed')
@@ -790,9 +1085,7 @@ class RssHelper:
                                 if relation == 'enclosure':
                                     if not atom_enclosure:
                                         atom_enclosure = href
-                                        length = link_node.get('length', '0')
-                                        if length and length.isdigit():
-                                            atom_size = int(length)
+                                        atom_size = _parse_rss_non_negative_int(link_node.get('length'))
                                 elif not link and relation in ('', 'alternate'):
                                     link = href
 
@@ -810,9 +1103,7 @@ class RssHelper:
                             # 大小
                             size = atom_size
                             if not atom_enclosure and enclosure_nodes:
-                                size_attr = enclosure_nodes[0].get('length', '0')
-                                if size_attr and str(size_attr).isdigit():
-                                    size = int(size_attr)
+                                size = _parse_rss_non_negative_int(enclosure_nodes[0].get('length'))
 
                             # 发布日期
                             pubdate_nodes = item.xpath('./pubDate | ./published | ./updated')
@@ -858,7 +1149,10 @@ class RssHelper:
                     del items
 
             except Exception as e2:
-                logger.error(f"解析RSS失败：{str(e2)} - {traceback.format_exc()}")
+                logger.error(
+                    f"解析RSS失败：{mask_urls_in_text(str(e2))} - "
+                    f"{mask_urls_in_text(traceback.format_exc())}"
+                )
                 if ret_xml and is_rss_expired_text(ret_xml):
                     return None
                 return False
@@ -873,15 +1167,16 @@ class RssHelper:
     @staticmethod
     def _extract_rss_link(html_text: str, base_url: str, xpath_expr: str) -> Optional[str]:
         """
-        从生成页面提取规范化后的完整 HTTP(S) RSS 链接，宽选择器自动跳过页面导航链接。
+        从生成页面提取规范化后的完整 HTTP(S) RSS 链接，默认 faqlink 与宽选择器均校验 RSS 特征。
         """
-        html = etree.HTML(html_text)
+        html = etree.HTML(_strip_xml_declaration(html_text))
         if not StringUtils.is_valid_html_element(html):
             if html is not None:
                 del html
             return None
         try:
-            broad = xpath_expr == "//a/@href"
+            normalized_xpath = (xpath_expr or "").strip().lower()
+            broad = normalized_xpath == "//a/@href" or "faqlink" in normalized_xpath
             for candidate_raw in reversed(html.xpath(xpath_expr)):
                 candidate = normalize_rss_link(candidate_raw, base_url, broad=broad)
                 if candidate:

@@ -5,7 +5,7 @@ import pytest
 
 from app.chain import search as search_module
 from app.chain.search import SearchChain
-from app.core.context import SubtitleInfo, TorrentInfo
+from app.core.context import TorrentInfo
 from app.modules.indexer import IndexerModule
 from app.utils.http import AsyncRequestUtils, RequestUtils
 
@@ -64,18 +64,6 @@ def _torrent(site: dict, title: str) -> TorrentInfo:
         site_name=site["name"],
         title=title,
         description="",
-    )
-
-
-def _subtitle(site: dict, title: str) -> SubtitleInfo:
-    """构造最小可用的字幕对象。"""
-    return SubtitleInfo(
-        site=site["id"],
-        site_name=site["name"],
-        title=title,
-        language="zh",
-        enclosure=f"https://example.com/{title}.srt",
-        size=1024,
     )
 
 
@@ -320,44 +308,3 @@ def test_indexer_second_page_http_500_empty_response_keeps_first_page(monkeypatc
     assert len(async_urls) == 2
     assert [item.title for item in sync_results] == ["Movie.One.2024", "Movie.Two.2024"]
     assert [item.title for item in async_results] == ["Movie.One.2024", "Movie.Two.2024"]
-
-
-def test_async_subtitle_search_and_stream_isolate_exceptions(monkeypatch):
-    """字幕并发搜索和流式搜索在单站点或续页抛异常时应保留其余结果。"""
-    sites = [
-        {"id": 1, "name": "字幕站1", "subtitles": {"result_num": 1}},
-        {"id": 2, "name": "字幕站2", "subtitles": {"result_num": 1}},
-    ]
-    _patch_search_env(monkeypatch, sites, pages=2)
-    chain = _make_chain(page_size=1)
-
-    async def fake_async_search_subtitles(site, keyword=None, page=0):
-        if site["id"] == 1:
-            if page == 0:
-                return [_subtitle(site, "sub-1-p0")]
-            raise RuntimeError("subtitle page 2 failed")
-        raise RuntimeError("subtitle site 2 failed")
-
-    chain.async_search_subtitles = fake_async_search_subtitles
-
-    list_results = asyncio.run(
-        chain._SearchChain__async_search_subtitles_all_sites(keyword="demo", sites=[1, 2])
-    )
-    assert [item.title for item in list_results] == ["sub-1-p0"]
-
-    async def _collect_stream():
-        return [
-            event
-            async for event in chain._SearchChain__async_search_subtitles_all_sites_stream(
-                keyword="demo", sites=[1, 2]
-            )
-        ]
-
-    stream_events = asyncio.run(_collect_stream())
-    stream_titles = [
-        item.title
-        for event in stream_events
-        if event["type"] == "append"
-        for item in event["items"]
-    ]
-    assert stream_titles == ["sub-1-p0"]

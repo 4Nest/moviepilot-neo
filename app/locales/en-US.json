@@ -40,9 +40,6 @@
       "RtorrentModule": {
         "name": "rTorrent"
       },
-      "SubtitleModule": {
-        "name": "Site Subtitle"
-      },
       "TelegramModule": {
         "name": "Telegram"
       },
@@ -117,7 +114,6 @@
     "未识别到TMDB媒体信息": "Unable to recognize TMDB media information",
     "未知的媒体ID": "Unknown media ID",
     "未搜索到任何资源": "No resources found",
-    "未搜索到任何字幕": "No subtitles found",
     "没有可用的搜索结果": "No available search results",
     "站点地址不能为空": "Site URL cannot be empty",
     "用户未通过认证，无法使用站点功能！": "User authentication has not passed, so site features cannot be used.",
@@ -198,12 +194,6 @@
     "仿真登录失败，Cookie已失效！": "Simulated login failed. Cookie has expired!",
     "系统正在停止，同步被中断": "The system is stopping, and sync was interrupted",
     "未找到下载目录": "Download directory not found",
-    "下载字幕文件失败": "Failed to download subtitle file",
-    "字幕文件保存成功": "Subtitle file saved successfully",
-    "未保存任何字幕文件": "No subtitle files were saved",
-    "字幕下载链接为空": "Subtitle download URL is empty",
-    "下载字幕文件失败：未收到站点响应": "Failed to download subtitle file: no site response was received",
-    "字幕下载成功": "Subtitle downloaded successfully",
     "下载被事件取消": "Download was cancelled by an event",
     "下载种子内容为空": "Torrent content is empty",
     "媒体信息识别失败": "Media information recognition failed",
@@ -244,9 +234,6 @@
     "已停止": "Stopped",
     "当前没有正在执行的任务": "There is currently no running task",
     "无效响应": "Invalid response",
-    "字幕站点信息为空": "Subtitle site information is empty",
-    "字幕下载链接签名无效": "Subtitle download URL signature is invalid",
-    "字幕站点信息不存在": "Subtitle site information does not exist",
     "附件不存在或已过期": "Attachment does not exist or has expired",
     "认证票据无效或已过期": "Authentication ticket is invalid or has expired",
     "用户不存在或已禁用": "The user does not exist or has been disabled",
@@ -352,7 +339,6 @@
     "正在查询已完成下载任务 ...": "Querying completed download tasks ...",
     "没有已完成下载但未整理的任务": "No completed but unorganized download tasks",
     "未开启任何有效站点，无法搜索资源": "No valid site is enabled, unable to search resources",
-    "未开启任何支持字幕搜索的有效站点，无法搜索字幕": "No valid subtitle-search site is enabled, unable to search subtitles",
     "订阅搜索完成": "Subscription search completed",
     "没有订阅需要刷新": "No subscriptions need refreshing",
     "订阅刷新完成": "Subscription refresh completed",
@@ -560,38 +546,6 @@
     {
       "source": "【{name}】Cookie&UA 更新成功",
       "target": "[{name}] Cookie & UA updated successfully"
-    },
-    {
-      "source": "下载目录获取失败，无法保存字幕：{path} - {reason}",
-      "target": "Failed to get download directory, unable to save subtitle: {path} - {reason}"
-    },
-    {
-      "source": "下载目录不存在，无法保存字幕：{path}",
-      "target": "Download directory does not exist, unable to save subtitle: {path}"
-    },
-    {
-      "source": "保存字幕文件失败：{path}",
-      "target": "Failed to save subtitle file: {path}"
-    },
-    {
-      "source": "下载字幕文件失败，状态码：{code}",
-      "target": "Failed to download subtitle file, status code: {code}"
-    },
-    {
-      "source": "下载字幕文件失败，状态码：{code} {reason}",
-      "target": "Failed to download subtitle file, status code: {code} {reason}"
-    },
-    {
-      "source": "下载字幕文件失败，状态码：{code} {reason}：{detail}",
-      "target": "Failed to download subtitle file, status code: {code} {reason}: {detail}"
-    },
-    {
-      "source": "下载链接不是支持的字幕文件：{name}",
-      "target": "Download URL is not a supported subtitle file: {name}"
-    },
-    {
-      "source": "字幕压缩包解压失败：{reason}",
-      "target": "Failed to extract subtitle archive: {reason}"
     },
     {
       "source": "未获取到第 {season} 季的总集数",
@@ -876,10 +830,6 @@
     {
       "source": "整理记录不存在: {ids}",
       "target": "Organization record does not exist: {ids}"
-    },
-    {
-      "source": "下载字幕文件失败：{reason}",
-      "target": "Failed to download subtitle file: {reason}"
     },
     {
       "source": "更新了{updated}个站点，新增了{created}个站点",
@@ -1190,40 +1140,12 @@
       "target": "Search completed, {count} resources"
     },
     {
-      "source": "搜索完成，共 {count} 个字幕",
-      "target": "Search completed, {count} subtitles"
-    },
-    {
       "source": "正在过滤匹配 {count} 个候选资源 ...",
       "target": "Filtering and matching {count} candidate resources ..."
     },
     {
       "source": "过滤匹配完成，共 {count} 个资源",
       "target": "Filtering and matching completed, {count} resources"
-    },
-    {
-      "source": "正在识别匹配 {count} 个候选字幕 ...",
-      "target": "Recognizing and matching {count} candidate subtitles ..."
-    },
-    {
-      "source": "识别匹配完成，共 {count} 个字幕",
-      "target": "Recognition matching completed, {count} subtitles"
-    },
-    {
-      "source": "开始搜索字幕，共 {site_count} 个站点，{page_count} 页 ...",
-      "target": "Starting subtitle search across {site_count} sites and {page_count} pages ..."
-    },
-    {
-      "source": "正在搜索字幕{keyword}，已完成 {finished} / {total} 个请求 ...",
-      "target": "Searching subtitles {keyword}, completed {finished}/{total} requests ..."
-    },
-    {
-      "source": "正在搜索字幕，已完成 {finished} / {total} 个请求 ...",
-      "target": "Searching subtitles, completed {finished}/{total} requests ..."
-    },
-    {
-      "source": "站点字幕搜索完成，有效字幕数：{count}，总耗时 {seconds} 秒",
-      "target": "Site subtitle search completed, {count} valid subtitles, took {seconds} seconds"
     },
     {
       "source": "开始搜索，共 {site_count} 个站点，{page_count} 页 ...",

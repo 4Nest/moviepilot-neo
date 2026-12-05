@@ -1,10 +1,10 @@
 import ast
 import asyncio
 import copy
-import io
 import os
 import json
 import re
+import tempfile
 import zipfile
 from collections import deque
 from datetime import datetime
@@ -20,8 +20,9 @@ import anyio
 import pillow_avif  # noqa 用于自动注册AVIF支持
 from anyio import Path as AsyncPath
 from app.helper.sites import SitesHelper  # noqa  # noqa
-from fastapi import APIRouter, Body, Depends, HTTPException, Header, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Header, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
+import jwt
 import requests
 from jinja2 import Environment, TemplateSyntaxError
 from pydantic import TypeAdapter, ValidationError
@@ -45,6 +46,7 @@ from app.db.user_oper import (
 )
 from app.helper.image import ImageHelper
 from app.helper.locale import LocaleHelper
+from app.helper.log import LogHelper, build_filter_criteria, normalize_scope_identifier
 from app.helper.market import (
     PLUGIN_MARKET_WIKI_URL,
     extract_plugin_market_repos_from_wiki,
@@ -88,6 +90,15 @@ _PUBLIC_SYSTEM_CONFIG_KEYS = {
 _PUBLIC_SETTINGS_KEYS = {"PLUGIN_MARKET"}
 _LOG_DOWNLOAD_LIMIT = 10
 _LOG_DOWNLOAD_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+_LOG_DOWNLOAD_CHUNK_SIZE = 64 * 1024
+_LOG_DOWNLOAD_SPOOL_MAX_SIZE = 2 * 1024 * 1024
+_LOG_SSE_POLL_INTERVAL = 0.5
+_LOG_SSE_HEARTBEAT_INTERVAL = 15.0
+_LOG_SSE_BATCH_INTERVAL = 0.1
+_LOG_SSE_BATCH_SIZE = 50
+_LOG_SSE_IDLE_CHECK_INTERVAL = 0.5
+_LOG_HISTORY_MAX_BYTES = 100 * 1024
+_LOG_REVERSE_CHUNK_SIZE = 64 * 1024
 _SECRET_MASK = "********"
 _NOTIFICATION_SECRET_FIELDS = {
     "telegram": {"TELEGRAM_TOKEN"},
@@ -611,106 +622,302 @@ def _build_nettest_rules() -> list[dict[str, Any]]:
     return rules
 
 
-def _collect_named_log_files(name: str) -> list[Path]:
-    """
-    根据前端传入的日志标识收集可下载日志文件。
+def _collect_rotated_log_group(
+    log_dir: Path,
+    log_prefix: str,
+    limit: int = _LOG_DOWNLOAD_LIMIT,
+) -> list[Path]:
+    """收集单个日志前缀对应的活跃文件与按修改时间倒序排列的备份文件，容忍并发轮转与清理。"""
+    if not log_dir.exists() or not log_dir.is_dir():
+        return []
+    current_log = log_dir / log_prefix
+    log_files: list[Path] = []
+    # 先探测活跃主文件再扫描归档卷，避免单卷正在 rename 为 .log.1 的瞬间两边同时 miss
+    try:
+        if current_log.exists() and current_log.is_file():
+            log_files.append(current_log)
+    except OSError:
+        pass
 
-    `moviepilot` 固定表示主程序日志，其余标识按插件 ID 处理并映射到
-    `plugins/<plugin_id>.log*`。这里不接收路径或后缀，避免下载入口变成任意
-    日志文件选择器；滚动日志按当前文件优先、备份文件按修改时间倒序补足。
+    prefix_with_dot = f"{log_prefix}."
+    backup_entries: list[tuple[float, Path]] = []
+    try:
+        candidates = list(log_dir.iterdir())
+    except OSError:
+        return log_files[:limit]
+    for item in candidates:
+        if not item.name.startswith(prefix_with_dot):
+            continue
+        try:
+            if not item.is_file():
+                continue
+            mtime = item.stat().st_mtime
+        except OSError:
+            # 并发滚动或总磁盘配额清理可能瞬时重命名/删除历史归档卷，安全跳过
+            continue
+        backup_entries.append((mtime, item))
+    backup_entries.sort(key=lambda entry: entry[0], reverse=True)
+    log_files.extend(item for _, item in backup_entries)
+    return log_files[:limit]
+
+
+def _collect_plugin_log_files(log_root: Path, plugin_id: str) -> list[Path]:
+    """按插件 ID 收集插件独立滚动日志，兼容大小写文件名差异。"""
+    plugin_dir = log_root / "plugins"
+    if not plugin_dir.exists() or not plugin_dir.is_dir():
+        return []
+    exact = _collect_rotated_log_group(plugin_dir, f"{plugin_id}.log")
+    if exact:
+        return exact
+    lower_prefix = f"{plugin_id.lower()}.log"
+    try:
+        entries = list(plugin_dir.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        try:
+            if entry.is_file() and entry.name.lower() == lower_prefix:
+                return _collect_rotated_log_group(plugin_dir, entry.name)
+        except OSError:
+            continue
+    return _collect_rotated_log_group(plugin_dir, lower_prefix)
+
+
+def _collect_named_log_files(name: str) -> tuple[list[tuple[Path, str]], str]:
     """
-    normalized_name = (name or "").strip().lower()
-    if not normalized_name or not _LOG_DOWNLOAD_NAME_PATTERN.fullmatch(normalized_name):
+    根据前端传入的日志目标标识收集可下载日志文件及安全压缩包前缀。
+
+    支持以下格式（所有格式均严格防卫路径穿越）：
+    - ``moviepilot``：主程序汇总滚动日志（兼容旧接口）
+    - ``all``：主程序汇总日志及全部核心板块日志
+    - ``scope:<id>``：指定系统板块日志（``scope:all`` 映射为主汇总日志）
+    - ``plugin:<id>`` 或旧格式 ``<plugin_id>``：指定插件独立滚动日志
+    """
+    raw_target = (name or "").strip()
+    if not raw_target or "/" in raw_target or "\\" in raw_target or ".." in raw_target:
         raise HTTPException(status_code=404, detail="Not Found")
 
     log_root = settings.LOG_PATH
-    if normalized_name == "moviepilot":
-        log_dir = log_root
-        log_prefix = "moviepilot.log"
-    else:
-        log_dir = log_root / "plugins"
-        log_prefix = f"{normalized_name}.log"
+    lower_target = raw_target.lower()
 
-    if not log_dir.exists() or not log_dir.is_dir():
+    if lower_target == "moviepilot":
+        files = _collect_rotated_log_group(log_root, "moviepilot.log")
+        if not files:
+            raise HTTPException(status_code=404, detail="Not Found")
+        return [(fp, fp.name) for fp in files], "moviepilot"
+
+    if lower_target == "all":
+        collected: list[tuple[Path, str]] = []
+        for fp in _collect_rotated_log_group(log_root, "moviepilot.log"):
+            collected.append((fp, fp.name))
+        scopes_dir = log_root / "scopes"
+        if scopes_dir.exists() and scopes_dir.is_dir():
+            for scope_spec in schemas.LOG_SCOPE_SPECS:
+                if scope_spec.id == schemas.LogScope.ALL:
+                    continue
+                scope_filename = Path(scope_spec.rel_path).name
+                for fp in _collect_rotated_log_group(scopes_dir, scope_filename):
+                    collected.append((fp, f"scopes/{fp.name}"))
+        if not collected:
+            raise HTTPException(status_code=404, detail="Not Found")
+        return collected, "all"
+
+    if lower_target.startswith("scope:"):
+        scope_id = lower_target.split(":", 1)[1].strip()
+        spec = schemas.LOG_SCOPE_SPEC_MAP.get(scope_id)
+        if spec is None:
+            raise HTTPException(status_code=404, detail="Not Found")
+        rel_path = Path(spec.rel_path)
+        files = _collect_rotated_log_group(log_root / rel_path.parent, rel_path.name)
+        if not files:
+            raise HTTPException(status_code=404, detail="Not Found")
+        return [(fp, fp.name) for fp in files], f"scope-{scope_id}"
+
+    if lower_target.startswith("plugin:"):
+        plugin_id = raw_target.split(":", 1)[1].strip()
+        if not plugin_id or not _LOG_DOWNLOAD_NAME_PATTERN.fullmatch(plugin_id):
+            raise HTTPException(status_code=404, detail="Not Found")
+        files = _collect_plugin_log_files(log_root, plugin_id)
+        if not files:
+            raise HTTPException(status_code=404, detail="Not Found")
+        return [(fp, fp.name) for fp in files], f"plugin-{plugin_id.lower()}"
+
+    # 兼容旧格式 <plugin_id>
+    normalized_name = lower_target
+    if not _LOG_DOWNLOAD_NAME_PATTERN.fullmatch(normalized_name):
         raise HTTPException(status_code=404, detail="Not Found")
+    files = _collect_plugin_log_files(log_root, normalized_name)
+    if not files:
+        raise HTTPException(status_code=404, detail="Not Found")
+    return [(fp, fp.name) for fp in files], normalized_name
 
-    current_log = log_dir / log_prefix
-    backup_logs = [
-        item
-        for item in log_dir.iterdir()
-        if item.is_file() and item.name.startswith(f"{log_prefix}.")
-    ]
-    backup_logs.sort(key=lambda item: item.stat().st_mtime, reverse=True)
 
-    log_files = []
-    if current_log.exists() and current_log.is_file():
-        log_files.append(current_log)
-    log_files.extend(backup_logs)
-    return log_files[:_LOG_DOWNLOAD_LIMIT]
+def _decode_auth_jwt_payload(token: str) -> schemas.TokenPayload:
+    """校验标准 authentication JWT 令牌并解析载荷。"""
+    try:
+        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=["HS256"])
+        token_payload = schemas.TokenPayload(**payload)
+        if token_payload.purpose != "authentication":
+            raise jwt.InvalidTokenError("令牌用途不匹配")
+        return token_payload
+    except (jwt.PyJWTError, ValidationError, ValueError) as err:
+        raise HTTPException(status_code=403, detail="Invalid token") from err
+
+
+def _resolve_log_token_payload(
+    request: Request,
+    token: Optional[str] = None,
+) -> schemas.TokenPayload:
+    """
+    解析日志资源访问凭据，支持 Resource Cookie、Query `?token=...`（兼容 EventSource）
+    及 `Authorization: Bearer` 请求头。
+    """
+    resource_cookie = request.cookies.get(settings.PROJECT_NAME)
+    if resource_cookie:
+        return verify_resource_token(resource_cookie)
+
+    query_token = (token or "").strip()
+    if query_token:
+        if settings.API_TOKEN and query_token == settings.API_TOKEN:
+            return schemas.TokenPayload(
+                sub=0,
+                username=settings.SUPERUSER,
+                super_user=True,
+                level=2,
+                purpose="resource",
+            )
+        try:
+            return verify_resource_token(query_token)
+        except HTTPException:
+            pass
+        return _decode_auth_jwt_payload(query_token)
+
+    auth_header = request.headers.get("authorization") or ""
+    if auth_header.lower().startswith("bearer "):
+        bearer_token = auth_header[7:].strip()
+        if bearer_token:
+            return _decode_auth_jwt_payload(bearer_token)
+
+    raise HTTPException(status_code=403, detail="resource token not found")
 
 
 def _verify_log_resource_superuser(
-    token_payload: schemas.TokenPayload = Depends(verify_resource_token),
+    token_payload: schemas.TokenPayload = Depends(_resolve_log_token_payload),
 ) -> schemas.TokenPayload:
     """
     校验日志资源访问权限。
 
-    日志接口通过浏览器新窗口和 EventSource 访问，不能依赖普通 API 请求头；
-    因此这里复用资源 Cookie 完成身份识别，再额外要求管理员身份，避免普通
-    登录用户读取可能包含敏感信息的日志。
+    日志接口同时服务浏览器新窗口下载、EventSource 实时流与管理端查询请求，
+    统一校验资源 Cookie / `?token=...` / Bearer 令牌后强制要求管理员身份，
+    防止普通登录用户读取敏感运行日志。
     """
     if not token_payload.super_user:
         raise HTTPException(status_code=403, detail="用户权限不足")
     return token_payload
 
 
+def _write_log_entry_to_zip(
+    archive: zipfile.ZipFile,
+    log_file: Path,
+    arcname: str,
+) -> bool:
+    """
+    安全写入单个日志文件到 zip 归档，容忍并发滚动与配额清理导致的瞬时文件消失。
+
+    活跃主日志文件（``.log`` 结尾）遇瞬时 ``FileNotFoundError``/``OSError`` 时短暂重试 1 次，
+    历史归档卷消失时直接安全跳过，避免并发轮转下下载接口返回 HTTP 500。
+    """
+    is_active_log = log_file.name.endswith(".log")
+    max_attempts = 2 if is_active_log else 1
+    for attempt in range(max_attempts):
+        try:
+            archive.write(log_file, arcname)
+            return True
+        except (FileNotFoundError, OSError):
+            if attempt + 1 < max_attempts:
+                time.sleep(0.01)
+                continue
+            return False
+    return False
+
+
+def _build_log_zip_spool(name: str) -> tuple[tempfile.SpooledTemporaryFile, str]:
+    """
+    在 worker thread 中将指定目标的日志文件流式打包到 SpooledTemporaryFile。
+
+    超过 2MB 自动溢出到临时磁盘文件，避免 50MB 级滚动日志撑爆服务进程内存；
+    打包前逐个校验路径位于日志根目录内，严防符号链接或路径穿越，并对并发滚动/配额删卷做容错保护。
+    """
+    log_root = settings.LOG_PATH
+    filename_time = datetime.now().strftime("%Y%m%d-%H%M%S")
+
+    for build_attempt in range(2):
+        file_entries, safe_name = _collect_named_log_files(name)
+        if not file_entries:
+            raise HTTPException(status_code=404, detail="Not Found")
+
+        zip_stem = f"{safe_name}-logs-{filename_time}"
+        spool = tempfile.SpooledTemporaryFile(
+            max_size=_LOG_DOWNLOAD_SPOOL_MAX_SIZE,
+            mode="w+b",
+        )
+        written_count = 0
+        try:
+            with zipfile.ZipFile(
+                spool,
+                mode="w",
+                compression=zipfile.ZIP_DEFLATED,
+            ) as archive:
+                for log_file, rel_arcname in file_entries:
+                    if not SecurityUtils.is_safe_path(
+                        base_path=log_root,
+                        user_path=log_file,
+                    ):
+                        raise HTTPException(status_code=404, detail="Not Found")
+                    arcname = f"{zip_stem}/{rel_arcname}"
+                    if _write_log_entry_to_zip(archive, log_file, arcname):
+                        written_count += 1
+            if written_count > 0:
+                spool.seek(0)
+                return spool, zip_stem
+            spool.close()
+        except Exception:
+            spool.close()
+            raise
+
+        # 仅在整批文件于打包瞬间全部滚动切换时短暂重试 1 次
+        if build_attempt == 0:
+            time.sleep(0.01)
+
+    raise HTTPException(status_code=404, detail="Not Found")
+
+
 async def _build_log_zip_response(name: str) -> StreamingResponse:
     """
-    将指定日志标识对应的日志文件打包为 zip 响应。
-
-    打包前逐个校验文件仍位于日志根目录内，避免符号链接或并发文件变更绕过
-    `name` 到固定目录的映射约束。zip 内使用日志根目录相对路径，便于区分
-    主程序日志与插件日志。
+    将指定日志目标对应的日志文件流式打包为 zip 响应，分块传输并在结束后释放临时文件。
     """
-    zip_data, zip_stem = await anyio.to_thread.run_sync(_build_log_zip_data, name)
+    spool, zip_stem = await anyio.to_thread.run_sync(_build_log_zip_spool, name)
     headers = {
         "Content-Disposition": f'attachment; filename="{zip_stem}.zip"'
     }
+
+    async def _zip_chunk_generator():
+        try:
+            while True:
+                chunk = await anyio.to_thread.run_sync(
+                    spool.read, _LOG_DOWNLOAD_CHUNK_SIZE
+                )
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            await anyio.to_thread.run_sync(spool.close)
+
     return StreamingResponse(
-        iter([zip_data]),
+        _zip_chunk_generator(),
         media_type="application/zip",
         headers=headers,
     )
-
-
-def _build_log_zip_data(name: str) -> tuple[bytes, str]:
-    """
-    同步生成日志 zip 内容和文件名前缀。
-
-    日志收集、路径解析、文件读取和压缩都属于可能阻塞的本地 I/O；调用方需要
-    将本函数放到 worker thread 中执行，避免日志下载占用 ASGI 事件循环。
-    """
-    log_files = _collect_named_log_files(name)
-    if not log_files:
-        raise HTTPException(status_code=404, detail="Not Found")
-
-    log_root = settings.LOG_PATH
-    zip_buffer = io.BytesIO()
-    filename_time = datetime.now().strftime("%Y%m%d-%H%M%S")
-    safe_name = (name or "logs").strip().lower() or "logs"
-    zip_stem = f"{safe_name}-logs-{filename_time}"
-    with zipfile.ZipFile(zip_buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for log_file in log_files:
-            if not SecurityUtils.is_safe_path(
-                base_path=log_root,
-                user_path=log_file,
-            ):
-                raise HTTPException(status_code=404, detail="Not Found")
-            arcname = f"{zip_stem}/{log_file.name}"
-            archive.write(log_file, arcname)
-
-    zip_buffer.seek(0)
-    return zip_buffer.getvalue(), zip_stem
 
 
 def _validate_nettest_url(url: str) -> Optional[str]:
@@ -1253,6 +1460,80 @@ async def get_message(
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
+class _ReversedLogChunkReader:
+    """
+    从文件尾部按固定字节块倒序读取并按行反转输出，精确等价于
+    `"\\n".join(text.split("\\n")[::-1])`，同时避免一次性将大文件读入事件循环内存。
+    """
+
+    def __init__(self, file_path: Path, chunk_size: int = _LOG_REVERSE_CHUNK_SIZE):
+        self._file = open(file_path, "rb")
+        self._chunk_size = max(1, int(chunk_size))
+        self._file.seek(0, os.SEEK_END)
+        self._pos = self._file.tell()
+        self._carry = b""
+        self._strip_trailing_cr = False
+        self._emitted = False
+        self._done = self._pos == 0
+
+    @staticmethod
+    def _decode_and_reverse(raw: bytes) -> str:
+        """解码字节块、统一换行符并按行倒序拼接。"""
+        text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        return "\n".join(reversed(text.split("\n")))
+
+    def read_next_chunk(self) -> Optional[str]:
+        """读取并返回下一段倒序日志文本，到达文件开头后返回 None。"""
+        if self._done:
+            return None
+
+        while self._pos > 0:
+            read_size = min(self._chunk_size, self._pos)
+            self._pos -= read_size
+            self._file.seek(self._pos)
+            data = self._file.read(read_size)
+            if self._strip_trailing_cr:
+                if data.endswith(b"\r"):
+                    data = data[:-1]
+                self._strip_trailing_cr = False
+
+            buf = data + self._carry
+            if self._pos > 0:
+                nl_idx = buf.find(b"\n")
+                if nl_idx == -1:
+                    self._carry = buf
+                    continue
+                if nl_idx == 0:
+                    # 块首的 \n 可能与前一块末尾的 \r 组成 CRLF，标记后在上一块去尾
+                    self._carry = b""
+                    self._strip_trailing_cr = True
+                elif buf[nl_idx - 1 : nl_idx] == b"\r":
+                    self._carry = buf[: nl_idx - 1]
+                else:
+                    self._carry = buf[:nl_idx]
+                ready = buf[nl_idx + 1 :]
+                chunk = self._decode_and_reverse(ready)
+                prefix = "\n" if self._emitted else ""
+                self._emitted = True
+                return f"{prefix}{chunk}"
+
+            # 到达文件开头，输出最后剩余内容
+            self._carry = b""
+            self._done = True
+            chunk = self._decode_and_reverse(buf)
+            prefix = "\n" if self._emitted else ""
+            self._emitted = True
+            return f"{prefix}{chunk}"
+
+        self._done = True
+        return None
+
+    def close(self) -> None:
+        """关闭底层只读文件句柄。"""
+        if not self._file.closed:
+            self._file.close()
+
+
 @router.get("/logging", summary="实时日志")
 async def get_logging(
     request: Request,
@@ -1261,9 +1542,9 @@ async def get_logging(
     _: schemas.TokenPayload = Depends(_verify_log_resource_superuser),
 ):
     """
-    实时获取系统日志
-    length = -1 时, 返回text/plain
-    否则 返回格式SSE
+    实时获取系统日志。
+    length == -1 时以 text/plain 分块流式倒序返回全部日志；
+    否则返回 SSE 实时流，保持历史与实时 tail 零丢行并支持滚动轮转自动续传。
     """
     base_path = AsyncPath(settings.LOG_PATH)
     log_path = base_path / logfile
@@ -1277,103 +1558,374 @@ async def get_logging(
         raise HTTPException(status_code=404, detail="Not Found")
 
     async def log_generator():
+        f = None
         try:
-            # 使用固定大小的双向队列来限制内存使用
-            lines_queue = deque(maxlen=max(length, 50))
-            # 获取文件大小
-            file_stat = await log_path.stat()
-            file_size = file_stat.st_size
+            tail_limit = max(length if length is not None else 50, 50)
+            lines_queue = deque(maxlen=tail_limit)
 
-            # 读取历史日志
-            async with aiofiles.open(
-                log_path, mode="r", encoding="utf-8", errors="replace"
-            ) as f:
-                # 优化大文件读取策略
-                if file_size > 100 * 1024:
-                    # 只读取最后100KB的内容
-                    bytes_to_read = min(file_size, 100 * 1024)
-                    position = file_size - bytes_to_read
-                    await f.seek(position)
-                    content = await f.read()
-                    # 找到第一个完整的行
-                    first_newline = content.find("\n")
-                    if first_newline != -1:
-                        content = content[first_newline + 1 :]
-                else:
-                    # 小文件直接读取全部内容
-                    content = await f.read()
+            # 使用单一二进制文件句柄衔接尾部历史与实时 tail，避免关闭重开窗口丢日志
+            f = await aiofiles.open(log_path, mode="rb")
+            fd_stat = os.fstat(f.fileno())
+            current_ino = fd_stat.st_ino
+            file_size = fd_stat.st_size
 
-                # 按行分割并添加到队列，只保留非空行
-                lines = [line.strip() for line in content.splitlines() if line.strip()]
-                # 只取最后N行
-                for line in lines[-max(length, 50) :]:
-                    lines_queue.append(line)
+            if file_size > _LOG_HISTORY_MAX_BYTES:
+                position = file_size - _LOG_HISTORY_MAX_BYTES
+                await f.seek(position)
+                raw_history = await f.read()
+                first_newline = raw_history.find(b"\n")
+                if first_newline != -1:
+                    raw_history = raw_history[first_newline + 1 :]
+            else:
+                raw_history = await f.read()
 
-            # 输出历史日志
+            # 精确记录历史读取结束时的字节偏移，后续实时 tail 从此处无缝衔接
+            offset = await f.tell()
+            history_text = raw_history.decode("utf-8", errors="replace")
+            for line in history_text.splitlines():
+                stripped = line.strip()
+                if stripped:
+                    lines_queue.append(stripped)
+
+            last_emit_time = time.monotonic()
             for line in lines_queue:
+                last_emit_time = time.monotonic()
                 yield f"data: {line}\n\n"
 
-            # 实时监听新日志
-            async with aiofiles.open(
-                log_path, mode="r", encoding="utf-8", errors="replace"
-            ) as f:
-                # 移动文件指针到文件末尾，继续监听新增内容
-                await f.seek(0, 2)
-                # 记录初始文件大小
-                initial_stat = await log_path.stat()
-                initial_size = initial_stat.st_size
-                # 实时监听新日志，使用更短的轮询间隔
-                while not global_vars.is_system_stopped:
-                    if await request.is_disconnected():
-                        break
-                    # 检查文件是否有新内容
-                    current_stat = await log_path.stat()
-                    current_size = current_stat.st_size
-                    if current_size > initial_size:
-                        # 文件有新内容，读取新行
-                        line = await f.readline()
+            while not global_vars.is_system_stopped:
+                if await request.is_disconnected():
+                    break
+
+                try:
+                    path_stat = await log_path.stat()
+                except FileNotFoundError:
+                    # 轮转瞬间新文件尚未就位，先读尽旧句柄残留行后短暂等待
+                    while True:
+                        raw_line = await f.readline()
+                        if not raw_line:
+                            break
+                        offset = await f.tell()
+                        line = raw_line.decode("utf-8", errors="replace").strip()
                         if line:
-                            line = line.strip()
+                            last_emit_time = time.monotonic()
+                            yield f"data: {line}\n\n"
+                    await asyncio.sleep(_LOG_SSE_POLL_INTERVAL)
+                    continue
+
+                inode_changed = path_stat.st_ino != current_ino
+                truncated = path_stat.st_size < offset
+
+                if inode_changed or truncated:
+                    # 发生 rollover 时先排空旧句柄残留行，避免旧卷末尾日志丢失
+                    if inode_changed:
+                        while True:
+                            raw_line = await f.readline()
+                            if not raw_line:
+                                break
+                            offset = await f.tell()
+                            line = raw_line.decode("utf-8", errors="replace").strip()
                             if line:
+                                last_emit_time = time.monotonic()
                                 yield f"data: {line}\n\n"
-                        initial_size = current_size
-                    else:
-                        # 没有新内容，短暂等待
-                        await asyncio.sleep(0.5)
+
+                    await f.close()
+                    f = None
+                    try:
+                        f = await aiofiles.open(log_path, mode="rb")
+                    except FileNotFoundError:
+                        await asyncio.sleep(_LOG_SSE_POLL_INTERVAL)
+                        continue
+                    new_stat = os.fstat(f.fileno())
+                    current_ino = new_stat.st_ino
+                    offset = 0
+
+                    # 立即读尽新文件已写入内容，不额外空等一个轮询周期
+                    while True:
+                        raw_line = await f.readline()
+                        if not raw_line:
+                            break
+                        offset = await f.tell()
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if line:
+                            last_emit_time = time.monotonic()
+                            yield f"data: {line}\n\n"
+                    continue
+
+                if path_stat.st_size > offset:
+                    # 循环读尽全部新增行并推进精确字节偏移，避免批量写入只推首行丢尾
+                    while True:
+                        raw_line = await f.readline()
+                        if not raw_line:
+                            break
+                        offset = await f.tell()
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if line:
+                            last_emit_time = time.monotonic()
+                            yield f"data: {line}\n\n"
+                else:
+                    now = time.monotonic()
+                    if now - last_emit_time >= _LOG_SSE_HEARTBEAT_INTERVAL:
+                        last_emit_time = now
+                        yield ": keepalive\n\n"
+                    await asyncio.sleep(_LOG_SSE_POLL_INTERVAL)
         except asyncio.CancelledError:
             return
         except Exception as err:
             logger.error(f"日志读取异常: {err}")
             yield f"data: 日志读取异常: {err}\n\n"
+        finally:
+            if f is not None:
+                try:
+                    await f.close()
+                except Exception:
+                    pass
 
     # 根据length参数返回不同的响应
     if length == -1:
-        # 返回全部日志作为文本响应
         if not await log_path.exists():
             return Response(content="日志文件不存在！", media_type="text/plain")
         try:
-            # 使用 aiofiles 异步读取文件
-            async with aiofiles.open(
-                log_path, mode="r", encoding="utf-8", errors="replace"
-            ) as file:
-                text = await file.read()
-            # 倒序输出
-            text = "\n".join(text.split("\n")[::-1])
-            return Response(content=text, media_type="text/plain")
+            reader = await anyio.to_thread.run_sync(
+                _ReversedLogChunkReader,
+                Path(str(log_path)),
+                _LOG_REVERSE_CHUNK_SIZE,
+            )
         except Exception as e:
             return Response(content=f"读取日志文件失败: {e}", media_type="text/plain")
+
+        async def reversed_log_stream():
+            try:
+                while True:
+                    chunk = await anyio.to_thread.run_sync(reader.read_next_chunk)
+                    if chunk is None:
+                        break
+                    yield chunk
+            finally:
+                await anyio.to_thread.run_sync(reader.close)
+
+        return StreamingResponse(reversed_log_stream(), media_type="text/plain")
     else:
-        # 返回SSE流响应
-        return StreamingResponse(log_generator(), media_type="text/event-stream")
+        return StreamingResponse(
+            log_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+
+@router.get(
+    "/logging/scopes",
+    summary="查询日志板块与配额概览",
+    response_model=schemas.LogScopesResponse,
+)
+async def get_logging_scopes(
+    _: schemas.TokenPayload = Depends(_verify_log_resource_superuser),
+) -> schemas.LogScopesResponse:
+    """
+    返回全部 11 个系统日志板块与独立插件日志板块的大小、最新序号及近 1 小时告警错误统计。
+    """
+    return await anyio.to_thread.run_sync(LogHelper().get_scopes_info)
+
+
+@router.get(
+    "/logging/query",
+    summary="多板块结构化日志查询与历史分页",
+    response_model=schemas.LogQueryResponse,
+)
+async def query_logging(
+    scope: str = "all",
+    level: Optional[str] = None,
+    q: Optional[str] = None,
+    trace_id: Optional[str] = None,
+    subscribe_id: Optional[int] = None,
+    workflow_id: Optional[int] = None,
+    since: Optional[int] = None,
+    until: Optional[int] = None,
+    before_cursor: Optional[str] = None,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 200,
+    _: schemas.TokenPayload = Depends(_verify_log_resource_superuser),
+) -> schemas.LogQueryResponse:
+    """
+    按板块、级别、关键词、链路标签与时间区间查询结构化日志，支持向上翻页加载历史轮转文件。
+    """
+    try:
+        return await LogHelper().async_query(
+            scope=scope,
+            level=level,
+            q=q,
+            trace_id=trace_id,
+            subscribe_id=subscribe_id,
+            workflow_id=workflow_id,
+            since=since,
+            until=until,
+            before_cursor=before_cursor,
+            limit=limit,
+        )
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+
+
+@router.get("/logging/stream", summary="多板块事件驱动实时日志流")
+async def stream_logging(
+    request: Request,
+    scope: str = "all",
+    level: Optional[str] = None,
+    q: Optional[str] = None,
+    trace_id: Optional[str] = None,
+    subscribe_id: Optional[int] = None,
+    workflow_id: Optional[int] = None,
+    after_seq: Optional[int] = None,
+    initial_limit: Annotated[int, Query(ge=0, le=1000)] = 100,
+    last_event_id: Annotated[Optional[str], Header(alias="Last-Event-ID")] = None,
+    _: schemas.TokenPayload = Depends(_verify_log_resource_superuser),
+) -> StreamingResponse:
+    """
+    基于内存广播器的事件驱动批量 SSE 日志流（零磁盘 stat 轮询）。
+
+    支持 ``after_seq`` 与 ``Last-Event-ID`` 断点续传；实时阶段每 100ms 或累计 50 条
+    合并输出 ``event: batch`` 帧，空闲每 15 秒发送 ``: keepalive`` 心跳。
+    """
+    try:
+        normalized_scope, _ = normalize_scope_identifier(scope)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+
+    # 解析断点续传序号：显式 query 参数 after_seq 优先，其次读取 Last-Event-ID 请求头
+    effective_after_seq = after_seq
+    if effective_after_seq is None:
+        raw_last_id = last_event_id
+        if raw_last_id is None and hasattr(request, "headers"):
+            raw_last_id = request.headers.get("last-event-id")
+        if raw_last_id is not None and str(raw_last_id).strip().isdigit():
+            effective_after_seq = int(str(raw_last_id).strip())
+
+    criteria = build_filter_criteria(
+        level=level,
+        q=q,
+        trace_id=trace_id,
+        subscribe_id=subscribe_id,
+        workflow_id=workflow_id,
+    )
+    helper = LogHelper()
+
+    def _encode_batch_frame(items: list[schemas.LogRecordItem], fallback_seq: int) -> tuple[str, int]:
+        """将结构化日志列表序列化为标准 SSE event: batch 帧。"""
+        max_seq = max((item.seq for item in items), default=fallback_seq)
+        event_id = max(max_seq, fallback_seq)
+        payload = json.dumps(
+            [item.model_dump() for item in items],
+            ensure_ascii=False,
+        )
+        return f"event: batch\nid: {event_id}\ndata: {payload}\n\n", event_id
+
+    async def batch_event_generator():
+        """按批次推送初始补发与实时保序 SSE 日志帧，空闲时输出心跳并在断连后注销订阅者。"""
+        loop = asyncio.get_running_loop()
+        # 先订阅再补发初始记录，避免建连窗口漏掉实时产生的日志
+        subscriber = helper.broadcaster.subscribe(
+            scope=normalized_scope,
+            criteria=criteria,
+            loop=loop,
+        )
+        try:
+            last_sent_seq = effective_after_seq or 0
+            initial_items = await anyio.to_thread.run_sync(
+                lambda: helper.get_stream_initial_records(
+                    scope=normalized_scope,
+                    level=level,
+                    q=q,
+                    trace_id=trace_id,
+                    subscribe_id=subscribe_id,
+                    workflow_id=workflow_id,
+                    after_seq=effective_after_seq,
+                    initial_limit=initial_limit,
+                )
+            )
+            last_emit_time = time.monotonic()
+            if initial_items:
+                frame, last_sent_seq = _encode_batch_frame(initial_items, last_sent_seq)
+                last_emit_time = time.monotonic()
+                yield frame
+
+            while not global_vars.is_system_stopped:
+                if await request.is_disconnected():
+                    break
+
+                # 等待首条实时日志，同时按空闲周期检查断连与发送心跳
+                now = time.monotonic()
+                until_heartbeat = max(
+                    0.0,
+                    _LOG_SSE_HEARTBEAT_INTERVAL - (now - last_emit_time),
+                )
+                wait_timeout = (
+                    min(_LOG_SSE_IDLE_CHECK_INTERVAL, until_heartbeat)
+                    if until_heartbeat > 0
+                    else _LOG_SSE_IDLE_CHECK_INTERVAL
+                )
+                try:
+                    first_item = await asyncio.wait_for(
+                        subscriber.queue.get(),
+                        timeout=max(0.01, wait_timeout),
+                    )
+                except asyncio.TimeoutError:
+                    now = time.monotonic()
+                    if now - last_emit_time >= _LOG_SSE_HEARTBEAT_INTERVAL:
+                        last_emit_time = now
+                        yield ": keepalive\n\n"
+                    continue
+
+                batch: list[schemas.LogRecordItem] = []
+                if first_item.seq <= 0 or first_item.seq > last_sent_seq:
+                    batch.append(first_item)
+
+                # 在 100ms 窗口内或达到 50 条上限前合并突发日志，优先无阻塞排空就绪队列
+                batch_deadline = time.monotonic() + _LOG_SSE_BATCH_INTERVAL
+                while len(batch) < _LOG_SSE_BATCH_SIZE:
+                    try:
+                        next_item = subscriber.queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        remaining = batch_deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        try:
+                            next_item = await asyncio.wait_for(
+                                subscriber.queue.get(),
+                                timeout=remaining,
+                            )
+                        except asyncio.TimeoutError:
+                            break
+                    if next_item.seq <= 0 or next_item.seq > last_sent_seq:
+                        batch.append(next_item)
+
+                if batch:
+                    frame, last_sent_seq = _encode_batch_frame(batch, last_sent_seq)
+                    last_emit_time = time.monotonic()
+                    yield frame
+        except asyncio.CancelledError:
+            return
+        finally:
+            helper.broadcaster.unsubscribe(subscriber)
+
+    return StreamingResponse(
+        batch_event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get("/logging/download/{name}", summary="下载日志")
 async def download_logging(
     name: str,
     _: schemas.TokenPayload = Depends(_verify_log_resource_superuser),
-):
+) -> StreamingResponse:
     """
-    按日志标识下载主程序或插件滚动日志，返回 zip 文件。
+    按目标标识（``moviepilot``、``all``、``scope:<id>``、``plugin:<id>`` 或旧格式 ``<plugin_id>``）
+    流式打包下载滚动日志 zip 文件。
     """
     return await _build_log_zip_response(name)
 

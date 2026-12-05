@@ -6,15 +6,17 @@ from abc import ABCMeta
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Optional, Any, Tuple, List, Set, Union, Dict
+from typing import TYPE_CHECKING, Optional, Any, Tuple, List, Set, Union, Dict
 
 from fastapi.concurrency import run_in_threadpool
-from qbittorrentapi import TorrentFilesList
-from transmission_rpc import File
+
+if TYPE_CHECKING:
+    from qbittorrentapi import TorrentFilesList
+    from transmission_rpc import File
 
 from app.core.cache import FileCache, AsyncFileCache, fresh, async_fresh
 from app.core.config import settings
-from app.core.context import Context, MediaInfo, SubtitleInfo, TorrentInfo
+from app.core.context import Context, MediaInfo, TorrentInfo
 from app.core.event import EventManager
 from app.core.meta import MetaBase
 from app.core.module import ModuleManager
@@ -301,7 +303,37 @@ class ChainBase(metaclass=ABCMeta):
     _OPTIONAL_MODULE_KWARGS = {
         "download": {"custom_words", "episode_selection"},
         "media_exists": {"raise_on_query_failure", "raise_exception"},
+        "filter_torrents": {"rejection_details", "custom_words"},
     }
+    # 走链式管道模式的列表型模块方法：上游模块返回的列表作为下游模块对应参数的输入，避免多模块 extend 翻倍
+    _PIPELINE_LIST_METHODS: Dict[str, Tuple[str, int]] = {
+        "filter_torrents": ("torrent_list", 1),
+    }
+
+    @classmethod
+    def _prepare_pipeline_call(
+            cls,
+            method: str,
+            result: Any,
+            args: tuple,
+            call_kwargs: dict,
+    ) -> Tuple[tuple, dict]:
+        """
+        为管道模式方法构造下游调用参数：若上游已产生列表结果，则替换目标输入参数。
+        """
+        pipeline_spec = cls._PIPELINE_LIST_METHODS.get(method)
+        if not pipeline_spec or not isinstance(result, list):
+            return args, call_kwargs
+        kw_name, pos_index = pipeline_spec
+        if kw_name in call_kwargs:
+            updated_kwargs = dict(call_kwargs)
+            updated_kwargs[kw_name] = result
+            return args, updated_kwargs
+        if len(args) > pos_index:
+            updated_args = list(args)
+            updated_args[pos_index] = result
+            return tuple(updated_args), call_kwargs
+        return args, call_kwargs
 
     @classmethod
     def _filter_optional_module_kwargs(
@@ -335,6 +367,7 @@ class ChainBase(metaclass=ABCMeta):
         执行插件模块
         """
         query_failure = result if isinstance(result, ExistMediaInfo) and result.query_failed else None
+        is_pipeline = method in self._PIPELINE_LIST_METHODS
         for plugin, module_dict in self.pluginmanager.get_plugin_modules().items():
             plugin_id, plugin_name = plugin
             if method in module_dict:
@@ -343,7 +376,14 @@ class ChainBase(metaclass=ABCMeta):
                     call_kwargs = self._filter_optional_module_kwargs(method, func, kwargs)
                     try:
                         logger.info(f"请求插件 {plugin_name} 执行：{method} ...")
-                        if self.__is_valid_empty(result):
+                        if is_pipeline:
+                            call_args, pipe_kwargs = self._prepare_pipeline_call(
+                                method, result, args, call_kwargs
+                            )
+                            temp = func(*call_args, **pipe_kwargs)
+                            if temp is not None:
+                                result = temp
+                        elif self.__is_valid_empty(result):
                             # 返回None，第一次执行或者需继续执行下一模块
                             result = func(*args, **call_kwargs)
                         elif isinstance(result, list):
@@ -372,6 +412,7 @@ class ChainBase(metaclass=ABCMeta):
         异步执行插件模块
         """
         query_failure = result if isinstance(result, ExistMediaInfo) and result.query_failed else None
+        is_pipeline = method in self._PIPELINE_LIST_METHODS
         for plugin, module_dict in self.pluginmanager.get_plugin_modules().items():
             plugin_id, plugin_name = plugin
             if method in module_dict:
@@ -380,7 +421,17 @@ class ChainBase(metaclass=ABCMeta):
                     call_kwargs = self._filter_optional_module_kwargs(method, func, kwargs)
                     try:
                         logger.info(f"请求插件 {plugin_name} 执行：{method} ...")
-                        if self.__is_valid_empty(result):
+                        if is_pipeline:
+                            call_args, pipe_kwargs = self._prepare_pipeline_call(
+                                method, result, args, call_kwargs
+                            )
+                            if inspect.iscoroutinefunction(func):
+                                temp = await func(*call_args, **pipe_kwargs)
+                            else:
+                                temp = await run_in_threadpool(func, *call_args, **pipe_kwargs)
+                            if temp is not None:
+                                result = temp
+                        elif self.__is_valid_empty(result):
                             # 返回None，第一次执行或者需继续执行下一模块
                             if inspect.iscoroutinefunction(func):
                                 result = await func(*args, **call_kwargs)
@@ -418,6 +469,7 @@ class ChainBase(metaclass=ABCMeta):
         """
         # 已失败的服务器仍可能持有后续服务器没有的集数，不能用部分结果推断缺集。
         query_failure = result if isinstance(result, ExistMediaInfo) and result.query_failed else None
+        is_pipeline = method in self._PIPELINE_LIST_METHODS
         logger.debug(f"请求系统模块执行：{method} ...")
         for module in sorted(
                 self.modulemanager.get_running_modules(method),
@@ -432,7 +484,14 @@ class ChainBase(metaclass=ABCMeta):
             try:
                 func = getattr(module, method)
                 call_kwargs = self._filter_optional_module_kwargs(method, func, kwargs)
-                if self.__is_valid_empty(result):
+                if is_pipeline:
+                    call_args, pipe_kwargs = self._prepare_pipeline_call(
+                        method, result, args, call_kwargs
+                    )
+                    temp = func(*call_args, **pipe_kwargs)
+                    if temp is not None:
+                        result = temp
+                elif self.__is_valid_empty(result):
                     # 返回None，第一次执行或者需继续执行下一模块
                     result = func(*args, **call_kwargs)
                 elif ObjectUtils.check_signature(func, result):
@@ -466,6 +525,7 @@ class ChainBase(metaclass=ABCMeta):
         异步执行系统模块
         """
         query_failure = result if isinstance(result, ExistMediaInfo) and result.query_failed else None
+        is_pipeline = method in self._PIPELINE_LIST_METHODS
         logger.debug(f"请求系统模块执行：{method} ...")
         for module in sorted(
                 self.modulemanager.get_running_modules(method),
@@ -480,7 +540,17 @@ class ChainBase(metaclass=ABCMeta):
             try:
                 func = getattr(module, method)
                 call_kwargs = self._filter_optional_module_kwargs(method, func, kwargs)
-                if self.__is_valid_empty(result):
+                if is_pipeline:
+                    call_args, pipe_kwargs = self._prepare_pipeline_call(
+                        method, result, args, call_kwargs
+                    )
+                    if inspect.iscoroutinefunction(func):
+                        temp = await func(*call_args, **pipe_kwargs)
+                    else:
+                        temp = await run_in_threadpool(func, *call_args, **pipe_kwargs)
+                    if temp is not None:
+                        result = temp
+                elif self.__is_valid_empty(result):
                     # 返回None，第一次执行或者需继续执行下一模块
                     if inspect.iscoroutinefunction(func):
                         result = await func(*args, **call_kwargs)
@@ -573,6 +643,7 @@ class ChainBase(metaclass=ABCMeta):
             doubanid: Optional[str],
             bangumiid: Optional[int],
             anilistid: Optional[int],
+            mediaid: Optional[str] = None,
     ) -> bool:
         """
         仅在名称识别场景下使用共享识别，显式ID识别不再重复回查
@@ -580,7 +651,7 @@ class ChainBase(metaclass=ABCMeta):
         return bool(
             settings.MEDIA_RECOGNIZE_SHARE
             and meta
-            and not any([tmdbid, doubanid, bangumiid, anilistid])
+            and not any([mediaid, tmdbid, doubanid, bangumiid, anilistid])
         )
 
     @staticmethod
@@ -704,6 +775,74 @@ class ChainBase(metaclass=ABCMeta):
             return "anilist", None, None, None, int(anilistid)
         return source, None, None, None, None
 
+    @classmethod
+    def _extract_recognize_params(
+            cls,
+            meta: Optional[MetaBase],
+            mtype: Optional[MediaType],
+            source: Optional[str],
+            mediaid: Optional[str],
+            tmdbid: Optional[int],
+            doubanid: Optional[str],
+            bangumiid: Optional[int],
+            anilistid: Optional[int],
+            episode_group: Optional[str],
+    ) -> Tuple[
+        Optional[MediaType],
+        Optional[str],
+        Optional[str],
+        Optional[int],
+        Optional[str],
+        Optional[int],
+        Optional[int],
+        Optional[str],
+    ]:
+        """
+        统一提取同步与异步媒体识别的来源 ID、媒体类型及剧集组参数。
+
+        当调用方已显式提供任意来源 ID（含非 TMDB ID）时，不再从 meta 补提其他来源 ID，
+        也不被标题推断类型误导，避免冲突 ID 覆盖或误判缺失。
+        """
+        has_explicit_id = any([mediaid, tmdbid, doubanid, bangumiid, anilistid])
+        if meta and not has_explicit_id:
+            if not tmdbid and hasattr(meta, "tmdbid"):
+                tmdbid = meta.tmdbid
+            if not doubanid and hasattr(meta, "doubanid"):
+                doubanid = meta.doubanid
+            if not bangumiid and hasattr(meta, "bangumiid"):
+                bangumiid = meta.bangumiid
+            if not anilistid and hasattr(meta, "anilistid"):
+                anilistid = meta.anilistid
+            if not source and hasattr(meta, "media_source"):
+                source = meta.media_source
+            if not mediaid and hasattr(meta, "media_id"):
+                mediaid = meta.media_id
+        requested_mediaid = mediaid
+        if not episode_group and hasattr(meta, "episode_group"):
+            episode_group = meta.episode_group
+        source, tmdbid, doubanid, bangumiid, anilistid = cls._resolve_media_source_params(
+            source=source,
+            mediaid=mediaid,
+            tmdbid=tmdbid,
+            doubanid=doubanid,
+            bangumiid=bangumiid,
+            anilistid=anilistid,
+        )
+        # 显式媒体 ID 由对应模块自行消歧，不能被标题推断类型误导。
+        has_resolved_id = any([requested_mediaid, tmdbid, doubanid, bangumiid, anilistid])
+        if not mtype and not has_resolved_id and meta and meta.type in [MediaType.TV, MediaType.MOVIE]:
+            mtype = meta.type
+        return (
+            mtype,
+            source,
+            requested_mediaid,
+            tmdbid,
+            doubanid,
+            bangumiid,
+            anilistid,
+            episode_group,
+        )
+
     def recognize_media(
             self,
             meta: MetaBase = None,
@@ -733,29 +872,26 @@ class ChainBase(metaclass=ABCMeta):
         :param cache:    是否使用缓存
         :return: 识别的媒体信息，包括剧集信息
         """
-        # 识别用名中含指定信息情形
-        if not tmdbid and hasattr(meta, "tmdbid"):
-            tmdbid = meta.tmdbid
-        if not doubanid and hasattr(meta, "doubanid"):
-            doubanid = meta.doubanid
-        if not source and hasattr(meta, "media_source"):
-            source = meta.media_source
-        if not mediaid and hasattr(meta, "media_id"):
-            mediaid = meta.media_id
-        requested_mediaid = mediaid
-        if not episode_group and hasattr(meta, "episode_group"):
-            episode_group = meta.episode_group
-        source, tmdbid, doubanid, bangumiid, anilistid = self._resolve_media_source_params(
+        (
+            mtype,
+            source,
+            requested_mediaid,
+            tmdbid,
+            doubanid,
+            bangumiid,
+            anilistid,
+            episode_group,
+        ) = self._extract_recognize_params(
+            meta=meta,
+            mtype=mtype,
             source=source,
             mediaid=mediaid,
             tmdbid=tmdbid,
             doubanid=doubanid,
             bangumiid=bangumiid,
             anilistid=anilistid,
+            episode_group=episode_group,
         )
-        # 显式 TMDB ID 由模块自行消歧，不能被标题推断类型误导。
-        if not mtype and not tmdbid and meta and meta.type in [MediaType.TV, MediaType.MOVIE]:
-            mtype = meta.type
         share_query_meta = share_meta or meta
         module_kwargs = {
             "meta": meta,
@@ -794,7 +930,12 @@ class ChainBase(metaclass=ABCMeta):
             return mediainfo
 
         if not source and self._can_use_media_recognize_share(
-                share_query_meta, tmdbid, doubanid, bangumiid, anilistid
+                share_query_meta,
+                tmdbid,
+                doubanid,
+                bangumiid,
+                anilistid,
+                mediaid=requested_mediaid,
         ):
             shared_cache_meta = self._snapshot_recognize_cache_meta(meta)
             shared_item = MoviePilotServerHelper.query_recognize_share(
@@ -853,29 +994,26 @@ class ChainBase(metaclass=ABCMeta):
         :param cache:    是否使用缓存
         :return: 识别的媒体信息，包括剧集信息
         """
-        # 识别用名中含指定信息情形
-        if not tmdbid and hasattr(meta, "tmdbid"):
-            tmdbid = meta.tmdbid
-        if not doubanid and hasattr(meta, "doubanid"):
-            doubanid = meta.doubanid
-        if not source and hasattr(meta, "media_source"):
-            source = meta.media_source
-        if not mediaid and hasattr(meta, "media_id"):
-            mediaid = meta.media_id
-        requested_mediaid = mediaid
-        if not episode_group and hasattr(meta, "episode_group"):
-            episode_group = meta.episode_group
-        source, tmdbid, doubanid, bangumiid, anilistid = self._resolve_media_source_params(
+        (
+            mtype,
+            source,
+            requested_mediaid,
+            tmdbid,
+            doubanid,
+            bangumiid,
+            anilistid,
+            episode_group,
+        ) = self._extract_recognize_params(
+            meta=meta,
+            mtype=mtype,
             source=source,
             mediaid=mediaid,
             tmdbid=tmdbid,
             doubanid=doubanid,
             bangumiid=bangumiid,
             anilistid=anilistid,
+            episode_group=episode_group,
         )
-        # 显式 TMDB ID 由模块自行消歧，不能被标题推断类型误导。
-        if not mtype and not tmdbid and meta and meta.type in [MediaType.TV, MediaType.MOVIE]:
-            mtype = meta.type
         share_query_meta = share_meta or meta
         module_kwargs = {
             "meta": meta,
@@ -914,7 +1052,12 @@ class ChainBase(metaclass=ABCMeta):
             return mediainfo
 
         if not source and self._can_use_media_recognize_share(
-                share_query_meta, tmdbid, doubanid, bangumiid, anilistid
+                share_query_meta,
+                tmdbid,
+                doubanid,
+                bangumiid,
+                anilistid,
+                mediaid=requested_mediaid,
         ):
             shared_cache_meta = self._snapshot_recognize_cache_meta(meta)
             shared_item = await MoviePilotServerHelper.async_query_recognize_share(
@@ -1303,23 +1446,6 @@ class ChainBase(metaclass=ABCMeta):
             "search_torrents", site=site, keyword=keyword, mtype=mtype, page=page
         )
 
-    def search_subtitles(
-            self,
-            site: dict,
-            keyword: str,
-            page: Optional[int] = 0,
-    ) -> List[SubtitleInfo]:
-        """
-        搜索一个站点的字幕资源。
-        :param site: 站点
-        :param keyword: 搜索关键词
-        :param page: 页码
-        :return: 字幕列表
-        """
-        return self.run_module(
-            "search_subtitles", site=site, keyword=keyword, page=page
-        )
-
     async def async_search_torrents(
             self,
             site: dict,
@@ -1337,23 +1463,6 @@ class ChainBase(metaclass=ABCMeta):
         """
         return await self.async_run_module(
             "async_search_torrents", site=site, keyword=keyword, mtype=mtype, page=page
-        )
-
-    async def async_search_subtitles(
-            self,
-            site: dict,
-            keyword: str,
-            page: Optional[int] = 0,
-    ) -> List[SubtitleInfo]:
-        """
-        异步搜索一个站点的字幕资源。
-        :param site: 站点
-        :param keyword: 搜索关键词
-        :param page: 页码
-        :return: 字幕列表
-        """
-        return await self.async_run_module(
-            "async_search_subtitles", site=site, keyword=keyword, page=page
         )
 
     def refresh_torrents(
@@ -1400,12 +1509,16 @@ class ChainBase(metaclass=ABCMeta):
             torrent_list: List[TorrentInfo],
             mediainfo: MediaInfo = None,
             rejection_details: Optional[List[dict]] = None,
+            custom_words: Optional[List[str]] = None,
     ) -> List[TorrentInfo]:
         """
         过滤种子资源
-        :param rule_groups:  过滤规则组名称列表
-        :param torrent_list:  资源列表
-        :param mediainfo:  识别的媒体信息
+
+        :param rule_groups: 过滤规则组名称列表
+        :param torrent_list: 资源列表
+        :param mediainfo: 识别的媒体信息
+        :param rejection_details: 可选的具体排除原因收集列表
+        :param custom_words: 可选的自定义识别词列表，用于规则组合集集数与每集体积计算
         :return: 过滤后的资源列表，添加资源优先级
         """
         return self.run_module(
@@ -1414,6 +1527,7 @@ class ChainBase(metaclass=ABCMeta):
             torrent_list=torrent_list,
             mediainfo=mediainfo,
             rejection_details=rejection_details,
+            custom_words=custom_words,
         )
 
     def download(
@@ -1452,26 +1566,6 @@ class ChainBase(metaclass=ABCMeta):
             downloader=downloader,
             custom_words=custom_words,
             episode_selection=episode_selection,
-        )
-
-    def download_added(
-            self,
-            context: Context,
-            download_dir: Path,
-            torrent_content: Union[str, bytes] = None,
-    ) -> None:
-        """
-        添加下载任务成功后，从站点下载字幕，保存到下载目录
-        :param context:  上下文，包括识别信息、媒体信息、种子信息
-        :param download_dir:  下载目录
-        :param torrent_content:  种子内容，如果有则直接使用该内容，否则从context中获取种子文件路径
-        :return: None，该方法可被多个模块同时处理
-        """
-        return self.run_module(
-            "download_added",
-            context=context,
-            torrent_content=torrent_content,
-            download_dir=download_dir,
         )
 
     def list_torrents(
@@ -1669,7 +1763,7 @@ class ChainBase(metaclass=ABCMeta):
 
     def torrent_files(
             self, tid: str, downloader: Optional[str] = None
-    ) -> Optional[Union[TorrentFilesList, List[File]]]:
+    ) -> Optional[Union["TorrentFilesList", List["File"]]]:
         """
         获取种子文件
         :param tid:  种子Hash

@@ -263,7 +263,7 @@ def incoming_verify(
 ) -> Any:
     """响应消息渠道的回调验证请求。"""
     logger.info(
-        f"收到验证请求: token={token}, echostr={echostr}, "
+        f"收到验证请求: echostr={echostr}, "
         f"msg_signature={msg_signature}, timestamp={timestamp}, nonce={nonce}"
     )
     if echostr and msg_signature and timestamp and nonce:

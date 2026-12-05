@@ -57,32 +57,6 @@ def test_resource_search_forwards_custom_plugin_source(monkeypatch) -> None:
     assert captured["mtype"] == MediaType.TV
 
 
-def test_subtitle_search_forwards_anilist_identity(monkeypatch) -> None:
-    """字幕搜索 API 应把 AniList 身份传给字幕搜索链。"""
-    captured = {}
-
-    class FakeSearchChain:
-        """记录字幕搜索链收到的统一身份。"""
-
-        async def async_search_subtitles_by_id(self, **kwargs):
-            """保存字幕搜索参数并返回空结果。"""
-            captured.update(kwargs)
-            return []
-
-    monkeypatch.setattr(search_endpoint, "SearchChain", FakeSearchChain)
-
-    source, message = asyncio.run(
-        search_endpoint._build_subtitle_search_source(
-            mediaid="anilist:154587",
-            mtype="tv",
-        )
-    )
-    assert message == ""
-    assert asyncio.run(source) == []
-    assert captured["source"] == "anilist"
-    assert captured["mediaid"] == "154587"
-
-
 def test_media_detail_forwards_custom_plugin_source(monkeypatch) -> None:
     """媒体详情 API 应允许插件自定义来源处理原生 ID。"""
     captured = {}

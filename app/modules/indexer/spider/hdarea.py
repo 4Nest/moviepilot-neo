@@ -4,7 +4,6 @@ import json
 import re
 import time
 from typing import List, Optional, Tuple
-from urllib.parse import parse_qs, urlparse
 
 from app.core.config import settings
 from app.log import logger
@@ -15,7 +14,7 @@ from app.utils.string import StringUtils
 
 class HDAreaSpider:
     """
-    HDArea API v1 索引器，负责种子搜索、两段式短效下载与外挂字幕检索
+    HDArea API v1 索引器，负责种子搜索与两段式短效下载
     """
 
     _size = 100
@@ -464,162 +463,3 @@ class HDAreaSpider:
             operation="搜索",
         )
         return self._process_search_response(response)
-
-    def _parse_subtitles(self, items: List[dict]) -> List[dict]:
-        """
-        将 HDArea 字幕条目转换为 MoviePilot SubtitleInfo 兼容字典
-
-        :param items: 接口返回的字幕 items 数组
-        :return: 标准字幕字典列表
-        """
-        subtitles: List[dict] = []
-        for item in items or []:
-            if not isinstance(item, dict):
-                continue
-            download_url = item.get("download_url")
-            title = item.get("title") or item.get("filename")
-            language = item.get("language") or "未知"
-            size = int(item.get("size") or 0)
-            if not download_url or not title or size <= 0:
-                continue
-            torrent_id = item.get("torrent_id")
-            sub_id = item.get("id")
-            subtitles.append({
-                "title": title,
-                "description": item.get("filename") or "",
-                "enclosure": download_url,
-                "page_url": (
-                    f"{self._site_url}details.php?id={torrent_id}"
-                    if torrent_id is not None
-                    else self._site_url
-                ),
-                "language": language,
-                "size": size,
-                "pubdate": StringUtils.unify_datetime_str(item.get("added")),
-                "grabs": int(item.get("hits") or 0),
-                "uploader": item.get("uploader"),
-                "torrent_id": str(torrent_id) if torrent_id is not None else None,
-                "subtitle_id": str(sub_id) if sub_id is not None else None,
-                "file_name": item.get("filename"),
-            })
-        return subtitles
-
-    def search_subtitles(
-        self,
-        keyword: Optional[str] = None,
-        page: Optional[int] = 0,
-    ) -> Tuple[bool, List[dict]]:
-        """
-        同步搜索 HDArea 外挂字幕列表
-
-        :param keyword: 搜索关键词
-        :param page: 从 0 开始的页码
-        :return: (是否出错, 字幕字典列表)
-        """
-        if not self._api_key:
-            logger.warning(f"{self._name} 未配置 API Key，无法搜索字幕")
-            return True, []
-        params = {
-            "page": max(int(page or 0), 0),
-            "per_page": self._size,
-        }
-        if keyword:
-            params["q"] = str(keyword).strip()
-        response = self._get_with_retry(
-            url=f"{self._api_url}/subtitles",
-            params=params,
-            operation="字幕搜索",
-        )
-        data = self._response_data(response, "字幕搜索")
-        if data is None:
-            return True, []
-        return False, self._parse_subtitles(data.get("items") or [])
-
-    async def async_search_subtitles(
-        self,
-        keyword: Optional[str] = None,
-        page: Optional[int] = 0,
-    ) -> Tuple[bool, List[dict]]:
-        """
-        异步搜索 HDArea 外挂字幕列表
-
-        :param keyword: 搜索关键词
-        :param page: 从 0 开始的页码
-        :return: (是否出错, 字幕字典列表)
-        """
-        if not self._api_key:
-            logger.warning(f"{self._name} 未配置 API Key，无法搜索字幕")
-            return True, []
-        params = {
-            "page": max(int(page or 0), 0),
-            "per_page": self._size,
-        }
-        if keyword:
-            params["q"] = str(keyword).strip()
-        response = await self._async_get_with_retry(
-            url=f"{self._api_url}/subtitles",
-            params=params,
-            operation="字幕搜索",
-        )
-        data = self._response_data(response, "字幕搜索")
-        if data is None:
-            return True, []
-        return False, self._parse_subtitles(data.get("items") or [])
-
-    @staticmethod
-    def _extract_torrent_id(page_url: str) -> Optional[str]:
-        """
-        从种子详情页 URL 中提取数字种子 ID
-
-        :param page_url: 详情页地址（如 details.php?id=12345）
-        :return: 种子 ID 字符串，无法提取时返回 None
-        """
-        if not page_url:
-            return None
-        parsed = urlparse(page_url)
-        query_ids = parse_qs(parsed.query).get("id") or []
-        for candidate in query_ids:
-            if str(candidate).strip().isdigit():
-                return str(candidate).strip()
-        tail = parsed.path.rstrip("/").rsplit("/", 1)[-1]
-        if tail.isdigit():
-            return tail
-        return None
-
-    def get_subtitle_links(self, page_url: str) -> List[str]:
-        """
-        根据种子详情页地址获取关联的外挂字幕下载直链
-
-        :param page_url: 种子详情页地址
-        :return: 字幕下载直链列表
-        """
-        torrent_id = self._extract_torrent_id(page_url)
-        if not torrent_id:
-            return []
-        return self.get_subtitle_links_by_id(torrent_id)
-
-    def get_subtitle_links_by_id(self, torrent_id: str) -> List[str]:
-        """
-        根据种子 ID 查询所有关联的外挂字幕短效下载链接
-
-        :param torrent_id: 种子 ID
-        :return: 字幕下载直链列表
-        """
-        if not self._api_key or not torrent_id:
-            return []
-        response = self._get_with_retry(
-            url=f"{self._api_url}/subtitles",
-            params={"torrent_id": torrent_id},
-            operation="获取种子字幕",
-        )
-        data = self._response_data(response, "获取种子字幕")
-        if not data:
-            return []
-        links: List[str] = []
-        for item in data.get("items") or []:
-            if not isinstance(item, dict):
-                continue
-            dl_url = item.get("download_url")
-            if dl_url and dl_url not in links:
-                links.append(dl_url)
-        return links

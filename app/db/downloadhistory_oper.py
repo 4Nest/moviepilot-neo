@@ -23,11 +23,41 @@ class DownloadHistoryOper(DbOper):
         """
         return DownloadHistory.get_by_hash(self._db, download_hash)
 
-    def list_by_subscribe(self, subscribe_id: int) -> List[DownloadHistory]:
+    def list_by_subscribe(
+        self,
+        subscribe_id: int,
+        mtype: Optional[str] = None,
+        tmdbid: Optional[int] = None,
+        doubanid: Optional[str] = None,
+        bangumiid: Optional[int] = None,
+        anilistid: Optional[int] = None,
+        media_source: Optional[str] = None,
+        media_id: Optional[str] = None,
+    ) -> List[DownloadHistory]:
         """
-        按订阅 ID 查询其全部下载历史
+        按订阅 ID 查询其下载历史，支持可选媒体类型与多源媒体身份过滤。
+
+        :param subscribe_id: 订阅 ID
+        :param mtype: 可选媒体类型（电影/电视剧）
+        :param tmdbid: 可选 TMDB ID
+        :param doubanid: 可选豆瓣 ID
+        :param bangumiid: 可选 Bangumi ID
+        :param anilistid: 可选 AniList ID
+        :param media_source: 可选统一媒体数据源
+        :param media_id: 可选统一数据源原生 ID
+        :return: 匹配的下载历史列表
         """
-        return DownloadHistory.list_by_subscribe(self._db, subscribe_id)
+        return DownloadHistory.list_by_subscribe(
+            self._db,
+            subscribe_id,
+            mtype=mtype,
+            tmdbid=tmdbid,
+            doubanid=doubanid,
+            bangumiid=bangumiid,
+            anilistid=anilistid,
+            media_source=media_source,
+            media_id=media_id,
+        )
 
     def get_by_hashes(self, download_hashes: List[str]) -> Dict[str, DownloadHistory]:
         """
@@ -199,3 +229,33 @@ class DownloadHistoryOper(DbOper):
         删除下载文件记录
         """
         DownloadFiles.delete(self._db, downloadfileid)
+
+    def delete_before(
+            self,
+            before_time: str,
+            limit: Optional[int] = 500,
+    ) -> int:
+        """
+        分批删除指定时间之前的下载历史记录。
+
+        :param before_time: 截止时间字符串（早于该时间的记录将被清理）
+        :param limit: 单批最大删除条数
+        :return: 本批实际删除记录数
+        """
+        return DownloadHistory.delete_before(
+            db=self._db,
+            before_time=before_time,
+            limit=limit,
+        )
+
+    def delete_orphan_files(self, limit: Optional[int] = 500) -> int:
+        """
+        分批删除已失去主下载历史关联的孤儿下载文件记录。
+
+        :param limit: 单批最大删除条数
+        :return: 本批实际删除记录数
+        """
+        return DownloadFiles.delete_orphans(
+            db=self._db,
+            limit=limit,
+        )

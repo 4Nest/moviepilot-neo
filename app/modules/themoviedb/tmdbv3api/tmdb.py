@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 
 
 class TMDb(object):
+    """TMDB API 基础请求客户端。"""
+
     _RESPONSE_SNAPSHOT_MARKER = "__mp_tmdb_response_snapshot__"
 
     def __init__(self, session=None, language=None):
@@ -33,6 +35,8 @@ class TMDb(object):
         self._total_pages = None
 
         self._owns_session = session is None
+        # 超时必须在创建同步/异步客户端前赋值，确保 _init_session 与 AsyncRequestUtils 均生效。
+        self._timeout = 15
         self._init_session(session=session)
 
         # TMDB 在部分代理和运营商链路下的 HTTP/2 长连接偶发卡死，识别路径优先保证稳定性。
@@ -40,21 +44,22 @@ class TMDb(object):
             ua=settings.NORMAL_USER_AGENT,
             proxies=self.proxies,
             http2=False,
+            timeout=self._timeout,
         )
 
         self._remaining = 40
         self._reset = None
-        self._timeout = 15
 
     def _init_session(self, session=None):
         """
-        初始化同步请求会话。
+        初始化同步请求会话，并透传实例声明的请求超时时间。
         """
         self._session = session or requests.Session()
         self._req = RequestUtils(
             ua=settings.NORMAL_USER_AGENT,
             session=self._session,
             proxies=self.proxies,
+            timeout=self._timeout,
         )
 
     def _reset_owned_session(self):

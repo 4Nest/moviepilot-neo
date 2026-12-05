@@ -1,4 +1,5 @@
 import os
+import re
 from copy import deepcopy
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -13,6 +14,7 @@ from app.core.context import Context, MediaInfo
 from app.core.event import eventmanager, Event
 from app.core.meta import MetaBase
 from app.core.metainfo import MetaInfo, MetaInfoPath
+from app.db.mediaserver_oper import MediaServerOper
 from app.db.systemconfig_oper import SystemConfigOper
 from app.log import logger
 from app.schemas import FileItem
@@ -26,9 +28,12 @@ from app.schemas.types import (
     SystemConfigKey,
 )
 from app.utils.http import RequestUtils
+from app.utils.media import normalize_media_source, resolve_media_identity
 from app.utils.mixins import ConfigReloadMixin
 from app.utils.singleton import Singleton
 from app.utils.string import StringUtils
+
+_IMDB_ID_PATTERN = re.compile(r"^tt\d+$", re.IGNORECASE)
 
 recognize_lock = Lock()
 scraping_lock = Lock()
@@ -285,9 +290,13 @@ class MediaChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             return
         try:
             logger.info(f"正在下载图片：{url} ...")
-            request_utils = RequestUtils(
-                proxies=settings.PROXY, ua=settings.NORMAL_USER_AGENT
-            )
+            request_kwargs = {
+                "proxies": settings.PROXY,
+                "ua": settings.NORMAL_USER_AGENT,
+            }
+            if "doubanio.com" in url:
+                request_kwargs["referer"] = "https://movie.douban.com/"
+            request_utils = RequestUtils(**request_kwargs)
             with request_utils.get_stream(url=url) as r:
                 if r and r.status_code == 200:
                     tmp_file_path = None
@@ -580,7 +589,7 @@ class MediaChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 mediainfo = native_fn()
         else:
             # 原生优先
-            logger.info(f"开始识别标题：{log_name} ...")
+            logger.debug(f"开始识别标题：{log_name} ...")
             mediainfo = native_fn()
             if not mediainfo and plugin_available:
                 logger.info(
@@ -680,6 +689,15 @@ class MediaChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         for field in ("imdb_id", "tvdb_id", "collection_id"):
             if not getattr(mediainfo, field, None):
                 setattr(mediainfo, field, getattr(tmdb_media, field, None))
+        source, source_id = resolve_media_identity(media=mediainfo)
+        if source and source != "themoviedb" and source_id:
+            MediaServerOper.cache_tmdb_mapping(
+                source,
+                source_id,
+                tmdb_media.tmdb_id,
+                mtype=tmdb_media.type.value if tmdb_media.type else None,
+                season=tmdb_media.season if tmdb_media.season is not None else mediainfo.season,
+            )
         return mediainfo
 
     def supplement_tmdb_info(
@@ -771,7 +789,7 @@ class MediaChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         if not mediainfo:
             return None
         # 识别成功
-        logger.info(
+        logger.debug(
             f"{title} 识别到媒体信息：{mediainfo.type.value} {mediainfo.title_year}"
         )
         if obtain_images:
@@ -961,6 +979,13 @@ class MediaChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             if tmdbinfo:
                 # 合季季后返回
                 tmdbinfo["season"] = meta.begin_season
+                MediaServerOper.cache_tmdb_mapping(
+                    "douban",
+                    doubanid,
+                    tmdbinfo.get("id"),
+                    mtype=(mtype or meta.type).value if (mtype or meta.type) else None,
+                    season=meta.begin_season,
+                )
         return tmdbinfo
 
     def get_tmdbinfo_by_bangumiid(self, bangumiid: int) -> Optional[dict]:
@@ -981,14 +1006,215 @@ class MediaChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             meta_names = list(
                 dict.fromkeys([k for k in [meta_cn.name, meta.name] if k])
             )
+            media_type = MediaInfo.get_bangumi_media_type(bangumiinfo)
             tmdbinfo = self._match_tmdb_with_names(
                 meta_names=meta_names,
                 year=year,
-                mtype=MediaInfo.get_bangumi_media_type(bangumiinfo),
+                mtype=media_type,
                 season=meta.begin_season,
             )
+            if tmdbinfo:
+                MediaServerOper.cache_tmdb_mapping(
+                    "bangumi",
+                    bangumiid,
+                    tmdbinfo.get("id"),
+                    mtype=media_type.value if media_type else None,
+                    season=meta.begin_season,
+                )
             return tmdbinfo
         return None
+
+    def get_tmdbinfo_by_anilistid(self, anilistid: int) -> Optional[dict]:
+        """
+        根据 AniList ID 获取对应的 TMDB 信息。
+
+        :param anilistid: AniList 动画条目 ID
+        :return: 匹配到的 TMDB 信息字典，未命中时返回 None
+        """
+        anilistinfo = self.run_module("anilist_info", anilist_id=int(anilistid))
+        if not isinstance(anilistinfo, dict):
+            return None
+        title_obj = anilistinfo.get("title") or {}
+        raw_titles = [
+            title_obj.get("native"),
+            title_obj.get("english"),
+            title_obj.get("romaji"),
+            *(anilistinfo.get("synonyms") or []),
+        ]
+        meta_names = []
+        season = None
+        for raw_title in raw_titles:
+            if not raw_title or not str(raw_title).strip():
+                continue
+            parsed = MetaInfo(title=str(raw_title).strip())
+            if season is None and parsed.begin_season is not None:
+                season = parsed.begin_season
+            candidate = parsed.name or str(raw_title).strip()
+            if candidate and candidate not in meta_names:
+                meta_names.append(candidate)
+        if not meta_names:
+            return None
+        start_date = anilistinfo.get("startDate") or {}
+        year_val = start_date.get("year") or anilistinfo.get("seasonYear")
+        year = str(year_val) if year_val else None
+        media_type = (
+            MediaType.MOVIE
+            if anilistinfo.get("format") == "MOVIE"
+            else MediaType.TV
+        )
+        tmdbinfo = self._match_tmdb_with_names(
+            meta_names=meta_names,
+            year=year,
+            mtype=media_type,
+            season=season,
+        )
+        if tmdbinfo:
+            MediaServerOper.cache_tmdb_mapping(
+                "anilist",
+                anilistid,
+                tmdbinfo.get("id"),
+                mtype=media_type.value,
+                season=season,
+            )
+        return tmdbinfo
+
+    def get_tmdbinfo_by_imdbid(
+        self,
+        imdbid: str,
+        mtype: Optional[MediaType] = None,
+    ) -> Optional[dict]:
+        """
+        通过 TMDB `/find/{imdb_id}` 接口按 IMDb ID 精确查找对应的 TMDB 影视信息。
+
+        :param imdbid: IMDb 标识（如 tt1234567）
+        :param mtype: 可选媒体类型提示（电影或电视剧）
+        :return: 匹配到的 TMDB 条目字典（含 media_type 字段），未命中或查询失败返回 None
+        """
+        normalized_imdb = str(imdbid or "").strip().lower()
+        if not _IMDB_ID_PATTERN.fullmatch(normalized_imdb):
+            return None
+        from app.modules.themoviedb.tmdbv3api.objs.find import Find
+
+        finder = Find(language=settings.TMDB_LOCALE)
+        try:
+            payload = finder.find_by_imdb_id(normalized_imdb)
+        except Exception as err:
+            logger.warn(f"通过 IMDb ID {normalized_imdb} 查找 TMDB 信息失败：{err}")
+            return None
+        finally:
+            try:
+                finder.close()
+            except Exception:
+                pass
+        if not isinstance(payload, dict):
+            return None
+        movie_results = [item for item in (payload.get("movie_results") or []) if isinstance(item, dict)]
+        tv_results = [item for item in (payload.get("tv_results") or []) if isinstance(item, dict)]
+        selected: Optional[dict] = None
+        selected_type: Optional[MediaType] = None
+        if mtype == MediaType.MOVIE:
+            if movie_results:
+                selected, selected_type = dict(movie_results[0]), MediaType.MOVIE
+            elif tv_results:
+                selected, selected_type = dict(tv_results[0]), MediaType.TV
+        elif mtype == MediaType.TV:
+            if tv_results:
+                selected, selected_type = dict(tv_results[0]), MediaType.TV
+            elif movie_results:
+                selected, selected_type = dict(movie_results[0]), MediaType.MOVIE
+        elif movie_results:
+            selected, selected_type = dict(movie_results[0]), MediaType.MOVIE
+        elif tv_results:
+            selected, selected_type = dict(tv_results[0]), MediaType.TV
+        if not selected or not selected.get("id"):
+            return None
+        selected["media_type"] = selected_type
+        return selected
+
+    def resolve_tmdb_identity(
+        self,
+        *,
+        media_source: Optional[str] = None,
+        media_id: Optional[str] = None,
+        imdbid: Optional[str] = None,
+        mtype: Optional[MediaType] = None,
+    ) -> Optional[dict]:
+        """
+        将 IMDb ID 或非 TMDB 数据源身份投影为 TMDB 主身份信息。
+
+        优先使用精确的 IMDb `/find` 映射，其次复用本地已缓存映射，最后按来源调用对应跨源匹配。
+
+        :param media_source: 非 TMDB 数据源（douban/bangumi/anilist）
+        :param media_id: 非 TMDB 数据源原生标识
+        :param imdbid: 可选 IMDb 标识
+        :param mtype: 可选媒体类型提示
+        :return: 包含 id、media_type、可选 season 的字典，无法投影时返回 None
+        """
+        normalized_source = normalize_media_source(media_source)
+        normalized_id = str(media_id).strip() if media_id is not None and str(media_id).strip() else None
+        result: Optional[dict] = None
+
+        if imdbid:
+            result = self.get_tmdbinfo_by_imdbid(imdbid, mtype=mtype)
+
+        if not result and normalized_source and normalized_source != "themoviedb" and normalized_id:
+            cached_mapping = MediaServerOper.get_cached_tmdb_mapping(
+                normalized_source,
+                normalized_id,
+                mtype=mtype.value if mtype else None,
+            )
+            if cached_mapping and cached_mapping.get("tmdbid"):
+                mapped_type_val = cached_mapping.get("mtype")
+                mapped_mtype = (
+                    MediaType.MOVIE
+                    if mapped_type_val == "电影"
+                    else (MediaType.TV if mapped_type_val == "电视剧" else mtype)
+                )
+                result = {
+                    "id": int(cached_mapping["tmdbid"]),
+                    "media_type": mapped_mtype,
+                    "season": cached_mapping.get("season"),
+                }
+            elif normalized_source == "douban":
+                result = self.get_tmdbinfo_by_doubanid(doubanid=normalized_id, mtype=mtype)
+            elif normalized_source == "bangumi" and normalized_id.isdigit():
+                result = self.get_tmdbinfo_by_bangumiid(bangumiid=int(normalized_id))
+            elif normalized_source == "anilist" and normalized_id.isdigit():
+                result = self.get_tmdbinfo_by_anilistid(anilistid=int(normalized_id))
+
+        if (
+            isinstance(result, dict)
+            and result.get("id")
+            and normalized_source
+            and normalized_source != "themoviedb"
+            and normalized_id
+        ):
+            result = dict(result)
+            # 复用来源映射阶段写入的类型与季号元数据，不污染原 get_tmdbinfo_by_* 返回字典。
+            cached_after = MediaServerOper.get_cached_tmdb_mapping(
+                normalized_source,
+                normalized_id,
+                mtype=mtype.value if mtype else None,
+            )
+            if cached_after:
+                if not result.get("media_type") and cached_after.get("mtype"):
+                    result["media_type"] = (
+                        MediaType.MOVIE
+                        if cached_after["mtype"] == "电影"
+                        else MediaType.TV
+                    )
+                if result.get("season") is None and cached_after.get("season") is not None:
+                    result["season"] = cached_after["season"]
+            raw_type = result.get("media_type") or mtype
+            mapped_type_str = raw_type.value if isinstance(raw_type, MediaType) else str(raw_type or "") or None
+            MediaServerOper.cache_tmdb_mapping(
+                normalized_source,
+                normalized_id,
+                result.get("id"),
+                mtype=mapped_type_str,
+                season=result.get("season"),
+            )
+        return result
 
     def get_doubaninfo_by_tmdbid(
             self, tmdbid: int, mtype: MediaType = None, season: Optional[int] = None
@@ -1680,7 +1906,7 @@ class MediaChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 mediainfo = await native_fn()
         else:
             # 原生优先
-            logger.info(f"识别标题：{log_name} ...")
+            logger.debug(f"识别标题：{log_name} ...")
             mediainfo = await native_fn()
             if not mediainfo and plugin_available:
                 logger.info(
@@ -1764,7 +1990,7 @@ class MediaChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         )
         if not mediainfo:
             return None
-        logger.info(
+        logger.debug(
             f"{title} 识别到媒体信息：{mediainfo.type.value} {mediainfo.title_year}"
         )
         if obtain_images:
@@ -2013,6 +2239,13 @@ class MediaChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             if tmdbinfo:
                 # 合季季后返回
                 tmdbinfo["season"] = meta.begin_season
+                MediaServerOper.cache_tmdb_mapping(
+                    "douban",
+                    doubanid,
+                    tmdbinfo.get("id"),
+                    mtype=(mtype or meta.type).value if (mtype or meta.type) else None,
+                    season=meta.begin_season,
+                )
         return tmdbinfo
 
     async def async_get_tmdbinfo_by_bangumiid(self, bangumiid: int) -> Optional[dict]:
@@ -2033,12 +2266,21 @@ class MediaChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             meta_names = list(
                 dict.fromkeys([k for k in [meta_cn.name, meta.name] if k])
             )
+            media_type = MediaInfo.get_bangumi_media_type(bangumiinfo)
             tmdbinfo = await self._async_match_tmdb_with_names(
                 meta_names=meta_names,
                 year=year,
-                mtype=MediaInfo.get_bangumi_media_type(bangumiinfo),
+                mtype=media_type,
                 season=meta.begin_season,
             )
+            if tmdbinfo:
+                MediaServerOper.cache_tmdb_mapping(
+                    "bangumi",
+                    bangumiid,
+                    tmdbinfo.get("id"),
+                    mtype=media_type.value if media_type else None,
+                    season=meta.begin_season,
+                )
             return tmdbinfo
         return None
 

@@ -421,8 +421,8 @@ def test_indexer_reports_cooldown_and_exception_outcomes(monkeypatch):
     assert (error.reported, error.attempted, error.outcome) == (True, True, "error")
 
 
-def test_latest_context_returns_diagnostics_and_hides_subtitle_diagnostics(monkeypatch):
-    """上次资源搜索上下文应返回诊断与被过滤资源，字幕上下文不得泄漏资源数据。"""
+def test_latest_context_returns_diagnostics_and_rejected_results(monkeypatch):
+    """上次资源搜索上下文应返回诊断与被过滤资源。"""
 
     diagnostics = SearchDiagnostics(search_id="search-1").model_dump(mode="json")
     rejected_results = [{
@@ -433,18 +433,12 @@ def test_latest_context_returns_diagnostics_and_hides_subtitle_diagnostics(monke
     class FakeSearchChain:
         """提供已缓存的资源结果、被过滤资源和诊断。"""
 
-        result_type = "torrent"
-
         async def async_last_search_params(self):
-            """返回当前结果类型。"""
-            return {"keyword": "Demo", "result_type": self.result_type}
+            """返回当前搜索参数。"""
+            return {"keyword": "Demo", "result_type": "torrent"}
 
         async def async_last_search_results(self):
             """返回空资源结果。"""
-            return []
-
-        async def async_last_subtitle_search_results(self):
-            """返回空字幕结果。"""
             return []
 
         async def async_last_search_diagnostics(self):
@@ -460,11 +454,6 @@ def test_latest_context_returns_diagnostics_and_hides_subtitle_diagnostics(monke
     response = asyncio.run(search_endpoint.search_latest_context(_=None))
     assert response.data["diagnostics"] == diagnostics
     assert response.data["rejected_results"] == rejected_results
-
-    FakeSearchChain.result_type = "subtitle"
-    response = asyncio.run(search_endpoint.search_latest_context(_=None))
-    assert response.data["diagnostics"] is None
-    assert response.data["rejected_results"] == []
 
 
 def test_id_stream_forwards_and_caches_rejected_items(monkeypatch):

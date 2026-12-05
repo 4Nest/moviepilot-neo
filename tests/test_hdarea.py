@@ -1,4 +1,4 @@
-"""HDArea API v1 目录覆盖、种子与字幕检索、两段式下载、用户数据及连通性测试。"""
+"""HDArea API v1 目录覆盖、种子检索、两段式下载、用户数据及连通性测试。"""
 
 import asyncio
 from copy import deepcopy
@@ -20,7 +20,6 @@ from app.modules.indexer import IndexerModule
 from app.modules.indexer.parser.hdarea import HDAreaSiteUserInfo
 from app.modules.indexer.parser.nexus_php import NexusPhpSiteUserInfo
 from app.modules.indexer.spider.hdarea import HDAreaSpider
-from app.modules.subtitle import SubtitleModule
 from app.schemas import MediaType
 
 
@@ -360,70 +359,6 @@ def test_hdarea_two_stage_download_resolves_short_lived_token_without_cookie(
             False,
         )
     ]
-
-
-def test_hdarea_subtitle_search_and_detail_subtitle_links(monkeypatch):
-    """字幕检索与下载器字幕自动提取均应走 /api/v1/subtitles 接口。"""
-    subtitle_payload = {
-        "success": True,
-        "code": 0,
-        "data": {
-            "items": [
-                {
-                    "id": 8193,
-                    "torrent_id": 454829,
-                    "lang_id": 25,
-                    "language": "简体中文",
-                    "title": "Dune.Part.Two.2024.chs",
-                    "filename": "Dune.Part.Two.2024.chs.ass",
-                    "ext": "ass",
-                    "size": 100936,
-                    "hits": 5,
-                    "uploader": "anonymous",
-                    "added": "2026-11-07 12:48:26",
-                    "download_url": "https://hdarea.club/downloadsubs.php?torrentid=454829&subid=8193&dl_token=sub-tok",
-                }
-            ],
-            "pagination": {"page": 0, "per_page": 100, "total": 1},
-        },
-    }
-    seen_queries = []
-
-    def fake_get_res(self, url, params=None, **_kwargs):
-        seen_queries.append((url, deepcopy(params)))
-        return FakeJsonResponse(subtitle_payload)
-
-    monkeypatch.setattr("app.modules.indexer.spider.hdarea.RequestUtils.get_res", fake_get_res)
-    monkeypatch.setattr("app.modules.indexer.SitesHelper", lambda: Mock(check=lambda _d: (False, "")))
-    monkeypatch.setattr("app.modules.indexer.SiteOper.success", lambda self, **_kw: None)
-
-    site = _runtime_indexer()
-    subs = IndexerModule().search_subtitles(site=site, keyword="Dune", page=0)
-    assert len(subs) == 1
-    assert subs[0].language == "简体中文"
-    assert subs[0].size == 100936
-    assert subs[0].enclosure.endswith("dl_token=sub-tok")
-    assert subs[0].page_url == "https://hdarea.club/details.php?id=454829"
-
-    monkeypatch.setattr(
-        "app.modules.subtitle.SiteOper.get",
-        lambda self, _sid: Site(id=12, domain="hdarea.club", url="https://hdarea.club/"),
-    )
-    monkeypatch.setattr("app.modules.subtitle.SitesHelper.get_indexer", lambda self, _d: site)
-    links = SubtitleModule()._get_subtitle_links(
-        TorrentInfo(site=12, page_url="https://hdarea.club/details.php?id=454829&hit=1")
-    )
-    assert links == [
-        "https://hdarea.club/downloadsubs.php?torrentid=454829&subid=8193&dl_token=sub-tok"
-    ]
-    assert seen_queries[0] == (
-        "https://hdarea.club/api/v1/subtitles",
-        {"page": 0, "per_page": 100, "q": "Dune"},
-    )
-    assert seen_queries[1] == (
-        "https://hdarea.club/api/v1/subtitles",
-        {"torrent_id": "454829"},
-    )
 
 
 def test_hdarea_user_parser_reads_profile_seeding_and_messages(monkeypatch):

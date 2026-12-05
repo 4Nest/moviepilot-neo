@@ -7,10 +7,9 @@ import pytest
 
 import app.chain.download as download_module
 from app.chain.download import DownloadChain
-from app.core.config import settings
-from app.core.context import Context, MediaInfo, SubtitleInfo, TorrentInfo
+from app.core.context import Context, MediaInfo, TorrentInfo
 from app.core.metainfo import MetaInfo
-from app.schemas import DownloaderConf, DownloaderTorrent, FileItem, NotExistMediaInfo, TransferDirectoryConf
+from app.schemas import DownloaderConf, DownloaderTorrent, NotExistMediaInfo, TransferDirectoryConf
 from app.schemas.types import MediaType
 
 
@@ -50,17 +49,6 @@ class _FakeTorrentHelper:
         return "", []
 
 
-class _FakeThreadHelper:
-    """
-    捕获提交到线程池的任务，测试中手动触发以避免真正启动后台线程。
-    """
-
-    submitted = []
-
-    def submit(self, func, *args, **kwargs):
-        self.submitted.append((func, args, kwargs))
-
-
 def _download_dirs():
     """
     构造下载成功路径测试使用的允许下载目录配置。
@@ -73,126 +61,6 @@ def _download_dirs():
             download_path="/downloads",
         ),
     ]
-
-
-class _FakeSubtitleStorageChain:
-    """
-    模拟字幕 API 保存文件时使用的存储链。
-    """
-
-    def __init__(self):
-        """
-        初始化上传记录。
-        """
-        self.uploaded_files = []
-
-    def get_folder(self, storage, path):
-        """
-        模拟目标目录存在或已创建。
-        """
-        return FileItem(storage=storage, type="dir", path=path.as_posix(), name=path.name)
-
-    def get_file_item(self, _storage, _path):
-        """
-        模拟目标字幕文件不存在。
-        """
-        return None
-
-    def upload_file(self, fileitem, path):
-        """
-        记录上传的临时字幕文件。
-        """
-        self.uploaded_files.append(path)
-        return FileItem(
-            storage=fileitem.storage,
-            type="file",
-            path=(Path(fileitem.path) / path.name).as_posix(),
-            name=path.name,
-        )
-
-
-class _FakeSubtitleResponse:
-    """
-    模拟字幕 API 下载响应。
-    """
-
-    content = b"subtitle-content"
-    headers = {}
-
-
-class _FakeSubtitleResponseWithHeader:
-    """
-    模拟带下载文件名响应头的字幕 API 响应。
-    """
-
-    content = b"archive-content"
-    headers = {
-        "content-disposition": (
-            'attachment; filename="Hypnosis_AKA_Saimin_(1999)_480i_JAPANESE_NTSC_DVD_REMUX_MPEG-2_DD_2.0-MeeSta.rar"'
-        )
-    }
-
-
-def test_download_single_submits_download_added_to_background(monkeypatch):
-    """
-    添加下载成功后，站点字幕等后处理应提交到后台，不能阻塞下载接口返回。
-    """
-    _FakeThreadHelper.submitted = []
-    monkeypatch.setattr(
-        "app.helper.directory.DirectoryHelper.get_download_dirs",
-        lambda _self: _download_dirs(),
-    )
-    monkeypatch.setattr(download_module, "ThreadHelper", _FakeThreadHelper)
-    monkeypatch.setattr(download_module, "DownloadHistoryOper", _FakeDownloadHistoryOper)
-    monkeypatch.setattr(download_module, "TorrentHelper", _FakeTorrentHelper)
-
-    chain = DownloadChain.__new__(DownloadChain)
-    chain.download = MagicMock(return_value=("qb", "hash123", "Original", "添加下载成功"))
-    chain.download_added = MagicMock()
-    chain.eventmanager = MagicMock()
-    chain.eventmanager.send_event.return_value = None
-    chain.post_message = MagicMock()
-
-    context = Context(
-        meta_info=MetaInfo("Demo Movie 2024"),
-        media_info=MediaInfo(
-            type=MediaType.MOVIE,
-            title="Demo Movie",
-            year="2024",
-            tmdb_id=1,
-            genre_ids=[18],
-        ),
-        torrent_info=TorrentInfo(
-            title="Demo Movie 2024",
-            enclosure="https://example.com/demo.torrent",
-            site_cookie="uid=1",
-            site_name="TestSite",
-        ),
-    )
-
-    result = chain.download_single(
-        context=context,
-        torrent_content=b"torrent-content",
-        save_path="/downloads",
-        username="tester",
-    )
-
-    assert result == "hash123"
-    chain.download_added.assert_not_called()
-    assert len(_FakeThreadHelper.submitted) == 1
-
-    task, args, kwargs = _FakeThreadHelper.submitted[0]
-    assert args == ()
-    assert kwargs == {}
-
-    task()
-
-    chain.download_added.assert_called_once_with(
-        context=context,
-        download_dir=Path("/downloads"),
-        torrent_content=b"torrent-content",
-    )
-
 
 
 def _bt_download_context(site_public: Optional[bool]) -> Context:
@@ -216,8 +84,7 @@ def _bt_download_context(site_public: Optional[bool]) -> Context:
 
 
 def _patch_bt_download_env(monkeypatch):
-    """隔离下载目录、后台线程与下载器配置,聚焦下载器选择逻辑。"""
-    _FakeThreadHelper.submitted = []
+    """隔离下载目录与下载器配置,聚焦下载器选择逻辑。"""
     monkeypatch.setattr(
         "app.helper.directory.DirectoryHelper.get_download_dirs",
         lambda _self: _download_dirs(),
@@ -226,7 +93,6 @@ def _patch_bt_download_env(monkeypatch):
         "app.helper.directory.DirectoryHelper.get_dir",
         lambda _self, _media, include_unsorted=True: _download_dirs()[0],
     )
-    monkeypatch.setattr(download_module, "ThreadHelper", _FakeThreadHelper)
     monkeypatch.setattr(download_module, "DownloadHistoryOper", _FakeDownloadHistoryOper)
     monkeypatch.setattr(download_module, "TorrentHelper", _FakeTorrentHelper)
     monkeypatch.setattr(
@@ -244,7 +110,6 @@ def _bt_download_chain():
     """构造最小可用的下载链测试实例。"""
     chain = DownloadChain.__new__(DownloadChain)
     chain.download = MagicMock(return_value=("qb-bt", "hash123", "Original", "添加下载成功"))
-    chain.download_added = MagicMock()
     chain.eventmanager = MagicMock()
     chain.eventmanager.send_event.return_value = None
     chain.post_message = MagicMock()
@@ -399,18 +264,15 @@ def test_download_single_persists_custom_words_snapshot(monkeypatch):
             """忽略与当前断言无关的下载文件记录。"""
             pass
 
-    _FakeThreadHelper.submitted = []
     monkeypatch.setattr(
         "app.helper.directory.DirectoryHelper.get_download_dirs",
         lambda _self: _download_dirs(),
     )
-    monkeypatch.setattr(download_module, "ThreadHelper", _FakeThreadHelper)
     monkeypatch.setattr(download_module, "DownloadHistoryOper", _CapturingDownloadHistoryOper)
     monkeypatch.setattr(download_module, "TorrentHelper", _FakeTorrentHelper)
 
     chain = DownloadChain.__new__(DownloadChain)
     chain.download = MagicMock(return_value=("qb", "hash123", "Original", "添加下载成功"))
-    chain.download_added = MagicMock()
     chain.eventmanager = MagicMock()
     chain.eventmanager.send_event.return_value = None
     chain.post_message = MagicMock()
@@ -447,120 +309,6 @@ def test_download_single_persists_custom_words_snapshot(monkeypatch):
     assert captured["custom_words"] == custom_words
     assert captured["poster"] == "https://images.example.com/w500/poster.jpg"
     assert captured["image"] == "https://images.example.com/w500/backdrop.jpg"
-
-
-def test_save_subtitle_response_creates_missing_temp_directory(monkeypatch, tmp_path):
-    """
-    下载字幕 API 保存响应前应自动创建缺失的临时目录。
-    """
-    storage_chain = _FakeSubtitleStorageChain()
-    temp_path = tmp_path / "missing-temp"
-    assert not temp_path.exists()
-
-    monkeypatch.setattr(
-        download_module,
-        "settings",
-        SimpleNamespace(TEMP_PATH=temp_path, RMT_SUBEXT=settings.RMT_SUBEXT),
-    )
-    monkeypatch.setattr(download_module, "StorageChain", lambda: storage_chain)
-    chain = DownloadChain.__new__(DownloadChain)
-    subtitle = SubtitleInfo(
-        title="Demo Movie",
-        enclosure="https://example.test/subtitle.srt",
-        file_name="Demo.Movie.zh-cn.srt",
-    )
-
-    success, message, saved_files = chain._save_subtitle_response(
-        subtitle=subtitle,
-        response=_FakeSubtitleResponse(),
-        storage="local",
-        target_dir=Path("/downloads"),
-    )
-
-    assert temp_path.exists()
-    assert success
-    assert message == "字幕文件保存成功"
-    assert saved_files == ["/downloads/Demo.Movie.zh-cn.srt"]
-    assert storage_chain.uploaded_files
-
-
-def test_save_subtitle_response_accepts_rar_filename_from_header(monkeypatch, tmp_path):
-    """
-    PHP 下载链接应按响应头文件名识别 RAR 字幕压缩包，而不是按 URL 后缀误拒绝。
-    """
-    storage_chain = _FakeSubtitleStorageChain()
-    temp_path = tmp_path / "temp"
-    extracted_dir = temp_path / "Hypnosis_AKA_Saimin_(1999)_480i_JAPANESE_NTSC_DVD_REMUX_MPEG-2_DD_2.0-MeeSta"
-    extracted_subtitle = extracted_dir / "Hypnosis_AKA_Saimin_(1999).srt"
-
-    def fake_unpack_archive(archive_file, extract_dir, archive_format=None):
-        assert archive_format == "rar"
-        assert archive_file.suffix == ".rar"
-        extract_dir.mkdir(parents=True, exist_ok=True)
-        extracted_subtitle.write_text("subtitle", encoding="utf-8")
-
-    monkeypatch.setattr(
-        download_module,
-        "settings",
-        SimpleNamespace(TEMP_PATH=temp_path, RMT_SUBEXT=settings.RMT_SUBEXT),
-    )
-    monkeypatch.setattr(download_module, "StorageChain", lambda: storage_chain)
-    monkeypatch.setattr(download_module.SystemUtils, "unpack_archive", fake_unpack_archive)
-
-    chain = DownloadChain.__new__(DownloadChain)
-    subtitle = SubtitleInfo(
-        title="Hypnosis",
-        enclosure="https://audiences.me/downloadsubs.php?torrentid=666519&subid=2195",
-    )
-
-    success, message, saved_files = chain._save_subtitle_response(
-        subtitle=subtitle,
-        response=_FakeSubtitleResponseWithHeader(),
-        storage="local",
-        target_dir=Path("/downloads"),
-    )
-
-    assert success
-    assert message == "字幕文件保存成功"
-    assert saved_files == ["/downloads/Hypnosis_AKA_Saimin_(1999).srt"]
-    assert storage_chain.uploaded_files == [extracted_subtitle]
-
-
-def test_save_subtitle_response_rejects_unsupported_filename_from_header(monkeypatch, tmp_path):
-    """
-    响应头文件名不是字幕或支持的压缩包时，应继续拒绝保存。
-    """
-    storage_chain = _FakeSubtitleStorageChain()
-    temp_path = tmp_path / "temp"
-    response = SimpleNamespace(
-        content=b"<html>error</html>",
-        headers={"content-disposition": 'attachment; filename="error.html"'},
-    )
-
-    monkeypatch.setattr(
-        download_module,
-        "settings",
-        SimpleNamespace(TEMP_PATH=temp_path, RMT_SUBEXT=settings.RMT_SUBEXT),
-    )
-    monkeypatch.setattr(download_module, "StorageChain", lambda: storage_chain)
-
-    chain = DownloadChain.__new__(DownloadChain)
-    subtitle = SubtitleInfo(
-        title="Hypnosis",
-        enclosure="https://audiences.me/downloadsubs.php?torrentid=666519&subid=2195",
-    )
-
-    success, message, saved_files = chain._save_subtitle_response(
-        subtitle=subtitle,
-        response=response,
-        storage="local",
-        target_dir=Path("/downloads"),
-    )
-
-    assert not success
-    assert message == "下载链接不是支持的字幕文件：error.html"
-    assert saved_files == []
-    assert storage_chain.uploaded_files == []
 
 
 class _FakeBatchTorrentHelper:

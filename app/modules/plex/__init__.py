@@ -150,7 +150,7 @@ class PlexModule(_ModuleBase, _MediaServerBase["Plex"]):
                 if itemid:
                     movie = s.get_iteminfo(itemid)
                     if movie:
-                        logger.info(f"媒体库 {name} 中找到了 {movie}")
+                        logger.debug(f"媒体库 {name} 中找到了 {movie}")
                         return schemas.ExistMediaInfo(
                             type=MediaType.MOVIE,
                             server_type="plex",
@@ -162,10 +162,10 @@ class PlexModule(_ModuleBase, _MediaServerBase["Plex"]):
                                       year=mediainfo.year,
                                       tmdb_id=mediainfo.tmdb_id)
                 if not movies:
-                    logger.info(f"{mediainfo.title_year} 没有在媒体库 {name} 中")
+                    logger.debug(f"{mediainfo.title_year} 没有在媒体库 {name} 中")
                     continue
                 else:
-                    logger.info(f"媒体库 {name} 中找到了 {movies}")
+                    logger.debug(f"媒体库 {name} 中找到了 {movies}")
                     return schemas.ExistMediaInfo(
                         type=MediaType.MOVIE,
                         server_type="plex",
@@ -189,9 +189,9 @@ class PlexModule(_ModuleBase, _MediaServerBase["Plex"]):
                     )
                     continue
                 if not tvs:
-                    logger.info(f"{mediainfo.title_year} 没有在媒体库 {name} 中")
+                    logger.debug(f"{mediainfo.title_year} 没有在媒体库 {name} 中")
                     continue
-                logger.info(f"{mediainfo.title_year} 在媒体库 {name} 中找到了这些季集：{tvs}")
+                logger.debug(f"{mediainfo.title_year} 在媒体库 {name} 中找到了这些季集：{tvs}")
                 found = schemas.ExistMediaInfo(
                     type=MediaType.TV,
                     seasons=tvs,

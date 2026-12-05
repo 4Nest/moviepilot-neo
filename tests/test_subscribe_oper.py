@@ -198,6 +198,7 @@ def test_subscribe_chain_exists_forwards_episode_group():
         media_id=str(media.tmdb_id),
         season=1,
         episode_group="eg-1",
+        mtype=MediaType.TV.value,
     )
 
 

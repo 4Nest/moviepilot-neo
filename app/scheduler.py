@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 import gc
 import hashlib
 import inspect
@@ -7,15 +8,13 @@ import multiprocessing
 import threading
 import traceback
 from datetime import datetime, timedelta
-from typing import Callable, Optional, Dict, Any
-from typing import List
+from typing import Callable, Optional, Dict, Any, List
 
 import pytz
 from apscheduler.executors.pool import ThreadPoolExecutor
 from apscheduler.jobstores.base import JobLookupError
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
-from sqlalchemy.orm import Session
 
 from app import schemas
 from app.chain import ChainBase
@@ -29,13 +28,12 @@ from app.chain.workflow import WorkflowChain
 from app.core.config import settings, global_vars
 from app.core.event import Event, eventmanager
 from app.core.plugin import PluginManager
-from app.db import SessionFactory
-from app.db.models.downloadhistory import DownloadHistory, DownloadFiles
-from app.db.models.message import Message
-from app.db.models.siteuserdata import SiteUserData
-from app.db.models.schedulerhistory import SchedulerHistory
-from app.db.models.transferhistory import TransferHistory
+from app.db.downloadhistory_oper import DownloadHistoryOper
+from app.db.message_oper import MessageOper
+from app.db.schedulerhistory_oper import SchedulerHistoryOper
+from app.db.site_oper import SiteOper
 from app.db.systemconfig_oper import SystemConfigOper
+from app.db.transferhistory_oper import TransferHistoryOper
 from app.helper.image import WallpaperHelper
 from app.helper.message import MessageHelper
 from app.helper.progress import ProgressHelper
@@ -43,16 +41,33 @@ from app.helper.resource import ResourceHelper
 from app.helper.server import MoviePilotServerHelper
 from app.helper.service import ServiceConfigHelper
 from app.helper.sites import SitesHelper  # noqa
-from app.log import logger
+from app.log import get_log_context, log_context, logger, new_trace_id
 from app.schemas import Notification, NotificationType, Workflow
-from app.schemas.types import EventType, SystemConfigKey
+from app.schemas.types import EventType, LogScope, SystemConfigKey
 from app.utils.gc import get_memory_usage
 from app.utils.mixins import ConfigReloadMixin
 from app.utils.singleton import SingletonClass
 from app.utils.timer import TimerUtils
 
-lock = threading.Lock()
 SCHEDULER_PROGRESS_PREFIX = "scheduler"
+DEFAULT_SUBSCRIBE_SEARCH_INTERVAL = 24
+# 测试兼容注入点：生产运行保持 None，数据清理统一通过各 *_oper.py 自管数据库会话
+SessionFactory: Optional[Callable[[], Any]] = None
+
+
+class _SchedulerHistoryProxy:
+    """
+    调度执行历史持久化的兼容代理，实际写入全部收口至 SchedulerHistoryOper。
+    """
+
+    @staticmethod
+    def record(**kwargs):
+        """通过 SchedulerHistoryOper 写入定时任务执行历史。"""
+        return SchedulerHistoryOper().record(**kwargs)
+
+
+# 兼容旧测试对 app.scheduler.SchedulerHistory.record 的 monkeypatch 靶点
+SchedulerHistory = _SchedulerHistoryProxy
 
 
 class SchedulerChain(ChainBase):
@@ -89,13 +104,17 @@ class SchedulerChain(ChainBase):
             return report
 
         errors = []
-
-        plans = self._build_cleanup_plans(started_at=started_at, batch_size=batch_size)
-        total_plans = len(plans)
         if progress_callback:
             progress_callback(value=0, text="开始清理数据表 ...")
 
-        with SessionFactory() as db:
+        session_ctx = SessionFactory() if SessionFactory is not None else nullcontext(None)
+        with session_ctx as db:
+            plans = self._build_cleanup_plans(
+                started_at=started_at,
+                batch_size=batch_size,
+                db=db,
+            )
+            total_plans = len(plans)
             for plan_index, plan in enumerate(plans):
                 name = plan["name"]
                 retention_days = plan["retention_days"]
@@ -122,7 +141,6 @@ class SchedulerChain(ChainBase):
                             text=f"正在清理数据表 {name} ...",
                         )
                     table_report = self._cleanup_in_batches(
-                        db=db,
                         table_name=name,
                         delete_batch=plan["handler"],
                     )
@@ -159,6 +177,7 @@ class SchedulerChain(ChainBase):
 
     @staticmethod
     def _normalize_retention_days(retention_days: Any) -> int:
+        """规范化数据表保留天数配置，非法或负值统一归零。"""
         try:
             normalized_days = int(retention_days or 0)
         except (TypeError, ValueError):
@@ -169,7 +188,11 @@ class SchedulerChain(ChainBase):
             self,
             started_at: datetime,
             batch_size: int,
+            db: Optional[Any] = None,
     ) -> List[Dict[str, Any]]:
+        """
+        构造各历史数据表的分批清理计划，全部通过对应 Oper 执行持久化删除。
+        """
         message_days = self._normalize_retention_days(settings.DATA_CLEANUP_MESSAGE_DAYS)
         download_history_days = self._normalize_retention_days(
             settings.DATA_CLEANUP_DOWNLOAD_HISTORY_DAYS
@@ -194,13 +217,17 @@ class SchedulerChain(ChainBase):
                 started_at - timedelta(days=transfer_history_days)
         ).strftime("%Y-%m-%d")
 
+        message_oper = MessageOper(db)
+        download_history_oper = DownloadHistoryOper(db)
+        site_oper = SiteOper(db)
+        transfer_history_oper = TransferHistoryOper(db)
+
         return [
             {
                 "name": "message",
                 "retention_days": message_days,
                 "cutoff": message_cutoff,
-                "handler": lambda db: Message.delete_before(
-                    db=db,
+                "handler": lambda: message_oper.delete_before(
                     before_time=message_cutoff,
                     limit=batch_size,
                 ),
@@ -209,8 +236,7 @@ class SchedulerChain(ChainBase):
                 "name": "downloadhistory",
                 "retention_days": download_history_days,
                 "cutoff": download_history_cutoff,
-                "handler": lambda db: DownloadHistory.delete_before(
-                    db=db,
+                "handler": lambda: download_history_oper.delete_before(
                     before_time=download_history_cutoff,
                     limit=batch_size,
                 ),
@@ -219,8 +245,7 @@ class SchedulerChain(ChainBase):
                 "name": "downloadfiles",
                 "retention_days": download_history_days,
                 "cutoff": "follow-parent-history",
-                "handler": lambda db: DownloadFiles.delete_orphans(
-                    db=db,
+                "handler": lambda: download_history_oper.delete_orphan_files(
                     limit=batch_size,
                 ),
             },
@@ -228,8 +253,7 @@ class SchedulerChain(ChainBase):
                 "name": "siteuserdata",
                 "retention_days": site_userdata_days,
                 "cutoff": site_userdata_cutoff,
-                "handler": lambda db: SiteUserData.delete_before(
-                    db=db,
+                "handler": lambda: site_oper.delete_userdata_before(
                     before_day=site_userdata_cutoff,
                     limit=batch_size,
                 ),
@@ -238,8 +262,7 @@ class SchedulerChain(ChainBase):
                 "name": "transferhistory",
                 "retention_days": transfer_history_days,
                 "cutoff": transfer_history_cutoff,
-                "handler": lambda db: TransferHistory.delete_before(
-                    db=db,
+                "handler": lambda: transfer_history_oper.delete_before(
                     before_time=transfer_history_cutoff,
                     limit=batch_size,
                 ),
@@ -248,9 +271,8 @@ class SchedulerChain(ChainBase):
 
     @staticmethod
     def _cleanup_in_batches(
-            db: Session,
             table_name: str,
-            delete_batch: Callable[[Session], int],
+            delete_batch: Callable[[], int],
     ) -> Dict[str, int]:
         """
         循环执行单表分批删除，直到没有可删除数据。
@@ -259,7 +281,7 @@ class SchedulerChain(ChainBase):
         batches = 0
 
         while True:
-            deleted = delete_batch(db) or 0
+            deleted = delete_batch() or 0
             if deleted <= 0:
                 break
             batches += 1
@@ -282,6 +304,11 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
     CONFIG_WATCH = {
         "DEV",
         "COOKIECLOUD_INTERVAL",
+        # 凭据或本地开关变更时重建任务，避免未配置时定时任务空跑。
+        "COOKIECLOUD_HOST",
+        "COOKIECLOUD_KEY",
+        "COOKIECLOUD_PASSWORD",
+        "COOKIECLOUD_ENABLE_LOCAL",
         "MEDIASERVER_SYNC_INTERVAL",
         SystemConfigKey.MediaServers.value,
         "SUBSCRIBE_SEARCH",
@@ -324,6 +351,16 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
         获取配置重载日志中的服务名称。
         """
         return "定时服务"
+
+    @staticmethod
+    def _is_cookiecloud_configured() -> bool:
+        """
+        判断 CookieCloud 定时同步所需的来源与凭据配置是否完整。
+        """
+        key = str(settings.COOKIECLOUD_KEY or "").strip()
+        password = str(settings.COOKIECLOUD_PASSWORD or "").strip()
+        host = str(settings.COOKIECLOUD_HOST or "").strip()
+        return bool(key and password and (host or settings.COOKIECLOUD_ENABLE_LOCAL))
 
     @staticmethod
     def _get_mediaserver_sync_interval(
@@ -391,19 +428,61 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
         """
         return (value or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
 
+    @staticmethod
+    def _resolve_subscribe_search_interval(raw_interval: Any) -> int:
+        """
+        校验订阅搜索补全间隔（小时），非正数或非法配置时告警并回退默认值。
+        """
+        try:
+            interval = int(raw_interval)
+            if interval <= 0:
+                raise ValueError("间隔必须大于 0")
+            return interval
+        except (TypeError, ValueError):
+            logger.warning(
+                f"订阅搜索间隔 SUBSCRIBE_SEARCH_INTERVAL 配置无效"
+                f"（{raw_interval!r}），已回退为默认 {DEFAULT_SUBSCRIBE_SEARCH_INTERVAL} 小时"
+            )
+            return DEFAULT_SUBSCRIBE_SEARCH_INTERVAL
+
+    @staticmethod
+    def _preserve_running_job_state(
+            target_job: dict,
+            running_snapshot: Optional[dict],
+    ) -> None:
+        """
+        在热重载重建任务表时恢复正在运行任务的运行态与起始时间，防止重入并发。
+        """
+        if not running_snapshot or not running_snapshot.get("running"):
+            return
+        target_job["running"] = True
+        if running_snapshot.get("last_started_at") is not None:
+            target_job["last_started_at"] = running_snapshot.get("last_started_at")
+        target_job["last_finished_at"] = None
+        target_job["last_error"] = None
+
     def init(self) -> None:
         """
         初始化定时服务
         """
+        with self._lock:
+            # 停止定时服务
+            self.stop()
 
-        # 停止定时服务
-        self.stop()
+            # 调试模式不启动定时服务
+            if settings.DEV:
+                return
 
-        # 调试模式不启动定时服务
-        if settings.DEV:
-            return
+            # 清除上次 stop 设置的退出事件，保障热重载后运行态正常
+            self._event.clear()
 
-        with lock:
+            # 快照热重载前仍在运行的任务状态，避免被重写为 running=False 引发并发重入
+            running_jobs = {
+                job_id: dict(service)
+                for job_id, service in (self._jobs or {}).items()
+                if service.get("running")
+            }
+
             # 各服务的运行状态
             mediaserver_chain = MediaServerChain()
             self._jobs = {
@@ -523,9 +602,10 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
                 executors={"default": ThreadPoolExecutor(settings.CONF.scheduler)},
             )
 
-            # CookieCloud定时同步
+            # CookieCloud定时同步（仅在来源与凭据完整时注册，手动同步入口保持不变）
             if (
-                    settings.COOKIECLOUD_INTERVAL
+                    self._is_cookiecloud_configured()
+                    and settings.COOKIECLOUD_INTERVAL
                     and str(settings.COOKIECLOUD_INTERVAL).isdigit()
             ):
                 self._scheduler.add_job(
@@ -591,14 +671,17 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
                 kwargs={"job_id": "words_sync"},
             )
 
-            # 订阅状态每隔24小时搜索一次
+            # 订阅状态每隔指定小时搜索一次，非法间隔自动回退默认 24 小时
             if settings.SUBSCRIBE_SEARCH:
+                search_interval = self._resolve_subscribe_search_interval(
+                    settings.SUBSCRIBE_SEARCH_INTERVAL
+                )
                 self._scheduler.add_job(
                     self.start,
                     "interval",
                     id="subscribe_search",
                     name="订阅搜索补全",
-                    hours=settings.SUBSCRIBE_SEARCH_INTERVAL,
+                    hours=search_interval,
                     kwargs={"job_id": "subscribe_search"},
                 )
 
@@ -761,7 +844,6 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
                     kwargs={"job_id": "full_gc"},
                 )
 
-
             # 安装版本统计上报
             if settings.USAGE_STATISTIC_SHARE:
                 self._scheduler.add_job(
@@ -776,9 +858,15 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
             # 初始化工作流服务
             self.init_workflow_jobs()
 
-
             # 初始化插件服务
             self.init_plugin_jobs()
+
+            # 恢复热重载前仍在运行中的任务状态
+            for job_id, running_snapshot in running_jobs.items():
+                if job_id in self._jobs:
+                    self._preserve_running_job_state(self._jobs[job_id], running_snapshot)
+                else:
+                    self._jobs[job_id] = running_snapshot
 
             # 启动定时服务
             self._scheduler.start()
@@ -979,90 +1067,158 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
             return str(result[1]) if len(result) > 1 and result[1] else "定时任务返回失败"
         return None
 
-    async def __run_coro_job(self, coro, job_id: str, job: dict) -> None:
+    @staticmethod
+    def _resolve_job_log_scope(job_id: str, job: dict) -> tuple[LogScope, Optional[str]]:
+        """根据定时任务 ID 与注册元数据解析目标日志板块与插件 ID。"""
+        plugin_id = job.get("pid")
+        if plugin_id:
+            return LogScope.PLUGIN, str(plugin_id)
+        if job_id.startswith("workflow-"):
+            return LogScope.WORKFLOW, None
+        if job_id.startswith("subscribe") or job_id == "new_subscribe_search":
+            return LogScope.SUBSCRIBE, None
+        if job_id == "transfer":
+            return LogScope.TRANSFER, None
+        if job_id.startswith("mediaserver_sync"):
+            return LogScope.MEDIASERVER, None
+        if job_id in {"cookiecloud", "sitedata_refresh", "resource_update"}:
+            return LogScope.SEARCH, None
+        if job_id in {"words_sync", "recommend_refresh", "random_wallpager"}:
+            return LogScope.METADATA, None
+        if job_id == "plugin_market_refresh":
+            return LogScope.PLUGIN, None
+        if job_id in {"clear_cache", "data_cleanup", "user_auth", "full_gc", "usage_report"}:
+            return LogScope.SYSTEM, None
+        return LogScope.WORKFLOW, None
+
+    async def __run_coro_job(
+        self,
+        coro,
+        job_id: str,
+        job: dict,
+        *,
+        job_scope: LogScope,
+        job_trace_id: str,
+        job_plugin_id: Optional[str] = None,
+    ) -> None:
         """
-        在当前事件循环内执行协程定时任务并在真实完成后收敛状态。
+        在当前事件循环内绑定日志上下文执行协程定时任务，并在真实完成后收敛状态。
         """
         success = True
         error = None
-        try:
-            result = await coro
-            error = self.__get_result_error(result)
-            success = error is None
-        except Exception as err:
-            success = False
-            error = str(err)
-            self.__handle_job_error(job_id=job_id, job=job, error=err)
-        finally:
-            self.__finish_job(job_id=job_id, success=success, error=error)
+        with log_context(
+            scope=job_scope,
+            job_id=job_id,
+            trace_id=job_trace_id,
+            plugin_id=job_plugin_id,
+        ):
+            try:
+                result = await coro
+                error = self.__get_result_error(result)
+                success = error is None
+            except Exception as err:
+                success = False
+                error = str(err)
+                self.__handle_job_error(job_id=job_id, job=job, error=err)
+            finally:
+                self.__finish_job(job_id=job_id, success=success, error=error)
 
     def start(self, job_id: str, *args, **kwargs) -> None:
         """
-        启动定时服务
+        启动定时服务，并按 job_id 绑定对应的日志范围板块与链路追踪 ID。
         """
+        # 获取定时任务
+        job = self.__prepare_job(job_id)
+        if not job:
+            return
+        job_scope, job_plugin_id = self._resolve_job_log_scope(job_id, job)
+        job_trace_id = get_log_context().trace_id or new_trace_id()
 
         def __start_coro(coro) -> bool:
             """
             启动协程，返回是否由异步回调自行收敛任务状态。
             """
+            coro_runner = self.__run_coro_job(
+                coro=coro,
+                job_id=job_id,
+                job=job,
+                job_scope=job_scope,
+                job_trace_id=job_trace_id,
+                job_plugin_id=job_plugin_id,
+            )
             try:
                 running_loop = asyncio.get_running_loop()
             except RuntimeError:
                 running_loop = None
             target_loop = global_vars.loop
             if running_loop:
-                asyncio.create_task(self.__run_coro_job(coro=coro, job_id=job_id, job=job))
+                asyncio.create_task(coro_runner)
                 return True
             if target_loop and target_loop.is_running():
                 asyncio.run_coroutine_threadsafe(
-                    self.__run_coro_job(coro=coro, job_id=job_id, job=job),
+                    coro_runner,
                     target_loop,
                 )
                 return True
+            coro_runner.close()
             asyncio.run(coro)
             return False
 
-        # 获取定时任务
-        job = self.__prepare_job(job_id)
-        if not job:
-            return
         success = True
         error = None
         deferred_finish = False
         # 开始运行
-        try:
-            if not kwargs:
-                kwargs = dict(job.get("kwargs") or {})
-            func = job.get("func")
-            if not func:
-                return
-            if self.__supports_progress_callback(func) and "progress_callback" not in kwargs:
-                kwargs["progress_callback"] = self.__build_progress_callback(
-                    job_id=job_id, job=job
-                )
-            # 是否多进程运行
-            run_in_process = job.get("run_in_process", False)
-            if inspect.iscoroutinefunction(func):
-                # 协程函数
-                deferred_finish = __start_coro(func(*args, **kwargs))
-            elif run_in_process:
-                # 多进程运行
-                p = multiprocessing.Process(target=func, args=args, kwargs=kwargs)
-                p.start()
-                p.join()
-            else:
-                # 普通函数
-                result = func(*args, **kwargs)
-                error = self.__get_result_error(result)
-                success = error is None
-        except Exception as e:
-            success = False
-            error = str(e)
-            self.__handle_job_error(job_id=job_id, job=job, error=e)
-        finally:
-            if not deferred_finish:
-                # 运行结束
-                self.__finish_job(job_id=job_id, success=success, error=error)
+        with log_context(
+            scope=job_scope,
+            job_id=job_id,
+            trace_id=job_trace_id,
+            plugin_id=job_plugin_id,
+        ):
+            try:
+                if not kwargs:
+                    kwargs = dict(job.get("kwargs") or {})
+                func = job.get("func")
+                if not func:
+                    return
+                # 是否多进程运行
+                run_in_process = job.get("run_in_process", False)
+                if (
+                    not run_in_process
+                    and self.__supports_progress_callback(func)
+                    and "progress_callback" not in kwargs
+                ):
+                    kwargs["progress_callback"] = self.__build_progress_callback(
+                        job_id=job_id, job=job
+                    )
+                if inspect.iscoroutinefunction(func):
+                    # 协程函数
+                    deferred_finish = __start_coro(func(*args, **kwargs))
+                elif run_in_process:
+                    # 多进程运行并校验子进程退出码，非零退出码标记失败并记录错误
+                    p = multiprocessing.Process(target=func, args=args, kwargs=kwargs)
+                    p.start()
+                    p.join()
+                    if p.exitcode != 0:
+                        success = False
+                        error = f"子进程异常退出，退出码：{p.exitcode}"
+                        self.__handle_job_error(
+                            job_id=job_id,
+                            job=job,
+                            error=RuntimeError(error),
+                        )
+                else:
+                    # 普通函数
+                    result = func(*args, **kwargs)
+                    error = self.__get_result_error(result)
+                    success = error is None
+            except Exception as e:
+                success = False
+                error = str(e)
+                self.__handle_job_error(job_id=job_id, job=job, error=e)
+            finally:
+                if not deferred_finish:
+                    # 运行结束
+                    self.__finish_job(job_id=job_id, success=success, error=error)
 
 
     def init_plugin_jobs(self):
@@ -1177,18 +1333,21 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
         """
         if not self._scheduler:
             return
-        # 移除该工作流的全部服务
-        self.remove_workflow_job(workflow)
-        # 添加工作流服务
         with self._lock:
+            job_id = f"workflow-{workflow.id}"
+            prev_job = dict(self._jobs.get(job_id) or {})
+            # 移除该工作流的全部服务
+            self.remove_workflow_job(workflow)
+            # 添加工作流服务
             try:
-                job_id = f"workflow-{workflow.id}"
-                self._jobs[job_id] = {
+                job_entry = {
                     "func": WorkflowChain().process,
                     "name": workflow.name,
                     "provider_name": "工作流",
                     "running": False,
                 }
+                self._preserve_running_job_state(job_entry, prev_job)
+                self._jobs[job_id] = job_entry
                 self._scheduler.add_job(
                     self.start,
                     trigger=CronTrigger.from_crontab(workflow.timer),
@@ -1212,10 +1371,15 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
         """
         if not self._scheduler or not pid:
             return
-        # 移除该插件的全部服务
-        self.remove_plugin_job(pid)
-        # 获取插件服务列表
         with self._lock:
+            prev_running = {
+                job_id: dict(service)
+                for job_id, service in self._jobs.items()
+                if service.get("pid") == pid and service.get("running")
+            }
+            # 移除该插件的全部服务
+            self.remove_plugin_job(pid)
+            # 获取插件服务列表
             plugin_manager = PluginManager()
             try:
                 plugin_services = plugin_manager.get_plugin_services(pid=pid)
@@ -1232,7 +1396,7 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
                     sid = f"{pid}_{service['id']}"
                     job_id = sid.split("|")[0]
                     self.remove_plugin_job(pid, job_id)
-                    self._jobs[job_id] = {
+                    job_entry = {
                         "func": service["func"],
                         "name": service["name"],
                         "pid": pid,
@@ -1240,6 +1404,8 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
                         "kwargs": service.get("func_kwargs") or {},
                         "running": False,
                     }
+                    self._preserve_running_job_state(job_entry, prev_running.get(job_id))
+                    self._jobs[job_id] = job_entry
                     self._scheduler.add_job(
                         self.start,
                         service["trigger"],
@@ -1331,7 +1497,7 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
         """
         关闭定时服务
         """
-        with lock:
+        with self._lock:
             try:
                 if self._scheduler:
                     logger.info("正在停止定时任务...")

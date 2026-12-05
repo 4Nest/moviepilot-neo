@@ -72,20 +72,28 @@ async def exists_local(
     mtype: Optional[str] = None,
     tmdbid: Optional[int] = None,
     season: Optional[int] = None,
+    media_source: Optional[str] = None,
+    media_id: Optional[str] = None,
     db: AsyncSession = Depends(get_async_db),
     _: schemas.TokenPayload = Depends(verify_token),
 ) -> Any:
     """
-    判断本地是否存在
+    判断本地是否存在；支持透传非 TMDB 媒体身份并在原来源未命中时复用已知 TMDB 映射回查
     """
-    meta = MetaInfo(title)
-    if season is None:
+    meta = MetaInfo(title) if title else None
+    if season is None and meta:
         season = meta.begin_season
     # 返回对象
     ret_info = {}
     # 本地数据库是否存在
     exist: MediaServerItem = await MediaServerOper(db).async_exists(
-        title=meta.name, year=year, mtype=mtype, tmdbid=tmdbid, season=season
+        title=meta.name if meta else None,
+        year=year,
+        mtype=mtype,
+        tmdbid=tmdbid,
+        season=season,
+        media_source=media_source,
+        media_id=media_id,
     )
     if exist:
         ret_info = {"id": exist.item_id}
@@ -93,6 +101,58 @@ async def exists_local(
         if exist.server:
             ret_info["server"] = exist.server
     return schemas.Response(success=True if exist else False, data={"item": ret_info})
+
+
+def _resolve_mapped_remote_exists(
+    media_in: schemas.MediaInfo,
+    mediainfo: MediaInfo,
+) -> tuple[Optional[schemas.ExistMediaInfo], Optional[int]]:
+    """
+    原来源未命中远端媒体库时，复用本地已知的非 TMDB 到 TMDB 映射复查远端媒体库。
+
+    仅传递目标 TMDB ID、目标类型与目标季号（保留第 0 季），不带入来源标题与年份。
+    """
+    if mediainfo.tmdb_id:
+        return None, media_in.season
+    source, media_id = resolve_media_identity(
+        source=(
+            media_in.source
+            or media_in.mediaid_prefix
+            or getattr(mediainfo, "source", None)
+        ),
+        media_id=media_in.media_id or getattr(mediainfo, "media_id", None),
+        doubanid=mediainfo.douban_id,
+        bangumiid=mediainfo.bangumi_id,
+        anilistid=mediainfo.anilist_id,
+    )
+    if not source or str(source) == "themoviedb" or not media_id:
+        return None, media_in.season
+    raw_type = media_in.type or (mediainfo.type.value if mediainfo.type else None)
+    mapping = MediaServerOper().resolve_tmdb_mapping(
+        str(source),
+        str(media_id),
+        mtype=raw_type,
+    )
+    if not mapping or not mapping.get("tmdbid"):
+        return None, media_in.season
+    target_type_val = mapping.get("mtype") or raw_type
+    if target_type_val in (MediaType.MOVIE.value, "movie"):
+        target_type = MediaType.MOVIE
+    elif target_type_val in (MediaType.TV.value, "tv"):
+        target_type = MediaType.TV
+    else:
+        target_type = mediainfo.type
+    target_season = (
+        None
+        if target_type == MediaType.MOVIE
+        else (mapping.get("season") if mapping.get("season") is not None else media_in.season)
+    )
+    mapped_media = MediaInfo(
+        tmdb_id=int(mapping["tmdbid"]),
+        type=target_type,
+        season=target_season,
+    )
+    return MediaServerChain().media_exists(mediainfo=mapped_media), target_season
 
 
 @router.post(
@@ -104,18 +164,23 @@ def exists(
     media_in: schemas.MediaInfo, _: schemas.TokenPayload = Depends(verify_token)
 ) -> Any:
     """
-    根据媒体信息查询媒体库已存在的剧集信息
+    根据媒体信息查询媒体库已存在的剧集信息；非 TMDB 来源未命中时复用已知 TMDB 映射复查
     """
     # 转化为媒体信息对象
     mediainfo = MediaInfo()
     mediainfo.from_dict(media_in.model_dump())
-    existsinfo: schemas.ExistMediaInfo = MediaServerChain().media_exists(
+    existsinfo: Optional[schemas.ExistMediaInfo] = MediaServerChain().media_exists(
         mediainfo=mediainfo
     )
+    query_season = media_in.season
+    if not existsinfo:
+        existsinfo, mapped_season = _resolve_mapped_remote_exists(media_in, mediainfo)
+        if mapped_season is not None:
+            query_season = mapped_season
     if not existsinfo:
         return {}
-    if media_in.season is not None:
-        return {media_in.season: existsinfo.seasons.get(media_in.season) or []}
+    if query_season is not None:
+        return {query_season: existsinfo.seasons.get(query_season) or []}
     return existsinfo.seasons
 
 

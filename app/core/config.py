@@ -381,8 +381,6 @@ class ConfigModel(BaseModel):
     # ==================== 下载配置 ====================
     # 种子标签
     TORRENT_TAG: str = "MOVIEPILOT"
-    # 下载站点字幕
-    DOWNLOAD_SUBTITLE: bool = True
     # 下载器临时文件后缀
     DOWNLOAD_TMPEXT: list = Field(default_factory=lambda: [".!qb", ".part"])
 

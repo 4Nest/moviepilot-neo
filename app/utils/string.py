@@ -36,6 +36,17 @@ _media_feature_pattern = re.compile(
 _media_separator_pattern = re.compile(r"[\s\-_.:：·'\"()\[\]【】]+")
 _media_sentence_punctuation_pattern = re.compile(r"[，。！？!?,；;]")
 _media_title_char_pattern = re.compile(r"[\u4e00-\u9fffA-Za-z]")
+# 标题清洗阶段需忽略的标点、括号、装饰符号
+_CLEAR_EMPTY_CHARS_RE = re.compile(
+    r"[、.。,，·:：;；!！?？'’＇\"“”＂()（）\[\]【】「」〈〉《》«»\-—―\+\|\\_／/&#＆@＠~～〜"
+    r"☆★♪♫♥♡◎●○◆◇■□▲△▼▽※→←↑↓↔…‥°™®©±×÷＊％＃＄￥＝＜＞＾｀｛｝＿｜]",
+    re.IGNORECASE,
+)
+# 零宽字符、方向控制符、变体选择符与常见 Emoji 区间
+_CLEAR_INVISIBLE_AND_EMOJI_RE = re.compile(
+    r"[\u200B-\u200F\u2060\uFE0E\uFE0F\uFEFF\u0300-\u036F"
+    r"\u2300-\u23FF\u2600-\u27BF\U0001F000-\U0001FAFF]"
+)
 
 
 class _HtmlTextParser(HTMLParser):
@@ -98,6 +109,7 @@ class _HtmlTextParser(HTMLParser):
 
 
 class StringUtils:
+    """字符串清洗、格式化与标题匹配辅助工具类。"""
 
     @staticmethod
     def strip_html(text: Optional[str]) -> Optional[str]:
@@ -276,39 +288,51 @@ class StringUtils:
         return 0.0
 
     @staticmethod
+    def _strip_latin_diacritics(text: str) -> str:
+        """
+        剥离拉丁字符上的组合变音符，同时保持中日韩假名与音节完整。
+        """
+        result_chars = []
+        for ch in text:
+            if ord(ch) < 128:
+                result_chars.append(ch)
+                continue
+            decomposed = unicodedata.normalize("NFKD", ch)
+            if len(decomposed) > 1 and decomposed[0].isascii() and decomposed[0].isalpha():
+                result_chars.append(
+                    "".join(c for c in decomposed if unicodedata.category(c) != "Mn")
+                )
+            else:
+                result_chars.append(ch)
+        return "".join(result_chars)
+
+    @staticmethod
     def clear(text: Union[list, str], replace_word: str = "",
               allow_space: bool = False) -> Union[list, str]:
         """
-        忽略特殊字符
+        忽略特殊字符，归一化拉丁变音符并移除零宽字符与 Emoji
         """
-        # 需要忽略的特殊字符
-        CONVERT_EMPTY_CHARS = (
-            # 常见标点与括号(半角/全角)
-            r"[、.。,，·:：;；!！?？'’＇\"“”＂()（）\[\]【】「」〈〉《》«»\-—―\+\|\\_／/&#＆@＠~～〜"
-            # 装饰符号与日漫标题常见记号
-            r"☆★♪♫♥♡◎●○◆◇■□▲△▼▽※→←↑↓↔…‥°™®©±×÷＊％＃＄￥＝＜＞＾｀｛｝＿｜]"
-        )
         if not text:
             return text
         if not isinstance(text, list):
             # NFKC 规范化:全角字母数字转半角(Ｔ→T、２→2),兼容罗马数字转 ASCII(Ⅲ→III),
-            # 全角波浪号等兼容字符归一后再走符号清洗,避免同一语义字符以多种形态漏网
+            # 全角波浪号等兼容字符归一后再剥离拉丁变音符并走符号清洗
             text = unicodedata.normalize("NFKC", text)
-            text = re.sub(r"[\u200B-\u200C\uFEFF]",
-                          "",
-                          re.sub(r"%s" % CONVERT_EMPTY_CHARS, replace_word, text),
-                          flags=re.IGNORECASE)
+            text = StringUtils._strip_latin_diacritics(text)
+            text = _CLEAR_EMPTY_CHARS_RE.sub(replace_word, text)
+            text = _CLEAR_INVISIBLE_AND_EMOJI_RE.sub("", text)
             if not allow_space:
                 return re.sub(r"\s+", "", text)
-            else:
-                return re.sub(r"\s+", " ", text).strip()
-        else:
-            return [StringUtils.clear(x) for x in text]
+            return re.sub(r"\s+", " ", text).strip()
+        return [
+            StringUtils.clear(x, replace_word=replace_word, allow_space=allow_space)
+            for x in text
+        ]
 
     @staticmethod
     def clear_upper(text: Optional[str]) -> str:
         """
-        去除特殊字符，同时大写
+        去除特殊字符、拉丁变音符、零宽字符与 Emoji，同时转为大写
         """
         if not text:
             return ""

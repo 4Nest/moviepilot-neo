@@ -433,7 +433,7 @@ def test_filter_torrent_reports_parameter_rejection_details():
     assert details == [{
         "stage": "filter_params",
         "code": "param_size_mismatch",
-        "expected": "<= 1000 MB",
+        "expected": "< 1000 MB",
         "actual": "3.0G",
         "torrent": torrent,
     }]

@@ -1071,11 +1071,21 @@ class Emby:
             page_params = {**params, "StartIndex": offset, "Limit": page_size}
             res = request.get_res(url, page_params)
             if not res or res.status_code != 200:
-                return
+                status_code = res.status_code if res is not None else "无响应"
+                if res is not None and callable(getattr(res, "close", None)):
+                    res.close()
+                raise ConnectionError(
+                    f"分页读取 Emby 媒体库 {params.get('ParentId')} 失败，状态码：{status_code}"
+                )
             try:
-                payload = res.json() or {}
+                payload = res.json()
             finally:
-                res.close()
+                if callable(getattr(res, "close", None)):
+                    res.close()
+            if not isinstance(payload, dict):
+                raise ValueError(
+                    f"分页读取 Emby 媒体库 {params.get('ParentId')} 响应格式无效"
+                )
             items = payload.get("Items") or []
             total = payload.get("TotalRecordCount")
             total_count = int(total) if total is not None else None
@@ -1096,13 +1106,19 @@ class Emby:
         """
         获取媒体服务器项目列表；当 limit 为 None 或 -1 时内部按 200 条/页循环拉取全部数据。
 
+        分页读取或响应解析失败时向上抛出异常，避免上游同步误判为媒体库已清空而删除本地缓存。
+
         :param parent: 媒体库 ID
         :param start_index: 显式分页时的起始索引，全量拉取时从 0 开始
         :param limit: 单页条数；为 None 或 -1 时内部分页拉取全库
         :return: 逐步返回媒体服务器项目的生成器
+        :raises ValueError: 媒体库 ID 为空或响应结构无效
+        :raises ConnectionError: 服务器未连接或分页请求失败
         """
-        if not parent or not self._host or not self._apikey:
-            return None
+        if not parent:
+            raise ValueError("Emby 媒体库 ID 不能为空")
+        if not self._host or not self._apikey:
+            raise ConnectionError("Emby 服务器未连接")
         url = f"{self._host}emby/Users/{self.user}/Items"
         params = {
             "ParentId": parent,
@@ -1125,7 +1141,8 @@ class Emby:
                 elif item_type in ["Movie", "Series"]:
                     yield self.__format_item_info(item)
         except Exception as e:
-            logger.error(f"连接Users/Items出错：" + str(e))
+            logger.error(f"连接Users/Items出错：{e}")
+            raise
         return None
 
     def get_webhook_message(self, form: Any, args: dict) -> Optional[schemas.WebhookEventInfo]:

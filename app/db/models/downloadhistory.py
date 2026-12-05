@@ -1,7 +1,7 @@
 import time
 from typing import List, Optional
 
-from sqlalchemy import Column, Integer, String, JSON, Index, select, func
+from sqlalchemy import Column, Integer, String, JSON, Index, exists, select, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -91,15 +91,121 @@ class DownloadHistory(Base):
         )
 
 
+    @staticmethod
+    def _normalize_media_type(mtype: Optional[str]) -> Optional[str]:
+        """将枚举、英文或中文媒体类型归一化为入库口径。"""
+        if mtype is None:
+            return None
+        value = mtype.value if hasattr(mtype, "value") else str(mtype)
+        normalized = value.strip()
+        if not normalized:
+            return None
+        lowered = normalized.casefold()
+        if lowered in ("movie", "电影"):
+            return "电影"
+        if lowered in ("tv", "电视剧"):
+            return "电视剧"
+        return normalized
+
     @classmethod
     @db_query
-    def list_by_subscribe(cls, db: Session, subscribe_id: int):
-        """按订阅 ID 查询其全部下载历史(用于按季精确还原已下载集)。"""
-        return (
-            db.query(DownloadHistory)
-            .filter(DownloadHistory.subscribe_id == subscribe_id)
-            .all()
+    def list_by_subscribe(
+        cls,
+        db: Session,
+        subscribe_id: int,
+        mtype: Optional[str] = None,
+        tmdbid: Optional[int] = None,
+        doubanid: Optional[str] = None,
+        bangumiid: Optional[int] = None,
+        anilistid: Optional[int] = None,
+        media_source: Optional[str] = None,
+        media_id: Optional[str] = None,
+    ):
+        """
+        按订阅 ID 查询其下载历史，并支持可选媒体类型与多源媒体身份过滤。
+
+        当提供媒体类型或任意媒体身份 ID 时，拦截因存量 SQLite 主键复用混入的其他作品记录。
+        """
+        query = db.query(DownloadHistory).filter(
+            DownloadHistory.subscribe_id == subscribe_id
         )
+        resolved_mtype = cls._normalize_media_type(mtype)
+        if resolved_mtype:
+            query = query.filter(DownloadHistory.type == resolved_mtype)
+
+        identity_filters = []
+        norm_media_source = str(media_source).strip() if media_source else None
+        norm_media_id = (
+            str(media_id).strip()
+            if media_id is not None and str(media_id).strip() not in ("", "0")
+            else None
+        )
+        if norm_media_source and norm_media_id:
+            identity_filters.append(
+                (DownloadHistory.media_source == norm_media_source)
+                & (DownloadHistory.media_id == norm_media_id)
+            )
+        if tmdbid is not None and not isinstance(tmdbid, bool) and int(tmdbid) != 0:
+            identity_filters.append(DownloadHistory.tmdbid == int(tmdbid))
+        norm_doubanid = str(doubanid).strip() if doubanid else None
+        if norm_doubanid and norm_doubanid != "0":
+            identity_filters.append(DownloadHistory.doubanid == norm_doubanid)
+        if bangumiid is not None and not isinstance(bangumiid, bool) and int(bangumiid) != 0:
+            identity_filters.append(DownloadHistory.bangumiid == int(bangumiid))
+        if anilistid is not None and not isinstance(anilistid, bool) and int(anilistid) != 0:
+            identity_filters.append(DownloadHistory.anilistid == int(anilistid))
+
+        if identity_filters:
+            query = query.filter(or_(*identity_filters))
+
+        records = query.all()
+        if not identity_filters:
+            return records
+
+        # 剔除与传入其它明确身份源显式冲突的记录，避免跨源碰撞
+        filtered = []
+        for record in records:
+            if (
+                norm_media_source
+                and norm_media_id
+                and record.media_source == norm_media_source
+                and record.media_id
+                and str(record.media_id).strip() != norm_media_id
+            ):
+                continue
+            if (
+                tmdbid is not None
+                and not isinstance(tmdbid, bool)
+                and int(tmdbid) != 0
+                and record.tmdbid
+                and int(record.tmdbid) != int(tmdbid)
+            ):
+                continue
+            if (
+                norm_doubanid
+                and norm_doubanid != "0"
+                and record.doubanid
+                and str(record.doubanid).strip() != norm_doubanid
+            ):
+                continue
+            if (
+                bangumiid is not None
+                and not isinstance(bangumiid, bool)
+                and int(bangumiid) != 0
+                and record.bangumiid
+                and int(record.bangumiid) != int(bangumiid)
+            ):
+                continue
+            if (
+                anilistid is not None
+                and not isinstance(anilistid, bool)
+                and int(anilistid) != 0
+                and record.anilistid
+                and int(record.anilistid) != int(anilistid)
+            ):
+                continue
+            filtered.append(record)
+        return filtered
     @classmethod
     @db_query
     def get_by_hashes(cls, db: Session, download_hashes: List[str]):
@@ -397,13 +503,13 @@ class DownloadHistory(Base):
         limit: Optional[int] = 500,
     ) -> int:
         """
-        分批删除指定时间之前的下载历史。
+        分批删除指定时间之前的下载历史，按 ``(date, id)`` 排序以对齐联合索引。
         """
         ids = [
             row[0]
             for row in db.query(cls.id)
             .filter(cls.date < before_time)
-            .order_by(cls.id.asc())
+            .order_by(cls.date.asc(), cls.id.asc())
             .limit(limit)
             .all()
         ]
@@ -495,16 +601,17 @@ class DownloadFiles(Base):
         分批删除已找不到父下载历史的文件记录。
 
         downloadfiles 没有时间字段，无法安全地按时间直接裁剪，
-        因此只清理明确失去父记录的孤儿数据。
+        因此使用 ``NOT EXISTS`` 反连接只清理明确失去父记录的孤儿数据。
         """
+        parent_exists = exists(
+            select(DownloadHistory.id).where(
+                DownloadHistory.download_hash == cls.download_hash
+            )
+        )
         ids = [
             row[0]
             for row in db.query(cls.id)
-            .outerjoin(
-                DownloadHistory,
-                DownloadHistory.download_hash == cls.download_hash,
-            )
-            .filter(DownloadHistory.id.is_(None))
+            .filter(~parent_exists)
             .order_by(cls.id.asc())
             .limit(limit)
             .all()

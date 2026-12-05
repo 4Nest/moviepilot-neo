@@ -26,12 +26,98 @@ from app.schemas import (
 )
 from app.schemas.exception import StorageQueryError
 from app.schemas.types import MediaType, ChainEventType
+from app.utils.string import StringUtils
 from app.utils.system import SystemUtils
 
 # 仅匹配单一且无范围后缀的标准 SxxEyy 季集标记，供 latest 旧版本扫描快速跳过无关集号。
 _EXPLICIT_SINGLE_SE_RE = re.compile(
     r"(?:^|[\s.\-_\[【(（])S(\d{1,3})E(\d{1,4})(?!\s*-?\s*E\d)(?=$|[\s.\-_\]】)）])",
     re.IGNORECASE | re.ASCII,
+)
+# POSIX 常见文件系统单路径组件（目录名/文件名）UTF-8 字节上限
+_MAX_PATH_COMPONENT_BYTES = 255
+# 目录末尾年份后缀，如 " (2026)"
+_DIR_TRAILING_YEAR_RE = re.compile(r"(\s*\((?:19|20)\d{2}\))$")
+# 字幕复合语言后缀（如 .default.chi.zh-cn.ass / .zh-tw.srt）
+_SUBTITLE_COMPOUND_EXT_RE = re.compile(
+    r"((?:\.default)?(?:\.(?:chi|zho?|zh|eng|ja|jpn))?(?:\.(?:zh-cn|zh-tw|cn|tw|chs|cht))?\.[^./\\]+)$",
+    re.IGNORECASE,
+)
+# 内容衍生变体匹配规则（区分正片与加更/纯享/花絮/彩蛋/未播/番外/采访/先导等衍生内容）
+_CONTENT_VARIANT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "加更",
+        re.compile(r"加更版?|PLUS版|VIP版|会员版|超前企划|超前营业|抢先看", re.IGNORECASE),
+    ),
+    (
+        "纯享",
+        re.compile(
+            r"舞台纯享|纯享版?|直拍|(?<![A-Za-z0-9])Pure[\s._-]*Cut(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "花絮",
+        re.compile(
+            r"幕后花絮|花絮|幕后|探班|路透|"
+            r"(?<![A-Za-z0-9])(?:Behind[\s._-]*the[\s._-]*Scenes|BTS|Making[\s._-]*Of|"
+            r"Featurette|Bloopers|Gag[\s._-]*Reel)(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "彩蛋",
+        re.compile(
+            r"彩蛋|(?<![A-Za-z0-9])(?:Easter[\s._-]*Egg|Bonus)(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "未播",
+        re.compile(
+            r"未播片段|未播版?|(?<![A-Za-z0-9])Deleted[\s._-]*Scenes?(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "番外",
+        re.compile(
+            r"番外篇?|衍生|(?<![A-Za-z0-9])(?:Spin[\s._-]*Off|Side[\s._-]*Story|OVA|OAD)(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "采访",
+        re.compile(
+            r"专访|采访|访谈|(?<![A-Za-z0-9])Interview(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "先导",
+        re.compile(
+            r"先导片?|预告片?|片花|(?<![A-Za-z0-9])(?:Trailer|Teaser|Preview)(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "特辑",
+        re.compile(
+            r"特辑|精编版?|精剪版?|精华版?|陪看版?|特典|"
+            r"(?<![A-Za-z0-9])(?:Extras?|Recap|Digest|After[\s._-]*Show|NCOP|NCED|PV|CM)(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        ),
+    ),
+)
+# 多版本共存显式标记（如 {edition-4K}、[version-1080p]、[2160p]、[1080p HDR]）
+_EXPLICIT_EDITION_TAG_RE = re.compile(
+    r"(?:\{edition-([^}]+)\}|\[(?:edition|version)[\s._-]+([^\]]+)\])",
+    re.IGNORECASE,
+)
+_EXPLICIT_VERSION_BRACKET_RE = re.compile(
+    r"[\[【]\s*((?:(?:2160|1080|720|480|4320|1440)[pi]|[248]K|UHD|REMUX|HDR\d*\+?|DV|DoVi|SDR|HEVC|AVC|AV1|x26[45]|H\.?26[45]|Blu[\-.]?Ray|WEB[\-.]?DL|WebRip)"
+    r"(?:[\s._\-+]+(?:(?:2160|1080|720|480|4320|1440)[pi]|[248]K|UHD|REMUX|HDR\d*\+?|DV|DoVi|SDR|HEVC|AVC|AV1|x26[45]|H\.?26[45]|10bit|8bit|Blu[\-.]?Ray|WEB[\-.]?DL|WebRip))*)\s*[\]】]",
+    re.IGNORECASE,
 )
 
 
@@ -200,13 +286,13 @@ class TransHandler:
 
         def __is_special_extra_file(_fileitem: FileItem) -> bool:
             """
-            判断是否为特典/附加视频文件（如 NCOP/NCED/Menu/CM/PV/Event/Logo 等无集数编号的视频/样本）
+            判断是否为特典/附加视频文件（如 NCOP/NCED/Menu/CM/PV/Event/Sample/Special 等无集数编号的视频/样本）
             """
             file_name = _fileitem.name or ""
             return bool(
                 re.search(
                     r"(?:^|[\s_.\-\[【(])("
-                    r"NC(?:OP|ED)|NCOP|NCED|OP|ED|MENU|PV|CM|TRAILER|TV\s*SPOT|SP|OVA|OAD|EVENT|IV|INTERVIEW|LOGO|PRODUCER\s*LOGO|BEHIND\s*THE\s*SCENES|FEATURETTE"
+                    r"NC(?:OP|ED)|NCOP|NCED|OP|ED|MENU|PV|CM|TRAILER|TV\s*SPOT|SP|SPECIAL|SAMPLE|PREVIEW|TEASER|OVA|OAD|EVENT|IV|INTERVIEW|LOGO|PRODUCER\s*LOGO|BEHIND\s*THE\s*SCENES|FEATURETTE"
                     r")(?:\d*|[\s_.\-\]】)]|$)",
                     file_name,
                     re.IGNORECASE,
@@ -326,8 +412,10 @@ class TransHandler:
                             logger.info(f"文件 {fileitem.path} 未识别到文件集数，识别为特典/附加视频文件，跳过正片集数整理")
                             self.__update_result(
                                 result=result,
-                                success=True,
+                                success=False,
+                                message="识别为特典/附加视频文件，已跳过正片集数整理",
                                 fileitem=fileitem,
+                                fail_list=[fileitem.path] if fileitem.path else [],
                                 transfer_type=transfer_type,
                                 need_notify=False,
                             )
@@ -390,7 +478,11 @@ class TransHandler:
                         )
                         return result
                 else:
-                    new_file = target_path / fileitem.name
+                    safe_name = self._truncate_path_component(
+                        fileitem.name or "",
+                        preserve_extension=True,
+                    )
+                    new_file = target_path / safe_name
                     folder_path = target_path
 
                 # 目标目录
@@ -437,8 +529,16 @@ class TransHandler:
                     )
                     return result
 
+                # 提取源文件的内容变体标识，兜底模板未包含变体后缀导致衍生文件误覆/误删正片的场景
+                source_stem = Path(fileitem.name or fileitem.path or "").stem
+                source_variant = self._resolve_content_variant(
+                    getattr(in_meta, "content_variant", None),
+                    source_stem,
+                    in_meta.name,
+                )
                 # 判断是否要覆盖，附加文件强制覆盖
                 overflag = False
+                should_delete_old_versions = False
                 if not __is_extra_file(fileitem):
                     # 目标文件（严格查询：无法确认状态时拒绝覆盖，避免已有文件被误覆盖）
                     try:
@@ -462,7 +562,7 @@ class TransHandler:
                         target_file = new_file
                         if target_storage == "local" and new_file.is_symlink():
                             target_file = new_file.readlink()
-                            if not target_file.exists():
+                            if not new_file.exists():
                                 overflag = True
                         if not overflag:
                             # 目标文件已存在
@@ -520,10 +620,29 @@ class TransHandler:
                                 )
                                 return result
                             elif overwrite_mode == "always":
+                                target_variant = self._resolve_content_variant(
+                                    None, new_file.stem, in_meta.name
+                                )
+                                if source_variant and source_variant != target_variant:
+                                    self.__update_result(
+                                        result=result,
+                                        success=False,
+                                        message=(
+                                            f"媒体库存在同名不同内容变体文件（当前：{source_variant}），"
+                                            "已跳过以避免衍生文件误覆盖正片"
+                                        ),
+                                        fileitem=fileitem,
+                                        target_item=target_item,
+                                        target_diritem=target_diritem,
+                                        fail_list=[fileitem.path],
+                                        transfer_type=transfer_type,
+                                        need_notify=False,
+                                    )
+                                    return result
                                 # 总是覆盖同名文件
                                 overflag = True
                             elif overwrite_mode == "size":
-                                # 存在时大覆盖小
+                                # 存在时大覆盖小，缺失任一方大小信息时拒绝盲目覆盖
                                 source_size = (
                                     plugin_source_size
                                     if plugin_source_size is not None
@@ -534,22 +653,41 @@ class TransHandler:
                                     if plugin_target_size is not None
                                     else target_item.size
                                 )
-                                if target_size < source_size:
-                                    logger.info(
-                                        f"目标文件文件大小更小，将覆盖：{new_file}"
-                                    )
-                                    overflag = True
-                                else:
+                                if source_size is None or target_size is None:
                                     self.__update_result(
                                         result=result,
                                         success=False,
-                                        message=f"媒体库存在同名文件，且质量更好",
+                                        message="无法获取源文件或目标文件大小，按大覆盖小模式跳过覆盖",
                                         fileitem=fileitem,
                                         target_item=target_item,
                                         target_diritem=target_diritem,
                                         fail_list=[fileitem.path],
                                         transfer_type=transfer_type,
                                         need_notify=need_notify,
+                                    )
+                                    return result
+                                if target_size < source_size:
+                                    logger.info(
+                                        f"目标文件文件大小更小，将覆盖：{new_file}"
+                                    )
+                                    overflag = True
+                                else:
+                                    logger.info(
+                                        f"媒体库存在同名文件且质量更好，按 size 模式策略性跳过覆盖：{new_file}"
+                                    )
+                                    self.__update_result(
+                                        result=result,
+                                        success=True,
+                                        message="媒体库存在同名文件，且质量更好，已跳过覆盖",
+                                        fileitem=fileitem,
+                                        target_item=target_item,
+                                        target_diritem=target_diritem,
+                                        file_list=[fileitem.path] if fileitem.path else [],
+                                        file_list_new=[target_item.path]
+                                        if target_item and target_item.path
+                                        else [],
+                                        transfer_type=transfer_type,
+                                        need_notify=False,
                                     )
                                     return result
                             elif overwrite_mode == "never":
@@ -567,18 +705,45 @@ class TransHandler:
                                 )
                                 return result
                             elif overwrite_mode == "latest":
-                                # 仅保留最新版本
+                                target_variant = self._resolve_content_variant(
+                                    None, new_file.stem, in_meta.name
+                                )
+                                if source_variant and source_variant != target_variant:
+                                    self.__update_result(
+                                        result=result,
+                                        success=False,
+                                        message=(
+                                            f"媒体库存在同名不同内容变体文件（当前：{source_variant}），"
+                                            "已跳过以避免衍生文件误覆盖正片"
+                                        ),
+                                        fileitem=fileitem,
+                                        target_item=target_item,
+                                        target_diritem=target_diritem,
+                                        fail_list=[fileitem.path],
+                                        transfer_type=transfer_type,
+                                        need_notify=False,
+                                    )
+                                    return result
+                                # 仅保留最新版本：覆盖同名文件，成功后同步清理同季集旧版本
                                 logger.info(
                                     f"当前整理覆盖模式设置为仅保留最新版本，将覆盖：{new_file}"
                                 )
                                 overflag = True
+                                should_delete_old_versions = True
                     else:
-                        if overwrite_mode == "latest":
-                            # 文件不存在，但仅保留最新版本
+                        if (
+                            target_storage == "local"
+                            and new_file.is_symlink()
+                            and not new_file.exists()
+                        ):
+                            # 悬空软链接指向的目标已不存在，无论何种覆盖模式均允许清理重建
                             logger.info(
-                                f"当前整理覆盖模式设置为 {overwrite_mode}，仅保留最新版本，正在删除已有版本文件 ..."
+                                f"目标路径存在悬空软链接，将自动清理并覆写：{new_file}"
                             )
-                            self.__delete_version_files(target_oper, new_file)
+                            overflag = True
+                        if overwrite_mode == "latest":
+                            # 延迟到新文件整理成功后再删旧版本，避免转移失败或拦截导致旧文件永久丢失
+                            should_delete_old_versions = True
                 else:
                     # 附加文件 总是需要覆盖
                     overflag = True
@@ -609,6 +774,22 @@ class TransHandler:
                         need_notify=need_notify,
                     )
                     return result
+
+                if should_delete_old_versions:
+                    logger.info(
+                        f"当前整理覆盖模式设置为 {overwrite_mode}，新文件已整理成功，正在删除已有旧版本文件 ..."
+                    )
+                    try:
+                        self.__delete_version_files(
+                            target_oper,
+                            new_file,
+                            exclude_path=new_item.path,
+                            source_variant=source_variant,
+                        )
+                    except Exception as cleanup_err:
+                        logger.warn(
+                            f"清理旧版本文件失败（新文件已保留）：{new_file} - {cleanup_err}"
+                        )
 
                 logger.info(f"文件 {fileitem.path} 整理成功")
                 self.__update_result(
@@ -894,7 +1075,11 @@ class TransHandler:
         else:
             new_sub_tag = new_file_type
 
-        return new_file.with_name(new_file.stem + new_sub_tag + file_ext)
+        subtitle_name = TransHandler._truncate_path_component(
+            new_file.stem + new_sub_tag + file_ext,
+            preserve_extension=True,
+        )
+        return new_file.with_name(subtitle_name)
 
     def __transfer_dir(
         self,
@@ -1064,12 +1249,14 @@ class TransHandler:
         if target_storage == "local" and (
             target_file.exists() or target_file.is_symlink()
         ):
-            if not over_flag:
+            is_dangling_symlink = target_file.is_symlink() and not target_file.exists()
+            if not over_flag and not is_dangling_symlink:
                 logger.warn(f"文件已存在：{target_file}")
                 return None, f"{target_file} 已存在"
-            else:
-                logger.info(f"正在删除已存在的文件：{target_file}")
-                target_file.unlink()
+            logger.info(
+                f"正在删除{'悬空软链接' if is_dangling_symlink else '已存在的文件'}：{target_file}"
+            )
+            target_file.unlink()
         else:
             exists_item = target_oper.get_item(target_file)
             if exists_item:
@@ -1242,27 +1429,194 @@ class TransHandler:
             return False
         return cls._can_skip_version_candidate_for_se(target_se, candidate_stem)
 
+    @staticmethod
+    def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+        """
+        按 UTF-8 字符边界安全截断文本，确保编码后字节数不超过上限且不切碎多字节字符。
+        """
+        if max_bytes <= 0 or not text:
+            return ""
+        encoded = text.encode("utf-8")
+        if len(encoded) <= max_bytes:
+            return text
+        truncated_chars: List[str] = []
+        used_bytes = 0
+        for char in text:
+            char_len = len(char.encode("utf-8"))
+            if used_bytes + char_len > max_bytes:
+                break
+            truncated_chars.append(char)
+            used_bytes += char_len
+        return "".join(truncated_chars)
+
+    @classmethod
+    def _truncate_path_component(
+        cls,
+        component: str,
+        max_bytes: int = _MAX_PATH_COMPONENT_BYTES,
+        preserve_extension: bool = False,
+    ) -> str:
+        """
+        对单个路径组件（目录名或文件名）执行 UTF-8 字节上限安全截断，防止触发 Errno 63。
+        """
+        if not component or len(component.encode("utf-8")) <= max_bytes:
+            return component
+        suffix = ""
+        body = component
+        if preserve_extension:
+            compound_match = _SUBTITLE_COMPOUND_EXT_RE.search(component)
+            if compound_match and compound_match.start() > 0:
+                suffix = compound_match.group(1)
+                body = component[:compound_match.start()]
+            else:
+                dot = component.rfind(".")
+                if dot > 0:
+                    suffix = component[dot:]
+                    body = component[:dot]
+        else:
+            year_match = _DIR_TRAILING_YEAR_RE.search(component)
+            if year_match and year_match.start() > 0:
+                suffix = year_match.group(1)
+                body = component[:year_match.start()]
+
+        suffix_bytes = len(suffix.encode("utf-8"))
+        if suffix and suffix_bytes < max_bytes:
+            budget = max_bytes - suffix_bytes
+            trimmed = cls._truncate_utf8_bytes(body, budget).rstrip(" .")
+            if trimmed:
+                return f"{trimmed}{suffix}"
+        fallback = cls._truncate_utf8_bytes(component, max_bytes).rstrip(" .")
+        return fallback or cls._truncate_utf8_bytes(component, max_bytes)
+
+    @classmethod
+    def _sanitize_long_relative_path(
+        cls,
+        relative_path: Path,
+        max_bytes: int = _MAX_PATH_COMPONENT_BYTES,
+    ) -> Path:
+        """
+        对渲染出的相对目标路径逐段检查并安全截断超过 255 字节的目录名与文件名。
+        """
+        parts = relative_path.parts
+        if not parts:
+            return relative_path
+        sanitized_parts: List[str] = []
+        last_index = len(parts) - 1
+        for idx, part in enumerate(parts):
+            if part in ("/", "\\", ".", "..") or (len(part) == 2 and part[1] == ":"):
+                sanitized_parts.append(part)
+                continue
+            sanitized_parts.append(
+                cls._truncate_path_component(
+                    part,
+                    max_bytes=max_bytes,
+                    preserve_extension=(idx == last_index),
+                )
+            )
+        return Path(*sanitized_parts)
+
+    @classmethod
+    def extract_content_variant(
+        cls,
+        text: Optional[str],
+        title_prefix: Optional[str] = None,
+    ) -> str:
+        """
+        从文件名或元数据文本中提取归一化内容变体标识（如加更/纯享/花絮/彩蛋/未播/番外/采访/先导）；正片返回空串。
+
+        :param text: 待检测的变体标识或文件名主干
+        :param title_prefix: 影片主标题，检测前会剥离以避免片名自带词汇误判
+        :return: 归一化内容变体标识，正片返回空字符串
+        """
+        if not text:
+            return ""
+        candidate = str(text).strip()
+        if not candidate:
+            return ""
+        if title_prefix:
+            escaped_prefix = re.escape(title_prefix.strip())
+            if escaped_prefix:
+                candidate = re.sub(escaped_prefix, " ", candidate, count=1, flags=re.IGNORECASE)
+        for variant_key, pattern in _CONTENT_VARIANT_PATTERNS:
+            if pattern.search(candidate):
+                return variant_key
+        return ""
+
+    @classmethod
+    def _resolve_content_variant(
+        cls,
+        explicit_variant: Optional[str],
+        stem: Optional[str],
+        title_prefix: Optional[str] = None,
+    ) -> str:
+        """
+        综合显式变体字段与文件名主干，解析最终用于版本隔离的归一化内容变体键。
+        """
+        if explicit_variant:
+            normalized = cls.extract_content_variant(explicit_variant)
+            return normalized or explicit_variant.strip().upper()
+        return cls.extract_content_variant(stem, title_prefix=title_prefix)
+
+    @staticmethod
+    def _extract_explicit_version_tag(stem: str, meta: MetaBase) -> Optional[str]:
+        """
+        提取多版本同目录共存时用于显式隔离的版本标签（如 [2160p]/[1080p]、{edition-...}、自定义占位符）。
+
+        普通洗版命名（如 Alpha (2026) 1080p.mkv、Show - S01E01 - 1080p.mkv）返回 None，
+        确保正常洗版的 latest 删旧不受影响。
+        """
+        tags: List[str] = []
+        for edition_match in _EXPLICIT_EDITION_TAG_RE.finditer(stem or ""):
+            raw_tag = edition_match.group(1) or edition_match.group(2)
+            if raw_tag:
+                normalized = StringUtils.clear_upper(raw_tag)
+                if normalized:
+                    tags.append(f"ED:{normalized}")
+        for bracket_match in _EXPLICIT_VERSION_BRACKET_RE.finditer(stem or ""):
+            normalized = StringUtils.clear_upper(bracket_match.group(1))
+            if normalized:
+                tags.append(f"BR:{normalized}")
+        customization = getattr(meta, "customization", None)
+        if customization:
+            normalized = StringUtils.clear_upper(str(customization))
+            if normalized:
+                tags.append(f"CU:{normalized}")
+        return "|".join(tags) if tags else None
+
     @classmethod
     def _iter_matching_version_files(
         cls,
         media_files: list[FileItem],
         path: Path,
         meta: MetaBase,
+        exclude_path: Optional[str] = None,
+        source_variant: Optional[str] = None,
     ) -> list[FileItem]:
         """
-        过滤同目录中与目标季集一致且分片标识不冲突的其他视频文件。
+        过滤同目录中与目标季集（或无季集场景下同片名且同年份）、同内容变体、同显式版本域且分片标识一致的其他视频文件。
         """
         media_exts = frozenset(ext.lstrip(".").lower() for ext in settings.RMT_MEDIAEXT)
         target_se = cls._single_episode_key(meta)
         target_str = str(path)
+        target_posix = path.as_posix()
         season = meta.season
         episode = meta.episode
-        part = meta.part
+        part = meta.part or None
+        target_name = StringUtils.clear_upper(meta.name or "") if (not season and not episode) else ""
+        target_year = str(meta.year).strip() if meta.year else ""
+        target_variant = cls._resolve_content_variant(
+            source_variant or getattr(meta, "content_variant", None),
+            path.stem,
+            meta.name,
+        )
+        target_version_tag = cls._extract_explicit_version_tag(path.stem, meta)
         matched: list[FileItem] = []
         for media_file in media_files:
             if media_file.type != "file" or not media_file.path or not media_file.extension:
                 continue
-            if media_file.path == target_str:
+            if media_file.path in (target_str, target_posix) or (
+                exclude_path and media_file.path == exclude_path
+            ):
                 continue
             # 当前只有视频文件需要保留最新版本，其余格式无需处理，以避免误删 (issue 5449)
             if media_file.extension.lower() not in media_exts:
@@ -1278,18 +1632,50 @@ class TransHandler:
             filemeta = MetaInfoPath(media_path)
             if filemeta.season != season or filemeta.episode != episode:
                 continue
-            # 相同 Part 的文件才删除，避免误删多 Part 文件 (issue #5862)
-            if part and filemeta.part and filemeta.part != part:
+            # 无季集信息（如扁平电影目录）时核对标准化片名与年份一致，避免洗版误删同目录同名不同年份老片
+            if not season and not episode:
+                if target_name:
+                    candidate_name = StringUtils.clear_upper(filemeta.name or "")
+                    if candidate_name and candidate_name != target_name:
+                        continue
+                candidate_year = str(filemeta.year).strip() if filemeta.year else ""
+                if target_year and candidate_year and candidate_year != target_year:
+                    continue
+            # 隔离内容变体（如正片 vs 加更/纯享/花絮），严禁衍生文件入库删除正片
+            candidate_variant = cls._resolve_content_variant(
+                getattr(filemeta, "content_variant", None),
+                media_path.stem,
+                filemeta.name,
+            )
+            if candidate_variant != target_variant:
+                continue
+            # 多版本同目录带不同显式版本标签（如 [2160p] vs [1080p]）时互不删除
+            if target_version_tag:
+                candidate_version_tag = cls._extract_explicit_version_tag(
+                    media_path.stem, filemeta
+                )
+                if candidate_version_tag and candidate_version_tag != target_version_tag:
+                    continue
+            # 严格匹配 Part，避免多 Part 文件之间或分片与完整文件之间互删 (issue #5862)
+            if part != (filemeta.part or None):
                 continue
             matched.append(media_file)
         return matched
 
     @classmethod
-    def __delete_version_files(cls, storage_oper: StorageBase, path: Path) -> bool:
+    def __delete_version_files(
+        cls,
+        storage_oper: StorageBase,
+        path: Path,
+        exclude_path: Optional[str] = None,
+        source_variant: Optional[str] = None,
+    ) -> bool:
         """
-        删除目录下的所有版本文件
+        删除目录下的所有同版本旧文件
         :param storage_oper: 存储操作对象
-        :param path: 目录路径
+        :param path: 新版本目标文件路径
+        :param exclude_path: 需要额外保留的新文件路径
+        :param source_variant: 源文件识别出的内容变体标识
         """
         # 存储
         if not storage_oper:
@@ -1308,7 +1694,13 @@ class TransHandler:
             logger.info(f"目录 {path.parent} 中没有文件")
             return False
         # 删除文件
-        for media_file in cls._iter_matching_version_files(media_files, path, meta):
+        for media_file in cls._iter_matching_version_files(
+            media_files,
+            path,
+            meta,
+            exclude_path=exclude_path,
+            source_variant=source_variant,
+        ):
             logger.info(f"正在删除文件：{media_file.name}")
             storage_oper.delete(media_file)
         return True
@@ -1369,8 +1761,9 @@ class TransHandler:
                 )
                 render_str = event_data.updated_str
 
+        # 对渲染出的相对路径组件按 UTF-8 255 字节安全截断，保留扩展名与年份防 Errno 63
+        relative_target = TransHandler._sanitize_long_relative_path(Path(render_str))
         # 目的路径
         if path:
-            return path / render_str
-        else:
-            return Path(render_str)
+            return path / relative_target
+        return relative_target

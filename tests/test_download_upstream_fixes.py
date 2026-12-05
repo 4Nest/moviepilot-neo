@@ -462,7 +462,6 @@ def test_download_history_records_single_video_fallback(monkeypatch):
     chain = object.__new__(DownloadChain)
     chain.download = MagicMock(return_value=("qb", "hash", "Original", "添加下载成功"))
     chain._resolve_media_download_dir = MagicMock(return_value=("local", Path("/downloads"), ""))
-    chain._submit_download_added_task = MagicMock()
     chain.post_message = MagicMock()
     chain.eventmanager = MagicMock()
     helper = MagicMock()

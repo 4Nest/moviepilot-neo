@@ -1,6 +1,5 @@
 import inspect
 
-from app.chain.download import DownloadChain
 from app.chain.search import SearchChain
 from app.chain.subscribe import SubscribeChain
 from app.chain.transfer import TransferChain
@@ -17,23 +16,10 @@ def test_search_chain_media_source_parameters_preserve_old_order() -> None:
     resource_parameters = [
         "self", "tmdbid", "doubanid", "mtype", "area", "season", "sites", "cache_local"
     ]
-    subtitle_parameters = [
-        "self", "tmdbid", "doubanid", "mtype", "season", "episode", "sites", "cache_local"
-    ]
 
     _assert_parameter_prefix(SearchChain.search_by_id, resource_parameters)
     _assert_parameter_prefix(SearchChain.async_search_by_id, resource_parameters)
     _assert_parameter_prefix(SearchChain.async_search_by_id_stream, resource_parameters)
-    _assert_parameter_prefix(SearchChain.async_search_subtitles_by_id, subtitle_parameters)
-    _assert_parameter_prefix(SearchChain.async_search_subtitles_by_id_stream, subtitle_parameters)
-
-
-def test_download_chain_media_source_parameters_preserve_old_order() -> None:
-    """字幕下载链新增媒体源参数必须追加在原有位置参数之后。"""
-    _assert_parameter_prefix(DownloadChain.download_subtitle, [
-        "self", "subtitle", "media_source", "media_id", "tmdbid", "doubanid",
-        "save_path", "username",
-    ])
 
 
 def test_transfer_chain_media_source_parameters_preserve_old_order() -> None:

@@ -140,13 +140,13 @@ class Message(Base):
         limit: Optional[int] = 500,
     ) -> int:
         """
-        分批删除指定时间之前的消息记录。
+        分批删除指定时间之前的消息记录，按 ``(reg_time, id)`` 排序以对齐联合索引。
         """
         ids = [
             row[0]
             for row in db.query(cls.id)
             .filter(cls.reg_time < before_time)
-            .order_by(cls.id.asc())
+            .order_by(cls.reg_time.asc(), cls.id.asc())
             .limit(limit)
             .all()
         ]

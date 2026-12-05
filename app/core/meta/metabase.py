@@ -10,7 +10,7 @@ from app.utils.string import StringUtils
 
 
 TITLE_EPISODE_RE = re.compile(
-    r"\bEpisode\s+(\d{1,4})(?!\d)",
+    r"\bEpisode\s+(\d{1,4})(?!\d|\.\d)",
     re.IGNORECASE,
 )
 SUBTITLE_SEASON_RE = re.compile(
@@ -39,7 +39,7 @@ SUBTITLE_EPISODE_RANGE_FIN_RE = re.compile(
     re.IGNORECASE,
 )
 SUBTITLE_BRACKET_EPISODE_RANGE_RE = re.compile(
-    r"(?<!\d)[\[【]\s*(\d{1,3})\s*[-~～–—至]\s*(\d{1,3})\s*(?:(?:Fin|End)(?![a-z0-9])|完[结結])?\s*[\]】](?!\d)",
+    r"(?<!\d)[\[【]\s*(\d{1,4})\s*[-~～–—至]\s*(\d{1,4})\s*(?:(?:Fin|End)(?![a-z0-9])|完[结結])?\s*[\]】](?!\d)",
     re.IGNORECASE,
 )
 DESCRIPTION_INFO_RE = re.compile(
@@ -167,6 +167,8 @@ class MetaBase(object):
     episode_group: Optional[str] = None
     # 帧率信息（纯数值）
     fps: Optional[int] = None
+    # 内容变体标识（如加更/纯享/花絮等，正片为 None）
+    content_variant: Optional[str] = None
 
 
     # 副标题解析
@@ -290,7 +292,7 @@ class MetaBase(object):
                 candidates.append((0, match.start(), begin, end, end - begin + 1))
         for match in SUBTITLE_BRACKET_EPISODE_RANGE_RE.finditer(title_text):
             begin, end = int(match.group(1)), int(match.group(2))
-            if 1 <= begin < end < 1000 and not (begin >= 1900 and end <= 2155):
+            if 1 <= begin < end < 10000 and not (begin >= 1900 and end <= 2155):
                 candidates.append((0, match.start(), begin, end, end - begin + 1))
         for match in SUBTITLE_EPISODE_ALL_RE.finditer(title_text):
             total = _subtitle_number(match.group(1) or match.group(2))
@@ -587,11 +589,11 @@ class MetaBase(object):
         设置开始集结束集，并清除此前的离散集号
         """
         self._episode_list = None
-        if begin:
+        if begin is not None:
             self.begin_episode = begin
-        if end:
+        if end is not None:
             self.end_episode = end
-        if self.begin_episode and self.end_episode:
+        if self.begin_episode is not None and self.end_episode is not None:
             self.total_episode = (self.end_episode - self.begin_episode) + 1
 
     def set_episode_list(self, episodes: List[int]) -> None:
@@ -600,7 +602,7 @@ class MetaBase(object):
 
         :param episodes: 种子或文件中解析出的集号列表
         """
-        normalized = sorted({int(episode) for episode in episodes if int(episode) > 0})
+        normalized = sorted({int(episode) for episode in episodes if int(episode) >= 0})
         if not normalized:
             return
         self._episode_list = normalized
@@ -675,6 +677,12 @@ class MetaBase(object):
         # doubanid
         if not self.doubanid and meta.doubanid:
             self.doubanid = meta.doubanid
+        # bangumiid
+        if not self.bangumiid and meta.bangumiid:
+            self.bangumiid = meta.bangumiid
+        # anilistid
+        if not self.anilistid and meta.anilistid:
+            self.anilistid = meta.anilistid
         # 通用媒体来源与ID
         if not self.media_source and meta.media_source:
             self.media_source = meta.media_source
@@ -683,6 +691,9 @@ class MetaBase(object):
         # 剧集组
         if not self.episode_group and meta.episode_group:
             self.episode_group = meta.episode_group
+        # 内容变体
+        if not self.content_variant and meta.content_variant:
+            self.content_variant = meta.content_variant
 
     def to_dict(self):
         """

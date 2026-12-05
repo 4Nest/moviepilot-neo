@@ -22,6 +22,8 @@ from app.utils.zhconv import convert as zhconv_convert
 
 
 class DoubanModule(_ModuleBase):
+    """豆瓣媒体信息识别、搜索与元数据刮削模块。"""
+
     doubanapi: DoubanApi = None
     scraper: DoubanScraper = None
 
@@ -80,6 +82,23 @@ class DoubanModule(_ModuleBase):
         return list(dict.fromkeys([k for k in [meta.cn_name, zh_name, meta.en_name] if k]))
 
     @staticmethod
+    def _is_valid_douban_info(info: Optional[dict]) -> bool:
+        """
+        校验豆瓣详情接口返回字典是否为有效媒体信息。
+
+        拦截类型错配或不存在时返回的错误 JSON（含非空 error code/msg 或缺失有效 title），
+        避免构造出 ``title=None`` 的畸形 ``MediaInfo``。
+        """
+        if not isinstance(info, dict) or not info:
+            return False
+        if info.get("code") is not None and info.get("msg"):
+            return False
+        title = info.get("title")
+        if not isinstance(title, str) or not title.strip():
+            return False
+        return True
+
+    @staticmethod
     def _build_search_medias_result(meta: MetaBase, items: Optional[List[dict]]) -> List[MediaInfo]:
         """
         构建豆瓣搜索结果，并沿用原有的类型、标题包含和季信息处理规则。
@@ -92,9 +111,11 @@ class DoubanModule(_ModuleBase):
                 continue
             if item_obj.get("type_name") not in (MediaType.TV.value, MediaType.MOVIE.value):
                 continue
-            if meta.name not in item_obj.get("target", {}).get("title"):
+            target = item_obj.get("target") or {}
+            target_title = target.get("title")
+            if not isinstance(target_title, str) or meta.name not in target_title:
                 continue
-            ret_medias.append(MediaInfo(douban_info=item_obj.get("target")))
+            ret_medias.append(MediaInfo(douban_info=target))
         # 将搜索词中的季写入标题中
         if ret_medias and meta.begin_season is not None:
             # 小写数据转大写
@@ -158,10 +179,10 @@ class DoubanModule(_ModuleBase):
                         doubanid=match_info.get("id"),
                         mtype=mtype or meta.type,
                     )
-                    if info:
+                    if self._is_valid_douban_info(info):
                         break
 
-        if info:
+        if self._is_valid_douban_info(info):
             mediainfo = MediaInfo(douban_info=info)
             if meta:
                 logger.info(f"{meta.name} 豆瓣识别结果：{mediainfo.type.value} "
@@ -229,10 +250,10 @@ class DoubanModule(_ModuleBase):
                         doubanid=match_info.get("id"),
                         mtype=mtype or meta.type,
                     )
-                    if info:
+                    if self._is_valid_douban_info(info):
                         break
 
-        if info:
+        if self._is_valid_douban_info(info):
             mediainfo = MediaInfo(douban_info=info)
             if meta:
                 logger.info(f"{meta.name} 豆瓣识别结果：{mediainfo.type.value} "
@@ -568,15 +589,19 @@ class DoubanModule(_ModuleBase):
             """
             info = self.doubanapi.tv_detail(doubanid)
             if info:
-                if "subject_ip_rate_limit" in info.get("msg", ""):
+                if "subject_ip_rate_limit" in str(info.get("msg", "")):
                     msg = f"触发豆瓣IP速率限制，错误信息：{info} ..."
                     logger.warn(msg)
                     raise APIRateLimitException(msg)
+                if not self._is_valid_douban_info(info):
+                    logger.debug(f"豆瓣剧集详情返回无效响应，跳过：{doubanid} - {info}")
+                    return None
                 celebrities = self.doubanapi.tv_celebrities(doubanid)
                 if celebrities:
                     info["directors"] = celebrities.get("directors")
                     info["actors"] = celebrities.get("actors")
-            return info
+                return info
+            return None
 
         def __douban_movie():
             """
@@ -584,23 +609,27 @@ class DoubanModule(_ModuleBase):
             """
             info = self.doubanapi.movie_detail(doubanid)
             if info:
-                if "subject_ip_rate_limit" in info.get("msg", ""):
+                if "subject_ip_rate_limit" in str(info.get("msg", "")):
                     msg = f"触发豆瓣IP速率限制，错误信息：{info} ..."
                     logger.warn(msg)
                     raise APIRateLimitException(msg)
+                if not self._is_valid_douban_info(info):
+                    logger.debug(f"豆瓣电影详情返回无效响应，跳过：{doubanid} - {info}")
+                    return None
                 celebrities = self.doubanapi.movie_celebrities(doubanid)
                 if celebrities:
                     info["directors"] = celebrities.get("directors")
                     info["actors"] = celebrities.get("actors")
-            return info
+                return info
+            return None
 
         if not doubanid:
             return None
         logger.info(f"开始获取豆瓣信息：{doubanid} ...")
         if mtype == MediaType.TV:
-            return __douban_tv()
+            return __douban_tv() or __douban_movie()
         elif mtype == MediaType.MOVIE:
-            return __douban_movie()
+            return __douban_movie() or __douban_tv()
         else:
             return __douban_movie() or __douban_tv()
 
@@ -621,15 +650,19 @@ class DoubanModule(_ModuleBase):
             """
             info = await self.doubanapi.async_tv_detail(doubanid)
             if info:
-                if "subject_ip_rate_limit" in info.get("msg", ""):
+                if "subject_ip_rate_limit" in str(info.get("msg", "")):
                     msg = f"触发豆瓣IP速率限制，错误信息：{info} ..."
                     logger.warn(msg)
                     raise APIRateLimitException(msg)
+                if not self._is_valid_douban_info(info):
+                    logger.debug(f"豆瓣剧集详情返回无效响应，跳过：{doubanid} - {info}")
+                    return None
                 celebrities = await self.doubanapi.async_tv_celebrities(doubanid)
                 if celebrities:
                     info["directors"] = celebrities.get("directors")
                     info["actors"] = celebrities.get("actors")
-            return info
+                return info
+            return None
 
         async def __async_douban_movie():
             """
@@ -637,23 +670,33 @@ class DoubanModule(_ModuleBase):
             """
             info = await self.doubanapi.async_movie_detail(doubanid)
             if info:
-                if "subject_ip_rate_limit" in info.get("msg", ""):
+                if "subject_ip_rate_limit" in str(info.get("msg", "")):
                     msg = f"触发豆瓣IP速率限制，错误信息：{info} ..."
                     logger.warn(msg)
                     raise APIRateLimitException(msg)
+                if not self._is_valid_douban_info(info):
+                    logger.debug(f"豆瓣电影详情返回无效响应，跳过：{doubanid} - {info}")
+                    return None
                 celebrities = await self.doubanapi.async_movie_celebrities(doubanid)
                 if celebrities:
                     info["directors"] = celebrities.get("directors")
                     info["actors"] = celebrities.get("actors")
-            return info
+                return info
+            return None
 
         if not doubanid:
             return None
         logger.info(f"开始获取豆瓣信息：{doubanid} ...")
         if mtype == MediaType.TV:
-            return await __async_douban_tv()
-        elif mtype == MediaType.MOVIE:
+            tv_result = await __async_douban_tv()
+            if tv_result:
+                return tv_result
             return await __async_douban_movie()
+        elif mtype == MediaType.MOVIE:
+            movie_result = await __async_douban_movie()
+            if movie_result:
+                return movie_result
+            return await __async_douban_tv()
         else:
             movie_result = await __async_douban_movie()
             if movie_result:

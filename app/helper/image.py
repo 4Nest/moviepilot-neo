@@ -1,6 +1,8 @@
+from hashlib import sha256
 import io
 from pathlib import Path
 from typing import Optional, List
+from urllib.parse import parse_qsl, urlsplit
 
 from PIL import Image
 
@@ -14,9 +16,10 @@ from app.utils.ip import IpUtils
 from app.utils.security import SecurityUtils
 from app.utils.singleton import Singleton
 from app.utils.url import UrlUtils
-from urllib.parse import parse_qsl, urlsplit
 
 _GITHUB_IMAGE_MIRROR_TIMEOUT = 15
+_IMAGE_CACHE_PATH_PREFIX = "proxy_"
+_IMAGE_CACHE_HASH_LENGTH = 16
 
 
 class WallpaperHelper(metaclass=Singleton):
@@ -187,12 +190,15 @@ class ImageHelper(metaclass=Singleton):
 
     @staticmethod
     def _prepare_cache_path(url: str) -> str:
-        """缓存路径"""
-        sanitized_path = SecurityUtils.sanitize_url_path(url)
-        cache_path = Path(sanitized_path)
-        if not cache_path.suffix:
-            cache_path = cache_path.with_suffix(".jpg")
-        return cache_path.as_posix()
+        """
+        根据完整图片 URL 的 SHA-256 短哈希生成缓存路径，并保留原路径后缀（默认 .jpg）。
+
+        域名、端口与查询参数全部参与缓存键计算，避免跨站或不同 query 串图，
+        同时兼容根路径等无文件名 URL 不再抛出 ValueError。
+        """
+        cache_path = Path(SecurityUtils.sanitize_url_path(url))
+        hash_value = sha256(url.encode("utf-8")).hexdigest()[:_IMAGE_CACHE_HASH_LENGTH]
+        return f"{_IMAGE_CACHE_PATH_PREFIX}{hash_value}{cache_path.suffix or '.jpg'}"
 
     @staticmethod
     def _build_github_mirror_url(url: str, cookies: Optional[str | dict]) -> Optional[str]:

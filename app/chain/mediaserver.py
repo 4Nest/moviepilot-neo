@@ -412,72 +412,84 @@ class MediaServerChain(ChainBase):
                 sync_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")
                 selected_libraries, library_media_counts = sync_context
                 total_libraries = len(selected_libraries)
+                server_sync_complete = True
                 for library_index, library in enumerate(selected_libraries, start=1):
                     logger.info(f"正在同步 {server_name} 媒体库 {library.name} ...")
                     library_media_total = library_media_counts.get(str(library.id))
                     library_count = 0
-                    for item in self.items(server=server_name, library_id=library.id):
-                        if global_vars.is_system_stopped:
-                            return
-                        if not item or not item.item_id:
-                            continue
-                        logger.debug(f"正在同步 {item.title} ...")
-                        # 计数
-                        library_count += 1
-                        global_media_finished += 1
-                        seasoninfo = {}
-                        # 类型
-                        item_type = "电视剧" if item.item_type in ["Series", "show"] else "电影"
-                        if item_type == "电视剧":
-                            # 查询剧集信息
-                            espisodes_info = self.episodes(server_name, item.item_id) or []
-                            for episode in espisodes_info:
-                                seasoninfo[episode.season] = episode.episodes
-                        # 插入数据
-                        item_dict = item.model_dump()
-                        item_dict["seasoninfo"] = seasoninfo
-                        item_dict["item_type"] = item_type
-                        item_dict["lst_mod_date"] = sync_time
-                        dboper.upsert(**item_dict)
-                        if progress_callback:
-                            if global_media_total:
-                                progress_value = min(
-                                    global_media_finished / global_media_total,
-                                    1,
-                                ) * 100
-                            else:
-                                library_progress = (
-                                    min(library_count / library_media_total, 1)
-                                    if library_media_total else 0
+                    library_complete = True
+                    try:
+                        for item in self.items(server=server_name, library_id=library.id):
+                            if global_vars.is_system_stopped:
+                                return
+                            if not item or not item.item_id:
+                                continue
+                            logger.debug(f"正在同步 {item.title} ...")
+                            # 计数
+                            library_count += 1
+                            global_media_finished += 1
+                            seasoninfo = {}
+                            # 类型
+                            item_type = "电视剧" if item.item_type in ["Series", "show"] else "电影"
+                            if item_type == "电视剧":
+                                # 查询剧集信息
+                                espisodes_info = self.episodes(server_name, item.item_id) or []
+                                for episode in espisodes_info:
+                                    seasoninfo[episode.season] = episode.episodes
+                            # 插入数据，按配置中的媒体服务器名称统一写入，确保与陈旧清理口径一致
+                            item_dict = item.model_dump()
+                            item_dict["server"] = server_name
+                            item_dict["seasoninfo"] = seasoninfo
+                            item_dict["item_type"] = item_type
+                            item_dict["lst_mod_date"] = sync_time
+                            dboper.upsert(**item_dict)
+                            if progress_callback:
+                                if global_media_total:
+                                    progress_value = min(
+                                        global_media_finished / global_media_total,
+                                        1,
+                                    ) * 100
+                                else:
+                                    library_progress = (
+                                        min(library_count / library_media_total, 1)
+                                        if library_media_total else 0
+                                    )
+                                    server_progress = (
+                                        library_index - 1 + library_progress
+                                    ) / total_libraries
+                                    progress_value = (
+                                        server_index - 1 + server_progress
+                                    ) / total_servers * 100
+                                progress_callback(
+                                    value=progress_value,
+                                    text=(
+                                        f"正在同步 {server_name} 媒体库 {library.name}"
+                                        f"（{library_count}/{library_media_total}）"
+                                        if library_media_total is not None
+                                        else f"正在同步 {server_name} 媒体库 {library.name}"
+                                    ),
+                                    data={
+                                        "total": total_servers,
+                                        "finished": server_index - 1,
+                                        "current": server_name,
+                                        "library_total": total_libraries,
+                                        "library_finished": library_index - 1,
+                                        "current_library": library.name,
+                                        "library_media_total": library_media_total,
+                                        "library_media_finished": library_count,
+                                        "media_total": global_media_total,
+                                        "media_finished": global_media_finished,
+                                    },
                                 )
-                                server_progress = (
-                                    library_index - 1 + library_progress
-                                ) / total_libraries
-                                progress_value = (
-                                    server_index - 1 + server_progress
-                                ) / total_servers * 100
-                            progress_callback(
-                                value=progress_value,
-                                text=(
-                                    f"正在同步 {server_name} 媒体库 {library.name}"
-                                    f"（{library_count}/{library_media_total}）"
-                                    if library_media_total is not None
-                                    else f"正在同步 {server_name} 媒体库 {library.name}"
-                                ),
-                                data={
-                                    "total": total_servers,
-                                    "finished": server_index - 1,
-                                    "current": server_name,
-                                    "library_total": total_libraries,
-                                    "library_finished": library_index - 1,
-                                    "current_library": library.name,
-                                    "library_media_total": library_media_total,
-                                    "library_media_finished": library_count,
-                                    "media_total": global_media_total,
-                                    "media_finished": global_media_finished,
-                                },
-                            )
-                    logger.info(f"{server_name} 媒体库 {library.name} 同步完成，共同步数量：{library_count}")
+                    except Exception as err:
+                        library_complete = False
+                        server_sync_complete = False
+                        logger.error(
+                            f"同步 {server_name} 媒体库 {library.name} 时枚举中断：{err}，"
+                            f"已保留现有缓存并跳过本轮陈旧数据清理"
+                        )
+                    if library_complete:
+                        logger.info(f"{server_name} 媒体库 {library.name} 同步完成，共同步数量：{library_count}")
                     # 总数累加
                     total_count += library_count
                     if progress_callback:
@@ -510,8 +522,13 @@ class MediaServerChain(ChainBase):
                                 "media_finished": global_media_finished,
                             },
                         )
-                stale_count = dboper.delete_stale(server=server_name, sync_time=sync_time)
-                logger.info(f"媒体服务器 {server_name} 清理陈旧数据完成，删除数量：{stale_count}")
+                if server_sync_complete:
+                    stale_count = dboper.delete_stale(server=server_name, sync_time=sync_time)
+                    logger.info(f"媒体服务器 {server_name} 清理陈旧数据完成，删除数量：{stale_count}")
+                else:
+                    logger.warning(
+                        f"媒体服务器 {server_name} 存在未完整枚举的媒体库，已跳过清理陈旧数据以防止清空缓存"
+                    )
                 logger.info(f"媒体服务器 {server_name} 数据同步完成，总同步数量：{total_count}")
                 if progress_callback:
                     progress_value = (

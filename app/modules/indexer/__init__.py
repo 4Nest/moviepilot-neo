@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import Any, List, Optional, Tuple, Union
 
 from app.core.config import settings
-from app.core.context import SubtitleInfo, TorrentInfo
+from app.core.context import TorrentInfo
 from app.db.site_oper import SiteOper
 from app.helper.module import ModuleHelper
 from app.helper.site import SiteHealthSentinel, SiteResourceRegistry, SitesHelper
@@ -134,6 +134,8 @@ class IndexerModule(_ModuleBase):
         if not getattr(spider_cls, "manages_request_throttle", False):
             state, msg = SitesHelper().check(domain)
             if state:
+                # 已占用的半开试探令牌必须释放，避免站点在流控冷却时被锁死 120 秒
+                SiteHealthSentinel.release_half_open(domain)
                 logger.warn(msg)
                 report_site_search_outcome(attempted=False, outcome="cooldown")
                 return False
@@ -219,26 +221,6 @@ class IndexerModule(_ModuleBase):
                             site_downloader=site.get("downloader"),
                             site_public=bool(site.get("public")),
                             **result) for result in result_array]
-
-    @staticmethod
-    def __parse_subtitle_result(site: dict, result_array: list, seconds: int) -> List[SubtitleInfo]:
-        """
-        解析字幕搜索结果为 SubtitleInfo 对象。
-        """
-        if not result_array or len(result_array) == 0:
-            logger.warn(f"{site.get('name')} 未搜索到字幕，耗时 {seconds} 秒")
-            return []
-        logger.info(
-            f"{site.get('name')} 字幕搜索完成，耗时 {seconds} 秒，返回数据：{len(result_array)}")
-        site_ua = IndexerModule._site_user_agent(site)
-        return [SubtitleInfo(site=site.get("id"),
-                             site_name=site.get("name"),
-                             site_cookie=site.get("cookie"),
-                             site_ua=site_ua,
-                             site_proxy=site.get("proxy"),
-                             site_order=site.get("pri"),
-                             **result) for result in result_array if
-                result.get("language") and result.get("enclosure") and result.get("title") and result.get("size")]
 
     @staticmethod
     def _resolve_spider_class(parser_name: Optional[str]):
@@ -467,56 +449,6 @@ class IndexerModule(_ModuleBase):
         )
         return torrents
 
-    def search_subtitles(self, site: dict,
-                         keyword: str = None,
-                         page: Optional[int] = 0) -> List[SubtitleInfo]:
-        """
-        搜索一个站点的字幕资源。
-        :param site: 站点
-        :param keyword: 搜索关键词
-        :param page: 页码
-        :return: 字幕列表
-        """
-
-        result = []
-        start_time = datetime.now()
-        error_flag = False
-        spider = None
-        error_reason = None
-
-        if not site.get("subtitles"):
-            return []
-
-        if not self.__search_check(site, keyword):
-            return []
-
-        search_word = self.__clear_search_text(keyword)
-
-        try:
-            spider_cls = self._resolve_spider_class(site.get("parser"))
-            if spider_cls and hasattr(spider_cls, "search_subtitles"):
-                error_flag, result = spider_cls(site).search_subtitles(
-                    keyword=search_word,
-                    page=page,
-                )
-            else:
-                error_flag, result = self.__spider_search(
-                    search_word=search_word,
-                    indexer=site,
-                    page=page,
-                    search_type="subtitles"
-                )
-        except Exception as err:
-            logger.error(f"{site.get('name')} 字幕搜索出错：{str(err)}")
-
-        seconds = (datetime.now() - start_time).seconds
-        self.__indexer_statistic(site=site, error_flag=error_flag, seconds=seconds)
-        return self.__parse_subtitle_result(
-            site=site,
-            result_array=result,
-            seconds=seconds
-        )
-
     async def async_search_torrents(self, site: dict,
                                     keyword: str = None,
                                     mtype: MediaType = None,
@@ -691,63 +623,12 @@ class IndexerModule(_ModuleBase):
         )
         return torrents
 
-    async def async_search_subtitles(self, site: dict,
-                                     keyword: str = None,
-                                     page: Optional[int] = 0) -> List[SubtitleInfo]:
-        """
-        异步搜索一个站点的字幕资源。
-        :param site: 站点
-        :param keyword: 搜索关键词
-        :param page: 页码
-        :return: 字幕列表
-        """
-
-        result = []
-        start_time = datetime.now()
-        error_flag = False
-        spider = None
-        error_reason = None
-
-        if not site.get("subtitles"):
-            return []
-
-        if not self.__search_check(site, keyword):
-            return []
-
-        search_word = self.__clear_search_text(keyword)
-
-        try:
-            spider_cls = self._resolve_spider_class(site.get("parser"))
-            if spider_cls and hasattr(spider_cls, "async_search_subtitles"):
-                error_flag, result = await spider_cls(site).async_search_subtitles(
-                    keyword=search_word,
-                    page=page,
-                )
-            else:
-                error_flag, result = await self.__async_spider_search(
-                    search_word=search_word,
-                    indexer=site,
-                    page=page,
-                    search_type="subtitles"
-                )
-        except Exception as err:
-            logger.error(f"{site.get('name')} 字幕搜索出错：{str(err)}")
-
-        seconds = (datetime.now() - start_time).seconds
-        await self.__async_indexer_statistic(site=site, error_flag=error_flag, seconds=seconds)
-        return self.__parse_subtitle_result(
-            site=site,
-            result_array=result,
-            seconds=seconds
-        )
-
     @staticmethod
     def __spider_search(indexer: dict,
                         search_word: Optional[str] = None,
                         mtype: MediaType = None,
                         cat: Optional[str] = None,
-                        page: Optional[int] = 0,
-                        search_type: Optional[str] = "torrents") -> Tuple[bool, List[dict]]:
+                        page: Optional[int] = 0) -> Tuple[bool, List[dict]]:
         """
         根据关键字搜索单个站点
         :param: indexer: 站点配置
@@ -762,8 +643,7 @@ class IndexerModule(_ModuleBase):
                              keyword=search_word,
                              mtype=mtype,
                              cat=cat,
-                             page=page,
-                             search_type=search_type)
+                             page=page)
 
         try:
             result = _spider.get_torrents()
@@ -776,8 +656,7 @@ class IndexerModule(_ModuleBase):
                                     search_word: Optional[str] = None,
                                     mtype: MediaType = None,
                                     cat: Optional[str] = None,
-                                    page: Optional[int] = 0,
-                                    search_type: Optional[str] = "torrents") -> Tuple[bool, List[dict]]:
+                                    page: Optional[int] = 0) -> Tuple[bool, List[dict]]:
         """
         异步根据关键字搜索单个站点
         :param: indexer: 站点配置
@@ -792,8 +671,7 @@ class IndexerModule(_ModuleBase):
                              keyword=search_word,
                              mtype=mtype,
                              cat=cat,
-                             page=page,
-                             search_type=search_type)
+                             page=page)
 
         try:
             result = await _spider.async_get_torrents()

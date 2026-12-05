@@ -187,9 +187,17 @@ def test_response_without_version_lack_falls_back_to_download_facts(progress, ex
     assert schemas.Subscribe.model_validate(parent).completed_episode == expected
 
 
-@pytest.mark.parametrize("mode", ["multiple", "disabled_sibling", "skip_library", "best_version"])
-def test_response_isolated_modes_do_not_use_library_lack(mode):
-    """其他隔离模式即便存在库内缺集快照，也只显示本版本下载进度。"""
+@pytest.mark.parametrize(
+    "mode, expected",
+    [
+        ("multiple", 0),
+        ("disabled_sibling", 1),
+        ("skip_library", 1),
+        ("best_version", 0),
+    ],
+)
+def test_response_isolated_modes_do_not_use_library_lack(mode, expected):
+    """隔离模式不使用库内缺集快照；多版本按最小推进、洗版版本按 priority==100 统计。"""
     parent = _build_subscribe(version_progress={"adweb": {"note": [26], "lack_episode": 11}})
     if mode in ("multiple", "disabled_sibling"):
         parent.version_rules.append({
@@ -200,8 +208,8 @@ def test_response_isolated_modes_do_not_use_library_lack(mode):
     else:
         parent.version_rules[0]["settings"]["best_version"] = 1
 
-    assert schemas.compute_subscribe_completed_episode(parent) == 1
-    assert schemas.Subscribe.model_validate(parent).completed_episode == 1
+    assert schemas.compute_subscribe_completed_episode(parent) == expected
+    assert schemas.Subscribe.model_validate(parent).completed_episode == expected
 
 
 def test_manual_recompute_updates_version_snapshot_only(progress_chain, monkeypatch):

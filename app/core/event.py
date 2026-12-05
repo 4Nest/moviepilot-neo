@@ -6,14 +6,16 @@ import threading
 import time
 import traceback
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from queue import Empty, PriorityQueue
-from typing import Callable, Dict, List, Optional, Tuple, Union, Any
+from typing import Callable, Dict, Iterator, List, Optional, Tuple, Union, Any
 
 from fastapi.concurrency import run_in_threadpool
 
 from app.core.config import global_vars
 from app.helper.thread import ThreadHelper
-from app.log import logger
+from app.log import get_log_context, log_context, logger
 from app.schemas import ChainEventData
 from app.schemas.types import ChainEventType, EventType
 from app.utils.limit import ExponentialBackoffRateLimiter
@@ -23,6 +25,41 @@ DEFAULT_EVENT_PRIORITY = 10  # 事件的默认优先级
 MIN_EVENT_CONSUMER_THREADS = 1  # 最小事件消费者线程数
 INITIAL_EVENT_QUEUE_IDLE_TIMEOUT_SECONDS = 1  # 事件队列空闲时的初始超时时间（秒）
 MAX_EVENT_QUEUE_IDLE_TIMEOUT_SECONDS = 5  # 事件队列空闲时的最大超时时间（秒）
+
+# 标记当前调用栈正在执行 SystemError 处理器；线程池与协程按上下文快照继承。
+_HANDLING_SYSTEM_ERROR: ContextVar[bool] = ContextVar(
+    "handling_system_error",
+    default=False,
+)
+
+
+@contextmanager
+def system_error_handling_scope(event_type: object) -> Iterator[None]:
+    """
+    在 SystemError 处理器调用栈内标记错误通知上下文，其他事件保持原上下文。
+
+    处理器发送错误通知时，渠道失败会在同一调用栈内再次产生 SystemError；
+    该标记供事件总线识别并停止这类递归广播。
+
+    :param event_type: 当前处理的事件类型
+    """
+    if event_type != EventType.SystemError:
+        yield
+        return
+    token = _HANDLING_SYSTEM_ERROR.set(True)
+    try:
+        yield
+    finally:
+        _HANDLING_SYSTEM_ERROR.reset(token)
+
+
+def is_handling_system_error() -> bool:
+    """
+    判断当前调用栈是否源自 SystemError 处理器。
+
+    :return: 处于 SystemError 处理器或其继承上下文的派生调用中时返回 True
+    """
+    return _HANDLING_SYSTEM_ERROR.get()
 
 
 class Event:
@@ -42,6 +79,10 @@ class Event:
         self.event_type = event_type  # 事件类型
         self.event_data = event_data or {}  # 事件数据
         self.priority = priority  # 事件优先级
+        # 记录发布事件时的链路追踪上下文，跨广播消费线程时仅透传 trace_id/job_id 而不强覆盖消费者自身板块
+        current_log_ctx = get_log_context()
+        self._trace_id: Optional[str] = current_log_ctx.trace_id
+        self._job_id: Optional[str] = current_log_ctx.job_id
 
     def __repr__(self) -> str:
         """
@@ -366,11 +407,21 @@ class EventManager(metaclass=Singleton):
 
     def __trigger_broadcast_event(self, event: Event):
         """
-        触发广播事件，将事件插入到优先级队列中
+        触发广播事件，将事件插入到优先级队列中。
+
+        SystemError 处理器调用栈内再次产生的 SystemError 只记录日志：错误通知渠道
+        自身失败时继续广播会让通知插件反复投递同一渠道，形成错误通知循环。
+
         :param event: 要处理的事件对象
         """
         logger.debug(f"Triggering broadcast event: {event}")
+        if event.event_type == EventType.SystemError and is_handling_system_error():
+            payload = event.event_data
+            error = payload.get("error") if isinstance(payload, dict) else getattr(payload, "error", None)
+            logger.warn(f"SystemError 处理期间再次产生系统错误，仅记录日志并停止递归广播：{error}")
+            return None
         self.__event_queue.put((event.priority, event))
+        return None
 
     def __dispatch_chain_event(self, event: Event) -> bool:
         """
@@ -457,15 +508,29 @@ class EventManager(metaclass=Singleton):
             isolated_event = Event(event_type=event.event_type,
                                    event_data=event_data_copy,
                                    priority=event.priority)
+            isolated_event._trace_id = event._trace_id
+            isolated_event._job_id = event._job_id
             if inspect.iscoroutinefunction(handler):
-                # 对于异步函数，直接在事件循环中运行
+                # 对于异步函数，在事件循环中恢复发布时的追踪上下文后执行
                 asyncio.run_coroutine_threadsafe(
-                    self.__safe_invoke_handler_async(handler, isolated_event),
+                    self.__invoke_broadcast_handler_async(handler, isolated_event),
                     global_vars.loop
                 )
             else:
-                # 对于同步函数，在线程池中运行
-                self.__executor.submit(self.__safe_invoke_handler, handler, isolated_event)
+                # 对于同步函数，将发布时的 trace_id/job_id 带入线程池工作线程
+                with log_context(
+                    trace_id=isolated_event._trace_id,
+                    job_id=isolated_event._job_id,
+                ):
+                    self.__executor.submit(self.__safe_invoke_handler, handler, isolated_event)
+
+    async def __invoke_broadcast_handler_async(self, handler: Callable, event: Event):
+        """在事件循环中绑定发布侧追踪上下文后执行异步广播事件处理器。"""
+        with log_context(
+            trace_id=event._trace_id,
+            job_id=event._job_id,
+        ):
+            await self.__safe_invoke_handler_async(handler, event)
 
     @classmethod
     def __should_dispatch_to_target_plugin(
@@ -505,7 +570,8 @@ class EventManager(metaclass=Singleton):
             logger.debug(f"Handler {self.__get_handler_identifier(handler)} is disabled. Skipping execution")
             return
 
-        self.__invoke_handler_by_type_sync(handler, event)
+        with system_error_handling_scope(event.event_type):
+            self.__invoke_handler_by_type_sync(handler, event)
 
     async def __safe_invoke_handler_async(self, handler: Callable, event: Event):
         """
@@ -517,7 +583,8 @@ class EventManager(metaclass=Singleton):
             logger.debug(f"Handler {self.__get_handler_identifier(handler)} is disabled. Skipping execution")
             return
 
-        await self.__invoke_handler_by_type_async(handler, event)
+        with system_error_handling_scope(event.event_type):
+            await self.__invoke_handler_by_type_async(handler, event)
 
     def __invoke_handler_by_type_sync(self, handler: Callable, event: Event):
         """
@@ -542,10 +609,12 @@ class EventManager(metaclass=Singleton):
             if not method:
                 return
             try:
-                method(event)
+                with log_context(plugin_id=class_name):
+                    method(event)
             except Exception as e:
-                self.__handle_event_error(event=event, module_name=plugin.name,
-                                          class_name=class_name, method_name=method_name, e=e)
+                with log_context(plugin_id=class_name):
+                    self.__handle_event_error(event=event, module_name=plugin.name,
+                                              class_name=class_name, method_name=method_name, e=e)
         elif class_name in module_manager.get_module_ids():
             # 模块处理器
             module = module_manager.get_running_module(class_name)
@@ -634,14 +703,16 @@ class EventManager(metaclass=Singleton):
         if not method:
             return
         try:
-            if inspect.iscoroutinefunction(method):
-                await method(event)
-            else:
-                # 插件同步函数在异步环境中运行，避免阻塞
-                await run_in_threadpool(method, event)
+            with log_context(plugin_id=class_name):
+                if inspect.iscoroutinefunction(method):
+                    await method(event)
+                else:
+                    # 插件同步函数在异步环境中运行，避免阻塞（run_in_threadpool 会传播当前 ContextVar）
+                    await run_in_threadpool(method, event)
         except Exception as e:
-            self.__handle_event_error(event=event, module_name=plugin.name,
-                                      class_name=class_name, method_name=method_name, e=e)
+            with log_context(plugin_id=class_name):
+                self.__handle_event_error(event=event, module_name=plugin.name,
+                                          class_name=class_name, method_name=method_name, e=e)
 
     async def __invoke_module_method_async(self, handler: Any, class_name: str, method_name: str, event: Event):
         """

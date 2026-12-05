@@ -137,6 +137,8 @@ class TransferInfo(BaseModel):
     fail_list: Optional[list] = Field(default_factory=list)
     # 错误信息
     message: Optional[str] = None
+    # 是否属于可退避重试的瞬态错误（None 表示由回调按错误文本推断）
+    is_transient: Optional[bool] = None
     # 是否需要刮削
     need_scrape: Optional[bool] = False
     # 是否需要通知

@@ -1,5 +1,6 @@
 import ast
 import base64
+import contextvars
 import copy
 import inspect
 import pickle
@@ -17,9 +18,9 @@ from app.core.config import global_vars
 from app.core.event import Event, eventmanager
 from app.db.models import Workflow
 from app.db.workflow_oper import WorkflowOper
-from app.log import logger
+from app.log import get_log_context, log_context, logger, new_trace_id
 from app.schemas import ActionContext, ActionFlow, Action, ActionExecution, ActionResult
-from app.schemas.types import EventType
+from app.schemas.types import EventType, LogScope
 from app.workflow import WorkFlowManager
 
 ARTIFACT_FIELDS = {"torrents", "medias", "fileitems", "downloads", "sites", "subscribes"}
@@ -357,8 +358,10 @@ class WorkflowExecutor:
                 if not node_id:
                     continue
 
-                # 提交任务到线程池，每个节点使用上下文快照，避免并行节点互相修改同一个对象。
+                # 提交任务到线程池，传播 ContextVar 上下文并使用上下文快照，避免并行节点互相修改同一对象。
+                node_ctx = contextvars.copy_context()
                 future = self.executor.submit(
+                    node_ctx.run,
                     self.execute_node,
                     self.workflow.id,
                     node_id,
@@ -1196,48 +1199,53 @@ class WorkflowChain(ChainBase):
                     },
                 )
 
-        # 重置工作流
-        if from_begin:
-            workflowoper.reset(workflow_id)
+        with log_context(
+            scope=LogScope.WORKFLOW,
+            workflow_id=workflow_id,
+            trace_id=get_log_context().trace_id or new_trace_id(),
+        ):
+            # 重置工作流
+            if from_begin:
+                workflowoper.reset(workflow_id)
 
-        # 查询工作流数据
-        workflow = workflowoper.get(workflow_id)
-        if not workflow:
-            logger.warn(f"工作流 {workflow_id} 不存在")
-            return False, "工作流不存在"
-        if not workflow.actions:
-            logger.warn(f"工作流 {workflow.name} 无动作")
-            return False, "工作流无动作"
-        if not workflow.flows:
-            logger.warn(f"工作流 {workflow.name} 无流程")
-            return False, "工作流无流程"
+            # 查询工作流数据
+            workflow = workflowoper.get(workflow_id)
+            if not workflow:
+                logger.warn(f"工作流 {workflow_id} 不存在")
+                return False, "工作流不存在"
+            if not workflow.actions:
+                logger.warn(f"工作流 {workflow.name} 无动作")
+                return False, "工作流无动作"
+            if not workflow.flows:
+                logger.warn(f"工作流 {workflow.name} 无流程")
+                return False, "工作流无流程"
 
-        logger.info(f"开始执行工作流 {workflow.name}，共 {len(workflow.actions)} 个动作 ...")
-        if progress_callback:
-            progress_callback(
-                value=0,
-                text=f"开始执行工作流 {workflow.name} ...",
-                data={"total": len(workflow.actions), "finished": 0},
-            )
-        workflowoper.start(workflow_id)
+            logger.info(f"开始执行工作流 {workflow.name}，共 {len(workflow.actions)} 个动作 ...")
+            if progress_callback:
+                progress_callback(
+                    value=0,
+                    text=f"开始执行工作流 {workflow.name} ...",
+                    data={"total": len(workflow.actions), "finished": 0},
+                )
+            workflowoper.start(workflow_id)
 
-        # 执行工作流
-        executor = WorkflowExecutor(workflow, step_callback=save_step)
-        executor.execute()
+            # 执行工作流
+            executor = WorkflowExecutor(workflow, step_callback=save_step)
+            executor.execute()
 
-        if executor.stopped:
-            logger.info(f"工作流 {workflow.name} 已停止")
-            return False, executor.errmsg
+            if executor.stopped:
+                logger.info(f"工作流 {workflow.name} 已停止")
+                return False, executor.errmsg
 
-        if not executor.success or executor.has_failure:
-            logger.info(f"工作流 {workflow.name} 执行失败：{executor.errmsg}")
-            workflowoper.fail(workflow_id, result=executor.errmsg)
-            return False, executor.errmsg
-        logger.info(f"工作流 {workflow.name} 执行完成")
-        workflowoper.success(workflow_id)
-        if progress_callback:
-            progress_callback(value=100, text=f"工作流 {workflow.name} 执行完成")
-        return True, ""
+            if not executor.success or executor.has_failure:
+                logger.info(f"工作流 {workflow.name} 执行失败：{executor.errmsg}")
+                workflowoper.fail(workflow_id, result=executor.errmsg)
+                return False, executor.errmsg
+            logger.info(f"工作流 {workflow.name} 执行完成")
+            workflowoper.success(workflow_id)
+            if progress_callback:
+                progress_callback(value=100, text=f"工作流 {workflow.name} 执行完成")
+            return True, ""
 
     @staticmethod
     def get_workflows() -> List[Workflow]:

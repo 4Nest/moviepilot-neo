@@ -7,7 +7,7 @@ import pytest
 
 import app.chain.download as download_module
 from app.chain.download import DownloadChain
-from app.core.context import Context, MediaInfo, SubtitleInfo, TorrentInfo
+from app.core.context import Context, MediaInfo, TorrentInfo
 from app.core.metainfo import MetaInfo
 from app.helper.directory import validate_download_save_path
 from app.schemas import DownloaderTorrent, TransferDirectoryConf
@@ -466,46 +466,53 @@ def test_download_single_accepts_legacy_remote_root_without_storage_prefix(monke
 
 
 @pytest.mark.parametrize("save_path", ["", "   "])
-def test_download_single_rejects_explicit_empty_save_path_before_default_fallback(monkeypatch, save_path):
+def test_download_single_normalizes_blank_save_path_to_auto_directory(monkeypatch, save_path):
+    """空字符串或纯空白保存路径应归一化为 None，走自动下载目录选择。"""
     monkeypatch.setattr(download_module.eventmanager, "send_event", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         download_module.DirectoryHelper,
-        "get_dir",
+        "get_download_dir",
         lambda *_args, **_kwargs: TransferDirectoryConf(storage="local", download_path="/downloads"),
     )
     chain = _build_download_chain()
+    chain.download.return_value = ("qb", None, "Original", "test stop")
 
-    download_id, error_msg = chain.download_single(
+    chain.download_single(
         context=_build_context(),
         torrent_content=b"torrent-content",
         save_path=save_path,
         return_detail=True,
     )
 
-    assert download_id is None
-    assert "保存路径" in error_msg
-    chain.download.assert_not_called()
+    chain.download.assert_called_once()
+    assert chain.download.call_args.kwargs["download_dir"] == Path("/downloads")
 
 
-def test_download_single_rejects_event_empty_save_path_override_before_downloader(monkeypatch):
+def test_download_single_normalizes_event_blank_save_path_override_to_auto_directory(monkeypatch):
+    """事件钩子将保存路径置为空串时同样应归一化为自动目录选择。"""
     event_data = SimpleNamespace(cancel=False, source="plugin", reason="", options={"save_path": ""})
     monkeypatch.setattr(
         download_module.eventmanager,
         "send_event",
         lambda *args, **kwargs: SimpleNamespace(event_data=event_data),
     )
+    monkeypatch.setattr(
+        download_module.DirectoryHelper,
+        "get_download_dir",
+        lambda *_args, **_kwargs: TransferDirectoryConf(storage="local", download_path="/downloads"),
+    )
     chain = _build_download_chain()
+    chain.download.return_value = ("qb", None, "Original", "test stop")
 
-    download_id, error_msg = chain.download_single(
+    chain.download_single(
         context=_build_context(),
         torrent_content=b"torrent-content",
         save_path="/downloads",
         return_detail=True,
     )
 
-    assert download_id is None
-    assert "保存路径" in error_msg
-    chain.download.assert_not_called()
+    chain.download.assert_called_once()
+    assert chain.download.call_args.kwargs["download_dir"] == Path("/downloads")
 
 
 def test_resolve_media_download_dir_rejects_bad_subtitle_save_path():
@@ -526,39 +533,15 @@ def test_resolve_media_download_dir_rejects_bad_subtitle_save_path():
     assert error_msg == "保存路径不在允许的下载目录范围内"
 
 
-def test_download_subtitle_returns_specific_error_for_bad_save_path():
-    chain = DownloadChain.__new__(DownloadChain)
-    chain.recognize_media = MagicMock(
-        return_value=MediaInfo(
-            type=MediaType.MOVIE,
-            title="Demo Movie",
-            year="2026",
-            tmdb_id=1,
-        )
-    )
-    subtitle = SubtitleInfo(
-        title="Demo Movie",
-        enclosure="https://example.test/subtitle.srt",
-    )
-
-    success, message, saved_files = chain.download_subtitle(
-        subtitle=subtitle,
-        save_path="/etc",
-    )
-
-    assert not success
-    assert message == "保存路径不在允许的下载目录范围内"
-    assert saved_files == []
-
-
 @pytest.mark.parametrize("save_path", ["", "   "])
-def test_resolve_media_download_dir_rejects_explicit_empty_save_path_before_default_fallback(
+def test_resolve_media_download_dir_normalizes_blank_save_path_to_auto_directory(
     monkeypatch,
     save_path,
 ):
+    """解析媒体下载目录时，空字符串或纯空白路径应回退到自动目录选择。"""
     monkeypatch.setattr(
         download_module.DirectoryHelper,
-        "get_dir",
+        "get_download_dir",
         lambda *_args, **_kwargs: TransferDirectoryConf(storage="local", download_path="/downloads"),
     )
     media_info = MediaInfo(
@@ -573,8 +556,8 @@ def test_resolve_media_download_dir_rejects_explicit_empty_save_path_before_defa
         save_path=save_path,
     )
 
-    assert storage is None
-    assert target_dir is None
-    assert "保存路径" in error_msg
+    assert storage == "local"
+    assert target_dir == Path("/downloads")
+    assert error_msg == ""
 
 

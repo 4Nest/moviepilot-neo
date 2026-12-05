@@ -16,12 +16,83 @@ import requests
 import urllib3
 from requests import Response, Session
 from urllib3.exceptions import InsecureRequestWarning
-from urllib.parse import unquote, quote, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
 from app.core.config import settings
 from app.log import logger
 
 urllib3.disable_warnings(InsecureRequestWarning)
+
+
+_SENSITIVE_URL_PARAM_KEYS = frozenset({
+    "passkey", "rsskey", "authkey", "key", "token", "auth", "auth_token",
+    "access_token", "apikey", "api_key", "sign", "signature", "par", "uid",
+    "userid", "user_id", "secret", "password", "pwd", "cookie", "session", "sid",
+})
+_SENSITIVE_URL_PARAM_SUFFIXES = (
+    "passkey", "rsskey", "authkey", "apikey", "api_key", "token",
+    "secret", "password", "signature", "sign", "cookie",
+)
+_TEXT_URL_RE = re.compile(r"https?://[^\s<>\"'，；（）\]\)]+")
+
+
+def _is_sensitive_url_param(key: str) -> bool:
+    """判断 URL 查询参数名是否携带鉴权或敏感凭据。"""
+    lowered = (key or "").strip().lower()
+    if not lowered:
+        return False
+    if lowered in _SENSITIVE_URL_PARAM_KEYS:
+        return True
+    return any(lowered.endswith(suffix) for suffix in _SENSITIVE_URL_PARAM_SUFFIXES)
+
+
+def mask_url_credentials(url: Optional[str]) -> str:
+    """
+    对 URL 中的内嵌账号密码与敏感查询参数（如 ``passkey``、``apikey``、``token`` 等）进行脱敏。
+
+    :param url: 原始 URL 字符串
+    :return: 脱敏后可安全写入日志的 URL 字符串
+    """
+    if not url:
+        return ""
+    raw = str(url).strip()
+    if not raw:
+        return ""
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return "<invalid-url>"
+    if not parts.scheme or not parts.netloc:
+        return raw
+
+    netloc = parts.netloc
+    if parts.username is not None or parts.password is not None:
+        host = f"[{parts.hostname}]" if parts.hostname and ":" in parts.hostname else (parts.hostname or "")
+        port = f":{parts.port}" if parts.port is not None else ""
+        netloc = f"***:***@{host}{port}" if parts.password is not None else f"***@{host}{port}"
+
+    masked_query = parts.query
+    if parts.query:
+        pairs = parse_qsl(parts.query, keep_blank_values=True)
+        masked_pairs = [
+            (key, "***" if _is_sensitive_url_param(key) else val)
+            for key, val in pairs
+        ]
+        masked_query = urlencode(masked_pairs)
+
+    return urlunsplit((parts.scheme, netloc, parts.path, masked_query, parts.fragment))
+
+
+def mask_urls_in_text(text: Optional[str]) -> str:
+    """
+    批量脱敏日志文本或异常堆栈中出现的 HTTP(S) URL 凭据。
+
+    :param text: 待输出日志的原始文本或异常栈
+    :return: 已将所有 URL 敏感查询参数与内嵌凭据替换为掩码的文本
+    """
+    if not text:
+        return ""
+    return _TEXT_URL_RE.sub(lambda match: mask_url_credentials(match.group(0)), str(text))
 
 
 def _url_origin(url: str) -> str:
@@ -972,11 +1043,26 @@ class RequestUtils:
                     continue
             return None
 
-        xml_encoding = RequestUtils.detect_xml_declared_encoding(raw_data)
-        if xml_encoding:
-            decoded = _try_decode([xml_encoding])
+        has_non_ascii = any(byte >= 0x80 for byte in raw_data)
+        if raw_data.startswith(b"\xef\xbb\xbf"):
+            decoded = _try_decode(["utf-8-sig"])
             if decoded is not None:
                 return decoded
+
+        xml_encoding = RequestUtils.detect_xml_declared_encoding(raw_data)
+        if xml_encoding:
+            normalized_xml_enc = xml_encoding.strip().lower().replace("_", "-")
+            is_utf8_declared = normalized_xml_enc in {"utf-8", "utf8", "utf-8-sig"}
+            if has_non_ascii and not is_utf8_declared:
+                # 实际字节流若严格符合多字节 UTF-8（包含 ISO-8859-1/GBK/Shift-JIS 声明错配），
+                # 优先按 UTF-8 解码，防止 latin1 静默乱码或 GBK 误解偶数长度 UTF-8 中文。
+                utf8_decoded = _try_decode(["utf-8"])
+                if utf8_decoded is not None:
+                    return utf8_decoded
+            if not RequestUtils.is_low_confidence_http_encoding(xml_encoding):
+                decoded = _try_decode([xml_encoding])
+                if decoded is not None:
+                    return decoded
 
         response_encoding = getattr(response, "encoding", None)
         trusted_response_encoding = (
@@ -993,24 +1079,28 @@ class RequestUtils:
 
         fallback_encoding = None
         try:
-            if performance_mode:
-                decoded = _try_decode(["utf-8", trusted_response_encoding, trusted_apparent_encoding])
-                if decoded is not None:
-                    return decoded
+            decoded = _try_decode(["utf-8", trusted_response_encoding, trusted_apparent_encoding])
+            if decoded is not None:
+                return decoded
 
             detection = chardet.detect(raw_data)
-            if detection.get("confidence", 0) > confidence_threshold:
-                decoded = _try_decode([detection.get("encoding")])
+            detected_encoding = detection.get("encoding")
+            if (
+                detection.get("confidence", 0) > confidence_threshold
+                and not RequestUtils.is_low_confidence_http_encoding(detected_encoding)
+            ):
+                decoded = _try_decode([detected_encoding])
                 if decoded is not None:
                     return decoded
-            fallback_encoding = detection.get("encoding")
+            fallback_encoding = detected_encoding
 
-            if not performance_mode:
-                decoded = _try_decode(["utf-8", trusted_response_encoding, trusted_apparent_encoding])
-                if decoded is not None:
-                    return decoded
-
-            decoded = _try_decode([fallback_encoding, "utf-8", apparent_encoding, response_encoding])
+            decoded = _try_decode([
+                fallback_encoding,
+                xml_encoding,
+                "utf-8",
+                apparent_encoding,
+                response_encoding,
+            ])
             if decoded is not None:
                 return decoded
         except Exception as e:

@@ -16,6 +16,7 @@ class MikanSpider:
     """Mikan Project RSS 搜索，公开资源无需 Cookie。"""
 
     _rss_url = "https://mikanani.me/RSS/Search"
+    _classic_rss_url = "https://mikanani.me/RSS/Classic"
     _torrent_namespace = "https://mikanani.me/0.1/"
 
     def __init__(self, indexer: dict):
@@ -137,6 +138,14 @@ class MikanSpider:
         cleaned = " ".join(keyword.split())
         return {"searchstr": cleaned} if cleaned else {}
 
+    @classmethod
+    def _resolve_request(cls, keyword: Optional[str]) -> Tuple[str, dict]:
+        """有关键词时走 /RSS/Search，无关键词浏览时走 /RSS/Classic。"""
+        params = cls._build_params(keyword)
+        if params:
+            return cls._rss_url, params
+        return cls._classic_rss_url, {}
+
     def search(
         self,
         keyword: Optional[str],
@@ -147,11 +156,12 @@ class MikanSpider:
         """同步搜索 Mikan 资源；RSS 覆盖剧集与剧场版，仅跳过分页。"""
         if int(page or 0) > 0:
             return False, []
+        request_url, params = self._resolve_request(keyword)
         response = RequestUtils(
             headers=self._request_headers(),
             proxies=self._proxy,
             timeout=self._timeout,
-        ).get_res(url=self._rss_url, params=self._build_params(keyword))
+        ).get_res(url=request_url, params=params)
         return self._process_response(response)
 
     async def async_search(
@@ -164,9 +174,10 @@ class MikanSpider:
         """异步搜索 Mikan 资源，参数与同步路径一致。"""
         if int(page or 0) > 0:
             return False, []
+        request_url, params = self._resolve_request(keyword)
         response = await AsyncRequestUtils(
             headers=self._request_headers(),
             proxies=self._proxy,
             timeout=self._timeout,
-        ).get_res(url=self._rss_url, params=self._build_params(keyword))
+        ).get_res(url=request_url, params=params)
         return self._process_response(response)

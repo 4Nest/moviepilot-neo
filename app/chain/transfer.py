@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import json
 import queue
 import re
 import threading
@@ -10,11 +11,12 @@ from pathlib import Path
 from time import monotonic
 from typing import List, Optional, Tuple, Union, Dict, Callable, Any
 
+import requests
+
 from app import schemas
 from app.chain import ChainBase
 from app.chain.media import MediaChain
 from app.chain.storage import StorageChain
-from app.chain.subscribe import SubscribeChain
 from app.chain.tmdb import TmdbChain
 from app.core.config import settings, global_vars
 from app.core.context import MediaInfo
@@ -24,9 +26,10 @@ from app.core.metainfo import MetaInfoPath
 from app.db.downloadhistory_oper import DownloadHistoryOper
 from app.db.models.downloadhistory import DownloadHistory, DownloadFiles
 from app.db.models.transferhistory import TransferHistory
+from app.db.subscribe_oper import SubscribeOper
 from app.db.systemconfig_oper import SystemConfigOper
 from app.db.transferhistory_oper import TransferHistoryOper
-from app.helper.directory import DirectoryHelper
+from app.helper.directory import DirectoryHelper, collect_shared_download_roots
 from app.helper.format import EpisodeFormatRuleHelper, FormatParser
 from app.helper.progress import ProgressHelper
 from app.helper.words import WordsHelper
@@ -44,7 +47,7 @@ from app.schemas import (
     TransferJobTask,
     TmdbEpisode,
 )
-from app.schemas.exception import OperationInterrupted
+from app.schemas.exception import OperationInterrupted, StorageQueryError
 from app.schemas.types import (
     TorrentStatus,
     EventType,
@@ -68,6 +71,8 @@ downloader_lock = threading.Lock()
 job_lock = threading.Lock()
 # 任务锁
 task_lock = threading.Lock()
+# 测试兼容注入点：生产运行保持 None，旧下载历史直接通过 SubscribeOper 反查，避免顶层强耦合 SubscribeChain
+SubscribeChain: Optional[Any] = None
 
 # 字幕文件常见的语言/默认/强制标记，整理同名字幕时只允许剥离这些字幕专属尾缀。
 SUBTITLE_STEM_TAGS = {
@@ -135,6 +140,9 @@ class JobManager:
         self._meta_to_media_ids = {}
         self._task_state_changed_at = {}
         self._active_executions = set()
+        # 原子领奖集合：确保同作业末两文件并发完成时只触发一次作业通知与一次移动清理
+        self._notified_jobs: set[Tuple] = set()
+        self._cleaned_jobs: set[Tuple] = set()
 
     @staticmethod
     def __get_meta_id(meta: MetaBase = None, season: Optional[int] = None) -> Tuple:
@@ -224,6 +232,8 @@ class JobManager:
                 logger.debug(f"任务 {task.fileitem.name} 已存在，跳过重复添加")
                 return False
             if __mediaid__ not in self._job_view:
+                self._notified_jobs.discard(__mediaid__)
+                self._cleaned_jobs.discard(__mediaid__)
                 self._job_view[__mediaid__] = TransferJob(
                     media=self.__get_media(task),
                     season=task.meta.begin_season,
@@ -648,6 +658,113 @@ class JobManager:
                 media_success = True
             return meta_success and media_success
 
+    def claim_job_finish(self, task: TransferTask) -> Optional[Dict[str, Any]]:
+        """
+        原子领奖作业完成通知权，消除多线程并发完成最后两文件时的 TOCTOU 双通知竞态。
+
+        :param task: 当前刚结束的整理任务
+        :return: 抢占成功时返回作业汇总快照（文件数、总大小、季集清单），否则返回 None
+        """
+        with job_lock:
+            job_key = self.__get_id(task)
+            notified_jobs = getattr(self, "_notified_jobs", None)
+            if notified_jobs is None:
+                notified_jobs = set()
+                self._notified_jobs = notified_jobs
+            if job_key in notified_jobs:
+                return None
+
+            __metaid__ = self.__get_meta_id(
+                meta=task.meta, season=task.meta.begin_season
+            )
+            __mediaid__ = self.__get_media_id(
+                media=task.mediainfo, season=task.meta.begin_season
+            )
+            if __metaid__ in self._job_view:
+                meta_finished = all(
+                    t.state in ["completed", "failed"]
+                    for t in self._job_view[__metaid__].tasks
+                )
+            else:
+                meta_finished = True
+            if __mediaid__ in self._job_view:
+                tasks = self._job_view[__mediaid__].tasks
+                media_finished = all(
+                    t.state in ["completed", "failed"] for t in tasks
+                ) and any(t.state == "completed" for t in tasks)
+            else:
+                media_finished = False
+            if not (meta_finished and media_finished):
+                return None
+
+            notified_jobs.add(job_key)
+            completed_tasks = [
+                t for t in self._job_view[__mediaid__].tasks
+                if t.state == "completed"
+            ]
+            total_size = sum(
+                t.fileitem.size
+                if t.fileitem.size is not None
+                else (
+                    SystemUtils.get_directory_size(Path(t.fileitem.path))
+                    if t.fileitem.storage == "local"
+                    else 0
+                )
+                for t in completed_tasks
+            )
+            return {
+                "file_count": len(completed_tasks),
+                "total_size": total_size,
+                "season_episodes": list(self._season_episodes.get(__mediaid__) or []),
+            }
+
+    def claim_job_cleanup(
+            self, task: TransferTask
+    ) -> Optional[List[TransferJobTask]]:
+        """
+        原子领奖移动模式作业收尾清理权（删种与删空目录），防止并发双删种。
+
+        :param task: 当前刚结束的整理任务
+        :return: 抢占成功且作业全部成功时返回成功任务快照列表，否则返回 None
+        """
+        with job_lock:
+            job_key = self.__get_id(task)
+            cleaned_jobs = getattr(self, "_cleaned_jobs", None)
+            if cleaned_jobs is None:
+                cleaned_jobs = set()
+                self._cleaned_jobs = cleaned_jobs
+            if job_key in cleaned_jobs:
+                return None
+
+            __metaid__ = self.__get_meta_id(
+                meta=task.meta, season=task.meta.begin_season
+            )
+            __mediaid__ = self.__get_media_id(
+                media=task.mediainfo, season=task.meta.begin_season
+            )
+            if __metaid__ in self._job_view:
+                meta_success = all(
+                    t.state == "completed"
+                    for t in self._job_view[__metaid__].tasks
+                )
+            else:
+                meta_success = True
+            if __mediaid__ in self._job_view:
+                tasks = self._job_view[__mediaid__].tasks
+                media_success = bool(tasks) and all(
+                    t.state == "completed" for t in tasks
+                )
+            else:
+                media_success = False
+            if not (meta_success and media_success):
+                return None
+
+            cleaned_jobs.add(job_key)
+            return [
+                t for t in self._job_view[__mediaid__].tasks
+                if t.state == "completed"
+            ]
+
     def get_all_torrent_hashes(self) -> set[str]:
         """
         获取所有种子的哈希值集合
@@ -808,6 +925,173 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
     CONFIG_WATCH = {
         "TRANSFER_THREADS",
     }
+    # 瞬态可重试错误的最大退避重试次数（未耗尽前不打已整理标签，耗尽后转永久终态失败）
+    TRANSIENT_MAX_RETRIES: int = 3
+    # 瞬态错误指数退避基础间隔（秒）
+    TRANSIENT_RETRY_BACKOFF_BASE: float = 60.0
+    # 永久性文件系统异常（属于 OSError 子类，绝不可按瞬态错误退避重试）
+    _NON_TRANSIENT_ERROR_TYPES = (
+        FileNotFoundError,
+        PermissionError,
+        IsADirectoryError,
+        NotADirectoryError,
+        FileExistsError,
+    )
+    _TRANSIENT_ERROR_TYPES = (
+        TimeoutError,
+        ConnectionError,
+        OSError,
+        StorageQueryError,
+        requests.exceptions.Timeout,
+        requests.exceptions.ConnectionError,
+    )
+    _TRANSIENT_ERROR_KEYWORDS = (
+        "timed out",
+        "timeout",
+        "超时",
+        "connection",
+        "连接失败",
+        "连接中断",
+        "temporarily unavailable",
+        "resource temporarily unavailable",
+        "temporary",
+        "临时不可达",
+        "无法确认目标文件状态",
+        "state not recoverable",
+        "input/output error",
+        "broken pipe",
+        "reset by peer",
+        "network is unreachable",
+        "host unreachable",
+        "unreachable",
+        "不可达",
+        "bad gateway",
+        "service unavailable",
+        "gateway timeout",
+        "too many requests",
+        "rate limit",
+        "限流",
+        "http 502",
+        "http 503",
+        "http 504",
+        "http 429",
+    )
+
+    @classmethod
+    def is_transient_transfer_error(
+            cls,
+            message: Optional[str] = None,
+            error: Optional[BaseException] = None,
+    ) -> bool:
+        """
+        判断整理失败是否属于网络超时、连接中断或存储临时不可达等瞬态可重试错误。
+
+        :param message: 失败结果中的错误消息
+        :param error: 捕获到的异常对象
+        :return: 是否为瞬态可重试错误
+        """
+        if error is not None:
+            if isinstance(error, cls._NON_TRANSIENT_ERROR_TYPES):
+                return False
+            if isinstance(error, cls._TRANSIENT_ERROR_TYPES):
+                return True
+        if not message:
+            return False
+        lowered = str(message).lower()
+        return any(keyword in lowered for keyword in cls._TRANSIENT_ERROR_KEYWORDS)
+
+    def _get_transient_retry_states(self) -> Dict[Tuple[str, str], Dict[str, Any]]:
+        """
+        惰性获取瞬态错误退避状态表，兼容测试中跳过 __init__ 构造的 TransferChain 实例。
+        """
+        states = getattr(self, "_transient_retry_states", None)
+        if states is None:
+            states = {}
+            self._transient_retry_states = states
+        return states
+
+    @staticmethod
+    def _normalize_transient_file_key(
+            fileitem: Optional[FileItem],
+    ) -> Optional[Tuple[str, str]]:
+        """
+        归一化源文件键用于索引瞬态重试状态。
+        """
+        if not fileitem or not fileitem.path:
+            return None
+        normalized_path = (
+            Path(str(fileitem.path).replace("\\", "/")).as_posix().rstrip("/") or "/"
+        )
+        return fileitem.storage or "local", normalized_path
+
+    def _record_transient_retry(
+            self,
+            task: TransferTask,
+            message: str,
+    ) -> Tuple[bool, int, float]:
+        """
+        记录一次瞬态整理失败并计算指数退避时间。
+
+        :param task: 整理任务
+        :param message: 本次失败原因
+        :return: (是否尚未耗尽可继续重试, 累计瞬态失败次数, 下次重试退避秒数)
+        """
+        file_key = self._normalize_transient_file_key(task.fileitem)
+        if not file_key:
+            return False, 0, 0.0
+        with job_lock:
+            states = self._get_transient_retry_states()
+            prev = states.get(file_key) or {}
+            fail_count = int(prev.get("count") or 0) + 1
+            if fail_count <= self.TRANSIENT_MAX_RETRIES:
+                delay = max(
+                    float(self.TRANSIENT_RETRY_BACKOFF_BASE) * (2 ** (fail_count - 1)),
+                    0.0,
+                )
+                states[file_key] = {
+                    "count": fail_count,
+                    "next_retry_at": monotonic() + delay,
+                    "download_hash": task.download_hash,
+                    "message": message,
+                }
+                return True, fail_count, delay
+            states.pop(file_key, None)
+            return False, fail_count, 0.0
+
+    def _clear_transient_retry(self, fileitem: Optional[FileItem]) -> None:
+        """
+        清理指定文件已记录的瞬态重试状态。
+        """
+        file_key = self._normalize_transient_file_key(fileitem)
+        if not file_key:
+            return
+        with job_lock:
+            self._get_transient_retry_states().pop(file_key, None)
+
+    def _is_in_transient_backoff(self, fileitem: Optional[FileItem]) -> bool:
+        """
+        判断指定文件是否正处于瞬态重试退避冷却窗口内。
+        """
+        file_key = self._normalize_transient_file_key(fileitem)
+        if not file_key:
+            return False
+        with job_lock:
+            state = self._get_transient_retry_states().get(file_key)
+            if not state:
+                return False
+            return monotonic() < float(state.get("next_retry_at") or 0.0)
+
+    def _has_pending_transient_retry(self, download_hash: Optional[str]) -> bool:
+        """
+        判断指定下载种子下是否仍存在未耗尽的瞬态待重试文件。
+        """
+        if not download_hash:
+            return False
+        with job_lock:
+            return any(
+                state.get("download_hash") == download_hash
+                for state in self._get_transient_retry_states().values()
+            )
 
     @staticmethod
     def _requires_automatic_category(task: TransferTask) -> bool:
@@ -849,6 +1133,8 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         self._success_target_files: Dict[str, List[str]] = {}
         # 批次级刮削缓冲，避免同一批多文件入库重复触发目录刮削
         self._scrape_batches: Dict[str, Dict[str, Any]] = {}
+        # 瞬态可重试失败的退避状态表
+        self._transient_retry_states: Dict[Tuple[str, str], Dict[str, Any]] = {}
         # 整理进度进度
         self._progress = ProgressHelper(ProgressKey.FileTransfer)
         # 队列相关状态
@@ -993,26 +1279,21 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         # 错误信息
         ret_message = ""
 
-        def __notify():
+        def __notify(finish_snapshot: Dict[str, Any]):
             """
             完成时发送消息、移除任务等
             """
             # 更新文件数量
-            transferinfo.file_count = (
-                    self.jobview.count(task.mediainfo, task.meta.begin_season) or 1
-            )
+            transferinfo.file_count = finish_snapshot.get("file_count") or 1
             # 更新文件大小
             transferinfo.total_size = (
-                    self.jobview.size(task.mediainfo, task.meta.begin_season)
-                    or task.fileitem.size
+                finish_snapshot.get("total_size") or task.fileitem.size
             )
             # 发送通知，实时手动整理时不发
             if transferinfo.need_notify and (task.background or not task.manual):
                 se_str = None
                 if task.mediainfo.type == MediaType.TV:
-                    season_episodes = self.jobview.season_episodes(
-                        task.mediainfo, task.meta.begin_season
-                    )
+                    season_episodes = finish_snapshot.get("season_episodes") or []
                     if season_episodes:
                         se_str = f"{task.meta.season} {StringUtils.format_ep(season_episodes)}"
                     else:
@@ -1032,6 +1313,42 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
 
         # 转移失败
         if not transferinfo.success:
+            err_message = transferinfo.message or ""
+            is_intentional_skip = (
+                transferinfo.need_notify is False
+                and ("跳过正片集数整理" in err_message or "已跳过以避免衍生文件误覆盖正片" in err_message)
+            )
+            is_existing_overwrite_skip = (
+                transferinfo.target_item is not None
+                and "当前覆盖模式为不覆盖" in err_message
+            )
+            if transferinfo.is_transient is True:
+                is_transient_error = True
+            elif transferinfo.is_transient is False:
+                is_transient_error = False
+            else:
+                is_transient_error = self.is_transient_transfer_error(
+                    message=transferinfo.message
+                )
+            if not task.manual and not task.preview and is_transient_error:
+                can_retry, retry_count, delay = self._record_transient_retry(
+                    task,
+                    transferinfo.message or "",
+                )
+                if can_retry:
+                    logger.warn(
+                        f"{task.fileitem.name} 发生瞬态整理错误（第 {retry_count}/"
+                        f"{self.TRANSIENT_MAX_RETRIES} 次），将在 {delay:.0f}s 后退避重试，"
+                        f"暂不设置已整理标签：{transferinfo.message}"
+                    )
+                    self.jobview.fail_task(task)
+                    return False, transferinfo.message or ""
+                logger.warn(
+                    f"{task.fileitem.name} 瞬态整理错误重试已耗尽"
+                    f"（{self.TRANSIENT_MAX_RETRIES} 次），转为永久终态失败：{transferinfo.message}"
+                )
+            else:
+                self._clear_transient_retry(task.fileitem)
             logger.warn(f"{task.fileitem.name} 入库失败：{transferinfo.message}")
 
             # 新增转移失败历史记录
@@ -1045,84 +1362,88 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 transferinfo=transferinfo,
             )
 
-            # 整理失败事件
-            if self.__is_media_file(task.fileitem):
-                # 主要媒体文件整理失败事件
-                self.eventmanager.send_event(
-                    EventType.TransferFailed,
-                    {
-                        "fileitem": task.fileitem,
-                        "meta": task.meta,
-                        "mediainfo": task.mediainfo,
-                        "transferinfo": transferinfo,
-                        "downloader": task.downloader,
-                        "download_hash": task.download_hash,
-                        "transfer_history_id": history.id if history else None,
-                    },
-                )
-            elif self.__is_subtitle_file(task.fileitem):
-                # 字幕整理失败事件
-                self.eventmanager.send_event(
-                    EventType.SubtitleTransferFailed,
-                    {
-                        "fileitem": task.fileitem,
-                        "meta": task.meta,
-                        "mediainfo": task.mediainfo,
-                        "transferinfo": transferinfo,
-                        "downloader": task.downloader,
-                        "download_hash": task.download_hash,
-                        "transfer_history_id": history.id if history else None,
-                    },
-                )
-            elif self.__is_audio_file(task.fileitem):
-                # 音频文件整理失败事件
-                self.eventmanager.send_event(
-                    EventType.AudioTransferFailed,
-                    {
-                        "fileitem": task.fileitem,
-                        "meta": task.meta,
-                        "mediainfo": task.mediainfo,
-                        "transferinfo": transferinfo,
-                        "downloader": task.downloader,
-                        "download_hash": task.download_hash,
-                        "transfer_history_id": history.id if history else None,
-                    },
-                )
+            # 特典/样片跳过与媒体库已存在同名文件的策略性跳过，不发 TransferFailed 避免误回滚订阅
+            if not is_intentional_skip and not is_existing_overwrite_skip:
+                # 整理失败事件
+                if self.__is_media_file(task.fileitem):
+                    # 主要媒体文件整理失败事件
+                    self.eventmanager.send_event(
+                        EventType.TransferFailed,
+                        {
+                            "fileitem": task.fileitem,
+                            "meta": task.meta,
+                            "mediainfo": task.mediainfo,
+                            "transferinfo": transferinfo,
+                            "downloader": task.downloader,
+                            "download_hash": task.download_hash,
+                            "download_history": task.download_history,
+                            "transfer_history_id": history.id if history else None,
+                        },
+                    )
+                elif self.__is_subtitle_file(task.fileitem):
+                    # 字幕整理失败事件
+                    self.eventmanager.send_event(
+                        EventType.SubtitleTransferFailed,
+                        {
+                            "fileitem": task.fileitem,
+                            "meta": task.meta,
+                            "mediainfo": task.mediainfo,
+                            "transferinfo": transferinfo,
+                            "downloader": task.downloader,
+                            "download_hash": task.download_hash,
+                            "transfer_history_id": history.id if history else None,
+                        },
+                    )
+                elif self.__is_audio_file(task.fileitem):
+                    # 音频文件整理失败事件
+                    self.eventmanager.send_event(
+                        EventType.AudioTransferFailed,
+                        {
+                            "fileitem": task.fileitem,
+                            "meta": task.meta,
+                            "mediainfo": task.mediainfo,
+                            "transferinfo": transferinfo,
+                            "downloader": task.downloader,
+                            "download_hash": task.download_hash,
+                            "transfer_history_id": history.id if history else None,
+                        },
+                    )
 
-            # 发送失败消息
-            self.post_message(
-                Notification(
-                    mtype=NotificationType.Manual,
-                    title=f"{task.mediainfo.title_year} {task.meta.season_episode} 入库失败！",
-                    text="\n".join(
-                        [
-                            f"原因：{transferinfo.message or '未知'}",
-                            (
-                                f"如果按钮不可用，可回复：\n```\n/redo {history.id}\n```"
-                                if history
-                                else ""
-                            ),
-                        ]
-                    ).strip(),
-                    image=task.mediainfo.get_message_image(),
-                    username=task.username,
-                    link=settings.MP_DOMAIN("#/history"),
-                    buttons=self.build_failed_transfer_buttons(
-                        history.id if history else None
-                    ),
+            # 发送失败消息（显式静默跳过的特典/样片不推送失败通知）
+            if not is_intentional_skip:
+                self.post_message(
+                    Notification(
+                        mtype=NotificationType.Manual,
+                        title=f"{task.mediainfo.title_year} {task.meta.season_episode} 入库失败！",
+                        text="\n".join(
+                            [
+                                f"原因：{transferinfo.message or '未知'}",
+                                (
+                                    f"如果按钮不可用，可回复：\n```\n/redo {history.id}\n```"
+                                    if history
+                                    else ""
+                                ),
+                            ]
+                        ).strip(),
+                        image=task.mediainfo.get_message_image(),
+                        username=task.username,
+                        link=settings.MP_DOMAIN("#/history"),
+                        buttons=self.build_failed_transfer_buttons(
+                            history.id if history else None
+                        ),
+                    )
                 )
-            )
 
             # 设置任务失败
             self.jobview.fail_task(task)
-
 
             # 返回失败
             ret_status = False
             ret_message = transferinfo.message
 
         else:
-            # 转移成功
+            # 转移成功，清除该文件的瞬态失败重试状态
+            self._clear_transient_retry(task.fileitem)
             logger.info(f"{task.fileitem.name} 入库成功：{target_dir_path or ''}")
 
             # 新增task转移成功历史记录
@@ -1198,8 +1519,9 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             if self.__should_scrape_immediately(task):
                 self.__send_metadata_scrape_event(task, transferinfo)
 
-        # 全部整理完成且有成功的任务时，发送消息和事件
-        if self.jobview.is_finished(task):
+        # 全部整理完成且有成功的任务时，通过原子领奖确保只发送一次完成通知
+        finish_snapshot = self.jobview.claim_job_finish(task)
+        if finish_snapshot is not None:
             # 更新文件清单
             with job_lock:
                 if target_dir_path:
@@ -1208,19 +1530,15 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                     )
                 else:
                     transferinfo.file_list_new = transferinfo.file_list_new or []
-            __notify()
+            __notify(finish_snapshot)
 
-        # 只要该种子的所有任务都已整理完成，则设置种子状态为已整理
+        # 只要该种子的所有任务都已整理完成且无瞬态待重试文件，则设置种子状态为已整理
         self.__mark_torrent_completed_if_done(task.download_hash, task.downloader)
 
-        # 移动模式，全部成功时删除空目录和种子文件
+        # 移动模式，全部成功时通过原子领奖确保只删除一次空目录和种子文件
         if transferinfo.transfer_type in ["move"]:
-            # 全部整理成功时
-            if self.jobview.is_success(task):
-                # 所有成功的业务
-                tasks = self.jobview.success_tasks(
-                    task.mediainfo, task.meta.begin_season
-                )
+            tasks = self.jobview.claim_job_cleanup(task)
+            if tasks:
                 system_config_oper = SystemConfigOper()
                 # 获取整理屏蔽词(本地 + 远程同步追加)
                 transfer_exclude_words = WordsHelper.get_merged_words(
@@ -1235,7 +1553,10 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 for t in tasks:
                     if t.download_hash and t.download_hash not in processed_hashes:
                         # 检查该种子的所有任务（跨作业）是否都已成功
-                        if self.jobview.is_torrent_success(t.download_hash):
+                        if (
+                            self.jobview.is_torrent_success(t.download_hash)
+                            and not self._has_pending_transient_retry(t.download_hash)
+                        ):
                             processed_hashes.add(t.download_hash)
                             if self._can_delete_torrent(
                                     t.download_hash, t.downloader, transfer_exclude_words
@@ -1312,6 +1633,7 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         if (
                 not history_exists
                 or not download_hash
+                or self._has_pending_transient_retry(download_hash)
                 or not self.jobview.is_torrent_done(download_hash)
         ):
             return
@@ -1824,6 +2146,108 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         except (TypeError, ValueError):
             return False
 
+    @staticmethod
+    def _has_history_media_identity(
+            download_history: Optional[DownloadHistory],
+    ) -> bool:
+        """
+        判断下载历史记录是否携带可直接用于精准识别的媒体 ID。
+        """
+        if not download_history:
+            return False
+        return bool(
+            download_history.media_id
+            or download_history.tmdbid
+            or download_history.doubanid
+            or download_history.bangumiid
+            or download_history.anilistid
+        )
+
+    @staticmethod
+    def _resolve_history_media_type(
+            download_history: DownloadHistory,
+            *,
+            default: Optional[MediaType] = MediaType.TV,
+    ) -> Optional[MediaType]:
+        """
+        安全解析下载历史中记录的媒体类型，异常或缺失时回退默认值。
+        """
+        try:
+            return MediaType(download_history.type)
+        except (TypeError, ValueError):
+            return default
+
+    def _resolve_mediainfo_from_download_history(
+            self,
+            download_history: Optional[DownloadHistory],
+            *,
+            meta: Optional[MetaBase] = None,
+            file_name: Optional[str] = None,
+            media_source: Optional[str] = None,
+            preview: bool = False,
+            fallback_to_meta: bool = True,
+            history_year_conflict: Optional[bool] = None,
+    ) -> Tuple[Optional[MediaInfo], Optional[str]]:
+        """
+        统一协调下载历史与元数据识别媒体信息，并完成补图、自定义类别与下载用户回填。
+
+        同时服务于下载器批量整理（process）和单任务整理（__handle_transfer），
+        避免两处维护独立回填逻辑导致的类型容错、补图时机和分类覆盖分叉。
+        """
+        username = (
+            download_history.username
+            if download_history and download_history.username
+            else None
+        )
+        if history_year_conflict is None:
+            history_year_conflict = (
+                self._is_movie_year_conflict(meta, download_history)
+                if download_history and meta
+                else False
+            )
+
+        mediainfo: Optional[MediaInfo] = None
+        need_obtain_images = False
+        if (
+                download_history
+                and self._has_history_media_identity(download_history)
+                and not history_year_conflict
+        ):
+            # 下载记录中已存在识别信息
+            mediainfo = self.recognize_media(
+                mtype=self._resolve_history_media_type(download_history),
+                tmdbid=download_history.tmdbid,
+                doubanid=download_history.doubanid,
+                bangumiid=download_history.bangumiid,
+                anilistid=download_history.anilistid,
+                source=download_history.media_source,
+                mediaid=download_history.media_id,
+                episode_group=download_history.episode_group,
+            )
+            need_obtain_images = not preview
+        elif fallback_to_meta and meta is not None:
+            if history_year_conflict and download_history:
+                logger.info(
+                    f"{file_name or ''} 文件年份 {meta.year} 与下载记录年份 "
+                    f"{download_history.year} 不一致，按文件名重新识别"
+                )
+            recognize_kwargs: Dict[str, Any] = {"obtain_images": not preview}
+            if media_source:
+                recognize_kwargs["source"] = media_source
+            mediainfo = MediaChain().recognize_by_meta(meta, **recognize_kwargs)
+
+        # 按名称识别时已在识别链路补图，这里只补齐显式 ID 识别的场景。
+        if mediainfo and need_obtain_images and not preview:
+            self.obtain_images(mediainfo=mediainfo)
+
+        if mediainfo and download_history and download_history.media_category:
+            mediainfo.category = download_history.media_category
+
+        if mediainfo and media_source:
+            mediainfo.scrape_source = media_source
+
+        return mediainfo, username
+
     def __handle_transfer(
             self,
             task: TransferTask,
@@ -1845,8 +2269,10 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 transferhis = TransferHistoryOper()
             mediainfo = task.mediainfo
             mediainfo_changed = False
-            need_obtain_images = False
             supplemented_from_cache = False
+            # 无论 mediainfo 是否预载，均从下载历史补全任务归属用户，保障个人订阅整理通知隔离
+            if not task.username and task.download_history and task.download_history.username:
+                task.username = task.download_history.username
             media_cache = (
                 preview_cache.setdefault("mediainfo", {})
                 if preview_cache is not None
@@ -1877,63 +2303,17 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                         supplemented_from_cache = True
 
                 if not mediainfo:
-                    if download_history:
-                        # 识别媒体信息
-                        if (
-                                (
-                                    download_history.media_id
-                                    or download_history.tmdbid
-                                    or download_history.doubanid
-                                    or download_history.bangumiid
-                                    or download_history.anilistid
-                                )
-                                and not history_year_conflict
-                        ):
-                            # 下载记录中已存在识别信息
-                            mediainfo = self.recognize_media(
-                                mtype=MediaType(download_history.type),
-                                tmdbid=download_history.tmdbid,
-                                doubanid=download_history.doubanid,
-                                bangumiid=download_history.bangumiid,
-                                anilistid=download_history.anilistid,
-                                source=download_history.media_source,
-                                mediaid=download_history.media_id,
-                                episode_group=download_history.episode_group,
-                            )
-                            need_obtain_images = not task.preview
-                            if mediainfo:
-                                # 更新自定义媒体类别
-                                if download_history.media_category:
-                                    mediainfo.category = download_history.media_category
-                        else:
-                            if history_year_conflict:
-                                logger.info(
-                                    f"{task.fileitem.name} 文件年份 {task.meta.year} 与下载记录年份 "
-                                    f"{download_history.year} 不一致，按文件名重新识别"
-                                )
-                            recognize_kwargs = {"obtain_images": not task.preview}
-                            if task.media_source:
-                                recognize_kwargs["source"] = task.media_source
-                            mediainfo = MediaChain().recognize_by_meta(
-                                task.meta, **recognize_kwargs
-                            )
-                            if mediainfo and download_history.media_category:
-                                mediainfo.category = download_history.media_category
-                    else:
-                        # 识别媒体信息
-                        recognize_kwargs = {"obtain_images": not task.preview}
-                        if task.media_source:
-                            recognize_kwargs["source"] = task.media_source
-                        mediainfo = MediaChain().recognize_by_meta(
-                            task.meta, **recognize_kwargs
-                        )
-
-                    # 按名称识别时已在识别链路补图，这里只补齐显式ID识别的场景。
-                    if mediainfo and need_obtain_images and not task.preview:
-                        self.obtain_images(mediainfo=mediainfo)
-
-                    if mediainfo and task.media_source:
-                        mediainfo.scrape_source = task.media_source
+                    mediainfo, resolved_username = self._resolve_mediainfo_from_download_history(
+                        download_history,
+                        meta=task.meta,
+                        file_name=task.fileitem.name,
+                        media_source=task.media_source,
+                        preview=bool(task.preview),
+                        fallback_to_meta=True,
+                        history_year_conflict=history_year_conflict,
+                    )
+                    if resolved_username and not task.username:
+                        task.username = resolved_username
 
                     if not mediainfo:
                         if media_cache is not None and media_cache_key is not None:
@@ -1948,6 +2328,33 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                             downloader=task.downloader,
                             download_hash=task.download_hash,
                         )
+                        # 存在关联下载历史且携带媒体身份时，补发整理失败事件以便订阅撤回已完成标记
+                        if (
+                            self.__is_media_file(task.fileitem)
+                            and download_history
+                            and self._has_history_media_identity(download_history)
+                        ):
+                            event_mgr = getattr(self, "eventmanager", None)
+                            if event_mgr is not None:
+                                event_mgr.send_event(
+                                    EventType.TransferFailed,
+                                    {
+                                        "fileitem": task.fileitem,
+                                        "meta": task.meta,
+                                        "mediainfo": None,
+                                        "transferinfo": TransferInfo(
+                                            success=False,
+                                            fileitem=task.fileitem,
+                                            transfer_type=task.transfer_type,
+                                            message="未识别到媒体信息",
+                                            is_transient=False,
+                                        ),
+                                        "downloader": task.downloader,
+                                        "download_hash": task.download_hash,
+                                        "download_history": download_history,
+                                        "transfer_history_id": his.id if his else None,
+                                    },
+                                )
                         self.post_message(
                             Notification(
                                 mtype=NotificationType.Manual,
@@ -2043,11 +2450,16 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                     and task.mediainfo.tmdb_id
                     and not task.episodes_info
             ):
-                # 判断注意season为0的情况
-                season_num = task.mediainfo.season
-                if season_num is None and task.meta.season_seq:
-                    if task.meta.season_seq.isdigit():
-                        season_num = int(task.meta.season_seq)
+                # 多季合集下优先使用单文件自身的 task.meta.season_seq（兼容 S00 特别篇）
+                season_num = None
+                if task.meta and getattr(task.meta, "season_seq", None):
+                    season_seq = str(task.meta.season_seq).strip()
+                    if season_seq.isdigit():
+                        season_num = int(season_seq)
+                if season_num is None and task.meta and getattr(task.meta, "begin_season", None) is not None:
+                    season_num = int(task.meta.begin_season)
+                if season_num is None:
+                    season_num = task.mediainfo.season
                 # 默认值1
                 if season_num is None:
                     season_num = 1
@@ -2158,31 +2570,53 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 preview_cache=preview_cache,
             )
 
-            # 执行整理
-            transferinfo: TransferInfo = self.transfer(
-                fileitem=task.fileitem,
-                meta=task.meta,
-                mediainfo=task.mediainfo,
-                target_directory=task.target_directory,
-                target_storage=task.target_storage,
-                target_path=task.target_path,
-                transfer_type=task.transfer_type,
-                episodes_info=task.episodes_info,
-                scrape=task.scrape,
-                library_type_folder=task.library_type_folder,
-                library_category_folder=task.library_category_folder,
-                source_oper=source_oper,
-                target_oper=target_oper,
-                preview=task.preview,
-            )
+            # 执行整理，对底层抛出的瞬态异常转交统一瞬态退避与终态失败闭环
+            try:
+                transferinfo: TransferInfo = self.transfer(
+                    fileitem=task.fileitem,
+                    meta=task.meta,
+                    mediainfo=task.mediainfo,
+                    target_directory=task.target_directory,
+                    target_storage=task.target_storage,
+                    target_path=task.target_path,
+                    transfer_type=task.transfer_type,
+                    episodes_info=task.episodes_info,
+                    scrape=task.scrape,
+                    library_type_folder=task.library_type_folder,
+                    library_category_folder=task.library_category_folder,
+                    source_oper=source_oper,
+                    target_oper=target_oper,
+                    preview=task.preview,
+                )
+            except Exception as err:
+                if not task.preview and self.is_transient_transfer_error(error=err):
+                    err_text = f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
+                    logger.warn(f"{task.fileitem.name} 整理时触发瞬态异常：{err_text}")
+                    transient_info = TransferInfo(
+                        success=False,
+                        fileitem=task.fileitem,
+                        transfer_type=task.transfer_type,
+                        message=err_text,
+                        is_transient=True,
+                    )
+                    if callback:
+                        return callback(task, transient_info)
+                    return self.__default_callback(task, transient_info)
+                raise
             if not transferinfo:
                 logger.error("文件整理模块运行失败")
+                self.jobview.fail_task(task)
                 return False, "文件整理模块运行失败"
 
             # 回调，位置传参：任务、整理结果
             if callback:
                 return callback(task, transferinfo)
 
+            if not task.preview:
+                if transferinfo.success:
+                    self.jobview.finish_task(task)
+                else:
+                    self.jobview.fail_task(task)
             return transferinfo.success, transferinfo.message
 
         finally:
@@ -2454,37 +2888,15 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                         )
                         continue
 
-                    # 查询下载记录识别情况
+                    # 查询下载记录并复用统一历史识别协调路径
                     downloadhis: DownloadHistory = DownloadHistoryOper().get_by_hash(
                         torrent.hash
                     )
-                    if downloadhis:
-                        # 类型
-                        try:
-                            mtype = MediaType(downloadhis.type)
-                        except ValueError:
-                            mtype = MediaType.TV
-                        # 识别媒体信息
-                        mediainfo = self.recognize_media(
-                            mtype=mtype,
-                            tmdbid=downloadhis.tmdbid,
-                            doubanid=downloadhis.doubanid,
-                            bangumiid=downloadhis.bangumiid,
-                            anilistid=downloadhis.anilistid,
-                            source=downloadhis.media_source,
-                            mediaid=downloadhis.media_id,
-                            episode_group=downloadhis.episode_group,
-                        )
-                        if mediainfo:
-                            # 补充图片
-                            self.obtain_images(mediainfo)
-                            # 更新自定义媒体类别
-                            if downloadhis.media_category:
-                                mediainfo.category = downloadhis.media_category
-
-                    else:
-                        # 非MoviePilot下载的任务，按文件识别
-                        mediainfo = None
+                    mediainfo, _ = self._resolve_mediainfo_from_download_history(
+                        downloadhis,
+                        preview=False,
+                        fallback_to_meta=False,
+                    )
 
                     # 执行异步整理，匹配源目录
                     self.do_transfer(
@@ -2609,68 +3021,11 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         父目录兜底回查只应在种子自身目录内进行，不能越过共享下载根目录，
         否则历史中的单文件/无子目录任务会污染同级其它文件的识别结果。
         """
-        shared_roots: set[str] = set()
-        media_type_dirs = {mtype.value for mtype in MediaType}
-        media_categories = None
-
-        for dir_info in DirectoryHelper().get_download_dirs():
-            if not dir_info.download_path:
-                continue
-
-            download_root = Path(dir_info.download_path)
-            if not file_path.is_relative_to(download_root):
-                continue
-
-            shared_roots.add(download_root.as_posix())
-            relative_parts = file_path.relative_to(download_root).parts
-            current_root = download_root
-            part_index = 0
-            media_type = dir_info.media_type
-
-            if (
-                    not dir_info.media_type
-                    and dir_info.download_type_folder
-                    and len(relative_parts) > part_index
-                    and relative_parts[part_index] in media_type_dirs
-            ):
-                current_root = current_root / relative_parts[part_index]
-                shared_roots.add(current_root.as_posix())
-                media_type = relative_parts[part_index]
-                part_index += 1
-
-            if (
-                    not dir_info.media_category
-                    and dir_info.download_category_folder
-                    and len(relative_parts) > part_index
-            ):
-                category_root = current_root / relative_parts[part_index]
-                shared_roots.add(category_root.as_posix())
-                if media_categories is None:
-                    media_categories = MediaChain().media_category() or {}
-                if media_type:
-                    category_names = media_categories.get(media_type, [])
-                else:
-                    category_names = {
-                        category
-                        for categories in media_categories.values()
-                        for category in categories
-                    }
-                category_paths = sorted(
-                    (Path(category).parts for category in category_names if category),
-                    key=len,
-                )
-                for category_parts in category_paths:
-                    relative_category_parts = tuple(
-                        relative_parts[part_index:part_index + len(category_parts)]
-                    )
-                    if relative_category_parts != category_parts:
-                        continue
-                    category_root = current_root
-                    for category_part in category_parts:
-                        category_root = category_root / category_part
-                        shared_roots.add(category_root.as_posix())
-
-        return shared_roots
+        return collect_shared_download_roots(
+            file_path=file_path,
+            download_dirs=DirectoryHelper().get_download_dirs(),
+            category_loader=lambda: MediaChain().media_category(),
+        )
 
     @staticmethod
     def _match_download_file(
@@ -2937,6 +3292,59 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             self.__normalize_dir_path(Path(current_item.path).parent),
         )
 
+    _SUBSCRIBE_LOOKUP_FIELDS = (
+        "type",
+        "season",
+        "tmdbid",
+        "doubanid",
+        "bangumiid",
+        "anilistid",
+        "media_source",
+        "media_id",
+        "episode_group",
+    )
+
+    @staticmethod
+    def _parse_subscribe_source(source: Optional[str]) -> Optional[Dict[str, Any]]:
+        """
+        解析下载记录中的订阅来源字符串（格式：``Subscribe|{...}``）。
+        """
+        if not source or not isinstance(source, str) or not source.startswith("Subscribe|"):
+            return None
+        try:
+            payload = json.loads(source.split("|", 1)[1])
+        except (IndexError, json.JSONDecodeError, TypeError) as err:
+            logger.error(f"解析订阅来源关键字失败: {err}")
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    @classmethod
+    def _lookup_subscribe_by_source(cls, source: Optional[str]):
+        """
+        按下载来源反查订阅记录，直接走 SubscribeOper 避免顶层循环依赖 SubscribeChain。
+        """
+        if not source:
+            return None
+        if SubscribeChain is not None:
+            return SubscribeChain().get_subscribe_by_source(source)
+        source_keyword = cls._parse_subscribe_source(source)
+        if not source_keyword:
+            return None
+        valid_fields = {
+            key: value
+            for key, value in source_keyword.items()
+            if key in cls._SUBSCRIBE_LOOKUP_FIELDS
+        }
+        if not valid_fields.get("type"):
+            return None
+        oper = SubscribeOper()
+        try:
+            return oper.get_by(**valid_fields)
+        except TypeError:
+            # 兼容尚未接受 episode_group 参数的 SubscribeOper.get_by 签名
+            valid_fields.pop("episode_group", None)
+            return oper.get_by(**valid_fields)
+
     @staticmethod
     def _get_subscribe_custom_words(
             history_record: Optional[DownloadHistory],
@@ -2951,10 +3359,10 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         # 下载时保存的完整订阅识别词快照优先
         if history_record.custom_words:
             return history_record.custom_words.split("\n")
-        # 兜底：历史旧记录无快照时，按下载来源实时反查订阅
+        # 兜底：历史旧记录无快照时，按下载来源通过 SubscribeOper 实时反查订阅
         if not isinstance(history_record.note, dict):
             return None
-        subscribe = SubscribeChain().get_subscribe_by_source(
+        subscribe = TransferChain._lookup_subscribe_by_source(
             history_record.note.get("source")
         )
         return (
@@ -3653,6 +4061,19 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                         err_msgs.append(f"{file_item.name} 已整理过")
                         continue
 
+                # 处于瞬态错误退避冷却窗口的自动整理任务，本轮跳过入队且不补打已整理标签
+                if (
+                    not manual
+                    and not force
+                    and not preview
+                    and self._is_in_transient_backoff(file_item)
+                ):
+                    all_success = False
+                    logger.debug(
+                        f"{file_item.path} 处于瞬态整理错误退避冷却期，跳过本轮整理等待下次重试"
+                    )
+                    continue
+
                 # 提前获取下载历史，以便获取自定义识别词
                 downloadhis = _get_download_history_oper()
                 download_history = _resolve_cached_download_history(
@@ -3722,6 +4143,7 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                     scrape=scrape,
                     library_type_folder=library_type_folder,
                     library_category_folder=library_category_folder,
+                    username=download_history.username if download_history else None,
                     downloader=_downloader,
                     download_hash=_download_hash,
                     download_history=download_history,
@@ -4069,7 +4491,10 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             )
             mediainfo = recognize_context.media_info if recognize_context else None
         if not mediainfo:
-            return False, f"未识别到媒体信息，类型：{mtype.value}，id：{mediaid}"
+            if mtype or mediaid:
+                mtype_str = mtype.value if isinstance(mtype, MediaType) else (mtype or "未知")
+                return False, f"未识别到媒体信息，类型：{mtype_str}，id：{mediaid}"
+            return False, f"未识别到媒体信息：{src_path.name}"
         # 重新执行整理
         logger.info(f"{src_path.name} 识别为：{mediainfo.title_year}")
 

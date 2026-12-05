@@ -1,6 +1,7 @@
-import re
 from copy import deepcopy
 from functools import lru_cache
+import math
+import re
 from typing import Iterator, List, Tuple, Union, Dict, Optional
 
 from pyparsing import ParseBaseException
@@ -8,6 +9,7 @@ from pyparsing import ParseBaseException
 from app.core.context import TorrentInfo, MediaInfo
 from app.core.metainfo import MetaInfo, clear_rust_parse_options_cache, _rust_parse_options
 from app.helper.rule import RuleHelper, RuleStringValidationError, describe_rule_string_error
+from app.helper.torrent import compile_safe_filter_regex
 from app.log import logger
 from app.modules import _ModuleBase
 from app.modules.filter.RuleParser import RuleParser
@@ -20,21 +22,21 @@ from app.utils.string import StringUtils
 _SIZE_UNIT = 1024 * 1024
 
 
-@lru_cache(maxsize=1024)
-def _compile_ignorecase(pattern: str) -> re.Pattern:
+def _compile_ignorecase(pattern: str) -> Optional[re.Pattern]:
     """
-    编译过滤规则正则。
-    过滤规则在搜索/订阅中会被大量种子重复匹配，缓存编译结果能减少热路径开销；
-    这里仍保留原有的 IGNORECASE 语义，非法正则也会像原来一样在匹配时抛出异常。
+    安全编译过滤规则正则（忽略大小写），拦截非法语法与 ReDoS 嵌套量词。
     """
-    return re.compile(r"%s" % pattern, re.IGNORECASE)
+    return compile_safe_filter_regex(pattern)
 
 
 def _regex_search(pattern: Union[str, int, float], content: str) -> bool:
     """
-    按原有字符串插值语义执行正则匹配，同时复用已编译表达式。
+    安全执行正则匹配；非法或高危正则降级返回 False。
     """
-    return bool(_compile_ignorecase(str(pattern)).search(content))
+    compiled = _compile_ignorecase(str(pattern))
+    if compiled is None:
+        return False
+    return bool(compiled.search(content))
 
 
 @lru_cache(maxsize=256)
@@ -43,14 +45,43 @@ def _parse_size_range(size_range: str) -> Tuple[str, float, Optional[float]]:
     解析大小范围，单位为 MB。
     返回值中的操作符只供本模块内部使用，避免每个种子重复拆分同一个规则。
     """
-    size_range = size_range.strip()
-    if size_range.find("-") != -1:
-        size_min, size_max = size_range.split("-")
-        return "between", float(size_min.strip()) * _SIZE_UNIT, float(size_max.strip()) * _SIZE_UNIT
-    if size_range.startswith(">"):
-        return "gte", float(size_range[1:].strip()) * _SIZE_UNIT, None
-    if size_range.startswith("<"):
-        return "lte", 0, float(size_range[1:].strip()) * _SIZE_UNIT
+    normalized = str(size_range or "").strip()
+    if not normalized:
+        return "unknown", 0, None
+    try:
+        if normalized.startswith(">="):
+            value = float(normalized[2:].strip())
+            if not math.isfinite(value) or value < 0:
+                return "unknown", 0, None
+            return "gte", value * _SIZE_UNIT, None
+        if normalized.startswith(">"):
+            value = float(normalized[1:].strip())
+            if not math.isfinite(value) or value < 0:
+                return "unknown", 0, None
+            return "gt", value * _SIZE_UNIT, None
+        if normalized.startswith("<="):
+            value = float(normalized[2:].strip())
+            if not math.isfinite(value) or value < 0:
+                return "unknown", 0, None
+            return "lte", 0, value * _SIZE_UNIT
+        if normalized.startswith("<"):
+            value = float(normalized[1:].strip())
+            if not math.isfinite(value) or value < 0:
+                return "unknown", 0, None
+            return "lt", 0, value * _SIZE_UNIT
+        if "-" in normalized:
+            size_min_str, size_max_str = normalized.split("-", 1)
+            size_min_str, size_max_str = size_min_str.strip(), size_max_str.strip()
+            if size_min_str and size_max_str:
+                min_val = float(size_min_str)
+                max_val = float(size_max_str)
+                if not (math.isfinite(min_val) and math.isfinite(max_val)) or min_val < 0 or max_val < 0:
+                    return "unknown", 0, None
+                if min_val > max_val:
+                    min_val, max_val = max_val, min_val
+                return "between", min_val * _SIZE_UNIT, max_val * _SIZE_UNIT
+    except (TypeError, ValueError, OverflowError):
+        return "unknown", 0, None
     return "unknown", 0, None
 
 
@@ -150,16 +181,39 @@ class FilterModule(_ModuleBase):
         """
         pass
 
+    @staticmethod
+    def _resolve_effective_custom_words(
+        custom_words: Optional[Union[List[str], str]],
+    ) -> Optional[List[str]]:
+        """
+        将调用方传入的订阅/临时自定义识别词与全局识别词合并去重，空输入返回 None 以复用全局默认配置。
+        """
+        if not custom_words:
+            return None
+        raw_list = custom_words.splitlines() if isinstance(custom_words, str) else list(custom_words)
+        extra_words = [
+            line.strip()
+            for line in raw_list
+            if isinstance(line, str) and line.strip() and not line.strip().startswith("#")
+        ]
+        if not extra_words:
+            return None
+        base_words = list((_rust_parse_options() or {}).get("custom_words") or [])
+        return list(dict.fromkeys([*base_words, *extra_words]))
+
     def filter_torrents(self, rule_groups: List[str],
                         torrent_list: List[TorrentInfo],
                         mediainfo: MediaInfo = None,
-                        rejection_details: Optional[List[dict]] = None) -> List[TorrentInfo]:
+                        rejection_details: Optional[List[dict]] = None,
+                        custom_words: Optional[List[str]] = None) -> List[TorrentInfo]:
         """
         过滤种子资源
-        :param rule_groups:  过滤规则组名称列表
-        :param torrent_list:  资源列表
-        :param mediainfo:  媒体信息
-        :param rejection_details:  可选的具体排除原因收集列表
+
+        :param rule_groups: 过滤规则组名称列表
+        :param torrent_list: 资源列表
+        :param mediainfo: 媒体信息
+        :param rejection_details: 可选的具体排除原因收集列表
+        :param custom_words: 可选的自定义识别词列表，用于规则组体积过滤时准确解析合集集数
         :return: 过滤后的资源列表，添加资源优先级
         """
         if not rule_groups:
@@ -168,12 +222,17 @@ class FilterModule(_ModuleBase):
         groups = self.rulehelper.get_rule_group_by_media(media=mediainfo, group_names=rule_groups)
         if groups:
             group_defs = [group.model_dump() if hasattr(group, "model_dump") else vars(group) for group in groups]
+            effective_custom_words = self._resolve_effective_custom_words(custom_words)
+            needs_metainfo = self.__needs_metainfo_options(group_defs)
+            metainfo_options = (
+                _rust_parse_options(effective_custom_words) if needs_metainfo else None
+            )
             matched_orders = rust_accel.filter_torrents(
                 groups=group_defs,
                 torrent_list=torrent_list,
                 rule_set=self.rule_set,
                 mediainfo=mediainfo,
-                metainfo_options=_rust_parse_options() if self.__needs_metainfo_options(group_defs) else None,
+                metainfo_options=metainfo_options,
             )
             if matched_orders is None:
                 return self.__filter_torrents_with_python(
@@ -181,6 +240,7 @@ class FilterModule(_ModuleBase):
                     torrent_list=torrent_list,
                     mediainfo=mediainfo,
                     rejection_details=rejection_details,
+                    custom_words=effective_custom_words,
                 )
             matched_orders, traces = self.__parse_rust_filter_result(matched_orders)
             self.__log_rust_filter_traces(traces)
@@ -202,6 +262,7 @@ class FilterModule(_ModuleBase):
                             parser=parser,
                             parsed_rule_cache=parsed_rule_cache,
                             rejection_details=rejection_details,
+                            custom_words=effective_custom_words,
                         )
             return ret_torrents
         return torrent_list
@@ -230,7 +291,8 @@ class FilterModule(_ModuleBase):
     def __filter_torrents_with_python(self, groups: List[dict],
                                       torrent_list: List[TorrentInfo],
                                       mediainfo: MediaInfo = None,
-                                      rejection_details: Optional[List[dict]] = None) -> List[TorrentInfo]:
+                                      rejection_details: Optional[List[dict]] = None,
+                                      custom_words: Optional[List[str]] = None) -> List[TorrentInfo]:
         """
         使用 Python 旧路径过滤种子，供 Rust 加速关闭或不可用时兜底。
         """
@@ -249,6 +311,7 @@ class FilterModule(_ModuleBase):
                 parser=parser,
                 parsed_rule_cache=parsed_rule_cache,
                 rejection_details=rejection_details,
+                custom_words=custom_words,
             )
             if not ret_torrents:
                 break
@@ -271,7 +334,8 @@ class FilterModule(_ModuleBase):
                           mediainfo: MediaInfo,
                           parser: RuleParser,
                           parsed_rule_cache: Dict[str, Union[list, str]],
-                          rejection_details: Optional[List[dict]] = None) -> List[TorrentInfo]:
+                          rejection_details: Optional[List[dict]] = None,
+                          custom_words: Optional[List[str]] = None) -> List[TorrentInfo]:
         """
         筛选命中任一优先级层级的种子，并保留输入顺序。
 
@@ -284,7 +348,9 @@ class FilterModule(_ModuleBase):
         ret_torrents = []
         try:
             for torrent in torrent_list:
-                if not self.__get_order(torrent, rule_groups, mediainfo, parser, parsed_rule_cache):
+                if not self.__get_order(
+                    torrent, rule_groups, mediainfo, parser, parsed_rule_cache, custom_words=custom_words
+                ):
                     logger.debug(f"种子 {torrent.site_name} - {torrent.title} {torrent.description or ''} "
                                  f"不匹配 {rule_name} 过滤规则")
                     if rejection_details is not None:
@@ -295,6 +361,7 @@ class FilterModule(_ModuleBase):
                             mediainfo=mediainfo,
                             parser=parser,
                             parsed_rule_cache=parsed_rule_cache,
+                            custom_words=custom_words,
                         ))
                     continue
                 ret_torrents.append(torrent)
@@ -316,6 +383,7 @@ class FilterModule(_ModuleBase):
             parser: RuleParser,
             parsed_rule_cache: Dict[str, Union[list, str]],
             rejection_details: List[dict],
+            custom_words: Optional[List[str]] = None,
     ) -> None:
         """按规则组顺序找到实际排除资源的规则组并收集明细。"""
 
@@ -325,7 +393,9 @@ class FilterModule(_ModuleBase):
                 continue
             rule_name = group.get("name") or rule_string
             rule_groups = [rule_group.strip() for rule_group in rule_string.split('>')]
-            if self.__get_order(torrent, rule_groups, mediainfo, parser, parsed_rule_cache):
+            if self.__get_order(
+                torrent, rule_groups, mediainfo, parser, parsed_rule_cache, custom_words=custom_words
+            ):
                 continue
             rejection_details.extend(self.__explain_rule_group(
                 rule_groups=rule_groups,
@@ -334,6 +404,7 @@ class FilterModule(_ModuleBase):
                 mediainfo=mediainfo,
                 parser=parser,
                 parsed_rule_cache=parsed_rule_cache,
+                custom_words=custom_words,
             ))
             break
 
@@ -345,19 +416,21 @@ class FilterModule(_ModuleBase):
             mediainfo: MediaInfo,
             parser: RuleParser,
             parsed_rule_cache: Dict[str, Union[list, str]],
+            custom_words: Optional[List[str]] = None,
     ) -> List[dict]:
         """解释资源未命中规则组任何优先级的具体条件。"""
 
         details = []
         for rule_group in rule_groups:
             parsed_group = self.__parse_rule_group(rule_group, parser, parsed_rule_cache)
-            if self.__match_group(torrent, parsed_group, mediainfo):
+            if self.__match_group(torrent, parsed_group, mediainfo, custom_words=custom_words):
                 continue
             group_details = self.__explain_group(
                 torrent=torrent,
                 rule_group=parsed_group,
                 mediainfo=mediainfo,
                 expected=True,
+                custom_words=custom_words,
             )
             if not group_details:
                 group_details = [{"code": "no_priority_match"}]
@@ -372,30 +445,42 @@ class FilterModule(_ModuleBase):
             rule_group: Union[list, str],
             mediainfo: MediaInfo,
             expected: bool,
+            custom_words: Optional[List[str]] = None,
     ) -> List[dict]:
         """按布尔表达式语义收集导致表达式不满足期望的规则明细。"""
 
         if not isinstance(rule_group, list):
-            matched = self.__match_rule(torrent, rule_group, mediainfo)
+            matched = self.__match_rule(torrent, rule_group, mediainfo, custom_words=custom_words)
             if matched == expected:
                 return []
             if not expected:
                 return [{"code": "negated_rule_matched", "rule": rule_group}]
-            return self.__explain_rule_mismatches(torrent, rule_group, mediainfo)
+            return self.__explain_rule_mismatches(
+                torrent, rule_group, mediainfo, custom_words=custom_words
+            )
         if len(rule_group) == 1:
-            return self.__explain_group(torrent, rule_group[0], mediainfo, expected)
+            return self.__explain_group(
+                torrent, rule_group[0], mediainfo, expected, custom_words=custom_words
+            )
         if rule_group[0] == "not":
-            return self.__explain_group(torrent, rule_group[1:], mediainfo, not expected)
+            return self.__explain_group(
+                torrent, rule_group[1:], mediainfo, not expected, custom_words=custom_words
+            )
         if rule_group[1] in {"and", "or"}:
             return [
-                *self.__explain_group(torrent, rule_group[0], mediainfo, expected),
-                *self.__explain_group(torrent, rule_group[2:], mediainfo, expected),
+                *self.__explain_group(
+                    torrent, rule_group[0], mediainfo, expected, custom_words=custom_words
+                ),
+                *self.__explain_group(
+                    torrent, rule_group[2:], mediainfo, expected, custom_words=custom_words
+                ),
             ]
         return []
 
     def __get_order(self, torrent: TorrentInfo, rule_groups: List[str],
                     mediainfo: MediaInfo, parser: RuleParser,
-                    parsed_rule_cache: Dict[str, Union[list, str]]) -> Optional[TorrentInfo]:
+                    parsed_rule_cache: Dict[str, Union[list, str]],
+                    custom_words: Optional[List[str]] = None) -> Optional[TorrentInfo]:
         """
         获取种子匹配的规则优先级，值越大越优先，未匹配时返回None
         """
@@ -407,7 +492,7 @@ class FilterModule(_ModuleBase):
         for rule_group in rule_groups:
             # 解析规则组
             parsed_group = self.__parse_rule_group(rule_group, parser, parsed_rule_cache)
-            if self.__match_group(torrent, parsed_group, mediainfo):
+            if self.__match_group(torrent, parsed_group, mediainfo, custom_words=custom_words):
                 # 出现匹配时中断
                 matched = True
                 logger.debug(f"种子 {torrent.site_name} - {torrent.title} 优先级为 {100 - res_order + 1}")
@@ -434,34 +519,39 @@ class FilterModule(_ModuleBase):
         return parsed_rule_cache[rule_group]
 
     def __match_group(self, torrent: TorrentInfo, rule_group: Union[list, str],
-                      mediainfo: MediaInfo) -> Optional[bool]:
+                      mediainfo: MediaInfo,
+                      custom_words: Optional[List[str]] = None) -> Optional[bool]:
         """
         判断种子是否匹配规则组
         """
         if not isinstance(rule_group, list):
             # 不是列表，说明是规则名称
-            return self.__match_rule(torrent, rule_group, mediainfo)
+            return self.__match_rule(torrent, rule_group, mediainfo, custom_words=custom_words)
         elif isinstance(rule_group, list) and len(rule_group) == 1:
             # 只有一个规则项
-            return self.__match_group(torrent, rule_group[0], mediainfo)
+            return self.__match_group(torrent, rule_group[0], mediainfo, custom_words=custom_words)
         elif rule_group[0] == "not":
             # 非操作
-            return not self.__match_group(torrent, rule_group[1:], mediainfo)
+            return not self.__match_group(torrent, rule_group[1:], mediainfo, custom_words=custom_words)
         elif rule_group[1] == "and":
             # 与操作
-            return self.__match_group(torrent, rule_group[0], mediainfo) \
-                and self.__match_group(torrent, rule_group[2:], mediainfo)
+            return self.__match_group(torrent, rule_group[0], mediainfo, custom_words=custom_words) \
+                and self.__match_group(torrent, rule_group[2:], mediainfo, custom_words=custom_words)
         elif rule_group[1] == "or":
             # 或操作
-            return self.__match_group(torrent, rule_group[0], mediainfo) \
-                or self.__match_group(torrent, rule_group[2:], mediainfo)
+            return self.__match_group(torrent, rule_group[0], mediainfo, custom_words=custom_words) \
+                or self.__match_group(torrent, rule_group[2:], mediainfo, custom_words=custom_words)
 
     def __match_rule(self, torrent: TorrentInfo, rule_name: str,
-                     mediainfo: MediaInfo) -> bool:
+                     mediainfo: MediaInfo,
+                     custom_words: Optional[List[str]] = None) -> bool:
         """
         判断种子是否匹配规则项
         """
-        mismatch = next(self.__iter_rule_mismatches(torrent, rule_name, mediainfo), None)
+        mismatch = next(
+            self.__iter_rule_mismatches(torrent, rule_name, mediainfo, custom_words=custom_words),
+            None,
+        )
         if mismatch:
             logger.debug(f"种子 {torrent.site_name} - {torrent.title} 未通过 {rule_name}：{mismatch['code']}")
             return False
@@ -472,12 +562,15 @@ class FilterModule(_ModuleBase):
             torrent: TorrentInfo,
             rule_name: str,
             mediainfo: MediaInfo,
+            custom_words: Optional[List[str]] = None,
     ) -> List[dict]:
         """列出规则项未满足的全部具体条件。"""
 
         return [
             {"rule": rule_name, **detail}
-            for detail in self.__iter_rule_mismatches(torrent, rule_name, mediainfo)
+            for detail in self.__iter_rule_mismatches(
+                torrent, rule_name, mediainfo, custom_words=custom_words
+            )
         ]
 
     def __iter_rule_mismatches(
@@ -485,6 +578,7 @@ class FilterModule(_ModuleBase):
             torrent: TorrentInfo,
             rule_name: str,
             mediainfo: MediaInfo,
+            custom_words: Optional[List[str]] = None,
     ) -> Iterator[dict]:
         """按需生成规则未匹配项，正常过滤仍在首个失败条件处停止。"""
 
@@ -528,7 +622,7 @@ class FilterModule(_ModuleBase):
         for exclude in excludes:
             if _regex_search(exclude, content):
                 yield {"code": "exclude_matched", "expected": str(exclude)}
-        if size_range and not self.__match_size(torrent, size_range):
+        if size_range and not self.__match_size(torrent, size_range, custom_words=custom_words):
             yield {
                 "code": "size_mismatch",
                 "expected": f"{size_range} MB",
@@ -606,17 +700,31 @@ class FilterModule(_ModuleBase):
         return True
 
     @staticmethod
-    def __match_size(torrent: TorrentInfo, size_range: str) -> bool:
+    def __match_size(
+        torrent: TorrentInfo,
+        size_range: str,
+        custom_words: Optional[List[str]] = None,
+    ) -> bool:
         """
         判断种子是否匹配大小范围（MB），剧集拆分为每集大小
         """
         if not size_range:
             return True
-        # 集数
-        meta = MetaInfo(title=torrent.title, subtitle=torrent.description)
+        # 集数（透传自定义识别词以准确解析合集集数，防止每集体积计算虚高误杀）
+        meta = MetaInfo(
+            title=torrent.title,
+            subtitle=torrent.description,
+            custom_words=custom_words,
+        )
         episode_count = meta.total_episode or 1
         # 每集大小
-        torrent_size = torrent.size / episode_count
+        try:
+            raw_size = float(torrent.size or 0)
+            if not math.isfinite(raw_size) or raw_size < 0:
+                raw_size = 0.0
+        except (TypeError, ValueError, OverflowError):
+            raw_size = 0.0
+        torrent_size = raw_size / episode_count
         # 大小范围
         size_rule, size_min, size_max = _parse_size_range(size_range)
         if size_rule == "between":
@@ -624,11 +732,19 @@ class FilterModule(_ModuleBase):
             if size_min <= torrent_size <= size_max:
                 return True
         elif size_rule == "gte":
-            # 大于
+            # 大于等于
             if torrent_size >= size_min:
                 return True
+        elif size_rule == "gt":
+            # 严格大于
+            if torrent_size > size_min:
+                return True
         elif size_rule == "lte":
-            # 小于
+            # 小于等于
             if torrent_size <= size_max:
+                return True
+        elif size_rule == "lt":
+            # 严格小于
+            if torrent_size < size_max:
                 return True
         return False

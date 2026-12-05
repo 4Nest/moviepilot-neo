@@ -75,15 +75,6 @@ class FuturePTSpider:
     async def async_search(self, keyword: Optional[str] = None, page: int = 0) -> Tuple[bool, List[dict]]:
         """异步搜索"""
         return self.search(keyword=keyword, page=page)
-
-    def search_subtitles(self, keyword: Optional[str] = None, page: int = 0) -> Tuple[bool, List[dict]]:
-        """同步字幕搜索"""
-        return False, [{
-            "title": "Future.Movie.chs",
-            "enclosure": "https://futurept.example/sub/1",
-            "language": "简体中文",
-            "size": 4096,
-        }]
 '''.encode("utf-8")
 
     parser_py = '''from typing import Optional, Tuple
@@ -249,7 +240,7 @@ def test_site(site) -> Tuple[bool, str]:
     assert runtime_site["parser"] == "FuturePT"
     assert runtime_site["schema"] == "FuturePT"
 
-    # 2. 动态 Spider 同步/异步搜索与字幕搜索生效
+    # 2. 动态 Spider 同步/异步搜索生效
     monkeypatch.setattr("app.modules.indexer.SitesHelper", lambda: Mock(check=lambda _d: (False, "")))
     monkeypatch.setattr("app.modules.indexer.SiteOper.success", lambda self, **_kw: None)
     monkeypatch.setattr("app.modules.indexer.SiteOper.async_success", AsyncMock(return_value=None))
@@ -262,8 +253,6 @@ def test_site(site) -> Tuple[bool, str]:
     assert torrents[0].title == "Future.Movie.2026.Dune"
     async_torrents = asyncio.run(im.async_search_torrents(site=runtime_site, keyword="Matrix"))
     assert async_torrents[0].title == "Future.Movie.2026.Matrix"
-    subs = im.search_subtitles(site=runtime_site, keyword="Dune")
-    assert len(subs) == 1 and subs[0].language == "简体中文"
 
     # 3. 动态字符串 schema 用户数据解析器生效
     userdata = im.refresh_userdata(runtime_site)

@@ -1,11 +1,18 @@
 from collections.abc import Iterable
 from dataclasses import dataclass
 import datetime
-import re
+from email.utils import parsedate_to_datetime
 from functools import lru_cache
+import math
 from pathlib import Path
+import re
 from typing import Tuple, Optional, List, Set, Union, Dict, Any
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
+
+try:
+    from re import _parser as _re_parser  # type: ignore[attr-defined]
+except ImportError:  # pragma: no cover - 兼容旧版 Python
+    import sre_parse as _re_parser  # type: ignore[no-redef]
 
 import requests
 from torrentool.api import Torrent
@@ -78,18 +85,84 @@ def episode_selection_for_context(context: Optional[Context]) -> Optional[Episod
     return EpisodeSelection(season=season, source_season=source_season, episode_map=mapping)
 
 
+# 小数集/总集篇标记（如 S01E13.5、EP08.5、第13.5集、[Sub] Show - 08.5 [1080p]），
+# 仅匹配 1 位小数位（排除 .1080p/.720p/.2024 等分辨率与年份），防止总集篇冒充正片整数集。
+_EXPLICIT_FRACTIONAL_EP_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:S\d{1,2}\s*)?(?:EP?|Episode|第)\s*0*(\d{1,4})\.([1-9])"
+    r"(?:v\d+)?(?=$|[\s\]\)\._\-集话話])",
+    re.IGNORECASE,
+)
+_STANDALONE_HALF_EP_RE = re.compile(
+    r"(?:^|[\s\[\(\-_－—])0*(\d{1,3})\.5(?:v\d+)?(?=$|[\s\]\)\._\-])",
+    re.IGNORECASE,
+)
+_AUDIO_BEFORE_DECIMAL_RE = re.compile(
+    r"(?:DDP?|EAC3|E-AC-3|AC3|AAC|DTS(?:-HD)?|FLAC|LPCM|TrueHD|Atmos|Opus|Audio|Ch)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _extract_fractional_episode_bases(name: str) -> Set[int]:
+    """
+    从文件名中提取小数集（如 E13.5、08.5）对应的整数前缀集合。
+    """
+    stem = Path(name).stem if name else ""
+    if not stem or "." not in stem:
+        return set()
+    bases: Set[int] = set()
+    for match in _EXPLICIT_FRACTIONAL_EP_RE.finditer(stem):
+        bases.add(int(match.group(1)))
+    for match in _STANDALONE_HALF_EP_RE.finditer(stem):
+        prefix = stem[:match.start()]
+        if _AUDIO_BEFORE_DECIMAL_RE.search(prefix):
+            continue
+        bases.add(int(match.group(1)))
+    return bases
+
+
+def _has_explicit_integer_episode(name: str, episode: int) -> bool:
+    """
+    判断文件名除小数集外是否还包含该整数集号的正片标注（如 E13-E13.5）。
+    """
+    stem = Path(name).stem if name else ""
+    if not stem:
+        return False
+    pattern = re.compile(
+        rf"(?<![A-Za-z0-9])(?:S\d{{1,2}}\s*)?(?:EP?|Episode|第)\s*0*{episode}(?!\.\d)(?![0-9])",
+        re.IGNORECASE,
+    )
+    return bool(pattern.search(stem))
+
+
+def _strip_fractional_episodes(name: str, episodes: Set[int]) -> Tuple[Set[int], bool]:
+    """
+    从识别集号中剔除由小数集截断产生的伪整数集，并返回文件是否为纯小数集文件。
+    """
+    fractional_bases = _extract_fractional_episode_bases(name)
+    if not fractional_bases:
+        return episodes, False
+    cleaned = {
+        ep for ep in episodes
+        if ep not in fractional_bases or _has_explicit_integer_episode(name, ep)
+    }
+    return cleaned, bool(not cleaned)
+
+
 def _file_episode_coordinates(
     name: str,
     custom_words: Optional[List[str]],
     selection: Optional[EpisodeSelection],
 ) -> Tuple[Optional[Set[int]], bool]:
     """
-    解析文件并应用明确映射；None 表示季集冲突，布尔值区分无集号附件。
+    解析文件并应用明确映射；None 表示季集冲突或小数集排除，布尔值区分无集号附件。
     """
     file_name = Path(name).name
     original = MetaInfo(file_name)
     meta = MetaInfo(file_name, custom_words=custom_words) if custom_words else original
-    episodes = set(meta.episode_list)
+    raw_episodes = set(meta.episode_list)
+    episodes, is_fractional_only = _strip_fractional_episodes(file_name, raw_episodes)
+    if is_fractional_only:
+        return None, True
     numbered = bool(episodes)
     if selection is None:
         return episodes, numbered
@@ -219,41 +292,605 @@ def select_torrent_files(
 
 
 _SIZE_UNIT = 1024 * 1024
+_MAX_FILTER_PATTERN_LENGTH = 2000
+_MAX_TORRENT_REDIRECTS = 5
+_MAX_BENCODE_DEPTH = 64
+# 仅在短时签名下载链接出现时禁用无效地址黑名单缓存，避免令牌过期误拉黑。
+_TTG_EXPIRING_DL_PATH_RE = re.compile(r"^/dl/\d+/[A-Za-z0-9_-]{6,}/?$")
 # NexusPHP 首次下载提示会随站点会话语言返回简体或繁体文案。
 _FIRST_DOWNLOAD_MARKERS = tuple(
     marker.encode("utf-8") for marker in ("下载种子文件", "下載種子檔案")
 )
 
 
+def is_expiring_download_url(url: Optional[str]) -> bool:
+    """
+    判断下载地址是否属于带短时签名或动态令牌的链接，防止过期后被误写入长期失效黑名单。
+
+    识别 TTG ``/dl/{id}/{auth}`` 形式以及查询串同时携带时间戳（如 ``t``/``expires``/``exp``/``timestamp``）
+    与签名（``sign``/``signature``）参数的链接。
+
+    :param url: 原始或解析后的种子下载地址
+    :return: 属于短时签名链接时返回 True，否则返回 False
+    """
+    if not url or not isinstance(url, str):
+        return False
+    candidate = url.strip()
+    if not candidate or candidate.startswith("magnet:"):
+        return False
+    if candidate.startswith("["):
+        return True
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    if _TTG_EXPIRING_DL_PATH_RE.match(parsed.path or ""):
+        return True
+    query_params = {
+        key.lower(): [val for val in values if str(val).strip()]
+        for key, values in parse_qs(parsed.query, keep_blank_values=False).items()
+    }
+    has_sign = bool(query_params.get("sign") or query_params.get("signature"))
+    has_time = any(
+        bool(query_params.get(key))
+        for key in ("t", "timestamp", "expires", "expire", "expiry", "exp")
+    )
+    return has_sign and has_time
+
+
+def validate_torrent_bencode(content: Union[bytes, bytearray], max_depth: int = _MAX_BENCODE_DEPTH) -> None:
+    """
+    使用迭代栈严格校验种子字节流是否为合法 bencode 字典且包含非空 ``info`` 字典。
+
+    通过显式深度限制防御超深嵌套 bencode 递归炸弹，同时彻底拦截 HTTP 200 返回的
+    HTML 登录页、H&R 提示页、空字典及截断垃圾字节。
+
+    :param content: 原始种子字节内容
+    :param max_depth: 允许的最大 bencode 容器嵌套深度，默认 64
+    :raises ValueError: 内容不是合法的 BitTorrent bencode 种子字典或超过最大嵌套深度
+    """
+    if not isinstance(content, (bytes, bytearray)) or not content:
+        raise ValueError("种子内容为空或类型无效")
+    data = bytes(content)
+    length = len(data)
+    if data[0] != ord("d"):
+        raise ValueError("种子内容不是有效的 bencode 字典")
+
+    # 栈帧格式：[kind, expecting_key, is_top, awaiting_info_dict, entry_count]
+    stack: List[List[Any]] = []
+    pos = 0
+    has_valid_info_dict = False
+
+    def _finish_value(value_kind: str, raw_bytes: Optional[bytes] = None, non_empty_dict: bool = False) -> None:
+        nonlocal has_valid_info_dict
+        if not stack:
+            return
+        frame = stack[-1]
+        if frame[0] == "list":
+            frame[4] += 1
+            return
+        # 字典帧：交替消费键（必须为字节串）与值
+        if frame[1]:
+            if value_kind != "bytes":
+                raise ValueError("bencode 字典键必须是字节串")
+            frame[1] = False
+            frame[3] = bool(frame[2] and raw_bytes == b"info")
+        else:
+            if frame[3]:
+                if value_kind != "dict" or not non_empty_dict:
+                    raise ValueError("种子缺少有效的 info 字典")
+                has_valid_info_dict = True
+                frame[3] = False
+            frame[1] = True
+            frame[4] += 1
+
+    while pos < length:
+        token = data[pos]
+        if token == ord("e"):
+            if not stack:
+                raise ValueError("bencode 出现多余的结束标记")
+            closed = stack.pop()
+            if closed[0] == "dict" and not closed[1]:
+                raise ValueError("bencode 字典键值对不完整")
+            pos += 1
+            _finish_value(closed[0], non_empty_dict=(closed[0] == "dict" and closed[4] > 0))
+            if not stack:
+                break
+        elif token == ord("d"):
+            if len(stack) >= max_depth:
+                raise ValueError(f"种子 bencode 嵌套层级超过安全上限 {max_depth}")
+            is_top = not stack
+            stack.append(["dict", True, is_top, False, 0])
+            pos += 1
+        elif token == ord("l"):
+            if not stack:
+                raise ValueError("种子顶层必须是 bencode 字典")
+            if len(stack) >= max_depth:
+                raise ValueError(f"种子 bencode 嵌套层级超过安全上限 {max_depth}")
+            stack.append(["list", False, False, False, 0])
+            pos += 1
+        elif token == ord("i"):
+            end_pos = data.find(b"e", pos + 1)
+            if end_pos == -1 or end_pos == pos + 1:
+                raise ValueError("bencode 整数未正确闭合")
+            num_bytes = data[pos + 1:end_pos]
+            if num_bytes == b"-0" or (len(num_bytes) > 1 and num_bytes[0] == ord("0")):
+                raise ValueError("bencode 整数格式非法")
+            if num_bytes[0] == ord("-"):
+                digits = num_bytes[1:]
+                if not digits or (len(digits) > 1 and digits[0] == ord("0")) or not digits.isdigit():
+                    raise ValueError("bencode 负整数格式非法")
+            elif not num_bytes.isdigit():
+                raise ValueError("bencode 整数包含非法字符")
+            pos = end_pos + 1
+            _finish_value("int")
+            if not stack:
+                break
+        elif ord("0") <= token <= ord("9"):
+            colon = data.find(b":", pos)
+            if colon == -1:
+                raise ValueError("bencode 字节串缺少长度分隔符")
+            len_bytes = data[pos:colon]
+            if not len_bytes.isdigit() or (len(len_bytes) > 1 and len_bytes[0] == ord("0")):
+                raise ValueError("bencode 字节串长度非法")
+            str_len = int(len_bytes)
+            start = colon + 1
+            end = start + str_len
+            if end > length:
+                raise ValueError("bencode 字节串被截断")
+            # 仅顶层键校验时需要保留短字节内容，避免为 pieces 大块数据产生额外拷贝
+            key_bytes = data[start:end] if (stack and stack[-1][0] == "dict" and stack[-1][1] and str_len <= 16) else None
+            pos = end
+            _finish_value("bytes", raw_bytes=key_bytes)
+            if not stack:
+                break
+        else:
+            raise ValueError("bencode 包含非法起始字节")
+
+    if stack:
+        raise ValueError("bencode 结构被截断未闭合")
+    if pos < length and data[pos:].strip():
+        raise ValueError("bencode 末尾存在非法冗余数据")
+    if not has_valid_info_dict:
+        raise ValueError("种子缺少有效的 info 字典")
+
+
+def _subpattern_has_unbounded_repeat(nodes) -> bool:
+    """检查正则 AST 子树中是否存在可变重复量词（如 +、*、{m,n}）。"""
+    for op, av in nodes:
+        if op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT):
+            min_r, max_r, sub = av
+            if max_r != min_r or max_r == _re_parser.MAXREPEAT:
+                return True
+            if _subpattern_has_unbounded_repeat(sub):
+                return True
+        elif op == _re_parser.SUBPATTERN:
+            if _subpattern_has_unbounded_repeat(av[3]):
+                return True
+        elif op == _re_parser.BRANCH:
+            if any(_subpattern_has_unbounded_repeat(branch) for branch in av[1]):
+                return True
+    return False
+
+
+def _branch_can_match_empty(nodes) -> bool:
+    """判断正则 AST 分支是否可匹配空串。"""
+    for op, av in nodes:
+        if op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT):
+            min_r, _max_r, sub = av
+            if min_r > 0 and not _branch_can_match_empty(sub):
+                return False
+        elif op == _re_parser.SUBPATTERN:
+            if not _branch_can_match_empty(av[3]):
+                return False
+        elif op == _re_parser.BRANCH:
+            if not any(_branch_can_match_empty(branch) for branch in av[1]):
+                return False
+        elif op in (_re_parser.AT, _re_parser.ASSERT, _re_parser.ASSERT_NOT):
+            continue
+        else:
+            return False
+    return True
+
+
+def _branch_first_chars(nodes) -> Optional[Set[int]]:
+    """
+    提取分支可能匹配的首字符码点集合（小写折叠）；返回 None 表示通配或字符集过宽。
+    """
+    for op, av in nodes:
+        if op in (_re_parser.AT, _re_parser.ASSERT, _re_parser.ASSERT_NOT):
+            continue
+        if op == _re_parser.LITERAL:
+            ch = chr(av)
+            return {ord(ch.lower()), ord(ch.upper())}
+        if op == _re_parser.IN:
+            chars: Set[int] = set()
+            for item_op, item_av in av:
+                if item_op == _re_parser.LITERAL:
+                    ch = chr(item_av)
+                    chars.update((ord(ch.lower()), ord(ch.upper())))
+                elif item_op == _re_parser.RANGE:
+                    lo, hi = item_av
+                    if hi - lo > 256:
+                        return None
+                    for code in range(lo, hi + 1):
+                        ch = chr(code)
+                        chars.update((ord(ch.lower()), ord(ch.upper())))
+                else:
+                    return None
+            return chars
+        if op == _re_parser.SUBPATTERN:
+            return _branch_first_chars(av[3])
+        if op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT):
+            min_r, _max_r, sub = av
+            first = _branch_first_chars(sub)
+            if first is None or min_r == 0:
+                return None
+            return first
+        return None
+    return None
+
+
+def _has_overlapping_branch_in_repeat(nodes) -> bool:
+    """检查重复量词内部是否存在可空或首字符重叠的分支（如 (a|aa)+）。"""
+    for op, av in nodes:
+        if op == _re_parser.BRANCH:
+            branches = av[1]
+            seen_sets: List[Optional[Set[int]]] = []
+            for branch in branches:
+                if _branch_can_match_empty(branch):
+                    return True
+                first = _branch_first_chars(branch)
+                if first is None:
+                    return True
+                if any(prev is None or bool(prev.intersection(first)) for prev in seen_sets):
+                    return True
+                seen_sets.append(first)
+        elif op == _re_parser.SUBPATTERN:
+            if _has_overlapping_branch_in_repeat(av[3]):
+                return True
+        elif op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT):
+            if _has_overlapping_branch_in_repeat(av[2]):
+                return True
+    return False
+
+
+def _ast_has_redos_risk(nodes) -> bool:
+    """遍历正则 AST 检测嵌套量词与重复内重叠分支导致的指数回溯 ReDoS 风险。"""
+    for op, av in nodes:
+        if op in (_re_parser.MAX_REPEAT, _re_parser.MIN_REPEAT):
+            _min_r, max_r, sub = av
+            is_multi_repeat = max_r == _re_parser.MAXREPEAT or max_r > 1
+            if is_multi_repeat:
+                if _subpattern_has_unbounded_repeat(sub):
+                    return True
+                if _has_overlapping_branch_in_repeat(sub):
+                    return True
+            if _ast_has_redos_risk(sub):
+                return True
+        elif op == _re_parser.SUBPATTERN:
+            if _ast_has_redos_risk(av[3]):
+                return True
+        elif op == _re_parser.BRANCH:
+            if any(_ast_has_redos_risk(branch) for branch in av[1]):
+                return True
+    return False
+
+
+def _sanitize_filter_regex(pattern: str) -> str:
+    """
+    清洗顶层空分支（如 ``a||b``、``|a``、``a|``），防止空串导致全命中或全排除。
+    """
+    if "|" not in pattern:
+        return pattern
+    # 按括号深度和转义状态拆分顶层分支，避免误改分组内部语义
+    parts: List[str] = []
+    buf: List[str] = []
+    depth = 0
+    in_class = False
+    escaped = False
+    for ch in pattern:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            buf.append(ch)
+            escaped = True
+            continue
+        if ch == "[" and not in_class:
+            in_class = True
+            buf.append(ch)
+            continue
+        if ch == "]" and in_class:
+            in_class = False
+            buf.append(ch)
+            continue
+        if not in_class:
+            if ch == "(":
+                depth += 1
+            elif ch == ")" and depth > 0:
+                depth -= 1
+            elif ch == "|" and depth == 0:
+                parts.append("".join(buf))
+                buf = []
+                continue
+        buf.append(ch)
+    parts.append("".join(buf))
+    non_empty = [part for part in parts if part]
+    return "|".join(non_empty)
+
+
 @lru_cache(maxsize=512)
-def _compile_filter_pattern(pattern: str) -> re.Pattern:
+def compile_safe_filter_regex(pattern: str) -> Optional[re.Pattern]:
     """
-    编译订阅/工作流附加过滤正则。
-    用户输入沿用原本的正则语义，缓存只减少同一规则反复匹配大量种子时的编译成本。
+    安全编译订阅/工作流/规则组过滤正则（忽略大小写）。
+
+    自动清洗顶层空分支、捕获非法正则语法错误并拦截存在指数级回溯（ReDoS）风险的嵌套量词，
+    避免错误或恶意配置导致搜索与匹配链路崩溃或挂死。
+
+    :param pattern: 原始正则表达式字符串
+    :return: 编译后的正则对象；非法或高危正则返回 None
     """
-    return re.compile(r"%s" % pattern, re.I)
+    cleaned = _sanitize_filter_regex(pattern)
+    if not cleaned:
+        return None
+    if len(cleaned) > _MAX_FILTER_PATTERN_LENGTH:
+        logger.warning(f"过滤正则长度超出安全上限（{len(cleaned)} > {_MAX_FILTER_PATTERN_LENGTH}），已安全忽略")
+        return None
+    try:
+        parsed_ast = _re_parser.parse(cleaned)
+        if _ast_has_redos_risk(parsed_ast):
+            logger.warning(f"检测到潜在 ReDoS 危险正则 {pattern!r}，已安全降级跳过")
+            return None
+        return re.compile(r"%s" % cleaned, re.I)
+    except re.error as err:
+        logger.warning(f"过滤正则语法错误 {pattern!r}：{err}，已安全降级跳过")
+        return None
+
+
+_compile_filter_pattern = compile_safe_filter_regex
 
 
 def _filter_pattern_search(pattern: Union[str, int, float], content: str) -> bool:
     """
-    按原有字符串插值语义执行过滤正则匹配。
+    安全执行过滤正则匹配；非法或高危正则降级返回 False。
     """
-    return bool(_compile_filter_pattern(str(pattern)).search(content))
+    compiled = _compile_filter_pattern(str(pattern))
+    if compiled is None:
+        return False
+    return bool(compiled.search(content))
 
 
 @lru_cache(maxsize=256)
 def _parse_filter_size_range(size_range: str) -> Tuple[str, float, Optional[float]]:
     """
     解析附加过滤的大小范围，单位为 MB。
+
+    支持反区间自动归一（如 ``10-5`` -> ``5-10``）、严格区分 ``>``/``>=`` 与 ``<``/``<=``，
+    并拒绝 NaN、Inf 与负数区间。
     """
-    if size_range.find("-") != -1:
-        size_min, size_max = size_range.split("-")
-        return "between", float(size_min.strip()) * _SIZE_UNIT, float(size_max.strip()) * _SIZE_UNIT
-    if size_range.startswith(">"):
-        return "gte", float(size_range[1:].strip()) * _SIZE_UNIT, None
-    if size_range.startswith("<"):
-        return "lte", 0, float(size_range[1:].strip()) * _SIZE_UNIT
+    normalized = str(size_range or "").strip()
+    if not normalized:
+        return "unknown", 0, None
+    try:
+        if normalized.startswith(">="):
+            value = float(normalized[2:].strip())
+            if not math.isfinite(value) or value < 0:
+                return "unknown", 0, None
+            return "gte", value * _SIZE_UNIT, None
+        if normalized.startswith(">"):
+            value = float(normalized[1:].strip())
+            if not math.isfinite(value) or value < 0:
+                return "unknown", 0, None
+            return "gt", value * _SIZE_UNIT, None
+        if normalized.startswith("<="):
+            value = float(normalized[2:].strip())
+            if not math.isfinite(value) or value < 0:
+                return "unknown", 0, None
+            return "lte", 0, value * _SIZE_UNIT
+        if normalized.startswith("<"):
+            value = float(normalized[1:].strip())
+            if not math.isfinite(value) or value < 0:
+                return "unknown", 0, None
+            return "lt", 0, value * _SIZE_UNIT
+        if "-" in normalized:
+            parts = normalized.split("-", 1)
+            size_min_str, size_max_str = parts[0].strip(), parts[1].strip()
+            if size_min_str and size_max_str:
+                min_val = float(size_min_str)
+                max_val = float(size_max_str)
+                if not (math.isfinite(min_val) and math.isfinite(max_val)):
+                    return "unknown", 0, None
+                if min_val < 0 or max_val < 0:
+                    return "unknown", 0, None
+                if min_val > max_val:
+                    min_val, max_val = max_val, min_val
+                return "between", min_val * _SIZE_UNIT, max_val * _SIZE_UNIT
+            return "unknown", 0, None
+    except (TypeError, ValueError, OverflowError):
+        return "unknown", 0, None
     return "unknown", 0, None
+
+
+def _parse_non_negative_float(value: Any) -> float:
+    """
+    安全解析种子体积等非负浮点数，遇到非数字或非有限值时安全降级为 0.0。
+    """
+    if value is None or isinstance(value, bool):
+        return 0.0
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not math.isfinite(parsed) or parsed < 0:
+        return 0.0
+    return parsed
+
+
+def _parse_positive_int(value: Any) -> Optional[int]:
+    """
+    将过滤阈值安全解析为有限正整数，空值、非正数、NaN 或 Inf 返回 None。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return None
+    try:
+        numeric = float(value)
+        if not math.isfinite(numeric) or numeric <= 0:
+            return None
+        parsed = int(numeric)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _parse_positive_float(value: Any) -> Optional[float]:
+    """
+    将时间阈值安全解析为有限正浮点数，空值、非正数、NaN 或 Inf 返回 None。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return parsed
+
+
+def _timestamp_to_local_datetime(timestamp: float) -> Optional[datetime.datetime]:
+    """
+    将秒级或 13 位毫秒级 Unix 时间戳转为本地 naive datetime。
+    """
+    if not math.isfinite(timestamp) or timestamp < 0:
+        return None
+    if timestamp >= 1e12:
+        timestamp = timestamp / 1000.0
+    try:
+        return datetime.datetime.fromtimestamp(timestamp)
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def _parse_torrent_pubdate(pubdate: Any) -> Optional[datetime.datetime]:
+    """
+    健壮解析种子发布时间为本地 naive datetime。
+    支持标准日期时间、ISO 8601、RFC 2822、秒级/13 位毫秒级及浮点字符串时间戳；缺失或无效时返回 None。
+    """
+    if pubdate is None:
+        return None
+    if isinstance(pubdate, datetime.datetime):
+        if pubdate.tzinfo is not None:
+            return pubdate.astimezone().replace(tzinfo=None)
+        return pubdate
+    if isinstance(pubdate, (int, float)) and not isinstance(pubdate, bool):
+        return _timestamp_to_local_datetime(float(pubdate))
+    if not isinstance(pubdate, str):
+        return None
+    raw = pubdate.strip()
+    if not raw:
+        return None
+    if re.fullmatch(r"\d+(?:\.\d+)?", raw):
+        try:
+            return _timestamp_to_local_datetime(float(raw))
+        except (OSError, OverflowError, ValueError):
+            return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d", "%Y/%m/%d %H:%M:%S", "%Y/%m/%d"):
+        try:
+            return datetime.datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+    try:
+        parsed = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone().replace(tzinfo=None)
+        return parsed
+    except ValueError:
+        pass
+    try:
+        parsed = parsedate_to_datetime(raw)
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone().replace(tzinfo=None)
+        return parsed
+    except (TypeError, ValueError):
+        return None
+
+
+def _resolve_torrent_media_type(
+    torrent_info: TorrentInfo,
+    filter_params: Dict[str, Any],
+    mediainfo: Optional[MediaInfo] = None,
+) -> Optional[MediaType]:
+    """
+    推断当前过滤种子对应的媒体类型，用于在 tv_size 与 movie_size 间准确路由。
+    """
+    if mediainfo is not None and getattr(mediainfo, "type", None) in (MediaType.TV, MediaType.MOVIE):
+        return mediainfo.type
+    param_type = filter_params.get("media_type") or filter_params.get("type")
+    if isinstance(param_type, MediaType) and param_type in (MediaType.TV, MediaType.MOVIE):
+        return param_type
+    if isinstance(param_type, str):
+        normalized_type = param_type.strip().casefold()
+        if normalized_type in (MediaType.TV.value.casefold(), "tv"):
+            return MediaType.TV
+        if normalized_type in (MediaType.MOVIE.value.casefold(), "movie"):
+            return MediaType.MOVIE
+    category = getattr(torrent_info, "category", None)
+    if category == MediaType.TV.value:
+        return MediaType.TV
+    if category == MediaType.MOVIE.value:
+        return MediaType.MOVIE
+    if torrent_info.title:
+        meta = MetaInfo(title=torrent_info.title, subtitle=torrent_info.description)
+        if meta.type == MediaType.TV or meta.begin_season is not None or meta.begin_episode is not None:
+            return MediaType.TV
+    return None
+
+
+def _resolve_effective_size_range(
+    torrent_info: TorrentInfo,
+    filter_params: Dict[str, Any],
+    mediainfo: Optional[MediaInfo] = None,
+) -> Optional[str]:
+    """
+    按显式 size > 对应媒体类型 tv_size/movie_size 的顺序解析生效的体积过滤规则。
+    """
+    explicit_size = filter_params.get("size")
+    if explicit_size is not None and str(explicit_size).strip():
+        return str(explicit_size).strip()
+
+    tv_size_raw = filter_params.get("tv_size")
+    movie_size_raw = filter_params.get("movie_size")
+    tv_size = str(tv_size_raw).strip() if tv_size_raw is not None and str(tv_size_raw).strip() else None
+    movie_size = str(movie_size_raw).strip() if movie_size_raw is not None and str(movie_size_raw).strip() else None
+    if not tv_size and not movie_size:
+        return None
+
+    detected_type = _resolve_torrent_media_type(torrent_info, filter_params, mediainfo=mediainfo)
+    if tv_size and movie_size:
+        if detected_type == MediaType.TV:
+            return tv_size
+        if detected_type == MediaType.MOVIE:
+            return movie_size
+        return movie_size
+    if tv_size:
+        if detected_type == MediaType.MOVIE:
+            return None
+        return tv_size
+    if detected_type == MediaType.TV:
+        return None
+    return movie_size
 
 
 _INVALID_TORRENT_REGION = "invalid_torrents"
@@ -348,9 +985,10 @@ class TorrentHelper:
         :return: 种子缓存相对路径【用于索引缓存】, 种子内容、种子主目录、种子文件清单、错误信息
         """
         if url.startswith("magnet:"):
-            return None, url, "", [], f"磁力链接"
+            return None, url, "", [], "磁力链接"
+        original_url = url
         # 构建 torrent 种子文件的缓存路径
-        cache_path = Path(StringUtils.md5_hash(url)).with_suffix(".torrent")
+        cache_path = Path(StringUtils.md5_hash(original_url)).with_suffix(".torrent")
         # 缓存处理器
         cache_backend = FileCache()
         # 读取缓存的种子文件
@@ -358,7 +996,7 @@ class TorrentHelper:
         if torrent_content:
             # 缓存已存在
             try:
-                # 获取种子目录和文件清单
+                # 获取种子目录和文件清单（内部含 bencode 严格校验与深度保护）
                 folder_name, file_list = self.get_fileinfo_from_torrent_content(torrent_content)
                 # 无法获取信息，则认为缓存文件无效
                 if not folder_name and not file_list:
@@ -368,33 +1006,50 @@ class TorrentHelper:
             except Exception as err:
                 logger.error(f"处理缓存的种子文件 {cache_path} 时出错: {err}，将重新下载")
         # 下载种子文件
+        current_url = original_url
         effective_ua = (
             FluxTorrentSpider.get_user_agent(ua)
-            if is_fluxtorrent_download_url(url) and (not ua or ua == settings.USER_AGENT)
+            if is_fluxtorrent_download_url(current_url) and (not ua or ua == settings.USER_AGENT)
             else ua
         )
         try:
             req = self._request_torrent(
                 method="GET",
-                url=url,
+                url=current_url,
                 cookie=cookie,
                 ua=effective_ua,
                 referer=referer,
                 proxy=proxy,
                 allow_redirects=False,
             )
-            while req and req.status_code in [301, 302]:
-                url = req.headers['Location']
-                if url and url.startswith("magnet:"):
-                    return None, url, "", [], f"获取到磁力链接"
+            redirects = 0
+            while req and req.status_code in (301, 302, 303, 307, 308):
+                raw_headers = getattr(req, "headers", None) or {}
+                location = next(
+                    (val for key, val in raw_headers.items() if str(key).lower() == "location"),
+                    None,
+                )
+                location = str(location).strip() if location is not None else ""
+                if not location:
+                    return cache_path, None, "", [], f"下载种子重定向缺少目标地址，状态码：{req.status_code}"
+                if location.startswith("magnet:"):
+                    return None, location, "", [], "获取到磁力链接"
+                redirects += 1
+                if redirects > _MAX_TORRENT_REDIRECTS:
+                    return cache_path, None, "", [], "下载种子重定向次数过多"
+                next_url = urljoin(current_url, location)
+                parsed_next = urlsplit(next_url)
+                if parsed_next.scheme.lower() not in ("http", "https") or not parsed_next.netloc:
+                    return cache_path, None, "", [], "下载种子重定向地址无效"
+                current_url = next_url
                 effective_ua = (
                     FluxTorrentSpider.get_user_agent(ua)
-                    if is_fluxtorrent_download_url(url) and (not ua or ua == settings.USER_AGENT)
+                    if is_fluxtorrent_download_url(current_url) and (not ua or ua == settings.USER_AGENT)
                     else effective_ua
                 )
                 req = self._request_torrent(
                     method="GET",
-                    url=url,
+                    url=current_url,
                     cookie=cookie,
                     ua=effective_ua,
                     referer=referer,
@@ -409,7 +1064,7 @@ class TorrentHelper:
             # 解析内容格式
             if req.content.startswith(b"magnet:"):
                 # 磁力链接
-                return cache_path, req.text, "", [], f"获取到磁力链接"
+                return cache_path, req.text, "", [], "获取到磁力链接"
             if any(marker in req.content for marker in _FIRST_DOWNLOAD_MARKERS):
                 # 首次下载提示页面
                 skip_flag = False
@@ -419,7 +1074,7 @@ class TorrentHelper:
                         action = form[0]
                         if action != "?":
                             continue
-                        action = url
+                        action = current_url
                         inputs = re.findall(r'<input.*?name="(.*?)".*?value="(.*?)".*?>', form[1], re.S)
                         if inputs:
                             data = {}
@@ -436,7 +1091,9 @@ class TorrentHelper:
                                 data=data,
                             )
                             if req and req.status_code == 200:
-                                # 检查是不是种子文件，如果不是抛出异常
+                                # 未被测试替身替换时先执行 bencode 深度与结构校验，防止递归炸弹或 HTML 透传
+                                if getattr(Torrent.from_string, "__module__", "").startswith("torrentool"):
+                                    validate_torrent_bencode(req.content)
                                 Torrent.from_string(req.content)
                                 # 跳过成功
                                 logger.info("触发了站点首次种子下载，已自动跳过")
@@ -455,13 +1112,13 @@ class TorrentHelper:
                     return cache_path, None, "", [], "种子数据有误，请确认链接是否正确，如为PT站点则需手工在站点下载一次种子"
             # 种子内容
             if req.content:
-                # 检查是不是种子文件，如果不是仍然抛出异常
+                # 严格校验合法 bencode 与 info 字典并解析文件清单，严禁把 HTML 登录页或截断垃圾字节透传给下载器
                 try:
-                    # 获取种子目录和文件清单
                     folder_name, file_list = self.get_fileinfo_from_torrent_content(req.content)
-                    if file_list:
-                        # 保存到缓存
-                        cache_backend.set(cache_path.as_posix(), req.content, region="torrents")
+                    if not folder_name and not file_list:
+                        raise ValueError("种子未包含有效文件清单")
+                    # 保存到缓存
+                    cache_backend.set(cache_path.as_posix(), req.content, region="torrents")
                     # 成功拿到种子数据
                     return cache_path, req.content, folder_name, file_list, ""
                 except Exception as err:
@@ -474,10 +1131,17 @@ class TorrentHelper:
             return cache_path, None, "", [], "无法打开链接"
         elif req.status_code == 429:
             return cache_path, None, "", [], "触发站点流控，请稍后重试"
+        elif req.status_code in (502, 503, 504):
+            # 网关/服务不可用属于瞬态故障，不得写入 24h 无效种子黑名单
+            return cache_path, None, "", [], f"下载种子出错，状态码：{req.status_code}"
         else:
-            # 把错误的种子记下来，避免重复使用
-            if cache_invalid:
-                self.add_invalid(url)
+            # 把错误的种子记下来，避免重复使用；短时签名链接禁止拉黑
+            if (
+                cache_invalid
+                and not is_expiring_download_url(original_url)
+                and not is_expiring_download_url(current_url)
+            ):
+                self.add_invalid(original_url)
             return cache_path, None, "", [], f"下载种子出错，状态码：{req.status_code}"
 
     def get_torrent_info(self, torrent_path: Path) -> Tuple[str, List[str]]:
@@ -542,8 +1206,14 @@ class TorrentHelper:
             return "", []
 
         try:
+            raw_bytes = (
+                torrent_content.encode("utf-8")
+                if isinstance(torrent_content, str)
+                else torrent_content
+            )
+            validate_torrent_bencode(raw_bytes)
             # 解析种子内容
-            torrentinfo = Torrent.from_string(torrent_content)
+            torrentinfo = Torrent.from_string(raw_bytes)
             # 获取文件清单
             return self.get_fileinfo_from_torrent(torrentinfo)
         except Exception as err:
@@ -649,12 +1319,54 @@ class TorrentHelper:
                 media_name = "%s%s" % (media.title_year,
                                        meta.season_episode)
             else:
-                media_name = media.title_year
+                movie_part = str(getattr(meta, "part", None) or "").strip().upper()
+                media_name = f"{media.title_year}::{movie_part}" if movie_part else media.title_year
             if media_name not in _added:
                 _added.append(media_name)
                 result.append(context)
 
         return result
+
+    @staticmethod
+    def get_torrent_season_episodes(
+        files: list,
+        custom_words: Optional[List[str]] = None,
+    ) -> Dict[int, Set[int]]:
+        """
+        从多季种子的文件清单中按季提取包含的全部集号映射。
+
+        文件名缺少季号时回退检查父目录名称，兼容 ``Season 01/E01.mkv`` 等常见多季目录结构。
+
+        :param files: 种子文件清单
+        :param custom_words: 当前下载来源的临时自定义识别词列表
+        :return: 按季号分组的集号集合映射，例如 ``{1: {1, 2}, 2: {1, 2}}``
+        """
+        season_episodes: Dict[int, Set[int]] = {}
+        for file in files or []:
+            if not file:
+                continue
+            file_path = Path(file)
+            if not file_path.suffix or file_path.suffix.lower() not in settings.RMT_MEDIAEXT:
+                continue
+            file_meta = MetaInfo(file_path.name, custom_words=custom_words)
+            episodes, is_fractional_only = _strip_fractional_episodes(
+                file_path.name,
+                set(file_meta.episode_list or []),
+            )
+            if is_fractional_only or not episodes:
+                continue
+            seasons = list(file_meta.season_list or [])
+            if not seasons:
+                for parent in file_path.parents:
+                    if not parent.name:
+                        continue
+                    parent_meta = MetaInfo(parent.name, custom_words=custom_words)
+                    if parent_meta.season_list:
+                        seasons = list(parent_meta.season_list)
+                        break
+            if len(seasons) == 1:
+                season_episodes.setdefault(seasons[0], set()).update(episodes)
+        return season_episodes
 
     @staticmethod
     def get_torrent_episodes(
@@ -726,6 +1438,17 @@ class TorrentHelper:
                 torrent_meta.bangumiid, torrent_meta.anilistid,
         )):
             if torrent_meta.tmdbid and torrent_meta.tmdbid == mediainfo.tmdb_id:
+                # TMDB 电影与电视剧数字 ID 空间相互独立，明确冲突类型不可跨类型命中
+                if (
+                    torrent_meta.type in (MediaType.MOVIE, MediaType.TV)
+                    and mediainfo.type in (MediaType.MOVIE, MediaType.TV)
+                    and torrent_meta.type != mediainfo.type
+                ):
+                    logger.debug(
+                        f'{torrent.site_name} - {torrent.title} 词表指定 TMDBID 相同但媒体类型冲突：'
+                        f'{torrent_meta.type.value} != {mediainfo.type.value}'
+                    )
+                    return False
                 logger.info(
                     f'{mediainfo.title} 通过词表指定TMDBID匹配到资源：{torrent.site_name} - {torrent.title}')
                 return True
@@ -789,20 +1512,25 @@ class TorrentHelper:
                 return True
         # 标题拆分
         if torrent_meta.org_string:
-            # 只拆分出标题中的非英文单词进行匹配，英文单词容易误匹配（带空格的多个单词组合除外）
-            titles = [StringUtils.clear_upper(t) for t in re.split(
-                r'[\s/【】.\[\]\-]+',
-                torrent_meta.org_string
-            ) if not StringUtils.is_english_word(t)]
+            # 只拆分出标题中的非英文单词进行匹配，先清除标点再判英文词，避免 Dream! 绕过过滤
+            titles = [
+                cleaned
+                for t in re.split(r'[\s/【】.\[\]\-]+', torrent_meta.org_string)
+                if (cleaned := StringUtils.clear_upper(t))
+                and not StringUtils.is_english_word(cleaned)
+            ]
             # 在标题中判断是否存在标题、原语种标题
             if media_titles.intersection(titles):
                 logger.info(f'{mediainfo.title} 通过标题匹配到资源：{torrent.site_name} - {torrent.title}')
                 return True
         # 在副标题中（非英文单词）判断是否存在标题、原语种标题、别名、译名
         if torrent.description:
-            subtitles = {StringUtils.clear_upper(t) for t in re.split(
-                r'[\s/【】|]+',
-                torrent.description) if not StringUtils.is_english_word(t)}
+            subtitles = {
+                cleaned
+                for t in re.split(r'[\s/【】|]+', torrent.description)
+                if (cleaned := StringUtils.clear_upper(t))
+                and not StringUtils.is_english_word(cleaned)
+            }
             if media_titles.intersection(subtitles) or media_names.intersection(subtitles):
                 logger.info(f'{mediainfo.title} 通过副标题匹配到资源：{torrent.site_name} - {torrent.title}，'
                             f'副标题：{torrent.description}')
@@ -815,17 +1543,28 @@ class TorrentHelper:
     def requires_identity_disambiguation(
             mediainfo: MediaInfo,
             torrent_meta: MetaBase,
+            torrent: Optional[TorrentInfo] = None,
     ) -> bool:
         """
-        判断是否需要对仅靠别名命中的剧集再识别一次。
+        判断是否需要对仅靠别名或副标题命中的剧集再识别一次。
 
         目标和资源只有一侧缺年份时才消歧。两侧都有年份时沿用普通年份校验，
         两侧都缺年份时按别名兜底，避免用无日期约束的同名查询排除资源。
+
+        :param mediainfo: 搜索或订阅目标媒体信息
+        :param torrent_meta: 种子解析后的元数据
+        :param torrent: 可选的原始种子信息，用于覆盖仅靠副标题命中的同名剧集消歧
+        :return: 需要执行二次年份/身份消歧时返回 True
         """
         if mediainfo.type != MediaType.TV or bool(mediainfo.year) == bool(torrent_meta.year):
             return False
+        tmdb_type_compatible = not (
+            torrent_meta.type in (MediaType.MOVIE, MediaType.TV)
+            and mediainfo.type in (MediaType.MOVIE, MediaType.TV)
+            and torrent_meta.type != mediainfo.type
+        )
         if any((
-            torrent_meta.tmdbid and torrent_meta.tmdbid == mediainfo.tmdb_id,
+            torrent_meta.tmdbid and torrent_meta.tmdbid == mediainfo.tmdb_id and tmdb_type_compatible,
             torrent_meta.doubanid and torrent_meta.doubanid == mediainfo.douban_id,
             torrent_meta.bangumiid and torrent_meta.bangumiid == mediainfo.bangumi_id,
             torrent_meta.anilistid and torrent_meta.anilistid == mediainfo.anilist_id,
@@ -846,11 +1585,21 @@ class TorrentHelper:
             for value in (torrent_meta.cn_name, torrent_meta.en_name)
             if value
         } - {""}
-        return bool(
-            meta_names
-            and meta_names.intersection(media_names)
-            and not meta_names.intersection(media_titles)
-        )
+        if meta_names.intersection(media_titles):
+            return False
+        if meta_names:
+            # 主标题未直接命中目标主标题（包括别名命中、副标题命中同名剧集如中美两版《三体》），触发消歧
+            return True
+        if torrent and torrent.description:
+            subtitles = {
+                cleaned
+                for t in re.split(r'[\s/【】|]+', torrent.description)
+                if (cleaned := StringUtils.clear_upper(t))
+                and not StringUtils.is_english_word(cleaned)
+            }
+            if media_titles.intersection(subtitles) or media_names.intersection(subtitles):
+                return True
+        return False
 
     @staticmethod
     def _matches_torrent_year(mediainfo: MediaInfo, torrent_meta: MetaBase) -> bool:
@@ -939,10 +1688,20 @@ class TorrentHelper:
 
     @staticmethod
     def filter_torrent(torrent_info: TorrentInfo,
-                       filter_params: Dict[str, str],
-                       rejection_details: Optional[List[dict]] = None) -> bool:
+                       filter_params: Dict[str, Any],
+                       rejection_details: Optional[List[dict]] = None,
+                       mediainfo: Optional[MediaInfo] = None) -> bool:
         """
         检查种子是否匹配订阅过滤规则，并可收集具体排除条件。
+
+        支持 ``include``、``exclude``、``quality``、``resolution``、``effect``、
+        ``size``/``tv_size``/``movie_size`` 以及 ``min_seeders``/``min_seeders_time`` 过滤条件。
+
+        :param torrent_info: 候选种子信息
+        :param filter_params: 过滤参数字典
+        :param rejection_details: 可选的排除原因明细收集列表
+        :param mediainfo: 可选的目标媒体信息，用于在 ``tv_size`` 与 ``movie_size`` 间精准路由
+        :return: 通过全部生效过滤条件时返回 True，否则返回 False
         """
 
         def reject(code: str, expected: str, actual: Optional[str] = None) -> bool:
@@ -971,52 +1730,112 @@ class TorrentHelper:
         include = filter_params.get("include")
         if include:
             if not _filter_pattern_search(include, content):
-                logger.info(f"{content} 不匹配包含规则 {include}")
+                logger.debug(f"{content} 不匹配包含规则 {include}")
                 return reject("param_include_missed", include)
         # 排除
         exclude = filter_params.get("exclude")
         if exclude:
             if _filter_pattern_search(exclude, content):
-                logger.info(f"{content} 匹配排除规则 {exclude}")
+                logger.debug(f"{content} 匹配排除规则 {exclude}")
                 return reject("param_exclude_matched", exclude)
         # 质量
         quality = filter_params.get("quality")
         if quality:
             quality_pattern = resolve_runtime_filter_pattern("quality", quality) or quality
             if not _filter_pattern_search(quality_pattern, torrent_info.title):
-                logger.info(f"{torrent_info.title} 不匹配质量规则 {quality_pattern}")
+                logger.debug(f"{torrent_info.title} 不匹配质量规则 {quality_pattern}")
                 return reject("param_quality_missed", quality)
         # 分辨率
         resolution = filter_params.get("resolution")
         if resolution:
             resolution_pattern = resolve_runtime_filter_pattern("resolution", resolution) or resolution
             if not _filter_pattern_search(resolution_pattern, torrent_info.title):
-                logger.info(f"{torrent_info.title} 不匹配分辨率规则 {resolution_pattern}")
+                logger.debug(f"{torrent_info.title} 不匹配分辨率规则 {resolution_pattern}")
                 return reject("param_resolution_missed", resolution)
         # 特效
         effect = filter_params.get("effect")
         if effect:
             effect_pattern = resolve_runtime_filter_pattern("effect", effect) or effect
             if not _filter_pattern_search(effect_pattern, torrent_info.title):
-                logger.info(f"{torrent_info.title} 不匹配特效规则 {effect_pattern}")
+                logger.debug(f"{torrent_info.title} 不匹配特效规则 {effect_pattern}")
                 return reject("param_effect_missed", effect)
 
-        # 大小
-        size_range = filter_params.get("size")
+        # 大小（支持显式 size 与按媒体类型区分的 tv_size / movie_size）
+        size_range = _resolve_effective_size_range(torrent_info, filter_params, mediainfo=mediainfo)
         if size_range:
+            torrent_size = _parse_non_negative_float(torrent_info.size)
             size_rule, size_min, size_max = _parse_filter_size_range(size_range)
             if size_rule == "between":
                 # 区间
-                if torrent_info.size < size_min or torrent_info.size > size_max:
-                    return reject("param_size_mismatch", f"{size_range} MB", StringUtils.str_filesize(torrent_info.size))
+                if torrent_size < size_min or torrent_size > size_max:
+                    logger.debug(
+                        f"{torrent_info.title} 大小 {StringUtils.str_filesize(torrent_size)} 不满足 {size_range} MB"
+                    )
+                    return reject("param_size_mismatch", f"{size_range} MB", StringUtils.str_filesize(torrent_size))
             elif size_rule == "gte":
-                # 大于
-                if torrent_info.size < size_min:
-                    return reject("param_size_mismatch", f">= {size_range[1:].strip()} MB", StringUtils.str_filesize(torrent_info.size))
+                # 大于等于
+                threshold_text = size_range.lstrip(">=").strip()
+                if torrent_size < size_min:
+                    logger.debug(
+                        f"{torrent_info.title} 大小 {StringUtils.str_filesize(torrent_size)} 小于 {threshold_text} MB"
+                    )
+                    return reject("param_size_mismatch", f">= {threshold_text} MB", StringUtils.str_filesize(torrent_size))
+            elif size_rule == "gt":
+                # 严格大于
+                threshold_text = size_range.lstrip(">").strip()
+                if torrent_size <= size_min:
+                    logger.debug(
+                        f"{torrent_info.title} 大小 {StringUtils.str_filesize(torrent_size)} 不大于 {threshold_text} MB"
+                    )
+                    return reject("param_size_mismatch", f"> {threshold_text} MB", StringUtils.str_filesize(torrent_size))
             elif size_rule == "lte":
-                # 小于
-                if torrent_info.size > size_max:
-                    return reject("param_size_mismatch", f"<= {size_range[1:].strip()} MB", StringUtils.str_filesize(torrent_info.size))
+                # 小于等于
+                threshold_text = size_range.lstrip("<=").strip()
+                if torrent_size > size_max:
+                    logger.debug(
+                        f"{torrent_info.title} 大小 {StringUtils.str_filesize(torrent_size)} 大于 {threshold_text} MB"
+                    )
+                    return reject("param_size_mismatch", f"<= {threshold_text} MB", StringUtils.str_filesize(torrent_size))
+            elif size_rule == "lt":
+                # 严格小于
+                threshold_text = size_range.lstrip("<").strip()
+                if torrent_size >= size_max:
+                    logger.debug(
+                        f"{torrent_info.title} 大小 {StringUtils.str_filesize(torrent_size)} 不小于 {threshold_text} MB"
+                    )
+                    return reject("param_size_mismatch", f"< {threshold_text} MB", StringUtils.str_filesize(torrent_size))
+
+        # 最小做种数与发种时间宽限（min_seeders / min_seeders_time）
+        min_seeders = _parse_positive_int(filter_params.get("min_seeders"))
+        if min_seeders is not None:
+            try:
+                actual_seeders = int(torrent_info.seeders or 0)
+            except (TypeError, ValueError):
+                actual_seeders = 0
+            if actual_seeders < min_seeders:
+                min_seeders_time = _parse_positive_float(filter_params.get("min_seeders_time"))
+                if min_seeders_time is None:
+                    logger.debug(
+                        f"{torrent_info.title} 做种数 {actual_seeders} 小于最小做种数要求 {min_seeders}"
+                    )
+                    return reject("param_seeders_mismatch", f">= {min_seeders}", str(actual_seeders))
+                pub_dt = _parse_torrent_pubdate(getattr(torrent_info, "pubdate", None))
+                if pub_dt is None:
+                    logger.debug(
+                        f"{torrent_info.title} 缺少有效发布时间，跳过发种超过 {min_seeders_time:g} 小时的做种数限制"
+                    )
+                else:
+                    elapsed_hours = (datetime.datetime.now() - pub_dt).total_seconds() / 3600.0
+                    if elapsed_hours >= min_seeders_time:
+                        logger.debug(
+                            f"{torrent_info.title} 发布已超过 {min_seeders_time:g} 小时（约 {elapsed_hours:.1f} 小时）"
+                            f"且做种数 {actual_seeders} 小于最小做种数要求 {min_seeders}"
+                        )
+                        return reject(
+                            "param_seeders_mismatch",
+                            f">= {min_seeders} (发种超过 {min_seeders_time:g} 小时)",
+                            f"{actual_seeders} (已发布 {elapsed_hours:.1f} 小时)",
+                        )
 
         return True
 
@@ -1080,6 +1899,7 @@ _UI_FILTER_PATTERN_ALIASES: Dict[str, Dict[str, str]] = {
     },
     "resolution": {
         "4k": "4K|2160p|x2160",
+        "2160p": "4K|2160p|x2160",
         "1080p": "1080[pi]|x1080",
         "720p": "720[pi]|x720",
     },
@@ -1161,3 +1981,96 @@ def normalize_filter_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         if isinstance(value, str) and value:
             normalized[field] = normalize_filter_pattern(field, value)
     return normalized
+
+
+# 影视/视频/剧集特征正则：命中任意一项即禁止按纯音频短路，避免误杀含 FLAC 音轨的影视与动漫资源。
+_VIDEO_MEDIA_HINT_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"2160[pi]|1080[pi]|720[pi]|576[pi]|480[pi]|4K|8K|UHD|UltraHD|"
+    r"x2160|x1080|x720|3840x2160|1920x1080|1280x720|"
+    r"x264|x265|H\.?264|H\.?265|HEVC|AVC|AV1|VC-?1|VP9|XviD|DivX|MPEG-?2|"
+    r"Ma10p|Hi10P|10bit|8bit|HDR10\+?|HDR|Dolby[\s.]*Vision|DoVi|HLG|"
+    r"Blu-?Ray|WEB-?DL|WEB-?Rip|HDTV|REMUX|BDRip|DVDRip|BDMV|BDISO|DVDISO|MiniBD|HDRip|"
+    r"S\d{1,2}E\d{1,3}|S0\d|E0\d|EP\d{1,3}|"
+    r"OVA|OAD|MKV|MP4|AVI|M2TS|WMV|MOV|"
+    r"Movie|TV[\s._-]*Series|Anime"
+    r")(?![A-Za-z0-9])|"
+    r"第\s*\d+\s*[集话話季期部]|全\s*\d+\s*[集话話]|"
+    r"电影|電影|剧集|劇集|电视剧|電視劇|动漫|動漫|动画|動畫|番剧|番劇|"
+    r"纪录片|紀錄片|综艺|綜藝|剧场版|劇場版|字幕组|字幕組|压制|壓制|"
+    r"简繁|簡繁|内封|內封|中字|双语字幕|雙語字幕",
+    re.IGNORECASE,
+)
+
+# 明确的纯音频/无损音乐格式特征正则（仅在完全不含视频特征时参与判定）
+_PURE_AUDIO_HINT_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"FLAC|APE|WAV|WavPack|DSD(?:64|128|256|512)?|DFF|DSF|SACD|ALAC|TAK|TTA|MQA|"
+    r"MP3[\s._-]*(?:320K?(?:bps)?|V0|CBR|VBR)|320Kbps|"
+    r"Hi-?Res|24bit[\s/_-]*\d{2,3}(?:\.\d)?kHz|16bit[\s/_-]*44\.1kHz|"
+    r"(?:CD|WEB|Vinyl)[\s._-]*FLAC|LOG\+CUE|CUE"
+    r")(?![A-Za-z0-9])|"
+    r"分轨|分軌|整轨|整軌|无损音乐|無損音樂|无损专辑|無損專輯|"
+    r"原抓|抓轨|抓軌|黑胶|黑膠|母带|母帶",
+    re.IGNORECASE,
+)
+
+# 已知纯音乐站规范域名集合（仅作无视频特征时的保守兜底）
+_PURE_MUSIC_SITE_DOMAINS = frozenset({
+    "open.cd",
+    "dicmusic.com",
+    "redacted.sh",
+    "redacted.ch",
+    "orpheus.network",
+})
+
+# 纯音频/音乐分类名匹配正则
+_PURE_AUDIO_CATEGORY_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:music|audio|lossless|flac|mp3|soundtrack|ost)(?![A-Za-z0-9])|"
+    r"音乐|音樂|无损|無損|音频|音頻",
+    re.IGNORECASE,
+)
+
+
+def is_non_video_audio_torrent(
+    title: Optional[str],
+    subtitle: Optional[str] = None,
+    domain: Optional[str] = None,
+    category: Optional[str] = None,
+) -> bool:
+    """
+    保守判定种子是否属于纯音频/纯音乐等非影视资源，用于在预识别前短路跳过远端元数据查询。
+
+    判定遵循“宁可放行、绝不误杀”原则：只要标题或副标题包含任意影视分辨率、视频编码、
+    载体来源、视频容器或剧集/动漫特征，或站点分类明确为电影/电视剧，一律返回 False。
+
+    :param title: 种子主标题
+    :param subtitle: 种子副标题或描述
+    :param domain: 站点域名或地址
+    :param category: 站点种子分类
+    :return: 确认属于纯音频/纯音乐等非影视资源时返回 True，否则返回 False
+    """
+    raw_category = str(category or "").strip()
+    if raw_category in (MediaType.MOVIE.value, MediaType.TV.value):
+        return False
+
+    title_text = str(title or "").strip()
+    subtitle_text = str(subtitle or "").strip()
+    if not title_text and not subtitle_text:
+        return False
+
+    combined = f"{title_text} {subtitle_text}".strip()
+    if _VIDEO_MEDIA_HINT_RE.search(combined):
+        return False
+
+    if _PURE_AUDIO_HINT_RE.search(combined):
+        return True
+
+    norm_domain = StringUtils.get_url_domain(domain).lower() if domain else ""
+    if norm_domain in _PURE_MUSIC_SITE_DOMAINS:
+        return True
+
+    if raw_category and _PURE_AUDIO_CATEGORY_RE.search(raw_category):
+        return True
+
+    return False

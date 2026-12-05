@@ -44,6 +44,15 @@ class MoviePilotServerHelper:
     _SUBSCRIBE_SHARES_PATH = "/subscribe/shares"
     _SUBSCRIBE_SHARE_STATISTICS_PATH = "/subscribe/share/statistics"
     _SUBSCRIBE_FORK_PATH = "/subscribe/fork"
+    _SUBSCRIBE_SHARE_CATALOG_PAGE_SIZE = 100
+    _SUBSCRIBE_SHARE_CATALOG_MAX_PAGES = 20
+    _SUBSCRIBE_SHARE_SEARCH_FIELDS = (
+        "share_title",
+        "name",
+        "share_comment",
+        "share_user",
+        "description",
+    )
     _WORKFLOW_SHARE_PATH = "/workflow/share"
     _WORKFLOW_SHARES_PATH = "/workflow/shares"
     _WORKFLOW_FORK_PATH = "/workflow/fork"
@@ -1232,6 +1241,201 @@ class MoviePilotServerHelper:
             return False, "当前没有开启订阅数据共享功能"
         return cls._handle_response(await cls.async_subscribe_fork(share_id))
 
+    @staticmethod
+    def _safe_float(value: Any) -> float:
+        """
+        安全转换浮点数值，无法解析时回退为 0.0。
+        """
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return 0.0
+
+    @staticmethod
+    def _safe_int(value: Any) -> int:
+        """
+        安全转换整数值，无法解析时回退为 0。
+        """
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return 0
+
+    @staticmethod
+    def _merge_subscribe_shares(*batches: List[dict]) -> List[dict]:
+        """
+        合并多批订阅分享记录并按有效 ID 去重。
+        """
+        merged: List[dict] = []
+        seen_ids: set = set()
+        for batch in batches:
+            for item in batch or []:
+                if not isinstance(item, dict):
+                    continue
+                item_id = item.get("id")
+                if item_id is not None:
+                    if item_id in seen_ids:
+                        continue
+                    seen_ids.add(item_id)
+                merged.append(item)
+        return merged
+
+    @classmethod
+    @cached(region="subscribe_share", maxsize=16, ttl=600, skip_empty=True)
+    def _get_subscribe_share_catalog(
+            cls,
+            genre_id: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        分页拉取并缓存订阅分享目录，用于补足中心端不支持的分享人/说明/归属过滤。
+        """
+        all_items: List[dict] = []
+        complete = False
+        for current_page in range(1, cls._SUBSCRIBE_SHARE_CATALOG_MAX_PAGES + 1):
+            params = cls._build_subscribe_query_params(
+                page=current_page,
+                count=cls._SUBSCRIBE_SHARE_CATALOG_PAGE_SIZE,
+                genre_id=genre_id,
+            )
+            batch = cls._handle_list_response(cls.subscribe_shares(params))
+            if not batch:
+                complete = current_page > 1
+                break
+            all_items.extend(batch)
+            if len(batch) < cls._SUBSCRIBE_SHARE_CATALOG_PAGE_SIZE:
+                complete = True
+                break
+        if not all_items:
+            return None
+        return {
+            "items": cls._merge_subscribe_shares(all_items),
+            "complete": complete,
+        }
+
+    @classmethod
+    @cached(region="subscribe_share", maxsize=16, ttl=600, skip_empty=True)
+    async def _async_get_subscribe_share_catalog(
+            cls,
+            genre_id: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        异步分页拉取并缓存订阅分享目录，用于补足中心端不支持的分享人/说明/归属过滤。
+        """
+        all_items: List[dict] = []
+        complete = False
+        for current_page in range(1, cls._SUBSCRIBE_SHARE_CATALOG_MAX_PAGES + 1):
+            params = cls._build_subscribe_query_params(
+                page=current_page,
+                count=cls._SUBSCRIBE_SHARE_CATALOG_PAGE_SIZE,
+                genre_id=genre_id,
+            )
+            batch = cls._handle_list_response(await cls.async_subscribe_shares(params))
+            if not batch:
+                complete = current_page > 1
+                break
+            all_items.extend(batch)
+            if len(batch) < cls._SUBSCRIBE_SHARE_CATALOG_PAGE_SIZE:
+                complete = True
+                break
+        if not all_items:
+            return None
+        return {
+            "items": cls._merge_subscribe_shares(all_items),
+            "complete": complete,
+        }
+
+    @classmethod
+    def _matches_subscribe_share(
+            cls,
+            item: dict,
+            *,
+            keyword_lower: str = "",
+            share_user_lower: str = "",
+            share_uid: str = "",
+            min_rating: Optional[float] = None,
+            max_rating: Optional[float] = None,
+    ) -> bool:
+        """
+        判断单条订阅分享是否满足归属、分享人、关键字与评分过滤条件。
+        """
+        if share_uid and str(item.get("share_uid") or "").strip() != share_uid:
+            return False
+        if share_user_lower and str(item.get("share_user") or "").strip().lower() != share_user_lower:
+            return False
+        if keyword_lower and not any(
+            keyword_lower in str(item.get(field) or "").lower()
+            for field in cls._SUBSCRIBE_SHARE_SEARCH_FIELDS
+        ):
+            return False
+        vote = cls._safe_float(item.get("vote"))
+        if min_rating is not None and vote < float(min_rating):
+            return False
+        if max_rating is not None and vote > float(max_rating):
+            return False
+        return True
+
+    @classmethod
+    def _filter_and_sort_subscribe_shares(
+            cls,
+            items: List[dict],
+            *,
+            name: Optional[str] = None,
+            share_user: Optional[str] = None,
+            share_uid: Optional[str] = None,
+            min_rating: Optional[float] = None,
+            max_rating: Optional[float] = None,
+            sort_type: Optional[str] = None,
+            page: Optional[int] = 1,
+            count: Optional[int] = 30,
+    ) -> List[dict]:
+        """
+        对订阅分享目录执行服务端多维过滤、排序与分页。
+        """
+        keyword_lower = (name or "").strip().lower()
+        share_user_lower = (share_user or "").strip().lower()
+        target_uid = (share_uid or "").strip()
+        filtered = [
+            item for item in items
+            if cls._matches_subscribe_share(
+                item,
+                keyword_lower=keyword_lower,
+                share_user_lower=share_user_lower,
+                share_uid=target_uid,
+                min_rating=min_rating,
+                max_rating=max_rating,
+            )
+        ]
+        if sort_type == "count":
+            filtered.sort(
+                key=lambda item: (
+                    cls._safe_int(item.get("count")),
+                    str(item.get("date") or ""),
+                    cls._safe_int(item.get("id")),
+                ),
+                reverse=True,
+            )
+        elif sort_type == "rating":
+            filtered.sort(
+                key=lambda item: (
+                    cls._safe_float(item.get("vote")),
+                    cls._safe_int(item.get("count")),
+                    cls._safe_int(item.get("id")),
+                ),
+                reverse=True,
+            )
+        else:
+            filtered.sort(
+                key=lambda item: (
+                    str(item.get("date") or ""),
+                    cls._safe_int(item.get("id")),
+                ),
+                reverse=True,
+            )
+        safe_page = max(cls._safe_int(page or 1), 1)
+        safe_count = max(cls._safe_int(count or 30), 1)
+        start = (safe_page - 1) * safe_count
+        return filtered[start:start + safe_count]
+
     @classmethod
     @cached(region="subscribe_share", maxsize=32, ttl=1800, skip_empty=True)
     def get_subscribe_shares(
@@ -1243,22 +1447,65 @@ class MoviePilotServerHelper:
             min_rating: Optional[float] = None,
             max_rating: Optional[float] = None,
             sort_type: Optional[str] = None,
+            share_user: Optional[str] = None,
+            share_uid: Optional[str] = None,
     ) -> List[dict]:
         """
-        获取订阅分享数据。
+        获取订阅分享数据；携带关键字、分享人或归属过滤时在缓存目录内执行精确检索。
         """
         if not settings.SUBSCRIBE_STATISTIC_SHARE:
             return []
-        params = cls._build_subscribe_query_params(
-            page=page,
-            count=count,
-            genre_id=genre_id,
+        norm_name = (name or "").strip()
+        norm_user = (share_user or "").strip()
+        norm_uid = (share_uid or "").strip()
+        if not (norm_name or norm_user or norm_uid):
+            params = cls._build_subscribe_query_params(
+                page=page,
+                count=count,
+                genre_id=genre_id,
+                min_rating=min_rating,
+                max_rating=max_rating,
+                sort_type=sort_type,
+                name=name,
+            )
+            return cls._handle_list_response(cls.subscribe_shares(params))
+
+        catalog = cls._get_subscribe_share_catalog(genre_id=genre_id)
+        if not catalog:
+            if norm_name and not (norm_user or norm_uid):
+                params = cls._build_subscribe_query_params(
+                    page=page,
+                    count=count,
+                    genre_id=genre_id,
+                    min_rating=min_rating,
+                    max_rating=max_rating,
+                    sort_type=sort_type,
+                    name=norm_name,
+                )
+                return cls._handle_list_response(cls.subscribe_shares(params))
+            return []
+
+        items = catalog["items"]
+        if norm_name and not catalog["complete"] and not (norm_user or norm_uid):
+            remote_params = cls._build_subscribe_query_params(
+                page=1,
+                count=cls._SUBSCRIBE_SHARE_CATALOG_PAGE_SIZE,
+                genre_id=genre_id,
+                name=norm_name,
+            )
+            remote_items = cls._handle_list_response(cls.subscribe_shares(remote_params))
+            items = cls._merge_subscribe_shares(items, remote_items)
+        return cls._filter_and_sort_subscribe_shares(
+            items,
+            name=norm_name,
+            share_user=norm_user,
+            share_uid=norm_uid,
             min_rating=min_rating,
             max_rating=max_rating,
             sort_type=sort_type,
-            name=name,
+            page=page,
+            count=count,
         )
-        return cls._handle_list_response(cls.subscribe_shares(params))
 
     @classmethod
     @cached(region="subscribe_share", maxsize=32, ttl=1800, skip_empty=True)
@@ -1271,22 +1518,65 @@ class MoviePilotServerHelper:
             min_rating: Optional[float] = None,
             max_rating: Optional[float] = None,
             sort_type: Optional[str] = None,
+            share_user: Optional[str] = None,
+            share_uid: Optional[str] = None,
     ) -> List[dict]:
         """
-        异步获取订阅分享数据。
+        异步获取订阅分享数据；携带关键字、分享人或归属过滤时在缓存目录内执行精确检索。
         """
         if not settings.SUBSCRIBE_STATISTIC_SHARE:
             return []
-        params = cls._build_subscribe_query_params(
-            page=page,
-            count=count,
-            genre_id=genre_id,
+        norm_name = (name or "").strip()
+        norm_user = (share_user or "").strip()
+        norm_uid = (share_uid or "").strip()
+        if not (norm_name or norm_user or norm_uid):
+            params = cls._build_subscribe_query_params(
+                page=page,
+                count=count,
+                genre_id=genre_id,
+                min_rating=min_rating,
+                max_rating=max_rating,
+                sort_type=sort_type,
+                name=name,
+            )
+            return cls._handle_list_response(await cls.async_subscribe_shares(params))
+
+        catalog = await cls._async_get_subscribe_share_catalog(genre_id=genre_id)
+        if not catalog:
+            if norm_name and not (norm_user or norm_uid):
+                params = cls._build_subscribe_query_params(
+                    page=page,
+                    count=count,
+                    genre_id=genre_id,
+                    min_rating=min_rating,
+                    max_rating=max_rating,
+                    sort_type=sort_type,
+                    name=norm_name,
+                )
+                return cls._handle_list_response(await cls.async_subscribe_shares(params))
+            return []
+
+        items = catalog["items"]
+        if norm_name and not catalog["complete"] and not (norm_user or norm_uid):
+            remote_params = cls._build_subscribe_query_params(
+                page=1,
+                count=cls._SUBSCRIBE_SHARE_CATALOG_PAGE_SIZE,
+                genre_id=genre_id,
+                name=norm_name,
+            )
+            remote_items = cls._handle_list_response(await cls.async_subscribe_shares(remote_params))
+            items = cls._merge_subscribe_shares(items, remote_items)
+        return cls._filter_and_sort_subscribe_shares(
+            items,
+            name=norm_name,
+            share_user=norm_user,
+            share_uid=norm_uid,
             min_rating=min_rating,
             max_rating=max_rating,
             sort_type=sort_type,
-            name=name,
+            page=page,
+            count=count,
         )
-        return cls._handle_list_response(await cls.async_subscribe_shares(params))
 
     @classmethod
     @cached(region="subscribe_share", maxsize=32, ttl=1800, skip_empty=True)

@@ -53,7 +53,7 @@ def test_transfer_complete_merges_episodes_and_broadcasts_completion(monkeypatch
     """成功入库应合并离散集号、清零缺集并发送订阅调整事件。"""
     subscribe = _subscribe()
     oper = Mock()
-    oper.list.side_effect = lambda state=None: [subscribe] if state == "R,N" else []
+    oper.list.side_effect = lambda state=None: [subscribe] if state == "R,N,P" else []
     send_event = Mock()
     monkeypatch.setattr(subscribe_module, "SubscribeOper", lambda: oper)
     monkeypatch.setattr(subscribe_module.eventmanager, "send_event", send_event)
@@ -75,7 +75,7 @@ def test_transfer_complete_ignores_failed_or_unmatched_subscriptions(monkeypatch
     subscribe = _subscribe(state="S" if scene == "paused" else "R")
     oper = Mock()
     oper.list.side_effect = lambda state=None: (
-        [subscribe] if state == "R,N" and subscribe.state in {"R", "N"} else []
+        [subscribe] if state == "R,N,P" and subscribe.state in {"R", "N", "P"} else []
     )
     monkeypatch.setattr(subscribe_module, "SubscribeOper", lambda: oper)
     monkeypatch.setattr(subscribe_module.eventmanager, "send_event", Mock())

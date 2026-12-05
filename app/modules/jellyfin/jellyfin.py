@@ -254,8 +254,6 @@ class Jellyfin:
                         "MoviePilot 当前配置的超级管理员用户名为 {}，请确保Jellyfin中存在同名管理员账号，否则可能无法正常使用部分功能！".format(settings.SUPERUSER)
                     )
                 # 查询管理员，优先选择同时具备全库访问能力的账号，再回退到普通管理员。
-                # 获取总媒体库数量
-                total_library_count = len(self.get_jellyfin_folders())
                 best_admin_id = None
                 best_admin_name = None
                 best_admin_library_count = -1
@@ -277,7 +275,7 @@ class Jellyfin:
                     logger.warning("未找到可用的管理员账号，无法获取管理员用户，请检查Jellyfin用户及权限配置！")
                     return None
                 logger.warning(
-                    f"未找到具备全库访问权限的管理员账号，回退使用仅可访问{best_admin_library_count}/{total_library_count}个媒体库的管理员账号{best_admin_name}！"
+                    f"未找到具备全库访问权限的管理员账号，回退使用显式访问范围为 {best_admin_library_count} 个媒体库的管理员账号 {best_admin_name}！"
                 )
                 return best_admin_id
             else:
@@ -947,11 +945,21 @@ class Jellyfin:
             page_params = {**params, "StartIndex": offset, "Limit": page_size}
             res = request.get_res(url, page_params)
             if not res or res.status_code != 200:
-                return
+                status_code = res.status_code if res is not None else "无响应"
+                if res is not None and callable(getattr(res, "close", None)):
+                    res.close()
+                raise ConnectionError(
+                    f"分页读取 Jellyfin 媒体库 {params.get('ParentId')} 失败，状态码：{status_code}"
+                )
             try:
-                payload = res.json() or {}
+                payload = res.json()
             finally:
-                res.close()
+                if callable(getattr(res, "close", None)):
+                    res.close()
+            if not isinstance(payload, dict):
+                raise ValueError(
+                    f"分页读取 Jellyfin 媒体库 {params.get('ParentId')} 响应格式无效"
+                )
             items = payload.get("Items") or []
             total = payload.get("TotalRecordCount")
             total_count = int(total) if total is not None else None
@@ -972,13 +980,19 @@ class Jellyfin:
         """
         获取媒体服务器项目列表；当 limit 为 None 或 -1 时内部按 200 条/页循环拉取全部数据。
 
+        分页读取或响应解析失败时向上抛出异常，避免上游同步误判为媒体库已清空而删除本地缓存。
+
         :param parent: 媒体库 ID
         :param start_index: 显式分页时的起始索引，全量拉取时从 0 开始
         :param limit: 单页条数；为 None 或 -1 时内部分页拉取全库
         :return: 逐步返回媒体服务器项目的生成器
+        :raises ValueError: 媒体库 ID 为空或响应结构无效
+        :raises ConnectionError: 服务器未连接或分页请求失败
         """
-        if not parent or not self._host or not self._apikey:
-            return None
+        if not parent:
+            raise ValueError("Jellyfin 媒体库 ID 不能为空")
+        if not self._host or not self._apikey:
+            raise ConnectionError("Jellyfin 服务器未连接")
         url = f"{self._host}Users/{self.user}/Items"
         params = {
             "ParentId": parent,
@@ -1001,7 +1015,8 @@ class Jellyfin:
                 elif item_type in ["Movie", "Series"]:
                     yield self.__format_item_info(item)
         except Exception as e:
-            logger.error(f"连接Users/Items出错：" + str(e))
+            logger.error(f"连接Users/Items出错：{e}")
+            raise
 
     def get_data(self, url: str) -> Optional[Response]:
         """

@@ -333,6 +333,14 @@ class LocalStorage(StorageBase):
                 # 目标和源文件相同，直接返回成功，不做任何操作
                 return True
             if self.__should_show_progress(src, dest):
+                # 同盘网络文件系统（如同一 NFS/SMB 挂载）优先尝试原子 rename，失败再回退分块复制+删源
+                try:
+                    src.rename(dest)
+                    return True
+                except OSError as rename_err:
+                    logger.debug(
+                        f"【本地】同盘网络文件系统原子 rename 失败，回退分块复制：{src} -> {dest} ({rename_err})"
+                    )
                 if self._copy_with_progress(src, dest):
                     # 复制成功删除源文件
                     src.unlink()

@@ -1,4 +1,6 @@
 import base64
+from copy import deepcopy
+import re
 from typing import Any, List, Annotated, Literal, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -8,20 +10,22 @@ from torrentool.api import Torrent
 from app import schemas
 from app.chain.download import DownloadChain
 from app.chain.media import MediaChain
-from app.core.context import MediaInfo, Context, SubtitleInfo, TorrentInfo
+from app.core.config import settings
+from app.core.context import MediaInfo, Context, TorrentInfo
+from app.core.meta import MetaBase
 from app.core.metainfo import MetaInfo
 from app.core.security import verify_token
 from app.db.models.user import User
-from app.db.site_oper import SiteOper
 from app.db.systemconfig_oper import SystemConfigOper
 from app.db.user_oper import get_current_admin
 from app.helper.directory import DirectoryHelper
 from app.log import logger
 from app.schemas.types import MediaType, SystemConfigKey
-from app.utils.security import SecurityUtils
+from app.utils.media import normalize_media_source, resolve_media_identity
 
 router = APIRouter()
 MediaSource = Literal["themoviedb", "douban", "bangumi", "anilist"]
+_IMDB_ID_PATTERN = re.compile(r"^tt\d+$", re.IGNORECASE)
 
 
 def _prepare_manual_torrent(
@@ -86,31 +90,6 @@ def _prepare_manual_torrent(
     return torrent_bytes, None
 
 
-def _prepare_subtitle_download(subtitle: SubtitleInfo) -> tuple[bool, str]:
-    """
-    校验字幕下载签名，并用服务端站点配置覆盖请求凭据。
-    """
-    if subtitle.site is None:
-        return False, "字幕站点信息为空"
-
-    clean_url = SecurityUtils.verify_signed_url(
-        subtitle.enclosure,
-        purpose=SecurityUtils.subtitle_download_purpose(subtitle.site),
-    )
-    if not clean_url:
-        return False, "字幕下载链接签名无效"
-
-    site = SiteOper().get(subtitle.site)
-    if not site:
-        return False, "字幕站点信息不存在"
-
-    subtitle.enclosure = clean_url
-    subtitle.site_cookie = site.cookie
-    subtitle.site_ua = site.ua
-    subtitle.site_proxy = bool(site.proxy)
-    return True, ""
-
-
 def _build_unrecognized_mediainfo(metainfo: MetaInfo, torrent: schemas.TorrentInfo) -> MediaInfo:
     """
     基于种子标题解析结果构造未识别资源的最小媒体信息。
@@ -130,6 +109,104 @@ def _build_unrecognized_mediainfo(metainfo: MetaInfo, torrent: schemas.TorrentIn
         else MediaType.UNKNOWN
     )
     return mediainfo
+
+
+def _is_tmdb_recognize_source() -> bool:
+    """判断当前系统全局识别源配置是否为 TMDB。"""
+    return normalize_media_source(settings.RECOGNIZE_SOURCE) == "themoviedb"
+
+
+def _normalize_imdb_id(imdbid: Optional[str]) -> Optional[str]:
+    """规范化 IMDb ID，非法或空值返回 None。"""
+    text = str(imdbid or "").strip().lower()
+    return text if _IMDB_ID_PATTERN.fullmatch(text) else None
+
+
+def _coerce_tmdb_media_type(raw_type: Any) -> Optional[MediaType]:
+    """将 TMDB 映射结果中的媒体类型字段统一转换为 MediaType。"""
+    if isinstance(raw_type, MediaType):
+        return raw_type if raw_type in (MediaType.MOVIE, MediaType.TV) else None
+    text = str(raw_type or "").strip().casefold()
+    if text in ("movie", "电影"):
+        return MediaType.MOVIE
+    if text in ("tv", "电视剧"):
+        return MediaType.TV
+    return None
+
+
+def _project_add_media_to_tmdb(
+    media_chain: Any,
+    metainfo: MetaBase,
+    *,
+    media_source: Optional[str],
+    media_id: Optional[str],
+    imdbid: Optional[str],
+) -> Tuple[MetaBase, Optional[MediaInfo]]:
+    """
+    在全局识别源为 TMDB 时，尝试将 IMDb 或非 TMDB 源身份投影为 TMDB 主身份并识别。
+
+    投影或识别失败时保持原元数据不被污染，交由调用方回退至原有识别路径。
+    """
+    resolve_fn = getattr(media_chain, "resolve_tmdb_identity", None)
+    if not callable(resolve_fn):
+        return metainfo, None
+
+    hint_mtype = (
+        metainfo.type
+        if getattr(metainfo, "type", None) in (MediaType.MOVIE, MediaType.TV)
+        else None
+    )
+    tmdbinfo = resolve_fn(
+        media_source=media_source,
+        media_id=media_id,
+        imdbid=imdbid,
+        mtype=hint_mtype,
+    )
+    if not isinstance(tmdbinfo, dict):
+        return metainfo, None
+
+    raw_tmdb_id = tmdbinfo.get("id")
+    if isinstance(raw_tmdb_id, bool) or not raw_tmdb_id:
+        return metainfo, None
+    try:
+        projected_tmdbid = int(raw_tmdb_id)
+    except (TypeError, ValueError):
+        return metainfo, None
+    if projected_tmdbid <= 0:
+        return metainfo, None
+
+    projected_mtype = _coerce_tmdb_media_type(tmdbinfo.get("media_type")) or hint_mtype
+    candidate_meta = deepcopy(metainfo)
+    projected_season = tmdbinfo.get("season")
+    if (
+        projected_mtype == MediaType.TV
+        and getattr(candidate_meta, "begin_season", None) is None
+        and isinstance(projected_season, int)
+        and not isinstance(projected_season, bool)
+        and projected_season >= 0
+    ):
+        candidate_meta.begin_season = projected_season
+
+    converted = media_chain.recognize_media(
+        meta=candidate_meta,
+        mtype=projected_mtype,
+        source="themoviedb",
+        mediaid=str(projected_tmdbid),
+        tmdbid=projected_tmdbid,
+    )
+    if not converted:
+        return metainfo, None
+
+    # 保留原始外部标识，便于下载与整理记录追溯来源。
+    if imdbid and not getattr(converted, "imdb_id", None):
+        converted.imdb_id = imdbid
+    if media_source == "douban" and media_id and not getattr(converted, "douban_id", None):
+        converted.douban_id = str(media_id)
+    elif media_source == "bangumi" and media_id and str(media_id).isdigit() and not getattr(converted, "bangumi_id", None):
+        converted.bangumi_id = int(media_id)
+    elif media_source == "anilist" and media_id and str(media_id).isdigit() and not getattr(converted, "anilist_id", None):
+        converted.anilist_id = int(media_id)
+    return candidate_meta, converted
 
 
 @router.get("/", summary="正在下载", response_model=List[schemas.DownloaderTorrent])
@@ -208,23 +285,62 @@ def add(
         return schemas.Response(success=False, message=err_msg)
     # 元数据
     metainfo = MetaInfo(title=torrent_in.title, subtitle=torrent_in.description)
-    # 媒体信息
+    media_chain = MediaChain()
+    normalized_imdbid = _normalize_imdb_id(torrent_in.imdbid)
+    resolved_source, resolved_id = resolve_media_identity(
+        source=media_source,
+        media_id=media_id,
+        tmdbid=tmdbid,
+        doubanid=doubanid,
+        bangumiid=bangumiid,
+        anilistid=anilistid,
+    )
+    mediainfo = None
+    # 媒体信息：全局识别源为 TMDB 且缺少 tmdbid 时，优先经 IMDb/跨源映射投影为 TMDB 主身份
     if tmdbid or doubanid or bangumiid or anilistid or media_id:
-        mediainfo = MediaChain().recognize_media(
-            meta=metainfo,
-            source=media_source,
-            mediaid=media_id,
-            tmdbid=tmdbid,
-            doubanid=doubanid,
-            bangumiid=bangumiid,
-            anilistid=anilistid,
-        )
+        if (
+            _is_tmdb_recognize_source()
+            and not tmdbid
+            and resolved_source != "themoviedb"
+            and (normalized_imdbid or (resolved_source and resolved_id))
+        ):
+            metainfo, mediainfo = _project_add_media_to_tmdb(
+                media_chain,
+                metainfo,
+                media_source=resolved_source,
+                media_id=resolved_id,
+                imdbid=normalized_imdbid,
+            )
+        if not mediainfo:
+            mediainfo = media_chain.recognize_media(
+                meta=metainfo,
+                source=media_source,
+                mediaid=media_id,
+                tmdbid=tmdbid,
+                doubanid=doubanid,
+                bangumiid=bangumiid,
+                anilistid=anilistid,
+            )
     else:
-        mediainfo = MediaChain().recognize_by_meta(
-            metainfo,
-            source=media_source,
-            obtain_images=False,
-        )
+        requested_source = normalize_media_source(media_source)
+        if (
+            normalized_imdbid
+            and _is_tmdb_recognize_source()
+            and (not requested_source or requested_source == "themoviedb")
+        ):
+            metainfo, mediainfo = _project_add_media_to_tmdb(
+                media_chain,
+                metainfo,
+                media_source=None,
+                media_id=None,
+                imdbid=normalized_imdbid,
+            )
+        if not mediainfo:
+            mediainfo = media_chain.recognize_by_meta(
+                metainfo,
+                source=media_source,
+                obtain_images=False,
+            )
     if not mediainfo:
         if not allow_unrecognized:
             return schemas.Response(
@@ -252,45 +368,6 @@ def add(
     if not did:
         return schemas.Response(success=False, message="任务添加失败")
     return schemas.Response(success=True, data={"download_id": did})
-
-
-@router.post("/subtitle", summary="下载字幕", response_model=schemas.Response)
-def download_subtitle(
-    subtitle_in: schemas.SubtitleInfo,
-    tmdbid: Annotated[int | None, Body()] = None,
-    doubanid: Annotated[str | None, Body()] = None,
-    bangumiid: Annotated[int | None, Body()] = None,
-    anilistid: Annotated[int | None, Body()] = None,
-    media_source: Annotated[MediaSource | None, Body()] = None,
-    media_id: Annotated[str | None, Body()] = None,
-    save_path: Annotated[str | None, Body()] = None,
-    current_user: User = Depends(get_current_admin),
-) -> Any:
-    """
-    下载字幕资源。
-    """
-    subtitle_info = SubtitleInfo()
-    subtitle_info.from_dict(subtitle_in.model_dump())
-    valid, message = _prepare_subtitle_download(subtitle_info)
-    if not valid:
-        return schemas.Response(success=False, message=message)
-
-    success, message, saved_files = DownloadChain().download_subtitle(
-        subtitle=subtitle_info,
-        media_source=media_source,
-        media_id=media_id,
-        tmdbid=tmdbid,
-        doubanid=doubanid,
-        bangumiid=bangumiid,
-        anilistid=anilistid,
-        save_path=save_path,
-        username=current_user.name,
-    )
-    return schemas.Response(
-        success=success,
-        message=message,
-        data={"files": saved_files} if saved_files else None,
-    )
 
 
 @router.get("/start/{hashString}", summary="开始任务", response_model=schemas.Response)

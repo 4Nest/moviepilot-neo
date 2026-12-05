@@ -40,9 +40,6 @@
       "RtorrentModule": {
         "name": "Rtorrent"
       },
-      "SubtitleModule": {
-        "name": "站点字幕"
-      },
       "TelegramModule": {
         "name": "Telegram"
       },

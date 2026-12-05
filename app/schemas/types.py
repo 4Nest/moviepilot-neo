@@ -1,4 +1,4 @@
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import Optional
 
 
@@ -437,8 +437,6 @@ class ModuleType(Enum):
 
 # 其他杂项模块类型
 class OtherModulesType(Enum):
-    # 字幕
-    Subtitle = "站点字幕"
     # Fanart
     Fanart = "Fanart"
     # 文件整理
@@ -491,3 +489,20 @@ class ScrapingMetadata(NameValueEnum):
     DISC = "光盘图"
     CLEARART = "透明艺术图"
     LANDSCAPE = "横版缩略图"
+
+
+class LogScope(StrEnum):
+    """系统多板块日志范围枚举，按 MECE 原则划分 11 个日志板块。"""
+
+    ALL = "all"
+    SUBSCRIBE = "subscribe"
+    SEARCH = "search"
+    DOWNLOAD = "download"
+    TRANSFER = "transfer"
+    METADATA = "metadata"
+    MEDIASERVER = "mediaserver"
+    WORKFLOW = "workflow"
+    NOTIFICATION = "notification"
+    PLUGIN = "plugin"
+    SYSTEM = "system"
+

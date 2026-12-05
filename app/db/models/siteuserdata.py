@@ -144,13 +144,13 @@ class SiteUserData(Base):
         limit: Optional[int] = 500,
     ) -> int:
         """
-        分批删除指定日期之前的站点用户快照。
+        分批删除指定日期之前的站点用户快照，按 ``(updated_day, id)`` 排序以对齐联合索引。
         """
         ids = [
             row[0]
             for row in db.query(cls.id)
             .filter(cls.updated_day < before_day)
-            .order_by(cls.id.asc())
+            .order_by(cls.updated_day.asc(), cls.id.asc())
             .limit(limit)
             .all()
         ]

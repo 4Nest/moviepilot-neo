@@ -24,7 +24,11 @@ from app.db.models.sitestatistic import SiteStatistic
 from app.db.models.siteuserdata import SiteUserData
 from app.db.site_oper import SiteOper
 from app.db.systemconfig_oper import SystemConfigOper
-from app.db.user_oper import get_current_admin, get_current_admin_async
+from app.db.user_oper import (
+    get_current_active_user_async,
+    get_current_admin,
+    get_current_admin_async,
+)
 from app.helper.site import SiteHealthSentinel, SitesHelper
 from app.log import logger
 from app.scheduler import Scheduler
@@ -50,6 +54,57 @@ def _merge_site_health(statistic: Any, domain: str) -> schemas.SiteStatistic:
     """将内存中的实时熔断状态合并到统计响应，不修改数据库模型。"""
     result = schemas.SiteStatistic.model_validate(statistic)
     return result.model_copy(update=SiteHealthSentinel.get_status(domain))
+
+
+def _is_super_admin(current_user: Optional[User]) -> bool:
+    """判断当前登录用户是否为具备完整站点凭据访问权限的超级管理员。"""
+    if not current_user:
+        return False
+    if not getattr(current_user, "is_active", True):
+        return False
+    if not getattr(current_user, "is_superuser", False):
+        return False
+    username = getattr(current_user, "name", None)
+    return not username or username == settings.SUPERUSER
+
+
+def _project_readable_site(site: Any, current_user: Optional[User]) -> schemas.Site:
+    """
+    按当前用户权限投影可读站点信息。
+
+    超级管理员返回完整站点配置；非超级管理员仅保留前端展示所需非敏感字段，
+    严格清空 cookie、apikey、token、rss、ua、proxy 等敏感凭据与管理配置。
+
+    :param site: 站点 ORM 对象或配置模型
+    :param current_user: 当前已激活登录用户
+    :return: 按权限裁剪后的站点模型
+    """
+    validated = schemas.Site.model_validate(site)
+    if _is_super_admin(current_user):
+        return validated
+    return schemas.Site(
+        id=validated.id,
+        name=validated.name,
+        domain=validated.domain,
+        url=validated.url,
+        pri=validated.pri,
+        is_active=validated.is_active,
+        public=validated.public,
+        note=validated.note,
+        rss=None,
+        cookie=None,
+        ua=None,
+        apikey=None,
+        token=None,
+        proxy=0,
+        filter=None,
+        render=0,
+        timeout=None,
+        limit_interval=None,
+        limit_count=None,
+        limit_seconds=None,
+        downloader=None,
+    )
 
 
 @router.get("/", summary="所有站点", response_model=List[schemas.Site])
@@ -524,10 +579,10 @@ async def site_resource(
 async def read_site_by_domain(
     site_url: str,
     db: AsyncSession = Depends(get_async_db),
-    _: schemas.TokenPayload = Depends(verify_token),
+    current_user: User = Depends(get_current_active_user_async),
 ) -> Any:
     """
-    通过域名获取站点信息
+    通过域名获取站点信息，非超级管理员仅返回去凭据投影
     """
     domain = StringUtils.get_url_domain(site_url)
     site = await Site.async_get_by_domain(db, domain)
@@ -536,7 +591,7 @@ async def read_site_by_domain(
             status_code=404,
             detail=f"站点 {domain} 不存在",
         )
-    return site
+    return _project_readable_site(site, current_user)
 
 
 @router.get(
@@ -611,10 +666,10 @@ async def reset_site_circuit(
 @router.get("/rss", summary="所有订阅站点", response_model=List[schemas.Site])
 async def read_rss_sites(
     db: AsyncSession = Depends(get_async_db),
-    _: schemas.TokenPayload = Depends(verify_token),
-) -> List[dict]:
+    current_user: User = Depends(get_current_active_user_async),
+) -> List[schemas.Site]:
     """
-    获取站点列表
+    获取订阅站点列表，非超级管理员仅返回去凭据投影
     """
     # 选中的rss站点
     selected_sites = SystemConfigOper().get(SystemConfigKey.RssSites) or []
@@ -622,11 +677,11 @@ async def read_rss_sites(
     # 所有站点
     all_site = await Site.async_list_order_by_pri(db)
     if not selected_sites:
-        return all_site
+        return [_project_readable_site(site, current_user) for site in all_site if site]
 
     # 选中的rss站点
     rss_sites = [site for site in all_site if site and site.id in selected_sites]
-    return rss_sites
+    return [_project_readable_site(site, current_user) for site in rss_sites]
 
 
 @router.get("/auth", summary="查询认证站点", response_model=dict)

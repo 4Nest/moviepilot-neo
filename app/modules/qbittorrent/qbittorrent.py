@@ -416,7 +416,7 @@ class Qbittorrent:
                     **kwargs
                     ) -> Tuple[bool, List[str]]:
         """
-        添加种子
+        添加种子；当传入 is_skip_checking 时同步补充 seedMode 以兼容 qBittorrent 5.3+。
         :param content: 种子urls或文件内容
         :param is_paused: 添加后暂停
         :param tag: 标签
@@ -459,6 +459,9 @@ class Qbittorrent:
             else:
                 is_auto = False
                 category = None
+        # 同时透传新旧跳过校验字段，兼容 qBittorrent 5.3+ 的 seedMode。
+        if kwargs.get("is_skip_checking") is not None:
+            kwargs.setdefault("seedMode", kwargs["is_skip_checking"])
         try:
             cookie_to_use = cookie
             if urls and cookie and not StringUtils.is_magnet_link(urls):

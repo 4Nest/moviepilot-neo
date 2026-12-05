@@ -20,6 +20,7 @@ import psutil
 
 from app.core.config import settings
 from app.doctor.models import DoctorFinding, DoctorFindingStatus, DoctorReport, DoctorSeverity
+from app.log import LOG_CONTINUATION_PREFIX, SensitiveMaskFilter
 from app.utils.system import SystemUtils
 
 
@@ -47,7 +48,8 @@ LOG_ERROR_PATTERNS = (
     re.compile(r"数据库更新失败"),
 )
 LOG_RECORD_PATTERN = re.compile(
-    r"(?:【(?:DEBUG|INFO|WARNING|ERROR|CRITICAL)】|(?:DEBUG|INFO|WARNING|ERROR|CRITICAL):)"
+    r"^(?:\x1b\[[0-9;]*m)*(?:【(?:DEBUG|INFO|WARNING|ERROR|CRITICAL)】|"
+    r"(?:DEBUG|INFO|WARNING|ERROR|CRITICAL):)"
 )
 LOG_TIMESTAMP_PATTERN = re.compile(
     r"(\d{4}-\d{2}-\d{2}\s\d{2}:\d{2}:\d{2})"
@@ -56,14 +58,11 @@ LOG_TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
 LOG_LOOKBACK_HOURS = 24
 CONSOLE_LOGGER_PATTERN = re.compile(r"\[([^\]]+)]")
 PLUGIN_ERROR_PATTERNS = (
-    re.compile(r"(?:^|\s-\s)plugin\.py\s+-\s", re.IGNORECASE),
+    re.compile(r"(?:^|\s-\s|\]\s+)plugin\.py\s+-\s", re.IGNORECASE),
     re.compile(r"插件.+(?:出错|失败|异常|错误)"),
 )
-SENSITIVE_PATTERNS = (
-    re.compile(r"(?i)(api[_-]?token|token|password|secret|cookie)(\s*[:=]\s*)[^\s&]+"),
-    re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
-)
+# Doctor 专有补充脱敏正则（通用凭据脱敏统一委托 SensitiveMaskFilter.mask_text）
+SENSITIVE_PATTERNS: tuple[re.Pattern[str], ...] = ()
 
 
 def _backend_runtime_file() -> Path:
@@ -76,6 +75,11 @@ def _frontend_runtime_file() -> Path:
 
 def _backend_stdio_log_file() -> Path:
     return settings.LOG_PATH / "moviepilot.stdout.log"
+
+
+def _backend_system_scope_log_file() -> Path:
+    """返回多板块日志系统的系统与异常板块文件路径。"""
+    return settings.LOG_PATH / "scopes" / "system.log"
 
 
 def _backend_app_log_file() -> Path:
@@ -145,10 +149,13 @@ def default_checks() -> list[CheckFunc]:
 
 
 def _mask_text(text: str) -> str:
-    masked = text
+    """统一复用 SensitiveMaskFilter 脱敏，并对 Doctor 专有规则执行补充遮罩。"""
+    masked = SensitiveMaskFilter.mask_text(text)
     for pattern in SENSITIVE_PATTERNS:
         if pattern.groups >= 2:
             masked = pattern.sub(r"\1\2<REDACTED>", masked)
+        elif pattern.groups == 1:
+            masked = pattern.sub(r"\1<REDACTED>", masked)
         else:
             masked = pattern.sub("<REDACTED>", masked)
     return masked
@@ -302,7 +309,9 @@ def _tail_lines(path: Path, max_lines: int = 120, max_bytes: int = 256 * 1024) -
 
 
 def _parse_log_timestamp(line: str) -> Optional[datetime]:
-    """解析日志行中的时间戳。"""
+    """解析日志行中的时间戳，忽略带安全续行前缀的业务多行内容。"""
+    if line.startswith(LOG_CONTINUATION_PREFIX):
+        return None
     match = LOG_TIMESTAMP_PATTERN.search(line[:96])
     if not match:
         return None
@@ -374,9 +383,11 @@ def _aggregate_log_entries(
 
 
 def _find_error_lines(lines: list[str], max_matches: int = 12) -> list[str]:
-    """从近期日志中提取错误关键词命中的行。"""
+    """从近期日志中提取错误关键词命中的行，跳过防注入隔离的业务正文续行。"""
     matches: list[str] = []
     for line in lines:
+        if line.startswith(LOG_CONTINUATION_PREFIX):
+            continue
         if any(pattern.search(line) for pattern in LOG_ERROR_PATTERNS):
             matches.append(line)
     return matches[-max_matches:]
@@ -388,7 +399,7 @@ def _partition_error_lines(
     max_matches: int = 12,
 ) -> tuple[list[str], list[str]]:
     """
-    将主日志错误线索拆分为核心错误和插件子系统错误。
+    将主日志错误线索拆分为核心错误和插件子系统错误，忽略带安全续行前缀的业务多行载荷。
 
     :param lines: 近期日志行
     :param plugin_logger_names: 已发现的插件控制台 logger 名称
@@ -399,11 +410,16 @@ def _partition_error_lines(
     plugin_matches: list[str] = []
     plugin_context = False
     for line in lines:
+        if line.startswith(LOG_CONTINUATION_PREFIX):
+            continue
         if LOG_RECORD_PATTERN.search(line):
             logger_match = CONSOLE_LOGGER_PATTERN.search(line)
             console_logger = logger_match.group(1).strip().lower() if logger_match else ""
+            scope_head = console_logger.split("|", 1)[0].strip() if console_logger else ""
             plugin_context = (
                 console_logger in plugin_logger_names
+                or scope_head == "plugin"
+                or scope_head.startswith("plugin:")
                 or any(pattern.search(line) for pattern in PLUGIN_ERROR_PATTERNS)
             )
         if not any(pattern.search(line) for pattern in LOG_ERROR_PATTERNS):
@@ -820,8 +836,9 @@ def _check_frontend_assets(runner: DoctorRunnerProtocol) -> None:
 
 
 def _check_logs(runner: DoctorRunnerProtocol) -> None:
-    """扫描近期日志，并区分核心运行异常与插件扩展异常。"""
+    """扫描近期日志，优先检查系统与异常板块及主汇总日志，并区分核心异常与插件扩展异常。"""
     log_files = [
+        _backend_system_scope_log_file(),
         _backend_app_log_file(),
         _backend_stdio_log_file(),
         _frontend_stdio_log_file(),

@@ -1,4 +1,5 @@
 import json
+import re
 from typing import Any, Awaitable, Callable
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -8,8 +9,19 @@ from fastapi.responses import JSONResponse
 from app.api.apiv2_utils import OPENAPI_V2_PATH, V2ResponseMiddleware
 from app.core.config import settings
 from app.helper.locale import LocaleHelper
+from app.log import new_trace_id, reset_log_context, set_log_context
 from app.startup.lifecycle import lifespan
 from version import APP_VERSION
+
+_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+def _extract_request_trace_id(request: Request) -> str:
+    """从 X-Request-ID 请求头提取合法链路追踪 ID，缺失或非法时生成 8 位短十六进制 ID。"""
+    raw = (request.headers.get("x-request-id") or "").strip()
+    if raw and _SAFE_REQUEST_ID_RE.fullmatch(raw):
+        return raw
+    return new_trace_id()
 
 
 def _get_http_exception_message(detail: Any) -> str:
@@ -74,6 +86,23 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
     _app.add_middleware(V2ResponseMiddleware)
+
+    @_app.middleware("http")
+    async def log_trace_context_middleware(
+            request: Request,
+            call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        """
+        为每个 HTTP 请求绑定短链路追踪 ID（支持读取与透传 X-Request-ID）。
+        """
+        trace_id = _extract_request_trace_id(request)
+        log_token = set_log_context(trace_id=trace_id)
+        try:
+            response = await call_next(request)
+            response.headers.setdefault("X-Request-ID", trace_id)
+            return response
+        finally:
+            reset_log_context(log_token)
 
     @_app.middleware("http")
     async def locale_context_middleware(

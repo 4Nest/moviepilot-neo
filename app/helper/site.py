@@ -321,9 +321,11 @@ class SiteHealthSentinel:
                 "alerted": False,
                 "half_open_in_flight": False,
                 "half_open_started_ts": None,
+                "half_open_pending": False,
             })
             state["half_open_in_flight"] = False
             state["half_open_started_ts"] = None
+            state["half_open_pending"] = False
             if count_failure:
                 state["consecutive_fails"] += 1
             if error_reason:
@@ -345,7 +347,9 @@ class SiteHealthSentinel:
 
     @classmethod
     def release_half_open(cls, domain: str) -> None:
-        """半开试探被取消或未真正发出请求时释放占位锁，避免后续请求空等超时。"""
+        """
+        半开试探被取消或未真正发出请求时释放占位锁，同时保留半开探测护栏防止并发惊群。
+        """
         normalized_domain = cls._normalize_domain(domain)
         if not normalized_domain:
             return
@@ -354,6 +358,8 @@ class SiteHealthSentinel:
             if state and state.get("half_open_in_flight"):
                 state["half_open_in_flight"] = False
                 state["half_open_started_ts"] = None
+                # 保留半开待探测标记，确保下一批并发线程仍只放行单个试探令牌
+                state["half_open_pending"] = True
 
     @classmethod
     def is_circuit_open(cls, domain: str, consume_half_open: bool = True) -> Tuple[bool, Optional[str]]:
@@ -385,6 +391,7 @@ class SiteHealthSentinel:
                 state["consecutive_fails"] = max(0, threshold - 1)
                 state["half_open_in_flight"] = True
                 state["half_open_started_ts"] = now
+                state["half_open_pending"] = False
                 return False, None
             if state.get("half_open_in_flight"):
                 started_ts = state.get("half_open_started_ts")
@@ -392,6 +399,13 @@ class SiteHealthSentinel:
                     return True, cls._format_timestamp(started_ts + cls.HALF_OPEN_PROBE_TIMEOUT_SECONDS)
                 if not consume_half_open:
                     return False, None
+                state["half_open_started_ts"] = now
+                return False, None
+            if state.get("half_open_pending"):
+                if not consume_half_open:
+                    return False, None
+                state["half_open_pending"] = False
+                state["half_open_in_flight"] = True
                 state["half_open_started_ts"] = now
                 return False, None
             return False, None
@@ -712,17 +726,78 @@ class SitesHelper:
 
     @staticmethod
     def _apply_override(domain: str, entry: dict) -> dict:
-        """对资源目录中已改版为 API 的旧站点应用协议字段覆盖，保留数据库实时配置。"""
+        """对资源目录中已改版为 API 的旧站点应用协议字段覆盖，并始终返回独立副本防止共享模板串写。"""
+        merged = deepcopy(entry)
         override = SiteResourceRegistry.get_overrides().get(domain)
         if not override:
-            return entry
-        merged = deepcopy(entry)
+            return merged
         for key in _OVERRIDE_PROTOCOL_KEYS:
             if key in override:
                 merged[key] = deepcopy(override[key])
         if not merged.get("category") and override.get("category"):
             merged["category"] = deepcopy(override["category"])
         return merged
+
+    @staticmethod
+    def _bind_site_to_indexer(template: dict, site: Site) -> dict:
+        """将数据库活跃站点的实时配置绑定到独立深拷贝的索引器模板，避免原地覆写共享模板。"""
+        entry = deepcopy(template)
+        template_public = entry.get("public")
+        site_dict = site.to_dict()
+        entry.update(site_dict)
+        if site_dict.get("public") is None and template_public is not None:
+            entry["public"] = template_public
+        # 搜索器的 domain 是完整站点地址，数据库 domain 则是注册域名。
+        entry["domain"] = site.url or entry.get("domain")
+        return entry
+
+    @staticmethod
+    def _normalize_indexer_domain(item: dict) -> str:
+        """提取并规范化索引器条目对应的注册域名。"""
+        raw = item.get("domain") or item.get("url") or ""
+        return StringUtils.get_url_domain(raw) if raw else ""
+
+    @classmethod
+    def _dedupe_indexers(
+        cls,
+        indexers: list[dict],
+        active_sites_by_id: Optional[dict[int, Site]] = None,
+    ) -> list[dict]:
+        """按站点 ID 与规范化域名去重索引器列表，拦截底层共享模板原地覆写导致的重复条目。"""
+        deduped: list[dict] = []
+        seen_pairs: set[tuple[Any, str]] = set()
+        int_id_positions: dict[int, int] = {}
+        active_map = active_sites_by_id or {}
+
+        for item in indexers or []:
+            if not isinstance(item, dict):
+                continue
+            item_id = item.get("id")
+            item_domain = cls._normalize_indexer_domain(item)
+            pair_key = (item_id, item_domain)
+            if pair_key in seen_pairs:
+                continue
+
+            if isinstance(item_id, int) and not isinstance(item_id, bool):
+                existing_idx = int_id_positions.get(item_id)
+                if existing_idx is not None:
+                    expected_site = active_map.get(item_id)
+                    expected_domain = (
+                        StringUtils.get_url_domain(expected_site.domain or expected_site.url)
+                        if expected_site and (expected_site.domain or expected_site.url)
+                        else ""
+                    )
+                    existing_domain = cls._normalize_indexer_domain(deduped[existing_idx])
+                    if expected_domain and item_domain == expected_domain and existing_domain != expected_domain:
+                        seen_pairs.discard((item_id, existing_domain))
+                        deduped[existing_idx] = item
+                        seen_pairs.add(pair_key)
+                    continue
+                int_id_positions[item_id] = len(deduped)
+
+            seen_pairs.add(pair_key)
+            deduped.append(item)
+        return deduped
 
     @staticmethod
     def _build_indexer(
@@ -739,9 +814,13 @@ class SitesHelper:
                 if base.get(key) and (entry.get(key) is None or isinstance(entry.get(key), bool)):
                     entry[key] = deepcopy(base[key])
         if site:
-            entry.update(site.to_dict())
+            template_public = entry.get("public")
+            site_dict = site.to_dict()
+            entry.update(site_dict)
+            if site_dict.get("public") is None and template_public is not None:
+                entry["public"] = template_public
             # 搜索器的 domain 是完整站点地址，数据库 domain 则是注册域名。
-            entry["domain"] = site.url
+            entry["domain"] = site.url or entry.get("domain")
         return entry
 
     def get_indexer(self, domain: str) -> dict:
@@ -749,7 +828,16 @@ class SitesHelper:
         norm_domain = StringUtils.get_url_domain(domain)
         indexer = self._resource.get_indexer(domain)
         if indexer:
-            return self._apply_override(norm_domain, indexer)
+            entry = self._apply_override(norm_domain, indexer)
+            entry_domain = self._normalize_indexer_domain(entry)
+            if norm_domain and entry_domain and entry_domain != norm_domain:
+                site = SiteOper().get_by_domain(norm_domain)
+                if site:
+                    entry = self._apply_override(
+                        norm_domain,
+                        self._bind_site_to_indexer(entry, site),
+                    )
+            return entry
         if self._resource.auth_level < 2:
             return {}
         overrides_map = SiteResourceRegistry.get_overrides()
@@ -776,7 +864,16 @@ class SitesHelper:
         norm_domain = StringUtils.get_url_domain(domain)
         indexer = await self._resource.async_get_indexer(domain)
         if indexer:
-            return self._apply_override(norm_domain, indexer)
+            entry = self._apply_override(norm_domain, indexer)
+            entry_domain = self._normalize_indexer_domain(entry)
+            if norm_domain and entry_domain and entry_domain != norm_domain:
+                site = await SiteOper().async_get_by_domain(norm_domain)
+                if site:
+                    entry = self._apply_override(
+                        norm_domain,
+                        self._bind_site_to_indexer(entry, site),
+                    )
+            return entry
         if self._resource.auth_level < 2:
             return {}
         overrides_map = SiteResourceRegistry.get_overrides()
@@ -798,46 +895,117 @@ class SitesHelper:
             source_map=supplements_map,
         )
 
+    @classmethod
+    def _find_missing_active_sites(
+        cls,
+        indexers: list[dict],
+        sites: list[Site],
+    ) -> list[Site]:
+        """找出底层索引器返回结果中缺失（例如被共享模板别名覆写）的活跃数据库站点。"""
+        present_id_domains: set[tuple[Any, str]] = set()
+        present_domains: set[str] = set()
+        for item in indexers or []:
+            if not isinstance(item, dict):
+                continue
+            item_domain = cls._normalize_indexer_domain(item)
+            if item_domain:
+                present_domains.add(item_domain)
+                present_id_domains.add((item.get("id"), item_domain))
+
+        missing: list[Site] = []
+        for site in sites or []:
+            if not site.is_active:
+                continue
+            site_domain = StringUtils.get_url_domain(site.domain or site.url)
+            if not site_domain:
+                continue
+            if site.id is not None:
+                if (site.id, site_domain) in present_id_domains:
+                    continue
+            elif site_domain in present_domains:
+                continue
+            missing.append(site)
+        return missing
+
     def _merge_indexers(
         self,
         indexers: list[dict],
         sites: list[Site],
         bases: Optional[dict[str, dict]] = None,
+        recovered_templates: Optional[dict[str, dict]] = None,
     ) -> list[dict]:
         overrides_map = SiteResourceRegistry.get_overrides()
         supplements_map = SiteResourceRegistry.get_supplements()
+        active_sites_by_id = {
+            site.id: site
+            for site in (sites or [])
+            if site.is_active and isinstance(site.id, int) and not isinstance(site.id, bool)
+        }
         upgraded = [
             self._apply_override(
-                StringUtils.get_url_domain(item.get("domain") or item.get("url")),
+                self._normalize_indexer_domain(item),
                 item,
             )
-            for item in indexers
+            for item in (indexers or [])
+            if isinstance(item, dict)
         ]
-        domains = {StringUtils.get_url_domain(item.get("domain") or item.get("url")) for item in upgraded}
+        deduped_upgraded = self._dedupe_indexers(upgraded, active_sites_by_id=active_sites_by_id)
+        present_id_domains = {
+            (item.get("id"), self._normalize_indexer_domain(item))
+            for item in deduped_upgraded
+        }
+        present_domains = {
+            self._normalize_indexer_domain(item)
+            for item in deduped_upgraded
+            if self._normalize_indexer_domain(item)
+        }
         extra_entries = []
-        for site in sites:
-            if not site.is_active or site.domain in domains:
+        for site in sites or []:
+            if not site.is_active:
                 continue
-            if site.domain in overrides_map:
+            site_domain = StringUtils.get_url_domain(site.domain or site.url)
+            if not site_domain:
+                continue
+            if site.id is not None:
+                if (site.id, site_domain) in present_id_domains:
+                    continue
+            elif site_domain in present_domains:
+                continue
+
+            if site_domain in overrides_map:
                 extra_entries.append(
-                    self._build_indexer(site.domain, site, source_map=overrides_map)
+                    self._build_indexer(site_domain, site, source_map=overrides_map)
                 )
-            elif site.domain in supplements_map:
+            elif site_domain in supplements_map:
                 extra_entries.append(
                     self._build_indexer(
-                        site.domain,
+                        site_domain,
                         site,
-                        base=(bases or {}).get(site.domain),
+                        base=(bases or {}).get(site_domain),
                         source_map=supplements_map,
                     )
                 )
-        return sorted([*upgraded, *extra_entries], key=lambda item: item.get("pri") or 0)
+            else:
+                template = (recovered_templates or {}).get(site_domain)
+                if isinstance(template, dict) and template:
+                    extra_entries.append(
+                        self._apply_override(
+                            site_domain,
+                            self._bind_site_to_indexer(template, site),
+                        )
+                    )
+        merged = self._dedupe_indexers(
+            [*deduped_upgraded, *extra_entries],
+            active_sites_by_id=active_sites_by_id,
+        )
+        return sorted(merged, key=lambda item: item.get("pri") or 0)
 
     def get_indexers(self) -> list[dict]:
         """返回已启用站点，未添加或已停用的补充站点不参与搜索和订阅。"""
         indexers = self._resource.get_indexers()
         if self._resource.auth_level < 2:
-            return indexers
+            return self._dedupe_indexers([deepcopy(item) for item in (indexers or []) if isinstance(item, dict)])
+        overrides_map = SiteResourceRegistry.get_overrides()
         supplements_map = SiteResourceRegistry.get_supplements()
         sites = SiteOper().list_active()
         bases = {
@@ -845,13 +1013,27 @@ class SitesHelper:
             for site in sites
             if site.domain in supplements_map and supplements_map[site.domain].get("alias_of")
         }
-        return self._merge_indexers(indexers, sites, bases=bases)
+        recovered_templates: dict[str, dict] = {}
+        for missing_site in self._find_missing_active_sites(indexers, sites):
+            site_domain = StringUtils.get_url_domain(missing_site.domain or missing_site.url)
+            if not site_domain or site_domain in overrides_map or site_domain in supplements_map:
+                continue
+            template = self._resource.get_indexer(missing_site.domain or missing_site.url)
+            if isinstance(template, dict) and template:
+                recovered_templates[site_domain] = deepcopy(template)
+        return self._merge_indexers(
+            indexers,
+            sites,
+            bases=bases,
+            recovered_templates=recovered_templates,
+        )
 
     async def async_get_indexers(self) -> list[dict]:
         """异步返回已启用站点。"""
         indexers = await self._resource.async_get_indexers()
         if self._resource.auth_level < 2:
-            return indexers
+            return self._dedupe_indexers([deepcopy(item) for item in (indexers or []) if isinstance(item, dict)])
+        overrides_map = SiteResourceRegistry.get_overrides()
         supplements_map = SiteResourceRegistry.get_supplements()
         sites = await SiteOper().async_list_active()
         bases = {
@@ -859,4 +1041,17 @@ class SitesHelper:
             for site in sites
             if site.domain in supplements_map and supplements_map[site.domain].get("alias_of")
         }
-        return self._merge_indexers(indexers, sites, bases=bases)
+        recovered_templates: dict[str, dict] = {}
+        for missing_site in self._find_missing_active_sites(indexers, sites):
+            site_domain = StringUtils.get_url_domain(missing_site.domain or missing_site.url)
+            if not site_domain or site_domain in overrides_map or site_domain in supplements_map:
+                continue
+            template = await self._resource.async_get_indexer(missing_site.domain or missing_site.url)
+            if isinstance(template, dict) and template:
+                recovered_templates[site_domain] = deepcopy(template)
+        return self._merge_indexers(
+            indexers,
+            sites,
+            bases=bases,
+            recovered_templates=recovered_templates,
+        )

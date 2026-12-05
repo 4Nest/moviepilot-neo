@@ -573,7 +573,7 @@ class SubscribeEndpointTest(TestCase):
         )
 
         with patch(
-            "app.api.endpoints.subscribe.MetaInfo",
+            "app.chain._subscribe_state.MetaInfo",
             return_value=SimpleNamespace(name="测试剧集", begin_season=None),
         ), patch(
             "app.api.endpoints.subscribe.SubscribeChain.async_add",
@@ -740,10 +740,10 @@ class SubscribeEndpointTest(TestCase):
                 "lack_episode",
                 "manual_total_episode",
                 "note",
-                "state",
                 "version_progress",
             ],
         )
+        self.assertEqual(payload["subscribe_info"]["state"], "S")
         self.assertEqual(payload["subscribe_info"]["note"], [])
         self.assertEqual(payload["subscribe_info"]["lack_episode"], 10)
         self.assertEqual(payload["subscribe_info"]["manual_total_episode"], 0)

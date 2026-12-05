@@ -233,6 +233,24 @@ class SiteOper(DbOper):
         """
         return SiteUserData.get_latest(self._db)
 
+    def delete_userdata_before(
+            self,
+            before_day: str,
+            limit: Optional[int] = 500,
+    ) -> int:
+        """
+        分批删除指定日期之前的站点用户数据快照。
+
+        :param before_day: 截止日期字符串（YYYY-MM-DD，早于该日期的记录将被清理）
+        :param limit: 单批最大删除条数
+        :return: 本批实际删除记录数
+        """
+        return SiteUserData.delete_before(
+            db=self._db,
+            before_day=before_day,
+            limit=limit,
+        )
+
     def get_icon_by_domain(self, domain: str) -> SiteIcon:
         """
         按域名获取站点图标

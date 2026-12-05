@@ -127,7 +127,9 @@ class TemplateContextBuilder:
             # 年份
             "year": mediainfo.year or context.get("year"),
             # 媒体标题 + 年份
-            "title_year": mediainfo.title_year or context.get("title_year"),
+            "title_year": cls.__convert_invalid_characters(
+                mediainfo.title_year or context.get("title_year")
+            ),
         }
 
         _meta_season = context.get("season")
@@ -182,7 +184,7 @@ class TemplateContextBuilder:
             return
 
         episode_data = {"episode_title": None, "episode_date": None}
-        if meta.begin_episode and episodes:
+        if meta.begin_episode is not None and episodes:
             for episode in episodes:
                 if episode.episode_number == meta.begin_episode:
                     episode_data.update({
@@ -191,6 +193,9 @@ class TemplateContextBuilder:
                     })
                     break
 
+        meta_title_year = (
+            f"{meta.name} ({meta.year})" if meta.year else meta.name
+        )
         meta_info = {
             # 原文件名
             "original_name": meta.title,
@@ -201,8 +206,9 @@ class TemplateContextBuilder:
             # 年份
             "year": meta.year,
             # 名字 + 年份
-            "title_year": context.get("title_year") or "%s (%s)" % (
-                meta.name, meta.year) if meta.year else meta.name,
+            "title_year": cls.__convert_invalid_characters(
+                context.get("title_year") or meta_title_year
+            ),
             # 季号
             "season": meta.season_seq,
             # Sxx

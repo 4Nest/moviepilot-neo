@@ -324,3 +324,21 @@ class TransferHistoryOper(DbOper):
         :param date: 日期
         """
         return TransferHistory.list_by_date(self._db, date)
+
+    def delete_before(
+            self,
+            before_time: str,
+            limit: Optional[int] = 500,
+    ) -> int:
+        """
+        分批删除指定时间之前的整理历史记录。
+
+        :param before_time: 截止时间字符串（早于该时间的记录将被清理）
+        :param limit: 单批最大删除条数
+        :return: 本批实际删除记录数
+        """
+        return TransferHistory.delete_before(
+            db=self._db,
+            before_time=before_time,
+            limit=limit,
+        )

@@ -4,7 +4,6 @@ import copy
 import hashlib
 import json
 import re
-import shutil
 import time
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, List, Optional, Tuple, Set, Dict, Union
@@ -13,10 +12,9 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 from app import schemas
 from app.chain import ChainBase
 from app.chain.media import MediaChain
-from app.chain.storage import StorageChain
 from app.core.cache import FileCache
 from app.core.config import settings, global_vars
-from app.core.context import MediaInfo, SubtitleInfo, TorrentInfo, Context
+from app.core.context import MediaInfo, TorrentInfo, Context
 from app.core.event import eventmanager, Event
 from app.core.meta import MetaBase
 from app.core.metainfo import MetaInfo
@@ -24,7 +22,11 @@ from app.db.downloadfailure_oper import DownloadFailureOper
 from app.db.downloadhistory_oper import DownloadHistoryOper
 from app.db.mediaserver_oper import MediaServerOper
 from app.db.site_oper import SiteOper
-from app.helper.directory import DirectoryHelper, validate_download_save_path
+from app.helper.directory import (
+    DirectoryHelper,
+    build_download_classification_path,
+    validate_download_save_path,
+)
 from app.helper.interaction import (
     PendingSlashInteraction,
     SlashInteractionManager,
@@ -36,17 +38,13 @@ from app.helper.interaction import (
 )
 from app.helper.mediaserver import MediaServerHelper
 from app.helper.service import ServiceConfigHelper
-from app.helper.thread import ThreadHelper
 from app.helper.torrent import (
     TorrentHelper,
     episode_selection_for_context,
+    is_expiring_download_url,
     select_torrent_files,
 )
 from app.log import logger
-from app.modules.indexer.spider.fluxtorrent import (
-    FluxTorrentSpider,
-    is_fluxtorrent_download_url,
-)
 from app.schemas import ExistMediaInfo, FileURI, MediaServerQueryError, NotExistMediaInfo, DownloaderTorrent, Notification, ResourceSelectionEventData, \
     ResourceDownloadEventData
 from app.schemas.types import MediaType, TorrentStatus, EventType, MessageChannel, NotificationType, ContentType, \
@@ -54,11 +52,11 @@ from app.schemas.types import MediaType, TorrentStatus, EventType, MessageChanne
 from app.utils.http import RequestUtils
 from app.utils.media import build_media_key, resolve_media_identity
 from app.utils.string import StringUtils
-from app.utils.system import SystemUtils
 
 
 DOWNLOAD_FAILURE_RESOURCE_TTL_SECONDS = 24 * 60 * 60
 DOWNLOAD_FAILURE_TRANSIENT_TTL_SECONDS = 60 * 60
+DOWNLOAD_FAILURE_PROBE_TTL_SECONDS = 5 * 60
 DOWNLOAD_FAILURE_RESOURCE_ERROR_KEYWORDS = (
     "无法读取种子文件",
     "下载种子内容为空",
@@ -79,10 +77,33 @@ class DownloadChain(ChainBase):
     下载处理链
     """
 
-    _SUBTITLE_ARCHIVE_FORMATS = {
-        ".zip": "zip",
-        ".rar": "rar",
-    }
+    # 兼容层直链网关会拒绝宿主默认 UA，通过通用 URL 特征自动切换为标准浏览器标识
+    _BROWSER_UA_URL_MARKERS: Tuple[str, ...] = ("/api/v1/compat/nexusphp/",)
+
+    @classmethod
+    def _requires_browser_user_agent(cls, url: Optional[str]) -> bool:
+        """判断下载地址是否命中需要标准浏览器 User-Agent 的兼容层接口协议。"""
+        if not url:
+            return False
+        url_text = str(url)
+        return any(marker in url_text for marker in cls._BROWSER_UA_URL_MARKERS)
+
+    @classmethod
+    def _resolve_download_user_agent(
+            cls,
+            url: Optional[str],
+            ua: Optional[str] = None,
+            *,
+            fallback_ua: Optional[str] = None,
+    ) -> Optional[str]:
+        """
+        解析换票与下载种子使用的 User-Agent，解耦具体索引器爬虫类。
+
+        对要求标准浏览器标识的兼容层接口，当未显式配置或仍为默认宿主 UA 时切换为标准浏览器 UA。
+        """
+        if cls._requires_browser_user_agent(url) and (not ua or ua == settings.USER_AGENT):
+            return str(settings.NORMAL_USER_AGENT)
+        return ua or fallback_ua
 
     @staticmethod
     def _normalize_indirect_download_url(url: str, base_url: Optional[str] = None) -> str:
@@ -112,10 +133,28 @@ class DownloadChain(ChainBase):
         if not media:
             return set()
         source, media_id = resolve_media_identity(media=media)
+        tmdb_id = getattr(media, "tmdb_id", None)
+        douban_id = getattr(media, "douban_id", None)
+        bangumi_id = getattr(media, "bangumi_id", None)
+        anilist_id = getattr(media, "anilist_id", None)
+        imdb_id = getattr(media, "imdb_id", None)
         values = {
-            media.tmdb_id, media.douban_id, media.bangumi_id, media.anilist_id,
+            tmdb_id,
+            douban_id,
+            bangumi_id,
+            anilist_id,
             build_media_key(source, media_id),
         }
+        for field_source, field_value in (
+            ("themoviedb", tmdb_id),
+            ("douban", douban_id),
+            ("bangumi", bangumi_id),
+            ("anilist", anilist_id),
+        ):
+            if field_value is not None and str(field_value).strip():
+                values.add(build_media_key(field_source, field_value))
+        if imdb_id is not None and str(imdb_id).strip():
+            values.add(f"imdb:{str(imdb_id).strip()}")
         return {str(value) for value in values if value is not None and str(value)}
 
     @classmethod
@@ -124,66 +163,94 @@ class DownloadChain(ChainBase):
         return media_key is not None and str(media_key) in cls._media_identity_keys(media)
 
     @staticmethod
-    def _safe_subtitle_file_name(file_name: str, fallback_name: str) -> str:
+    def _resolve_target_media_keys(
+        mediainfo: Optional[MediaInfo] = None,
+        source: Optional[str] = None,
+    ) -> Tuple[Set[str], Optional[MediaType]]:
         """
-        生成安全的字幕文件名。
+        提取目标媒体的带来源前缀规范身份键集合与媒体类型，供电影下载分支做身份复核。
         """
-        file_name = Path(file_name or fallback_name).name
-        if not Path(file_name).suffix and Path(fallback_name).suffix:
-            file_name = f"{file_name}{Path(fallback_name).suffix}"
-        return file_name
+        keys: Set[str] = set()
+        target_type: Optional[MediaType] = None
 
-    @staticmethod
-    def _is_subtitle_archive(file_name: str) -> bool:
-        """
-        判断是否为字幕压缩包。
-        """
-        return Path(file_name).suffix.lower() in DownloadChain._SUBTITLE_ARCHIVE_FORMATS
+        def _collect_prefixed_keys(
+            *,
+            primary_source: Optional[str] = None,
+            primary_id: Optional[Any] = None,
+            tmdb_id: Optional[Any] = None,
+            douban_id: Optional[Any] = None,
+            bangumi_id: Optional[Any] = None,
+            anilist_id: Optional[Any] = None,
+            imdb_id: Optional[Any] = None,
+        ) -> None:
+            primary_key = build_media_key(primary_source, primary_id)
+            if primary_key:
+                keys.add(primary_key)
+            for field_source, field_value in (
+                ("themoviedb", tmdb_id),
+                ("douban", douban_id),
+                ("bangumi", bangumi_id),
+                ("anilist", anilist_id),
+            ):
+                if field_value is not None and str(field_value).strip():
+                    built = build_media_key(field_source, field_value)
+                    if built:
+                        keys.add(built)
+            if not keys and imdb_id is not None and str(imdb_id).strip():
+                keys.add(f"imdb:{str(imdb_id).strip()}")
 
-    @classmethod
-    def _subtitle_archive_format(cls, file_name: str) -> Optional[str]:
-        """
-        获取字幕压缩包格式。
-        """
-        return cls._SUBTITLE_ARCHIVE_FORMATS.get(Path(file_name).suffix.lower())
+        if mediainfo is not None:
+            raw_type = getattr(mediainfo, "type", None)
+            if isinstance(raw_type, MediaType):
+                target_type = raw_type
+            elif isinstance(raw_type, str) and raw_type:
+                try:
+                    target_type = MediaType(raw_type)
+                except ValueError:
+                    target_type = None
+            m_source, m_id = resolve_media_identity(media=mediainfo)
+            _collect_prefixed_keys(
+                primary_source=m_source,
+                primary_id=m_id,
+                tmdb_id=getattr(mediainfo, "tmdb_id", None),
+                douban_id=getattr(mediainfo, "douban_id", None),
+                bangumi_id=getattr(mediainfo, "bangumi_id", None),
+                anilist_id=getattr(mediainfo, "anilist_id", None),
+                imdb_id=getattr(mediainfo, "imdb_id", None),
+            )
+            return keys, target_type
 
-    @staticmethod
-    def _is_subtitle_file(file_name: str) -> bool:
-        """
-        判断是否为支持的字幕文件。
-        """
-        return Path(file_name).suffix.lower() in settings.RMT_SUBEXT
-
-    @classmethod
-    def _get_subtitle_working_dir(
-            cls,
-            storage_chain: StorageChain,
-            storage: str,
-            target_path: Path,
-    ) -> Tuple[Optional[schemas.FileItem], str]:
-        """
-        获取字幕保存目录，返回失败原因供前端展示。
-        """
-        try:
-            working_dir_item = storage_chain.get_folder(storage, target_path)
-        except Exception as err:
-            message = f"下载目录获取失败，无法保存字幕：{target_path} - {str(err)}"
-            logger.error(message)
-            return None, message
-
-        if not working_dir_item:
-            message = f"下载目录不存在，无法保存字幕：{target_path}"
-            logger.error(message)
-            return None, message
-        return working_dir_item, ""
-
-    @staticmethod
-    def _detect_subtitle_fallback_name(subtitle: SubtitleInfo, content: bytes) -> str:
-        """
-        根据响应内容生成兜底字幕文件名。
-        """
-        suffix = ".zip" if content.startswith(b"PK") else ".srt"
-        return f"{subtitle.title or subtitle.subtitle_id or 'subtitle'}{suffix}"
+        if source and str(source).startswith("Subscribe|"):
+            raw_json = str(source).split("|", 1)[1]
+            try:
+                payload = json.loads(raw_json)
+            except (TypeError, ValueError):
+                payload = None
+            if isinstance(payload, dict):
+                raw_type = payload.get("type")
+                if isinstance(raw_type, str) and raw_type:
+                    try:
+                        target_type = MediaType(raw_type)
+                    except ValueError:
+                        target_type = None
+                m_source, m_id = resolve_media_identity(
+                    source=payload.get("media_source"),
+                    media_id=payload.get("media_id"),
+                    tmdbid=payload.get("tmdbid"),
+                    doubanid=payload.get("doubanid"),
+                    bangumiid=payload.get("bangumiid"),
+                    anilistid=payload.get("anilistid"),
+                )
+                _collect_prefixed_keys(
+                    primary_source=m_source,
+                    primary_id=m_id,
+                    tmdb_id=payload.get("tmdbid"),
+                    douban_id=payload.get("doubanid"),
+                    bangumi_id=payload.get("bangumiid"),
+                    anilist_id=payload.get("anilistid"),
+                    imdb_id=payload.get("imdbid"),
+                )
+        return keys, target_type
 
     @staticmethod
     def _resolve_media_download_dir(
@@ -194,11 +261,13 @@ class DownloadChain(ChainBase):
         根据媒体信息解析下载目录。
         """
         storage = 'local'
+        if isinstance(save_path, str):
+            save_path = save_path.strip() or None
         if save_path is not None:
             try:
                 validated_save_path = validate_download_save_path(save_path)
             except ValueError as err:
-                logger.warn(str(err))
+                logger.warning(f"下载保存路径校验失败（{save_path}）：{err}")
                 return None, None, str(err)
             if re.match(r"^[A-Za-z]:/", validated_save_path):
                 target_dir = Path(validated_save_path)
@@ -250,251 +319,11 @@ class DownloadChain(ChainBase):
         :param media_info: 媒体信息
         :return: 应传给存储或下载器的媒体下载目录
         """
-        download_dir = root_path
-        if not dir_info.media_type and dir_info.download_type_folder:
-            download_dir = download_dir / media_info.type.value
-        if not dir_info.media_category and dir_info.download_category_folder and media_info.category:
-            download_dir = download_dir / media_info.category
-        return download_dir
-
-    @staticmethod
-    def _upload_subtitle_file(
-            storage_chain: StorageChain,
-            storage: str,
-            working_dir_item: schemas.FileItem,
-            subtitle_file: Path,
-    ) -> Tuple[Optional[str], str]:
-        """
-        上传单个字幕文件到目标目录。
-        """
-        target_sub_file = Path(working_dir_item.path) / subtitle_file.name
-        if storage_chain.get_file_item(storage, target_sub_file):
-            logger.info(f"字幕文件已存在：{target_sub_file}")
-            return target_sub_file.as_posix(), ""
-        logger.info(f"转移字幕 {subtitle_file} 到 {target_sub_file} ...")
-        uploaded = storage_chain.upload_file(working_dir_item, subtitle_file)
-        if uploaded:
-            return uploaded.path, ""
-        message = f"保存字幕文件失败：{target_sub_file}"
-        logger.error(message)
-        return None, message
-
-    @staticmethod
-    def _build_subtitle_download_error(response) -> str:
-        """
-        从字幕下载响应中提取前端可展示的失败原因。
-        """
-        status_code = getattr(response, "status_code", None)
-        reason = getattr(response, "reason", "") or ""
-        message = "下载字幕文件失败"
-        if status_code:
-            message = f"{message}，状态码：{status_code}"
-            if reason:
-                message = f"{message} {reason}"
-        try:
-            response_text = (getattr(response, "text", "") or "").strip()
-            response_text = re.sub(r"\s+", " ", response_text)
-            if response_text:
-                message = f"{message}：{response_text[:200]}"
-        except Exception as err:
-            logger.debug(f"读取字幕下载失败响应内容失败：{str(err)}")
-        return message
-
-    def _save_subtitle_response(
-            self,
-            subtitle: SubtitleInfo,
-            response,
-            storage: str,
-            target_dir: Path,
-    ) -> Tuple[bool, str, List[str]]:
-        """
-        保存字幕下载响应到目标目录。
-        """
-        fallback_name = self._detect_subtitle_fallback_name(subtitle, response.content)
-        file_name = subtitle.file_name or TorrentHelper.get_url_filename(response, subtitle.enclosure)
-        if not Path(file_name).suffix:
-            file_name = fallback_name
-        file_name = self._safe_subtitle_file_name(
-            file_name=file_name,
-            fallback_name=fallback_name,
+        return build_download_classification_path(
+            root_path=root_path,
+            dir_info=dir_info,
+            media_info=media_info,
         )
-        if not self._is_subtitle_archive(file_name) and not self._is_subtitle_file(file_name):
-            message = f"下载链接不是支持的字幕文件：{file_name}"
-            logger.warn(f"{message}，链接：{subtitle.enclosure}")
-            return False, message, []
-
-        storage_chain = StorageChain()
-        working_dir_item, message = self._get_subtitle_working_dir(
-            storage_chain=storage_chain,
-            storage=storage,
-            target_path=target_dir,
-        )
-        if not working_dir_item:
-            return False, message, []
-
-        saved_files = []
-        temp_file = settings.TEMP_PATH / file_name
-        temp_extract_dir = temp_file.with_name(temp_file.stem)
-        try:
-            settings.TEMP_PATH.mkdir(parents=True, exist_ok=True)
-            temp_file.write_bytes(response.content)
-            if self._is_subtitle_archive(file_name):
-                try:
-                    SystemUtils.unpack_archive(
-                        temp_file,
-                        temp_extract_dir,
-                        archive_format=self._subtitle_archive_format(file_name),
-                    )
-                except Exception as err:
-                    message = f"字幕压缩包解压失败：{str(err)}"
-                    logger.error(f"{message}，文件：{temp_file}")
-                    return False, message, []
-                for sub_file in SystemUtils.list_files(temp_extract_dir, settings.RMT_SUBEXT):
-                    uploaded_path, message = self._upload_subtitle_file(
-                        storage_chain=storage_chain,
-                        storage=storage,
-                        working_dir_item=working_dir_item,
-                        subtitle_file=sub_file,
-                    )
-                    if uploaded_path:
-                        saved_files.append(uploaded_path)
-                    elif message:
-                        logger.error(message)
-            else:
-                uploaded_path, message = self._upload_subtitle_file(
-                    storage_chain=storage_chain,
-                    storage=storage,
-                    working_dir_item=working_dir_item,
-                    subtitle_file=temp_file,
-                )
-                if uploaded_path:
-                    saved_files.append(uploaded_path)
-                elif message:
-                    return False, message, []
-            if not saved_files:
-                message = "未保存任何字幕文件"
-                logger.error(message)
-                return False, message, []
-            return True, "字幕文件保存成功", saved_files
-        except Exception as err:
-            message = f"保存字幕文件失败：{str(err)}"
-            logger.error(message)
-            return False, message, []
-        finally:
-            try:
-                if temp_extract_dir.exists():
-                    shutil.rmtree(temp_extract_dir)
-                if temp_file.exists():
-                    temp_file.unlink()
-            except Exception as err:
-                logger.error(f"删除临时字幕文件失败：{str(err)}")
-
-    def download_subtitle(
-            self,
-            subtitle: SubtitleInfo,
-            media_source: Optional[str] = None,
-            media_id: Optional[str] = None,
-            tmdbid: Optional[int] = None,
-            doubanid: Optional[str] = None,
-            save_path: Optional[str] = None,
-            username: Optional[str] = None,
-            bangumiid: Optional[int] = None,
-            anilistid: Optional[int] = None,
-    ) -> Tuple[bool, str, List[str]]:
-        """
-        下载字幕文件并保存到媒体对应的下载目录。
-
-        :param subtitle: 字幕搜索结果
-        :param media_source: 媒体数据源
-        :param media_id: 数据源原生ID
-        :param tmdbid: TMDB ID
-        :param doubanid: 豆瓣 ID
-        :param bangumiid: Bangumi ID
-        :param anilistid: AniList ID
-        :param save_path: 保存路径
-        :param username: 调用下载的用户名
-        :return: 成功状态、提示消息、保存文件列表
-        """
-        if not subtitle or not subtitle.enclosure:
-            return False, "字幕下载链接为空", []
-
-        metainfo = MetaInfo(title=subtitle.title, subtitle=subtitle.description)
-        mediainfo = self.recognize_media(
-            meta=metainfo,
-            source=media_source,
-            mediaid=media_id,
-            tmdbid=tmdbid,
-            doubanid=doubanid,
-            bangumiid=bangumiid,
-            anilistid=anilistid,
-        )
-        if not mediainfo:
-            return False, "无法识别媒体信息", []
-        mediainfo = MediaChain().supplement_tmdb_info(mediainfo, metainfo)
-
-        storage, target_dir, error_msg = self._resolve_media_download_dir(
-            media_info=mediainfo,
-            save_path=save_path,
-        )
-        if not target_dir:
-            return False, error_msg or "未找到下载目录", []
-
-        request = RequestUtils(
-            cookies=subtitle.site_cookie,
-            ua=subtitle.site_ua or settings.USER_AGENT,
-            proxies=settings.PROXY if subtitle.site_proxy else None,
-        )
-        try:
-            response = request.get_res(subtitle.enclosure, raise_exception=True)
-        except Exception as err:
-            message = f"下载字幕文件失败：{str(err)}"
-            logger.error(message)
-            return False, message, []
-        if response is None:
-            return False, "下载字幕文件失败：未收到站点响应", []
-        if response.status_code != 200:
-            message = self._build_subtitle_download_error(response)
-            logger.error(message)
-            return False, message, []
-
-        success, message, saved_files = self._save_subtitle_response(
-            subtitle=subtitle,
-            response=response,
-            storage=storage,
-            target_dir=target_dir,
-        )
-        if not success:
-            return False, message, []
-
-        logger.info(
-            f"{mediainfo.title_year} 字幕下载完成：{subtitle.site_name} - {subtitle.title}，用户：{username}"
-        )
-        return True, "字幕下载成功", saved_files
-
-    def _submit_download_added_task(
-            self,
-            context: Context,
-            download_dir: Path,
-            torrent_content: Union[str, bytes],
-    ) -> None:
-        """
-        后台执行下载成功后的附加处理，避免站点字幕下载阻塞添加下载响应。
-        """
-
-        def _run_download_added() -> None:
-            try:
-                self.download_added(
-                    context=context,
-                    download_dir=download_dir,
-                    torrent_content=torrent_content,
-                )
-            except Exception as e:
-                logger.error(f"执行下载成功后处理失败：{str(e)}")
-
-        try:
-            ThreadHelper().submit(_run_download_added)
-        except Exception as err:
-            logger.error(f"提交下载成功后处理后台任务失败：{str(err)}")
 
     @staticmethod
     def _is_subscribe_source(source: Optional[str]) -> bool:
@@ -542,6 +371,9 @@ class DownloadChain(ChainBase):
                 values = params.get(param_name)
                 if values:
                     return f"{parsed.netloc}:{param_name}={values[0]}"
+            dl_match = re.match(r"^/dl/(\d+)/[^/]+/?$", parsed.path or "")
+            if parsed.netloc and dl_match:
+                return f"{parsed.netloc}:dl={dl_match.group(1)}"
             if parsed.netloc and parsed.path:
                 return f"{parsed.netloc}{parsed.path}"
 
@@ -587,10 +419,16 @@ class DownloadChain(ChainBase):
         return hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
 
     @staticmethod
-    def _download_failure_ttl(error_msg: Optional[str]) -> int:
+    def _download_failure_ttl(error_msg: Optional[str], episode_probe: bool = False) -> int:
         """
         按失败原因确定资源冷却时间。
+
+        :param error_msg: 失败原因文本
+        :param episode_probe: 是否来自拆包/多季集数探测，探测失败仅记短暂瞬时冷却
+        :return: 冷却时长（秒）
         """
+        if episode_probe:
+            return DOWNLOAD_FAILURE_PROBE_TTL_SECONDS
         error_text = str(error_msg or "").lower()
         if error_text.startswith(("换票失败：", "临时下载地址失效：")):
             return DOWNLOAD_FAILURE_TRANSIENT_TTL_SECONDS
@@ -605,6 +443,7 @@ class DownloadChain(ChainBase):
             downloader: Optional[str] = None,
             source: Optional[str] = None,
             episodes: Optional[Set[int]] = None,
+            episode_probe: bool = False,
     ) -> Optional[str]:
         """
         记录资源级下载失败，并返回本次失败指纹。
@@ -617,7 +456,9 @@ class DownloadChain(ChainBase):
         now_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_timestamp))
         next_retry_at = time.strftime(
             "%Y-%m-%d %H:%M:%S",
-            time.localtime(now_timestamp + self._download_failure_ttl(error_msg)),
+            time.localtime(
+                now_timestamp + self._download_failure_ttl(error_msg, episode_probe=episode_probe)
+            ),
         )
         media = context.media_info
         media_source, media_id = resolve_media_identity(media=media)
@@ -808,11 +649,7 @@ class DownloadChain(ChainBase):
         request_cookie = cookie if request_params.get("cookie") else None
         raw_headers = request_params.get("header")
         proxy = request_params.get("proxy")
-        effective_ua = (
-            FluxTorrentSpider.get_user_agent(ua)
-            if is_fluxtorrent_download_url(request_url) and (not ua or ua == settings.USER_AGENT)
-            else ua
-        )
+        effective_ua = self._resolve_download_user_agent(request_url, ua)
         headers = dict(raw_headers) if isinstance(raw_headers, dict) else raw_headers
         if (
             isinstance(headers, dict)
@@ -905,16 +742,72 @@ class DownloadChain(ChainBase):
         logger.info("已获取到站点临时下载地址")
         return data, ""
 
+    def _refresh_expiring_download_url(self, torrent: TorrentInfo) -> Optional[str]:
+        """
+        尝试为带短时签名（如 TTG /dl/{id}/{auth} 或 t+sign）的失效下载链接刷新同资源新地址。
+        """
+        resource_key = self._torrent_resource_key(torrent)
+        old_url = (getattr(torrent, "enclosure", None) or "").strip()
+        if not resource_key or not old_url:
+            return None
+        domain = StringUtils.get_url_domain(
+            getattr(torrent, "page_url", None) or old_url
+        )
+        if not domain:
+            return None
+        try:
+            # 延迟导入避免与 TorrentsChain 产生循环依赖
+            from app.chain.torrents import TorrentsChain
+
+            refreshed = TorrentsChain().rss(domain=domain) or []
+            for candidate in refreshed:
+                cand_url = (getattr(candidate, "enclosure", None) or "").strip()
+                if not cand_url or cand_url == old_url:
+                    continue
+                if self._torrent_resource_key(candidate) == resource_key:
+                    return cand_url
+        except Exception as err:
+            logger.debug(f"刷新短时签名下载地址失败：{err}")
+        return None
+
+    def _probe_download_torrent(
+            self,
+            torrent: TorrentInfo,
+            on_failure: Optional[Callable[[str], None]] = None,
+    ) -> Tuple[Optional[Union[str, bytes]], str, list]:
+        """
+        拆包或多季集数探测阶段拉取种子内容，关闭失败通知与重试拉黑，并兼容旧调用替身签名。
+        """
+        try:
+            return self.download_torrent(
+                torrent,
+                on_failure=on_failure,
+                retry=False,
+                notify=False,
+            )
+        except TypeError as err:
+            if "retry" in str(err) or "notify" in str(err):
+                return self.download_torrent(torrent, on_failure=on_failure)
+            raise
+
     def download_torrent(self, torrent: TorrentInfo,
                          channel: MessageChannel = None,
                          source: Optional[str] = None,
                          userid: Union[str, int] = None,
                          on_failure: Optional[Callable[[str], None]] = None,
+                         retry: bool = True,
+                         notify: bool = True,
                          ) -> Tuple[Optional[Union[str, bytes]], str, list]:
         """
         下载种子文件或返回磁力链接，并向调用方透传具体失败原因。
 
+        :param torrent: 待下载的种子信息
+        :param channel: 通知渠道
+        :param source: 来源标识
+        :param userid: 触发用户 ID
         :param on_failure: 准备或取种失败回调，用于保留瞬态冷却分类
+        :param retry: 是否允许短时签名链接刷新重试及常规失败写入无效黑名单；集数探测时应设为 False
+        :param notify: 失败时是否推送告警通知；集数探测时应设为 False
         :return: 种子内容，种子目录名，种子文件清单
         """
         if not torrent.enclosure:
@@ -941,32 +834,54 @@ class DownloadChain(ChainBase):
             if on_failure:
                 on_failure(reason)
             logger.error(f"{torrent.title} 无法获取下载地址：{reason}")
-            self.post_message(Notification(
-                channel=channel,
-                source=source if channel else None,
-                mtype=NotificationType.Manual,
-                title=f"{torrent.title} 种子下载失败！",
-                text=f"错误信息：{reason}\n站点：{torrent.site_name}",
-                userid=userid,
-            ))
+            if notify:
+                self.post_message(Notification(
+                    channel=channel,
+                    source=source if channel else None,
+                    mtype=NotificationType.Manual,
+                    title=f"{torrent.title} 种子下载失败！",
+                    text=f"错误信息：{reason}\n站点：{torrent.site_name}",
+                    userid=userid,
+                ))
             return None, "", []
-        download_ua = torrent.site_ua or settings.USER_AGENT
-        if is_fluxtorrent_download_url(torrent_url) and (
-            not torrent.site_ua or torrent.site_ua == settings.USER_AGENT
-        ):
-            download_ua = FluxTorrentSpider.get_user_agent(torrent.site_ua)
-        _, content, download_folder, files, error_msg = TorrentHelper().download_torrent(
+        expiring_download = not indirect_download and is_expiring_download_url(torrent_url)
+        cache_invalid = not indirect_download and not expiring_download and retry
+        download_ua = self._resolve_download_user_agent(
+            torrent_url,
+            torrent.site_ua,
+            fallback_ua=settings.USER_AGENT,
+        )
+        helper = TorrentHelper()
+        _, content, download_folder, files, error_msg = helper.download_torrent(
             url=torrent_url,
             cookie=site_cookie,
             ua=download_ua,
             proxy=torrent.site_proxy,
-            cache_invalid=not indirect_download,
+            cache_invalid=cache_invalid,
         )
+
+        if not content and expiring_download and retry:
+            refreshed_url = self._refresh_expiring_download_url(torrent)
+            if refreshed_url and refreshed_url != torrent_url:
+                logger.info(f"{torrent.title} 短时签名链接已刷新，重新尝试下载种子")
+                torrent.enclosure = refreshed_url
+                refresh_ua = self._resolve_download_user_agent(
+                    refreshed_url,
+                    torrent.site_ua,
+                    fallback_ua=settings.USER_AGENT,
+                )
+                _, content, download_folder, files, error_msg = helper.download_torrent(
+                    url=refreshed_url,
+                    cookie=site_cookie,
+                    ua=refresh_ua,
+                    proxy=torrent.site_proxy,
+                    cache_invalid=False,
+                )
 
         if isinstance(content, str):
             return content, "", []
         if not content:
-            if indirect_download:
+            if indirect_download or expiring_download:
                 reason = "返回内容不是有效种子，请重新换票" \
                     if "种子数据有误" in (error_msg or "") else (error_msg or "")
                 error_msg = f"临时下载地址失效：{reason or '未下载到种子数据'}"
@@ -974,14 +889,15 @@ class DownloadChain(ChainBase):
             if on_failure:
                 on_failure(reason)
             logger.error(f"下载种子文件失败：{torrent.title}，{reason}")
-            self.post_message(Notification(
-                channel=channel,
-                source=source if channel else None,
-                mtype=NotificationType.Manual,
-                title=f"{torrent.title} 种子下载失败！",
-                text=f"错误信息：{reason}\n站点：{torrent.site_name}",
-                userid=userid,
-            ))
+            if notify:
+                self.post_message(Notification(
+                    channel=channel,
+                    source=source if channel else None,
+                    mtype=NotificationType.Manual,
+                    title=f"{torrent.title} 种子下载失败！",
+                    text=f"错误信息：{reason}\n站点：{torrent.site_name}",
+                    userid=userid,
+                ))
             return None, "", []
         return content, download_folder, files
 
@@ -1092,12 +1008,22 @@ class DownloadChain(ChainBase):
             if event_data.options and "save_path" in event_data.options:
                 save_path = event_data.options.get("save_path")
 
+        if isinstance(save_path, str):
+            save_path = save_path.strip() or None
         if save_path is not None:
             try:
                 save_path = validate_download_save_path(save_path)
             except ValueError as err:
-                logger.warn(str(err))
-                return (None, str(err)) if return_detail else None
+                error_msg = str(err)
+                logger.warning(f"{_torrent.title} 下载保存路径校验失败（{save_path}）：{error_msg}")
+                self._record_download_failure(
+                    context=context,
+                    error_msg=error_msg,
+                    downloader=_effective_downloader,
+                    source=source,
+                    episodes=episodes,
+                )
+                return (None, error_msg) if return_detail else None
 
         # 实际下载的集数
         download_episodes = StringUtils.format_ep(list(episodes)) if episodes else None
@@ -1189,14 +1115,18 @@ class DownloadChain(ChainBase):
         if _hash:
             # `不创建子文件夹` 或 `不存在子文件夹`
             if _layout == "NoSubfolder" or not _folder_name:
-                # 下载路径记录至文件
-                download_path = download_dir / _file_list[0] if _file_list else download_dir
+                if _file_list:
+                    # 下载路径记录至文件
+                    download_path = download_dir / _file_list[0]
+                else:
+                    # 磁力链等缺少 .torrent 文件清单的场景使用稳定 hash 子路径，防止多个任务碰撞共享下载根目录
+                    download_path = download_dir / str(_hash)
             # 原始布局
             elif _folder_name:
                 download_path = download_dir / _folder_name
             # 创建子文件夹
             else:
-                download_path = download_dir / Path(_file_list[0]).stem if _file_list else download_dir
+                download_path = download_dir / Path(_file_list[0]).stem if _file_list else download_dir / str(_hash)
             # 文件保存路径
             _save_path = download_dir if _layout == "NoSubfolder" or not _folder_name else download_path
 
@@ -1287,12 +1217,6 @@ class DownloadChain(ChainBase):
                 download_episodes=download_episodes,
                 username=username,
             )
-            # 下载成功后处理
-            self._submit_download_added_task(
-                context=context,
-                download_dir=download_dir,
-                torrent_content=torrent_content,
-            )
             # 广播事件
             self.eventmanager.send_event(EventType.DownloadAdded, {
                 "hash": _hash,
@@ -1378,7 +1302,8 @@ class DownloadChain(ChainBase):
                        custom_words: Optional[str] = None,
                        subscribe_id: Optional[int] = None,
                        version_rule_id: Optional[str] = None,
-                       version_settings: Optional[dict] = None
+                       version_settings: Optional[dict] = None,
+                       mediainfo: Optional[MediaInfo] = None,
                        ) -> Tuple[List[Context], Dict[Union[int, str], Dict[int, NotExistMediaInfo]]]:
         """
         根据缺失数据，自动种子列表中组合择优下载
@@ -1391,10 +1316,16 @@ class DownloadChain(ChainBase):
         :param username: 调用下载的用户名/插件名
         :param downloader: 下载器
         :param custom_words: 下载来源（如订阅）的完整自定义识别词文本，随下载记录存档，供整理时原样复现识别
+        :param subscribe_id: 关联订阅 ID
+        :param version_rule_id: 多版本规则 ID
+        :param version_settings: 多版本配置快照
+        :param mediainfo: 可选的目标媒体信息，用于电影分支媒体身份兜底复核
         :return: 已经下载的资源列表、剩余未下载到的剧集 no_exists[tmdb_id/douban_id] = {season: NotExistMediaInfo}
         """
         # 已下载的项目
         downloaded_list: List[Context] = []
+        # 缓存阶段一已拉取的种子内容，避免阶段三拆包重复向站点请求同一 .torrent
+        prefetched_torrents: Dict[int, Tuple[bytes, list]] = {}
 
         def __update_seasons(_mid: Union[int, str], _need: list, _current: list) -> list:
             """
@@ -1438,14 +1369,15 @@ class DownloadChain(ChainBase):
 
         def __get_season_episodes(_mid: Union[int, str], season: int) -> int:
             """
-            获取需要的季的集数
+            获取需要的季的总集数，缺失或为空时安全返回 0。
             """
-            if not no_exists.get(_mid):
+            if not no_exists or not no_exists.get(_mid):
                 return 9999
             no_exist = no_exists.get(_mid)
             if not no_exist.get(season):
                 return 9999
-            return no_exist[season].total_episode
+            total = no_exist[season].total_episode
+            return int(total) if total is not None and total > 0 else 0
 
         def __get_no_exist_media(_mid: Union[int, str], season: int) -> Optional[NotExistMediaInfo]:
             """
@@ -1455,17 +1387,22 @@ class DownloadChain(ChainBase):
                 return None
             return no_exists.get(_mid).get(season)
 
+        def __resolve_target_episodes(_tv: Optional[NotExistMediaInfo]) -> List[int]:
+            """
+            解析整季缺失的目标集号区间，安全处理 total_episode 为空及累计集号 start_episode > total_episode。
+            """
+            if not _tv or _tv.total_episode is None or _tv.total_episode <= 0:
+                return []
+            start = _tv.start_episode if _tv.start_episode and _tv.start_episode > 0 else 1
+            total = int(_tv.total_episode)
+            end = start + total - 1 if start > total else total
+            return list(range(start, end + 1))
+
         def __get_required_episodes(_mid: Union[int, str], season: int) -> Set[int]:
             """
             获取整季候选必须覆盖的目标集范围。
             """
-            tv = __get_no_exist_media(_mid, season)
-            if not tv:
-                return set()
-            if not tv.total_episode:
-                return set()
-            start = tv.start_episode or 1
-            return set(range(start, tv.total_episode + 1))
+            return set(__resolve_target_episodes(__get_no_exist_media(_mid, season)))
 
         def __requires_complete_coverage(_tv: Optional[NotExistMediaInfo]) -> bool:
             """
@@ -1489,11 +1426,13 @@ class DownloadChain(ChainBase):
                 effective &= set(allowed)
             return effective
 
-        def __get_movie_download_key(_context: Context) -> str:
+        def __get_movie_download_key(_context: Context) -> Tuple[str, str]:
             """
-            获取电影下载去重键，确保失败候选不会阻断后续同名资源尝试。
+            获取电影下载去重键（含拆碟 part），确保 CD1/CD2 等多碟版本不会互吞，且完整版可去重同类候选。
             """
-            return _context.media_info.title_year
+            base_key = _context.media_info.title_year
+            part = str(getattr(getattr(_context, "meta_info", None), "part", None) or "").strip().upper()
+            return base_key, part
 
         # 发送资源选择事件，允许外部修改上下文数据
         logger.debug(f"Initial contexts: {len(contexts)} items, Downloader: {downloader}")
@@ -1517,6 +1456,10 @@ class DownloadChain(ChainBase):
             contexts=contexts,
             source=source,
         )
+        target_movie_keys, target_media_type = self._resolve_target_media_keys(
+            mediainfo=mediainfo,
+            source=source,
+        )
 
         def __is_context_in_failure_cooldown(_context: Context) -> bool:
             """
@@ -1536,16 +1479,35 @@ class DownloadChain(ChainBase):
             if fingerprint:
                 active_failure_fingerprints.add(fingerprint)
 
-        # 如果是电影，直接下载
-        downloaded_movies = set()
+        # 如果是电影，先复核媒体身份后再下载
+        downloaded_full_movies: Set[str] = set()
+        downloaded_movie_parts: Set[Tuple[str, str]] = set()
         for context in contexts:
             if global_vars.is_system_stopped:
                 break
             if context.media_info.type == MediaType.MOVIE:
+                if target_media_type is not None and target_media_type != MediaType.MOVIE:
+                    logger.info(
+                        f"{context.torrent_info.title} 媒体类型为电影，与目标类型 {target_media_type.value} 不符，跳过下载"
+                    )
+                    continue
+                if target_movie_keys and not any(
+                    self._matches_media_identity(context.media_info, target_key)
+                    for target_key in target_movie_keys
+                ):
+                    logger.info(
+                        f"{context.torrent_info.title} 电影媒体身份与目标不匹配，跳过下载"
+                    )
+                    continue
                 if __is_context_in_failure_cooldown(context):
                     continue
-                movie_key = __get_movie_download_key(context)
-                if movie_key in downloaded_movies:
+                movie_base, movie_part = __get_movie_download_key(context)
+                if movie_base in downloaded_full_movies:
+                    continue
+                if movie_part:
+                    if (movie_base, movie_part) in downloaded_movie_parts:
+                        continue
+                elif any(base == movie_base for base, _ in downloaded_movie_parts):
                     continue
                 logger.info(f"开始下载电影 {context.torrent_info.title} ...")
                 if self.download_single(context, save_path=save_path, channel=channel,
@@ -1556,7 +1518,10 @@ class DownloadChain(ChainBase):
                     # 下载成功
                     logger.info(f"{context.torrent_info.title} 添加下载成功")
                     downloaded_list.append(context)
-                    downloaded_movies.add(movie_key)
+                    if movie_part:
+                        downloaded_movie_parts.add((movie_base, movie_part))
+                    else:
+                        downloaded_full_movies.add(movie_base)
                 else:
                     __remember_context_failure(context)
 
@@ -1607,27 +1572,53 @@ class DownloadChain(ChainBase):
                             continue
                         # 种子季是需要季或者子集
                         if set(torrent_season).issubset(set(need_season)):
+                            # 阶段一前置检查 allowed_episodes，避免整季越权下载未授权剧集。
+                            allowed_episodes = getattr(context, "allowed_episodes", None)
+                            allowed_set = set(allowed_episodes) if allowed_episodes is not None else None
+                            if allowed_set is not None:
+                                if not allowed_set:
+                                    continue
+                                if len(torrent_season) == 1:
+                                    season_target = set(__resolve_target_episodes(
+                                        __get_no_exist_media(need_mid, torrent_season[0])
+                                    ))
+                                    if season_target and not season_target.issubset(allowed_set):
+                                        continue
+                                else:
+                                    # 多季包涉及跨季独立集号，存在单季 allowed_episodes 约束时须逐季校验覆盖。
+                                    multi_targets = [
+                                        set(__resolve_target_episodes(__get_no_exist_media(need_mid, sea)))
+                                        for sea in torrent_season
+                                    ]
+                                    if any(not target or not target.issubset(allowed_set) for target in multi_targets):
+                                        continue
+
                             complete_coverage_matched = False
+                            covered_seasons: List[int] = list(torrent_season)
+                            partial_seasons: Dict[int, Set[int]] = {}
                             if len(torrent_season) == 1:
                                 # 只有一季的可能是命名错误，需要打开种子鉴别，只有实际集数大于等于总集数才下载
                                 logger.info(f"开始下载种子 {torrent.title} ...")
                                 download_errors: List[str] = []
-                                content, _, torrent_files = self.download_torrent(
-                                    torrent, on_failure=download_errors.append,
+                                content, _, torrent_files = self._probe_download_torrent(
+                                    torrent,
+                                    on_failure=download_errors.append,
                                 )
                                 if not content:
-                                    logger.warn(f"{torrent.title} 种子下载失败！")
+                                    logger.warning(f"{torrent.title} 种子下载失败！")
                                     self._record_download_failure(
                                         context=context,
                                         error_msg=download_errors[-1] if download_errors else "下载种子内容为空",
                                         downloader=downloader,
                                         source=source,
+                                        episode_probe=True,
                                     )
                                     __remember_context_failure(context)
                                     continue
                                 if isinstance(content, str):
-                                    logger.warn(f"{meta.org_string} 下载地址是磁力链，无法确定种子文件集数")
+                                    logger.warning(f"{meta.org_string} 下载地址是磁力链，无法确定种子文件集数")
                                     continue
+                                prefetched_torrents[id(context)] = (content, torrent_files)
                                 torrent_episodes = TorrentHelper().get_torrent_episodes(
                                     torrent_files,
                                     custom_words=custom_words.splitlines() if custom_words else None,
@@ -1637,13 +1628,9 @@ class DownloadChain(ChainBase):
                                 if not torrent_episodes:
                                     continue
                                 torrent_episodes_set = set(torrent_episodes)
-                                # 更新集数范围
-                                begin_ep = min(torrent_episodes)
-                                end_ep = max(torrent_episodes)
-                                meta.set_episodes(begin=begin_ep, end=end_ep)
-                                meta.set_episode_list(torrent_episodes)
-                                # 需要目标集范围；完整覆盖场景必须覆盖范围内每一集，不能只按数量判断。
+                                # 校验阶段严禁原地改写共享 meta.episode_list，防止放弃残包后污染阶段二与上游回退。
                                 need_tv_info = __get_no_exist_media(need_mid, torrent_season[0])
+                                season_target_episodes = set(__resolve_target_episodes(need_tv_info))
                                 required_episodes = __get_required_episodes(need_mid, torrent_season[0]) \
                                     if __requires_complete_coverage(need_tv_info) else set()
                                 need_total = __get_season_episodes(need_mid, torrent_season[0])
@@ -1659,19 +1646,44 @@ class DownloadChain(ChainBase):
                                         f"{meta.org_string} 解析文件集数未覆盖目标范围，"
                                         f"缺少 {StringUtils.format_ep(missing_episodes)}，先放弃这个种子")
                                     continue
-                                if not required_episodes and need_total and len(torrent_episodes) < need_total:
+                                if allowed_set is not None:
+                                    effective_target = required_episodes or season_target_episodes
+                                    if effective_target and not effective_target.issubset(allowed_set):
+                                        continue
+                                    if not effective_target and not torrent_episodes_set.issubset(allowed_set):
+                                        continue
+                                if not required_episodes and need_total and len(torrent_episodes_set) < need_total:
                                     logger.info(
                                         f"{meta.org_string} 解析文件集数发现不是完整合集，先放弃这个种子")
                                     continue
+
+                                # 整包超出完整覆盖目标或允许集时仅选择允许范围内的剧集。
+                                if complete_coverage_matched and required_episodes != torrent_episodes_set:
+                                    selected_episodes = required_episodes
+                                elif allowed_set is not None and not torrent_episodes_set.issubset(allowed_set):
+                                    selected_episodes = torrent_episodes_set.intersection(allowed_set)
+                                    if not selected_episodes or (
+                                        not required_episodes and need_total and len(selected_episodes) < need_total
+                                    ):
+                                        continue
                                 else:
-                                    # 整包超出完整覆盖目标时只选订阅范围内剧集。
-                                    selected_episodes = required_episodes \
-                                        if complete_coverage_matched and required_episodes != torrent_episodes_set else None
-                                    if selected_episodes:
-                                        logger.info(
-                                            f"{meta.org_string} 种子包含目标范围外剧集，仅选择："
-                                            f"{StringUtils.format_ep(sorted(selected_episodes))}"
-                                        )
+                                    selected_episodes = None
+
+                                if selected_episodes:
+                                    logger.info(
+                                        f"{meta.org_string} 种子包含目标范围外剧集，仅选择："
+                                        f"{StringUtils.format_ep(sorted(selected_episodes))}"
+                                    )
+                                begin_ep = min(torrent_episodes_set)
+                                end_ep = max(torrent_episodes_set)
+                                # 仅在副本上临时填充集数供 download_single 记录，下载成功后再同步回原 meta。
+                                original_meta = context.meta_info
+                                if isinstance(meta, MetaBase):
+                                    download_meta = copy.deepcopy(meta)
+                                    download_meta.set_episodes(begin=begin_ep, end=end_ep)
+                                    download_meta.set_episode_list(sorted(torrent_episodes_set))
+                                    context.meta_info = download_meta
+                                try:
                                     logger.info(f"开始下载 {torrent.title} ...")
                                     download_id = self.download_single(
                                         context=context,
@@ -1688,17 +1700,106 @@ class DownloadChain(ChainBase):
                                         version_rule_id=version_rule_id,
                                         version_settings=version_settings
                                     )
+                                finally:
+                                    context.meta_info = original_meta
+                                if download_id:
+                                    meta.set_episodes(begin=begin_ep, end=end_ep)
+                                    meta.set_episode_list(sorted(torrent_episodes_set))
                             else:
-                                # 下载
+                                # 多季包须先核验种子文件各季集数，严禁不验内容直接清空所有涉及季。
+                                logger.info(f"开始下载多季种子 {torrent.title} ...")
+                                download_errors = []
+                                content, _, torrent_files = self._probe_download_torrent(
+                                    torrent,
+                                    on_failure=download_errors.append,
+                                )
+                                if not content:
+                                    logger.warning(f"{torrent.title} 多季种子下载失败！")
+                                    self._record_download_failure(
+                                        context=context,
+                                        error_msg=download_errors[-1] if download_errors else "下载种子内容为空",
+                                        downloader=downloader,
+                                        source=source,
+                                        episode_probe=True,
+                                    )
+                                    __remember_context_failure(context)
+                                    continue
+                                if isinstance(content, str):
+                                    logger.warning(f"{meta.org_string} 下载地址是磁力链，无法确定多季种子文件集数")
+                                    continue
+                                season_episodes_map = TorrentHelper().get_torrent_season_episodes(
+                                    torrent_files,
+                                    custom_words=custom_words.splitlines() if custom_words else None,
+                                )
+                                logger.info(f"{meta.org_string} 解析多季种子文件集数为 {season_episodes_map}")
+                                if not season_episodes_map:
+                                    continue
+                                covered_seasons = []
+                                partial_seasons = {}
+                                complete_coverage_failed = False
+                                all_seasons_target_covered = True
+                                for sea in torrent_season:
+                                    sea_info = __get_no_exist_media(need_mid, sea)
+                                    sea_eps = season_episodes_map.get(sea, set())
+                                    if __requires_complete_coverage(sea_info):
+                                        req_eps = __get_required_episodes(need_mid, sea)
+                                        if req_eps and req_eps.issubset(sea_eps):
+                                            covered_seasons.append(sea)
+                                        else:
+                                            complete_coverage_failed = True
+                                            all_seasons_target_covered = False
+                                    else:
+                                        sea_target = set(__resolve_target_episodes(sea_info))
+                                        sea_total = __get_season_episodes(need_mid, sea)
+                                        if sea_eps and (
+                                            (sea_target and sea_target.issubset(sea_eps))
+                                            or (not sea_target and (not sea_total or len(sea_eps) >= sea_total))
+                                            or (sea_total and len(sea_eps) >= sea_total)
+                                        ):
+                                            covered_seasons.append(sea)
+                                            if sea_target and not sea_target.issubset(sea_eps):
+                                                all_seasons_target_covered = False
+                                        elif sea_eps:
+                                            partial_seasons[sea] = sea_eps
+                                            all_seasons_target_covered = False
+                                        else:
+                                            all_seasons_target_covered = False
+                                if complete_coverage_failed or not covered_seasons:
+                                    logger.info(
+                                        f"{meta.org_string} 多季包未完整覆盖所需季集，放弃该种子"
+                                    )
+                                    continue
+                                complete_coverage_matched = (
+                                    all_seasons_target_covered
+                                    and set(covered_seasons) == set(torrent_season)
+                                )
+                                covered_episodes_union: Set[int] = set()
+                                for sea in covered_seasons:
+                                    covered_episodes_union.update(season_episodes_map.get(sea, set()))
+                                for partial_eps in partial_seasons.values():
+                                    covered_episodes_union.update(partial_eps)
                                 logger.info(f"开始下载 {torrent.title} ...")
-                                download_id = self.download_single(context, save_path=save_path,
-                                                                   channel=channel, source=source,
-                                                                   userid=userid, username=username,
-                                                                   downloader=downloader,
-                                                                   custom_words=custom_words,
-                                                                   subscribe_id=subscribe_id,
-                                                                   version_rule_id=version_rule_id,
-                                                                   version_settings=version_settings)
+                                download_id = self.download_single(
+                                    context=context,
+                                    torrent_content=content,
+                                    save_path=save_path,
+                                    channel=channel,
+                                    source=source,
+                                    userid=userid,
+                                    username=username,
+                                    downloader=downloader,
+                                    custom_words=custom_words,
+                                    subscribe_id=subscribe_id,
+                                    version_rule_id=version_rule_id,
+                                    version_settings=version_settings,
+                                )
+                                if download_id and covered_episodes_union:
+                                    sorted_multi_eps = sorted(covered_episodes_union)
+                                    context.selected_episodes = sorted_multi_eps
+                                    if hasattr(meta, "set_episodes"):
+                                        meta.set_episodes(begin=sorted_multi_eps[0], end=sorted_multi_eps[-1])
+                                    if hasattr(meta, "set_episode_list"):
+                                        meta.set_episode_list(sorted_multi_eps)
 
                             if download_id:
                                 # 下载成功
@@ -1706,10 +1807,21 @@ class DownloadChain(ChainBase):
                                     context.confirmed_full_coverage = True
                                 logger.info(f"{torrent.title} 添加下载成功")
                                 downloaded_list.append(context)
-                                # 更新仍需季集
+                                # 仅移除实际完整覆盖的季；多季残包中仅覆盖部分集的季保留剩余缺集。
                                 need_season = __update_seasons(_mid=need_mid,
                                                                _need=need_season,
-                                                               _current=torrent_season)
+                                                               _current=covered_seasons)
+                                for partial_sea, partial_eps in partial_seasons.items():
+                                    partial_info = __get_no_exist_media(need_mid, partial_sea)
+                                    partial_target = __resolve_target_episodes(partial_info)
+                                    if partial_target:
+                                        __update_episodes(
+                                            _mid=need_mid,
+                                            _sea=partial_sea,
+                                            _need=partial_target,
+                                            _current=partial_eps,
+                                        )
+                                        need_season = [s for s in need_season if s != partial_sea]
                                 logger.info(f"{need_mid} 剩余需要季：{need_season}")
                                 if not need_season:
                                     # 全部下载完成
@@ -1733,13 +1845,11 @@ class DownloadChain(ChainBase):
                     need_season = sea
                     # 当前需要集
                     need_episodes = tv.episodes
-                    # TMDB总集数
-                    total_episode = tv.total_episode
-                    # 需要开始集
-                    start_episode = tv.start_episode or 1
-                    # 缺失整季的转化为缺失集进行比较
+                    # 缺失整季的转化为缺失集进行比较（兼容 total_episode 为 None 与累计集号）
                     if not need_episodes:
-                        need_episodes = list(range(start_episode, total_episode + 1))
+                        need_episodes = __resolve_target_episodes(tv)
+                    if not need_episodes:
+                        continue
                     # 循环种子
                     for context in contexts:
                         if global_vars.is_system_stopped:
@@ -1773,10 +1883,18 @@ class DownloadChain(ChainBase):
                             if not effective_need:
                                 continue
                             if __requires_complete_coverage(tv):
-                                # 完整覆盖任务要求候选集数覆盖目标范围，允许资源包含范围外的额外集。
+                                # 完整覆盖任务要求候选集数覆盖目标范围，同时遵守候选允许集与 effective_need 交集约束。
                                 required_episodes = __get_required_episodes(need_mid, need_season)
-                                match_episodes = required_episodes.issubset(torrent_episodes) \
-                                    if required_episodes else False
+                                allowed_ok = (
+                                    context.allowed_episodes is None
+                                    or required_episodes.issubset(set(context.allowed_episodes))
+                                )
+                                match_episodes = (
+                                    bool(required_episodes)
+                                    and allowed_ok
+                                    and required_episodes.issubset(torrent_episodes)
+                                    and bool(required_episodes.intersection(effective_need))
+                                )
                             else:
                                 # 普通缺集下载保持原语义：候选自身必须是所需集的子集。
                                 match_episodes = torrent_episodes.issubset(effective_need)
@@ -1825,13 +1943,18 @@ class DownloadChain(ChainBase):
                 for sea in need_tv_list:
                     # NotExistMediaInfo
                     tv = need_tv.get(sea)
+                    if not tv:
+                        continue
                     # 当前需要季
                     need_season = sea
                     # 当前需要集
                     need_episodes = tv.episodes
                     if __requires_complete_coverage(tv):
                         continue
-                    # 没有集的不处理
+                    # 本季 0 集入库（episodes == []）时展开目标集区间参与拆包匹配，不再直接跳过。
+                    if not need_episodes:
+                        need_episodes = __resolve_target_episodes(tv)
+                    # 没有有效目标集的不处理
                     if not need_episodes:
                         continue
                     # 循环种子
@@ -1859,31 +1982,38 @@ class DownloadChain(ChainBase):
                         effective_need = __apply_allowed_episodes(need_episodes, context)
                         if not effective_need:
                             continue
+                        torrent_season = meta.season_list or [1]
                         # 选中一个单季整季的或单季包括需要的所有集的
                         if self._matches_media_identity(media, need_mid) \
                                 and (not meta.episode_list
                                      or set(meta.episode_list).intersection(effective_need)) \
-                                and len(meta.season_list) == 1 \
-                                and meta.season_list[0] == need_season:
-                            # 检查种子看是否有需要的集
-                            logger.info(f"开始下载种子 {torrent.title} ...")
-                            download_errors: List[str] = []
-                            content, _, torrent_files = self.download_torrent(
-                                torrent, on_failure=download_errors.append,
-                            )
-                            if not content:
-                                logger.info(f"{torrent.title} 种子下载失败！")
-                                self._record_download_failure(
-                                    context=context,
-                                    error_msg=download_errors[-1] if download_errors else "下载种子内容为空",
-                                    downloader=downloader,
-                                    source=source,
+                                and len(torrent_season) == 1 \
+                                and torrent_season[0] == need_season:
+                            # 优先复用阶段一已拉取的种子内容，否则下载种子检查集数
+                            cached = prefetched_torrents.get(id(context))
+                            if cached is not None:
+                                content, torrent_files = cached
+                            else:
+                                logger.info(f"开始下载种子 {torrent.title} ...")
+                                download_errors = []
+                                content, _, torrent_files = self._probe_download_torrent(
+                                    torrent,
+                                    on_failure=download_errors.append,
                                 )
-                                __remember_context_failure(context)
-                                continue
-                            if isinstance(content, str):
-                                logger.warn(f"{meta.org_string} 下载地址是磁力链，无法解析种子文件集数")
-                                continue
+                                if not content:
+                                    logger.info(f"{torrent.title} 种子下载失败！")
+                                    self._record_download_failure(
+                                        context=context,
+                                        error_msg=download_errors[-1] if download_errors else "下载种子内容为空",
+                                        downloader=downloader,
+                                        source=source,
+                                        episode_probe=True,
+                                    )
+                                    __remember_context_failure(context)
+                                    continue
+                                if isinstance(content, str):
+                                    logger.warning(f"{meta.org_string} 下载地址是磁力链，无法解析种子文件集数")
+                                    continue
                             # 种子全部集
                             torrent_episodes = TorrentHelper().get_torrent_episodes(
                                 torrent_files,
@@ -2060,10 +2190,10 @@ class DownloadChain(ChainBase):
         :param no_exists: 在调用该方法前已经存储的不存在的季集信息，有传入时该函数搜索的内容将会叠加后输出
         :param totals: 电视剧每季的总集数；非正数视为未指定
         :param totals_are_episode_numbers: 指定的总集数为季内末集号；早于季首时沿用原有集数口径
-        :param raise_on_query_failure: 剧集查询失败时抛 MediaServerQueryError 而不是写出整季缺失；
+        :param raise_on_query_failure: 电影或剧集媒体库查询失败时抛 MediaServerQueryError 而不是误判未入库；
             默认 False 保持既有行为，仅订阅等需要区分失败与未找到的调用方传入 True
-        :return: 当前媒体是否缺失，各标题总的季集和缺失的季集
-        :raises MediaServerQueryError: 剧集查询失败且 raise_on_query_failure 为 True 时
+        :return: 当前媒体是否完整存在于媒体库，以及各标题缺失的季集映射
+        :raises MediaServerQueryError: 媒体库查询失败且 raise_on_query_failure 为 True 时
         """
         media_source, media_id = resolve_media_identity(media=mediainfo)
 
@@ -2103,7 +2233,7 @@ class DownloadChain(ChainBase):
 
         mediaserver = MediaServerOper()
         if mediainfo.type == MediaType.MOVIE:
-            # 电影
+            # 电影：透传 raise_on_query_failure，避免媒体库查询失败被误判为未入库
             exists_movies: Optional[ExistMediaInfo] = self._media_exists_with_server_cache(
                 mediainfo=mediainfo,
                 mediaserver=mediaserver,
@@ -2112,8 +2242,15 @@ class DownloadChain(ChainBase):
                     "title": mediainfo.title,
                     "tmdbid": mediainfo.tmdb_id,
                 },
-                raise_on_query_failure=False,
+                raise_on_query_failure=raise_on_query_failure,
             )
+            if isinstance(exists_movies, ExistMediaInfo) and exists_movies.query_failed:
+                if raise_on_query_failure:
+                    raise MediaServerQueryError(
+                        f"媒体库查询失败，未能确认电影 {mediainfo.title_year} 是否已入库"
+                    )
+                logger.warning(f"媒体库电影查询失败，暂不判定已入库：{mediainfo.title_year}")
+                return False, {}
             if exists_movies:
                 logger.info(f"媒体库中已存在电影：{mediainfo.title_year}")
                 return True, {}
@@ -2156,9 +2293,12 @@ class DownloadChain(ChainBase):
                 logger.warning(f"媒体库季集查询失败，暂不更新缺集信息：{mediainfo.title_year}")
                 return False, {}
             existing_seasons = (exists_tvs.seasons or {}) if exists_tvs else {}
+            target_seasons = set(meta.season_list or []) if meta.sea else set()
+            checked_seasons: set[int] = set()
             for season, episodes in mediainfo.seasons.items():
                 if not episodes or (meta.sea and season not in meta.season_list):
                     continue
+                checked_seasons.add(season)
                 first = min(episodes)
                 total_override = max(totals.get(season) or 0, 0)
                 season_total = total_override or len(episodes)
@@ -2179,9 +2319,19 @@ class DownloadChain(ChainBase):
                     _total=season_total,
                     _start=first,
                 )
+            # 若目标季尚不在 mediainfo.seasons 中或 episodes 为空，绝不能因媒体库已有其他季而误判已完整入库
+            all_target_seasons_checked = bool(checked_seasons) and (
+                not target_seasons or target_seasons.issubset(checked_seasons)
+            )
+            if not all_target_seasons_checked:
+                logger.info(
+                    f"{mediainfo.title_year} 目标季缺少有效集数信息"
+                    f"（目标季：{sorted(target_seasons) or '全部'}，已核验季：{sorted(checked_seasons)}），"
+                    "不判定为已完整入库"
+                )
             if exists_tvs and no_exists:
                 logger.debug(f"媒体库中已存在部分剧集，缺失：{no_exists}")
-            return bool(exists_tvs) and not no_exists, no_exists
+            return bool(exists_tvs) and all_target_seasons_checked and not no_exists, no_exists
 
     _download_page_size = 5
 
