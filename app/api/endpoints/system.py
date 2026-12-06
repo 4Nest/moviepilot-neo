@@ -1386,7 +1386,11 @@ def _resolve_log_token_payload(
         if bearer_token:
             return _decode_auth_jwt_payload(bearer_token)
 
-    raise HTTPException(status_code=403, detail="resource token not found")
+    raise HTTPException(
+        status_code=401,
+        detail="resource token not found",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 def _verify_log_resource_superuser(

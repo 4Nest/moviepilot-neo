@@ -457,8 +457,9 @@ def _decode_jwt_payload(
 
         if not token:
             raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"{purpose} token not found"
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=f"{purpose} token not found",
+                headers={"WWW-Authenticate": "Bearer"},
             )
 
         payload = jwt.decode(
@@ -473,8 +474,9 @@ def _decode_jwt_payload(
         return token_payload, payload
     except (jwt.DecodeError, jwt.InvalidTokenError, jwt.ImmatureSignatureError):
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=status.HTTP_401_UNAUTHORIZED,
             detail="token校验不通过",
+            headers={"WWW-Authenticate": "Bearer"},
         )
 
 
@@ -490,8 +492,9 @@ def _validate_active_user_for_token(
     """
     if token_payload.sub is None:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=status.HTTP_401_UNAUTHORIZED,
             detail="token校验不通过",
+            headers={"WWW-Authenticate": "Bearer"},
         )
     # 延迟导入避免与 db 层形成循环依赖
     from app.db.models.user import User
@@ -499,13 +502,15 @@ def _validate_active_user_for_token(
     user = User.get_by_id(db=None, user_id=token_payload.sub)
     if not user or not user.is_active:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=status.HTTP_401_UNAUTHORIZED,
             detail="用户不存在或已禁用",
+            headers={"WWW-Authenticate": "Bearer"},
         )
     if token_payload.username and user.name != token_payload.username:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=status.HTTP_401_UNAUTHORIZED,
             detail="token校验不通过",
+            headers={"WWW-Authenticate": "Bearer"},
         )
 
     raw_claims = raw_payload or {}
@@ -516,6 +521,7 @@ def _validate_active_user_for_token(
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="登录凭证已失效，请重新登录",
+                headers={"WWW-Authenticate": "Bearer"},
             )
     else:
         # 存量未携带 pwd_ver 的旧令牌，按改密时间戳吊销（新签发令牌已携带 pwd_ver 精确绑定密码版本，避免同秒重登被整型 iat 截断误杀）
@@ -530,6 +536,7 @@ def _validate_active_user_for_token(
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="登录凭证已失效，请重新登录",
+                    headers={"WWW-Authenticate": "Bearer"},
                 )
 
     is_canonical_admin = bool(user.is_superuser and user.name == settings.SUPERUSER)

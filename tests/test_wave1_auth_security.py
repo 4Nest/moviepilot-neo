@@ -447,11 +447,11 @@ def test_disabled_or_deleted_user_tokens_rejected_and_admin_endpoints_guarded(mo
 
     with pytest.raises(HTTPException) as exc1:
         security.verify_resource_token(disabled_res)
-    assert exc1.value.status_code == 403
+    assert exc1.value.status_code == 401
 
     with pytest.raises(HTTPException) as exc2:
         security.verify_resource_token(ghost_res)
-    assert exc2.value.status_code == 403
+    assert exc2.value.status_code == 401
 
     with pytest.raises(HTTPException) as exc3:
         security.verify_resource_admin(guest_res)
@@ -459,7 +459,7 @@ def test_disabled_or_deleted_user_tokens_rejected_and_admin_endpoints_guarded(mo
 
     with pytest.raises(HTTPException) as exc4:
         system_endpoint._decode_auth_jwt_payload(disabled_jwt)
-    assert exc4.value.status_code == 403
+    assert exc4.value.status_code == 401
 
     # 验证系统管理与 SSE 接口均已收紧至管理员依赖
     import inspect
@@ -478,6 +478,37 @@ def test_disabled_or_deleted_user_tokens_rejected_and_admin_endpoints_guarded(mo
     assert _dep(system_endpoint.ruletest) is get_current_admin
     assert _dep(system_endpoint.modulelist) is get_current_admin
     assert _dep(system_endpoint.moduletest) is get_current_admin
+
+
+def test_rotated_secret_or_invalid_jwt_returns_401_so_frontend_redirects_to_login(monkeypatch):
+    """更新重启更换 SECRET_KEY 或 JWT 无效/缺失时必须返回 401（附 WWW-Authenticate），触发前端自动退登重登。"""
+    from fastapi import Response
+
+    old_jwt = security.create_access_token(userid=1, username=settings.SUPERUSER, super_user=True)
+    monkeypatch.setattr(settings, "SECRET_KEY", "rotated-secret-after-container-upgrade-2026")
+
+    with pytest.raises(HTTPException) as verify_exc:
+        security.verify_token(
+            request=SimpleNamespace(cookies={}, headers={}, state=SimpleNamespace()),
+            response=Response(),
+            jwt_token=old_jwt,
+            api_key=None,
+            api_token=None,
+        )
+    assert verify_exc.value.status_code == 401
+    assert verify_exc.value.detail == "token校验不通过"
+    assert (verify_exc.value.headers or {}).get("WWW-Authenticate") == "Bearer"
+
+    with pytest.raises(HTTPException) as empty_exc:
+        security._decode_jwt_payload("", purpose="authentication")
+    assert empty_exc.value.status_code == 401
+
+    with pytest.raises(HTTPException) as log_exc:
+        system_endpoint._resolve_log_token_payload(
+            SimpleNamespace(cookies={}, headers={}),
+            token=None,
+        )
+    assert log_exc.value.status_code == 401
 
 
 # ==================== Item 6: 图片代理 30x SSRF 与 use_cache=False 写盘 ====================
