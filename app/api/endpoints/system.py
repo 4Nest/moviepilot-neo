@@ -13,8 +13,9 @@ from contextlib import nullcontext
 from datetime import datetime
 import threading
 import time
+import weakref
 from pathlib import Path
-from typing import Any, Optional, Union, Annotated
+from typing import Any, Literal, Optional, Union, Annotated
 from urllib.parse import urljoin, urlparse
 from uuid import uuid4
 
@@ -28,7 +29,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 import requests
 from jinja2 import TemplateSyntaxError, nodes as jinja_nodes
 from jinja2.sandbox import ImmutableSandboxedEnvironment
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from app import schemas
 from app.chain.media import MediaChain
@@ -67,7 +68,7 @@ from app.helper.market import (
     merge_plugin_market_repos,
     split_plugin_market_repo_urls,
 )
-from app.helper.message import MessageHelper
+from app.helper.message import MessageHelper, MessageTemplateHelper
 from app.helper.progress import ProgressHelper
 from app.helper.rule import RuleHelper
 from app.helper.server import MoviePilotServerHelper
@@ -77,7 +78,7 @@ from app.log import NonBlockingFileHandler, logger
 from app.scheduler import Scheduler
 from app.schemas import ConfigChangeEventData
 from app.schemas.subscribe import validate_subscribe_regex_pattern
-from app.schemas.types import ContentType, MediaType, SystemConfigKey, EventType
+from app.schemas.types import ContentType, MediaType, MessageChannel, SystemConfigKey, EventType
 from app.utils.crypto import HashUtils
 from app.utils.http import RequestUtils, AsyncRequestUtils
 from app.utils import rust_accel
@@ -175,12 +176,25 @@ _FORBIDDEN_TEMPLATE_NAMES = frozenset(
         "joiner",
         "namespace",
         "lipsum",
+        "range",
         "config",
         "request",
         "self",
     }
 )
-_FORBIDDEN_TEMPLATE_FILTERS = frozenset({"attr", "map"})
+_FORBIDDEN_TEMPLATE_FILTERS = frozenset(
+    {
+        "attr",
+        "map",
+        "selectattr",
+        "rejectattr",
+        "groupby",
+        "sort",
+        "unique",
+        "min",
+        "max",
+    }
+)
 _ALLOWED_TEMPLATE_METHODS = frozenset(
     {
         "lower",
@@ -206,6 +220,8 @@ _ALLOWED_TEMPLATE_METHODS = frozenset(
         "isalpha",
         "isalnum",
         "count",
+        "append",
+        "extend",
     }
 )
 _ALLOWED_TEMPLATE_FUNCTIONS = frozenset({"str", "int", "float", "len", "min", "max", "abs", "round", "bool"})
@@ -224,6 +240,30 @@ _NOTIFICATION_TEST_COOLDOWN_SECONDS = 5.0
 _notification_test_slots = threading.BoundedSemaphore(3)
 _notification_test_lock = threading.Lock()
 _notification_test_last_attempts: dict[tuple[Any, str], float] = {}
+_notification_template_save_thread_lock = threading.Lock()
+_notification_template_save_async_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
+_NOTIFICATION_CHANNEL_TYPE_MAP: dict[str, MessageChannel] = {
+    "telegram": MessageChannel.Telegram,
+    "wechat": MessageChannel.Wechat,
+    "apppush": MessageChannel.AppPush,
+}
+_NOTIFICATION_MODULE_ID_MAP: dict[str, str] = {
+    "wechat": "WechatModule",
+    "apppush": "AppPushModule",
+}
+
+
+def _get_notification_template_save_lock() -> asyncio.Lock:
+    """获取绑定当前事件循环的通知模板保存互斥锁，防止并发读写覆盖并兼容多事件循环测试。"""
+    loop = asyncio.get_running_loop()
+    with _notification_template_save_thread_lock:
+        lock = _notification_template_save_async_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            _notification_template_save_async_locks[loop] = lock
+        return lock
 _NOTIFICATION_TEST_FAILURE_MESSAGES = {
     "AUTH_FAILED": "通知渠道认证失败，请检查凭证",
     "TARGET_NOT_FOUND": "通知接收目标不存在或当前凭证无权访问",
@@ -259,11 +299,15 @@ def _classify_notification_test_error(err: Exception) -> str:
 
 def _begin_notification_test(
     user_id: Any,
-    notification: schemas.NotificationConf,
+    notification: Optional[schemas.NotificationConf] = None,
     channel_key: Optional[str] = None,
 ) -> bool:
     """原子获取全局发送槽，并登记管理员与渠道冷却时间。"""
-    channel_key = channel_key or notification.id or f"{notification.type}:{notification.name}"
+    if not channel_key:
+        if notification is None:
+            channel_key = "default"
+        else:
+            channel_key = notification.id or f"{notification.type}:{notification.name}"
     key = (user_id, channel_key)
     now = time.monotonic()
     with _notification_test_lock:
@@ -469,15 +513,20 @@ def _validate_notification_endpoint_url(
 
 def _validate_jinja2_template_safety(template_text: str, label: str) -> None:
     """
-    使用 ImmutableSandboxedEnvironment 对用户可配置 Jinja2 模板执行 AST 安全审计，
-    禁止 dunder/私有属性遍历、危险内建调用、高危过滤器与模板引入标签，从配置源头阻断 SSTI。
+    使用受限 ImmutableSandboxedEnvironment 对用户可配置 Jinja2 模板执行 AST 安全审计，
+    统一复用 notification_template_editor 规则，拦截 SSTI、动态下标、属性类过滤器及内存膨胀 DoS。
     """
+    from app.helper.notification_template_editor import (
+        _build_template_parse_env,
+        audit_jinja2_template_ast,
+    )
+
     if not isinstance(template_text, str):
         raise HTTPException(status_code=422, detail=f"{label}必须为字符串")
     if len(template_text) > _TEMPLATE_MAX_LENGTH:
         raise HTTPException(status_code=422, detail=f"{label}长度超过上限（{_TEMPLATE_MAX_LENGTH} 字符）")
 
-    sandbox_env = ImmutableSandboxedEnvironment()
+    sandbox_env = _build_template_parse_env()
     try:
         parsed_ast = sandbox_env.parse(template_text)
     except TemplateSyntaxError as err:
@@ -486,61 +535,15 @@ def _validate_jinja2_template_safety(template_text: str, label: str) -> None:
             detail=f"{label} 第 {err.lineno} 行语法错误：{err.message}",
         ) from err
 
-    for node in parsed_ast.find_all(_FORBIDDEN_TEMPLATE_NODE_TYPES):
+    violations = audit_jinja2_template_ast(
+        parsed_ast,
+        line_count=max(1, template_text.count("\n") + 1),
+    )
+    if violations:
         raise HTTPException(
             status_code=422,
-            detail=f"{label} 包含不允许的模板指令：{type(node).__name__}",
+            detail=f"{label} {violations[0]['message']}",
         )
-
-    for node in parsed_ast.find_all(jinja_nodes.Name):
-        if node.name.startswith("_") or node.name in _FORBIDDEN_TEMPLATE_NAMES:
-            raise HTTPException(
-                status_code=422,
-                detail=f"{label} 包含不允许的变量引用：{node.name}",
-            )
-
-    for node in parsed_ast.find_all(jinja_nodes.Getattr):
-        if node.attr.startswith("_"):
-            raise HTTPException(
-                status_code=422,
-                detail=f"{label} 禁止访问内部或私有属性：{node.attr}",
-            )
-
-    for node in parsed_ast.find_all(jinja_nodes.Getitem):
-        if isinstance(node.arg, jinja_nodes.Const) and isinstance(node.arg.value, str):
-            key_text = node.arg.value
-            if key_text.startswith("_") or "__" in key_text:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"{label} 禁止通过下标访问内部属性：{key_text}",
-                )
-
-    for node in parsed_ast.find_all(jinja_nodes.Filter):
-        if node.name in _FORBIDDEN_TEMPLATE_FILTERS or node.name.startswith("_"):
-            raise HTTPException(
-                status_code=422,
-                detail=f"{label} 包含不允许的过滤器：{node.name}",
-            )
-
-    for node in parsed_ast.find_all(jinja_nodes.Call):
-        callee = node.node
-        if isinstance(callee, jinja_nodes.Getattr):
-            if callee.attr.startswith("_") or callee.attr not in _ALLOWED_TEMPLATE_METHODS:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"{label} 禁止调用方法：{callee.attr}",
-                )
-        elif isinstance(callee, jinja_nodes.Name):
-            if callee.name not in _ALLOWED_TEMPLATE_FUNCTIONS:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"{label} 禁止调用函数：{callee.name}",
-                )
-        else:
-            raise HTTPException(
-                status_code=422,
-                detail=f"{label} 包含不允许的动态函数调用表达式",
-            )
 
 
 def _sanitize_public_storages(value: Any) -> Any:
@@ -783,9 +786,21 @@ def _validate_setting_value(key: str, value: Any) -> Any:
                 status_code=422,
                 detail=f"未知通知模板：{', '.join(sorted(unknown_types))}",
             )
-        allowed_fields = {"title", "text", "image", "link"}
+        allowed_fields = {
+            "title",
+            "text",
+            "image",
+            "link",
+            "parse_mode",
+            "telegram_rich_html",
+            "telegram_rich_markdown",
+        }
         for template_type, template_content in validated.items():
-            _validate_jinja2_template_safety(template_content, f"通知模板 {template_type}")
+            if len(template_content) > _TEMPLATE_MAX_LENGTH:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"通知模板 {template_type} 长度超过上限（{_TEMPLATE_MAX_LENGTH} 字符）",
+                )
             try:
                 template_value = ast.literal_eval(template_content)
             except (SyntaxError, ValueError) as err:
@@ -798,18 +813,47 @@ def _validate_setting_value(key: str, value: Any) -> Any:
                     status_code=422,
                     detail=f"通知模板 {template_type} 必须是字典格式",
                 )
+            if not all(isinstance(field_key, str) for field_key in template_value):
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"通知模板 {template_type} 字典的键必须为字符串",
+                )
             unknown_fields = set(template_value) - allowed_fields
             if unknown_fields:
                 raise HTTPException(
                     status_code=422,
-                    detail=f"通知模板 {template_type} 包含未知字段：{', '.join(sorted(unknown_fields))}",
+                    detail=f"通知模板 {template_type} 包含未知字段：{', '.join(sorted(map(str, unknown_fields)))}",
                 )
             for field_name, field_tpl in template_value.items():
+                if field_tpl is not None and not isinstance(field_tpl, str):
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"通知模板 {template_type}.{field_name} 必须为字符串",
+                    )
                 if isinstance(field_tpl, str):
                     _validate_jinja2_template_safety(
                         field_tpl,
                         f"通知模板 {template_type}.{field_name}",
                     )
+                    if field_name == "telegram_rich_html" and field_tpl.strip():
+                        from app.helper.notification_template_editor import (
+                            validate_rich_html_template_for_setting,
+                        )
+
+                        rich_errors = validate_rich_html_template_for_setting(
+                            template_type,
+                            field_tpl,
+                            safety_validator=_validate_jinja2_template_safety,
+                        )
+                        if rich_errors:
+                            first_err = rich_errors[0]
+                            raise HTTPException(
+                                status_code=422,
+                                detail=(
+                                    f"通知模板 {template_type}.telegram_rich_html"
+                                    f" 第 {first_err['line']} 行：{first_err['message']}"
+                                ),
+                            )
 
     return adapter.dump_python(validated, mode="json", exclude_none=True)
 
@@ -855,19 +899,62 @@ def _send_test_notification(conf: schemas.NotificationConf) -> tuple[bool, Optio
     if conf.type == "telegram":
         api_url = (conf.config.get("API_URL") or "https://api.telegram.org").rstrip("/")
         token = conf.config["TELEGRAM_TOKEN"]
+        chat_id = conf.config["TELEGRAM_CHAT_ID"]
+        use_rich = conf.config.get("TELEGRAM_RICH_MESSAGE", True) is not False
+        proxies = None if conf.config.get("API_URL") else settings.PROXY
         try:
+            if use_rich:
+                from app.modules.telegram.rich import build_rich_message
+
+                rich_payload, _ = build_rich_message(
+                    title="✅ MoviePilot 测试通知",
+                    text=(
+                        f"📡 渠道：{conf.name or 'Telegram'}\n"
+                        "✨ 格式：Telegram Rich Message\n"
+                        "🟢 状态：配置有效，测试消息已送达"
+                    ),
+                )
+                rich_resp = requests.post(
+                    f"{api_url}/bot{token}/sendRichMessage",
+                    json={
+                        "chat_id": chat_id,
+                        "rich_message": rich_payload,
+                    },
+                    proxies=proxies,
+                    timeout=20,
+                    verify=True,
+                    allow_redirects=False,
+                )
+                try:
+                    rich_json = rich_resp.json() if rich_resp.content else {}
+                except ValueError:
+                    rich_json = {}
+                if not isinstance(rich_json, dict):
+                    rich_json = {}
+                if rich_resp.ok and rich_json.get("ok") is True:
+                    return True, None
+                if rich_resp.status_code in {401, 403}:
+                    return False, "AUTH_FAILED"
+                if rich_resp.status_code == 429:
+                    return False, "RATE_LIMITED"
+                # 404/501/非 JSON 代理页或旧版服务端不支持 sendRichMessage 时自动回退 sendMessage
             response = requests.post(
                 f"{api_url}/bot{token}/sendMessage",
                 json={
-                    "chat_id": conf.config["TELEGRAM_CHAT_ID"],
+                    "chat_id": chat_id,
                     "text": "MoviePilot 测试通知\n通知渠道配置成功，测试消息已送达。",
                 },
-                proxies=settings.PROXY,
+                proxies=proxies,
                 timeout=20,
                 verify=True,
                 allow_redirects=False,
             )
-            payload = response.json() if response.content else {}
+            try:
+                payload = response.json() if response.content else {}
+            except ValueError:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
             if response.ok and payload.get("ok") is True:
                 return True, None
             if response.status_code in {401, 403}:
@@ -1914,6 +2001,10 @@ async def get_setting(
             await SystemConfigOper().async_set(key, value)
         visible, invalid = _present_notification_settings(value)
         return schemas.Response(success=True, data={"value": visible, "invalid": invalid})
+    if key == SystemConfigKey.NotificationTemplates.value:
+        value, changed = MessageTemplateHelper.repair_legacy_templates(value)
+        if changed:
+            await SystemConfigOper().async_set(key, value)
     return schemas.Response(success=True, data={"value": value})
 
 
@@ -2013,6 +2104,418 @@ async def test_notification(
     if success:
         return schemas.Response(success=True, message="测试通知发送成功")
     return _notification_test_response(reason or "UNKNOWN_ERROR")
+
+
+class NotificationTemplateSavePayload(BaseModel):
+    """通知模板双栏保存入参（普通模板 + 可选 Telegram Rich Message HTML）。"""
+
+    plain_template: str
+    rich_html: str = ""
+
+
+class NotificationTemplateTestPayload(BaseModel):
+    """通知模板实时测试发送入参。"""
+
+    template_type: str
+    plain_template: str
+    rich_html: str = ""
+    media_kind: Literal["movie", "tv"] = "movie"
+    mode: Literal["plain", "rich"] = "rich"
+
+
+class NotificationTemplateTranspilePayload(BaseModel):
+    """按普通模板实时转译 Rich Message HTML 的入参。"""
+
+    template_type: str
+    plain_template: str
+
+
+class NotificationTemplateValidatePayload(BaseModel):
+    """通知模板双栏语法、安全与双样例渲染校验入参。"""
+
+    template_type: str
+    plain_template: str
+    rich_html: str = ""
+    randomize_image: bool = False
+
+
+def _validate_template_type_key(template_type: str) -> str:
+    """校验模板类型键是否属于允许的 ContentType。"""
+    allowed = {item.value for item in ContentType}
+    if template_type not in allowed:
+        raise HTTPException(status_code=422, detail=f"未知通知模板：{template_type}")
+    return template_type
+
+
+def _format_template_validation_error_detail(
+    validation: dict[str, Any],
+    *,
+    include_rich: bool = True,
+) -> Optional[str]:
+    """将模板校验的首条核心错误汇总为明确中文 422 错误提示。"""
+    plain_errors = validation.get("plain_errors") or []
+    rich_errors = (validation.get("rich_errors") or []) if include_rich else []
+    parts: list[str] = []
+    if plain_errors:
+        first = plain_errors[0]
+        parts.append(f"普通模板第 {first['line']} 行：{first['message']}")
+    if rich_errors:
+        first = rich_errors[0]
+        parts.append(f"Rich Message 第 {first['line']} 行：{first['message']}")
+    if not parts:
+        return None
+    total = len(plain_errors) + len(rich_errors)
+    suffix = f"（共 {total} 处错误）" if total > 1 else ""
+    return "；".join(parts) + suffix
+
+
+def _send_template_test_across_channels(
+    payload: NotificationTemplateTestPayload,
+) -> tuple[bool, str, dict[str, Any]]:
+    """使用脱敏电影或剧集示例渲染模板草稿并发送到已启用渠道。"""
+    from app.helper.notification_template_editor import (
+        render_template_test_preview,
+        select_enabled_test_channels,
+        send_template_test_to_telegram,
+        validate_notification_template_draft,
+    )
+
+    check_rich = payload.mode == "rich"
+    validation = validate_notification_template_draft(
+        template_type=payload.template_type,
+        plain_template=payload.plain_template,
+        rich_html=payload.rich_html if check_rich else "",
+        safety_validator=_validate_jinja2_template_safety,
+    )
+    error_detail = _format_template_validation_error_detail(
+        validation,
+        include_rich=check_rich,
+    )
+    if error_detail:
+        raise HTTPException(status_code=422, detail=error_detail)
+
+    try:
+        rendered = render_template_test_preview(
+            template_type=payload.template_type,
+            plain_template=payload.plain_template,
+            rich_html=payload.rich_html,
+            media_kind=payload.media_kind,
+            mode=payload.mode,
+            safety_validator=_validate_jinja2_template_safety,
+        )
+    except HTTPException:
+        raise
+    except ValueError as err:
+        raise HTTPException(status_code=422, detail=str(err)) from err
+
+    raw_channels = SystemConfigOper().get(SystemConfigKey.Notifications) or []
+    channels = select_enabled_test_channels(
+        raw_channels,
+        payload.template_type,
+        mode=payload.mode,
+    )
+    if payload.mode == "rich":
+        tg_channels = [ch for ch in channels if ch.type == "telegram"]
+        if not tg_channels:
+            return False, "未找到已启用的 Telegram 通知渠道，无法发送 Rich Message 测试", {}
+        channels = tg_channels
+    elif not channels:
+        return False, "未找到已启用的通知渠道，请先启用至少一个通知渠道", {}
+
+    sent_channels: list[str] = []
+    errors: list[str] = []
+    for conf in channels:
+        label = conf.name or conf.type
+        if conf.type == "telegram":
+            try:
+                ok, reason = send_template_test_to_telegram(
+                    conf,
+                    rendered,
+                    mode=payload.mode,
+                    validate_endpoints=_validate_notification_test_endpoints,
+                )
+            except HTTPException:
+                raise
+            except Exception as err:
+                logger.error(f"通知模板测试发送到 {label} 失败：{type(err).__name__}")
+                ok, reason = False, _classify_notification_test_error(err)
+            if ok:
+                if reason == "FALLBACK_PLAIN":
+                    sent_channels.append(f"{label}（已自动降级为经典格式）")
+                else:
+                    sent_channels.append(label)
+            else:
+                errors.append(f"{label}：{_NOTIFICATION_TEST_FAILURE_MESSAGES.get(reason or '', reason or '发送失败')}")
+        else:
+            # 非 Telegram 渠道在普通模式下按准确渠道路由直发一次性测试（不落消息历史）
+            try:
+                target_channel = _NOTIFICATION_CHANNEL_TYPE_MAP.get(conf.type)
+                if target_channel is None:
+                    errors.append(f"{label}：暂不支持该渠道类型的模板测试")
+                    continue
+                notice = schemas.Notification(
+                    channel=target_channel,
+                    source=conf.name,
+                    title=rendered.get("title") or "",
+                    text=rendered.get("text") or "",
+                    image=rendered.get("image"),
+                    link=rendered.get("link"),
+                    save_history=False,
+                )
+                notice.set_notification_route_scope("all")
+
+                module_id = _NOTIFICATION_MODULE_ID_MAP.get(conf.type)
+                running_module = ModuleManager().get_running_module(module_id) if module_id else None
+                if running_module is not None:
+                    if conf.type == "wechat" and hasattr(running_module, "get_instance"):
+                        if not running_module.get_instance(conf.name):
+                            errors.append(f"{label}：通知渠道未就绪，请检查配置")
+                            continue
+                    elif conf.type == "apppush" and hasattr(running_module, "_notification_owners"):
+                        if not running_module._notification_owners(notice):  # pylint: disable=protected-access
+                            errors.append(f"{label}：暂无已绑定的 AppPush 接收设备")
+                            continue
+
+                SystemChain().run_module("post_message", message=notice, raise_exception=True)
+                sent_channels.append(label)
+            except HTTPException:
+                raise
+            except Exception as err:
+                logger.error(f"通知模板测试发送到 {label} 失败：{err}")
+                errors.append(f"{label}：发送失败")
+
+    if sent_channels:
+        mode_label = "Rich Message" if payload.mode == "rich" else "普通模板"
+        return (
+            True,
+            f"已发送{mode_label}测试（{rendered['sample_label']}）至：{'、'.join(sent_channels)}",
+            {
+                "sent_channels": sent_channels,
+                "mode": payload.mode,
+                "sample_label": rendered["sample_label"],
+            },
+        )
+    return False, "；".join(errors) or "测试通知发送失败", {}
+
+
+@router.post(
+    "/notification/template/test",
+    summary="发送通知模板测试消息",
+    response_model=schemas.Response,
+    dependencies=[Depends(require_interactive_session)],
+)
+async def test_notification_template(
+    payload: NotificationTemplateTestPayload,
+    _: User = Depends(get_current_admin_async),
+) -> schemas.Response | JSONResponse:
+    """使用脱敏电影或剧集样例（海报从本地 TMDB 缓存随机抽取）即时测试未保存的通知模板草稿。"""
+    _validate_template_type_key(payload.template_type)
+    throttle_key = f"tpl:{payload.template_type}:{payload.media_kind}:{payload.mode}"
+    if not _begin_notification_test(getattr(_, "id", None), None, throttle_key):
+        return _notification_test_response("RATE_LIMITED", status_code=429)
+    try:
+        success, message, data = await anyio.to_thread.run_sync(
+            _send_template_test_across_channels,
+            payload,
+        )
+    finally:
+        _notification_test_slots.release()
+    return schemas.Response(success=success, message=message, data=data or None)
+
+
+@router.post(
+    "/notification/template/transpile",
+    summary="按普通模板转译 Rich Message 模板",
+    response_model=schemas.Response,
+)
+async def transpile_notification_template(
+    payload: NotificationTemplateTranspilePayload,
+    _: User = Depends(get_current_admin_async),
+) -> schemas.Response:
+    """将当前编辑中的普通模板实时转译为 Telegram Rich Message HTML 模板。"""
+    from app.helper.notification_template_editor import (
+        ALL_TEMPLATE_FIELDS,
+        transpile_plain_template_to_rich_html,
+    )
+
+    _validate_template_type_key(payload.template_type)
+    plain_raw = str(payload.plain_template or "").strip()
+    if not plain_raw:
+        raise HTTPException(status_code=422, detail="普通模板不能为空")
+    if len(plain_raw) > _TEMPLATE_MAX_LENGTH:
+        raise HTTPException(
+            status_code=422,
+            detail=f"通知模板 {payload.template_type} 长度超过上限（{_TEMPLATE_MAX_LENGTH} 字符）",
+        )
+    try:
+        plain_dict = ast.literal_eval(plain_raw)
+    except (SyntaxError, ValueError) as err:
+        raise HTTPException(status_code=422, detail="普通模板格式无效，无法转译为 Rich Message 模板") from err
+    if not isinstance(plain_dict, dict):
+        raise HTTPException(status_code=422, detail="普通模板必须是字典格式")
+    if not all(isinstance(field_key, str) for field_key in plain_dict):
+        raise HTTPException(
+            status_code=422,
+            detail=f"通知模板 {payload.template_type} 字典的键必须为字符串",
+        )
+    unknown_fields = set(plain_dict) - ALL_TEMPLATE_FIELDS
+    if unknown_fields:
+        raise HTTPException(
+            status_code=422,
+            detail=f"通知模板 {payload.template_type} 包含未知字段：{', '.join(sorted(map(str, unknown_fields)))}",
+        )
+    for field_name, field_tpl in plain_dict.items():
+        if field_tpl is not None and not isinstance(field_tpl, str):
+            raise HTTPException(
+                status_code=422,
+                detail=f"通知模板 {payload.template_type}.{field_name} 必须为字符串",
+            )
+        if isinstance(field_tpl, str):
+            _validate_jinja2_template_safety(
+                field_tpl,
+                f"通知模板 {payload.template_type}.{field_name}",
+            )
+    rich_html = transpile_plain_template_to_rich_html(plain_raw, payload.template_type)
+    if not rich_html:
+        raise HTTPException(status_code=422, detail="普通模板格式无效，无法转译为 Rich Message 模板")
+    return schemas.Response(success=True, data={"rich_html": rich_html})
+
+
+@router.post(
+    "/notification/template/validate",
+    summary="校验通知模板语法与渲染",
+    response_model=schemas.Response,
+)
+async def validate_notification_template(
+    payload: NotificationTemplateValidatePayload,
+    _: User = Depends(get_current_admin_async),
+) -> schemas.Response:
+    """校验普通模板与 Telegram Rich Message HTML 的语法、安全与双样例渲染结果。"""
+    from app.helper.notification_template_editor import validate_notification_template_draft
+
+    _validate_template_type_key(payload.template_type)
+    result = await anyio.to_thread.run_sync(
+        lambda: validate_notification_template_draft(
+            template_type=payload.template_type,
+            plain_template=payload.plain_template,
+            rich_html=payload.rich_html,
+            safety_validator=_validate_jinja2_template_safety,
+            randomize_image=payload.randomize_image,
+        )
+    )
+    return schemas.Response(success=True, data=result)
+
+
+@router.get(
+    "/notification/template/{template_type}",
+    summary="获取通知模板双栏内容",
+    response_model=schemas.Response,
+)
+async def get_notification_template(
+    template_type: str,
+    _: User = Depends(get_current_admin_async),
+) -> schemas.Response:
+    """读取指定场景的普通模板与 Telegram Rich Message HTML 模板（未自定义时按普通模板自动转译）。"""
+    from app.helper.notification_template_editor import (
+        get_repaired_notification_templates,
+        split_notification_template_parts,
+        transpile_plain_template_to_rich_html,
+    )
+
+    _validate_template_type_key(template_type)
+    oper = SystemConfigOper()
+    templates, changed = get_repaired_notification_templates(
+        oper.get(SystemConfigKey.NotificationTemplates)
+    )
+    if changed:
+        await oper.async_set(SystemConfigKey.NotificationTemplates, templates)
+    raw_template = templates.get(template_type) or "{}"
+    plain_template, rich_html = split_notification_template_parts(raw_template)
+    rich_is_generated = False
+    if not rich_html.strip():
+        rich_html = transpile_plain_template_to_rich_html(plain_template, template_type)
+        rich_is_generated = bool(rich_html.strip())
+    return schemas.Response(
+        success=True,
+        data={
+            "template_type": template_type,
+            "plain_template": plain_template,
+            "rich_html": rich_html,
+            "rich_is_generated": rich_is_generated,
+            "raw_template": raw_template,
+        },
+    )
+
+
+@router.post(
+    "/notification/template/{template_type}",
+    summary="保存通知模板双栏内容",
+    response_model=schemas.Response,
+    dependencies=[Depends(require_interactive_session)],
+)
+async def save_notification_template(
+    template_type: str,
+    payload: NotificationTemplateSavePayload,
+    _: User = Depends(get_current_admin_async),
+) -> schemas.Response:
+    """校验并将普通模板与可选 Rich Message HTML 模板合并持久化。"""
+    from app.helper.notification_template_editor import (
+        get_repaired_notification_templates,
+        merge_notification_template_parts,
+        validate_notification_template_draft,
+    )
+
+    _validate_template_type_key(template_type)
+    validation = await anyio.to_thread.run_sync(
+        lambda: validate_notification_template_draft(
+            template_type=template_type,
+            plain_template=payload.plain_template,
+            rich_html=payload.rich_html,
+            safety_validator=_validate_jinja2_template_safety,
+        )
+    )
+    error_detail = _format_template_validation_error_detail(
+        validation,
+        include_rich=True,
+    )
+    if error_detail:
+        raise HTTPException(status_code=422, detail=error_detail)
+
+    try:
+        merged = merge_notification_template_parts(
+            plain_template=payload.plain_template,
+            rich_html=payload.rich_html,
+            safety_validator=_validate_jinja2_template_safety,
+            label_prefix=f"通知模板 {template_type}",
+        )
+    except ValueError as err:
+        raise HTTPException(status_code=422, detail=str(err)) from err
+
+    async with _get_notification_template_save_lock():
+        oper = SystemConfigOper()
+        with _notification_template_save_thread_lock:
+            templates, _ = get_repaired_notification_templates(
+                oper.get(SystemConfigKey.NotificationTemplates)
+            )
+            templates[template_type] = merged
+        await oper.async_set(SystemConfigKey.NotificationTemplates, templates)
+
+    await eventmanager.async_send_event(
+        etype=EventType.ConfigChanged,
+        data=ConfigChangeEventData(
+            key=SystemConfigKey.NotificationTemplates.value,
+            value=templates,
+            change_type="update",
+        ),
+    )
+    return schemas.Response(
+        success=True,
+        message="模板保存成功",
+        data={
+            "template_type": template_type,
+            "raw_template": merged,
+        },
+    )
 
 
 @router.get("/message", summary="实时消息")
@@ -2547,7 +3050,10 @@ async def latest_version(_: User = Depends(get_current_admin_async)):
         proxies=settings.PROXY, headers=settings.GITHUB_HEADERS
     ).get_res(f"https://api.github.com/repos/4Nest/moviepilot-neo/releases")
     if version_res is not None and version_res.status_code == 200:
-        ver_json = version_res.json()
+        try:
+            ver_json = version_res.json()
+        except ValueError:
+            return schemas.Response(success=False)
         if ver_json:
             return schemas.Response(success=True, data=ver_json)
     return schemas.Response(success=False)

@@ -1,7 +1,10 @@
+from contextlib import contextmanager
 import re
-from typing import Dict, List, Optional, Set
+from typing import Dict, Iterator, List, Optional, Set
 
-from app.db import DbOper
+from sqlalchemy.orm import Session
+
+from app.db import DbOper, ScopedSession
 from app.db.models.downloadhistory import (
     DownloadHistory,
     DownloadFiles,
@@ -151,7 +154,25 @@ class DownloadHistoryOper(DbOper):
             media_id=media_id,
         )
 
-    def _upsert_history_in_session(self, kwargs: dict) -> DownloadHistory:
+    @contextmanager
+    def _write_session(self) -> Iterator[Session]:
+        """复用外部注入的会话；无参构造（self._db 为 None）时按 @db_update 约定自动借用并关闭 ScopedSession。"""
+        db = self._db
+        close_db = False
+        if db is None:
+            db = ScopedSession()
+            close_db = True
+        try:
+            yield db
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            if close_db:
+                db.close()
+
+    def _upsert_history_in_session(self, db: Session, kwargs: dict) -> DownloadHistory:
         """在当前会话内写入或合并同 Hash 下载历史（不主动提交）。"""
         payload = dict(kwargs)
         norm_hash = _normalize_download_hash(payload.get("download_hash"))
@@ -159,7 +180,7 @@ class DownloadHistoryOper(DbOper):
             payload["download_hash"] = norm_hash
             variants = _hash_lookup_variants(norm_hash)
             existing = (
-                self._db.query(DownloadHistory)
+                db.query(DownloadHistory)
                 .filter(DownloadHistory.download_hash.in_(variants))
                 .order_by(DownloadHistory.date.desc(), DownloadHistory.id.desc())
                 .first()
@@ -176,10 +197,10 @@ class DownloadHistoryOper(DbOper):
                         setattr(existing, field_name, value)
                 return existing
         record = DownloadHistory(**payload)
-        self._db.add(record)
+        db.add(record)
         return record
 
-    def _upsert_files_in_session(self, file_items: List[dict]) -> None:
+    def _upsert_files_in_session(self, db: Session, file_items: List[dict]) -> None:
         """在当前会话内按 (download_hash, filepath) 去重写入下载文件记录（不主动提交）。"""
         if not file_items:
             return
@@ -200,7 +221,7 @@ class DownloadHistoryOper(DbOper):
         existing_map: Dict[tuple[str, str], DownloadFiles] = {}
         if hashes_to_query:
             existing_files = (
-                self._db.query(DownloadFiles)
+                db.query(DownloadFiles)
                 .filter(DownloadFiles.download_hash.in_(hashes_to_query))
                 .all()
             )
@@ -230,18 +251,14 @@ class DownloadHistoryOper(DbOper):
                 if item.get("torrentname"):
                     existing_row.torrentname = item["torrentname"]
                 continue
-            self._db.add(DownloadFiles(**item))
+            db.add(DownloadFiles(**item))
 
     def add(self, **kwargs):
         """
         新增或按同 Hash 合并更新下载历史
         """
-        try:
-            self._upsert_history_in_session(kwargs)
-            self._db.commit()
-        except Exception:
-            self._db.rollback()
-            raise
+        with self._write_session() as db:
+            self._upsert_history_in_session(db, kwargs)
 
     def add_files(self, file_items: List[dict]):
         """
@@ -249,25 +266,17 @@ class DownloadHistoryOper(DbOper):
         """
         if not file_items:
             return
-        try:
-            self._upsert_files_in_session(file_items)
-            self._db.commit()
-        except Exception:
-            self._db.rollback()
-            raise
+        with self._write_session() as db:
+            self._upsert_files_in_session(db, file_items)
 
     def add_with_files(self, history_kwargs: dict, file_items: Optional[List[dict]] = None):
         """
         在单事务内原子写入/合并下载历史及其关联下载文件，防止重复记录与部分提交。
         """
-        try:
-            self._upsert_history_in_session(history_kwargs)
+        with self._write_session() as db:
+            self._upsert_history_in_session(db, history_kwargs)
             if file_items:
-                self._upsert_files_in_session(file_items)
-            self._db.commit()
-        except Exception:
-            self._db.rollback()
-            raise
+                self._upsert_files_in_session(db, file_items)
 
     def truncate_files(self):
         """

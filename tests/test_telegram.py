@@ -534,7 +534,7 @@ def test_telegram_module_direct_buttons_keep_new_message_behavior():
 
     client.send_msg.assert_called_once()
     kwargs = client.send_msg.call_args.kwargs
-    assert "buttons" not in kwargs
+    assert kwargs["buttons"] == buttons
     assert kwargs["original_message_id"] is None
     assert kwargs["original_chat_id"] is None
     assert response.message_id == 456
@@ -897,3 +897,629 @@ def test_edit_msg_recovers_after_bounded_429_cooldown(telegram):
     assert ok == {"success": True, "message_id": 55, "chat_id": "fake_chat_id"}
     assert telegram.bot.edit_message_text.call_count == 2
     assert slept == [4.0]
+
+
+# ---------------------------------------------------------------------------
+# 审计修复回归测试（P0-5 / P1-9..12,14..16 / P2-9,10）
+# ---------------------------------------------------------------------------
+
+
+def test_p0_classic_send_downgrades_extended_buttons_for_msg_medias_torrents(telegram):
+    """P0-5：经典 send_msg（纯文本/带图/长消息）、send_medias_msg、send_torrents_msg 遇旧 API 400 扩展按钮拒收应立即剥离重试。"""
+    ext_buttons = [
+        [
+            {"text": "主操作", "callback_data": "op:1", "style": "primary"},
+            {"text": "复制", "copy_text": {"text": "42"}, "callback_data": "op:copy"},
+            {"text": "页码", "disabled": True},
+        ]
+    ]
+    btn_err = RuntimeError("Bad Request: BUTTON_STYLE_INVALID inline keyboard button")
+
+    # 1) 纯文本短消息：首轮被拒立即降级重发，不触发 @retry sleep
+    telegram.bot.send_message.side_effect = [
+        btn_err,
+        SimpleNamespace(message_id=101, chat=SimpleNamespace(id="fake_chat_id")),
+    ]
+    with patch("app.utils.common.time.sleep") as retry_sleep:
+        res = telegram.send_msg(title="标题", text="内容", buttons=ext_buttons)
+    assert res == {"success": True, "message_id": 101, "chat_id": "fake_chat_id"}
+    assert telegram.bot.send_message.call_count == 2
+    retry_sleep.assert_not_called()
+    degraded_markup = telegram.bot.send_message.call_args_list[1].kwargs["reply_markup"]
+    degraded_dict = degraded_markup.to_dict()["inline_keyboard"]
+    assert all("style" not in b and "copy_text" not in b and "disabled" not in b for row in degraded_dict for b in row)
+    assert [b["text"] for b in degraded_dict[0]] == ["主操作", "复制"]
+    assert degraded_dict[0][1]["callback_data"] == "op:copy"
+
+    # 2) 带图短消息：按钮被拒时保留图片（不误走纯文本降级），剥离按钮后仍经 send_photo 成功
+    telegram.bot.send_photo.reset_mock()
+    telegram.bot.send_message.reset_mock()
+    telegram.bot.send_photo.side_effect = [
+        btn_err,
+        SimpleNamespace(message_id=102, chat=SimpleNamespace(id="fake_chat_id")),
+    ]
+    res_photo = telegram.send_msg(
+        title="带图标题",
+        text="带图正文",
+        image="https://example.com/poster.jpg",
+        buttons=ext_buttons,
+    )
+    assert res_photo == {"success": True, "message_id": 102, "chat_id": "fake_chat_id"}
+    assert telegram.bot.send_photo.call_count == 2
+    telegram.bot.send_message.assert_not_called()
+
+    # 3) 全部按钮仅含 disabled（降级后无剩余按钮）时 reply_markup 应退化为 None 正常发出
+    telegram.bot.send_message.reset_mock()
+    telegram.bot.send_message.side_effect = [
+        btn_err,
+        SimpleNamespace(message_id=103, chat=SimpleNamespace(id="fake_chat_id")),
+    ]
+    res_empty_btn = telegram.send_msg(
+        title="仅禁用按钮",
+        text="正文",
+        buttons=[[{"text": "不可点", "disabled": True}]],
+    )
+    assert res_empty_btn == {"success": True, "message_id": 103, "chat_id": "fake_chat_id"}
+    assert telegram.bot.send_message.call_args_list[1].kwargs["reply_markup"] is None
+
+    # 4) 长 HTML 消息扩展按钮降级
+    telegram.bot.send_message.reset_mock()
+    telegram.bot.send_message.side_effect = [
+        btn_err,
+        SimpleNamespace(message_id=104, chat=SimpleNamespace(id="fake_chat_id")),
+        SimpleNamespace(message_id=105, chat=SimpleNamespace(id="fake_chat_id")),
+    ]
+    long_html = ("A" * 3000) + "\n" + ("B" * 3000)
+    res_long = telegram.send_msg(title="", text=long_html, parse_mode="HTML", buttons=ext_buttons)
+    assert res_long and res_long["success"] is True
+    assert telegram.bot.send_message.call_count == 3
+
+    # 5) send_medias_msg 与 send_torrents_msg 同样具备扩展按钮降级闭环
+    telegram.bot.send_photo.reset_mock()
+    telegram.bot.send_photo.side_effect = [
+        btn_err,
+        SimpleNamespace(message_id=106, chat=SimpleNamespace(id="fake_chat_id")),
+    ]
+    media = MediaInfo(type=MediaType.MOVIE, title="示例影片", year="2025", poster_path="https://example.com/p.jpg")
+    assert telegram.send_medias_msg(medias=[media], title="媒体列表", buttons=ext_buttons)
+
+    telegram.bot.send_photo.reset_mock()
+    telegram.bot.send_photo.side_effect = [
+        btn_err,
+        SimpleNamespace(message_id=107, chat=SimpleNamespace(id="fake_chat_id")),
+    ]
+    torrent = TorrentInfo(
+        site_name="示例站点",
+        title="Sample.Movie.2025.2160p.WEB-DL-Demo",
+        page_url="https://example.com/t/1",
+        size=1024**3,
+        seeders=10,
+    )
+    ctx = Context(media_info=media, torrent_info=torrent, meta_info=MetaInfo(torrent.title))
+    assert telegram.send_torrents_msg(torrents=[ctx], title="资源列表", buttons=ext_buttons)
+
+
+def test_p1_telebot_api_http_exception_result_attribute_handling(telegram):
+    """P1-11：ApiHTTPException 的响应对象位于 err.result；非 JSON 404/501 应触发熔断，非 JSON 429 应提取 Retry-After。"""
+    from telebot.apihelper import ApiHTTPException
+    from app.modules.telegram.telegram import (
+        _extract_retry_after_seconds,
+        _is_rate_limit_error,
+        _is_rich_method_unsupported_error,
+    )
+
+    resp_404 = SimpleNamespace(status_code=404, reason="Not Found", text="<html>404</html>", headers={})
+    resp_501 = SimpleNamespace(status_code=501, reason="Not Implemented", text="<html>501</html>", headers={})
+    resp_429 = SimpleNamespace(
+        status_code=429,
+        reason="Too Many Requests",
+        text="<html>rate limited</html>",
+        headers={"Retry-After": "17"},
+    )
+
+    err_404 = ApiHTTPException("sendRichMessage", resp_404)
+    err_501 = ApiHTTPException("sendRichMessage", resp_501)
+    err_429 = ApiHTTPException("sendMessage", resp_429)
+
+    assert not hasattr(err_404, "response")
+    assert _is_rich_method_unsupported_error(err_404) is True
+    assert _is_rich_method_unsupported_error(err_501) is True
+    assert _is_rate_limit_error(err_429) is True
+    assert _extract_retry_after_seconds(err_429) == 17.0
+
+    # 验证非 JSON 404 真正触发 600s Rich 熔断冷却
+    telegram._rich_message_enabled = True
+    telegram._rich_message_disabled_until = 0.0
+    telegram.bot.send_message.return_value = SimpleNamespace(
+        message_id=201, chat=SimpleNamespace(id="fake_chat_id")
+    )
+    with patch.object(telegram, "_call_telegram_api", side_effect=err_404) as api_mock:
+        r1 = telegram.send_msg(title="测试1", text="正文1")
+        r2 = telegram.send_msg(title="测试2", text="正文2")
+    assert r1["success"] is True and r2["success"] is True
+    assert api_mock.call_count == 1
+    assert telegram._rich_message_disabled_until > 0.0
+
+
+def test_p1_custom_api_url_preserves_reverse_proxy_subpath():
+    """P1-12：Telegram.__init__ 应保留 API_URL 中的反向代理子路径（兼容带/不带尾斜杠）。"""
+    from app.modules.telegram.telegram import _resolve_transport_request
+
+    for raw_url in (
+        "https://proxy.example.com/tg-api",
+        "https://proxy.example.com/tg-api/",
+    ):
+        with patch("app.modules.telegram.telegram.TeleBot") as mock_telebot_cls:
+            bot = MagicMock()
+            bot.get_me.return_value = MagicMock(username="proxy_bot")
+            bot.infinity_polling = lambda *args, **kwargs: None
+            mock_telebot_cls.return_value = bot
+            tg = Telegram(
+                TELEGRAM_TOKEN="999:proxy_tok",
+                TELEGRAM_CHAT_ID="10001",
+                API_URL=raw_url,
+            )
+            try:
+                assert tg._api_url == "https://proxy.example.com/tg-api/bot{0}/{1}"
+                assert tg._file_url == "https://proxy.example.com/tg-api/file/bot{0}/{1}"
+                resolved_url, resolved_proxy = _resolve_transport_request(
+                    "https://api.telegram.org/bot999:proxy_tok/sendMessage",
+                    {"https": "http://127.0.0.1:7890"},
+                )
+                assert resolved_url == "https://proxy.example.com/tg-api/bot999:proxy_tok/sendMessage"
+                assert resolved_proxy is None
+            finally:
+                tg.stop()
+
+
+def test_p1_rich_send_stacks_button_media_downgrade_and_persists_across_429(telegram):
+    """P1-14：_send_rich_payload 应允许扩展按钮降级与去图重试叠加，且去图写回 segments 防止 429 重入又带图。"""
+    telegram._rich_message_enabled = True
+    calls = []
+
+    def fake_api(method_name, payload, files=None):
+        calls.append((method_name, json.loads(json.dumps(payload)), files))
+        step = len(calls)
+        if step == 1:
+            raise RuntimeError("Bad Request: BUTTON_STYLE_INVALID")
+        if step == 2:
+            raise RuntimeError("Bad Request: PHOTO_INVALID_DIMENSIONS")
+        if step == 3:
+            raise RuntimeError("Error code: 429. Description: Too Many Requests: retry after 2")
+        return {"message_id": 301, "chat": {"id": "fake_chat_id"}}
+
+    now = [500.0]
+
+    def fake_sleep(sec):
+        now[0] += sec
+
+    with patch.object(telegram, "_call_telegram_api", side_effect=fake_api), \
+            patch("app.modules.telegram.telegram.time.monotonic", side_effect=lambda: now[0]), \
+            patch("app.modules.telegram.telegram.time.sleep", side_effect=fake_sleep):
+        sent, fallback = telegram._send_rich_payload(
+            chat_id="fake_chat_id",
+            rich_message={
+                "html": '<img src="tg://photo?id=cover"/>\n<p>正文内容</p>',
+                "media": [{"id": "cover", "media": {"type": "photo", "media": "attach://cover"}}],
+            },
+            files={"cover": ("cover.png", b"\x89PNG\r\n\x1a\n", "image/png")},
+            buttons=[[{"text": "确认", "callback_data": "ok", "style": "primary"}]],
+        )
+
+    assert fallback is False and sent.message_id == 301
+    assert len(calls) == 4
+    # 第 2 次已剥离 style="primary" 但仍保留图片尝试
+    assert 'style="primary"' not in calls[1][1]["rich_message"]["html"]
+    assert calls[1][2] is not None
+    # 第 3 次已去图且无 media
+    assert calls[2][2] is None
+    assert "media" not in calls[2][1]["rich_message"]
+    assert "<img" not in calls[2][1]["rich_message"]["html"]
+    # 第 4 次（429 冷却恢复重入）仍保持去图与已降级按钮状态，绝不重新带图
+    assert calls[3][2] is None
+    assert "media" not in calls[3][1]["rich_message"]
+    assert "<img" not in calls[3][1]["rich_message"]["html"]
+    assert 'style="primary"' not in calls[3][1]["rich_message"]["html"]
+
+
+def test_p1_rich_edit_downgrades_inline_tg_button_and_classic_edit_falls_back_on_photo_rights(telegram):
+    """P1-14：_edit_rich_payload 应同步剥离正文内嵌 <tg-button style>；__edit_message 带图权限/无图转有图错误应降级文本编辑。"""
+    telegram._rich_message_enabled = True
+    edit_calls = []
+
+    def fake_edit_api(method_name, payload, files=None):
+        edit_calls.append((method_name, json.loads(json.dumps(payload)), files))
+        if len(edit_calls) == 1:
+            raise RuntimeError("Bad Request: BUTTON_STYLE_INVALID")
+        return True
+
+    inline_table_html = (
+        '<table bordered striped compact>'
+        '<tr><td><tg-button type="callback_data" style="link" data="sites:r1:detail:1">示例站点</tg-button></td></tr>'
+        '</table>'
+    )
+    with patch.object(telegram, "_call_telegram_api", side_effect=fake_edit_api):
+        ok, fallback = telegram._edit_rich_payload(
+            chat_id="10001",
+            message_id=88,
+            rich_message={"html": inline_table_html},
+            buttons=None,
+        )
+    assert ok is True and fallback is False
+    assert len(edit_calls) == 2
+    assert 'style="link"' not in edit_calls[1][1]["rich_message"]["html"]
+    assert '<tg-button type="callback_data" data="sites:r1:detail:1">示例站点</tg-button>' in edit_calls[1][1]["rich_message"]["html"]
+
+    # 经典 __edit_message：无图转有图 / 无发图权限错误应优雅降级为文本编辑
+    telegram._rich_message_enabled = False
+    for err_msg in (
+        "Bad Request: there is no media in the message to edit",
+        "Forbidden: not enough rights to send photos to the chat",
+    ):
+        telegram.bot.edit_message_media.reset_mock()
+        telegram.bot.edit_message_text.reset_mock()
+        telegram.bot.edit_message_media.side_effect = RuntimeError(err_msg)
+        res = telegram.edit_msg(
+            chat_id="10001",
+            message_id=89,
+            title="详情",
+            text="正文",
+            image="https://example.com/poster.jpg",
+        )
+        assert res is True
+        telegram.bot.edit_message_media.assert_called_once()
+        telegram.bot.edit_message_text.assert_called_once()
+
+    # 不可恢复错误（message to edit not found）不重复尝试文本编辑
+    telegram.bot.edit_message_media.reset_mock()
+    telegram.bot.edit_message_text.reset_mock()
+    telegram.bot.edit_message_media.side_effect = RuntimeError("Bad Request: message to edit not found")
+    res_unrec = telegram.edit_msg(
+        chat_id="10001",
+        message_id=90,
+        title="详情",
+        text="正文",
+        image="https://example.com/poster.jpg",
+    )
+    assert res_unrec is False
+    telegram.bot.edit_message_text.assert_not_called()
+
+
+def test_p1_downgrade_rich_buttons_in_segment_no_cross_segment_duplication():
+    """P1-14：跨段包含 <tg-button-row> 降级时，仅原地降级各自按钮，不得向每个分段重复插入整套按钮。"""
+    from app.modules.telegram.rich import downgrade_rich_buttons_in_segment
+
+    buttons = [
+        [{"text": "操作A", "callback_data": "cb:a", "style": "primary"}],
+        [
+            {"text": "复制ID", "copy_text": {"text": "499"}, "callback_data": "cb:copy"},
+            {"text": "禁用", "disabled": True},
+        ],
+    ]
+    seg0 = {
+        "html": (
+            '<p>前半段</p>\n'
+            '<tg-button-row><tg-button type="callback_data" style="primary" data="cb:a">操作A</tg-button></tg-button-row>'
+        )
+    }
+    seg1 = {
+        "html": (
+            '<p>后半段</p>\n'
+            '<tg-button-row>'
+            '<tg-button type="copy_text" text="499">复制ID</tg-button>'
+            '<tg-button type="disabled">禁用</tg-button>'
+            '</tg-button-row>'
+        )
+    }
+    out0 = downgrade_rich_buttons_in_segment(seg0, buttons)["html"]
+    out1 = downgrade_rich_buttons_in_segment(seg1, buttons)["html"]
+
+    assert 'data="cb:a"' in out0 and 'data="cb:copy"' not in out0
+    assert 'style="primary"' not in out0
+    assert 'data="cb:copy"' in out1 and 'data="cb:a"' not in out1
+    assert 'type="disabled"' not in out1 and 'type="copy_text"' not in out1
+
+
+def test_p1_downgrade_rich_html_handles_nested_lists_blockquotes_and_unknown_tags():
+    """P1-15：downgrade_rich_html_to_legacy_html 应展平嵌套列表、剥离嵌套 blockquote 及残留非白名单标签。"""
+    from app.modules.telegram.rich import (
+        _LEGACY_HTML_ALLOWED_TAGS,
+        downgrade_rich_html_to_legacy_html,
+    )
+    import re
+
+    nested_html = (
+        "<div><section>"
+        "<ul>"
+        "<li>一级A<ul><li>二级A1<ol><li>三级1</li><li>三级2</li></ol></li><li>二级A2</li></ul></li>"
+        "<li>一级B</li>"
+        "</ul>"
+        "<details><summary>折叠摘要</summary>"
+        "<blockquote>内层引用</blockquote>"
+        "<aside>内层边注</aside>"
+        "</details>"
+        "<custom-widget data-x='1'><span>自定义文本</span></custom-widget>"
+        "</section></div>"
+    )
+    legacy = downgrade_rich_html_to_legacy_html(nested_html)
+
+    # 所有输出标签必须 100% 落在经典 Telegram HTML 白名单内
+    found_tags = {
+        m.group(1).lower()
+        for m in re.finditer(r"</?([a-zA-Z][a-zA-Z0-9-]*)\b[^>]*>", legacy)
+    }
+    assert found_tags <= _LEGACY_HTML_ALLOWED_TAGS
+    # 不得存在嵌套 blockquote（深度始终 <= 1）
+    depth = 0
+    for m in re.finditer(r"</?blockquote\b[^>]*>", legacy, flags=re.IGNORECASE):
+        depth += -1 if m.group(0).startswith("</") else 1
+        assert 0 <= depth <= 1
+    assert depth == 0
+    assert "• 一级A" in legacy and "二级A1" in legacy and "1. 三级1" in legacy and "• 一级B" in legacy
+    assert "<b>折叠摘要</b>" in legacy and "内层引用" in legacy and "内层边注" in legacy
+    assert "自定义文本" in legacy
+
+
+def test_p1_classic_medias_and_torrents_null_safety_and_html_escaping(telegram):
+    """P1-16：经典 send_medias_msg / send_torrents_msg 应对空字段与 HTML 特殊字符做好防护与回退。"""
+    media = MediaInfo()
+    media.type = None
+    media.title = "测试 <电影 & 剧集>"
+    media.year = "2025"
+    media.detail_link = None
+    media.poster_path = None
+
+    ok_media = telegram.send_medias_msg(medias=[media], title="搜索 <结果>", parse_mode="HTML")
+    assert ok_media
+    sent_media_html = telegram.bot.send_message.call_args.kwargs["text"]
+    assert "测试 &lt;电影 &amp; 剧集&gt;" in sent_media_html
+    assert "类型：-" in sent_media_html
+    assert '<a href="None">' not in sent_media_html
+
+    telegram.bot.send_message.reset_mock()
+    torrent = TorrentInfo()
+    torrent.site_name = None
+    torrent.title = "仅标题 <无规格&测试>"
+    torrent.description = ""
+    torrent.page_url = None
+    torrent.size = 0
+    torrent.seeders = None
+    torrent.uploadvolumefactor = 1.0
+    torrent.downloadvolumefactor = 1.0
+    # 强制构造 MetaInfo 规格全空，验证回退 torrent.title
+    empty_meta = SimpleNamespace(
+        season_episode="", resource_term="", video_term="", release_group=""
+    )
+    ctx = Context(media_info=None, torrent_info=torrent, meta_info=empty_meta)
+    with patch("app.modules.telegram.telegram.MetaInfo", return_value=empty_meta):
+        ok_torrent = telegram.send_torrents_msg(torrents=[ctx], title="种子 <列表>", parse_mode="HTML")
+    assert ok_torrent
+    sent_torrent_html = telegram.bot.send_message.call_args.kwargs["text"]
+    assert "【-】" in sent_torrent_html
+    assert "仅标题 &lt;无规格&amp;测试&gt;" in sent_torrent_html
+    assert "0↑" in sent_torrent_html
+    assert "  " not in sent_torrent_html
+
+
+def test_p1_rich_no_headings_and_no_blockquote_in_kv_or_md_table():
+    """P1-9 & P1-10：render_title_html / _render_markdown_title 禁用 h3/h6/###；KV 导语与表格操作提示禁用 blockquote。"""
+    from app.modules.telegram.rich import build_rich_message, render_title_html
+
+    assert render_title_html("单行标题") == "<p><b>单行标题</b></p>"
+    multi_title = render_title_html("眉标\n主标题\n附注")
+    assert "<h3" not in multi_title and "<h6" not in multi_title
+    assert "<p><b>眉标</b><br><b>主标题</b><br>附注</p>" == multi_title
+
+    md_payload, _ = build_rich_message(
+        title="眉标\nAI 报告",
+        text="## 章节\n- 条目一\n- 条目二",
+    )
+    assert "### " not in md_payload["markdown"] and "###### " not in md_payload["markdown"]
+    assert "**眉标**" in md_payload["markdown"] and "**AI 报告**" in md_payload["markdown"]
+
+    kv_payload, _ = build_rich_message(
+        title="下载通知",
+        text="这是一行导语提示\n站点：示例站点\n大小：10G",
+    )
+    assert "<blockquote>" not in kv_payload["html"]
+    assert "<p>📌 这是一行导语提示</p>" in kv_payload["html"]
+
+    table_payload, _ = build_rich_message(
+        title="订阅管理",
+        text="| ID | 名称 |\n| --- | --- |\n| 1 | 示例剧集 |\n\n当前操作：搜索订阅，请输入 ID。",
+    )
+    assert "<blockquote>" not in table_payload["html"]
+    assert "<p>🧭 <b>当前操作：</b>搜索订阅，请输入 ID。</p>" in table_payload["html"]
+
+
+def test_p2_long_markdown_and_rich_splitting_boundaries():
+    """P2-10：带图长 MDV2 后续段按 4096 切分且不截断转义符；Rich Markdown 不劈断围栏；后置封面图不丢 media。"""
+    from telegramify_markdown.content import ContentTrace, File
+    from app.modules.telegram.rich import split_rich_message_payload
+
+    # 1) 带图长 MDV2：6500 字多行正文仅首段 <= 1024，后续纯文本段按 4096 切分（<= 4 段，而非被 1024 切碎成 7+ 段）
+    long_md = "\n".join(f"第 {i:02d} 行说明内容：{'测试文本' * 15}" for i in range(90))
+    segs = Telegram._build_long_markdown_segments(long_md, has_image=True)
+    assert segs[0][0] == "photo"
+    assert len(segs[0][2]) <= 1024
+    text_segs = [s for s in segs[1:] if s[0] == "text"]
+    assert len(text_segs) <= 3
+    assert any(len(s[2]) > 1500 for s in text_segs)
+    assert all(len(s[2]) <= 4096 for s in text_segs)
+
+    # 2) FILE caption 在 1024 边界落于反斜杠转义符时不截断 `\`
+    tricky_caption = ("a" * 1023) + "_" + "tail"
+    file_item = File(
+        file_name="demo.txt",
+        file_data=b"abc",
+        caption_text=tricky_caption,
+        caption_entities=[],
+        content_trace=ContentTrace(source_type="test"),
+    )
+    with patch("app.modules.telegram.telegram.telegramify", return_value=[file_item]):
+        file_segs = Telegram._build_long_markdown_segments("dummy", has_image=False)
+    assert len(file_segs) == 1
+    file_caption = file_segs[0][2]
+    assert len(file_caption) <= 1024
+    assert not file_caption.endswith("\\")
+
+    # 3) Rich Markdown 切分：不劈断代码围栏，超长单代码块自动成对闭合/重开
+    md_with_fence = (
+        "前置说明：" + ("甲" * 180) + "\n\n"
+        "```python\n"
+        + "\n".join(f"print({i})" for i in range(15))
+        + "\n```\n\n"
+        "结尾说明"
+    )
+    fence_segs = split_rich_message_payload({"markdown": md_with_fence}, max_chars=260)
+    assert len(fence_segs) >= 2
+    for seg_payload, _ in fence_segs:
+        md_chunk = seg_payload["markdown"]
+        assert len(md_chunk) <= 260
+        assert md_chunk.count("```") % 2 == 0
+
+    huge_code_md = "```json\n" + "\n".join(f'{{"k{i}": "vvvvvvvvvvvvvvvvvv"}}' for i in range(40)) + "\n```"
+    huge_segs = split_rich_message_payload({"markdown": huge_code_md}, max_chars=280)
+    assert len(huge_segs) >= 4
+    for seg_payload, _ in huge_segs:
+        md_chunk = seg_payload["markdown"]
+        assert len(md_chunk) <= 280
+        assert md_chunk.count("```") % 2 == 0
+        assert md_chunk.startswith("```json\n")
+
+    # 4) rich_html 中 <img src="tg://photo?id=cover"/> 位于后段时，media 与 files 精准跟随该后段
+    trailing_cover_html = (
+        "".join(f"<p>段落 {i}：{'B' * 120}</p>\n" for i in range(10))
+        + '<img src="tg://photo?id=cover"/>'
+    )
+    cover_files = {"cover": ("cover.png", b"\x89PNG\r\n\x1a\n", "image/png")}
+    trailing_payload = {
+        "html": trailing_cover_html,
+        "media": [{"id": "cover", "media": {"type": "photo", "media": "attach://cover"}}],
+    }
+    trailing_segs = split_rich_message_payload(trailing_payload, cover_files, max_chars=500)
+    assert len(trailing_segs) >= 3
+    assert "media" not in trailing_segs[0][0] and trailing_segs[0][1] is None
+    assert trailing_segs[-1][0].get("media") == trailing_payload["media"]
+    assert trailing_segs[-1][1] is cover_files
+
+
+def test_p1_p2_interaction_panels_no_blockquote_and_respect_rich_toggle(monkeypatch):
+    """P1-10 & P2-9：下载/站点/订阅交互面板彻底消除 blockquote，并在关闭 TELEGRAM_RICH_MESSAGE 时隐藏可点管理页脚。"""
+    from app.chain import _subscribe_interaction
+    from app.chain.download import DownloadChain, download_interaction_manager
+    from app.chain.site import SiteChain, site_interaction_manager
+    from app.helper.interaction import SlashInteractionManager
+    from app.schemas import DownloaderTorrent, NotificationConf
+
+    tg_off_conf = NotificationConf(
+        name="tg-classic",
+        type="telegram",
+        enabled=True,
+        config={"TELEGRAM_TOKEN": "1:a", "TELEGRAM_CHAT_ID": "100", "TELEGRAM_RICH_MESSAGE": False},
+    )
+    tg_on_conf = NotificationConf(
+        name="tg-rich",
+        type="telegram",
+        enabled=True,
+        config={"TELEGRAM_TOKEN": "2:b", "TELEGRAM_CHAT_ID": "100", "TELEGRAM_RICH_MESSAGE": True},
+    )
+
+    with patch("app.helper.service.ServiceConfigHelper.get_notification_configs", return_value=[tg_off_conf, tg_on_conf]):
+        # 1) /sites 面板：Rich 开启无 blockquote 且带「点击站点名可管理」，关闭则隐藏页脚且不发 Rich HTML
+        site_store = [
+            SimpleNamespace(
+                id=1, name="示例站点", is_active=True, cookie="c=1", render=False,
+                domain="example.com", url="https://example.com",
+            )
+        ]
+        monkeypatch.setattr("app.chain.site.SiteOper", lambda: SimpleNamespace(list=lambda: site_store))
+        site_msgs = []
+        monkeypatch.setattr("app.chain.site.update_or_post_message", lambda **kw: site_msgs.append(SimpleNamespace(**kw)))
+        site_interaction_manager.clear()
+        site_chain = SiteChain.__new__(SiteChain)
+        site_chain._button_page_size = 6
+        site_chain._text_page_size = 10
+        req_site = site_interaction_manager.create_or_replace("u1", "/sites", MessageChannel.Telegram, "tg-rich", "u")
+        req_site.awaiting_input = "enable"
+        site_chain._render_site_interaction(req_site, MessageChannel.Telegram, "tg-rich", "u1", "u", notice="操作成功")
+        assert site_msgs[-1].parse_mode == "HTML"
+        assert "<blockquote>" not in site_msgs[-1].text
+        assert "点击站点名可管理" in site_msgs[-1].text
+
+        site_chain._render_site_interaction(req_site, MessageChannel.Telegram, "tg-classic", "u1", "u", notice="操作成功")
+        assert site_msgs[-1].parse_mode is None
+        assert "点击站点名可管理" not in site_msgs[-1].text
+        assert "<table" not in site_msgs[-1].text
+        site_interaction_manager.clear()
+
+        # 2) /subscribes 面板：Rich 开启无 blockquote（列表/详情/未绑定）且带「点击名称可管理」，关闭则隐藏
+        sub_item = SimpleNamespace(
+            id=10, name="示例剧集", year="2025", type=MediaType.TV.value, season=1,
+            total_episode=12, lack_episode=2, state="R", username="u", best_version=0,
+            backdrop=None, poster=None, description=None, include=None, exclude=None,
+            quality=None, resolution=None, effect=None, keyword=None, last_update=None,
+        )
+        sub_oper_cls = lambda: SimpleNamespace(list=lambda: [sub_item], list_by_username=lambda _u: [sub_item])
+        user_oper_cls = lambda: SimpleNamespace(
+            get_name=lambda **kw: "u" if str(kw.get("telegram_userid")) == "u1" else None,
+            get_by_name=lambda n: SimpleNamespace(name="u", is_superuser=True, is_active=True, settings={}) if n == "u" else None,
+            list=lambda: [],
+        )
+        monkeypatch.setattr(_subscribe_interaction, "ServiceConfigHelper", SimpleNamespace(get_notification_configs=lambda: [tg_off_conf, tg_on_conf]))
+        monkeypatch.setattr(_subscribe_interaction.settings, "SUPERUSER", "u")
+        sub_msgs = []
+        monkeypatch.setattr(_subscribe_interaction, "update_or_post_message", lambda **kw: sub_msgs.append(SimpleNamespace(**kw)))
+        sub_mgr = SlashInteractionManager()
+        req_sub = sub_mgr.create_or_replace("u1", "/subscribes", MessageChannel.Telegram, "tg-rich", "u")
+        req_sub.awaiting_input = "search"
+        _subscribe_interaction.render_subscribe_interaction(
+            SimpleNamespace(), req_sub, MessageChannel.Telegram, "tg-rich", "u1", "u",
+            subscribe_oper_cls=sub_oper_cls, user_oper_cls=user_oper_cls, notice="已刷新",
+        )
+        assert sub_msgs[-1].parse_mode == "HTML"
+        assert "<blockquote>" not in sub_msgs[-1].text
+        assert "点击名称可管理" in sub_msgs[-1].text
+
+        # 未绑定提示与详情确认删除同样无 blockquote
+        _subscribe_interaction.render_subscribe_interaction(
+            SimpleNamespace(), req_sub, MessageChannel.Telegram, "tg-rich", "unbound_id", "guest",
+            subscribe_oper_cls=sub_oper_cls, user_oper_cls=user_oper_cls,
+        )
+        assert "<blockquote>" not in sub_msgs[-1].text
+        _subscribe_interaction.render_subscribe_detail(
+            SimpleNamespace(), req_sub, sub_item, MessageChannel.Telegram, "tg-rich", "u1", "u",
+            notice="状态已更新", confirm_delete=True,
+        )
+        assert "<blockquote>" not in sub_msgs[-1].text
+
+        # 关闭 Rich Message 后不渲染「点击名称可管理」页脚
+        _subscribe_interaction.render_subscribe_interaction(
+            SimpleNamespace(), req_sub, MessageChannel.Telegram, "tg-classic", "u1", "u",
+            subscribe_oper_cls=sub_oper_cls, user_oper_cls=user_oper_cls,
+        )
+        assert sub_msgs[-1].parse_mode is None
+        assert "点击名称可管理" not in sub_msgs[-1].text
+        assert "<table" not in sub_msgs[-1].text
+
+        # 3) /downloading 面板：Rich 开启无 blockquote，关闭切换经典模式
+        dl_msgs = []
+        monkeypatch.setattr("app.chain.download.update_or_post_message", lambda **kw: dl_msgs.append(SimpleNamespace(**kw)))
+        dl_chain = DownloadChain.__new__(DownloadChain)
+        dl_chain._download_page_size = 5
+        dl_torrent = DownloaderTorrent(
+            downloader="qb", hash="0123456789abcdef", title="示例种子", site_name="示例站点",
+            size=1024**3, progress=50.0, state="downloading", dlspeed="1M", upspeed="100K", left_time="10m",
+        )
+        dl_chain._get_download_queue = lambda: [dl_torrent]
+        download_interaction_manager.clear()
+        req_dl = download_interaction_manager.create_or_replace("u1", "/downloading", MessageChannel.Telegram, "tg-rich", "u")
+        req_dl.awaiting_input = f"confirm_delete:{dl_torrent.hash}"
+        dl_chain._render_download_interaction(req_dl, MessageChannel.Telegram, "tg-rich", "u1", "u", notice="已操作")
+        assert dl_msgs[-1].parse_mode == "HTML"
+        assert "<blockquote>" not in dl_msgs[-1].text
+
+        dl_chain._render_download_interaction(req_dl, MessageChannel.Telegram, "tg-classic", "u1", "u", notice="已操作")
+        assert dl_msgs[-1].parse_mode is None
+        assert "<table" not in dl_msgs[-1].text
+        download_interaction_manager.clear()

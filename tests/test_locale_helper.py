@@ -472,3 +472,93 @@ def test_api_endpoint_http_exception_details_have_english_translations():
                         untranslated.append(f"{path}:{keyword.value.lineno}:{message}")
 
     assert untranslated == []
+
+
+def test_locale_cookiecloud_patterns_spacing_system_messages_and_zh_tw_priority():
+    """P1-20：验证 CookieCloud 动态模式、无双空格、system 新增通知/模板双语翻译及 zh-TW 遮蔽修复。"""
+    en_catalog = json.loads(Path("app/locales/en-US.json").read_text(encoding="utf-8"))
+    assert "样例1 已在 CookieCloud 同步域名黑名单中" not in en_catalog["messages"]
+    assert "已将 样例1 加入 CookieCloud 同步域名黑名单" not in en_catalog["messages"]
+
+    # 1) CookieCloud 任意真实域名动态匹配（en-US & zh-TW）
+    assert (
+        LocaleHelper.translate_text("example.org 已在 CookieCloud 同步域名黑名单中", locale="en-US")
+        == "example.org is already in the CookieCloud sync domain blacklist"
+    )
+    assert (
+        LocaleHelper.translate_text("已将 example.org 加入 CookieCloud 同步域名黑名单", locale="en-US")
+        == "Added example.org to the CookieCloud sync domain blacklist"
+    )
+    assert (
+        LocaleHelper.translate_text("example.org 已在 CookieCloud 同步域名黑名单中", locale="zh-TW")
+        == "example.org 已在 CookieCloud 同步網域黑名單中"
+    )
+    assert (
+        LocaleHelper.translate_text("已将 example.org 加入 CookieCloud 同步域名黑名单", locale="zh-TW")
+        == "已將 example.org 加入 CookieCloud 同步網域黑名單"
+    )
+
+    # 2) 长度超限与字符串类型错误翻译不得出现双空格
+    over_len_en = LocaleHelper.translate_text(
+        "通知模板 downloadAdded 长度超过上限（32768 字符）", locale="en-US"
+    )
+    assert over_len_en == "Notification template downloadAdded exceeds maximum length (32768 characters)"
+    assert "  " not in over_len_en
+
+    must_str_en = LocaleHelper.translate_text(
+        "通知模板 downloadAdded.title 必须为字符串", locale="en-US"
+    )
+    assert must_str_en == "Notification template downloadAdded.title must be a string"
+    assert "  " not in must_str_en
+
+    # 3) zh-TW 与 en-US 文件夹已存在不被通用 {path} 已存在 遮蔽
+    assert (
+        LocaleHelper.translate_text("文件夹 '自定义' 已存在", locale="zh-TW")
+        == "資料夾 '自定义' 已存在"
+    )
+    assert (
+        LocaleHelper.translate_text("文件夹 '自定义' 已存在", locale="en-US")
+        == "Folder '自定义' already exists"
+    )
+
+    # 4) system.py 新增通知/模板测试、安全校验及 zh-TW 曾缺漏词条双语覆盖
+    bilingual_samples = [
+        "通知渠道认证失败，请检查凭证",
+        "通知接收目标不存在或当前凭证无权访问",
+        "连接通知服务超时，请检查网络或代理",
+        "连接通知服务的代理不可用",
+        "通知渠道未就绪，请检查配置",
+        "测试发送过于频繁，请稍后重试",
+        "测试通知发送失败，请检查渠道配置和接收目标",
+        "未找到已启用的 Telegram 通知渠道，无法发送 Rich Message 测试",
+        "未找到已启用的通知渠道，请先启用至少一个通知渠道",
+        "测试通知发送失败",
+        "普通模板第 2 行：语法错误",
+        "Rich Message 第 3 行：不支持的标签（共 2 处错误）",
+        "普通模板第 1 行：错A；Rich Message 第 2 行：错B（共 2 处错误）",
+        "已发送Rich Message测试（示例电影 (2024)）至：主TG（已自动降级为经典格式）",
+        "已发送普通模板测试（示例剧集 (2024)）至：企业微信",
+        "AppPush：暂无已绑定的 AppPush 接收设备",
+        "企业微信：暂不支持该渠道类型的模板测试",
+        "企业微信：通知渠道未就绪，请检查配置",
+        "企业微信：发送失败",
+        "主TG：通知渠道认证失败，请检查凭证",
+        "主TG：Telegram 拒绝了 Rich HTML：invalid tag",
+        "通知模板 downloadAdded 字典的键必须为字符串",
+        "通知模板 downloadAdded.title 禁止使用动态下标表达式访问属性",
+        "通知模板 downloadAdded.title 禁止在循环内调用容器变更方法：extend",
+        "通知模板 downloadAdded.title 包含超过安全上限的乘法或幂运算表达式",
+        "通知模板 downloadAdded.telegram_rich_html 第 1 行：不支持的标签",
+        "内容不能为空",
+        "站点域名无效",
+        "仅 canonical admin 可拥有管理员身份",
+        "不能删除 canonical admin",
+        "YAML 语法错误：bad yaml",
+        "配置结构错误：bad schema",
+    ]
+    for sample in bilingual_samples:
+        en_text = LocaleHelper.translate_text(sample, locale="en-US")
+        tw_text = LocaleHelper.translate_text(sample, locale="zh-TW")
+        assert en_text != sample, f"en-US 缺失翻译: {sample}"
+        assert tw_text != sample, f"zh-TW 缺失翻译: {sample}"
+        assert "  " not in en_text, f"en-US 出现双空格: {en_text}"

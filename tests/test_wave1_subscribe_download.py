@@ -1544,6 +1544,59 @@ def test_p2_31_download_history_upsert_merges_episodes_and_dedups_files(tmp_path
     engine.dispose()
 
 
+def test_p2_31b_download_history_default_ctor_manages_scoped_session(tmp_path, monkeypatch):
+    """无参 DownloadHistoryOper()（生产 DownloadChain 路径）调用 add/add_files/add_with_files 时自动借用并关闭 ScopedSession。"""
+    import app.db.downloadhistory_oper as oper_module
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'p2_31b.db'}")
+    Base.metadata.create_all(engine)
+    session_cls = sessionmaker(bind=engine)
+    closed_count = 0
+
+    def _scoped_factory():
+        sess = session_cls()
+        orig_close = sess.close
+
+        def _tracked_close():
+            nonlocal closed_count
+            closed_count += 1
+            return orig_close()
+
+        sess.close = _tracked_close
+        return sess
+
+    monkeypatch.setattr(oper_module, "ScopedSession", _scoped_factory)
+
+    h1 = "e" * 40
+    h2 = "f" * 40
+    oper = DownloadHistoryOper()
+    assert oper._db is None
+
+    oper.add_with_files(
+        {"path": "/dl/movie", "type": "电影", "title": "La Bola Negra", "download_hash": h1},
+        [{"download_hash": h1, "filepath": "La.Bola.Negra.mkv", "fullpath": "/dl/movie/La.Bola.Negra.mkv", "state": 1}],
+    )
+    oper.add(path="/dl/movie2", type="电影", title="Movie2", download_hash=h2)
+    oper.add_files([{"download_hash": h2, "filepath": "Movie2.mkv", "fullpath": "/dl/movie2/Movie2.mkv", "state": 1}])
+
+    assert closed_count == 3
+    with session_cls() as verify_db:
+        assert verify_db.query(DownloadHistory).count() == 2
+        assert verify_db.query(DownloadFiles).count() == 2
+
+    # 异常时必须触发回滚并关闭临时会话，不得二次抛出 NoneType.rollback
+    with patch.object(oper, "_upsert_files_in_session", side_effect=RuntimeError("boom")):
+        with pytest.raises(RuntimeError, match="boom"):
+            oper.add_with_files(
+                {"path": "/dl/fail", "type": "电影", "title": "ShouldRollback", "download_hash": "a" * 40},
+                [{"download_hash": "a" * 40, "filepath": "x.mkv", "fullpath": "/dl/fail/x.mkv", "state": 1}],
+            )
+    assert closed_count == 4
+    with session_cls() as verify_db:
+        assert verify_db.query(DownloadHistory).filter(DownloadHistory.title == "ShouldRollback").count() == 0
+    engine.dispose()
+
+
 def test_p2_32_rtorrent_downloading_excludes_paused_and_inactive_probes():
     """rT get_downloading_torrents 过滤暂停任务；三大下载器断连探活失败后 is_inactive() 返回 True。"""
     rt = object.__new__(Rtorrent)

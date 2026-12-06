@@ -237,6 +237,8 @@ class Notification(BaseModel):
     voice_caption: Optional[str] = None
     # 链接
     link: Optional[str] = None
+    # 种子详情页超链接（用于 Telegram 通知中种子名直接跳转）
+    torrent_link: Optional[str] = None
     # 用户ID
     userid: Optional[Union[str, int]] = None
     # 用户名称
@@ -259,6 +261,10 @@ class Notification(BaseModel):
     disable_web_page_preview: Optional[bool] = None
     # Telegram 消息格式类型，默认 MarkdownV2，可传 HTML
     parse_mode: Optional[str] = None
+    # Telegram Rich Message 专属 HTML 模板内容（原样发送，不影响通知中心与其他渠道纯文本）
+    telegram_rich_html: Optional[str] = None
+    # Telegram Rich Message 专属 Markdown 模板内容（原样发送，不影响通知中心与其他渠道纯文本）
+    telegram_rich_markdown: Optional[str] = None
     # 是否写入消息历史
     save_history: bool = True
     # 通知路由范围（user/admin/all）

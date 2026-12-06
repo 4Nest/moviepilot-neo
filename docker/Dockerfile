@@ -90,16 +90,22 @@ RUN python3 -m venv ${VENV_PATH} \
     && ln -sf /usr/local/bin/uv-pip-compat ${VENV_PATH}/bin/pip-compile \
     && ln -sf /usr/local/bin/uv-pip-compat ${VENV_PATH}/bin/pip-sync \
     && mkdir -p /tmp/wheels \
+    && ARCH=$(uname -m) \
+    && if [ "${ARCH}" = "aarch64" ] || [ "${ARCH}" = "arm64" ]; then \
+         WHEEL_ARCH="aarch64"; \
+       else \
+         WHEEL_ARCH="x86_64"; \
+       fi \
     && RUST_VERSION="0.2.9+neo.7" \
     && RUST_TAG="v${RUST_VERSION}" \
     && RUST_VERSION_ENCODED=$(printf '%s' "${RUST_VERSION}" | sed 's/+/%2B/g') \
-    && RUST_FALLBACK_NAME="moviepilot_rust-${RUST_VERSION}-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl" \
-    && RUST_FALLBACK_URL="https://github.com/4Nest/MoviePilot-Rust/releases/download/v${RUST_VERSION_ENCODED}/moviepilot_rust-${RUST_VERSION_ENCODED}-cp311-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl" \
+    && RUST_FALLBACK_NAME="moviepilot_rust-${RUST_VERSION}-cp311-abi3-manylinux2014_${WHEEL_ARCH}.manylinux_2_17_${WHEEL_ARCH}.whl" \
+    && RUST_FALLBACK_URL="https://github.com/4Nest/MoviePilot-Rust/releases/download/v${RUST_VERSION_ENCODED}/moviepilot_rust-${RUST_VERSION_ENCODED}-cp311-abi3-manylinux2014_${WHEEL_ARCH}.manylinux_2_17_${WHEEL_ARCH}.whl" \
     && RUST_ASSET_NAME="" \
     && RUST_ASSET_URL="" \
     && if RUST_RELEASE_JSON=$(curl -fsSL "https://api.github.com/repos/4Nest/MoviePilot-Rust/releases/tags/${RUST_TAG}"); then \
-         RUST_ASSET_NAME=$(printf '%s' "${RUST_RELEASE_JSON}" | jq -r '.assets[] | select(.name | test("cp311.*manylinux_2_17_x86_64")) | .name' | head -n 1); \
-         RUST_ASSET_URL=$(printf '%s' "${RUST_RELEASE_JSON}" | jq -r '.assets[] | select(.name | test("cp311.*manylinux_2_17_x86_64")) | .url' | head -n 1); \
+         RUST_ASSET_NAME=$(printf '%s' "${RUST_RELEASE_JSON}" | jq -r --arg arch "${WHEEL_ARCH}" '.assets[] | select(.name | test("cp311.*manylinux_2_17_" + $arch)) | .name' | head -n 1); \
+         RUST_ASSET_URL=$(printf '%s' "${RUST_RELEASE_JSON}" | jq -r --arg arch "${WHEEL_ARCH}" '.assets[] | select(.name | test("cp311.*manylinux_2_17_" + $arch)) | .url' | head -n 1); \
        fi \
     && if [ -n "${RUST_ASSET_NAME}" ] && [ "${RUST_ASSET_NAME}" != "null" ] && [ -n "${RUST_ASSET_URL}" ] && [ "${RUST_ASSET_URL}" != "null" ]; then \
          curl -fsSL --retry 6 --retry-delay 5 --retry-all-errors -H "Accept: application/octet-stream" "${RUST_ASSET_URL}" -o "/tmp/wheels/${RUST_ASSET_NAME}" \

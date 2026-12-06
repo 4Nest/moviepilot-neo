@@ -1,4 +1,5 @@
 import base64
+import html as html_utils
 import json
 import re
 import threading
@@ -31,6 +32,7 @@ from app.helper.interaction import (
 )
 from app.helper.rss import RssHelper
 from app.log import logger
+from app.modules.telegram.rich import is_telegram_rich_enabled
 from app.schemas import MessageChannel, Notification, SiteUserData
 from app.schemas.types import EventType, NotificationType
 from app.utils.http import RequestUtils
@@ -1354,8 +1356,8 @@ class SiteChain(ChainBase):
         """
         if not callback_data.startswith("sites:"):
             return None
-        parts = callback_data.split(":")
-        if len(parts) < 3:
+        parts = callback_data.split(":", 2)
+        if len(parts) < 3 or not parts[1] or not parts[2]:
             return None
         return parts[1], parts[2]
 
@@ -1409,7 +1411,67 @@ class SiteChain(ChainBase):
             )
             return True
 
-        if action == "page-prev":
+        notice: Optional[str] = None
+        action_name, _, action_arg = action.partition(":")
+        if action_name in {"detail", "toggle", "item-cookie"}:
+            if not action_arg.isdigit():
+                notice = "无效的站点编号，列表已刷新"
+            else:
+                site_id = int(action_arg)
+                siteoper = SiteOper()
+                site = siteoper.get(site_id)
+                if not site:
+                    notice = f"未找到站点 #{site_id}，列表已刷新"
+                elif action_name == "detail":
+                    request.awaiting_input = None
+                    self._render_site_detail(
+                        request=request,
+                        site=site,
+                        channel=channel,
+                        source=source,
+                        userid=userid,
+                        username=username,
+                        original_message_id=original_message_id,
+                        original_chat_id=original_chat_id,
+                    )
+                    return True
+                elif action_name == "toggle":
+                    request.awaiting_input = None
+                    next_active = not bool(site.is_active)
+                    siteoper.update(site_id, {"is_active": next_active})
+                    latest = siteoper.get(site_id) or site
+                    toggle_notice = (
+                        f"🟢 已启用站点：{site.name}"
+                        if next_active
+                        else f"🔴 已禁用站点：{site.name}"
+                    )
+                    self._render_site_detail(
+                        request=request,
+                        site=latest,
+                        channel=channel,
+                        source=source,
+                        userid=userid,
+                        username=username,
+                        original_message_id=original_message_id,
+                        original_chat_id=original_chat_id,
+                        notice=toggle_notice,
+                    )
+                    return True
+                elif action_name == "item-cookie":
+                    request.awaiting_input = f"cookie:{site_id}"
+                    self._render_site_detail(
+                        request=request,
+                        site=site,
+                        channel=channel,
+                        source=source,
+                        userid=userid,
+                        username=username,
+                        original_message_id=original_message_id,
+                        original_chat_id=original_chat_id,
+                        notice="⌨️ 请直接回复：<username> <password> [2fa_code/secret]，或输入 取消 返回。",
+                    )
+                    return True
+        elif action == "page-prev":
             request.page = max(0, request.page - 1)
             request.awaiting_input = None
         elif action == "page-next":
@@ -1417,7 +1479,7 @@ class SiteChain(ChainBase):
             request.awaiting_input = None
         elif action in {"cookie", "enable", "disable"}:
             request.awaiting_input = action
-        elif action == "refresh":
+        elif action in {"refresh", "back"}:
             request.awaiting_input = None
 
         self._render_site_interaction(
@@ -1428,6 +1490,7 @@ class SiteChain(ChainBase):
             username=username,
             original_message_id=original_message_id,
             original_chat_id=original_chat_id,
+            notice=notice,
         )
         return True
 
@@ -1522,6 +1585,25 @@ class SiteChain(ChainBase):
         disable_match = re.match(
             r"^(?:禁用|disable)\s+(.+)$", normalized, re.IGNORECASE
         )
+
+        if request.awaiting_input and request.awaiting_input.startswith("cookie:"):
+            target_site_id = request.awaiting_input.split(":", 1)[1]
+            cookie_input = (
+                normalized
+                if re.match(r"^\d+\s+", normalized)
+                else f"{target_site_id} {normalized}"
+            )
+            success, message = self._update_site_cookie_from_input(cookie_input)
+            request.awaiting_input = None
+            self._render_site_interaction(
+                request=request,
+                channel=channel,
+                source=source,
+                userid=userid,
+                username=username,
+                notice=message,
+            )
+            return True
 
         if request.awaiting_input == "cookie":
             success, message = self._update_site_cookie_from_input(normalized)
@@ -1659,6 +1741,104 @@ class SiteChain(ChainBase):
         )
         return True
 
+    def _render_site_detail(
+            self,
+            request,
+            site: Site,
+            channel: MessageChannel,
+            source: Optional[str],
+            userid: Union[str, int],
+            username: Optional[str],
+            original_message_id: Optional[Union[str, int]] = None,
+            original_chat_id: Optional[str] = None,
+            notice: Optional[str] = None,
+    ) -> None:
+        """原地渲染单个站点的 Rich Message 详情卡与快捷启停按钮。"""
+        is_telegram_rich = (
+            channel == MessageChannel.Telegram
+            and is_telegram_rich_enabled(source=source)
+        )
+        domain = site.domain or StringUtils.get_url_domain(site.url or "") or "-"
+        status_label = "已启用" if site.is_active else "已禁用"
+        cookie_label = "已配置" if site.cookie else "未配置"
+        render_label = "开启" if site.render else "关闭"
+        if is_telegram_rich:
+            blocks: List[str] = []
+            if notice:
+                blocks.append(f"<p><b>{html_utils.escape(notice)}</b></p>")
+                blocks.append("<hr/>")
+            rows = [
+                ("编号", f"<code>{site.id}</code>"),
+                ("状态", f"<b>{status_label}</b>"),
+                ("Cookie", cookie_label),
+                ("仿真渲染", render_label),
+                ("域名", f"<code>{html_utils.escape(str(domain))}</code>"),
+            ]
+            rows_html = "".join(
+                f"<tr><td><b>{label}</b></td><td>{val}</td></tr>"
+                for label, val in rows
+            )
+            blocks.append(f'<table striped compact>{rows_html}</table>')
+            text = "\n".join(blocks)
+            parse_mode: Optional[str] = "HTML"
+        else:
+            parts = [notice] if notice else []
+            parts.append(
+                f"ID：{site.id} | 状态：{status_label} | Cookie：{cookie_label} | 域名：{domain}"
+            )
+            text = "\n\n".join(parts)
+            parse_mode = None
+
+        buttons = None
+        if supports_interaction_buttons(channel):
+            toggle_btn = (
+                {
+                    "text": "禁用站点",
+                    "callback_data": f"sites:{request.request_id}:toggle:{site.id}",
+                    "style": "danger",
+                }
+                if site.is_active
+                else {
+                    "text": "启用站点",
+                    "callback_data": f"sites:{request.request_id}:toggle:{site.id}",
+                    "style": "primary",
+                }
+            )
+            buttons = [
+                [
+                    {
+                        "text": "更新 Cookie",
+                        "callback_data": f"sites:{request.request_id}:item-cookie:{site.id}",
+                        "style": "primary" if site.is_active else "",
+                    },
+                    toggle_btn,
+                ],
+                [
+                    {
+                        "text": "返回列表",
+                        "callback_data": f"sites:{request.request_id}:back",
+                    },
+                    {
+                        "text": "关闭",
+                        "callback_data": f"sites:{request.request_id}:close",
+                    },
+                ],
+            ]
+
+        update_or_post_message(
+            chain=self,
+            channel=channel,
+            source=source,
+            userid=userid,
+            username=username,
+            title=str(site.name or "站点详情"),
+            text=text,
+            buttons=buttons,
+            original_message_id=original_message_id,
+            original_chat_id=original_chat_id,
+            parse_mode=parse_mode,
+        )
+
     def _render_site_interaction(
             self,
             request,
@@ -1668,6 +1848,7 @@ class SiteChain(ChainBase):
             username: Optional[str],
             original_message_id: Optional[Union[str, int]] = None,
             original_chat_id: Optional[str] = None,
+            notice: Optional[str] = None,
     ) -> None:
         """
         渲染 /sites 当前页面。
@@ -1677,34 +1858,74 @@ class SiteChain(ChainBase):
         page_sites, page, total_pages = page_items(site_list, request.page, page_size)
         request.page = page
 
+        is_telegram_rich = (
+            channel == MessageChannel.Telegram
+            and supports_interaction_buttons(channel)
+            and is_telegram_rich_enabled(source=source)
+        )
+        parse_mode: Optional[str] = "HTML" if is_telegram_rich else None
+
         if site_list:
-            body = self._format_site_list(page_sites, channel=channel)
-            footer = [
-                f"第 {page + 1}/{total_pages} 页，共 {len(site_list)} 个站点",
-                self._site_prompt(request.awaiting_input),
-                self._site_usage_hint(request.awaiting_input),
-            ]
-            text = "\n\n".join([body, *[line for line in footer if line]])
+            if is_telegram_rich:
+                sections: List[str] = []
+                if notice:
+                    sections.append(f"<p><b>{html_utils.escape(notice)}</b></p>")
+                prompt_text = self._site_prompt(request.awaiting_input)
+                if prompt_text:
+                    sections.append(
+                        f"<p>🧭 <b>{html_utils.escape(prompt_text)}</b><br>"
+                        f"{html_utils.escape(self._site_usage_hint(request.awaiting_input).replace('`', ''))}</p>"
+                    )
+                if sections:
+                    sections.append("<hr/>")
+                sections.append(
+                    self._format_site_list_html(page_sites, request_id=request.request_id)
+                )
+                footer_suffix = " · 点击站点名可管理" if request.request_id else ""
+                sections.append(
+                    f"<footer>第 {page + 1} / {total_pages} 页 · 共 {len(site_list)} 个站点{footer_suffix}</footer>"
+                )
+                text = "\n".join(sections)
+            else:
+                body = self._format_site_list(page_sites, channel=channel)
+                footer = [
+                    notice or "",
+                    f"第 {page + 1}/{total_pages} 页，共 {len(site_list)} 个站点",
+                    self._site_prompt(request.awaiting_input),
+                    self._site_usage_hint(request.awaiting_input),
+                ]
+                text = "\n\n".join([body, *[line for line in footer if line]])
         else:
-            text = "当前没有任何站点。\n\n输入 `退出` 结束交互。"
+            if is_telegram_rich:
+                text = "<p>当前没有任何站点。</p>"
+            else:
+                text = "当前没有任何站点。\n\n输入 `退出` 结束交互。"
 
         buttons = None
         if supports_interaction_buttons(channel):
-            buttons = build_navigation_buttons("sites", request, page, total_pages)
+            buttons = build_navigation_buttons(
+                "sites",
+                request,
+                page,
+                total_pages,
+                refresh_action="refresh",
+            )
             buttons.extend(
                 [
                     [
                         {
                             "text": "更新 Cookie",
                             "callback_data": f"sites:{request.request_id}:cookie",
-                        },
-                        {
-                            "text": "禁用站点",
-                            "callback_data": f"sites:{request.request_id}:disable",
+                            "style": "primary",
                         },
                         {
                             "text": "启用站点",
                             "callback_data": f"sites:{request.request_id}:enable",
+                        },
+                        {
+                            "text": "禁用站点",
+                            "callback_data": f"sites:{request.request_id}:disable",
+                            "style": "danger",
                         },
                     ],
                     [
@@ -1731,7 +1952,39 @@ class SiteChain(ChainBase):
             buttons=buttons,
             original_message_id=original_message_id,
             original_chat_id=original_chat_id,
+            parse_mode=parse_mode,
         )
+
+    @staticmethod
+    def _format_site_list_html(
+            site_list: List[Site],
+            request_id: Optional[str] = None,
+    ) -> str:
+        """构造 Telegram 官方 Rich Message 原生表格（站点名称直接可点管理）。"""
+        rows = [
+            '<tr><th align="center">ID</th><th align="left">站点</th>'
+            '<th align="center">状态</th><th align="center">Cookie</th></tr>'
+        ]
+        for site in site_list:
+            name = html_utils.escape(str(site.name or "-"))
+            domain = html_utils.escape(
+                str(site.domain or StringUtils.get_url_domain(site.url or "") or "")
+            )
+            if request_id:
+                cb = html_utils.escape(f"sites:{request_id}:detail:{site.id}")
+                name_part = f'<tg-button type="callback_data" style="link" data="{cb}">{name}</tg-button>'
+            else:
+                name_part = f"<b>{name}</b>"
+            site_cell = name_part + (f" <code>{domain}</code>" if domain else "")
+            status = "启用" if site.is_active else "禁用"
+            cookie = "已配置" if site.cookie else "未配置"
+            rows.append(
+                f'<tr><td align="center"><code>{site.id}</code></td>'
+                f'<td align="left">{site_cell}</td>'
+                f'<td align="center">{status}</td>'
+                f'<td align="center">{cookie}</td></tr>'
+            )
+        return f'<table bordered striped compact>{"".join(rows)}</table>'
 
     @staticmethod
     def _format_site_list(

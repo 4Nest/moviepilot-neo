@@ -41,9 +41,12 @@ class TelegramModule(_ModuleBase, _MessageBase["Telegram"]):
         """
         按配置创建 Telegram 客户端。
         telebot 等依赖导入约占 5.5MB 常驻内存，未配置 Telegram 时不会走到这里，因此在此按需导入。
+        默认开启官方 Rich Message 渲染（服务端不支持时自动无缝降级），用户可在渠道设置中显式关闭。
         """
         from app.modules.telegram.telegram import Telegram
-        return Telegram(name=conf.name, **conf.config)
+        config = dict(conf.config or {})
+        config.setdefault("TELEGRAM_RICH_MESSAGE", True)
+        return Telegram(name=conf.name, **config)
 
     @staticmethod
     def get_name() -> str:
@@ -599,6 +602,9 @@ class TelegramModule(_ModuleBase, _MessageBase["Telegram"]):
                         original_chat_id=message.original_chat_id,
                         disable_web_page_preview=message.disable_web_page_preview,
                         parse_mode=message.parse_mode,
+                        rich_html=message.telegram_rich_html,
+                        rich_markdown=message.telegram_rich_markdown,
+                        torrent_link=message.torrent_link,
                     )
 
     def post_medias_message(
@@ -706,19 +712,25 @@ class TelegramModule(_ModuleBase, _MessageBase["Telegram"]):
         """
         if channel != self._channel:
             return None
+        meta = metadata if isinstance(metadata, dict) else {}
+        effective_parse_mode = parse_mode or meta.get("parse_mode")
+        image = meta.get("image")
         for conf in self.get_configs().values():
             if source != conf.name:
                 continue
             client: Telegram = self.get_instance(conf.name)
             if client:
-                result = client.edit_msg(
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    text=text,
-                    title=title,
-                    buttons=buttons,
-                    parse_mode=parse_mode,
-                )
+                edit_kwargs: Dict[str, Any] = {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": text,
+                    "title": title,
+                    "buttons": buttons,
+                    "parse_mode": effective_parse_mode,
+                }
+                if image is not None:
+                    edit_kwargs["image"] = image
+                result = client.edit_msg(**edit_kwargs)
                 if result:
                     return True
         return False
@@ -808,11 +820,12 @@ class TelegramModule(_ModuleBase, _MessageBase["Telegram"]):
                         parse_mode=message.parse_mode,
                     )
                 else:
-                    # direct message 只禁用编辑旧消息；仅 ForceReply 使用 original_chat_id
+                    # direct message 只禁用编辑旧消息；仅无按钮的 ForceReply 使用 original_chat_id
                     # 发回原会话，并保留 original_message_id 让 client reply_to 原消息。
-                    original_chat_id = message.original_chat_id if message.force_reply else None
-                    original_message_id = message.original_message_id if message.force_reply else None
-                    result = client.send_msg(
+                    use_force_reply_context = bool(message.force_reply and not message.buttons)
+                    original_chat_id = message.original_chat_id if use_force_reply_context else None
+                    original_message_id = message.original_message_id if use_force_reply_context else None
+                    send_kwargs = dict(
                         title=message.title,
                         text=message.text,
                         image=message.image,
@@ -824,6 +837,15 @@ class TelegramModule(_ModuleBase, _MessageBase["Telegram"]):
                         disable_web_page_preview=message.disable_web_page_preview,
                         parse_mode=message.parse_mode,
                     )
+                    if message.buttons:
+                        send_kwargs["buttons"] = message.buttons
+                    if message.telegram_rich_html:
+                        send_kwargs["rich_html"] = message.telegram_rich_html
+                    if message.telegram_rich_markdown:
+                        send_kwargs["rich_markdown"] = message.telegram_rich_markdown
+                    if message.torrent_link:
+                        send_kwargs["torrent_link"] = message.torrent_link
+                    result = client.send_msg(**send_kwargs)
                 if result and result.get("success"):
                     return MessageResponse(
                         message_id=result.get("message_id"),

@@ -52,6 +52,7 @@ def test_notification_setting_normalizes_valid_channels_and_rejects_dirty_payloa
     assert normalized[0]["config"] == {
         "TELEGRAM_TOKEN": "token-value",
         "TELEGRAM_CHAT_ID": "chat-value",
+        "TELEGRAM_RICH_MESSAGE": True,
     }
 
     dirty = [{**value[0], "config": {**value[0]["config"], "TOKEN_TYPO": "secret"}}]
@@ -208,7 +209,7 @@ def test_notification_templates_compile_and_restrict_output_fields():
         assert exc_info.value.status_code == 422
 
 def test_telegram_test_notification_calls_bot_api_without_module_registration():
-    """Telegram 测试使用一次性 Bot API 请求，不创建正式 Telegram 客户端。"""
+    """Telegram 测试使用一次性 Bot API 请求，不创建正式 Telegram 客户端；默认优先 sendRichMessage，关闭开关走 sendMessage。"""
     response = SimpleNamespace(ok=True, content=b"{}", json=lambda: {"ok": True})
 
     with patch.object(system_endpoint.requests, "post", return_value=response) as post, patch(
@@ -218,8 +219,26 @@ def test_telegram_test_notification_calls_bot_api_without_module_registration():
         assert system_endpoint._send_test_notification(_telegram_conf()) == (True, None)
 
     post.assert_called_once()
-    assert post.call_args.args[0] == "https://api.telegram.org/bottoken-value/sendMessage"
+    assert post.call_args.args[0] == "https://api.telegram.org/bottoken-value/sendRichMessage"
     assert post.call_args.kwargs["json"]["chat_id"] == "chat-value"
+    assert "rich_message" in post.call_args.kwargs["json"]
+
+    plain_conf = _telegram_conf(
+        config={
+            "TELEGRAM_TOKEN": "token-value",
+            "TELEGRAM_CHAT_ID": "chat-value",
+            "TELEGRAM_RICH_MESSAGE": False,
+        }
+    )
+    with patch.object(system_endpoint.requests, "post", return_value=response) as plain_post, patch(
+        "app.modules.telegram.telegram.Telegram",
+        side_effect=AssertionError("不得构造 Telegram 轮询客户端"),
+    ):
+        assert system_endpoint._send_test_notification(plain_conf) == (True, None)
+
+    plain_post.assert_called_once()
+    assert plain_post.call_args.args[0] == "https://api.telegram.org/bottoken-value/sendMessage"
+    assert plain_post.call_args.kwargs["json"]["chat_id"] == "chat-value"
 
 
 def test_wechat_bot_test_notification_always_stops_temporary_client():
@@ -389,3 +408,99 @@ def test_notification_modules_report_missing_configuration_explicitly():
     ):
         assert telegram.test() == (False, "未配置通知渠道")
         assert wechat.test() == (False, "未配置通知渠道")
+
+
+def test_notification_template_endpoints_reject_non_str_keys_invalid_values_and_bad_rich_html():
+    """P0-6 & P1-17：系统设置与转译接口拦截非字符串键、非字符串值、恶意模板与非法 telegram_rich_html（全部 422）。"""
+    # 1) 非字符串字典键在 setting 与 transpile 均返回 422 而非 TypeError 500
+    for bad_key_tpl in ("{1: 'a'}", "{1: 'a', 'bad_field': 'b'}"):
+        with pytest.raises(HTTPException) as setting_exc:
+            system_endpoint._validate_setting_value(
+                SystemConfigKey.NotificationTemplates.value,
+                {"downloadAdded": bad_key_tpl},
+            )
+        assert setting_exc.value.status_code == 422
+        assert "字符串" in str(setting_exc.value.detail)
+
+        with pytest.raises(HTTPException) as transpile_exc:
+            asyncio.run(
+                system_endpoint.transpile_notification_template(
+                    system_endpoint.NotificationTemplateTranspilePayload(
+                        template_type="downloadAdded",
+                        plain_template=bad_key_tpl,
+                    ),
+                    _=None,
+                )
+            )
+        assert transpile_exc.value.status_code == 422
+        assert "字符串" in str(transpile_exc.value.detail)
+
+    # 2) transpile 拦截非字符串字段值（允许 None）
+    with pytest.raises(HTTPException) as bad_val_exc:
+        asyncio.run(
+            system_endpoint.transpile_notification_template(
+                system_endpoint.NotificationTemplateTranspilePayload(
+                    template_type="downloadAdded",
+                    plain_template="{'title': 123, 'text': '站点：{{ site_name }}'}",
+                ),
+                _=None,
+            )
+        )
+    assert bad_val_exc.value.status_code == 422
+    assert "必须为字符串" in str(bad_val_exc.value.detail)
+
+    # 3) POST /setting/NotificationTemplates 同步校验 telegram_rich_html 合法性
+    for bad_rich in (
+        "{'title': 'ok', 'telegram_rich_html': '<div>不支持</div>'}",
+        "{'title': 'ok', 'telegram_rich_html': '<p><a href=\"javascript:alert(1)\">x</a></p>'}",
+        "{'title': 'ok', 'telegram_rich_html': '<p><b>未闭合</p>'}",
+    ):
+        with pytest.raises(HTTPException) as rich_exc:
+            system_endpoint._validate_setting_value(
+                SystemConfigKey.NotificationTemplates.value,
+                {"downloadAdded": bad_rich},
+            )
+        assert rich_exc.value.status_code == 422
+        assert "telegram_rich_html" in str(rich_exc.value.detail)
+
+    # 4) _validate_jinja2_template_safety 同步拦截 range、乘法膨胀、循环倍增、动态下标与属性类过滤器
+    hardened_payloads = [
+        "{{ range(10) }}",
+        "{{ 'A' * 100000000 }}",
+        "{{ ('A' * 200) * 200 }}",
+        "{{ [1] * 100000 }}",
+        "{% set a = ['X'] %}{% for i in [1, 2] %}{% set _ = a.extend(a) %}{% endfor %}",
+        "{% set a = ['X'] %}{% set _ = a.extend(a) %}",
+        "{{ title['_' ~ '_class_' ~ '_'] }}",
+        "{{ items | selectattr('__class__') }}",
+        "{{ items | rejectattr('__class__') }}",
+        "{{ items | groupby('__class__') }}",
+        "{{ items | sort(attribute='__class__') }}",
+        "{{ items | unique(attribute='__class__') }}",
+        "{{ items | min(attribute='__class__') }}",
+        "{{ items | max(attribute='__class__') }}",
+    ]
+    for payload in hardened_payloads:
+        with pytest.raises(HTTPException) as sec_exc:
+            system_endpoint._validate_jinja2_template_safety(payload, "测试模板")
+        assert sec_exc.value.status_code == 422, f"应拦截高危模板: {payload}"
+
+
+def test_latest_version_handles_non_json_response_without_500():
+    """P1-21：GET /api/v1/system/versions 遇 200 非 JSON 响应返回 Response(success=False) 而非 500。"""
+    fake_resp = SimpleNamespace(
+        status_code=200,
+        json=Mock(side_effect=ValueError("Expecting value")),
+    )
+
+    class _FakeAsyncRequestUtils:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def get_res(self, url):
+            return fake_resp
+
+    with patch.object(system_endpoint, "AsyncRequestUtils", _FakeAsyncRequestUtils):
+        result = asyncio.run(system_endpoint.latest_version(_=Mock()))
+
+    assert result.success is False

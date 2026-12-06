@@ -13,7 +13,7 @@ from typing import Callable
 from urllib.parse import urlsplit
 
 from pathlib import Path
-from jinja2.sandbox import ImmutableSandboxedEnvironment
+from jinja2.sandbox import ImmutableSandboxedEnvironment, SandboxedEnvironment
 from lxml import etree
 
 from app.core.cache import TTLCache
@@ -136,7 +136,7 @@ class TemplateContextBuilder:
         _meta_season = context.get("season")
         media_info = {
             # 类型
-            "type": mediainfo.type.value,
+            "type": mediainfo.type.value if getattr(mediainfo, "type", None) else None,
             # 类别
             "category": mediainfo.category,
             # 评分
@@ -150,7 +150,13 @@ class TemplateContextBuilder:
                 int(_meta_season),
                 None) if (mediainfo.season_years and _meta_season) else None,
             # 演员
-            "actors": '、 '.join([actor['name'] for actor in mediainfo.actors[:5]]),
+            "actors": "、".join(
+                name
+                for actor in (mediainfo.actors or [])[:5]
+                if isinstance(actor, dict)
+                and actor.get("name") is not None
+                and (name := str(actor.get("name")).strip())
+            ),
             # 简介
             "overview": mediainfo.overview,
             # TMDBID
@@ -195,7 +201,7 @@ class TemplateContextBuilder:
                     break
 
         meta_title_year = (
-            f"{meta.name} ({meta.year})" if meta.year else meta.name
+            f"{meta.name} ({meta.year})" if meta.name and meta.year else meta.name
         )
         meta_info = {
             # 原文件名
@@ -410,10 +416,16 @@ class TemplateContextBuilder:
                 description = cls._get_bt_description_summary(description)
             else:
                 description = re.sub(r'<[^>]+>', '', description, flags=re.S)
+                description = "\n".join(
+                    re.sub(r'[ \t]+', ' ', line).strip()
+                    for line in description.splitlines()
+                ).strip()
 
         torrent_info = {
             # 种子标题
             "torrent_title": torrentinfo.title,
+            # 种子详情页链接
+            "page_url": torrentinfo.page_url,
             # 发布时间
             "pubdate": torrentinfo.pubdate,
             # 免费剩余时间
@@ -425,7 +437,11 @@ class TemplateContextBuilder:
             # Hit&Run
             "hit_and_run": "是" if torrentinfo.hit_and_run else "否",
             # 种子标签
-            "labels": ' '.join(torrentinfo.labels),
+            "labels": " ".join(
+                cleaned
+                for label in (torrentinfo.labels or [])
+                if label is not None and (cleaned := str(label).strip())
+            ),
             # 描述
             "description": description,
             # 站点名称
@@ -512,13 +528,18 @@ class TemplateContextBuilder:
 
 class _SafeTemplateEnvironment(ImmutableSandboxedEnvironment):
     """
-    受限 Jinja2 沙箱环境：禁止访问任意下划线开头属性，防止 SSTI 逃逸。
+    受限 Jinja2 沙箱环境：禁止访问任意下划线开头属性以防 SSTI 逃逸；
+    在上下文容器已隔离的前提下，仅放行 list.append / list.extend 以兼容社区通知模板拼行写法。
     """
 
+    _ALLOWED_LIST_MUTATION_METHODS = frozenset({"append", "extend"})
+
     def is_safe_attribute(self, obj: Any, attr: str, value: Any) -> bool:
-        """拦截所有以下划线开头的受保护及双下划线属性。"""
+        """拦截所有以下划线开头的受保护及双下划线属性，仅对 list 放行安全拼装方法。"""
         if isinstance(attr, str) and attr.startswith("_"):
             return False
+        if isinstance(obj, list) and attr in self._ALLOWED_LIST_MUTATION_METHODS:
+            return SandboxedEnvironment.is_safe_attribute(self, obj, attr, value)
         return super().is_safe_attribute(obj, attr, value)
 
 
@@ -542,7 +563,12 @@ class TemplateHelper(metaclass=SingletonClass):
         生成缓存键
         """
         if isinstance(cuntent, dict):
-            base_str = cuntent.get("title", '') + cuntent.get("text", '')
+            base_str = (
+                str(cuntent.get("title", "") or "")
+                + str(cuntent.get("text", "") or "")
+                + str(cuntent.get("telegram_rich_html", "") or "")
+                + str(cuntent.get("telegram_rich_markdown", "") or "")
+            )
             return StringUtils.md5_hash(json.dumps(base_str, sort_keys=True, ensure_ascii=False))
 
         return StringUtils.md5_hash(cuntent)
@@ -634,14 +660,23 @@ class TemplateHelper(metaclass=SingletonClass):
     def _sanitize_template_context(context: Optional[dict]) -> dict:
         """
         过滤上下文中以下划线开头的内部原始对象（如 __meta__ / __mediainfo__），
-        避免用户模板借助对象图逃逸沙箱。
+        并对顶层可变容器做隔离拷贝，避免用户模板借助对象图逃逸沙箱或污染外部状态。
         """
         if not isinstance(context, dict):
             return {}
-        return {
-            k: v for k, v in context.items()
-            if not (isinstance(k, str) and k.startswith("_"))
-        }
+        sanitized: Dict[str, Any] = {}
+        for k, v in context.items():
+            if isinstance(k, str) and k.startswith("_"):
+                continue
+            if isinstance(v, list):
+                sanitized[k] = list(v)
+            elif isinstance(v, dict):
+                sanitized[k] = dict(v)
+            elif isinstance(v, set):
+                sanitized[k] = set(v)
+            else:
+                sanitized[k] = v
+        return sanitized
 
     @classmethod
     def render_with_context(cls, template_content: str, context: dict) -> str:
@@ -757,6 +792,41 @@ class MessageTemplateHelper:
     消息模板渲染器
     """
 
+    # 上游 2.1.4/2.1.5 迁移脚本曾误将 subscribeAdded 默认模板写成无正文版本，此处精确识别并自动补全
+    _LEGACY_TITLE_ONLY_SUBSCRIBE_ADDED_TEMPLATES = frozenset({
+        "{'title': '{{ title_year }}{% if season_fmt %} {{ season_fmt }}{% endif %} 已添加订阅'}",
+        "{'title': '{{ title_year }}{% if season %} {{ season }}{% endif %} 已添加订阅'}",
+    })
+    DEFAULT_SUBSCRIBE_ADDED_TEMPLATE = (
+        "\n{\n"
+        "    'title': '{{ title_year }}'\n"
+        "            '{% if season_fmt %} {{ season_fmt }}{% endif %} 已添加订阅',\n"
+        "    'text': '{% if type %}类型：{{ type }}{% endif %}'\n"
+        "            '{% if type and category %}\\n{% endif %}'\n"
+        "            '{% if category %}类别：{{ category }}{% endif %}'\n"
+        "            '{% if (type or category) and vote_average %}\\n{% endif %}'\n"
+        "            '{% if vote_average %}评分：{{ vote_average }}{% endif %}'\n"
+        "            '{% if (type or category or vote_average) and username %}\\n{% endif %}'\n"
+        "            '{% if username %}来自用户：{{ username }}{% endif %}'\n"
+        "            '{% if (type or category or vote_average or username) and actors %}\\n{% endif %}'\n"
+        "            '{% if actors %}演员：{{ actors }}{% endif %}'\n"
+        "            '{% if (type or category or vote_average or username or actors) and overview %}\\n{% endif %}'\n"
+        "            '{% if overview %}简介：{{ overview }}{% endif %}'\n"
+        "}"
+    )
+
+    @classmethod
+    def repair_legacy_templates(cls, templates: Any) -> tuple[Any, bool]:
+        """仅当 subscribeAdded 精确命中历史无正文默认串时补全完整正文，绝不覆盖用户自定义模板。"""
+        if not isinstance(templates, dict):
+            return templates, False
+        raw_sub_added = templates.get("subscribeAdded")
+        if isinstance(raw_sub_added, str) and raw_sub_added.strip() in cls._LEGACY_TITLE_ONLY_SUBSCRIBE_ADDED_TEMPLATES:
+            repaired = dict(templates)
+            repaired["subscribeAdded"] = cls.DEFAULT_SUBSCRIBE_ADDED_TEMPLATE
+            return repaired, True
+        return templates, False
+
     @staticmethod
     def render(message: Notification, *args, **kwargs) -> Optional[Notification]:
         """
@@ -803,8 +873,12 @@ class MessageTemplateHelper:
                     logger.error(f"更新Notification失败：模板渲染结果非字典类型 ({type(rendered).__name__})")
                     return message
                 for key, value in rendered.items():
-                    if hasattr(message, key):
-                        setattr(message, key, value)
+                    if not hasattr(message, key):
+                        continue
+                    # 模板渲染出的空 image/link 不得覆写消息原有有效封面/链接
+                    if key in ("image", "link") and not str(value or "").strip():
+                        continue
+                    setattr(message, key, value)
             return message
         except Exception as e:
             logger.error(f"更新Notification时出现错误：{str(e)}")
@@ -815,9 +889,13 @@ class MessageTemplateHelper:
         """
         获取消息模板
         """
-        template_dict: Optional[dict[str, str]] = SystemConfigOper().get(SystemConfigKey.NotificationTemplates)
+        oper = SystemConfigOper()
+        template_dict: Optional[dict[str, str]] = oper.get(SystemConfigKey.NotificationTemplates)
         if not isinstance(template_dict, dict):
             return None
+        template_dict, repaired = MessageTemplateHelper.repair_legacy_templates(template_dict)
+        if repaired:
+            oper.set(SystemConfigKey.NotificationTemplates, template_dict)
         return template_dict.get(message.ctype.value)
 
 

@@ -94,6 +94,7 @@ class TelegramNotificationConfig(BaseModel):
     TELEGRAM_USERS: Optional[str] = None
     TELEGRAM_ADMINS: Optional[str] = None
     API_URL: Optional[str] = None
+    TELEGRAM_RICH_MESSAGE: bool = True
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 

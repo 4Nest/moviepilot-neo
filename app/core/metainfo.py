@@ -761,7 +761,11 @@ def _meta_from_rust(parsed: dict) -> Optional[MetaBase]:
         "resource_type": parsed.get("resource_type"),
         "resource_effect": parsed.get("resource_effect"),
         "resource_pix": parsed.get("resource_pix"),
-        "resource_team": parsed.get("resource_team"),
+        "resource_team": (
+            parsed.get("resource_team").strip() or None
+            if isinstance(parsed.get("resource_team"), str)
+            else parsed.get("resource_team")
+        ),
         "customization": parsed.get("customization"),
         "web_source": parsed.get("web_source"),
         "video_encode": parsed.get("video_encode"),

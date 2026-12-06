@@ -19,7 +19,8 @@ import pytest  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def _reset_site_health_sentinel():
-    """隔离每个测试前后的站点健康哨兵与热更注册表缓存，避免跨用例状态泄漏。"""
+    """隔离每个测试前后的站点健康哨兵、通知测试冷却状态与热更注册表缓存，避免跨用例状态泄漏。"""
+    from app.api.endpoints import system as system_endpoint
     from app.api.endpoints.plugin import reset_plugin_metrics_cache_for_tests
     from app.chain.site import SiteChain
     from app.chain.torrents import reset_rss_renew_state_for_tests
@@ -35,6 +36,8 @@ def _reset_site_health_sentinel():
         reset_rss_renew_state_for_tests()
         SiteChain.clear_site_icon_cooldown()
         PluginHelper.clear_repo_failures()
+        with system_endpoint._notification_test_lock:
+            system_endpoint._notification_test_last_attempts.clear()
 
     _clear_runtime_caches()
     yield

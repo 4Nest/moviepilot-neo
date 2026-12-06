@@ -207,12 +207,32 @@ def test_template_validation_blocks_ssti_payloads_and_allows_normal_templates():
         )
         == valid_tpl
     )
+    # 兼容社区模板中常见的 {% set _ = lines.append(...) %} 与 list.extend 写法
+    community_list_tpl = {
+        "subscribeAdded": (
+            "{'title': '{{ title_year }} 已添加订阅', "
+            "'text': '{% set lines = [] %}"
+            "{% if type %}{% set _ = lines.append(\"类型：\" ~ type) %}{% endif %}"
+            "{% set _ = lines.extend([\"ok\"]) %}"
+            "{{ lines | join(\"\\n\") }}'}"
+        ),
+    }
+    assert (
+        system_endpoint._validate_setting_value(
+            SystemConfigKey.NotificationTemplates.value,
+            community_list_tpl,
+        )
+        == community_list_tpl
+    )
     system_endpoint._validate_jinja2_template_safety(settings.MOVIE_RENAME_FORMAT, "MOVIE")
     system_endpoint._validate_jinja2_template_safety(settings.TV_RENAME_FORMAT, "TV")
 
     dangerous_templates = [
         "{{ ''.__class__.__mro__[1].__subclasses__() }}",
         "{{ __meta__.__class__ }}",
+        "{{ _ }}",
+        "{{ _secret }}",
+        "{{ data.update({'a': 1}) }}",
         "{{ cycler.__init__.__globals__.os.popen('id').read() }}",
         "{{ lipsum.__globals__ }}",
         "{{ x | attr('__class__') }}",

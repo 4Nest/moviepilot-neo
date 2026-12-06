@@ -260,8 +260,9 @@ class ReleaseGroupsMatcher(metaclass=Singleton):
                 continue
             if resource_team:
                 between_groups = title[previous_end:match.start()]
-                # 只有直接相连的组名沿用分隔符，独立标签仍按原有方式合并。
-                resource_team += between_groups if between_groups.strip() in ("&", "@") else "@"
+                # 只有直接相连的组名沿用分隔符并折叠多余空白，独立标签仍按原有方式合并。
+                sep = between_groups.strip()
+                resource_team += sep if sep in ("&", "@") else "@"
             resource_team += item_str
             previous_end = match.end()
             unique_groups.add(item_key)
@@ -345,18 +346,18 @@ class ReleaseGroupsMatcher(metaclass=Singleton):
         if not groups:
             return None
         for match in re.finditer(r"\[([^\[\]]+&[^\[\]]+)\]|【([^【】]+&[^【】]+)】", title):
-            original_group = (match.group(1) or match.group(2)).strip()
+            original_group = re.sub(r"\s+", " ", (match.group(1) or match.group(2)).strip())
             members = [member.strip().casefold() for member in re.split(r"[@&]", original_group)]
             # 标签必须包含全部已识别组名，避免从字幕或技术标签中补出制作组。
             if all(members) and groups.issubset(members) and not re.search(r'[/\\:*?"<>|]', original_group):
                 return original_group
         if len(groups) > 1:
-            # 文件名末尾的 A&B 没有括号，也须从连续组名中恢复真实分隔符。
+            # 文件名末尾的 A&B 没有括号，也须从连续组名中恢复真实分隔符并折叠多余空白。
             member_pattern = "(?:" + "|".join(re.escape(group) for group in groups) + ")"
             for match in re.finditer(
                 rf"(?<!\w){member_pattern}(?:\s*[@&]\s*{member_pattern})+(?![\w-])", title, re.I,
             ):
-                original_group = match.group()
+                original_group = re.sub(r"\s*([@&])\s*", r"\1", match.group().strip())
                 members = {member.strip().casefold() for member in re.split(r"[@&]", original_group)}
                 if "&" in original_group and groups.issubset(members):
                     return original_group

@@ -433,14 +433,21 @@ class MetaAnime(MetaBase):
                 if self.cn_name:
                     _, self.cn_name, _, _, _, _ = StringUtils.get_keyword(self.cn_name)
                     if self.cn_name:
-                        self.cn_name = self._name_nostring_pattern.sub('', self.cn_name).strip()
-                        self.cn_name = _ANIME_TRAILING_EXTRA_RE.sub('', self.cn_name).strip()
-                        self.cn_name = _restore_leading_numeric_token(self.cn_name, leading_num_token)
+                        self.cn_name = self._name_nostring_pattern.sub('', self.cn_name)
+                        self.cn_name = _ANIME_TRAILING_EXTRA_RE.sub('', self.cn_name)
+                        self.cn_name = re.sub(r'\s+', ' ', self.cn_name).strip()
+                        self.cn_name = _restore_leading_numeric_token(self.cn_name, leading_num_token) or None
+                    else:
+                        self.cn_name = None
                 if self.en_name:
-                    self.en_name = self._name_nostring_pattern.sub('', self.en_name).strip()
-                    self.en_name = _ANIME_TRAILING_EXTRA_RE.sub('', self.en_name).strip()
-                    self.en_name = title_case_en_name(self.en_name)
-                    self.en_name = _restore_leading_numeric_token(self.en_name, leading_num_token)
+                    self.en_name = self._name_nostring_pattern.sub('', self.en_name)
+                    self.en_name = _ANIME_TRAILING_EXTRA_RE.sub('', self.en_name)
+                    self.en_name = re.sub(r'\s+', ' ', self.en_name).strip()
+                    if self.en_name:
+                        self.en_name = title_case_en_name(self.en_name)
+                        self.en_name = _restore_leading_numeric_token(self.en_name, leading_num_token) or None
+                    else:
+                        self.en_name = None
                     self._name = self.en_name
                 # 年份
                 year = anitopy_info.get("anime_year")
@@ -532,8 +539,12 @@ class MetaAnime(MetaBase):
                 fallback_team = (anitopy_info_origin or {}).get("release_group")
                 if isinstance(fallback_team, list):
                     fallback_team = fallback_team[0] if fallback_team else None
+                if isinstance(fallback_team, str):
+                    fallback_team = fallback_team.strip() or None
                 if fallback_team and is_invalid_anime_release_group(fallback_team):
                     fallback_team = None
+                if isinstance(matched_team, str):
+                    matched_team = matched_team.strip() or None
                 self.resource_team = matched_team or fallback_team or None
                 # 自定义占位符
                 self.customization = CustomizationMatcher().match(title=original_title) or None

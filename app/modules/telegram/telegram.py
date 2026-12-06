@@ -5,8 +5,9 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Union
-from urllib.parse import urljoin, quote
+from types import SimpleNamespace
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from urllib.parse import quote
 
 from requests.exceptions import RequestException
 
@@ -22,6 +23,10 @@ from telebot.types import (  # noqa: E402
     InlineKeyboardButton,
     InputMediaPhoto,
 )
+try:
+    from telebot.types import CopyTextButton  # noqa: E402
+except ImportError:
+    CopyTextButton = None
 try:
     from telebot.types import ForceReply  # noqa: E402
 except ImportError:
@@ -42,6 +47,19 @@ from app.core.metainfo import MetaInfo  # noqa: E402
 from app.helper.image import ImageHelper  # noqa: E402
 from app.helper.thread import ThreadHelper  # noqa: E402
 from app.log import logger  # noqa: E402
+from app.modules.telegram.rich import (  # noqa: E402
+    VALID_INLINE_BUTTON_STYLES,
+    build_inline_keyboard_dict,
+    build_medias_rich_message,
+    build_rich_message,
+    build_torrents_rich_message,
+    detect_image_meta,
+    downgrade_rich_buttons_in_segment,
+    downgrade_rich_html_to_legacy_html,
+    embed_buttons_into_rich_message,
+    split_rich_message_payload,
+    strip_rich_message_media,
+)
 from app.schemas import ImmediateException  # noqa: E402
 from app.utils.common import retry  # noqa: E402
 from app.utils.http import RequestUtils  # noqa: E402
@@ -63,6 +81,8 @@ TELEGRAM_RATE_LIMIT_MAX_WAIT_SECONDS = 60.0
 TELEGRAM_RATE_LIMIT_MAX_RETRIES = 2
 # 持续限流期间日志输出间隔，单位为秒
 TELEGRAM_RATE_LIMIT_LOG_INTERVAL_SECONDS = 60.0
+# 当自建 Bot API 明确返回 404 不支持 Rich Message 时的熔断冷却时长（秒）
+TELEGRAM_RICH_UNSUPPORTED_COOLDOWN_SECONDS = 600.0
 _TELEGRAM_RETRY_AFTER_PATTERN = re.compile(r"retry\s+after\s+(\d+)", re.IGNORECASE)
 _TELEGRAM_DEFAULT_API_URL = "https://api.telegram.org/bot{0}/{1}"
 _TELEGRAM_DEFAULT_FILE_URL = "https://api.telegram.org/file/bot{0}/{1}"
@@ -134,6 +154,10 @@ class _PhotoUploadFailed(Exception):
     """图片被 Telegram 明确拒绝，调用方应立即回退而不重试上传。"""
 
 
+class _ExtendedButtonRejectedError(ImmediateException):
+    """旧版 Bot API 拒收按钮扩展字段（style/copy_text/disabled），须立即剥离扩展属性重试。"""
+
+
 def _is_rate_limit_error(err: Exception) -> bool:
     """
     判断异常是否为 Telegram HTTP 429 Too Many Requests 限流错误。
@@ -142,7 +166,7 @@ def _is_rate_limit_error(err: Exception) -> bool:
         return True
     if getattr(err, "error_code", None) == 429:
         return True
-    response = getattr(err, "response", None)
+    response = getattr(err, "response", None) or getattr(err, "result", None)
     if response is not None and getattr(response, "status_code", None) == 429:
         return True
     result_json = getattr(err, "result_json", None)
@@ -174,7 +198,7 @@ def _extract_retry_after_seconds(err: Exception) -> float:
                     return value
             except (TypeError, ValueError):
                 pass
-    response = getattr(err, "response", None)
+    response = getattr(err, "response", None) or getattr(err, "result", None)
     headers = getattr(response, "headers", None) if response is not None else None
     if headers:
         raw = headers.get("Retry-After") or headers.get("retry-after")
@@ -193,6 +217,85 @@ def _extract_retry_after_seconds(err: Exception) -> float:
         except (TypeError, ValueError):
             pass
     return TELEGRAM_RATE_LIMIT_DEFAULT_SECONDS
+
+
+def _parse_bool_flag(value: Any, default: bool = False) -> bool:
+    """将配置中的布尔值或字符串安全转换为 bool。"""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    normalized = str(value).strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off", ""}:
+        return False
+    return default
+
+
+def _is_rich_method_unsupported_error(err: Exception) -> bool:
+    """判断异常是否为服务端/网关不支持 sendRichMessage 或 rich_message（含 404/501/明确拒绝）。"""
+    if getattr(err, "error_code", None) in {404, 501}:
+        return True
+    response = getattr(err, "response", None) or getattr(err, "result", None)
+    if response is not None and getattr(response, "status_code", None) in {404, 501}:
+        return True
+    result_json = getattr(err, "result_json", None)
+    if isinstance(result_json, dict) and result_json.get("error_code") in {404, 501}:
+        return True
+    lowered = str(err).lower()
+    if any(
+        token in lowered
+        for token in (
+            "method not found",
+            "unknown method",
+            "not implemented",
+            "error code: 404",
+            "error code: 501",
+            "bot_rich_messages",
+        )
+    ):
+        return True
+    if any(token in lowered for token in ("rich_message", "sendrichmessage", "rich message")):
+        return any(
+            reason in lowered
+            for reason in ("not supported", "unsupported", "not allowed", "disabled", "premium")
+        )
+    return False
+
+
+def _is_extended_button_rejected_error(err: Exception) -> bool:
+    """判断异常是否为旧版 Bot API 拒收 InlineKeyboardButton 新字段（style/copy_text/disabled）。"""
+    lowered = str(err).lower()
+    return any(
+        token in lowered
+        for token in (
+            "inline keyboard button",
+            "copy_text",
+            "button style",
+            "button_style",
+            "unknown field \"style\"",
+            "icon_custom_emoji_id",
+            "disabledbutton",
+        )
+    )
+
+
+class _DictMarkup:
+    """兼容 TeleBot reply_markup 序列化的原始 JSON 字典包装器（用于支持 disabled 等新字段）。"""
+
+    def __init__(self, payload: Dict[str, Any]):
+        self._payload = payload
+
+    def to_dict(self) -> Dict[str, Any]:
+        """返回原始 markup 字典。"""
+        return self._payload
+
+    def to_json(self) -> str:
+        """返回 Telegram API 所需的 JSON 字符串。"""
+        return json.dumps(self._payload, ensure_ascii=False)
 
 
 class Telegram:
@@ -222,11 +325,18 @@ class Telegram:
         self._telegram_token = TELEGRAM_TOKEN
         self._telegram_chat_id = TELEGRAM_CHAT_ID
         self._polling_thread = None
-        # 实例级 API/文件地址与代理配置，绝不覆写全局 apihelper 属性导致多实例互相污染
-        api_url = kwargs.get("API_URL")
+        # 是否启用 Telegram Bot API 10.1+ 官方 Rich Message（支持自动降级回经典模式）
+        self._rich_message_enabled = _parse_bool_flag(
+            kwargs.get("TELEGRAM_RICH_MESSAGE"), default=False
+        )
+        self._rich_message_disabled_until: float = 0.0
+        # 实例级 API/文件地址与代理配置，绝不覆写全局 apihelper 属性导致多实例互相污染；
+        # 使用显式前缀拼接，保留反向代理子路径（避免 urljoin("/bot...") 吞掉子路径）
+        api_url = str(kwargs.get("API_URL") or "").strip()
         if api_url:
-            self._api_url = urljoin(api_url, "/bot{0}/{1}")
-            self._file_url = urljoin(api_url, "/file/bot{0}/{1}")
+            base = api_url.rstrip("/")
+            self._api_url = f"{base}/bot{{0}}/{{1}}"
+            self._file_url = f"{base}/file/bot{{0}}/{{1}}"
             self._proxy = None
         else:
             self._api_url = _TELEGRAM_DEFAULT_API_URL
@@ -385,9 +495,6 @@ class Telegram:
         :param file_id: 文件ID
         :return: 文件字节数据
         """
-        if self._telegram_token:
-            with _TOKEN_TRANSPORT_LOCK:
-                _TOKEN_TRANSPORT_CONFIGS.pop(self._telegram_token, None)
         if not self._bot:
             return None
         try:
@@ -475,11 +582,11 @@ class Telegram:
 
     @staticmethod
     def _prepare_text(text: Optional[str], parse_mode: Optional[str] = None) -> Optional[str]:
-        """按 parse_mode 生成 Telegram 可发送文本。"""
+        """按 parse_mode 生成 Telegram 可发送文本；经典 HTML 模式下自动兼容降级 Rich 专属标签。"""
         if not text:
             return None
         if Telegram._is_html_parse_mode(parse_mode):
-            return text
+            return downgrade_rich_html_to_legacy_html(text)
         return standardize(text)
 
     @staticmethod
@@ -612,21 +719,30 @@ class Telegram:
         return chunks
 
     @staticmethod
-    def _split_markdownv2_text(text: str, limit: int) -> List[str]:
-        """按限额安全拆分已转义的 MarkdownV2 文本，避免截断反斜杠转义对。"""
+    def _split_markdownv2_text(
+        text: str,
+        limit: int,
+        first_limit: Optional[int] = None,
+    ) -> List[str]:
+        """按限额安全拆分已转义的 MarkdownV2 文本（支持首块独立限额），避免截断反斜杠转义对。"""
         if not text:
             return []
-        if limit <= 0 or len(text) <= limit:
+        if limit <= 0:
             return [text]
         chunks: List[str] = []
         remaining = text
         while remaining:
-            if len(remaining) <= limit:
+            current_limit = (
+                first_limit
+                if (not chunks and first_limit and first_limit > 0)
+                else limit
+            )
+            if len(remaining) <= current_limit:
                 chunks.append(remaining)
                 break
-            split_at = remaining.rfind("\n", 0, limit)
+            split_at = remaining.rfind("\n", 0, current_limit)
             if split_at <= 0:
-                split_at = limit
+                split_at = current_limit
             # 若切分点前有连续奇数个反斜杠，后退 1 字符避免把转义序列拆成两半
             backslash_count = 0
             pos = split_at - 1
@@ -854,6 +970,359 @@ class Telegram:
         self._stop_typing_task(target_chat_id)
         return True
 
+    @property
+    def rich_message_enabled(self) -> bool:
+        """当前实例是否启用了 Telegram 官方 Rich Message。"""
+        return bool(getattr(self, "_rich_message_enabled", False))
+
+    def _is_rich_message_active(self) -> bool:
+        """判断当前是否应尝试发送/编辑官方 Rich Message（含 404 熔断冷却检查）。"""
+        if not getattr(self, "_rich_message_enabled", False):
+            return False
+        disabled_until = getattr(self, "_rich_message_disabled_until", 0.0)
+        if disabled_until > 0.0:
+            if time.monotonic() < disabled_until:
+                return False
+            self._rich_message_disabled_until = 0.0
+        return bool(self._telegram_token)
+
+    def _mark_rich_message_unsupported(self, err: Exception) -> None:
+        """服务端返回 404 不支持 Rich Message 时记录冷却，避免频繁无效探测。"""
+        self._rich_message_disabled_until = (
+            time.monotonic() + TELEGRAM_RICH_UNSUPPORTED_COOLDOWN_SECONDS
+        )
+        logger.warning(
+            "Telegram 服务端不支持 Rich Message API，将在 %d 秒内自动降级为传统格式：%s",
+            int(TELEGRAM_RICH_UNSUPPORTED_COOLDOWN_SECONDS),
+            err,
+        )
+
+    @staticmethod
+    def _wrap_api_message_result(result: Any, fallback_chat_id: Union[str, int]) -> Any:
+        """将 Bot API 返回的 JSON 字典包装为带 message_id 与 chat.id 的兼容对象。"""
+        if isinstance(result, dict):
+            chat_data = result.get("chat")
+            chat_id = (
+                chat_data.get("id")
+                if isinstance(chat_data, dict) and chat_data.get("id") is not None
+                else fallback_chat_id
+            )
+            return SimpleNamespace(
+                message_id=result.get("message_id"),
+                chat=SimpleNamespace(id=chat_id),
+                raw=result,
+            )
+        return result
+
+    def _build_reply_markup_dict(
+            self,
+            buttons: Optional[List[List[dict]]] = None,
+            force_reply: bool = False,
+            *,
+            allow_extended: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        """构造适用于 JSON/multipart 请求的 reply_markup 字典。"""
+        if buttons:
+            return build_inline_keyboard_dict(buttons, allow_extended=allow_extended)
+        if force_reply:
+            return {
+                "force_reply": True,
+                "selective": True,
+                "input_field_placeholder": "请输入内容",
+            }
+        return None
+
+    def _call_telegram_api(
+            self,
+            method_name: str,
+            payload: Dict[str, Any],
+            files: Optional[Dict[str, Tuple[str, bytes, str]]] = None,
+    ) -> Any:
+        """
+        以标准 POST body（application/json 或 multipart/form-data）直接调用 Telegram Bot API。
+        避免将大体积 rich_message JSON 塞入 URL query 引发 414 URI Too Long，并严格按 Token 隔离代理与 API_URL。
+        """
+        api_url = getattr(self, "_api_url", _TELEGRAM_DEFAULT_API_URL)
+        request_url = api_url.format(self._telegram_token, method_name)
+        proxies = getattr(self, "_proxy", None)
+        timeout = (apihelper.CONNECT_TIMEOUT, apihelper.READ_TIMEOUT)
+        session = apihelper._get_req_session()  # pylint: disable=protected-access
+
+        if files:
+            form_data: Dict[str, Any] = {}
+            for key, value in payload.items():
+                if value is None:
+                    continue
+                if isinstance(value, (dict, list)):
+                    form_data[key] = json.dumps(value, ensure_ascii=False)
+                elif isinstance(value, bool):
+                    form_data[key] = "true" if value else "false"
+                else:
+                    form_data[key] = str(value)
+            response = session.post(
+                request_url,
+                data=form_data,
+                files=files,
+                timeout=timeout,
+                proxies=proxies,
+            )
+        else:
+            clean_payload = {k: v for k, v in payload.items() if v is not None}
+            response = session.post(
+                request_url,
+                json=clean_payload,
+                timeout=timeout,
+                proxies=proxies,
+            )
+
+        json_result = apihelper._check_result(method_name, response)  # pylint: disable=protected-access
+        if json_result:
+            return json_result.get("result")
+        return None
+
+    @staticmethod
+    def _has_rich_media(
+        rich_msg: Dict[str, Any],
+        files: Optional[Dict[str, Tuple[str, bytes, str]]] = None,
+    ) -> bool:
+        """判断当前 Rich Message 分段是否包含附件、media 声明或内嵌图片标签。"""
+        if files or rich_msg.get("media"):
+            return True
+        if re.search(r"<img\b", str(rich_msg.get("html") or ""), flags=re.IGNORECASE):
+            return True
+        if re.search(r"!\[[^\]]*\]\([^\)]+\)", str(rich_msg.get("markdown") or "")):
+            return True
+        return False
+
+    def _send_rich_payload(
+            self,
+            chat_id: Union[str, int],
+            rich_message: Dict[str, Any],
+            files: Optional[Dict[str, Tuple[str, bytes, str]]] = None,
+            buttons: Optional[List[List[dict]]] = None,
+            force_reply: bool = False,
+            reply_to_message_id: Optional[Union[str, int]] = None,
+    ) -> Tuple[Optional[Any], bool]:
+        """
+        通过 Telegram Bot API 10.1+ ``sendRichMessage`` 发送富文本消息。
+
+        返回 ``(result_obj_or_none, fallback_to_legacy)``：
+        - 成功时返回 ``(message_obj, False)``；
+        - 429 超出预算时返回 ``(None, False)``（避免继续回退传统接口重复轰炸限流会话）；
+        - 服务端不支持或富文本被拒时返回 ``(None, True)`` 交由传统通道无缝兜底。
+        """
+        # Rich HTML 模式下优先将交互按钮以原生 <tg-button-row> 胶囊行直接嵌入气泡内部
+        effective_rich = rich_message
+        use_embedded_buttons = False
+        if buttons and "html" in rich_message:
+            effective_rich, use_embedded_buttons = embed_buttons_into_rich_message(
+                rich_message, buttons, allow_extended=True
+            )
+
+        segments = split_rich_message_payload(effective_rich, files)
+        sent_idx: set[int] = set()
+        stripped_media_idx: set[int] = set()
+        remaining_budget = TELEGRAM_RATE_LIMIT_MAX_WAIT_SECONDS
+        rate_limit_retries = 0
+        allow_extended_buttons = True
+        ret = None
+
+        while True:
+            allowed, remaining_budget = self._wait_for_rate_limit(
+                chat_id,
+                operation="发送",
+                remaining_budget=remaining_budget,
+            )
+            if not allowed:
+                return None, False
+
+            try:
+                for idx in range(len(segments)):
+                    if idx in sent_idx:
+                        continue
+                    while True:
+                        seg_rich, seg_files = segments[idx]
+                        current_markup = (
+                            self._build_reply_markup_dict(
+                                buttons=None if use_embedded_buttons else buttons,
+                                force_reply=force_reply if not buttons else False,
+                                allow_extended=allow_extended_buttons,
+                            )
+                            if idx == 0
+                            else None
+                        )
+                        payload: Dict[str, Any] = {
+                            "chat_id": chat_id,
+                            "rich_message": seg_rich,
+                        }
+                        if current_markup:
+                            payload["reply_markup"] = current_markup
+                        if idx == 0 and reply_to_message_id:
+                            payload["reply_parameters"] = {
+                                "message_id": int(reply_to_message_id)
+                            }
+                        try:
+                            raw_ret = self._call_telegram_api(
+                                "sendRichMessage", payload, files=seg_files
+                            )
+                            break
+                        except Exception as err:
+                            if _is_rate_limit_error(err):
+                                raise _TelegramRateLimitError(
+                                    f"sendRichMessage 触发 429：{err}",
+                                    retry_after=_extract_retry_after_seconds(err),
+                                ) from err
+                            if _is_rich_method_unsupported_error(err):
+                                raise
+                            # 1) 按钮扩展字段（style/copy_text/disabled）被拒时剥离扩展属性并写回当前及后续分段重试
+                            if (
+                                (buttons or "<tg-button" in str(seg_rich.get("html") or ""))
+                                and allow_extended_buttons
+                                and _is_extended_button_rejected_error(err)
+                            ):
+                                logger.warning(
+                                    "Telegram Rich Message 按钮扩展字段被拒，剥离扩展样式重试：%s",
+                                    err,
+                                )
+                                allow_extended_buttons = False
+                                if use_embedded_buttons or "<tg-button" in str(seg_rich.get("html") or ""):
+                                    segments[idx] = (
+                                        downgrade_rich_buttons_in_segment(seg_rich, buttons),
+                                        seg_files,
+                                    )
+                                    # 同步降级后续尚未发送的分段，避免后续分段再次命中按钮扩展被拒
+                                    for rem_idx in range(idx + 1, len(segments)):
+                                        rem_rich, rem_files = segments[rem_idx]
+                                        segments[rem_idx] = (
+                                            downgrade_rich_buttons_in_segment(rem_rich, buttons),
+                                            rem_files,
+                                        )
+                                continue
+                            # 2) 内嵌图片被拒时移除图片并写回 segments[idx]（防 429 重入又带图），与按钮降级可叠加生效
+                            if idx not in stripped_media_idx and self._has_rich_media(seg_rich, seg_files):
+                                logger.warning(
+                                    "Telegram Rich Message 图片发送失败，移除图片重试富文本：%s",
+                                    err,
+                                )
+                                stripped_media_idx.add(idx)
+                                segments[idx] = (strip_rich_message_media(seg_rich), None)
+                                continue
+                            raise
+                    ret = self._wrap_api_message_result(raw_ret, chat_id)
+                    sent_idx.add(idx)
+                return ret, False
+            except _TelegramRateLimitError as rate_err:
+                self._record_chat_rate_limit(chat_id, rate_err)
+                if rate_limit_retries >= TELEGRAM_RATE_LIMIT_MAX_RETRIES:
+                    logger.error(f"发送Telegram Rich消息触发429且已达重试上限: {rate_err}")
+                    return None, False
+                rate_limit_retries += 1
+            except Exception as err:
+                if _is_rate_limit_error(err):
+                    self._record_chat_rate_limit(chat_id, err)
+                    if rate_limit_retries >= TELEGRAM_RATE_LIMIT_MAX_RETRIES:
+                        logger.error(f"发送Telegram Rich消息触发429且已达重试上限: {err}")
+                        return None, False
+                    rate_limit_retries += 1
+                    continue
+                if _is_rich_method_unsupported_error(err):
+                    self._mark_rich_message_unsupported(err)
+                else:
+                    logger.warning(f"Telegram Rich Message 发送失败，自动降级为传统格式：{err}")
+                # 若首块已发出一部分，不再用传统通道重复发整条消息
+                return (ret, False) if sent_idx else (None, True)
+
+    def _edit_rich_payload(
+            self,
+            chat_id: Union[str, int],
+            message_id: Union[str, int],
+            rich_message: Dict[str, Any],
+            files: Optional[Dict[str, Tuple[str, bytes, str]]] = None,
+            buttons: Optional[List[List[dict]]] = None,
+    ) -> Tuple[Optional[bool], bool]:
+        """
+        通过 ``editMessageText(rich_message=...)`` 原地编辑 Rich Message。
+
+        返回 ``(ok_or_none, fallback_to_legacy)``。
+        """
+        remaining_budget = TELEGRAM_RATE_LIMIT_MAX_WAIT_SECONDS
+        rate_limit_retries = 0
+        allow_extended_buttons = True
+        stripped_media = False
+        base_rich = rich_message
+        current_files = files
+
+        while True:
+            allowed, remaining_budget = self._wait_for_rate_limit(
+                chat_id,
+                operation="编辑",
+                remaining_budget=remaining_budget,
+            )
+            if not allowed:
+                return False, False
+
+            current_rich = base_rich
+            embedded = False
+            if buttons and "html" in base_rich:
+                current_rich, embedded = embed_buttons_into_rich_message(
+                    base_rich, buttons, allow_extended=allow_extended_buttons
+                )
+
+            payload: Dict[str, Any] = {
+                "chat_id": str(chat_id),
+                "message_id": int(message_id),
+                "rich_message": current_rich,
+            }
+            if buttons and not embedded:
+                markup = self._build_reply_markup_dict(
+                    buttons=buttons, allow_extended=allow_extended_buttons
+                )
+                if markup:
+                    payload["reply_markup"] = markup
+
+            try:
+                self._call_telegram_api("editMessageText", payload, files=current_files)
+                return True, False
+            except Exception as err:
+                if self.__is_message_not_modified_error(err):
+                    logger.debug(f"Telegram Rich消息内容未变化，跳过编辑：{err}")
+                    return True, False
+                if _is_rate_limit_error(err):
+                    self._record_chat_rate_limit(chat_id, err)
+                    if rate_limit_retries >= TELEGRAM_RATE_LIMIT_MAX_RETRIES:
+                        logger.error(f"编辑Telegram Rich消息触发429且已达重试上限：{err}")
+                        return False, False
+                    rate_limit_retries += 1
+                    continue
+                if _is_rich_method_unsupported_error(err):
+                    self._mark_rich_message_unsupported(err)
+                    return None, True
+                if (
+                    (buttons or "<tg-button" in str(base_rich.get("html") or ""))
+                    and allow_extended_buttons
+                    and _is_extended_button_rejected_error(err)
+                ):
+                    logger.warning(
+                        "Telegram Rich 编辑按钮扩展字段被拒，剥离扩展样式重试：%s",
+                        err,
+                    )
+                    allow_extended_buttons = False
+                    # 同步剥离正文/表格中内嵌的 <tg-button> 扩展属性（如 style="link"）
+                    if "html" in base_rich and "<tg-button" in str(base_rich.get("html") or ""):
+                        base_rich = downgrade_rich_buttons_in_segment(base_rich, buttons=None)
+                    continue
+                if not stripped_media and self._has_rich_media(base_rich, current_files):
+                    logger.warning(
+                        "Telegram Rich 图片编辑失败，移除图片重试富文本编辑：%s",
+                        err,
+                    )
+                    stripped_media = True
+                    base_rich = strip_rich_message_media(base_rich)
+                    current_files = None
+                    continue
+                logger.debug(f"Telegram Rich消息编辑失败，回退传统编辑：{err}")
+                return None, True
+
     def send_msg(
             self,
             title: str,
@@ -868,6 +1337,9 @@ class Telegram:
             disable_web_page_preview: Optional[bool] = None,
             stop_typing: bool = False,
             parse_mode: Optional[str] = None,
+            rich_html: Optional[str] = None,
+            rich_markdown: Optional[str] = None,
+            torrent_link: Optional[str] = None,
     ) -> Optional[dict]:
         """
         发送Telegram消息
@@ -888,15 +1360,88 @@ class Telegram:
         if not self._telegram_token or not self._telegram_chat_id:
             return None
 
+        raw_parse_mode = parse_mode
         parse_mode = self._normalize_parse_mode(parse_mode)
         # Determine target chat_id with improved logic using user mapping
         chat_id = self._determine_target_chat_id(userid, original_chat_id)
-        if not title and not text:
+        if not title and not text and not rich_html and not rich_markdown:
             logger.warn("标题和内容不能同时为空")
             self._stop_typing_if_needed(chat_id, stop_typing)
             return {"success": False}
 
         try:
+            _ = link
+            # 启用官方 Rich Message 时优先走 sendRichMessage / editMessageText(rich_message=...)
+            if self._is_rich_message_active():
+                image_bytes = self.__process_image(image) if image else None
+                rich_payload, rich_files = build_rich_message(
+                    title=title,
+                    text=text,
+                    image_bytes=image_bytes,
+                    parse_mode=raw_parse_mode,
+                    rich_html=rich_html,
+                    rich_markdown=rich_markdown,
+                    torrent_link=torrent_link,
+                )
+                if original_message_id and original_chat_id:
+                    if force_reply and not buttons:
+                        sent, fallback = self._send_rich_payload(
+                            chat_id=original_chat_id,
+                            rich_message=rich_payload,
+                            files=rich_files,
+                            force_reply=True,
+                            reply_to_message_id=original_message_id,
+                        )
+                        if not fallback:
+                            self._stop_typing_if_needed(chat_id, stop_typing)
+                            if sent and hasattr(sent, "message_id"):
+                                return {
+                                    "success": True,
+                                    "message_id": sent.message_id,
+                                    "chat_id": sent.chat.id if hasattr(sent, "chat") else chat_id,
+                                }
+                            return {"success": bool(sent)}
+                    else:
+                        edited, fallback = self._edit_rich_payload(
+                            chat_id=original_chat_id,
+                            message_id=original_message_id,
+                            rich_message=rich_payload,
+                            files=rich_files,
+                            buttons=buttons,
+                        )
+                        if not fallback:
+                            self._stop_typing_if_needed(chat_id, stop_typing)
+                            return {
+                                "success": bool(edited),
+                                "message_id": original_message_id,
+                                "chat_id": original_chat_id,
+                            }
+                else:
+                    sent, fallback = self._send_rich_payload(
+                        chat_id=chat_id,
+                        rich_message=rich_payload,
+                        files=rich_files,
+                        buttons=buttons,
+                        force_reply=force_reply,
+                    )
+                    if not fallback:
+                        self._stop_typing_if_needed(chat_id, stop_typing)
+                        if sent and hasattr(sent, "message_id"):
+                            return {
+                                "success": True,
+                                "message_id": sent.message_id,
+                                "chat_id": sent.chat.id if hasattr(sent, "chat") else chat_id,
+                            }
+                        return {"success": bool(sent)}
+
+            # 未开启 Rich Message 或回退经典发送时，若仅提供了自定义 rich_html/rich_markdown，自动降级补齐正文
+            if not title and not text:
+                if rich_html:
+                    text = rich_html
+                    parse_mode = TELEGRAM_PARSE_MODE_HTML
+                elif rich_markdown:
+                    text = rich_markdown
+
             bold_title = self._format_title(title, parse_mode)
             if bold_title and text:
                 caption = f"{bold_title}\n{text}"
@@ -906,7 +1451,6 @@ class Telegram:
                 caption = text
             else:
                 caption = ""
-            _ = link
 
             # 创建按钮键盘
             reply_markup = None
@@ -960,6 +1504,7 @@ class Telegram:
                     image=image,
                     caption=caption,
                     reply_markup=reply_markup,
+                    buttons=buttons,
                     disable_web_page_preview=disable_web_page_preview,
                     parse_mode=parse_mode,
                 )
@@ -1156,15 +1701,57 @@ class Telegram:
         chat_id = self._determine_target_chat_id(userid, original_chat_id)
         parse_mode = self._normalize_parse_mode(parse_mode)
         try:
+            _ = link
+            first_image = next(
+                (m.get_message_image() for m in medias if m.get_message_image()),
+                "",
+            )
+            if self._is_rich_message_active():
+                image_bytes = self.__process_image(first_image) if first_image else None
+                rich_payload, rich_files = build_medias_rich_message(
+                    title=title,
+                    medias=medias,
+                    image_bytes=image_bytes,
+                )
+                if original_message_id and original_chat_id:
+                    edited, fallback = self._edit_rich_payload(
+                        chat_id=original_chat_id,
+                        message_id=original_message_id,
+                        rich_message=rich_payload,
+                        files=rich_files,
+                        buttons=buttons,
+                    )
+                    if not fallback:
+                        return bool(edited)
+                else:
+                    sent, fallback = self._send_rich_payload(
+                        chat_id=chat_id,
+                        rich_message=rich_payload,
+                        files=rich_files,
+                        buttons=buttons,
+                    )
+                    if not fallback:
+                        return sent
+
             index, image = 1, ""
             caption = self._format_title(title, parse_mode) or ""
+            is_html = self._is_html_parse_mode(parse_mode)
             for media in medias:
                 if not image:
                     image = media.get_message_image()
-                media_link = self._format_link(
-                    media.title_year, media.detail_link, parse_mode
+                display_title = str(media.title_year or media.title or "-")
+                detail_link = str(getattr(media, "detail_link", None) or "").strip()
+                if detail_link:
+                    media_link = self._format_link(display_title, detail_link, parse_mode)
+                else:
+                    media_link = html_utils.escape(display_title) if is_html else display_title
+                raw_media_type = getattr(media, "type", None)
+                media_type_val = (
+                    getattr(raw_media_type, "value", raw_media_type)
+                    if raw_media_type
+                    else "-"
                 )
-                type_text = f"类型：{media.type.value}"
+                type_text = f"类型：{media_type_val}"
                 if media.vote_average:
                     score_text = f"评分：{media.vote_average}"
                     caption = (
@@ -1177,7 +1764,6 @@ class Telegram:
                         f"{self._format_italic(type_text, parse_mode)}"
                     )
                 index += 1
-            _ = link
 
             # 创建按钮键盘
             reply_markup = None
@@ -1202,6 +1788,7 @@ class Telegram:
                     image=image,
                     caption=caption,
                     reply_markup=reply_markup,
+                    buttons=buttons,
                     parse_mode=parse_mode,
                 )
 
@@ -1245,38 +1832,77 @@ class Telegram:
         chat_id = self._determine_target_chat_id(userid, original_chat_id)
         parse_mode = self._normalize_parse_mode(parse_mode)
         try:
-            index = 1
-            caption = self._format_title(title, parse_mode) or ""
             first_media = getattr(torrents[0], "media_info", None)
             image = first_media.get_message_image() if first_media else ""
             _ = link
+            if self._is_rich_message_active():
+                image_bytes = self.__process_image(image) if image else None
+                rich_payload, rich_files = build_torrents_rich_message(
+                    title=title,
+                    torrents=torrents,
+                    image_bytes=image_bytes,
+                )
+                if original_message_id and original_chat_id:
+                    edited, fallback = self._edit_rich_payload(
+                        chat_id=original_chat_id,
+                        message_id=original_message_id,
+                        rich_message=rich_payload,
+                        files=rich_files,
+                        buttons=buttons,
+                    )
+                    if not fallback:
+                        return bool(edited)
+                else:
+                    sent, fallback = self._send_rich_payload(
+                        chat_id=chat_id,
+                        rich_message=rich_payload,
+                        files=rich_files,
+                        buttons=buttons,
+                    )
+                    if not fallback:
+                        return sent
+
+            index = 1
+            caption = self._format_title(title, parse_mode) or ""
+            is_html = self._is_html_parse_mode(parse_mode)
             for context in torrents:
                 torrent = context.torrent_info
-                site_name = torrent.site_name
+                raw_site_name = str(torrent.site_name or "-")
                 meta = MetaInfo(torrent.title, torrent.description)
-                torrent_link = torrent.page_url
-                title = (
-                    f"{meta.season_episode} "
-                    f"{meta.resource_term} "
-                    f"{meta.video_term} "
-                    f"{meta.release_group}"
-                )
-                title = re.sub(r"\s+", " ", title).strip()
-                free = torrent.volume_factor
-                seeder = f"{torrent.seeders}↑"
-                site_name = (
-                    html_utils.escape(site_name)
-                    if self._is_html_parse_mode(parse_mode)
-                    else site_name
-                )
+                torrent_link = str(torrent.page_url or "").strip()
+                spec_parts = [
+                    meta.season_episode,
+                    meta.resource_term,
+                    meta.video_term,
+                    meta.release_group,
+                ]
+                spec_title = re.sub(
+                    r"\s+",
+                    " ",
+                    " ".join(str(part) for part in spec_parts if part),
+                ).strip() or str(torrent.title or "-")
+                raw_free = str(torrent.volume_factor or "").strip()
+                raw_seeder = f"{torrent.seeders or 0}↑"
+                raw_size = StringUtils.str_filesize(torrent.size or 0)
+                if is_html:
+                    site_name = html_utils.escape(raw_site_name)
+                    free = html_utils.escape(raw_free)
+                    seeder = html_utils.escape(raw_seeder)
+                    size_text = html_utils.escape(raw_size)
+                else:
+                    site_name = raw_site_name
+                    free = raw_free
+                    seeder = raw_seeder
+                    size_text = raw_size
                 title_link = (
-                    self._format_link(title, torrent_link, parse_mode)
+                    self._format_link(spec_title, torrent_link, parse_mode)
                     if torrent_link
-                    else (html_utils.escape(title) if self._is_html_parse_mode(parse_mode) else title)
+                    else (html_utils.escape(spec_title) if is_html else spec_title)
                 )
+                tail_parts = [part for part in (size_text, free, seeder) if part]
                 caption = (
                     f"{caption}\n{index}.【{site_name}】{title_link} "
-                    f"{StringUtils.str_filesize(torrent.size)} {free} {seeder}"
+                    f"{' '.join(tail_parts)}"
                 )
                 index += 1
 
@@ -1303,6 +1929,7 @@ class Telegram:
                     image=image,
                     caption=caption,
                     reply_markup=reply_markup,
+                    buttons=buttons,
                     parse_mode=parse_mode,
                 )
 
@@ -1313,26 +1940,83 @@ class Telegram:
             self._stop_typing_if_needed(chat_id, stop_typing)
 
     @staticmethod
-    def _create_inline_keyboard(buttons: List[List[Dict]]) -> InlineKeyboardMarkup:
+    def _create_inline_keyboard(
+            buttons: List[List[Dict]],
+            *,
+            allow_extended: bool = True,
+    ) -> Union[InlineKeyboardMarkup, _DictMarkup]:
         """
-        创建内联键盘
-        :param buttons: 按钮配置，格式：[[{"text": "按钮文本", "callback_data": "回调数据", "url": "链接"}]]
-        :return: InlineKeyboardMarkup对象
+        创建内联键盘，支持标准 callback/url 按钮与 Bot API 9.4+/10.x 扩展属性
+        （style、copy_text、icon_custom_emoji_id、disabled）。
         """
+        # 含 disabled 按钮且允许扩展字段时，使用兼容 to_dict/to_json 的字典包装器透传
+        if allow_extended and any(
+            isinstance(btn, dict) and btn.get("disabled")
+            for row in buttons
+            for btn in row
+        ):
+            payload = build_inline_keyboard_dict(buttons, allow_extended=True)
+            if payload:
+                return _DictMarkup(payload)
+
         keyboard = []
         for row in buttons:
             button_row = []
             for button in row:
-                if "url" in button:
-                    # URL按钮
-                    btn = InlineKeyboardButton(text=button["text"], url=button["url"])
-                else:
-                    # 回调按钮
+                if not isinstance(button, dict) or not button.get("text"):
+                    continue
+                extra_kwargs: Dict[str, Any] = {}
+                if allow_extended:
+                    style = str(button.get("style") or "").strip().lower()
+                    if style in VALID_INLINE_BUTTON_STYLES:
+                        extra_kwargs["style"] = style
+                    if button.get("icon_custom_emoji_id"):
+                        extra_kwargs["icon_custom_emoji_id"] = str(
+                            button["icon_custom_emoji_id"]
+                        )
+                if "url" in button and button["url"]:
                     btn = InlineKeyboardButton(
-                        text=button["text"], callback_data=button["callback_data"]
+                        text=button["text"], url=button["url"], **extra_kwargs
                     )
+                elif button.get("copy_text") is not None:
+                    if not allow_extended:
+                        if button.get("callback_data"):
+                            btn = InlineKeyboardButton(
+                                text=button["text"],
+                                callback_data=button["callback_data"],
+                            )
+                        else:
+                            continue
+                    else:
+                        raw_copy = button["copy_text"]
+                        copy_str = (
+                            str(raw_copy.get("text") or "")
+                            if isinstance(raw_copy, dict)
+                            else str(raw_copy)
+                        ).strip()[:256]
+                        if not copy_str:
+                            continue
+                        copy_obj = (
+                            CopyTextButton(text=copy_str)
+                            if CopyTextButton
+                            else {"text": copy_str}
+                        )
+                        btn = InlineKeyboardButton(
+                            text=button["text"],
+                            copy_text=copy_obj,
+                            **extra_kwargs,
+                        )
+                elif button.get("callback_data") is not None:
+                    btn = InlineKeyboardButton(
+                        text=button["text"],
+                        callback_data=button["callback_data"],
+                        **extra_kwargs,
+                    )
+                else:
+                    continue
                 button_row.append(btn)
-            keyboard.append(button_row)
+            if button_row:
+                keyboard.append(button_row)
         return InlineKeyboardMarkup(keyboard)
 
     def answer_callback_query(
@@ -1344,9 +2028,6 @@ class Telegram:
         """
         回应回调查询
         """
-        if self._telegram_token:
-            with _TOKEN_TRANSPORT_LOCK:
-                _TOKEN_TRANSPORT_CONFIGS.pop(self._telegram_token, None)
         if not self._bot:
             return None
 
@@ -1405,6 +2086,7 @@ class Telegram:
             buttons: Optional[List[List[dict]]] = None,
             stop_typing: bool = False,
             parse_mode: Optional[str] = None,
+            image: Optional[str] = None,
     ) -> Optional[bool]:
         """
         编辑Telegram消息（公开方法）
@@ -1415,30 +2097,49 @@ class Telegram:
         :param buttons: 新的按钮列表
         :param stop_typing: 编辑完成后是否立即停止 typing
         :param parse_mode: Telegram 消息格式类型，默认 MarkdownV2，可传 HTML
+        :param image: 可选封面图片 URL（Rich Message 模式下可原地切换内嵌封面图）
         :return: 编辑是否成功
         """
-        if self._telegram_token:
-            with _TOKEN_TRANSPORT_LOCK:
-                _TOKEN_TRANSPORT_CONFIGS.pop(self._telegram_token, None)
         if not self._bot:
             return None
 
+        raw_parse_mode = parse_mode
         parse_mode = self._normalize_parse_mode(parse_mode)
         try:
+            if not title and not text:
+                return False
+
+            if self._is_rich_message_active():
+                image_bytes = self.__process_image(image) if image else None
+                rich_payload, rich_files = build_rich_message(
+                    title=title,
+                    text=text,
+                    image_bytes=image_bytes,
+                    parse_mode=raw_parse_mode,
+                )
+                edited, fallback = self._edit_rich_payload(
+                    chat_id=str(chat_id),
+                    message_id=int(message_id),
+                    rich_message=rich_payload,
+                    files=rich_files,
+                    buttons=buttons,
+                )
+                if not fallback:
+                    return bool(edited)
+
             # 组合标题和文本
             if title:
                 bold_title = self._format_title(title, parse_mode)
                 caption = f"{bold_title}\n{text}" if text else bold_title
-            elif text:
-                caption = text
             else:
-                return False
+                caption = text
 
             return self.__edit_message(
                 chat_id=str(chat_id),
                 message_id=int(message_id),
                 text=caption,
                 buttons=buttons,
+                image=image,
                 parse_mode=parse_mode,
             )
         except Exception as e:
@@ -1467,6 +2168,23 @@ class Telegram:
         判断 Telegram 是否因为无法获取远端图片 URL 而拒绝编辑。
         """
         return "failed to get http url content" in str(err).lower()
+
+    @staticmethod
+    def __is_unrecoverable_edit_error(err: Exception) -> bool:
+        """判断编辑异常是否属于目标消息不存在或账号权限彻底失效（去掉图片也无法恢复）。"""
+        lowered = str(err).lower()
+        return any(
+            token in lowered
+            for token in (
+                "message to edit not found",
+                "message_id_invalid",
+                "chat not found",
+                "bot was blocked",
+                "user is deactivated",
+                "bot was kicked",
+                "unauthorized",
+            )
+        )
 
     def __edit_message_text_or_caption(
             self,
@@ -1653,14 +2371,16 @@ class Telegram:
         :param parse_mode: Telegram 消息格式类型，默认 MarkdownV2，可传 HTML
         :return: 编辑是否成功
         """
-        if self._telegram_token:
-            with _TOKEN_TRANSPORT_LOCK:
-                _TOKEN_TRANSPORT_CONFIGS.pop(self._telegram_token, None)
         if not self._bot:
             return None
 
         parse_mode = self._normalize_parse_mode(parse_mode)
-        reply_markup = self._create_inline_keyboard(buttons) if buttons else None
+        allow_extended_buttons = True
+        reply_markup = (
+            self._create_inline_keyboard(buttons, allow_extended=allow_extended_buttons)
+            if buttons
+            else None
+        )
         remaining_budget = TELEGRAM_RATE_LIMIT_MAX_WAIT_SECONDS
         rate_limit_retries = 0
 
@@ -1709,27 +2429,25 @@ class Telegram:
                         return False
                     rate_limit_retries += 1
                     continue
-                if image and self.__is_http_url_content_error(e):
+                if (
+                    buttons
+                    and allow_extended_buttons
+                    and _is_extended_button_rejected_error(e)
+                ):
+                    logger.warning(
+                        f"Telegram编辑按钮扩展字段被拒，剥离扩展样式重试：{str(e)}"
+                    )
+                    allow_extended_buttons = False
+                    reply_markup = self._create_inline_keyboard(
+                        buttons, allow_extended=False
+                    )
+                    continue
+                if image and not self.__is_unrecoverable_edit_error(e):
                     logger.warning(
                         f"Telegram图片编辑失败，降级为文本编辑：{str(e)}"
                     )
-                    try:
-                        return self.__edit_message_text_or_caption(
-                            chat_id=chat_id,
-                            message_id=message_id,
-                            text=text,
-                            reply_markup=reply_markup,
-                            disable_web_page_preview=disable_web_page_preview,
-                            parse_mode=parse_mode,
-                        )
-                    except Exception as fallback_err:
-                        if _is_rate_limit_error(fallback_err):
-                            self._record_chat_rate_limit(chat_id, fallback_err)
-                            if rate_limit_retries < TELEGRAM_RATE_LIMIT_MAX_RETRIES:
-                                rate_limit_retries += 1
-                                image = None
-                                continue
-                        e = fallback_err
+                    image = None
+                    continue
                 logger.error(f"编辑消息失败：{str(e)}")
                 return False
 
@@ -1742,6 +2460,7 @@ class Telegram:
             disable_web_page_preview: Optional[bool] = None,
             parse_mode: Optional[str] = None,
             reply_to_message_id: Optional[int] = None,
+            buttons: Optional[List[List[dict]]] = None,
     ):
         """
         向Telegram发送报文，返回发送的消息对象
@@ -1749,10 +2468,13 @@ class Telegram:
         :param disable_web_page_preview: 是否禁用链接预览
         :param parse_mode: Telegram 消息格式类型，默认 MarkdownV2，可传 HTML
         :param reply_to_message_id: 回复的原消息ID
+        :param buttons: 原始按钮矩阵，供旧版 Bot API 拒收扩展按钮属性时自动剥离重试
         :return: 发送成功返回消息对象，失败返回None
         """
         parse_mode = self._normalize_parse_mode(parse_mode)
         chat_id = userid or self._telegram_chat_id
+        if reply_markup is None and buttons:
+            reply_markup = self._create_inline_keyboard(buttons, allow_extended=True)
         kwargs = {
             "chat_id": chat_id,
             "parse_mode": parse_mode,
@@ -1763,12 +2485,17 @@ class Telegram:
         # 处理图片
         image = self.__process_image(image)
         caption_limit = 1024 if image else 4096
-        effective_len = len(caption) if self._is_html_parse_mode(parse_mode) else len(
-            self._prepare_text(caption, parse_mode) or ""
-        )
+        is_html_mode = self._is_html_parse_mode(parse_mode)
+        if is_html_mode:
+            # 入口先将 Rich HTML 标签降级为经典 HTML，再按真实降级后长度判定长短与切分
+            caption = self._prepare_text(caption, parse_mode) or ""
+            effective_len = len(caption)
+        else:
+            effective_len = len(self._prepare_text(caption, parse_mode) or "")
         sent_idx: set[int] = set()
         remaining_budget = TELEGRAM_RATE_LIMIT_MAX_WAIT_SECONDS
         rate_limit_retries = 0
+        allow_extended_buttons = True
 
         while True:
             allowed, remaining_budget = self._wait_for_rate_limit(
@@ -1783,8 +2510,9 @@ class Telegram:
                 if effective_len <= caption_limit:
                     ret = self.__send_short_message(image, caption,
                                                     disable_web_page_preview=disable_web_page_preview,
+                                                    prepared_html=is_html_mode,
                                                     **kwargs)
-                elif self._is_html_parse_mode(parse_mode):
+                elif is_html_mode:
                     ret = self.__send_long_plain_message(
                         image,
                         caption,
@@ -1799,6 +2527,24 @@ class Telegram:
                                                    **kwargs)
 
                 return ret
+            except _ExtendedButtonRejectedError as btn_err:
+                if buttons and allow_extended_buttons:
+                    logger.warning(
+                        f"Telegram 按钮扩展字段被拒，剥离扩展样式重试：{btn_err}"
+                    )
+                    allow_extended_buttons = False
+                    degraded_markup = self._create_inline_keyboard(
+                        buttons, allow_extended=False
+                    )
+                    if (
+                        isinstance(degraded_markup, InlineKeyboardMarkup)
+                        and not getattr(degraded_markup, "keyboard", None)
+                    ):
+                        degraded_markup = None
+                    kwargs["reply_markup"] = degraded_markup
+                    continue
+                logger.error(f"发送Telegram消息失败: {btn_err}")
+                return None
             except _TelegramRateLimitError as rate_err:
                 self._record_chat_rate_limit(chat_id, rate_err)
                 if rate_limit_retries >= TELEGRAM_RATE_LIMIT_MAX_RETRIES:
@@ -1826,7 +2572,7 @@ class Telegram:
         """
         仅对网络、连接和超时异常重试图片上传，最多共发送三次。
 
-        HTTP 429 立即退出通用重试交由有界冷却恢复；其他 API 拒绝及参数错误立即回退文本。
+        HTTP 429 与扩展按钮被拒立即退出通用重试交由外层策略处理；其他 API 拒绝及参数错误立即回退文本。
         """
         try:
             return self._bot.send_photo(photo=photo, caption=caption, **kwargs)
@@ -1836,12 +2582,20 @@ class Telegram:
                     f"Telegram 图片上传触发 HTTP 429：{err}",
                     retry_after=_extract_retry_after_seconds(err),
                 ) from err
+            if _is_extended_button_rejected_error(err):
+                raise _ExtendedButtonRejectedError(
+                    f"Telegram 图片消息按钮扩展字段被拒：{err}"
+                ) from err
             raise RetryException(f"发送图片消息网络失败：{err}") from err
         except Exception as err:
             if _is_rate_limit_error(err):
                 raise _TelegramRateLimitError(
                     f"Telegram 图片上传触发 HTTP 429：{err}",
                     retry_after=_extract_retry_after_seconds(err),
+                ) from err
+            if _is_extended_button_rejected_error(err):
+                raise _ExtendedButtonRejectedError(
+                    f"Telegram 图片消息按钮扩展字段被拒：{err}"
                 ) from err
             # 兼容旧客户端只给出通用异常、但明确报告网络故障的情形。
             if re.search(r"network|connection|timeout|timed out|网络|连接|超时", str(err), re.IGNORECASE):
@@ -1850,39 +2604,45 @@ class Telegram:
 
     @retry(RetryException, logger=logger)
     def __send_short_message(self, image: Optional[bytes], caption: str,
-                             disable_web_page_preview: Optional[bool] = None, **kwargs):
+                             disable_web_page_preview: Optional[bool] = None,
+                             prepared_html: bool = False, **kwargs):
         """
         发送短消息
         """
         parse_mode = kwargs.get("parse_mode")
+        prepared_caption = caption if prepared_html else self._prepare_text(caption, parse_mode)
         try:
             if image:
                 try:
                     return self.__send_photo(
                         photo=image,
-                        caption=self._prepare_text(caption, parse_mode),
+                        caption=prepared_caption,
                         **kwargs,
                     )
                 except (RetryException, _PhotoUploadFailed) as err:
                     logger.warning(f"Telegram图片发送失败，降级为文本消息：{err}")
                     return self._bot.send_message(
-                        text=self._prepare_text(caption, parse_mode),
+                        text=prepared_caption,
                         disable_web_page_preview=disable_web_page_preview,
                         **kwargs,
                     )
             else:
                 return self._bot.send_message(
-                    text=self._prepare_text(caption, parse_mode),
+                    text=prepared_caption,
                     disable_web_page_preview=disable_web_page_preview,
                     **kwargs
                 )
-        except (_TelegramRateLimitError, RetryException):
+        except (_TelegramRateLimitError, _ExtendedButtonRejectedError, RetryException):
             raise
         except Exception as err:
             if _is_rate_limit_error(err):
                 raise _TelegramRateLimitError(
                     f"发送{'图片' if image else '文本'}消息触发 429：{err}",
                     retry_after=_extract_retry_after_seconds(err),
+                ) from err
+            if _is_extended_button_rejected_error(err):
+                raise _ExtendedButtonRejectedError(
+                    f"发送{'图片' if image else '文本'}消息按钮扩展字段被拒：{err}"
                 ) from err
             raise RetryException(f"发送{'图片' if image else '文本'}消息失败") from err
 
@@ -1902,8 +2662,9 @@ class Telegram:
         reply_markup = kwargs.pop("reply_markup", None)
         parse_mode = kwargs.get("parse_mode")
         if self._is_html_parse_mode(parse_mode):
+            safe_html = self._prepare_text(caption, parse_mode) or ""
             chunks = self._split_html_text(
-                caption,
+                safe_html,
                 limit=4096,
                 first_limit=caption_limit if image else None,
             )
@@ -1951,7 +2712,7 @@ class Telegram:
                 )
                 sent_idx.add(index)
             return ret
-        except _TelegramRateLimitError:
+        except (_TelegramRateLimitError, _ExtendedButtonRejectedError):
             raise
         except Exception as err:
             if _is_rate_limit_error(err):
@@ -1959,7 +2720,54 @@ class Telegram:
                     f"长消息发送触发 429：{err}",
                     retry_after=_extract_retry_after_seconds(err),
                 ) from err
+            if _is_extended_button_rejected_error(err):
+                raise _ExtendedButtonRejectedError(
+                    f"长消息按钮扩展字段被拒：{err}"
+                ) from err
             raise RetryException("长消息发送失败") from err
+
+    @staticmethod
+    def _split_markdown_head_tail(
+        caption: str,
+        max_head_chars: int = 850,
+    ) -> Optional[Tuple[str, str]]:
+        """
+        在非代码围栏（``` / ~~~）的换行边界拆分带图长 Markdown 的首段与余量，
+        使首段适配 1024 caption 限额、其余正文按 4096 整段渲染。
+        """
+        if not caption or len(caption) <= max_head_chars:
+            return None
+        lines = caption.splitlines(keepends=True)
+        in_fence = False
+        fence_char = ""
+        fence_len = 0
+        acc_len = 0
+        best_pos = 0
+        for line in lines:
+            stripped = line.lstrip()
+            fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
+            if fence_match:
+                marker = fence_match.group(1)
+                if not in_fence:
+                    in_fence = True
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                elif marker[0] == fence_char and len(marker) >= fence_len and stripped[len(marker):].strip() == "":
+                    in_fence = False
+                    fence_char = ""
+                    fence_len = 0
+            acc_len += len(line)
+            if acc_len > max_head_chars:
+                break
+            if not in_fence:
+                best_pos = acc_len
+        if best_pos <= 0:
+            return None
+        head = caption[:best_pos].rstrip("\n")
+        tail = caption[best_pos:].lstrip("\n")
+        if not head or not tail:
+            return None
+        return head, tail
 
     @classmethod
     def _build_long_markdown_segments(
@@ -1970,9 +2778,9 @@ class Telegram:
         """
         将长 Markdown 消息拆分并转换为可直接发送的分段列表：
         每项为 (kind, item_or_none, rendered_markdown_v2)。
-        带图时首块严格限制 <= 1024 字符，其余纯文本块严格限制 <= 4096 字符。
+        带图时仅首块严格限制 <= 1024 字符，其余纯文本块严格按 <= 4096 字符切分，
+        且所有截断边界均保护 MarkdownV2 反斜杠转义序列。
         """
-        initial_max = 1024 if has_image else 4096
 
         def _run_telegramify(text: str, max_len: int) -> list:
             return (
@@ -1985,13 +2793,22 @@ class Telegram:
                 .result()
             )
 
-        boxs: list[Text | File | Photo] = _run_telegramify(caption, initial_max)
-        # 若首块因 MarkdownV2 反斜杠转义膨胀超过 1024，先按比例缩小限额重试一次
-        if has_image and boxs and boxs[0].content_type == ContentTypes.TEXT:
-            first_rendered = cls._telegramify_item_caption(boxs[0])
-            if len(first_rendered) > 1024:
-                shrunk_limit = max(256, int(1024 * 1024 / max(len(first_rendered), 1)) - 32)
-                boxs = _run_telegramify(caption, shrunk_limit)
+        if has_image:
+            head_tail = cls._split_markdown_head_tail(caption, max_head_chars=850)
+            if head_tail:
+                head_md, tail_md = head_tail
+                head_boxs = _run_telegramify(head_md, 1024)
+                if head_boxs and head_boxs[0].content_type == ContentTypes.TEXT:
+                    first_rendered = cls._telegramify_item_caption(head_boxs[0])
+                    if len(first_rendered) > 1024:
+                        shrunk_limit = max(256, int(1024 * 1024 / max(len(first_rendered), 1)) - 32)
+                        head_boxs = _run_telegramify(head_md, shrunk_limit)
+                tail_boxs = _run_telegramify(tail_md, 4096)
+                boxs: list[Text | File | Photo] = list(head_boxs) + list(tail_boxs)
+            else:
+                boxs = _run_telegramify(caption, 4096)
+        else:
+            boxs = _run_telegramify(caption, 4096)
 
         segments: List[tuple[str, Any, str]] = []
         for idx, item in enumerate(boxs):
@@ -2004,14 +2821,18 @@ class Telegram:
                 if len(rendered) <= 1024:
                     segments.append(("photo", item, rendered))
                 else:
-                    parts = cls._split_markdownv2_text(rendered, 1024)
+                    parts = cls._split_markdownv2_text(rendered, 4096, first_limit=1024)
                     segments.append(("photo", item, parts[0]))
-                    remainder = "\n".join(parts[1:])
-                    for piece in cls._split_markdownv2_text(remainder, 4096):
+                    for piece in parts[1:]:
                         segments.append(("text", None, piece))
             elif item.content_type == ContentTypes.FILE:
                 rendered = cls._telegramify_item_caption(item)
-                segments.append(("file", item, rendered[:1024]))
+                safe_caption = (
+                    cls._split_markdownv2_text(rendered, 1024)[0]
+                    if rendered
+                    else ""
+                )
+                segments.append(("file", item, safe_caption))
         return segments
 
     @retry(RetryException, logger=logger)
@@ -2046,12 +2867,16 @@ class Telegram:
                     )
 
                 elif kind == "photo":
+                    file_data = getattr(item, "file_data", image)
+                    file_name = getattr(item, "file_name", "") or ""
+                    if not file_name and isinstance(file_data, (bytes, bytearray)):
+                        file_name, _ = detect_image_meta(bytes(file_data))
                     try:
                         ret = self.__send_photo(
                             **kwargs,
                             photo=(
-                                getattr(item, "file_name", ""),
-                                getattr(item, "file_data", image),
+                                file_name or "cover.jpg",
+                                file_data,
                             ),
                             caption=rendered_text,
                             reply_markup=current_reply_markup,
@@ -2077,13 +2902,17 @@ class Telegram:
 
                 sent_idx.add(i)
 
-            except _TelegramRateLimitError:
+            except (_TelegramRateLimitError, _ExtendedButtonRejectedError):
                 raise
             except Exception as e:
                 if _is_rate_limit_error(e):
                     raise _TelegramRateLimitError(
                         f"消息 [{i + 1}/{len(segments)}] 触发 429：{e}",
                         retry_after=_extract_retry_after_seconds(e),
+                    ) from e
+                if _is_extended_button_rejected_error(e):
+                    raise _ExtendedButtonRejectedError(
+                        f"消息 [{i + 1}/{len(segments)}] 按钮扩展字段被拒：{e}"
                     ) from e
                 try:
                     raise RetryException(f"消息 [{i + 1}/{len(segments)}] 发送失败") from e
@@ -2096,9 +2925,6 @@ class Telegram:
         """
         注册菜单命令
         """
-        if self._telegram_token:
-            with _TOKEN_TRANSPORT_LOCK:
-                _TOKEN_TRANSPORT_CONFIGS.pop(self._telegram_token, None)
         if not self._bot:
             return
         # 设置bot命令
@@ -2115,9 +2941,6 @@ class Telegram:
         """
         清理菜单命令
         """
-        if self._telegram_token:
-            with _TOKEN_TRANSPORT_LOCK:
-                _TOKEN_TRANSPORT_CONFIGS.pop(self._telegram_token, None)
         if not self._bot:
             return
         # 清理菜单命令

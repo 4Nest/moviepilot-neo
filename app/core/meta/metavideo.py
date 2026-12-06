@@ -1177,8 +1177,14 @@ class MetaVideo(MetaBase):
                     self.video_encode = re_res.group(1).upper()
                 self._last_token = self.video_encode
             elif self.video_encode == "10bit":
-                self.video_encode = f"{re_res.group(1).upper()} 10bit"
-                self._last_token = re_res.group(1).upper()
+                if re_res.group(2):
+                    codec = re_res.group(2).upper()
+                elif re_res.group(3):
+                    codec = re_res.group(3).lower()
+                else:
+                    codec = re_res.group(1).upper()
+                self.video_encode = f"{codec} 10bit"
+                self._last_token = codec
         elif token.upper() in ['H', 'X']:
             self._continue_flag = False
             self._stop_name_flag = True
@@ -1196,7 +1202,7 @@ class MetaVideo(MetaBase):
             self._last_token_type = "videoencode"
             if not self.video_encode:
                 self.video_encode = "10bit"
-            else:
+            elif "10bit" not in self.video_encode.lower():
                 self.video_encode = f"{self.video_encode} 10bit"
 
     def __init_video_bit(self, token: str):
@@ -1250,7 +1256,7 @@ class MetaVideo(MetaBase):
             if self.audio_encode:
                 if self._last_token.isdigit():
                     self.audio_encode = "%s.%s" % (self.audio_encode, token)
-                elif self.audio_encode[-1].isdigit():
+                elif self.audio_encode[-1].isdigit() and not self._last_token.endswith("AC3"):
                     self.audio_encode = "%s %s.%s" % (self.audio_encode[:-1], self.audio_encode[-1], token)
                 else:
                     self.audio_encode = "%s %s" % (self.audio_encode, token)

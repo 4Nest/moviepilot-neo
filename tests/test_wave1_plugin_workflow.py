@@ -121,6 +121,51 @@ def test_template_render_preserves_quotes_and_newlines_without_breaking_json(mon
     assert 'Say "Hi"' in updated.text
 
 
+def test_template_sandbox_allows_local_list_append_without_mutating_caller_or_weakening_ssti():
+    """社区通知模板常见 list.append / list.extend 拼行写法应放行，同时隔离外部列表并拦截其他变更与 SSTI。"""
+    template_str = (
+        "{'title': '{{ title_year }} 已添加订阅', "
+        "'text': '{% set lines = [] %}"
+        "{% if type %}{% set _ = lines.append(\"类型：\" ~ type) %}{% endif %}"
+        "{% if username %}{{ lines.append(\"来自用户：\" ~ username) or \"\" }}{% endif %}"
+        "{% set _ = lines.extend([\"状态：追踪中\"]) %}"
+        "{{ lines | join(\"\\n\") }}'}"
+    )
+    rendered = TemplateHelper().render(
+        template_content=template_str,
+        template_type="literal",
+        title_year="不想睡的星期五 (2026)",
+        type="电视剧",
+        username="admin",
+    )
+    assert rendered == {
+        "title": "不想睡的星期五 (2026) 已添加订阅",
+        "text": "类型：电视剧\n来自用户：admin\n状态：追踪中",
+    }
+
+    # 修改上下文传入的列表时仅影响沙箱副本，绝不污染调用方原列表
+    original_tags = ["国产", "悬疑"]
+    out = TemplateHelper.render_with_context(
+        "{% set _ = tags.append('新标签') %}{{ tags | join(',') }}",
+        {"tags": original_tags},
+    )
+    assert out == "国产,悬疑,新标签"
+    assert original_tags == ["国产", "悬疑"]
+
+    # 其他容器变更方法（如 dict.update / dict.clear / list.pop）与 SSTI 仍被严格拦截
+    for unsafe_expr in (
+        "{{ data.clear() }}",
+        "{{ data.update({'a': 1}) }}",
+        "{{ tags.pop() }}",
+        "{{ ''.__class__.__mro__[1].__subclasses__() }}",
+    ):
+        with pytest.raises(SecurityError):
+            TemplateHelper.render_with_context(
+                unsafe_expr,
+                {"data": {"k": "v"}, "tags": ["x"]},
+            )
+
+
 # ---------------------------------------------------------------------------
 # 2. 工作流反序列化安全 & 外部 context/execution_state 拒绝 (P0)
 # ---------------------------------------------------------------------------

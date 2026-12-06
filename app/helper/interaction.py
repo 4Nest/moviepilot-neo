@@ -152,24 +152,34 @@ def build_navigation_buttons(
         request: Any,
         page: int,
         total_pages: int,
+        *,
+        refresh_action: Optional[str] = None,
 ) -> List[List[dict]]:
     """
-    构造标准上一页/下一页按钮。
+    构造标准上一页/页码/下一页导航按钮（带语义主色）。
     """
     buttons = []
     nav_row = []
     if page > 0:
         nav_row.append(
             {
-                "text": "⬅️ 上一页",
+                "text": "上一页",
                 "callback_data": f"{prefix}:{request.request_id}:page-prev",
+            }
+        )
+    if total_pages > 1 and refresh_action:
+        nav_row.append(
+            {
+                "text": f"{page + 1} / {total_pages}",
+                "callback_data": f"{prefix}:{request.request_id}:{refresh_action}",
             }
         )
     if page < total_pages - 1:
         nav_row.append(
             {
-                "text": "下一页 ➡️",
+                "text": "下一页",
                 "callback_data": f"{prefix}:{request.request_id}:page-next",
+                "style": "primary",
             }
         )
     if nav_row:
@@ -188,6 +198,9 @@ def update_or_post_message(
         buttons: Optional[List[List[dict]]] = None,
         original_message_id: Optional[Union[str, int]] = None,
         original_chat_id: Optional[str] = None,
+        *,
+        image: Optional[str] = None,
+        parse_mode: Optional[str] = None,
 ) -> None:
     """
     优先编辑原消息，失败时回退为发送新消息。
@@ -197,15 +210,23 @@ def update_or_post_message(
             and original_chat_id
             and ChannelCapabilityManager.supports_editing(channel)
     ):
-        edited = chain.edit_message(
-            channel=channel,
-            source=source,
-            message_id=original_message_id,
-            chat_id=original_chat_id,
-            title=title,
-            text=text,
-            buttons=buttons,
-        )
+        edit_kwargs: Dict[str, Any] = {
+            "channel": channel,
+            "source": source,
+            "message_id": original_message_id,
+            "chat_id": original_chat_id,
+            "title": title,
+            "text": text,
+            "buttons": buttons,
+        }
+        metadata: Dict[str, Any] = {}
+        if parse_mode:
+            metadata["parse_mode"] = parse_mode
+        if image:
+            metadata["image"] = image
+        if metadata:
+            edit_kwargs["metadata"] = metadata
+        edited = chain.edit_message(**edit_kwargs)
         if edited:
             return
 
@@ -217,7 +238,9 @@ def update_or_post_message(
             username=username,
             title=title,
             text=text,
+            image=image,
             buttons=buttons,
+            parse_mode=parse_mode,
             save_history=False,
         )
     )

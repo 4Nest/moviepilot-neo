@@ -123,3 +123,65 @@ def test_nexus_php_traffic_info_keeps_standard_html_and_ignores_total_prefix() -
     assert parser.download == parser.num_filesize("512.00 GiB")
     assert parser.ratio == pytest.approx(12.345)
 
+
+def test_nexus_php_traffic_info_parses_split_inline_unit_span_like_dstudio() -> None:
+    """
+    Depth Studio 等新版卡片式 NexusPHP 将数值与单位拆为相邻 span 时，应正确提取上传量、下载量与分享率。
+    """
+    parser = _build_parser()
+    html_text = """
+    <div class="info-card-stats">
+      <span class="info-stat info-stat-ratio">
+        <span class="info-stat-copy">
+          <span class="info-stat-label color_ratio">分享率</span>
+          <span class="info-stat-value">245,950.741</span>
+        </span>
+      </span>
+      <span class="info-stat info-stat-uploaded">
+        <span class="info-stat-copy">
+          <span class="info-stat-label color_uploaded">上传量</span>
+          <span class="info-stat-value">1.521 <span class="info-stat-unit">TB</span></span>
+        </span>
+      </span>
+      <span class="info-stat info-stat-downloaded">
+        <span class="info-stat-copy">
+          <span class="info-stat-label color_downloaded">下载量</span>
+          <span class="info-stat-value">6.48 <span class="info-stat-unit">MB</span></span>
+        </span>
+      </span>
+    </div>
+    """
+
+    parser._parse_user_traffic_info(html_text)
+
+    assert parser.upload == parser.num_filesize("1.521 TB")
+    assert parser.download == parser.num_filesize("6.48 MB")
+    assert parser.ratio == pytest.approx(245950.741)
+
+
+def test_nexus_php_detail_transfer_row_fallbacks_upload_download_without_actual_prefix() -> None:
+    """
+    首页流量缺失时，详情页「传输」行应兜底补齐上传/下载量与分享率，且不被「实际上传量/实际下载量」覆盖。
+    """
+    parser = _build_parser()
+    detail_html = """
+    <table>
+      <tr>
+        <td>传输</td>
+        <td>
+          <table>
+            <tr><td><strong>分享率</strong>: <font>245,950.740</font>（<strong>实际分享率</strong>：3.775）</td></tr>
+            <tr><td><strong>上传量</strong>: 1.521 TB</td><td><strong>下载量</strong>: 6.48 MB</td></tr>
+            <tr><td><strong>实际上传量</strong>: 9.999 TB</td><td><strong>实际下载量</strong>: 412.48 GB</td></tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+    """
+
+    parser._parse_user_detail_info(detail_html)
+
+    assert parser.upload == parser.num_filesize("1.521 TB")
+    assert parser.download == parser.num_filesize("6.48 MB")
+    assert parser.ratio == pytest.approx(245950.740)
+

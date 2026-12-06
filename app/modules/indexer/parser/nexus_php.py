@@ -98,13 +98,29 @@ class NexusPhpSiteUserInfo(SiteParserBase):
         html_text = self._prepare_html_text(html_text)
         # 完整跳过任意带属性（含数字、title 等）的 HTML 标签，避免如 TTG data-noop="1" 截断正则匹配
         html_sep = r"(?:<[^>]*>|[:：_a-zA-Z\-=\"'\s#;&])+"
-        upload_match = re.search(rf"[^总]上[传傳]量?{html_sep}([\d,.\s]+[KMGTPI]*B)", html_text,
-                                 re.IGNORECASE)
-        self.upload = self.num_filesize(upload_match.group(1).strip()) if upload_match else 0
-        download_match = re.search(rf"[^总子影力]下[载載]量?{html_sep}([\d,.\s]+[KMGTPI]*B)", html_text,
-                                   re.IGNORECASE)
-        self.download = self.num_filesize(download_match.group(1).strip()) if download_match else 0
-        ratio_match = re.search(rf"分享率{html_sep}([\d,.\s]+)", html_text)
+        # 兼容 Depth Studio 等新版卡片主题把数值与单位拆进相邻行内标签（如 1.521 <span class="info-stat-unit">TB</span>）
+        unit_sep = r"(?:</?(?:span|b|strong|small|font|em|i)\b[^>]*>|\s)*"
+        upload_match = re.search(
+            rf"(?<![总總])(?<!实际)(?<!實際)上[传傳]量?{html_sep}([\d,.]+){unit_sep}([KMGTPI]*B)(?![A-Za-z])",
+            html_text,
+            re.IGNORECASE,
+        )
+        self.upload = (
+            self.num_filesize(f"{upload_match.group(1).strip()} {upload_match.group(2).strip()}")
+            if upload_match
+            else 0
+        )
+        download_match = re.search(
+            rf"(?<![总總子影力])(?<!实际)(?<!實際)下[载載]量?{html_sep}([\d,.]+){unit_sep}([KMGTPI]*B)(?![A-Za-z])",
+            html_text,
+            re.IGNORECASE,
+        )
+        self.download = (
+            self.num_filesize(f"{download_match.group(1).strip()} {download_match.group(2).strip()}")
+            if download_match
+            else 0
+        )
+        ratio_match = re.search(rf"(?<!实际)(?<!實際)分享率{html_sep}([\d,.\s]+)", html_text)
         # 计算分享率
         calc_ratio = 0.0 if self.download <= 0.0 else round(self.upload / self.download, 3)
         # 优先使用页面上的分享率
@@ -456,6 +472,34 @@ class NexusPhpSiteUserInfo(SiteParserBase):
         return message_head_text, message_date_text, message_content_text
 
     def _fixup_traffic_info(self, html):
+        # 首页流量缺失时从详情页「传输」行兜底补齐上传/下载量与分享率
+        if not self.upload or not self.download or not self.ratio:
+            transfer_nodes = html.xpath('//tr/td[text()="传输" or text()="傳輸"]/following-sibling::td[1]')
+            if transfer_nodes:
+                transfer_text = transfer_nodes[0].xpath("string(.)")
+                if not self.upload:
+                    up_match = re.search(
+                        r"(?<![总總])(?<!实际)(?<!實際)上[传傳]量?\s*[:：]?\s*([\d,.]+\s*[KMGTPI]*B)(?![A-Za-z])",
+                        transfer_text,
+                        re.IGNORECASE,
+                    )
+                    if up_match:
+                        self.upload = self.num_filesize(up_match.group(1).strip())
+                if not self.download:
+                    down_match = re.search(
+                        r"(?<![总總子影力])(?<!实际)(?<!實際)下[载載]量?\s*[:：]?\s*([\d,.]+\s*[KMGTPI]*B)(?![A-Za-z])",
+                        transfer_text,
+                        re.IGNORECASE,
+                    )
+                    if down_match:
+                        self.download = self.num_filesize(down_match.group(1).strip())
+                if not self.ratio:
+                    ratio_match = re.search(r"(?<!实际)(?<!實際)分享率\s*[:：]?\s*([\d,.]+)", transfer_text)
+                    if ratio_match:
+                        self.ratio = StringUtils.str_float(ratio_match.group(1))
+                    elif self.download > 0:
+                        self.ratio = round(self.upload / self.download, 3)
+
         # fixup bonus
         if not self.bonus:
             bonus_text = html.xpath('//tr/td[text()="魔力值" or text()="猫粮"]/following-sibling::td[1]/text()')

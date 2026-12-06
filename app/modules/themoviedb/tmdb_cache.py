@@ -36,6 +36,7 @@ class TmdbCache(metaclass=WeakSingleton):
         self._cache = TTLCache(region=self.region, maxsize=self.maxsize, ttl=self.ttl)
         self._expires_at: dict[str, float] = {}
         self._dirty = False
+        self._has_mutations = False
         self._file_cache = None
         self._legacy_file_cache = None
         self._legacy_cache_found = False
@@ -112,6 +113,7 @@ class TmdbCache(metaclass=WeakSingleton):
             self._expires_at[key] = time() + effective_ttl
             if value.get("id") or had_positive:
                 self._dirty = True
+                self._has_mutations = True
 
     def clear(self):
         """
@@ -121,6 +123,7 @@ class TmdbCache(metaclass=WeakSingleton):
             self._cache.clear()
             self._expires_at.clear()
             self._dirty = True
+            self._has_mutations = True
             self.save(force=True)
 
     def list_items(self) -> list[dict]:
@@ -132,18 +135,19 @@ class TmdbCache(metaclass=WeakSingleton):
             for key, value in self._cache.items():
                 if not isinstance(value, dict):
                     continue
-                media_type = value.get("type")
-                if not isinstance(media_type, MediaType):
+                raw_type = value.get("type")
+                agent_type = media_type_to_agent(raw_type)
+                if agent_type is None and not isinstance(raw_type, MediaType):
                     try:
-                        media_type = MediaType(media_type)
+                        agent_type = media_type_to_agent(MediaType(raw_type))
                     except (TypeError, ValueError):
-                        media_type = None
+                        agent_type = None
                 cache_items.append({
                     "key": key,
                     "tmdb_id": value.get("id") or 0,
                     "title": value.get("title") or "",
                     "year": value.get("year") or "",
-                    "media_type": media_type_to_agent(media_type) or "unknown",
+                    "media_type": agent_type or "unknown",
                     "poster_path": value.get("poster_path") or "",
                     "backdrop_path": value.get("backdrop_path") or "",
                 })
@@ -180,6 +184,7 @@ class TmdbCache(metaclass=WeakSingleton):
                 self._cache.delete(key)
                 self._expires_at.pop(key, None)
                 self._dirty = True
+                self._has_mutations = True
                 self.save(force=True)
                 return redis_data
             return {}
@@ -286,9 +291,11 @@ class TmdbCache(metaclass=WeakSingleton):
                     )
                     self._legacy_cache_found = False
                 self._dirty = False
+                self._has_mutations = False
             except Exception as err:
                 logger.error(f"保存TMDB识别缓存失败：{str(err)} - {traceback.format_exc()}")
 
     def __del__(self):
-        """实例释放前保存非 Redis 缓存。"""
-        self.save()
+        """实例释放前保存非 Redis 缓存；仅因 _restore 发现过期条目且未发生写操作的只读实例跳过落盘。"""
+        if getattr(self, "_has_mutations", False):
+            self.save()

@@ -1079,7 +1079,11 @@ class MediaInfo:
         :param max_len: 内容长度
         :return:
         """
+        if not self.overview:
+            return ""
         overview = str(self.overview).strip()
+        if not overview:
+            return ""
         placeholder = ' ...'
         max_len = max(len(placeholder), max_len - len(placeholder))
         overview = (overview[:max_len] + placeholder) if len(overview) > max_len else overview

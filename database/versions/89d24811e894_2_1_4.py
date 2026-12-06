@@ -24,37 +24,65 @@ def upgrade() -> None:
     'title': '{{ title_year }}'
             '{% if season_episode %} {{ season_episode }}{% endif %} 已入库',
     'text': '{% if vote_average %}评分：{{ vote_average }}，{% endif %}'
-            '类型：{{ type }}'
-            '{% if category %}，类别：{{ category }}{% endif %}'
-            '{% if resource_term %}，质量：{{ resource_term }}{% endif %}，'
+            '{% if type %}类型：{{ type }}，{% endif %}'
+            '{% if category %}类别：{{ category }}，{% endif %}'
+            '{% if resource_term %}质量：{{ resource_term }}，{% endif %}'
             '共{{ file_count }}个文件，大小：{{ total_size }}'
             '{% if err_msg %}，以下文件处理失败：{{ err_msg }}{% endif %}'
 }""",
         "downloadAdded": """
 {
     'title': '{{ title_year }}'
-            '{% if download_episodes %} {{ season_fmt }} {{ download_episodes }}{% else %}{{ season_episode }}{% endif %} 开始下载',
+            '{% if download_episodes %}{% if season_fmt %} {{ season_fmt }}{% endif %} {{ download_episodes }}{% elif season_episode %} {{ season_episode }}{% endif %} 开始下载',
     'text': '{% if site_name %}站点：{{ site_name }}{% endif %}'
-            '{% if resource_term %}\\n质量：{{ resource_term }}{% endif %}'
-            '{% if size %}\\n大小：{{ size }}{% endif %}'
-            '{% if torrent_title %}\\n种子：{{ torrent_title }}{% endif %}'
-            '{% if pubdate %}\\n发布时间：{{ pubdate }}{% endif %}'
-            '{% if freedate %}\\n免费时间：{{ freedate }}{% endif %}'
-            '{% if seeders %}\\n做种数：{{ seeders }}{% endif %}'
-            '{% if volume_factor %}\\n促销：{{ volume_factor }}{% endif %}'
-            '{% if hit_and_run %}\\nHit&Run：{{ hit_and_run }}{% endif %}'
-            '{% if labels %}\\n标签：{{ labels }}{% endif %}'
-            '{% if description %}\\n描述：{{ description }}{% endif %}'
+            '{% if site_name and resource_term %}\\n{% endif %}'
+            '{% if resource_term %}质量：{{ resource_term }}{% endif %}'
+            '{% if (site_name or resource_term) and size %}\\n{% endif %}'
+            '{% if size %}大小：{{ size }}{% endif %}'
+            '{% if (site_name or resource_term or size) and torrent_title %}\\n{% endif %}'
+            '{% if torrent_title %}种子：{{ torrent_title }}{% endif %}'
+            '{% if (site_name or resource_term or size or torrent_title) and pubdate %}\\n{% endif %}'
+            '{% if pubdate %}发布时间：{{ pubdate }}{% endif %}'
+            '{% if (site_name or resource_term or size or torrent_title or pubdate) and freedate %}\\n{% endif %}'
+            '{% if freedate %}免费时间：{{ freedate }}{% endif %}'
+            '{% if (site_name or resource_term or size or torrent_title or pubdate or freedate) and seeders %}\\n{% endif %}'
+            '{% if seeders %}做种数：{{ seeders }}{% endif %}'
+            '{% if (site_name or resource_term or size or torrent_title or pubdate or freedate or seeders) and volume_factor %}\\n{% endif %}'
+            '{% if volume_factor %}促销：{{ volume_factor }}{% endif %}'
+            '{% if (site_name or resource_term or size or torrent_title or pubdate or freedate or seeders or volume_factor) and hit_and_run %}\\n{% endif %}'
+            '{% if hit_and_run %}Hit&Run：{{ hit_and_run }}{% endif %}'
+            '{% if (site_name or resource_term or size or torrent_title or pubdate or freedate or seeders or volume_factor or hit_and_run) and labels %}\\n{% endif %}'
+            '{% if labels %}标签：{{ labels }}{% endif %}'
+            '{% if (site_name or resource_term or size or torrent_title or pubdate or freedate or seeders or volume_factor or hit_and_run or labels) and description %}\\n{% endif %}'
+            '{% if description %}描述：{{ description }}{% endif %}'
 }""",
-        "subscribeAdded": "{'title': '{{ title_year }}{% if season_fmt %} {{ season_fmt }}{% endif %} 已添加订阅'}",
+        "subscribeAdded": """
+{
+    'title': '{{ title_year }}'
+            '{% if season_fmt %} {{ season_fmt }}{% endif %} 已添加订阅',
+    'text': '{% if type %}类型：{{ type }}{% endif %}'
+            '{% if type and category %}\\n{% endif %}'
+            '{% if category %}类别：{{ category }}{% endif %}'
+            '{% if (type or category) and vote_average %}\\n{% endif %}'
+            '{% if vote_average %}评分：{{ vote_average }}{% endif %}'
+            '{% if (type or category or vote_average) and username %}\\n{% endif %}'
+            '{% if username %}来自用户：{{ username }}{% endif %}'
+            '{% if (type or category or vote_average or username) and actors %}\\n{% endif %}'
+            '{% if actors %}演员：{{ actors }}{% endif %}'
+            '{% if (type or category or vote_average or username or actors) and overview %}\\n{% endif %}'
+            '{% if overview %}简介：{{ overview }}{% endif %}'
+}""",
         "subscribeComplete": """
 {
     'title': '{{ title_year }}'
             '{% if season_fmt %} {{ season_fmt }}{% endif %} 已完成{{ msgstr }}',
     'text': '{% if vote_average %}评分：{{ vote_average }}{% endif %}'
-            '{% if username %}，来自用户：{{ username }}{% endif %}'
-            '{% if actors %}\\n演员：{{ actors }}{% endif %}'
-            '{% if overview %}\\n简介：{{ overview }}{% endif %}'
+            '{% if vote_average and username %}，{% endif %}'
+            '{% if username %}来自用户：{{ username }}{% endif %}'
+            '{% if (vote_average or username) and actors %}\\n{% endif %}'
+            '{% if actors %}演员：{{ actors }}{% endif %}'
+            '{% if (vote_average or username or actors) and overview %}\\n{% endif %}'
+            '{% if overview %}简介：{{ overview }}{% endif %}'
 }"""
     }
     _systemconfig = SystemConfigOper()

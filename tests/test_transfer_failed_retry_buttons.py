@@ -19,7 +19,7 @@ class TestTransferFailedRetryButtons(unittest.TestCase):
 
         self.assertEqual(
             buttons,
-            [[{"text": "重试", "callback_data": "transfer_retry_12"}]],
+            [[{"text": "重新整理", "callback_data": "transfer_retry_12", "style": "primary"}]],
         )
 
     def test_remote_transfer_supports_history_only_retry(self):

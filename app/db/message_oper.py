@@ -50,7 +50,7 @@ class MessageOper(DbOper):
             "text": text,
             "image": image,
             "link": link,
-            "userid": userid,
+            "userid": str(userid) if userid is not None else None,
             "action": action,
             "reg_time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
             "note": note or {}
@@ -86,7 +86,7 @@ class MessageOper(DbOper):
             "text": text,
             "image": image,
             "link": link,
-            "userid": userid,
+            "userid": str(userid) if userid is not None else None,
             "action": action,
             "reg_time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
             "note": note or {}

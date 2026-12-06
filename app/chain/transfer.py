@@ -4706,7 +4706,7 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         if not history_id:
             return None
         return [
-            [{"text": "重试", "callback_data": f"transfer_retry_{history_id}"}]
+            [{"text": "重新整理", "callback_data": f"transfer_retry_{history_id}", "style": "primary"}]
         ]
 
     def redo_transfer_history(self, history_id: int) -> Tuple[bool, str]:

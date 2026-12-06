@@ -1,6 +1,7 @@
 """聊天机器人 /subscribes 交互式管理子模块（分页展示、按钮回调与文本状态机）。"""
 
 import contextlib
+import html as html_utils
 import re
 from typing import Any, Callable, List, Optional, Tuple, Union
 
@@ -33,8 +34,8 @@ def parse_callback(callback_data: str) -> Optional[Tuple[str, str]]:
     """解析 /subscribes 按钮回调载荷，返回 (request_id, action)。"""
     if not callback_data.startswith("subscribes:"):
         return None
-    parts = callback_data.split(":")
-    if len(parts) < 3:
+    parts = callback_data.split(":", 2)
+    if len(parts) < 3 or not parts[1] or not parts[2]:
         return None
     return parts[1], parts[2]
 
@@ -48,6 +49,134 @@ def format_subscribe_state(state: Optional[str]) -> str:
         "S": "暂停",
     }
     return mapping.get(state or "", state or "-")
+
+
+def _format_subscribe_state_badge(state: Optional[str]) -> str:
+    """将订阅状态码转换为简洁克制的表格展示文案。"""
+    mapping = {
+        "N": "新建",
+        "R": "订阅中",
+        "P": "待定",
+        "S": "暂停",
+    }
+    return mapping.get(state or "", state or "-")
+
+
+def _format_subscribe_progress_compact(subscribe: Subscribe) -> str:
+    """构造适合 Telegram 原生表格单元格展示的紧凑季/进度文本。"""
+    if subscribe.type == MediaType.MOVIE.value:
+        return "电影"
+    season = subscribe.season if subscribe.season is not None else 1
+    if subscribe.total_episode:
+        lack_episode = (
+            subscribe.lack_episode
+            if subscribe.lack_episode is not None
+            else subscribe.total_episode
+        )
+        downloaded = max(subscribe.total_episode - lack_episode, 0)
+        return f"S{season:02d} {downloaded}/{subscribe.total_episode}"
+    return f"S{season:02d}"
+
+
+def format_subscribe_list_html(
+    subscribes: List[Subscribe],
+    request_id: Optional[str] = None,
+) -> str:
+    """构造 Telegram 官方 Rich Message 原生表格（名称直接可点击进入单条详情）。"""
+    rows = [
+        '<tr><th align="center">ID</th><th align="left">名称</th>'
+        '<th align="center">季/进度</th><th align="center">状态</th></tr>'
+    ]
+    for sub in subscribes:
+        name = html_utils.escape(str(sub.name or "-"))
+        year = html_utils.escape(str(sub.year)) if sub.year else ""
+        if request_id:
+            cb = html_utils.escape(f"subscribes:{request_id}:detail:{sub.id}")
+            name_part = f'<tg-button type="callback_data" style="link" data="{cb}">{name}</tg-button>'
+        else:
+            name_part = f"<b>{name}</b>"
+        title_cell = f"{name_part} ({year})" if year else name_part
+        progress = html_utils.escape(_format_subscribe_progress_compact(sub))
+        state = html_utils.escape(_format_subscribe_state_badge(sub.state))
+        rows.append(
+            f'<tr><td align="center"><code>{sub.id}</code></td>'
+            f'<td align="left">{title_cell}</td>'
+            f'<td align="center"><code>{progress}</code></td>'
+            f'<td align="center">{state}</td></tr>'
+        )
+    return f'<table bordered striped compact>{"".join(rows)}</table>'
+
+
+def _format_subscribe_detail_html(
+    subscribe: Subscribe,
+    *,
+    notice: Optional[str] = None,
+    confirm_delete: bool = False,
+) -> str:
+    """构造单条订阅详情卡的 Rich Message HTML 内容。"""
+    blocks: List[str] = []
+    if notice:
+        blocks.append(f"<p><b>{html_utils.escape(notice)}</b></p>")
+    if confirm_delete:
+        blocks.append(
+            "<p>⚠️ <b>确认删除该订阅？</b><br>"
+            f"订阅：<b>{html_utils.escape(str(subscribe.name or '-'))}</b>（ID: <code>{subscribe.id}</code>）<br>"
+            "删除后将停止自动追更，此操作不可恢复。</p>"
+        )
+    if blocks:
+        blocks.append("<hr/>")
+
+    info_rows: List[Tuple[str, str]] = [
+        ("编号", f"<code>{subscribe.id}</code>"),
+        ("类型", html_utils.escape(str(subscribe.type or "-"))),
+        ("进度", f"<code>{html_utils.escape(format_subscribe_progress(subscribe))}</code>"),
+        ("状态", f"<b>{html_utils.escape(_format_subscribe_state_badge(subscribe.state))}</b>"),
+    ]
+    if getattr(subscribe, "best_version", None):
+        info_rows.append(("洗版", "<b>已开启</b>"))
+    for label, attr in (
+        ("质量", "quality"),
+        ("分辨率", "resolution"),
+        ("特效", "effect"),
+        ("关键词", "keyword"),
+        ("更新", "last_update"),
+    ):
+        val = getattr(subscribe, attr, None)
+        if val:
+            info_rows.append((label, f"<code>{html_utils.escape(str(val))}</code>"))
+
+    rows_html = "".join(
+        f"<tr><td><b>{label}</b></td><td>{val_html}</td></tr>"
+        for label, val_html in info_rows
+    )
+    blocks.append(f'<table striped compact>{rows_html}</table>')
+
+    extra_lines: List[str] = []
+    for label, attr in (
+        ("包含规则", "include"),
+        ("排除规则", "exclude"),
+        ("简介", "description"),
+    ):
+        val = getattr(subscribe, attr, None)
+        if val:
+            text_val = str(val).strip()
+            if len(text_val) > 240:
+                text_val = text_val[:237].rstrip() + "…"
+            extra_lines.append(f"<b>{label}</b>：{html_utils.escape(text_val)}")
+    if extra_lines:
+        blocks.append(
+            f"<details><summary>规则与简介</summary><p>{'<br>'.join(extra_lines)}</p></details>"
+        )
+    return "\n".join(blocks)
+
+
+def _get_subscribe_image(subscribe: Subscribe) -> Optional[str]:
+    """提取可用于详情卡顶部展示的有效 HTTP 图片地址。"""
+    for attr in ("backdrop", "poster"):
+        val = getattr(subscribe, attr, None)
+        if isinstance(val, str) and val.startswith(("http://", "https://")):
+            return val
+    return None
 
 
 def format_subscribe_progress(subscribe: Subscribe) -> str:
@@ -152,6 +281,24 @@ def _get_notification_configs() -> List[Any]:
         return list(helper.get_notification_configs() or [])
     except Exception:  # pylint: disable=broad-exception-caught
         return []
+
+
+def _is_telegram_rich_enabled(
+    channel: Optional[MessageChannel],
+    source: Optional[str] = None,
+) -> bool:
+    """判断当前渠道与来源是否开启了 Telegram Rich Message（按通知渠道配置精准判定）。"""
+    if channel != MessageChannel.Telegram:
+        return False
+    try:
+        from app.modules.telegram.rich import is_telegram_rich_enabled
+
+        return is_telegram_rich_enabled(
+            source=source,
+            notification_configs=_get_notification_configs(),
+        )
+    except Exception:  # pylint: disable=broad-exception-caught
+        return True
 
 
 def _parse_csv_ids(raw_value: Any) -> List[str]:
@@ -308,11 +455,13 @@ def _delete_single_subscribe(
     subscribe: Subscribe,
     subscribe_id: int,
     *,
-    event_mgr: Any = eventmanager,
-    server_helper: Any = MoviePilotServerHelper,
+    event_mgr: Any = None,
+    server_helper: Any = None,
     subscribe_lock_fn: Optional[Callable[[int], Any]] = None,
 ) -> None:
     """在订阅写锁保护下删除单条订阅、广播 SubscribeDeleted 事件并上报统计。"""
+    active_event_mgr = event_mgr if event_mgr is not None else eventmanager
+    active_server_helper = server_helper if server_helper is not None else MoviePilotServerHelper
     lock_cm = subscribe_lock_fn(subscribe_id) if callable(subscribe_lock_fn) else contextlib.nullcontext(True)
     with lock_cm as locked:
         if not locked:
@@ -326,11 +475,11 @@ def _delete_single_subscribe(
             subscribe.to_dict() if hasattr(subscribe, "to_dict") else {}
         )
         subscribe_oper.delete(subscribe_id)
-    event_mgr.send_event(
+    active_event_mgr.send_event(
         EventType.SubscribeDeleted,
         {"subscribe_id": subscribe_id, "subscribe_info": subscribe_info},
     )
-    server_helper.sub_done_async(
+    active_server_helper.sub_done_async(
         {
             "tmdbid": subscribe.tmdbid,
             "doubanid": subscribe.doubanid,
@@ -340,6 +489,138 @@ def _delete_single_subscribe(
             "media_id": subscribe.media_id,
             "season": subscribe.season,
         }
+    )
+
+
+def _toggle_single_subscribe_state(
+    subscribe_oper: Any,
+    subscribe: Subscribe,
+    subscribe_id: int,
+    *,
+    subscribe_lock_fn: Optional[Callable[[int], Any]] = None,
+) -> Tuple[bool, str]:
+    """在写锁保护下切换单条订阅的暂停/运行状态（S <-> R）。"""
+    lock_cm = (
+        subscribe_lock_fn(subscribe_id)
+        if callable(subscribe_lock_fn)
+        else contextlib.nullcontext(True)
+    )
+    with lock_cm as locked:
+        if not locked:
+            return False, f"订阅【{subscribe.name}】正忙，请稍后重试"
+        get_fn = getattr(subscribe_oper, "get", None)
+        latest = get_fn(subscribe_id) if callable(get_fn) else subscribe
+        if latest is None:
+            return False, f"订阅 #{subscribe_id} 已不存在"
+        next_state = "R" if getattr(latest, "state", None) == "S" else "S"
+        update_fn = getattr(subscribe_oper, "update", None)
+        if not callable(update_fn):
+            return False, "当前环境不支持切换订阅状态"
+        update_fn(subscribe_id, {"state": next_state})
+    action_label = "▶️ 已恢复订阅" if next_state == "R" else "⏸️ 已暂停订阅"
+    return True, f"{action_label}：{subscribe.name}"
+
+
+def render_subscribe_detail(
+    chain: Any,
+    request: Any,
+    subscribe: Subscribe,
+    channel: MessageChannel,
+    source: Optional[str],
+    userid: Union[str, int],
+    username: Optional[str],
+    original_message_id: Optional[Union[str, int]] = None,
+    original_chat_id: Optional[str] = None,
+    *,
+    notice: Optional[str] = None,
+    confirm_delete: bool = False,
+) -> None:
+    """原地渲染单条订阅的富文本详情卡片与快捷操作按钮。"""
+    is_telegram = channel == MessageChannel.Telegram
+    is_telegram_rich = _is_telegram_rich_enabled(channel, source=source)
+    title_suffix = f" ({subscribe.year})" if subscribe.year else ""
+    title = f"{subscribe.name}{title_suffix}"
+    if is_telegram_rich:
+        text = _format_subscribe_detail_html(
+            subscribe, notice=notice, confirm_delete=confirm_delete
+        )
+        parse_mode = "HTML"
+    else:
+        parts = [notice] if notice else []
+        if confirm_delete:
+            parts.append(f"确认删除订阅：{subscribe.name}（ID: {subscribe.id}）？")
+        parts.append(
+            f"ID：{subscribe.id} | 类型：{subscribe.type} | "
+            f"{format_subscribe_progress(subscribe)} | 状态：{format_subscribe_state(subscribe.state)}"
+        )
+        text = "\n\n".join(parts)
+        parse_mode = None
+
+    buttons = None
+    if supports_interaction_buttons(channel):
+        if confirm_delete:
+            buttons = [
+                [
+                    {
+                        "text": "确认删除",
+                        "callback_data": f"subscribes:{request.request_id}:item-cfmdel:{subscribe.id}",
+                        "style": "danger",
+                    },
+                    {
+                        "text": "取消",
+                        "callback_data": f"subscribes:{request.request_id}:detail:{subscribe.id}",
+                    },
+                ]
+            ]
+        else:
+            is_paused = getattr(subscribe, "state", None) == "S"
+            buttons = [
+                [
+                    {
+                        "text": "立即搜索",
+                        "callback_data": f"subscribes:{request.request_id}:item-search:{subscribe.id}",
+                        "style": "primary",
+                    },
+                    {
+                        "text": "恢复订阅" if is_paused else "暂停订阅",
+                        "callback_data": f"subscribes:{request.request_id}:item-toggle:{subscribe.id}",
+                    },
+                    {
+                        "text": "删除订阅",
+                        "callback_data": f"subscribes:{request.request_id}:item-askdel:{subscribe.id}",
+                        "style": "danger",
+                    },
+                ],
+                [
+                    {
+                        "text": f"复制 ID ({subscribe.id})",
+                        "copy_text": {"text": str(subscribe.id)},
+                        "callback_data": f"subscribes:{request.request_id}:detail:{subscribe.id}",
+                    },
+                    {
+                        "text": "返回列表",
+                        "callback_data": f"subscribes:{request.request_id}:back",
+                    },
+                    {
+                        "text": "关闭",
+                        "callback_data": f"subscribes:{request.request_id}:close",
+                    },
+                ],
+            ]
+
+    update_or_post_message(
+        chain=chain,
+        channel=channel,
+        source=source,
+        userid=userid,
+        username=username,
+        title=title,
+        text=text,
+        buttons=buttons,
+        original_message_id=original_message_id,
+        original_chat_id=original_chat_id,
+        image=_get_subscribe_image(subscribe) if is_telegram else None,
+        parse_mode=parse_mode,
     )
 
 
@@ -355,6 +636,7 @@ def render_subscribe_interaction(
     *,
     subscribe_oper_cls: Any = SubscribeOper,
     user_oper_cls: Any = UserOper,
+    notice: Optional[str] = None,
 ) -> None:
     """渲染 /subscribes 当前分页视图与交互按钮（按操作者身份严格隔离可见范围）。"""
     is_admin, owner_username = _resolve_bot_actor(
@@ -372,66 +654,159 @@ def render_subscribe_interaction(
     page_subscribes, page, total_pages = page_items(subscribes, request.page, page_size)
     request.page = page
 
+    is_telegram_rich = (
+        channel == MessageChannel.Telegram
+        and supports_interaction_buttons(channel)
+        and _is_telegram_rich_enabled(channel, source=source)
+    )
+    parse_mode: Optional[str] = "HTML" if is_telegram_rich else None
+
     if is_unbound:
-        text = (
-            "当前机器人账号未绑定系统用户，无法查看订阅。\n\n"
-            "请在 Web 端「用户管理」中绑定对应渠道的用户 ID，或在通知渠道设置中配置管理员名单后重试。\n\n"
-            "输入 `退出` 结束交互。"
-        )
+        if is_telegram_rich:
+            text = (
+                "<p>⚠️ <b>当前机器人账号未绑定系统用户，无法查看订阅。</b></p>\n"
+                "<hr/>\n"
+                "<p>请在 Web 端「用户管理」中绑定对应渠道的用户 ID，"
+                "或在通知渠道设置中配置管理员名单后重试。</p>"
+            )
+        else:
+            text = (
+                "当前机器人账号未绑定系统用户，无法查看订阅。\n\n"
+                "请在 Web 端「用户管理」中绑定对应渠道的用户 ID，或在通知渠道设置中配置管理员名单后重试。\n\n"
+                "输入 `退出` 结束交互。"
+            )
     elif subscribes:
-        body = format_subscribe_list(page_subscribes, channel=channel)
-        footer = [
-            f"第 {page + 1}/{total_pages} 页，共 {len(subscribes)} 个订阅",
-            subscribe_prompt(request.awaiting_input),
-            subscribe_usage_hint(request.awaiting_input),
-        ]
-        text = "\n\n".join([body, *[line for line in footer if line]])
+        if is_telegram_rich:
+            sections: List[str] = []
+            if notice:
+                sections.append(f"<p><b>{html_utils.escape(notice)}</b></p>")
+            prompt_text = subscribe_prompt(request.awaiting_input)
+            if prompt_text:
+                sections.append(
+                    f"<p>🧭 <b>{html_utils.escape(prompt_text)}</b><br>"
+                    f"{html_utils.escape(subscribe_usage_hint(request.awaiting_input).replace('`', ''))}</p>"
+                )
+            if sections:
+                sections.append("<hr/>")
+            sections.append(
+                format_subscribe_list_html(page_subscribes, request_id=request.request_id)
+            )
+            footer_suffix = " · 点击名称可管理" if request.request_id else ""
+            sections.append(
+                f"<footer>第 {page + 1} / {total_pages} 页 · 共 {len(subscribes)} 个订阅{footer_suffix}</footer>"
+            )
+            text = "\n".join(sections)
+        else:
+            body = format_subscribe_list(page_subscribes, channel=channel)
+            footer = [
+                notice or "",
+                f"第 {page + 1}/{total_pages} 页，共 {len(subscribes)} 个订阅",
+                subscribe_prompt(request.awaiting_input),
+                subscribe_usage_hint(request.awaiting_input),
+            ]
+            text = "\n\n".join([body, *[line for line in footer if line]])
     else:
-        text = "当前没有任何订阅。\n\n输入 `退出` 结束交互。"
+        if is_telegram_rich:
+            sections = []
+            if notice:
+                sections.append(f"<p><b>{html_utils.escape(notice)}</b></p>")
+                sections.append("<hr/>")
+            sections.append("<p>当前没有任何订阅。</p>")
+            text = "\n".join(sections)
+        else:
+            parts = [notice] if notice else []
+            parts.append("当前没有任何订阅。\n\n输入 `退出` 结束交互。")
+            text = "\n\n".join(parts)
 
     buttons = None
     if supports_interaction_buttons(channel):
-        buttons = build_navigation_buttons("subscribes", request, page, total_pages)
-        if not is_unbound:
-            action_row = [
-                {
-                    "text": "搜索订阅",
-                    "callback_data": f"subscribes:{request.request_id}:search",
-                },
-                {
-                    "text": "删除订阅",
-                    "callback_data": f"subscribes:{request.request_id}:delete",
-                },
-            ]
-            if is_admin:
-                action_row.append(
-                    {
-                        "text": "刷新订阅",
-                        "callback_data": f"subscribes:{request.request_id}:refresh",
-                    }
-                )
-            buttons.append(action_row)
-        second_row = []
-        if is_admin:
-            second_row.append(
-                {
-                    "text": "刷新元数据",
-                    "callback_data": f"subscribes:{request.request_id}:metadata",
-                }
-            )
-        second_row.extend(
-            [
-                {
-                    "text": "刷新列表",
-                    "callback_data": f"subscribes:{request.request_id}:refresh-list",
-                },
-                {
-                    "text": "关闭",
-                    "callback_data": f"subscribes:{request.request_id}:close",
-                },
-            ]
+        buttons = build_navigation_buttons(
+            "subscribes",
+            request,
+            page,
+            total_pages,
+            refresh_action="refresh-list",
         )
-        buttons.append(second_row)
+        if not is_unbound:
+            if is_admin:
+                buttons.append(
+                    [
+                        {
+                            "text": "全量搜索",
+                            "callback_data": f"subscribes:{request.request_id}:search-all",
+                            "style": "primary",
+                        },
+                        {
+                            "text": "刷新订阅",
+                            "callback_data": f"subscribes:{request.request_id}:refresh",
+                        },
+                        {
+                            "text": "刷新元数据",
+                            "callback_data": f"subscribes:{request.request_id}:metadata",
+                        },
+                    ]
+                )
+                buttons.append(
+                    [
+                        {
+                            "text": "按 ID 搜索",
+                            "callback_data": f"subscribes:{request.request_id}:search",
+                        },
+                        {
+                            "text": "批量删除",
+                            "callback_data": f"subscribes:{request.request_id}:delete",
+                            "style": "danger",
+                        },
+                        {
+                            "text": "关闭",
+                            "callback_data": f"subscribes:{request.request_id}:close",
+                        },
+                    ]
+                )
+            else:
+                buttons.append(
+                    [
+                        {
+                            "text": "搜索全部",
+                            "callback_data": f"subscribes:{request.request_id}:search-all",
+                            "style": "primary",
+                        },
+                        {
+                            "text": "按 ID 搜索",
+                            "callback_data": f"subscribes:{request.request_id}:search",
+                        },
+                    ]
+                )
+                buttons.append(
+                    [
+                        {
+                            "text": "批量删除",
+                            "callback_data": f"subscribes:{request.request_id}:delete",
+                            "style": "danger",
+                        },
+                        {
+                            "text": "刷新列表",
+                            "callback_data": f"subscribes:{request.request_id}:refresh-list",
+                        },
+                        {
+                            "text": "关闭",
+                            "callback_data": f"subscribes:{request.request_id}:close",
+                        },
+                    ]
+                )
+        else:
+            buttons.append(
+                [
+                    {
+                        "text": "刷新列表",
+                        "callback_data": f"subscribes:{request.request_id}:refresh-list",
+                    },
+                    {
+                        "text": "关闭",
+                        "callback_data": f"subscribes:{request.request_id}:close",
+                    },
+                ]
+            )
 
     update_or_post_message(
         chain=chain,
@@ -444,6 +819,7 @@ def render_subscribe_interaction(
         buttons=buttons,
         original_message_id=original_message_id,
         original_chat_id=original_chat_id,
+        parse_mode=parse_mode,
     )
 
 
@@ -747,10 +1123,102 @@ def handle_callback_interaction(
         )
         return True
 
-    is_admin, _owner = _resolve_bot_actor(
+    is_admin, owner_username = _resolve_bot_actor(
         channel, userid, source=source, user_oper_cls=user_oper_cls
     )
-    if action == "page-prev":
+    notice: Optional[str] = None
+    action_name, _, action_arg = action.partition(":")
+
+    if action_name in {"detail", "item-search", "item-toggle", "item-askdel", "item-cfmdel"}:
+        request.awaiting_input = None
+        if not action_arg.isdigit():
+            notice = "无效的订阅编号，列表已刷新"
+        else:
+            subscribe_id = int(action_arg)
+            subscribeoper = subscribe_oper_cls()
+            subscribe = subscribeoper.get(subscribe_id)
+            if not _can_bot_access_subscribe(
+                subscribe, is_admin=is_admin, owner_username=owner_username
+            ):
+                notice = f"未找到订阅 #{subscribe_id} 或无操作权限"
+            elif action_name == "detail":
+                render_subscribe_detail(
+                    chain=chain,
+                    request=request,
+                    subscribe=subscribe,
+                    channel=channel,
+                    source=source,
+                    userid=userid,
+                    username=username,
+                    original_message_id=original_message_id,
+                    original_chat_id=original_chat_id,
+                )
+                return True
+            elif action_name == "item-askdel":
+                render_subscribe_detail(
+                    chain=chain,
+                    request=request,
+                    subscribe=subscribe,
+                    channel=channel,
+                    source=source,
+                    userid=userid,
+                    username=username,
+                    original_message_id=original_message_id,
+                    original_chat_id=original_chat_id,
+                    confirm_delete=True,
+                )
+                return True
+            elif action_name == "item-cfmdel":
+                sub_name = subscribe.name
+                _delete_single_subscribe(
+                    subscribeoper,
+                    subscribe,
+                    subscribe_id,
+                    subscribe_lock_fn=getattr(chain, "subscribe_lock", None),
+                )
+                notice = f"🗑️ 已删除订阅：{sub_name}"
+            elif action_name == "item-toggle":
+                _, toggle_msg = _toggle_single_subscribe_state(
+                    subscribeoper,
+                    subscribe,
+                    subscribe_id,
+                    subscribe_lock_fn=getattr(chain, "subscribe_lock", None),
+                )
+                latest = subscribeoper.get(subscribe_id) or subscribe
+                render_subscribe_detail(
+                    chain=chain,
+                    request=request,
+                    subscribe=latest,
+                    channel=channel,
+                    source=source,
+                    userid=userid,
+                    username=username,
+                    original_message_id=original_message_id,
+                    original_chat_id=original_chat_id,
+                    notice=toggle_msg,
+                )
+                return True
+            elif action_name == "item-search":
+                if getattr(subscribe, "state", None) == "S":
+                    search_notice = f"⏸️ 订阅【{subscribe.name}】当前已暂停，请先恢复后再搜索"
+                else:
+                    chain.search(sid=subscribe_id, manual=True)
+                    search_notice = f"✅ 已完成订阅搜索：{subscribe.name}"
+                latest = subscribeoper.get(subscribe_id) or subscribe
+                render_subscribe_detail(
+                    chain=chain,
+                    request=request,
+                    subscribe=latest,
+                    channel=channel,
+                    source=source,
+                    userid=userid,
+                    username=username,
+                    original_message_id=original_message_id,
+                    original_chat_id=original_chat_id,
+                    notice=search_notice,
+                )
+                return True
+    elif action == "page-prev":
         request.page = max(0, request.page - 1)
         request.awaiting_input = None
     elif action == "page-next":
@@ -758,36 +1226,37 @@ def handle_callback_interaction(
         request.awaiting_input = None
     elif action in {"search", "delete"}:
         request.awaiting_input = action
+    elif action == "search-all":
+        request.awaiting_input = None
+        _, search_msg = run_search_action(
+            chain,
+            "all",
+            channel,
+            source,
+            userid,
+            username,
+            subscribe_oper_cls=subscribe_oper_cls,
+            user_oper_cls=user_oper_cls,
+            is_admin=is_admin,
+            owner_username=owner_username,
+        )
+        notice = f"🔍 {search_msg}"
     elif action == "refresh":
         request.awaiting_input = None
         if is_admin:
-            run_refresh_action(chain, channel, source, userid, username)
+            chain.refresh()
+            notice = "✅ 订阅站点刷新已完成"
         else:
-            chain.post_message(
-                schemas.Notification(
-                    channel=channel,
-                    source=source,
-                    userid=userid,
-                    username=username,
-                    title="仅管理员可执行此操作",
-                )
-            )
-    elif action == "refresh-list":
+            notice = "⛔ 仅管理员可执行此操作"
+    elif action in {"refresh-list", "back"}:
         request.awaiting_input = None
     elif action == "metadata":
         request.awaiting_input = None
         if is_admin:
-            run_metadata_refresh_action(chain, channel, source, userid, username)
+            chain.check()
+            notice = "✅ 订阅元数据刷新已完成"
         else:
-            chain.post_message(
-                schemas.Notification(
-                    channel=channel,
-                    source=source,
-                    userid=userid,
-                    username=username,
-                    title="仅管理员可执行此操作",
-                )
-            )
+            notice = "⛔ 仅管理员可执行此操作"
 
     render_subscribe_interaction(
         chain=chain,
@@ -800,6 +1269,7 @@ def handle_callback_interaction(
         original_chat_id=original_chat_id,
         subscribe_oper_cls=subscribe_oper_cls,
         user_oper_cls=user_oper_cls,
+        notice=notice,
     )
     return True
 

@@ -120,8 +120,6 @@
     "该站点不支持，请检查站点域名是否正确": "This site is not supported. Please check whether the site domain is correct",
     "站点不存在": "Site does not exist",
     "站点域名无效": "Site domain is invalid",
-    "样例1 已在 CookieCloud 同步域名黑名单中": "Sample 1 is already in the CookieCloud sync domain blacklist",
-    "已将 样例1 加入 CookieCloud 同步域名黑名单": "Added Sample 1 to the CookieCloud sync domain blacklist",
     "CookieCloud同步任务已启动！": "CookieCloud sync task has started!",
     "站点已重置！": "Site has been reset!",
     "站点不支持索引或未通过用户认证！": "The site does not support indexing or user authentication has not passed!",
@@ -270,6 +268,10 @@
     "样本未识别到有效集数，智能生成失败": "No valid episode number was recognized from the sample, and intelligent generation failed",
     "不存在依赖": "No dependencies exist",
     "主运行环境已恢复": "Main runtime environment has been restored",
+    "模板保存成功": "Template saved successfully",
+    "普通模板不能为空": "Plain template cannot be empty",
+    "普通模板必须是字典格式": "Plain template must be a dictionary",
+    "普通模板格式无效，无法转译为 Rich Message 模板": "Invalid plain template format; cannot transpile to Rich Message template",
     "[PIP] 所有策略均安装依赖失败，请检查网络连接、PIP 配置或插件依赖约束": "[PIP] All dependency installation strategies failed. Please check the network connection, PIP configuration, or plugin dependency constraints",
     "可执行文件模式下，只能安装本地插件": "In executable mode, only local plugins can be installed",
     "不支持的插件仓库地址格式": "Unsupported plugin repository URL format",
@@ -356,6 +358,16 @@
     "通知渠道名称不能重复": "Notification channel names must be unique",
     "通知场景不能重复": "Notification scenarios must be unique",
     "测试通知发送成功": "Test notification sent successfully",
+    "通知渠道认证失败，请检查凭证": "Notification channel authentication failed. Please check credentials",
+    "通知接收目标不存在或当前凭证无权访问": "Notification recipient does not exist or current credentials lack permission",
+    "连接通知服务超时，请检查网络或代理": "Connection to notification service timed out. Please check network or proxy",
+    "连接通知服务的代理不可用": "Proxy for connecting to notification service is unavailable",
+    "通知渠道未就绪，请检查配置": "Notification channel is not ready. Please check configuration",
+    "测试发送过于频繁，请稍后重试": "Test notifications are being sent too frequently. Please try again later",
+    "测试通知发送失败，请检查渠道配置和接收目标": "Failed to send test notification. Please check channel configuration and recipient",
+    "未找到已启用的 Telegram 通知渠道，无法发送 Rich Message 测试": "No enabled Telegram notification channel found; unable to send Rich Message test",
+    "未找到已启用的通知渠道，请先启用至少一个通知渠道": "No enabled notification channel found. Please enable at least one channel first",
+    "测试通知发送失败": "Failed to send test notification",
     "请完成数据库升级后重新登录": "Please complete the database upgrade and sign in again",
     "用户未启用": "User is inactive",
     "该内部凭据不支持直接读取": "This internal credential cannot be read directly",
@@ -409,6 +421,10 @@
       "target": "{field} forbids subscript access to internal attribute: {attr}"
     },
     {
+      "source": "{field} 禁止使用动态下标表达式访问属性",
+      "target": "{field} forbids dynamic subscript expressions for attribute access"
+    },
+    {
       "source": "{field} 包含不允许的过滤器：{name}",
       "target": "{field} contains a disallowed filter: {name}"
     },
@@ -417,12 +433,24 @@
       "target": "{field} forbids calling method: {name}"
     },
     {
+      "source": "{field} 禁止在循环内调用容器变更方法：{name}",
+      "target": "{field} forbids calling container mutating method inside loops: {name}"
+    },
+    {
+      "source": "{field} 包含存在内存膨胀风险的容器变更调用：{name}",
+      "target": "{field} contains a container mutation call with memory amplification risk: {name}"
+    },
+    {
       "source": "{field} 禁止调用函数：{name}",
       "target": "{field} forbids calling function: {name}"
     },
     {
       "source": "{field} 包含不允许的动态函数调用表达式",
       "target": "{field} contains a disallowed dynamic function call expression"
+    },
+    {
+      "source": "{field} 包含超过安全上限的乘法或幂运算表达式",
+      "target": "{field} contains a multiplication or power expression exceeding safety limits"
     },
     {
       "source": "{field}必须使用 {schemes} 协议且包含有效主机",
@@ -457,6 +485,14 @@
       "target": "{field} must not point to a local or internal network address"
     },
     {
+      "source": "通知模板 {template} 长度超过上限（{limit} 字符）",
+      "target": "Notification template {template} exceeds maximum length ({limit} characters)"
+    },
+    {
+      "source": "{field} 长度超过上限（{limit} 字符）",
+      "target": "{field} exceeds maximum length ({limit} characters)"
+    },
+    {
       "source": "{field}长度超过上限（{limit} 字符）",
       "target": "{field} exceeds maximum length ({limit} characters)"
     },
@@ -467,6 +503,14 @@
     {
       "source": "{field}保存路径无效：{reason}",
       "target": "{field} save path is invalid: {reason}"
+    },
+    {
+      "source": "通知模板 {template} 必须为字符串",
+      "target": "Notification template {template} must be a string"
+    },
+    {
+      "source": "{field} 必须为字符串",
+      "target": "{field} must be a string"
     },
     {
       "source": "{field}必须为字符串",
@@ -581,8 +625,108 @@
       "target": "Notification template {template} must be a dictionary"
     },
     {
+      "source": "通知模板 {template} 字典的键必须为字符串",
+      "target": "Notification template {template} dictionary keys must be strings"
+    },
+    {
       "source": "通知模板 {template} 包含未知字段：{fields}",
       "target": "Notification template {template} contains unknown fields: {fields}"
+    },
+    {
+      "source": "通知模板 {template}.telegram_rich_html 第 {line} 行：{reason}",
+      "target": "Notification template {template}.telegram_rich_html line {line}: {reason}"
+    },
+    {
+      "source": "普通模板第 {plain_line} 行：{plain_message}；Rich Message 第 {rich_line} 行：{rich_message}（共 {total} 处错误）",
+      "target": "Plain template line {plain_line}: {plain_message}; Rich Message line {rich_line}: {rich_message} ({total} errors total)"
+    },
+    {
+      "source": "普通模板第 {line} 行：{message}（共 {total} 处错误）",
+      "target": "Plain template line {line}: {message} ({total} errors total)"
+    },
+    {
+      "source": "普通模板第 {line} 行：{message}",
+      "target": "Plain template line {line}: {message}"
+    },
+    {
+      "source": "Rich Message 第 {line} 行：{message}（共 {total} 处错误）",
+      "target": "Rich Message line {line}: {message} ({total} errors total)"
+    },
+    {
+      "source": "Rich Message 第 {line} 行：{message}",
+      "target": "Rich Message line {line}: {message}"
+    },
+    {
+      "source": "已发送Rich Message测试（{sample}）至：{channel}（已自动降级为经典格式）",
+      "target": "Sent Rich Message test ({sample}) to: {channel} (automatically fell back to classic format)"
+    },
+    {
+      "source": "已发送Rich Message测试（{sample}）至：{channels}",
+      "target": "Sent Rich Message test ({sample}) to: {channels}"
+    },
+    {
+      "source": "已发送普通模板测试（{sample}）至：{channels}",
+      "target": "Sent plain template test ({sample}) to: {channels}"
+    },
+    {
+      "source": "{channel}（已自动降级为经典格式）",
+      "target": "{channel} (automatically fell back to classic format)"
+    },
+    {
+      "source": "{channel}：暂不支持该渠道类型的模板测试",
+      "target": "{channel}: template testing is not supported for this channel type"
+    },
+    {
+      "source": "{channel}：通知渠道未就绪，请检查配置",
+      "target": "{channel}: notification channel is not ready. Please check configuration"
+    },
+    {
+      "source": "{channel}：暂无已绑定的 AppPush 接收设备",
+      "target": "{channel}: no bound AppPush receiving devices found"
+    },
+    {
+      "source": "{channel}：发送失败",
+      "target": "{channel}: failed to send"
+    },
+    {
+      "source": "{channel}：通知渠道认证失败，请检查凭证",
+      "target": "{channel}: notification channel authentication failed. Please check credentials"
+    },
+    {
+      "source": "{channel}：通知接收目标不存在或当前凭证无权访问",
+      "target": "{channel}: notification recipient does not exist or current credentials lack permission"
+    },
+    {
+      "source": "{channel}：连接通知服务超时，请检查网络或代理",
+      "target": "{channel}: connection to notification service timed out. Please check network or proxy"
+    },
+    {
+      "source": "{channel}：连接通知服务的代理不可用",
+      "target": "{channel}: proxy for connecting to notification service is unavailable"
+    },
+    {
+      "source": "{channel}：测试发送过于频繁，请稍后重试",
+      "target": "{channel}: test notifications are being sent too frequently. Please try again later"
+    },
+    {
+      "source": "{channel}：测试通知发送失败，请检查渠道配置和接收目标",
+      "target": "{channel}: failed to send test notification. Please check channel configuration and recipient"
+    },
+    {
+      "source": "{channel}：Telegram 拒绝了 Rich HTML：{reason}",
+      "target": "{channel}: Telegram rejected Rich HTML: {reason}"
+    },
+    {
+      "source": "{channel}：Telegram 发送失败：{reason}",
+      "target": "{channel}: Telegram send failed: {reason}"
+    },
+    {
+      "source": "{domain} 已在 CookieCloud 同步域名黑名单中",
+      "target": "{domain} is already in the CookieCloud sync domain blacklist"
+    },
+    {
+      "source": "已将 {domain} 加入 CookieCloud 同步域名黑名单",
+      "target": "Added {domain} to the CookieCloud sync domain blacklist"
     },
     {
       "source": "工具 '{tool}' 未找到",
@@ -873,12 +1017,16 @@
       "target": "Failed to get target directory: {path}"
     },
     {
-      "source": "{path} 已存在",
-      "target": "{path} already exists"
+      "source": "文件夹 '{folder}' 已存在",
+      "target": "Folder '{folder}' already exists"
     },
     {
       "source": "【{storage}】{path} 已存在",
       "target": "[{storage}] {path} already exists"
+    },
+    {
+      "source": "{path} 已存在",
+      "target": "{path} already exists"
     },
     {
       "source": "添加种子任务失败：{reason}",
@@ -923,10 +1071,6 @@
     {
       "source": "文件夹 '{folder}' 创建成功",
       "target": "Folder '{folder}' created successfully"
-    },
-    {
-      "source": "文件夹 '{folder}' 已存在",
-      "target": "Folder '{folder}' already exists"
     },
     {
       "source": "文件夹 '{folder}' 删除成功",

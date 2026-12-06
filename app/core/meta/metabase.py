@@ -517,26 +517,24 @@ class MetaBase(object):
         """
         返回资源类型字符串，含分辨率
         """
-        ret_string = ""
-        if self.resource_type:
-            ret_string = f"{ret_string} {self.resource_type}"
-        if self.resource_effect:
-            ret_string = f"{ret_string} {self.resource_effect}"
-        if self.resource_pix:
-            ret_string = f"{ret_string} {self.resource_pix}"
-        return ret_string
+        parts = [
+            str(part).strip()
+            for part in (self.resource_type, self.resource_effect, self.resource_pix)
+            if part and str(part).strip()
+        ]
+        return " ".join(parts)
 
     @property
     def edition(self) -> str:
         """
         返回资源类型字符串，不含分辨率
         """
-        ret_string = ""
-        if self.resource_type:
-            ret_string = f"{ret_string} {self.resource_type}"
-        if self.resource_effect:
-            ret_string = f"{ret_string} {self.resource_effect}"
-        return ret_string.strip()
+        parts = [
+            str(part).strip()
+            for part in (self.resource_type, self.resource_effect)
+            if part and str(part).strip()
+        ]
+        return " ".join(parts)
 
     @property
     def release_group(self) -> str:

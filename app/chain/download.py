@@ -2,6 +2,7 @@ import asyncio
 import base64
 import copy
 import hashlib
+import html as html_utils
 import json
 import re
 import time
@@ -45,6 +46,7 @@ from app.helper.torrent import (
     select_torrent_files,
 )
 from app.log import logger
+from app.modules.telegram.rich import is_telegram_rich_enabled
 from app.schemas import ExistMediaInfo, FileURI, MediaServerQueryError, NotExistMediaInfo, DownloaderTorrent, Notification, ResourceSelectionEventData, \
     ResourceDownloadEventData
 from app.schemas.types import MediaType, TorrentStatus, EventType, MessageChannel, NotificationType, ContentType, \
@@ -2648,38 +2650,75 @@ class DownloadChain(ChainBase):
             self._download_page_size,
         )
         request.page = page
-        sections = [notice] if notice else []
-        awaiting_torrent = self._get_awaiting_torrent(request, torrents)
-        if awaiting_torrent:
+        is_telegram_rich = (
+            channel == MessageChannel.Telegram
+            and supports_interaction_buttons(channel)
+            and is_telegram_rich_enabled(source=source)
+        )
+        parse_mode: Optional[str] = "HTML" if is_telegram_rich else None
+
+        if is_telegram_rich:
+            sections: List[str] = []
+            if notice:
+                sections.append(f"<p><b>{html_utils.escape(notice)}</b></p>")
+            awaiting_torrent = self._get_awaiting_torrent(request, torrents)
+            if awaiting_torrent:
+                sections.append(
+                    "<p>⚠️ <b>确认删除任务</b>："
+                    f"<b>{html_utils.escape(self._download_torrent_name(awaiting_torrent))}</b><br>"
+                    f"<code>{html_utils.escape(str(awaiting_torrent.title or awaiting_torrent.name or '-'))}</code><br>"
+                    "此操作会删除下载任务及文件，请确认。</p>"
+                )
+            if sections:
+                sections.append("<hr/>")
+            if page_torrents:
+                sections.append(
+                    self._format_download_list_html(
+                        page_torrents,
+                        start_index=page * self._download_page_size + 1,
+                    )
+                )
+            else:
+                sections.append("<p>当前下载队列没有未完成任务。</p>")
             sections.append(
-                f"⚠️ 确认删除任务：{self._download_torrent_name(awaiting_torrent)}\n"
-                "此操作会删除下载任务及文件，请确认。"
+                f"<footer>第 {page + 1}/{total_pages} 页，共 {len(torrents)} 个任务</footer>"
             )
-        if page_torrents:
-            sections.append(self._format_download_list(
-                page_torrents,
-                channel=channel,
-                start_index=page * self._download_page_size + 1,
-            ))
+            rendered_text = "\n".join(sections)
         else:
-            sections.append("当前下载队列没有未完成任务。")
-        sections.append(f"第 {page + 1}/{total_pages} 页，共 {len(torrents)} 个任务")
-        if not supports_interaction_buttons(channel):
-            sections.append(self._download_usage_hint())
+            sections = [notice] if notice else []
+            awaiting_torrent = self._get_awaiting_torrent(request, torrents)
+            if awaiting_torrent:
+                sections.append(
+                    f"⚠️ 确认删除任务：{self._download_torrent_name(awaiting_torrent)}\n"
+                    "此操作会删除下载任务及文件，请确认。"
+                )
+            if page_torrents:
+                sections.append(self._format_download_list(
+                    page_torrents,
+                    channel=channel,
+                    start_index=page * self._download_page_size + 1,
+                ))
+            else:
+                sections.append("当前下载队列没有未完成任务。")
+            sections.append(f"第 {page + 1}/{total_pages} 页，共 {len(torrents)} 个任务")
+            if not supports_interaction_buttons(channel):
+                sections.append(self._download_usage_hint())
+            rendered_text = "\n\n".join(sections)
 
         buttons = None
         if supports_interaction_buttons(channel):
             if awaiting_torrent:
                 buttons = [[
                     {
-                        "text": "⚠️ 确认删除任务",
+                        "text": "确认删除任务",
                         "callback_data": (
                             f"downloading:{request.request_id}:cfmdel:"
                             f"{awaiting_torrent.hash[:10]}"
                         ),
+                        "style": "danger",
                     },
                     {
-                        "text": "↩️ 取消",
+                        "text": "取消",
                         "callback_data": f"downloading:{request.request_id}:cancel",
                     },
                 ]]
@@ -2698,10 +2737,64 @@ class DownloadChain(ChainBase):
             userid=userid,
             username=username,
             title="下载管理",
-            text="\n\n".join(sections),
+            text=rendered_text,
             buttons=buttons,
             original_message_id=original_message_id,
             original_chat_id=original_chat_id,
+            parse_mode=parse_mode,
+        )
+
+    @staticmethod
+    def _format_progress_bar(progress: float, width: int = 8) -> str:
+        """构造紧凑 Unicode 进度条（如 ██████░░）。"""
+        ratio = max(0.0, min(100.0, float(progress or 0))) / 100.0
+        filled = int(round(ratio * width))
+        return "█" * filled + "░" * (width - filled)
+
+    def _format_download_list_html(
+            self,
+            torrents: List[DownloaderTorrent],
+            start_index: int,
+    ) -> str:
+        """以 Telegram Rich HTML 原生表格呈现下载队列，清晰展示进度、速率与剩余时间。"""
+        rows = [
+            '<tr><th align="center">#</th><th align="left">任务</th>'
+            '<th align="right">进度/状态</th></tr>'
+        ]
+        detail_blocks: List[str] = []
+        for index, torrent in enumerate(torrents, start=start_index):
+            name = html_utils.escape(self._download_torrent_name(torrent))
+            state_text = (
+                "⏸️ 已暂停"
+                if torrent.state == DownloadTaskState.PAUSED.value
+                else "⬇️ 下载中"
+            )
+            progress = float(torrent.progress or 0)
+            bar = self._format_progress_bar(progress)
+            size_str = html_utils.escape(StringUtils.str_filesize(torrent.size or 0))
+            dl_str = html_utils.escape(StringUtils.str_filesize(torrent.dlspeed or 0))
+            ul_str = html_utils.escape(StringUtils.str_filesize(torrent.upspeed or 0))
+            left_str = html_utils.escape(str(torrent.left_time or "未知"))
+            rows.append(
+                f'<tr><td align="center"><code>{index}</code></td>'
+                f'<td align="left"><b>{name}</b></td>'
+                f'<td align="right"><code>{bar} {progress:.1f}%</code> · {state_text}</td></tr>'
+            )
+            seed_line = (
+                f"<b>种子</b>：<code>{html_utils.escape(str(torrent.title or torrent.name or '-'))}</code><br>"
+                if torrent.media and torrent.media.get("title")
+                else ""
+            )
+            detail_blocks.append(
+                f"<p><code>#{index}</code> {seed_line}"
+                f"下载器：<code>{html_utils.escape(str(torrent.downloader or '-'))}</code>"
+                f" · 站点：<b>{html_utils.escape(str(torrent.site_name or '-'))}</b>"
+                f" · 大小：<b>{size_str}</b><br>"
+                f"下载：<code>{dl_str}/s</code> · 上传：<code>{ul_str}/s</code> · 剩余：<code>{left_str}</code></p>"
+            )
+        return (
+            f'<table bordered striped compact>{"".join(rows)}</table>\n'
+            + "\n".join(detail_blocks)
         )
 
     def _build_download_buttons(
@@ -2720,14 +2813,16 @@ class DownloadChain(ChainBase):
                 continue
             short_hash = torrent.hash[:10]
             paused = torrent.state == DownloadTaskState.PAUSED.value
+            toggle_btn: dict = {
+                "text": f"{'继续' if paused else '暂停'} {index}",
+                "callback_data": f"downloading:{request.request_id}:toggle:{short_hash}",
+            }
             buttons.append([
+                toggle_btn,
                 {
-                    "text": f"{'▶️ 继续' if paused else '⏸️ 暂停'} {index}",
-                    "callback_data": f"downloading:{request.request_id}:toggle:{short_hash}",
-                },
-                {
-                    "text": f"🗑️ 删除 {index}",
+                    "text": f"删除 {index}",
                     "callback_data": f"downloading:{request.request_id}:askdel:{short_hash}",
+                    "style": "danger",
                 },
             ])
         buttons.extend(build_navigation_buttons(
@@ -2735,10 +2830,11 @@ class DownloadChain(ChainBase):
             request,
             page,
             total_pages,
+            refresh_action="refresh",
         ))
         buttons.append([
             {
-                "text": "🔄 刷新",
+                "text": "刷新",
                 "callback_data": f"downloading:{request.request_id}:refresh",
             },
             {

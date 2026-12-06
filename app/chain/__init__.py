@@ -1822,6 +1822,28 @@ class ChainBase(metaclass=ABCMeta):
         """
         return self.run_module("media_files", mediainfo=mediainfo)
 
+    @staticmethod
+    def _has_dispatchable_content(message: Optional[Notification]) -> bool:
+        """校验消息至少包含标题、正文、Rich 内容或附件之一，避免渲染异常后落空历史并推送空白通知。"""
+        if not message:
+            return False
+        for attr in (
+            "title",
+            "text",
+            "telegram_rich_html",
+            "telegram_rich_markdown",
+            "file_path",
+            "voice_path",
+            "image",
+        ):
+            val = getattr(message, attr, None)
+            if isinstance(val, str):
+                if val.strip():
+                    return True
+            elif val:
+                return True
+        return False
+
     def post_message(
             self,
             message: Optional[Notification] = None,
@@ -1853,11 +1875,13 @@ class ChainBase(metaclass=ABCMeta):
             **kwargs,
         )
         # 检查消息是否有效
-        if not message:
-            logger.warning("消息为空，跳过发送")
+        if not self._has_dispatchable_content(message):
+            logger.warning("消息内容为空，跳过入库与发送")
             return
         if not message.poster and mediainfo:
             message.poster = mediainfo.get_poster_image() or None
+        if not message.torrent_link and torrentinfo and getattr(torrentinfo, "page_url", None):
+            message.torrent_link = torrentinfo.page_url
         if message.save_history:
             self.messageoper.add(**message.model_dump())
         dispatch_message = self._normalize_notification_for_dispatch(message)
@@ -2000,11 +2024,13 @@ class ChainBase(metaclass=ABCMeta):
             **kwargs,
         )
         # 检查消息是否有效
-        if not message:
-            logger.warning("消息为空，跳过发送")
+        if not self._has_dispatchable_content(message):
+            logger.warning("消息内容为空，跳过入库与发送")
             return
         if not message.poster and mediainfo:
             message.poster = mediainfo.get_poster_image() or None
+        if not message.torrent_link and torrentinfo and getattr(torrentinfo, "page_url", None):
+            message.torrent_link = torrentinfo.page_url
         if message.save_history:
             await self.messageoper.async_add(**message.model_dump())
         dispatch_message = self._normalize_notification_for_dispatch(message)

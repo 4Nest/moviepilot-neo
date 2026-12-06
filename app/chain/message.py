@@ -1985,8 +1985,9 @@ class MediaInteractionChain(ChainBase):
         buttons: List[List[Dict[str, str]]] = [
             [
                 {
-                    "text": "🤖 自动选择下载",
+                    "text": "自动选择下载",
                     "callback_data": f"media:{request.request_id}:download:0",
+                    "style": "primary",
                 }
             ]
         ]
@@ -2102,15 +2103,16 @@ class MediaInteractionChain(ChainBase):
         if request.page > 0:
             nav_row.append(
                 {
-                    "text": "⬅️ 上一页",
+                    "text": "上一页",
                     "callback_data": f"media:{request.request_id}:page-prev",
                 }
             )
         if request.page < total_pages - 1:
             nav_row.append(
                 {
-                    "text": "下一页 ➡️",
+                    "text": "下一页",
                     "callback_data": f"media:{request.request_id}:page-next",
+                    "style": "primary",
                 }
             )
         if nav_row:
