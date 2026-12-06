@@ -349,3 +349,73 @@ def test_message_chain_dispatches_download_callbacks_and_text(monkeypatch):
         text="f",
     ) is False
     text_handler.assert_called_once()
+
+
+def test_telegram_rich_list_renders_compact_table_and_collapsible_seeds(monkeypatch):
+    """Telegram Rich 模式下应单表聚合任务与速率、隐藏 0B/未知噪音并折叠冗长种子原名。"""
+    from app.helper.notification_template_editor import validate_telegram_rich_html
+
+    monkeypatch.setattr(download_module, "is_telegram_rich_enabled", lambda source=None: True)
+    active = DownloaderTorrent(
+        downloader="Main",
+        hash="a" * 40,
+        title="Eugenia.S01.2026.1080p.friDay.WEB-DL.H264.AAC-ADWeb",
+        site_name="观众",
+        size=int(3.62 * 1024**3),
+        progress=0.1,
+        state="downloading",
+        dlspeed="237.88K",
+        upspeed="0.0B",
+        left_time="4时25分42秒",
+        media={"title": "尤金尼亚之谜", "season": "S01", "episode": "E05"},
+    )
+    waiting = DownloaderTorrent(
+        downloader="Main",
+        hash="b" * 40,
+        title="女神配对计划.A.Date.With.Goddess.S02.2026.1080p.MyTVSuper.WEB-DL.H265.AAC-ADWeb",
+        site_name="观众",
+        size=int(1.3 * 1024**3),
+        progress=0.0,
+        state="downloading",
+        dlspeed="0.0B",
+        upspeed="0.0B",
+        left_time="未知",
+        media={"title": "女神配对计划", "season": "S02", "episode": "E14"},
+    )
+    paused = DownloaderTorrent(
+        downloader="Main",
+        hash="c" * 40,
+        title="Paused.Raw.Seed.2026.1080p",
+        site_name="示例站",
+        size=int(2.0 * 1024**3),
+        progress=50.0,
+        state="paused",
+        dlspeed="0.0B",
+        upspeed="256K",
+        left_time="未知",
+        media={},
+    )
+    chain = _build_chain(active=[active, waiting], paused=[paused])
+    notification = _start(chain)
+
+    assert notification.parse_mode == "HTML"
+    errors, warnings = validate_telegram_rich_html(notification.text)
+    assert errors == []
+    assert warnings == []
+    # 单张紧凑表格承载所有核心信息，不再堆叠重复段落、ASCII 进度条或 0.0B/s/未知噪音
+    assert "<table bordered striped compact>" in notification.text
+    assert "<p>" not in notification.text
+    assert "░" not in notification.text
+    assert "⬇️" not in notification.text
+    assert "0.0B/s" not in notification.text
+    assert "未知" not in notification.text
+    assert "<i>" not in notification.text
+    assert "<b>尤金尼亚之谜 S01 E05</b><br>Main · 观众 · 3.62G" in notification.text
+    assert "<b>0.1%</b> · 下载中<br>↓ 237.88K/s · 4时25分42秒" in notification.text
+    assert "<b>0.0%</b> · 下载中<br>等待连接" in notification.text
+    assert "<b>50.0%</b> · 已暂停<br>↑ 256K/s" in notification.text
+    # 仅已识别出剧名（展示名与种子原名不同）的两条任务收入折叠详情，避免主面板刷屏
+    assert "<details><summary>📋 查看种子原名（2）</summary>" in notification.text
+    assert "Eugenia.S01.2026.1080p.friDay.WEB-DL.H264.AAC-ADWeb" in notification.text
+    assert "Paused.Raw.Seed.2026.1080p" not in notification.text.split("<details>", 1)[1]
+    assert "<footer>第 1/1 页，共 3 个任务</footer>" in notification.text

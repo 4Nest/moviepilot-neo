@@ -2745,57 +2745,88 @@ class DownloadChain(ChainBase):
         )
 
     @staticmethod
-    def _format_progress_bar(progress: float, width: int = 8) -> str:
-        """构造紧凑 Unicode 进度条（如 ██████░░）。"""
-        ratio = max(0.0, min(100.0, float(progress or 0))) / 100.0
-        filled = int(round(ratio * width))
-        return "█" * filled + "░" * (width - filled)
+    def _is_zero_transfer_speed(formatted_speed: str) -> bool:
+        """判断格式化后的速率字符串是否为零速率（如 0B / 0.0B / 0）。"""
+        return bool(re.fullmatch(r"0(?:\.0+)?\s*[bB]?", formatted_speed.strip()))
 
     def _format_download_list_html(
             self,
             torrents: List[DownloaderTorrent],
             start_index: int,
     ) -> str:
-        """以 Telegram Rich HTML 原生表格呈现下载队列，清晰展示进度、速率与剩余时间。"""
+        """
+        以 Telegram Rich HTML 单张紧凑表格聚合展示下载队列：
+        - 左列展示片名与柔和次要元信息（下载器 · 站点 · 大小）；
+        - 右列展示进度/状态与非零速率/有效剩余时间（过滤 0.0B/s 与「未知」噪音）；
+        - 冗长的原始种子文件名收进默认折叠的 `<details>`，保持主视图清爽不割裂。
+        """
         rows = [
             '<tr><th align="center">#</th><th align="left">任务</th>'
-            '<th align="right">进度/状态</th></tr>'
+            '<th align="right">进度 / 速率</th></tr>'
         ]
-        detail_blocks: List[str] = []
+        seed_items: List[str] = []
         for index, torrent in enumerate(torrents, start=start_index):
-            name = html_utils.escape(self._download_torrent_name(torrent))
-            state_text = (
-                "⏸️ 已暂停"
-                if torrent.state == DownloadTaskState.PAUSED.value
-                else "⬇️ 下载中"
-            )
+            display_name = self._download_torrent_name(torrent)
+            name_html = html_utils.escape(display_name)
+            paused = torrent.state == DownloadTaskState.PAUSED.value
+            state_text = "已暂停" if paused else "下载中"
             progress = float(torrent.progress or 0)
-            bar = self._format_progress_bar(progress)
-            size_str = html_utils.escape(StringUtils.str_filesize(torrent.size or 0))
-            dl_str = html_utils.escape(StringUtils.str_filesize(torrent.dlspeed or 0))
-            ul_str = html_utils.escape(StringUtils.str_filesize(torrent.upspeed or 0))
-            left_str = html_utils.escape(str(torrent.left_time or "未知"))
+
+            downloader = str(torrent.downloader or "").strip()
+            site_name = str(torrent.site_name or "").strip()
+            size_str = StringUtils.str_filesize(torrent.size or 0)
+            meta_parts = [
+                html_utils.escape(part)
+                for part in (downloader, site_name, size_str)
+                if part and part != "-"
+            ]
+            task_cell = (
+                f"<b>{name_html}</b><br>{' · '.join(meta_parts)}"
+                if meta_parts
+                else f"<b>{name_html}</b>"
+            )
+
+            dl_str = StringUtils.str_filesize(torrent.dlspeed or 0)
+            ul_str = StringUtils.str_filesize(torrent.upspeed or 0)
+            raw_left = str(torrent.left_time or "").strip()
+            valid_left = raw_left if raw_left and raw_left not in {"未知", "-", "∞"} else ""
+
+            speed_parts: List[str] = []
+            if not self._is_zero_transfer_speed(dl_str):
+                speed_parts.append(f"↓ {html_utils.escape(dl_str)}/s")
+            if not self._is_zero_transfer_speed(ul_str):
+                speed_parts.append(f"↑ {html_utils.escape(ul_str)}/s")
+            if not paused and valid_left:
+                speed_parts.append(html_utils.escape(valid_left))
+
+            status_head = f"<b>{progress:.1f}%</b> · {state_text}"
+            if speed_parts:
+                status_cell = f"{status_head}<br>{' · '.join(speed_parts)}"
+            elif paused:
+                status_cell = status_head
+            else:
+                status_cell = f"{status_head}<br>等待连接"
+
             rows.append(
-                f'<tr><td align="center"><code>{index}</code></td>'
-                f'<td align="left"><b>{name}</b></td>'
-                f'<td align="right"><code>{bar} {progress:.1f}%</code> · {state_text}</td></tr>'
+                f'<tr><td align="center"><b>{index}</b></td>'
+                f'<td align="left">{task_cell}</td>'
+                f'<td align="right">{status_cell}</td></tr>'
             )
-            seed_line = (
-                f"<b>种子</b>：<code>{html_utils.escape(str(torrent.title or torrent.name or '-'))}</code><br>"
-                if torrent.media and torrent.media.get("title")
-                else ""
-            )
-            detail_blocks.append(
-                f"<p><code>#{index}</code> {seed_line}"
-                f"下载器：<code>{html_utils.escape(str(torrent.downloader or '-'))}</code>"
-                f" · 站点：<b>{html_utils.escape(str(torrent.site_name or '-'))}</b>"
-                f" · 大小：<b>{size_str}</b><br>"
-                f"下载：<code>{dl_str}/s</code> · 上传：<code>{ul_str}/s</code> · 剩余：<code>{left_str}</code></p>"
-            )
-        return (
-            f'<table bordered striped compact>{"".join(rows)}</table>\n'
-            + "\n".join(detail_blocks)
+
+            raw_seed = str(torrent.title or torrent.name or "").strip()
+            if raw_seed and raw_seed != display_name:
+                seed_items.append(
+                    f"<li><b>#{index}</b> <code>{html_utils.escape(raw_seed)}</code></li>"
+                )
+
+        table_html = f'<table bordered striped compact>{"".join(rows)}</table>'
+        if not seed_items:
+            return table_html
+        details_html = (
+            f"<details><summary>📋 查看种子原名（{len(seed_items)}）</summary>"
+            f"<ul>{''.join(seed_items)}</ul></details>"
         )
+        return f"{table_html}\n{details_html}"
 
     def _build_download_buttons(
             self,
