@@ -80,7 +80,8 @@ jobs:
             --version "$app_version" \
             --repository "$GITHUB_REPOSITORY" \
             --notes-file "$RUNNER_TEMP/telegram-release-notes.md" \
-            --output "$RUNNER_TEMP/telegram-release.json"
+            --output "$RUNNER_TEMP/telegram-release.json" \
+            --rich-output "$RUNNER_TEMP/telegram-release-rich.json"
 
       - name: Send published release announcement
         if: inputs.send_announcement
@@ -88,11 +89,25 @@ jobs:
         env:
           TELEGRAM_RELEASE_BOT_TOKEN: ${{ secrets.TELEGRAM_RELEASE_BOT_TOKEN }}
         run: |
-          # POST 超时可能已经送达，不自动重试，避免频道重复公告。
+          # 优先通过 sendRichMessage 发送富文本公告；仅在明确业务拒绝（ok=false）时降级，超时绝不重试避免双发。
+          curl --silent --show-error --connect-timeout 10 --max-time 30 \
+            --request POST --header 'Content-Type: application/json' \
+            --data-binary "@$RUNNER_TEMP/telegram-release-rich.json" \
+            --output "$RUNNER_TEMP/telegram-rich-response.json" \
+            "https://api.telegram.org/bot${TELEGRAM_RELEASE_BOT_TOKEN}/sendRichMessage"
+          if rich_summary=$(python -m scripts.telegram_release check --mode rich \
+            --response-file "$RUNNER_TEMP/telegram-rich-response.json"); then
+            printf '%s\n' "$rich_summary" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if ! python -m scripts.telegram_release should-fallback \
+            --response-file "$RUNNER_TEMP/telegram-rich-response.json"; then
+            exit 1
+          fi
           curl --silent --show-error --connect-timeout 10 --max-time 30 \
             --request POST --header 'Content-Type: application/json' \
             --data-binary "@$RUNNER_TEMP/telegram-release.json" \
             --output "$RUNNER_TEMP/telegram-response.json" \
             "https://api.telegram.org/bot${TELEGRAM_RELEASE_BOT_TOKEN}/sendMessage"
-          python -m scripts.telegram_release check \
+          python -m scripts.telegram_release check --mode legacy \
             --response-file "$RUNNER_TEMP/telegram-response.json" | tee -a "$GITHUB_STEP_SUMMARY"

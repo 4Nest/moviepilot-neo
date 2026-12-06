@@ -230,7 +230,8 @@ _MOVIE_SAMPLE_SPEC = {
     ],
     "site_name": "示例站点",
     "page_url": "https://example.com/sample/movie",
-    "torrent_title": "Sample.Movie.2024.2160p.UHD.BluRay.REMUX.HEVC.HDR.DTS-HD.MA.5.1",
+    "torrent_title": "Sample.Movie.2024.2160p.UHD.BluRay.REMUX.HEVC.HDR.DTS-HD.MA.5.1-SampleGroup",
+    "release_group": "SampleGroup",
     "description": "示例电影 / Sample Movie【4K原盘REMUX / 双语字幕示例】",
     "size_bytes": int(42.50 * (1024 ** 3)),
     "seeders": 128,
@@ -257,7 +258,8 @@ _TV_SAMPLE_SPEC = {
     ],
     "site_name": "示例站点",
     "page_url": "https://example.com/sample/tv",
-    "torrent_title": "Sample.Series.S01.2024.1080p.BluRay.10bit.HEVC.FLAC.2.0",
+    "torrent_title": "Sample.Series.S01.2024.1080p.BluRay.10bit.HEVC.FLAC.2.0-SampleGroup",
+    "release_group": "SampleGroup",
     "description": "示例剧集 / Sample Series【全12集 / 1080p双语字幕示例】",
     "size_bytes": int(36.80 * (1024 ** 3)),
     "seeders": 96,
@@ -2588,6 +2590,8 @@ def build_template_test_sample(
         mediainfo.number_of_episodes = spec["file_count"]
 
     meta = MetaInfo(title=spec["torrent_title"], subtitle=spec["description"])
+    if not meta.resource_team and spec.get("release_group"):
+        meta.resource_team = spec["release_group"]
     if media_kind == "tv":
         meta.type = MediaType.TV
         meta.begin_season = 1

@@ -2230,6 +2230,7 @@ def test_template_test_sample_sanitization_and_tmdb_cache_random_image():
             assert kwargs["username"] == "示例用户"
             assert kwargs["torrentinfo"].site_name == "示例站点"
             assert kwargs["torrentinfo"].page_url.startswith("https://example.com/sample/")
+            assert kwargs["meta"].resource_team == "SampleGroup"
             assert "观众" not in kwargs["torrentinfo"].description
             assert "官字组" not in kwargs["torrentinfo"].labels
 
