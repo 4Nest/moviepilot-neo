@@ -47,7 +47,7 @@ def test_docker_rust_wheel_download_has_direct_url_fallback() -> None:
     """Dockerfile 拉取 Rust wheel 须按架构匹配 x86_64/aarch64，并在匿名 GitHub API 失败时具备确定命名的直链兜底。"""
     dockerfile = DOCKERFILE.read_text(encoding="utf-8")
 
-    assert 'RUST_VERSION="0.2.9+neo.7"' in dockerfile
+    assert 'RUST_VERSION="0.2.9+neo.8"' in dockerfile
     assert 'WHEEL_ARCH="aarch64"' in dockerfile
     assert 'WHEEL_ARCH="x86_64"' in dockerfile
     assert "api.github.com/repos/4Nest/MoviePilot-Rust/releases/tags/${RUST_TAG}" in dockerfile

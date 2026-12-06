@@ -96,7 +96,7 @@ RUN python3 -m venv ${VENV_PATH} \
        else \
          WHEEL_ARCH="x86_64"; \
        fi \
-    && RUST_VERSION="0.2.9+neo.7" \
+    && RUST_VERSION="0.2.9+neo.8" \
     && RUST_TAG="v${RUST_VERSION}" \
     && RUST_VERSION_ENCODED=$(printf '%s' "${RUST_VERSION}" | sed 's/+/%2B/g') \
     && RUST_FALLBACK_NAME="moviepilot_rust-${RUST_VERSION}-cp311-abi3-manylinux2014_${WHEEL_ARCH}.manylinux_2_17_${WHEEL_ARCH}.whl" \
