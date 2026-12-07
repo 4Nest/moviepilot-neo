@@ -311,7 +311,7 @@ async def test_tools_call_handler_error_returns_is_error(mcp_app, auth_headers, 
 async def test_unknown_method_returns_method_not_found(mcp_app, auth_headers):
     async with make_client(mcp_app) as client:
         response = await client.post(
-            "/mcp", headers=auth_headers, json=make_rpc("resources/list")
+            "/mcp", headers=auth_headers, json=make_rpc("unknown/method")
         )
     assert response.status_code == 200
     error = response.json()["error"]
@@ -367,3 +367,395 @@ async def test_rest_call_unknown_tool_fails_gracefully(mcp_app, auth_headers):
         )
     assert response.status_code == 200
     assert response.json()["success"] is False
+
+
+async def test_auth_supports_bearer_and_query_param_and_rejects_empty_token(mcp_app, monkeypatch):
+    async with make_client(mcp_app) as client:
+        r_bearer = await client.post(
+            "/mcp",
+            headers={"Authorization": f"Bearer {TEST_API_KEY}"},
+            json=make_rpc("ping"),
+        )
+        assert r_bearer.status_code == 200
+        assert r_bearer.json()["result"] == {}
+
+        r_query = await client.post(f"/mcp?apikey={TEST_API_KEY}", json=make_rpc("ping"))
+        assert r_query.status_code == 200
+
+        r_bad = await client.post(
+            "/mcp",
+            headers={"Authorization": "Bearer wrong-key"},
+            json=make_rpc("ping"),
+        )
+        assert r_bad.status_code == 401
+
+        r_get = await client.get("/mcp", headers={"Authorization": f"Bearer {TEST_API_KEY}"})
+        assert r_get.status_code == 405
+        assert "POST" in r_get.headers.get("allow", "")
+
+        monkeypatch.setattr(settings, "API_TOKEN", "")
+        r_empty = await client.post("/mcp", headers={"X-API-KEY": ""}, json=make_rpc("ping"))
+        assert r_empty.status_code == 401
+
+
+async def test_generic_notifications_return_204_and_id_rejected(mcp_app, auth_headers):
+    async with make_client(mcp_app) as client:
+        r_ok = await client.post(
+            "/mcp",
+            headers=auth_headers,
+            json={"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}},
+        )
+        assert r_ok.status_code == 204
+
+        r_bad = await client.post(
+            "/mcp",
+            headers=auth_headers,
+            json={"jsonrpc": "2.0", "id": 9, "method": "notifications/cancelled"},
+        )
+        assert r_bad.status_code == 400
+        assert r_bad.json()["error"]["code"] == -32600
+
+
+async def test_tools_annotations_and_underscore_alias(mcp_app, auth_headers, monkeypatch):
+    monkeypatch.setattr(SubscribeOper, "list", lambda self, state=None: [_FakeSubscribe(sid=3)])
+    async with make_client(mcp_app) as client:
+        resp = await client.post("/mcp", headers=auth_headers, json=make_rpc("tools/list"))
+        tools = {t["name"]: t for t in resp.json()["result"]["tools"]}
+        assert len(tools) >= 22
+        assert tools["media.recognize"]["annotations"]["readOnlyHint"] is True
+        assert tools["subscribe.delete"]["annotations"]["destructiveHint"] is True
+        assert tools["download.control"]["annotations"]["destructiveHint"] is True
+
+        # 下划线别名在 JSON-RPC 和 REST 均透明兼容
+        alias_rpc = await client.post(
+            "/mcp",
+            headers=auth_headers,
+            json=make_rpc("tools/call", {"name": "subscribe_list", "arguments": {"compact": True}}),
+        )
+        assert alias_rpc.status_code == 200
+        assert json.loads(alias_rpc.json()["result"]["content"][0]["text"])[0]["id"] == 3
+
+        alias_rest = await client.get("/mcp/tools/media_recognize", headers=auth_headers)
+        assert alias_rest.status_code == 200
+        assert alias_rest.json()["name"] == "media.recognize"
+
+
+async def test_media_recognize_exists_and_torrent_search(mcp_app, auth_headers, monkeypatch):
+    from app.chain.media import MediaChain
+    from app.chain.search import SearchChain
+    from app.core.context import Context, TorrentInfo
+    from app.core.metainfo import MetaInfo
+    from app.schemas.mediaserver import ExistMediaInfo
+
+    sample_media = MediaInfo(title="现在就出发", year="2023", type=MediaType.TV, tmdb_id=231620)
+    monkeypatch.setattr(MediaChain, "recognize_by_meta", lambda self, meta, source=None: sample_media)
+    monkeypatch.setattr(MediaChain, "recognize_media", lambda self, **kw: sample_media)
+    monkeypatch.setattr(
+        MediaChain,
+        "media_exists",
+        lambda self, mediainfo, server=None: ExistMediaInfo(
+            type=MediaType.TV, seasons={4: [1, 2, 3]}, server="Emby", server_type="emby", itemid="item-1"
+        ),
+    )
+    sample_meta = MetaInfo("Natural High S04E14 Plus 2026 1080p TX WEB-DL H265 AAC-ADWeb")
+    sample_torrent = TorrentInfo(
+        site=1,
+        site_name="观众",
+        title=sample_meta.org_string,
+        description="现在就出发 第四季 加更",
+        size=1024 * 1024 * 300,
+        seeders=50,
+        downloadvolumefactor=0.5,
+        uploadvolumefactor=1.0,
+        enclosure="https://example.com/1.torrent",
+        page_url="https://example.com/details/1",
+    )
+    monkeypatch.setattr(
+        SearchChain,
+        "search_by_id",
+        lambda self, **kw: [Context(meta_info=sample_meta, media_info=sample_media, torrent_info=sample_torrent)],
+    )
+
+    async with make_client(mcp_app) as client:
+        r_rec = await client.post(
+            "/mcp",
+            headers=auth_headers,
+            json=make_rpc("tools/call", {
+                "name": "media.recognize",
+                "arguments": {"title": sample_meta.org_string},
+            }),
+        )
+        assert r_rec.status_code == 200
+        rec_body = r_rec.json()["result"]["structuredContent"]
+        assert rec_body["recognized"] is True
+        assert rec_body["meta"]["content_variant"] == "Plus"
+        assert rec_body["media"]["tmdb_id"] == 231620
+
+        r_ex = await client.post(
+            "/mcp",
+            headers=auth_headers,
+            json=make_rpc("tools/call", {
+                "name": "media.exists",
+                "arguments": {"tmdbid": 231620, "type": "电视剧", "season": 4},
+            }),
+        )
+        assert r_ex.status_code == 200
+        ex_body = r_ex.json()["result"]["structuredContent"]
+        assert ex_body["exists"] is True
+        assert ex_body["seasons"] == {"4": [1, 2, 3]}
+
+        r_ts = await client.post(
+            "/mcp",
+            headers=auth_headers,
+            json=make_rpc("tools/call", {
+                "name": "torrent.search",
+                "arguments": {"tmdbid": 231620, "type": "电视剧", "season": 4, "limit": 10},
+            }),
+        )
+        assert r_ts.status_code == 200
+        ts_body = r_ts.json()["result"]["structuredContent"]
+        assert ts_body["returned"] == 1
+        assert ts_body["items"][0]["content_variant"] == "Plus"
+        assert ts_body["items"][0]["site_name"] == "观众"
+
+
+async def test_subscribe_add_update_and_search_with_variants(mcp_app, auth_headers, monkeypatch):
+    captured_add = {}
+    captured_update = {}
+    events = []
+
+    async def fake_async_add(self, **kwargs):
+        captured_add.update(kwargs)
+        return 88, "添加成功"
+
+    class _FullFakeSub:
+        __table__ = SimpleNamespace(
+            columns=[
+                _FakeColumn(c)
+                for c in ("id", "name", "year", "type", "season", "tmdbid", "state", "include_variants", "include_variant_types")
+            ]
+        )
+
+        def __init__(self, sid=88, state="R", include_variants=1, include_variant_types=None):
+            self.id = sid
+            self.name = "现在就出发"
+            self.year = "2023"
+            self.type = "电视剧"
+            self.season = 4
+            self.tmdbid = 231620
+            self.state = state
+            self.include_variants = include_variants
+            self.include_variant_types = include_variant_types or ["Plus"]
+
+    monkeypatch.setattr(SubscribeChain, "async_add", fake_async_add)
+    monkeypatch.setattr(SubscribeOper, "get", lambda self, sid: _FullFakeSub(sid=sid))
+    monkeypatch.setattr(SubscribeOper, "update", lambda self, sid, data: captured_update.update({"sid": sid, "data": data}))
+    monkeypatch.setattr(eventmanager, "async_send_event", lambda etype, data: _async_append(events, (etype, data)))
+    monkeypatch.setattr(mcp_endpoint, "_spawn_background_task", lambda coro, label: coro.close())
+
+    async with make_client(mcp_app) as client:
+        r_add = await client.post(
+            "/mcp",
+            headers=auth_headers,
+            json=make_rpc("tools/call", {
+                "name": "subscribe.add",
+                "arguments": {
+                    "title": "现在就出发",
+                    "type": "电视剧",
+                    "season": 4,
+                    "tmdbid": 231620,
+                    "include_variants": True,
+                    "include_variant_types": ["Plus", "plus", "Special"],
+                },
+            }),
+        )
+        assert r_add.status_code == 200
+        assert captured_add["include_variants"] == 1
+        assert captured_add["include_variant_types"] == ["Plus", "Special"]
+
+        r_upd = await client.post(
+            "/mcp",
+            headers=auth_headers,
+            json=make_rpc("tools/call", {
+                "name": "subscribe.update",
+                "arguments": {"id": 88, "state": "P", "include_variant_types": ["Plus", "Pilot"]},
+            }),
+        )
+        assert r_upd.status_code == 200
+        assert captured_update["sid"] == 88
+        assert captured_update["data"]["state"] == "P"
+        assert captured_update["data"]["include_variant_types"] == ["Plus", "Pilot"]
+        assert len(events) == 1
+
+        # 非白名单字段被安全拒绝
+        r_bad_field = await client.post(
+            "/mcp",
+            headers=auth_headers,
+            json=make_rpc("tools/call", {
+                "name": "subscribe.update",
+                "arguments": {"id": 88, "username": "hacker"},
+            }),
+        )
+        assert r_bad_field.status_code == 400
+        assert r_bad_field.json()["error"]["code"] == -32602
+
+        r_search = await client.post(
+            "/mcp",
+            headers=auth_headers,
+            json=make_rpc("tools/call", {
+                "name": "subscribe.search",
+                "arguments": {"id": 88, "force_search": True},
+            }),
+        )
+        assert r_search.status_code == 200
+        assert r_search.json()["result"]["structuredContent"]["triggered"] is True
+
+
+async def _async_append(lst, item):
+    lst.append(item)
+
+
+async def test_transfer_site_workflow_logs_resources_and_prompts(mcp_app, auth_headers, monkeypatch):
+    from app import schemas
+    from app.api.endpoints import transfer as transfer_ep
+    from app.chain.transfer import TransferChain
+    from app.chain.workflow import WorkflowChain
+    from app.db.downloadhistory_oper import DownloadHistoryOper
+    from app.db.site_oper import SiteOper
+    from app.db.transferhistory_oper import TransferHistoryOper
+    from app.db.workflow_oper import WorkflowOper
+    from app.helper.log import LogHelper
+
+    monkeypatch.setattr(
+        transfer_ep,
+        "preview_name",
+        lambda **kw: schemas.Response(
+            success=True,
+            data={"rename_path": "现在就出发 (2023) {tmdb-231620}/Season 04/现在就出发 - S04E14 - 1080p [Plus].mkv", "content_variant": "Plus"},
+        ),
+    )
+
+    async def fake_th_page(self, page=1, count=30, status=None):
+        return [{"id": 1, "title": "现在就出发", "status": False, "errmsg": "文件已存在"}]
+
+    monkeypatch.setattr(TransferHistoryOper, "async_list_by_page", fake_th_page)
+    monkeypatch.setattr(DownloadHistoryOper, "list_by_page", lambda self, page=1, count=30: [{"id": 2, "title": "现在就出发"}])
+    monkeypatch.setattr(
+        SiteOper,
+        "list",
+        lambda self: [{
+            "id": 1,
+            "name": "观众",
+            "domain": "audiences.me",
+            "is_active": True,
+            "pri": 1,
+            "cookie": "SUPER_SECRET_COOKIE=xyz",
+            "apikey": "SECRET_KEY",
+            "token": "SECRET_TOK",
+        }],
+    )
+    monkeypatch.setattr(SiteOper, "list_active", lambda self: [{"id": 1, "name": "观众", "domain": "audiences.me", "is_active": True}])
+    monkeypatch.setattr(WorkflowOper, "list", lambda self: [{"id": 5, "name": "自动补全", "state": "W"}])
+    monkeypatch.setattr(WorkflowOper, "get", lambda self, wid: SimpleNamespace(id=wid, name="自动补全"))
+    monkeypatch.setattr(WorkflowChain, "process", staticmethod(lambda workflow_id, from_begin=True: (True, "执行完成")))
+    monkeypatch.setattr(SubscribeOper, "list", lambda self, state=None: [_FakeSubscribe(sid=1, state="R")])
+    monkeypatch.setattr(DownloadChain, "downloading", lambda self, name=None: [])
+    monkeypatch.setattr(TransferChain, "get_queue_tasks", lambda self: [])
+
+    async def fake_logs(self, **kw):
+        return schemas.LogQueryResponse(
+            scope=kw.get("scope") or "all",
+            has_more=False,
+            items=[
+                schemas.LogRecordItem(
+                    seq=1,
+                    timestamp="2026-12-07 15:00:00,000",
+                    epoch_ms=1796626800000,
+                    level="ERROR",
+                    scope="transfer",
+                    source="transhandler.py",
+                    message="测试错误",
+                    raw="ERROR: 2026-12-07 15:00:00,000 transhandler.py - 测试错误",
+                )
+            ],
+        )
+
+    monkeypatch.setattr(LogHelper, "async_query", fake_logs)
+
+    async with make_client(mcp_app) as client:
+        # transfer.preview + history + queue + download.history
+        r_prev = await client.post(
+            "/mcp",
+            headers=auth_headers,
+            json=make_rpc("tools/call", {"name": "transfer.preview", "arguments": {"title": "Natural High S04E14 Plus"}}),
+        )
+        assert r_prev.json()["result"]["structuredContent"]["data"]["content_variant"] == "Plus"
+
+        r_th = await client.post(
+            "/mcp",
+            headers=auth_headers,
+            json=make_rpc("tools/call", {"name": "transfer.history", "arguments": {"status": False}}),
+        )
+        assert r_th.json()["result"]["structuredContent"]["items"][0]["errmsg"] == "文件已存在"
+
+        r_dh = await client.post(
+            "/mcp",
+            headers=auth_headers,
+            json=make_rpc("tools/call", {"name": "download.history", "arguments": {"page": 1, "count": 5}}),
+        )
+        assert r_dh.json()["result"]["structuredContent"]["count"] == 1
+
+        # site.list 必须严格脱敏，不含任何 cookie / apikey / token 原文
+        r_site = await client.post(
+            "/mcp",
+            headers=auth_headers,
+            json=make_rpc("tools/call", {"name": "site.list", "arguments": {}}),
+        )
+        site_raw_text = r_site.json()["result"]["content"][0]["text"]
+        assert "SUPER_SECRET_COOKIE" not in site_raw_text
+        assert "SECRET_KEY" not in site_raw_text
+        assert "SECRET_TOK" not in site_raw_text
+        assert json.loads(site_raw_text)["sites"][0]["cookie_configured"] is True
+
+        # workflow.list & workflow.run & system.logs
+        r_wf = await client.post("/mcp", headers=auth_headers, json=make_rpc("tools/call", {"name": "workflow.run", "arguments": {"id": 5}}))
+        assert r_wf.json()["result"]["structuredContent"]["success"] is True
+
+        r_logs = await client.post(
+            "/mcp",
+            headers=auth_headers,
+            json=make_rpc("tools/call", {"name": "system.logs", "arguments": {"scope": "transfer", "level": "ERROR"}}),
+        )
+        assert r_logs.json()["result"]["structuredContent"]["items"][0]["message"] == "测试错误"
+        assert r_logs.json()["result"]["structuredContent"]["items"][0]["source"] == "transhandler.py"
+
+        # resources/list & resources/read & REST /resources
+        r_res_list = await client.post("/mcp", headers=auth_headers, json=make_rpc("resources/list"))
+        uris = {r["uri"] for r in r_res_list.json()["result"]["resources"]}
+        assert "moviepilot://system/status" in uris
+        assert "moviepilot://sites/status" in uris
+
+        r_res_read = await client.post(
+            "/mcp",
+            headers=auth_headers,
+            json=make_rpc("resources/read", {"uri": "moviepilot://sites/status"}),
+        )
+        res_text = r_res_read.json()["result"]["contents"][0]["text"]
+        assert "SUPER_SECRET_COOKIE" not in res_text
+
+        # prompts/list & prompts/get & REST /prompts
+        r_pr_list = await client.post("/mcp", headers=auth_headers, json=make_rpc("prompts/list"))
+        pnames = {p["name"] for p in r_pr_list.json()["result"]["prompts"]}
+        assert {"diagnose_subscribe", "search_and_subscribe", "check_transfer_failures"} <= pnames
+
+        r_pr_get = await client.post(
+            "/mcp",
+            headers=auth_headers,
+            json=make_rpc("prompts/get", {"name": "diagnose_subscribe", "arguments": {"title": "现在就出发"}}),
+        )
+        assert "现在就出发" in r_pr_get.json()["result"]["messages"][0]["content"]["text"]
+
+        # initialize 声明完整 capabilities
+        r_init = await client.post("/mcp", headers=auth_headers, json=make_rpc("initialize", {"protocolVersion": "2025-11-25"}))
+        caps = r_init.json()["result"]["capabilities"]
+        assert "tools" in caps and "resources" in caps and "prompts" in caps

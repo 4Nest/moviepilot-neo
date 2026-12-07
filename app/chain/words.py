@@ -28,6 +28,7 @@ WORDS_SYNC_FILES: Dict[str, SystemConfigKey] = {
     "CustomReleaseGroups.txt": SystemConfigKey.CustomReleaseGroups,
     "Customization.txt": SystemConfigKey.Customization,
     "TransferExcludeWords.txt": SystemConfigKey.TransferExcludeWords,
+    "ContentVariantRules.txt": SystemConfigKey.ContentVariantRules,
 }
 # 仓库内固定目录
 WORDS_SYNC_DIR = "Words"
@@ -40,7 +41,24 @@ WORDS_TABLE_IDS: Dict[str, SystemConfigKey] = {
     "releaseGroups": SystemConfigKey.CustomReleaseGroups,
     "customization": SystemConfigKey.Customization,
     "excludeWords": SystemConfigKey.TransferExcludeWords,
+    "contentVariantRules": SystemConfigKey.ContentVariantRules,
 }
+
+# 可选扩展词表（上游仓库未提供对应文件返回 404 时不视为部分失败）
+_OPTIONAL_SYNC_KEYS: frozenset[str] = frozenset({
+    SystemConfigKey.ContentVariantRules.value,
+})
+
+
+def _clear_words_caches() -> None:
+    """
+    词表变更后同步清理内容变体规则缓存与 Rust 元数据解析选项缓存。
+    """
+    from app.core.meta.variant import clear_content_variant_cache
+    from app.core.metainfo import clear_rust_parse_options_cache
+
+    clear_content_variant_cache()
+    clear_rust_parse_options_cache()
 
 
 class WordsSyncChain(ChainBase):
@@ -127,6 +145,7 @@ class WordsSyncChain(ChainBase):
         oper = SystemConfigOper()
         oper.set(SystemConfigKey.WordsSyncSources, normalized)
         oper.set(SystemConfigKey.SyncedWords, WordsHelper.get_synced_words())
+        _clear_words_caches()
         return normalized
 
     # ---------- 远程词表(追加部分) ----------
@@ -246,8 +265,18 @@ class WordsSyncChain(ChainBase):
         else:
             synced_words.pop(url, None)
         SystemConfigOper().set(SystemConfigKey.SyncedWords, synced_words)
+        _clear_words_caches()
 
-        all_ok = len(fetched) == len(targets)
+        failed_required = [
+            key_value
+            for key_value in targets
+            if key_value not in fetched
+            and not (
+                key_value in _OPTIONAL_SYNC_KEYS
+                and "404" in results.get(key_value, "")
+            )
+        ]
+        all_ok = not failed_required
         source["last_sync"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         source["last_status"] = "success" if all_ok else "partial"
         source["last_message"] = f"成功 {len(fetched)}/{len(targets)} 个词表"

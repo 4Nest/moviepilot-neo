@@ -1190,6 +1190,7 @@ class WorkflowSimulator:
                             "exclude": data.get("exclude"),
                             "size": data.get("size"),
                         },
+                        mediainfo=item.media_info,
                     ):
                         continue
                     if rule_groups and not ActionChain().filter_torrents(

@@ -11,6 +11,7 @@ from app.core.config import settings
 from app.core.context import Context
 from app.core.event import eventmanager
 from app.core.meta import MetaBase
+from app.core.meta.variant import match_subtitle_safe
 from app.core.metainfo import MetaInfo, MetaInfoPath
 from app.core.security import verify_token, verify_apitoken
 from app.db.models import User
@@ -57,6 +58,8 @@ def _build_recognize_metainfo(
             custom_words=custom_word_list,
         )
         metainfo.title = title
+        if subtitle and not metainfo.content_variant:
+            metainfo.content_variant = match_subtitle_safe(subtitle, title=title) or None
         return metainfo
     return MetaInfo(title, subtitle, custom_words=custom_word_list)
 

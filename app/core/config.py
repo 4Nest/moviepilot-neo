@@ -249,6 +249,8 @@ class ConfigModel(BaseModel):
     TMDB_API_DOMAIN: str = "api.themoviedb.org"
     # TMDB元数据语言
     TMDB_LOCALE: str = "zh"
+    # TMDB空结果缓存独立过期时间（秒），需长于 RSS 订阅刷新间隔以免每轮刷新都重新确认同一批未命中，同时让故障期间产生的空响应在数小时内自然恢复
+    EMPTY_RESULT_CACHE_TTL: int = 2 * 60 * 60
     # 刮削使用TMDB原始语种图片
     TMDB_SCRAP_ORIGINAL_IMAGE: bool = False
     # TMDB API Key
@@ -441,17 +443,18 @@ class ConfigModel(BaseModel):
     TRANSFER_TASK_TIMEOUT: int = 120
     # 是否将同一批次整理的元数据刮削事件聚合到批次结束后统一发送（默认关闭：每个主媒体文件入库后立即发送）
     TRANSFER_SCRAPE_BATCH_AGGREGATION: bool = False
-    # 电影重命名格式
+    # 电影重命名格式（Neo 最简跨端默认：目录与文件同前缀含 {tmdb-ID}，兼容 Emby/Jellyfin/Plex 多版本自动合并）
     MOVIE_RENAME_FORMAT: str = (
-        "{{title}}{% if year %} ({{year}}){% endif %}"
-        "/{{title}}{% if year %} ({{year}}){% endif %}{% if part %}-{{part}}{% endif %}{% if videoFormat %} - {{videoFormat}}{% endif %}"
+        "{{title}}{% if year %} ({{year}}){% endif %}{% if tmdbid %} {tmdb-{{tmdbid}}}{% endif %}"
+        "/{{title}}{% if year %} ({{year}}){% endif %}{% if tmdbid %} {tmdb-{{tmdbid}}}{% endif %}"
+        "{% if videoFormat %} - {{videoFormat}}{% endif %}{% if part %}-{{part}}{% endif %}"
         "{{fileExt}}"
     )
-    # 电视剧重命名格式
+    # 电视剧重命名格式（Neo 最简跨端默认：两位补零季目录、单横线多版本与开箱自带衍生 [variant] 隔离）
     TV_RENAME_FORMAT: str = (
-        "{{title}}{% if year %} ({{year}}){% endif %}"
-        "/Season {{season}}"
-        "/{{title}} - {{season_episode}}{% if part %}-{{part}}{% endif %}{% if episode %} - 第 {{episode}} 集{% endif %}"
+        "{{title}}{% if year %} ({{year}}){% endif %}{% if tmdbid %} {tmdb-{{tmdbid}}}{% endif %}"
+        "/Season {{(season|string).zfill(2)}}"
+        "/{{title}} - {{season_episode}}{% if videoFormat %} - {{videoFormat}}{% endif %}{% if variant %} [{{variant}}]{% endif %}{% if part %}-{{part}}{% endif %}"
         "{{fileExt}}"
     )
     # 重命名时支持的S0别名

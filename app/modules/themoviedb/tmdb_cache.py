@@ -16,6 +16,10 @@ lock = RLock()
 PERSISTENCE_VERSION = 1
 PERSISTENCE_REGION = "recognize"
 PERSISTENCE_KEY = "tmdb"
+# 未识别负缓存使用独立区域与容量：负条目体积极小但数量多，与正缓存共用 LRU 时
+# 一轮 RSS 刷新的大量未命中就会把有效识别结果全部挤出，导致后续反复回源。
+NEGATIVE_REGION = "__tmdb_cache_empty__"
+NEGATIVE_CAPACITY_FACTOR = 4
 
 
 class TmdbCache(metaclass=WeakSingleton):
@@ -34,6 +38,11 @@ class TmdbCache(metaclass=WeakSingleton):
         self.ttl = settings.CONF.meta
         self.region = "__tmdb_cache__"
         self._cache = TTLCache(region=self.region, maxsize=self.maxsize, ttl=self.ttl)
+        self._negative = TTLCache(
+            region=NEGATIVE_REGION,
+            maxsize=self.maxsize * NEGATIVE_CAPACITY_FACTOR,
+            ttl=settings.EMPTY_RESULT_CACHE_TTL,
+        )
         self._expires_at: dict[str, float] = {}
         self._dirty = False
         self._has_mutations = False
@@ -44,6 +53,15 @@ class TmdbCache(metaclass=WeakSingleton):
             self._file_cache = FileCache(base=settings.CACHE_PATH, ttl=self.ttl)
             self._legacy_file_cache = FileCache(base=settings.TEMP_PATH.parent, ttl=self.ttl)
             self._restore()
+
+    def _get_negative_cache(self):
+        """
+        返回独立于正缓存的负缓存区域实例；兼容测试中跳过 __init__ 或将 TTLCache 指向同一替身的场景。
+        """
+        negative = getattr(self, "_negative", None)
+        if negative is None or negative is self._cache:
+            return None
+        return negative
 
     def _restore(self) -> None:
         """从统一文件缓存恢复仍在有效期内的 TMDB 识别数据。"""
@@ -77,6 +95,7 @@ class TmdbCache(metaclass=WeakSingleton):
             else:
                 return
 
+            negative_cache = self._get_negative_cache()
             for key, item in items.items():
                 if not isinstance(item, dict):
                     self._dirty = True
@@ -88,6 +107,13 @@ class TmdbCache(metaclass=WeakSingleton):
                     continue
                 remaining_ttl = expires_at - now
                 if remaining_ttl <= 0:
+                    self._dirty = True
+                    continue
+                if not value.get("id") and negative_cache is not None:
+                    # 兼容旧快照中残留的负缓存条目：迁移至独立负缓存区域，避免挤占正缓存并标记脏状态。
+                    negative_ttl = min(ceil(remaining_ttl), settings.EMPTY_RESULT_CACHE_TTL)
+                    if negative_ttl > 0:
+                        negative_cache.set(key, {"id": 0}, ttl=negative_ttl)
                     self._dirty = True
                     continue
                 self._cache.set(key, value, ttl=ceil(remaining_ttl))
@@ -121,6 +147,9 @@ class TmdbCache(metaclass=WeakSingleton):
         """
         with lock:
             self._cache.clear()
+            negative_cache = self._get_negative_cache()
+            if negative_cache is not None:
+                negative_cache.clear()
             self._expires_at.clear()
             self._dirty = True
             self._has_mutations = True
@@ -132,7 +161,15 @@ class TmdbCache(metaclass=WeakSingleton):
         """
         with lock:
             cache_items = []
-            for key, value in self._cache.items():
+            entries = list(self._cache.items())
+            seen_keys = {key for key, _ in entries}
+            negative_cache = self._get_negative_cache()
+            if negative_cache is not None:
+                for key, value in negative_cache.items():
+                    if key not in seen_keys:
+                        entries.append((key, value))
+                        seen_keys.add(key)
+            for key, value in entries:
                 if not isinstance(value, dict):
                     continue
                 raw_type = value.get("type")
@@ -170,7 +207,14 @@ class TmdbCache(metaclass=WeakSingleton):
             cache_data = self._cache.get(key)
             if not cache_data and self._expires_at.pop(key, None) is not None:
                 self._dirty = True
-            return cache_data or {}
+            if isinstance(cache_data, dict) and cache_data:
+                return cache_data
+            negative_cache = self._get_negative_cache()
+            if negative_cache is not None:
+                negative_data = negative_cache.get(key)
+                if isinstance(negative_data, dict) and negative_data:
+                    return negative_data
+            return {}
 
     def delete(self, key: str) -> dict:
         """
@@ -179,15 +223,21 @@ class TmdbCache(metaclass=WeakSingleton):
         @return: 被删除的缓存内容
         """
         with lock:
+            negative_cache = self._get_negative_cache()
+            negative_data = None
+            if negative_cache is not None:
+                negative_data = negative_cache.get(key)
+                if isinstance(negative_data, dict) and negative_data:
+                    negative_cache.delete(key)
             redis_data = self._cache.get(key)
-            if redis_data:
+            if isinstance(redis_data, dict) and redis_data:
                 self._cache.delete(key)
                 self._expires_at.pop(key, None)
                 self._dirty = True
                 self._has_mutations = True
                 self.save(force=True)
                 return redis_data
-            return {}
+            return negative_data if isinstance(negative_data, dict) and negative_data else {}
 
     def modify(self, key: str, title: str) -> dict:
         """
@@ -201,6 +251,9 @@ class TmdbCache(metaclass=WeakSingleton):
             if redis_data:
                 redis_data['title'] = title
                 self._set(key, redis_data)
+                negative_cache = self._get_negative_cache()
+                if negative_cache is not None:
+                    negative_cache.delete(key)
                 return redis_data
             return {}
 
@@ -230,11 +283,28 @@ class TmdbCache(metaclass=WeakSingleton):
                     "backdrop_path": info.get("backdrop_path")
                 }
                 self._set(key, cache_data)
+                # 识别成功后清除同键的未命中记录，避免管理列表与读取出现矛盾
+                negative_cache = self._get_negative_cache()
+                if negative_cache is not None:
+                    negative_cache.delete(key)
 
         elif info is not None:
             # None时不缓存，此时代表网络错误，允许重复请求
             with lock:
-                self._set(key, {"id": 0})
+                # 负识别缓存使用独立的短 TTL（默认 2 小时，长于 RSS 刷新间隔）：
+                # 负条目写入独立区域，不占用正缓存容量；同键旧的正缓存仍按原语义失效。
+                negative_cache = self._get_negative_cache()
+                if negative_cache is not None:
+                    previous = self._cache.get(key)
+                    if isinstance(previous, dict) and previous:
+                        self._cache.delete(key)
+                        self._expires_at.pop(key, None)
+                        if previous.get("id"):
+                            self._dirty = True
+                            self._has_mutations = True
+                    negative_cache.set(key, {"id": 0}, ttl=settings.EMPTY_RESULT_CACHE_TTL)
+                else:
+                    self._set(key, {"id": 0}, ttl=settings.EMPTY_RESULT_CACHE_TTL)
 
     def save(self, force: bool = False) -> None:
         """

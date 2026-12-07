@@ -245,6 +245,7 @@ def preview_name(
             rename_path=normalized_rename_path,
             library_path=library_path,
             full_path=full_path,
+            content_variant=getattr(metainfo, "content_variant", None) or None,
         ),
     )
 
@@ -768,6 +769,7 @@ def manual_transfer(
             "apply_words": [],
             "resource_team": None,
             "customization": None,
+            "content_variant": None,
         }
 
     def _merge_messages(messages: List[str]) -> str:

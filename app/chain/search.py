@@ -1248,6 +1248,7 @@ class SearchChain(ChainBase):
                         filter_params,
                         rejection_details=site_details,
                         mediainfo=mediainfo,
+                        custom_words=custom_words,
                     )
                 ]
                 site_counts["filter_params"] += before_count - len(filtered_torrents)
@@ -1608,7 +1609,12 @@ class SearchChain(ChainBase):
             handler = TorrentHelper()
             filtered = [
                 t for t in filtered
-                if handler.filter_torrent(t, filter_params, mediainfo=mediainfo)
+                if handler.filter_torrent(
+                    t,
+                    filter_params,
+                    mediainfo=mediainfo,
+                    custom_words=custom_words,
+                )
             ]
             if not filtered:
                 return False

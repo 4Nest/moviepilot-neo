@@ -12,6 +12,7 @@ from app.core.config import settings
 from app.core.context import MediaInfo
 from app.core.event import eventmanager
 from app.core.meta import MetaBase
+from app.core.meta.variant import ContentVariantMatcher, normalize_content_variant_key
 from app.core.metainfo import MetaInfoPath
 from app.helper.directory import DirectoryHelper, build_media_library_path
 from app.helper.message import TemplateHelper
@@ -34,12 +35,51 @@ from app.utils.system import SystemUtils
 
 # 仅匹配单一且无范围后缀的标准 SxxEyy 季集标记，供 latest 旧版本扫描快速跳过无关集号。
 _EXPLICIT_SINGLE_SE_RE = re.compile(
-    r"(?:^|[\s.\-_\[【(（])S(\d{1,3})E(\d{1,4})(?!\s*-?\s*E\d)(?=$|[\s.\-_\]】)）])",
+    r"(?:^|[\s.\-_\[【(（])S(\d{1,4})E(\d{1,4})(?!\s*-?\s*E\d)(?=$|[\s.\-_\]】)）])",
     re.IGNORECASE | re.ASCII,
 )
 # POSIX 常见文件系统单路径组件（目录名/文件名）UTF-8 字节上限为 255；
 # 预留 15 字节给 .mp 等临时后缀，防止 SystemUtils.link 拼接后缀触发 Errno 63。
 _MAX_PATH_COMPONENT_BYTES = 240
+# 为伴随字幕复合语言后缀（如 .default.chi.zh-cn.ass / .2.default.chi.zh-cn.ass）预留的字节余量，
+# 使主视频与伴随字幕在超长场景下天然共享完全一致的截断主干（stem），杜绝媒体服务器挂载失配。
+_SUBTITLE_SUFFIX_RESERVE_BYTES = 32
+_MAX_FILENAME_STEM_BYTES = _MAX_PATH_COMPONENT_BYTES - _SUBTITLE_SUFFIX_RESERVE_BYTES
+# 控制字符（除空字节外折叠为空格）与路径安全检查正则
+_CONTROL_CHARS_RE = re.compile(r"[\x01-\x1f\x7f]+")
+_PURE_DOTS_RE = re.compile(r"\.+")
+_MULTI_DOTS_RE = re.compile(r"\.{2,}")
+_BARE_DRIVE_PART_RE = re.compile(r"^[A-Za-z]:$")
+_DRIVE_TRAVERSAL_PART_RE = re.compile(r"^[A-Za-z]:\.\.")
+_WINDOWS_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+# 渲染后文件名空洞规整（如 season_episode 为空时产出的 "片名 -  - 1080p.mkv" / "片名 - .mkv"
+# 或 collector 缺 videoFormat 时产出的 "片名 - .BluRay..." / "片名 - -ADWeb.mkv"）
+_DOUBLE_DASH_GAP_RE = re.compile(r"(?:\s+-\s+){2,}")
+_TRAILING_DASH_GAP_RE = re.compile(r"\s+-\s*$")
+_LEADING_DASH_GAP_RE = re.compile(r"^\s*-\s+")
+_DASH_BEFORE_BRACKET_RE = re.compile(r"\s+-\s{2,}(?=\[)")
+_DASH_BEFORE_PART_RE = re.compile(
+    r"\s+-\s+-(Part|CD|Disc|Disk|DVD)(\s*\d+)\b",
+    re.IGNORECASE,
+)
+_DASH_BEFORE_DOT_RE = re.compile(r"\s+-\s+\.(?=[^\s.])")
+_DASH_BEFORE_HYPHEN_RE = re.compile(r"\s+-\s+-(?=[^\s-])")
+# get_rename_path 渲染前兜底清洗的单路径段字段名
+_SINGLE_SEGMENT_RENAME_FIELDS = frozenset({
+    "title",
+    "en_title",
+    "original_title",
+    "title_year",
+    "name",
+    "en_name",
+    "episode_title",
+    "part",
+    "customization",
+    "variant",
+    "releaseGroup",
+    "webSource",
+})
+_STRICT_PATH_RENAME_FIELDS = frozenset({"variant", "customization", "part"})
 
 
 class _RestrictedRenameSandboxEnvironment(ImmutableSandboxedEnvironment):
@@ -76,79 +116,206 @@ _TRANSIENT_ERROR_TYPES = (
     requests.exceptions.Timeout,
     requests.exceptions.ConnectionError,
 )
-# 目录末尾年份后缀，如 " (2026)"
-_DIR_TRAILING_YEAR_RE = re.compile(r"(\s*\((?:19|20)\d{2}\))$")
-# 字幕复合语言后缀（如 .default.chi.zh-cn.ass / .zh-tw.srt）
-_SUBTITLE_COMPOUND_EXT_RE = re.compile(
-    r"((?:\.default)?(?:\.(?:chi|zho?|zh|eng|ja|jpn))?(?:\.(?:zh-cn|zh-tw|cn|tw|chs|cht))?\.[^./\\]+)$",
+# 目录末尾年份与元数据 ID / 版本标签后缀，如 " (2026)"、" (2026) {tmdb-71546}"、" {tmdb-71546}"
+_DIR_TRAILING_TAG_TOKEN = (
+    r"\s*(?:"
+    r"\((?:18|19|20)\d{2}\)"
+    r"|\{(?:tmdb|tmdbid|imdb|imdbid|tvdb|tvdbid|douban|doubanid|bangumi|bangumiid|anilist|anilistid|edition)[-=][^}]+\}"
+    r"|\[(?:tmdb|tmdbid|imdb|imdbid|tvdb|tvdbid|douban|doubanid|bangumi|bangumiid|anilist|anilistid|edition)[-=][^\]]+\]"
+    r")"
+)
+_DIR_TRAILING_YEAR_RE = re.compile(
+    rf"((?:{_DIR_TRAILING_TAG_TOKEN})+)$",
     re.IGNORECASE,
 )
-# 内容衍生变体匹配规则（区分正片与加更/纯享/花絮/彩蛋/未播/番外/采访/先导等衍生内容）
-_CONTENT_VARIANT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    (
-        "加更",
-        re.compile(r"加更版?|PLUS版|VIP版|会员版|超前企划|超前营业|抢先看", re.IGNORECASE),
-    ),
-    (
-        "纯享",
-        re.compile(
-            r"舞台纯享|纯享版?|直拍|(?<![A-Za-z0-9])Pure[\s._-]*Cut(?![A-Za-z0-9])",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "花絮",
-        re.compile(
-            r"幕后花絮|花絮|幕后|探班|路透|"
-            r"(?<![A-Za-z0-9])(?:Behind[\s._-]*the[\s._-]*Scenes|BTS|Making[\s._-]*Of|"
-            r"Featurette|Bloopers|Gag[\s._-]*Reel)(?![A-Za-z0-9])",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "彩蛋",
-        re.compile(
-            r"彩蛋|(?<![A-Za-z0-9])(?:Easter[\s._-]*Egg|Bonus)(?![A-Za-z0-9])",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "未播",
-        re.compile(
-            r"未播片段|未播版?|(?<![A-Za-z0-9])Deleted[\s._-]*Scenes?(?![A-Za-z0-9])",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "番外",
-        re.compile(
-            r"番外篇?|衍生|(?<![A-Za-z0-9])(?:Spin[\s._-]*Off|Side[\s._-]*Story|OVA|OAD)(?![A-Za-z0-9])",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "采访",
-        re.compile(
-            r"专访|采访|访谈|(?<![A-Za-z0-9])Interview(?![A-Za-z0-9])",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "先导",
-        re.compile(
-            r"先导片?|预告片?|片花|(?<![A-Za-z0-9])(?:Trailer|Teaser|Preview)(?![A-Za-z0-9])",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "特辑",
-        re.compile(
-            r"特辑|精编版?|精剪版?|精华版?|陪看版?|特典|"
-            r"(?<![A-Za-z0-9])(?:Extras?|Recap|Digest|After[\s._-]*Show|NCOP|NCED|PV|CM)(?![A-Za-z0-9])",
-            re.IGNORECASE,
-        ),
-    ),
+# 文件名智能保尾截断：剧集季集锚点、核心末尾标签与电影年份/ID+版本尾缀
+_FILENAME_DASH_SE_ANCHOR_RE = re.compile(
+    r"(\s+-\s+S\d{1,4}(?:E\d{1,4}(?:\s*-\s*E?\d{1,4})?)?)(?=$|[\s.\-_\[【(（])",
+    re.IGNORECASE | re.ASCII,
 )
+_FILENAME_PLAIN_SE_ANCHOR_RE = re.compile(
+    r"((?:^|[\s._])S\d{1,4}E\d{1,4}(?:\s*-\s*E?\d{1,4})?)(?=$|[\s.\-_\[【(（])",
+    re.IGNORECASE | re.ASCII,
+)
+_FILENAME_MOVIE_META_TAIL_RE = re.compile(
+    rf"((?:{_DIR_TRAILING_TAG_TOKEN})+(?:\s+-\s+.*|-(?:Part|CD|Disc|Disk|DVD)\s*\d+)?)$",
+    re.IGNORECASE,
+)
+_FILENAME_TRAILING_QUALIFIER_RE = re.compile(
+    r"((?:\s+-\s+(?:\[[^\]]+\]|(?:2160|1080|720|480|4320|1440)[pi]|[248]K)[^\n]*)"
+    r"|(?:\s+\[[^\]]+\](?:-(?:Part|CD|Disc|Disk|DVD)\s*\d+)?)"
+    r"|(?:-(?:Part|CD|Disc|Disk|DVD)\s*\d+))$",
+    re.IGNORECASE,
+)
+# 常见字幕扩展名集合（仅用于区分复合字幕后缀，避免视频名里的 .CN.mkv 被误拆）
+_KNOWN_SUBTITLE_EXTS_PATTERN = r"(?:srt|ass|ssa|sub|idx|sup|vtt|smi|lrc)"
+# 字幕复合语言后缀（如 .default.chi.zh-cn.ass / .2.default.chi.zh-cn.ass / .zh-hans.ass / .en-us.srt / .default.ass）
+_SUBTITLE_COMPOUND_EXT_RE = re.compile(
+    r"((?:\.(?:\d{1,2}|[a-z0-9_\-&\u4e00-\u9fa5]{1,16}))?"
+    r"(?:\.default)?"
+    r"(?:\.(?:chi|zho?|zh|eng|en|en[-_](?:us|gb|au|ca)|ja|ja[-_]jp|jpn|jp|ko|kor))?"
+    r"(?:\.(?:zh[-_](?:cn|tw|hk|mo|sg|hans|hant)|cn|tw|hk|chs|cht|sc|tc|hans|hant|chs[-_&]eng|cht[-_&]eng|sc[-_&]jp|tc[-_&]jp|jpsc|jptc))?"
+    r"(?:\.(?:forced|sdh|cc|hi))?"
+    rf"\.{_KNOWN_SUBTITLE_EXTS_PATTERN})$",
+    re.IGNORECASE,
+)
+# 合法字幕后缀标记集合（与 TransferChain.SUBTITLE_STEM_TAGS 对齐），用于精准剥离尾段与联动清理归属校验
+_SUBTITLE_TAG_TOKENS = frozenset({
+    "big5",
+    "cc",
+    "chi",
+    "chinese",
+    "chs",
+    "chs&eng",
+    "chs&jpn",
+    "chs-eng",
+    "chs-jpn",
+    "chs_eng",
+    "chs_jpn",
+    "cht",
+    "cht&eng",
+    "cht&jpn",
+    "cht-eng",
+    "cht-jpn",
+    "cht_eng",
+    "cht_jpn",
+    "cn",
+    "cn&en",
+    "cn-en",
+    "cn_en",
+    "default",
+    "en",
+    "en&cn",
+    "en-au",
+    "en-ca",
+    "en-gb",
+    "en-us",
+    "en_au",
+    "en_ca",
+    "en_gb",
+    "en_us",
+    "eng",
+    "eng&chs",
+    "eng&cht",
+    "eng-chs",
+    "eng-cht",
+    "eng-gb",
+    "eng-us",
+    "eng_chs",
+    "eng_cht",
+    "english",
+    "forced",
+    "gb",
+    "gb2312",
+    "hans",
+    "hant",
+    "hi",
+    "hk",
+    "ja",
+    "ja&eng",
+    "ja-en",
+    "ja-eng",
+    "ja-jp",
+    "ja_en",
+    "ja_jp",
+    "jap",
+    "japanese",
+    "jp",
+    "jp-en",
+    "jp-sc",
+    "jp-tc",
+    "jp_sc",
+    "jp_tc",
+    "jpn",
+    "jpn&chs",
+    "jpn&cht",
+    "jpn&eng",
+    "jpsc",
+    "jptc",
+    "ko",
+    "kor",
+    "korean",
+    "kr",
+    "sc",
+    "sc&eng",
+    "sc&jp",
+    "sc-eng",
+    "sc_jp",
+    "sdh",
+    "sg",
+    "tc",
+    "tc&eng",
+    "tc&jp",
+    "tc-eng",
+    "tc_jp",
+    "tw",
+    "und",
+    "zh",
+    "zh&en",
+    "zh-cn",
+    "zh-en",
+    "zh-hans",
+    "zh-hant",
+    "zh-hk",
+    "zh-mo",
+    "zh-sg",
+    "zh-tw",
+    "zh_cn",
+    "zh_en",
+    "zh_hans",
+    "zh_hant",
+    "zh_hk",
+    "zh_mo",
+    "zh_sg",
+    "zh_tw",
+    "zho",
+    "中文",
+    "中英",
+    "中字",
+    "中文字幕",
+    "中英双字",
+    "中英双语",
+    "双语",
+    "双语字幕",
+    "简",
+    "简中",
+    "简日",
+    "简繁",
+    "简英",
+    "简体",
+    "简体中文",
+    "简体中字",
+    "繁",
+    "繁中",
+    "繁日",
+    "繁英",
+    "繁体",
+    "繁体中文",
+    "繁体中字",
+    "日本語",
+    "日語",
+})
+_SUBTITLE_TAG_TOKEN_EXTRA_RE = re.compile(
+    r"^(?:"
+    r"(?:zh[-_])?(?:cn|tw|hk|mo|sg|hans|hant|ch[si]|sc|tc)"
+    r"|(?:cn|ch[si]|cht|sc|tc|sg|zho?|zh)[-_&](?:cn|ch[si]|cht|sc|tc|sg|zho?|zh|eng?|jap|ja|jpn)"
+    r"|(?:eng?|jap|ja|jpn)[-_&](?:cn|ch[si]|cht|sc|tc|sg|zho?|zh|eng?|jap|ja|jpn)"
+    r"|[\u4e00-\u9fa5]{0,3}(?:简|繁|中|双)[\u4e00-\u9fa5]{0,3}(?:体|字|文|语|英|日|繁|简)"
+    r")$",
+    re.IGNORECASE,
+)
+_SUBTITLE_TAIL_BRACKET_RE = re.compile(
+    r"(?:^|[\s._\-]+)(?:\[([^\]]+)\]|\(([^)]+)\)|【([^】]+)】|（([^）]+)）)\s*$"
+)
+_SUBTITLE_TAIL_TOKEN_RE = re.compile(
+    r"(?:^|[\s._]+)([^\s.\[\]()【】（）]+)\s*$"
+)
+# 欧美剧第 N 集（非 E00）以单集名 Pilot 结尾的槽位格式，避免误把正片单集名 Pilot 当作先导片变体
+_EPISODE_TITLE_PILOT_RE = re.compile(
+    r"\s+-\s+S\d{1,4}E0*[1-9]\d*\s+-\s+Pilot$",
+    re.IGNORECASE | re.ASCII,
+)
+_EXPLICIT_BRACKET_PILOT_RE = re.compile(r"[\[【]\s*pilot\s*[\]】]", re.IGNORECASE)
 # 多版本共存显式标记（如 {edition-4K}、[version-1080p]、[2160p]、[1080p HDR]）
 _EXPLICIT_EDITION_TAG_RE = re.compile(
     r"(?:\{edition-([^}]+)\}|\[(?:edition|version)[\s._-]+([^\]]+)\])",
@@ -616,6 +783,7 @@ class TransHandler:
                     safe_name = self._truncate_path_component(
                         fileitem.name or "",
                         preserve_extension=True,
+                        max_stem_bytes=_MAX_FILENAME_STEM_BYTES,
                     )
                     new_file = target_path / safe_name
                     folder_path = target_path
@@ -664,13 +832,14 @@ class TransHandler:
                     )
                     return result
 
-                # 提取源文件的内容变体标识，兜底模板未包含变体后缀导致衍生文件误覆/误删正片的场景
+                # 提取源文件的内容变体标识，兜底模板未包含 {{variant}} 导致不同变体互相误覆/误删的场景
                 source_stem = Path(fileitem.name or fileitem.path or "").stem
-                source_variant = self._resolve_content_variant(
-                    getattr(in_meta, "content_variant", None),
-                    source_stem,
-                    in_meta.name,
+                raw_source_variant = (
+                    getattr(in_meta, "content_variant", None)
+                    or ContentVariantMatcher().match(title=source_stem)
+                    or None
                 )
+                source_variant = normalize_content_variant_key(raw_source_variant)
                 # 判断是否要覆盖，附加文件强制覆盖
                 overflag = False
                 should_delete_old_versions = False
@@ -755,17 +924,16 @@ class TransHandler:
                                 )
                                 return result
                             elif overwrite_mode == "always":
-                                target_variant = self._resolve_content_variant(
-                                    None, new_file.stem, in_meta.name
+                                conflict_msg = self._check_cross_variant_overwrite_conflict(
+                                    source_variant=source_variant,
+                                    raw_source_variant=raw_source_variant,
+                                    target_path=new_file,
                                 )
-                                if source_variant and source_variant != target_variant:
+                                if conflict_msg:
                                     self.__update_result(
                                         result=result,
                                         success=False,
-                                        message=(
-                                            f"媒体库存在同名不同内容变体文件（当前：{source_variant}），"
-                                            "已跳过以避免衍生文件误覆盖正片"
-                                        ),
+                                        message=conflict_msg,
                                         fileitem=fileitem,
                                         target_diritem=target_diritem,
                                         fail_list=[fileitem.path],
@@ -776,6 +944,23 @@ class TransHandler:
                                 # 总是覆盖同名文件
                                 overflag = True
                             elif overwrite_mode == "size":
+                                conflict_msg = self._check_cross_variant_overwrite_conflict(
+                                    source_variant=source_variant,
+                                    raw_source_variant=raw_source_variant,
+                                    target_path=new_file,
+                                )
+                                if conflict_msg:
+                                    self.__update_result(
+                                        result=result,
+                                        success=False,
+                                        message=conflict_msg,
+                                        fileitem=fileitem,
+                                        target_diritem=target_diritem,
+                                        fail_list=[fileitem.path],
+                                        transfer_type=transfer_type,
+                                        need_notify=False,
+                                    )
+                                    return result
                                 # 存在时大覆盖小，缺失任一方大小信息时拒绝盲目覆盖
                                 source_size = (
                                     plugin_source_size
@@ -835,17 +1020,16 @@ class TransHandler:
                                 )
                                 return result
                             elif overwrite_mode == "latest":
-                                target_variant = self._resolve_content_variant(
-                                    None, new_file.stem, in_meta.name
+                                conflict_msg = self._check_cross_variant_overwrite_conflict(
+                                    source_variant=source_variant,
+                                    raw_source_variant=raw_source_variant,
+                                    target_path=new_file,
                                 )
-                                if source_variant and source_variant != target_variant:
+                                if conflict_msg:
                                     self.__update_result(
                                         result=result,
                                         success=False,
-                                        message=(
-                                            f"媒体库存在同名不同内容变体文件（当前：{source_variant}），"
-                                            "已跳过以避免衍生文件误覆盖正片"
-                                        ),
+                                        message=conflict_msg,
                                         fileitem=fileitem,
                                         target_diritem=target_diritem,
                                         fail_list=[fileitem.path],
@@ -853,7 +1037,7 @@ class TransHandler:
                                         need_notify=False,
                                     )
                                     return result
-                                # 仅保留最新版本：覆盖同名文件，成功后同步清理同季集旧版本
+                                # 仅保留最新版本：覆盖同名文件，成功后同步清理同季集同变体旧版本
                                 logger.info(
                                     f"当前整理覆盖模式设置为仅保留最新版本，将覆盖：{new_file}"
                                 )
@@ -921,7 +1105,7 @@ class TransHandler:
                             target_oper,
                             new_file,
                             exclude_path=new_item.path,
-                            source_variant=source_variant,
+                            source_variant=raw_source_variant,
                         )
                     except Exception as cleanup_err:
                         logger.warn(
@@ -1190,61 +1374,154 @@ class TransHandler:
         return None, "未知错误"
 
     @staticmethod
+    def _is_subtitle_tag_token(token: str) -> bool:
+        """
+        判断单个后缀片段是否为合法字幕语言/轨道标记，用于隔离片名正文与校验旧字幕归属。
+        """
+        cleaned = (token or "").strip().lower()
+        if not cleaned:
+            return False
+        if cleaned in _SUBTITLE_TAG_TOKENS:
+            return True
+        return bool(_SUBTITLE_TAG_TOKEN_EXTRA_RE.fullmatch(cleaned))
+
+    @classmethod
+    def _extract_subtitle_suffix_segment(cls, sub_item: FileItem) -> str:
+        """
+        剥离主视频同名 stem，仅提取字幕文件名末尾的语言与轨道标记段，
+        避免片名正文中的 HK/GB/CN/SC 等词汇触发语言误判。
+        """
+        raw_name = sub_item.name or (Path(sub_item.path).name if sub_item.path else "")
+        ext = (sub_item.extension or "").lstrip(".")
+        if ext and raw_name.lower().endswith(f".{ext.lower()}"):
+            raw_stem = raw_name[: -(len(ext) + 1)]
+        else:
+            raw_stem = raw_name
+        if not raw_stem:
+            return ""
+
+        # 优先在本地同目录精确匹配同名主视频 stem 并直接剥离
+        if sub_item.storage == "local" and sub_item.path:
+            try:
+                parent_dir = Path(sub_item.path).parent
+                if parent_dir.is_dir():
+                    media_exts = {e.lower() for e in settings.RMT_MEDIAEXT}
+                    raw_stem_cf = raw_stem.casefold()
+                    best_prefix_len = -1
+                    for sibling in parent_dir.iterdir():
+                        if not sibling.is_file() or sibling.suffix.lower() not in media_exts:
+                            continue
+                        video_stem = sibling.stem
+                        video_stem_cf = video_stem.casefold()
+                        if not video_stem_cf or not raw_stem_cf.startswith(video_stem_cf):
+                            continue
+                        if len(raw_stem) == len(video_stem) or raw_stem[len(video_stem)] in "._- [【(（":
+                            if len(video_stem) > best_prefix_len:
+                                best_prefix_len = len(video_stem)
+                    if best_prefix_len >= 0:
+                        suffix = raw_stem[best_prefix_len:]
+                        return f".{suffix.strip('._- ')}." if suffix.strip("._- ") else ""
+            except OSError:
+                pass
+
+        # 无同目录主视频时，仅从最右侧连续剥离合法字幕标签段，遇到第一个非标签段立即停止
+        remaining = raw_stem.strip()
+        tail_tags: List[str] = []
+        while remaining:
+            bracket_match = _SUBTITLE_TAIL_BRACKET_RE.search(remaining)
+            if bracket_match:
+                content = next(
+                    (grp for grp in bracket_match.groups() if grp is not None), ""
+                ).strip()
+                if cls._is_subtitle_tag_token(content):
+                    tail_tags.append(content)
+                    remaining = remaining[: bracket_match.start()].rstrip(" ._")
+                    continue
+            token_match = _SUBTITLE_TAIL_TOKEN_RE.search(remaining)
+            if token_match:
+                token = token_match.group(1).strip()
+                if cls._is_subtitle_tag_token(token):
+                    tail_tags.append(token)
+                    remaining = remaining[: token_match.start()].rstrip(" ._")
+                    continue
+            break
+
+        if not tail_tags:
+            return ""
+        tail_tags.reverse()
+        return f".{'.'.join(tail_tags)}."
+
+    @staticmethod
     def __rename_subtitles(sub_item: FileItem, new_file: Path) -> Path:
         """
-        重命名字幕文件，补充附加信息
+        重命名字幕文件，仅基于剥离主视频 stem 后的后缀段补充语言与默认/强制标记。
         """
-        # 字幕正则式
+        # 字幕语言正则式（仅在后缀段内匹配，严禁扫描片名正文）
+        _zhtw_sub_re = (
+            r"([.\[(\s](((zh[-_])?(hk|tw|mo|cht|tc|hant))"
+            r"|cht[-_&]?(cht|eng?|jap|ja|jpn)|tc[-_&]?(eng?|jap|ja|jpn)"
+            r"|(?:eng?|jap|ja|jpn)[-_&]?(?:cht|tc)"
+            r"|繁[体中]?)[.\])\s])"
+            r"|繁体中[文字]|中[文字]繁体|繁体|繁中|繁英|繁日|JPTC|tc_jp"
+            r"|(?<![a-z0-9\-_])big5(?![a-z0-9\-_])"
+        )
         _zhcn_sub_re = (
-            r"([.\[(\s](((zh[-_])?(cn|ch[si]|sg|sc))|zho?"
-            r"|chinese|(cn|ch[si]|sg|zho?)[-_&]?(cn|ch[si]|sg|zho?|eng|jap|ja|jpn)"
-            r"|eng[-_&]?(cn|ch[si]|sg|zho?)|(jap|ja|jpn)[-_&]?(cn|ch[si]|sg|zho?)"
+            r"([.\[(\s](((zh[-_])?(cn|ch[si]|sg|sc|hans))|zho?"
+            r"|chinese|(?:cn|ch[si]|sc|sg|zho?|zh)[-_&](?:cn|ch[si]|sc|sg|zho?|zh|eng?|jap|ja|jpn)"
+            r"|(?:eng?|jap|ja|jpn)[-_&](?:cn|ch[si]|sc|sg|zho?|zh)"
             r"|简[体中]?)[.\])\s])"
             r"|([\u4e00-\u9fa5]{0,3}[中双][\u4e00-\u9fa5]{0,2}[字文语][\u4e00-\u9fa5]{0,3})"
-            r"|简体|简中|JPSC|sc_jp"
-            r"|(?<![a-z0-9])gb(?![a-z0-9])"
-        )
-        _zhtw_sub_re = (
-            r"([.\[(\s](((zh[-_])?(hk|tw|cht|tc))"
-            r"|cht[-_&]?(cht|eng|jap|ja|jpn)"
-            r"|eng[-_&]?cht|(jap|ja|jpn)[-_&]?cht"
-            r"|繁[体中]?)[.\])\s])"
-            r"|繁体中[文字]|中[文字]繁体|繁体|JPTC|tc_jp"
-            r"|(?<![a-z0-9])big5(?![a-z0-9])"
+            r"|简体|简中|简英|简日|简繁|JPSC|sc_jp"
+            r"|(?<![a-z0-9\-_])gb(?:2312)?(?![a-z0-9\-_])"
         )
         _ja_sub_re = (
-            r"([.\[(\s](ja-jp|jap|ja|jpn"
-            r"|(jap|ja|jpn)[-_&]?eng|eng[-_&]?(jap|ja|jpn))[.\])\s])"
+            r"([.\[(\s](ja[-_]jp|jap|ja|jpn|jp"
+            r"|(?:jap|ja|jpn|jp)[-_&]?eng?|eng?[-_&]?(?:jap|ja|jpn|jp))[.\])\s])"
             r"|日本語|日語"
         )
-        _eng_sub_re = r"[.\[(\s]eng[.\])\s]"
+        _eng_sub_re = (
+            r"[.\[(\s](?:eng(?:[-_](?:us|gb))?|en(?:[-_](?:us|gb|au|ca))?|english)[.\])\s]"
+        )
 
         # 原文件后缀
         file_ext = f".{sub_item.extension}"
-        # 新文件后缀
+        # 仅解析剥离主视频 stem 后的字幕后缀段，防止片名中的 HK/GB/CN/SC 误判
+        suffix_segment = TransHandler._extract_subtitle_suffix_segment(sub_item)
+        # 新文件语言后缀
         new_file_type = ""
 
-        # 识别字幕语言
-        # 先识别繁中，避免“繁体中文/繁中字”等名称被后面的“中文/中字”简中兜底规则误判。
-        if re.search(_zhtw_sub_re, sub_item.name, re.I):
-            new_file_type = ".zh-tw"
-        elif re.search(_zhcn_sub_re, sub_item.name, re.I):
-            new_file_type = ".chi.zh-cn"
-        elif re.search(_ja_sub_re, sub_item.name, re.I):
-            new_file_type = ".ja"
-        elif re.search(_eng_sub_re, sub_item.name, re.I):
-            new_file_type = ".eng"
+        if suffix_segment:
+            # 先识别繁中，避免“繁体中文/繁中字”等名称被后面的“中文/中字”简中兜底规则误判。
+            if re.search(_zhtw_sub_re, suffix_segment, re.I):
+                new_file_type = ".zh-tw"
+            elif re.search(_zhcn_sub_re, suffix_segment, re.I):
+                new_file_type = ".chi.zh-cn"
+            elif re.search(_ja_sub_re, suffix_segment, re.I):
+                new_file_type = ".ja"
+            elif re.search(_eng_sub_re, suffix_segment, re.I):
+                new_file_type = ".eng"
 
-        # 添加默认字幕标识
-        if (
+        has_explicit_default = bool(
+            suffix_segment
+            and re.search(r"[.\[(\s]default[.\])\s]", suffix_segment, re.I)
+        )
+        has_explicit_forced = bool(
+            suffix_segment
+            and re.search(r"[.\[(\s]forced[.\])\s]", suffix_segment, re.I)
+        )
+
+        # 保留源字幕显式 .default 标记，或按 DEFAULT_SUB 自动补充默认字幕标识
+        is_default = has_explicit_default or (
             (settings.DEFAULT_SUB == "zh-cn" and new_file_type == ".chi.zh-cn")
             or (settings.DEFAULT_SUB == "zh-tw" and new_file_type == ".zh-tw")
             or (settings.DEFAULT_SUB == "ja" and new_file_type == ".ja")
             or (settings.DEFAULT_SUB == "eng" and new_file_type == ".eng")
-        ):
-            new_sub_tag = ".default" + new_file_type
-        else:
-            new_sub_tag = new_file_type
+        )
+        new_sub_tag = (
+            (".default" if is_default else "")
+            + new_file_type
+            + (".forced" if has_explicit_forced else "")
+        )
 
         subtitle_name = TransHandler._truncate_path_component(
             new_file.stem + new_sub_tag + file_ext,
@@ -1902,16 +2179,98 @@ class TransHandler:
         return "".join(truncated_chars)
 
     @classmethod
+    def _truncate_filename_stem(cls, stem: str, budget: int) -> str:
+        """
+        对超长文件名主干（不含扩展名）执行智能保尾截断：
+        优先保留季集锚点、变体/分辨率/分卷后缀或电影年份/TMDB ID 与版本尾缀，
+        仅截断冗长的片名正文或过长的单集标题，防止超长片名导致全季集数与变体互覆。
+        """
+        if budget <= 0 or not stem:
+            return ""
+        if len(stem.encode("utf-8")) <= budget:
+            return stem
+
+        # 1. 剧集场景：定位标准季集锚点（优先匹配 " - SxxExx"，再退回普通 "SxxExx"）
+        se_match = _FILENAME_DASH_SE_ANCHOR_RE.search(stem) or _FILENAME_PLAIN_SE_ANCHOR_RE.search(stem)
+        if se_match and se_match.start() > 0:
+            head = stem[: se_match.start()]
+            se_anchor = se_match.group(1)
+            after_se = stem[se_match.end():]
+            full_tail = f"{se_anchor}{after_se}"
+            full_tail_bytes = len(full_tail.encode("utf-8"))
+            min_head_bytes = min(len(head.encode("utf-8")), 30)
+            if full_tail_bytes + min_head_bytes <= budget:
+                head_budget = budget - full_tail_bytes
+                trimmed_head = cls._truncate_utf8_bytes(head, head_budget).rstrip(" .-")
+                if trimmed_head:
+                    return f"{trimmed_head}{full_tail}"
+
+            # 尾部本身超长（如超长片名 + 超长单集标题）：保留片名前缀 + SxxExx + 末尾核心标签 + 可容纳的中间段
+            se_bytes = len(se_anchor.encode("utf-8"))
+            end_tag = ""
+            middle = after_se
+            end_match = _FILENAME_TRAILING_QUALIFIER_RE.search(after_se)
+            if end_match and end_match.start() >= 0:
+                candidate_end = end_match.group(1)
+                if len(candidate_end.encode("utf-8")) + se_bytes + min_head_bytes <= budget:
+                    end_tag = candidate_end
+                    middle = after_se[: end_match.start()]
+            fixed_bytes = se_bytes + len(end_tag.encode("utf-8"))
+            if fixed_bytes < budget:
+                remaining = budget - fixed_bytes
+                if middle:
+                    head_budget = min(len(head.encode("utf-8")), max(min_head_bytes, remaining // 2))
+                    middle_budget = remaining - head_budget
+                    trimmed_head = cls._truncate_utf8_bytes(head, head_budget).rstrip(" .-")
+                    trimmed_middle = cls._truncate_utf8_bytes(middle, middle_budget).rstrip(" .-")
+                    if trimmed_head:
+                        return f"{trimmed_head}{se_anchor}{trimmed_middle}{end_tag}"
+                else:
+                    trimmed_head = cls._truncate_utf8_bytes(head, remaining).rstrip(" .-")
+                    if trimmed_head:
+                        return f"{trimmed_head}{se_anchor}{end_tag}"
+
+        # 2. 电影/无季集场景：优先保留 (year) / {tmdb-ID} 及后续版本/分卷尾缀
+        tail_match = _FILENAME_MOVIE_META_TAIL_RE.search(stem) or _FILENAME_TRAILING_QUALIFIER_RE.search(stem)
+        if tail_match and tail_match.start() > 0:
+            head = stem[: tail_match.start()]
+            tail = tail_match.group(1)
+            tail_bytes = len(tail.encode("utf-8"))
+            min_head_bytes = min(len(head.encode("utf-8")), 30)
+            if tail_bytes + min_head_bytes <= budget:
+                trimmed_head = cls._truncate_utf8_bytes(head, budget - tail_bytes).rstrip(" .-")
+                if trimmed_head:
+                    return f"{trimmed_head}{tail}"
+            # 若电影尾缀含超长规格串，至少保住末尾短区分后缀或年份/ID
+            meta_only = _DIR_TRAILING_YEAR_RE.search(tail)
+            end_only = _FILENAME_TRAILING_QUALIFIER_RE.search(tail)
+            compact_tail = ""
+            if meta_only:
+                compact_tail = meta_only.group(1)
+            elif end_only and len(end_only.group(1).encode("utf-8")) < tail_bytes:
+                compact_tail = end_only.group(1)
+            if compact_tail:
+                compact_bytes = len(compact_tail.encode("utf-8"))
+                if compact_bytes + min_head_bytes <= budget:
+                    trimmed_head = cls._truncate_utf8_bytes(head, budget - compact_bytes).rstrip(" .-")
+                    if trimmed_head:
+                        return f"{trimmed_head}{compact_tail}"
+
+        trimmed = cls._truncate_utf8_bytes(stem, budget).rstrip(" .")
+        return trimmed or cls._truncate_utf8_bytes(stem, budget)
+
+    @classmethod
     def _truncate_path_component(
         cls,
         component: str,
         max_bytes: int = _MAX_PATH_COMPONENT_BYTES,
         preserve_extension: bool = False,
+        max_stem_bytes: Optional[int] = None,
     ) -> str:
         """
-        对单个路径组件（目录名或文件名）执行 UTF-8 字节上限安全截断，防止触发 Errno 63。
+        对单个路径组件（目录名或文件名）执行 UTF-8 字节上限安全智能截断，防止触发 Errno 63。
         """
-        if not component or len(component.encode("utf-8")) <= max_bytes:
+        if not component:
             return component
         suffix = ""
         body = component
@@ -1919,17 +2278,31 @@ class TransHandler:
             compound_match = _SUBTITLE_COMPOUND_EXT_RE.search(component)
             if compound_match and compound_match.start() > 0:
                 suffix = compound_match.group(1)
-                body = component[:compound_match.start()]
+                body = component[: compound_match.start()]
             else:
                 dot = component.rfind(".")
                 if dot > 0:
                     suffix = component[dot:]
                     body = component[:dot]
-        else:
-            year_match = _DIR_TRAILING_YEAR_RE.search(component)
-            if year_match and year_match.start() > 0:
-                suffix = year_match.group(1)
-                body = component[:year_match.start()]
+            suffix_bytes = len(suffix.encode("utf-8"))
+            stem_budget = max_bytes - suffix_bytes if suffix and suffix_bytes < max_bytes else max_bytes
+            if max_stem_bytes is not None:
+                stem_budget = min(stem_budget, max_stem_bytes)
+            if len(component.encode("utf-8")) <= max_bytes and len(body.encode("utf-8")) <= stem_budget:
+                return component
+            if suffix and suffix_bytes < max_bytes and stem_budget > 0:
+                trimmed = cls._truncate_filename_stem(body, stem_budget).rstrip(" .")
+                if trimmed:
+                    return f"{trimmed}{suffix}"
+            fallback = cls._truncate_utf8_bytes(component, max_bytes).rstrip(" .")
+            return fallback or cls._truncate_utf8_bytes(component, max_bytes)
+
+        if len(component.encode("utf-8")) <= max_bytes:
+            return component
+        meta_match = _DIR_TRAILING_YEAR_RE.search(component)
+        if meta_match and meta_match.start() > 0:
+            suffix = meta_match.group(1)
+            body = component[: meta_match.start()]
 
         suffix_bytes = len(suffix.encode("utf-8"))
         if suffix and suffix_bytes < max_bytes:
@@ -1941,33 +2314,90 @@ class TransHandler:
         return fallback or cls._truncate_utf8_bytes(component, max_bytes)
 
     @classmethod
+    def _normalize_rendered_segment(cls, part: str, *, is_file: bool) -> str:
+        """
+        规整渲染后的单路径段：去除控制字符与首尾空格、清理危险尾点及因空字段产生的双短横空洞。
+        """
+        cleaned = part.replace("\x00", "")
+        cleaned = _CONTROL_CHARS_RE.sub(" ", cleaned).strip()
+        if not cleaned or cleaned == "..":
+            return cleaned
+        if _PURE_DOTS_RE.fullmatch(cleaned):
+            # 非 ".." 的纯点目录名/文件名转为全角点，避免丢目录层或触发尾点非法
+            return "．" * len(cleaned)
+        if not is_file:
+            cleaned = cleaned.rstrip(" .")
+            if not cleaned:
+                return "．"
+            return cleaned
+
+        # 文件段仅对主干做空洞规整，绝不改动扩展名
+        dot = cleaned.rfind(".")
+        if dot > 0 and not cleaned[dot:].endswith(" "):
+            stem = cleaned[:dot]
+            ext = cleaned[dot:].rstrip(" .")
+            if ext == ".":
+                ext = ""
+        else:
+            stem = cleaned.rstrip(" .")
+            ext = ""
+
+        stem = _DOUBLE_DASH_GAP_RE.sub(" - ", stem)
+        stem = _DASH_BEFORE_PART_RE.sub(r"-\1\2", stem)
+        stem = _DASH_BEFORE_DOT_RE.sub(" - ", stem)
+        stem = _DASH_BEFORE_HYPHEN_RE.sub(" - ", stem)
+        stem = _DASH_BEFORE_BRACKET_RE.sub(" - ", stem)
+        stem = _TRAILING_DASH_GAP_RE.sub("", stem)
+        stem = _LEADING_DASH_GAP_RE.sub("", stem)
+        stem = stem.strip().rstrip(" .")
+        if not stem:
+            stem = "．"
+        return f"{stem}{ext}"
+
+    @classmethod
     def _sanitize_long_relative_path(
         cls,
         relative_path: Path,
         max_bytes: int = _MAX_PATH_COMPONENT_BYTES,
     ) -> Path:
         """
-        对渲染出的相对目标路径逐段检查，拦截目录穿越与盘符并安全截断超长目录名与文件名。
+        对渲染出的相对目标路径逐段检查，拦截目录穿越与非法盘符、规整空洞与控制字符，
+        并对超长目录名与文件名执行保尾截断。
         """
         raw_text = str(relative_path).replace("\\", "/")
-        raw_parts = [part for part in raw_text.split("/") if part and part != "."]
+        raw_parts = [part for part in raw_text.split("/") if part]
         if not raw_parts:
             return Path("")
         sanitized_parts: List[str] = []
         last_index = len(raw_parts) - 1
-        for idx, part in enumerate(raw_parts):
+        stem_cap = (
+            min(max_bytes, _MAX_FILENAME_STEM_BYTES)
+            if max_bytes > _SUBTITLE_SUFFIX_RESERVE_BYTES
+            else max_bytes
+        )
+        for idx, raw_part in enumerate(raw_parts):
+            part = cls._normalize_rendered_segment(raw_part, is_file=(idx == last_index))
+            if not part:
+                continue
             if part == "..":
                 raise ValueError(f"重命名路径包含非法目录穿越段 '..'：{relative_path}")
-            if len(part) >= 2 and part[1] == ":" and part[0].isalpha():
+            # 精准拦截真正盘符段（如 C:/... 拆出的裸 "C:"、C:.. 穿越，或 Windows 盘符相对路径），
+            # 避免误杀 POSIX 下合法单字母+冒号片名（如 L: Change the World / C: The Money...）。
+            if (
+                _BARE_DRIVE_PART_RE.fullmatch(part)
+                or _DRIVE_TRAVERSAL_PART_RE.match(part)
+                or (idx == 0 and SystemUtils.is_windows() and _WINDOWS_DRIVE_PREFIX_RE.match(part))
+            ):
                 raise ValueError(f"重命名路径包含非法盘符前缀：{relative_path}")
             sanitized_parts.append(
                 cls._truncate_path_component(
                     part,
                     max_bytes=max_bytes,
                     preserve_extension=(idx == last_index),
+                    max_stem_bytes=stem_cap if idx == last_index else None,
                 )
             )
-        return Path(*sanitized_parts)
+        return Path(*sanitized_parts) if sanitized_parts else Path("")
 
     @classmethod
     def extract_content_variant(
@@ -1976,40 +2406,133 @@ class TransHandler:
         title_prefix: Optional[str] = None,
     ) -> str:
         """
-        从文件名或元数据文本中提取归一化内容变体标识（如加更/纯享/花絮/彩蛋/未播/番外/采访/先导）；正片返回空串。
+        统一通过 ``ContentVariantMatcher`` 提取规范化内容变体标识；正片返回空字符串。
 
         :param text: 待检测的变体标识或文件名主干
-        :param title_prefix: 影片主标题，检测前会剥离以避免片名自带词汇误判
-        :return: 归一化内容变体标识，正片返回空字符串
+        :param title_prefix: 可选影片主标题（兼容既有签名，优先直接交由内容变体匹配器识别）
+        :return: 规范化内容变体标识（如 Plus、Preview、Pure、Extra），正片返回空字符串
         """
         if not text:
             return ""
         candidate = str(text).strip()
         if not candidate:
             return ""
-        if title_prefix:
-            escaped_prefix = re.escape(title_prefix.strip())
-            if escaped_prefix:
-                candidate = re.sub(escaped_prefix, " ", candidate, count=1, flags=re.IGNORECASE)
-        for variant_key, pattern in _CONTENT_VARIANT_PATTERNS:
-            if pattern.search(candidate):
-                return variant_key
-        return ""
+        matched = ContentVariantMatcher().match(title=candidate)
+        if matched or not title_prefix:
+            return matched
+        escaped_prefix = re.escape(title_prefix.strip())
+        if not escaped_prefix:
+            return ""
+        stripped = re.sub(escaped_prefix, " ", candidate, count=1, flags=re.IGNORECASE).strip()
+        return ContentVariantMatcher().match(title=stripped) if stripped else ""
 
     @classmethod
     def _resolve_content_variant(
         cls,
         explicit_variant: Optional[str],
-        stem: Optional[str],
+        stem: Optional[str] = None,
         title_prefix: Optional[str] = None,
     ) -> str:
         """
-        综合显式变体字段与文件名主干，解析最终用于版本隔离的归一化内容变体键。
+        综合显式变体字段与文件名主干，解析最终用于覆盖隔离与版本清理的归一化比较键。
+
+        已有明确的 ``explicit_variant``（如中文自定义变体 ``未播``）时直接归一化返回，
+        不再回传 ``ContentVariantMatcher().match`` 防止被内置词典二次塌缩。
+
+        :param explicit_variant: 元数据已识别的内容变体标识
+        :param stem: 文件名主干（兜底旧元数据未填充 ``content_variant`` 的场景）
+        :param title_prefix: 可选片名前缀（兼容旧签名）
+        :return: 小写归一化内容变体键；正片返回空字符串
         """
-        if explicit_variant:
-            normalized = cls.extract_content_variant(explicit_variant)
-            return normalized or explicit_variant.strip().upper()
-        return cls.extract_content_variant(stem, title_prefix=title_prefix)
+        if explicit_variant and str(explicit_variant).strip():
+            return normalize_content_variant_key(str(explicit_variant))
+        return normalize_content_variant_key(
+            cls.extract_content_variant(stem, title_prefix=title_prefix)
+        )
+
+    @classmethod
+    def _is_ep1_pilot_title_collision(cls, target_path: Path, target_variant: str) -> bool:
+        """
+        判断目标文件名中的 Pilot 是否属于欧美剧常规集号（非 E00）单集标题槽位（如 ``绝命毒师 - S01E01 - Pilot``），
+        避免正片洗版含英文单集名的同名在库文件被误拦。
+        """
+        if target_variant != "pilot":
+            return False
+        stem = target_path.stem or ""
+        if "先导片" in stem or _EXPLICIT_BRACKET_PILOT_RE.search(stem):
+            return False
+        return bool(_EPISODE_TITLE_PILOT_RE.search(stem))
+
+    @classmethod
+    def _check_cross_variant_overwrite_conflict(
+        cls,
+        source_variant: str,
+        raw_source_variant: Optional[str],
+        target_path: Path,
+    ) -> Optional[str]:
+        """
+        双向校验源与目标的内容变体是否冲突：
+        - 衍生撞正片、衍生撞不同衍生、正片撞已有衍生均拦截并返回清晰提示；
+        - 豁免欧美剧常规集号单集名（如 Secrets / Pilot）的同名正片洗版。
+        """
+        target_meta = MetaInfoPath(target_path)
+        raw_target_variant = (
+            target_meta.content_variant
+            or cls.extract_content_variant(target_path.stem)
+            or None
+        )
+        target_variant = cls._resolve_content_variant(
+            target_meta.content_variant,
+            target_path.stem,
+        )
+        if source_variant == target_variant:
+            return None
+        if not source_variant and cls._is_ep1_pilot_title_collision(
+            target_path, target_variant
+        ):
+            return None
+        source_label = raw_source_variant or "正片"
+        target_label = raw_target_variant or "正片"
+        return (
+            f"媒体库存在同名不同内容变体文件（当前：{source_label}，目标：{target_label}），"
+            "请在重命名格式中加入 {{variant}} 后再整理，已跳过以避免误覆盖"
+        )
+
+    @staticmethod
+    def _is_same_version_candidate(
+        target_meta: MetaBase,
+        candidate_meta: MetaBase,
+        *,
+        source_variant: Optional[str] = None,
+        target_stem: Optional[str] = None,
+        candidate_stem: Optional[str] = None,
+    ) -> bool:
+        """
+        按 ``(season, episode, part, content_variant)`` 四元组判断目录内已有视频是否属于
+        本次入库文件的同一内容旧版本，隔离多 Part（#5862）与不同内容变体（正片 vs 衍生）。
+
+        :param target_meta: 本次保留目标文件的识别结果
+        :param candidate_meta: 目录内候选已有文件的识别结果
+        :param source_variant: 源文件识别出的内容变体，兜底模板未写 ``{{variant}}`` 的场景
+        :param target_stem: 目标文件名主干（兜底未填充 ``content_variant`` 的元数据对象）
+        :param candidate_stem: 候选文件名主干（兜底未填充 ``content_variant`` 的元数据对象）
+        :return: 是否属于可清理的同内容旧版本
+        """
+        if candidate_meta.season != target_meta.season or candidate_meta.episode != target_meta.episode:
+            return False
+        if (target_meta.part or None) != (candidate_meta.part or None):
+            return False
+        expected_variant = TransHandler._resolve_content_variant(
+            source_variant or getattr(target_meta, "content_variant", None),
+            target_stem,
+            target_meta.name,
+        )
+        candidate_variant = TransHandler._resolve_content_variant(
+            getattr(candidate_meta, "content_variant", None),
+            candidate_stem,
+            candidate_meta.name,
+        )
+        return candidate_variant == expected_variant
 
     @staticmethod
     def _extract_explicit_version_tag(stem: str, meta: MetaBase) -> Optional[str]:
@@ -2055,14 +2578,8 @@ class TransHandler:
         target_posix = path.as_posix()
         season = meta.season
         episode = meta.episode
-        part = meta.part or None
         target_name = StringUtils.clear_upper(meta.name or "") if (not season and not episode) else ""
         target_year = str(meta.year).strip() if meta.year else ""
-        target_variant = cls._resolve_content_variant(
-            source_variant or getattr(meta, "content_variant", None),
-            path.stem,
-            meta.name,
-        )
         target_version_tag = cls._extract_explicit_version_tag(path.stem, meta)
         matched: list[FileItem] = []
         for media_file in media_files:
@@ -2084,7 +2601,15 @@ class TransHandler:
             if media_path == path:
                 continue
             filemeta = MetaInfoPath(media_path)
-            if filemeta.season != season or filemeta.episode != episode:
+            # 按 (season, episode, part, content_variant) 四元组隔离版本清理，
+            # 防止多 Part (#5862) 与综艺衍生内容互相误删
+            if not cls._is_same_version_candidate(
+                meta,
+                filemeta,
+                source_variant=source_variant,
+                target_stem=path.stem,
+                candidate_stem=media_path.stem,
+            ):
                 continue
             # 无季集信息（如扁平电影目录）时核对标准化片名与年份一致，避免洗版误删同目录同名不同年份老片
             if not season and not episode:
@@ -2095,14 +2620,6 @@ class TransHandler:
                 candidate_year = str(filemeta.year).strip() if filemeta.year else ""
                 if target_year and candidate_year and candidate_year != target_year:
                     continue
-            # 隔离内容变体（如正片 vs 加更/纯享/花絮），严禁衍生文件入库删除正片
-            candidate_variant = cls._resolve_content_variant(
-                getattr(filemeta, "content_variant", None),
-                media_path.stem,
-                filemeta.name,
-            )
-            if candidate_variant != target_variant:
-                continue
             # 多版本同目录带不同显式版本标签（如 [2160p] vs [1080p]）时互不删除
             if target_version_tag:
                 candidate_version_tag = cls._extract_explicit_version_tag(
@@ -2110,11 +2627,106 @@ class TransHandler:
                 )
                 if candidate_version_tag and candidate_version_tag != target_version_tag:
                     continue
-            # 严格匹配 Part，避免多 Part 文件之间或分片与完整文件之间互删 (issue #5862)
-            if part != (filemeta.part or None):
-                continue
             matched.append(media_file)
         return matched
+
+    @classmethod
+    def _iter_obsolete_companion_files(
+        cls,
+        media_files: list[FileItem],
+        obsolete_videos: list[FileItem],
+        path: Path,
+        exclude_path: Optional[str] = None,
+    ) -> list[FileItem]:
+        """
+        收集与已选定待删除旧版本视频严格同主干的伴随字幕（RMT_SUBEXT）与 .nfo 文件。
+
+        仅联动清理与被删旧视频主干完全匹配（且不归属于任何保留视频或衍生文件）的伴随文件，
+        防止洗版后残留孤儿字幕与 .nfo，同时绝不误删衍生 [Plus] 或其他版本的伴随文件。
+        """
+        if not obsolete_videos:
+            return []
+        media_exts = frozenset(ext.lstrip(".").lower() for ext in settings.RMT_MEDIAEXT)
+        sub_exts = frozenset(ext.lower() for ext in settings.RMT_SUBEXT)
+        target_str = str(path)
+        target_posix = path.as_posix()
+        new_stem = path.stem
+
+        obsolete_video_paths: set[str] = set()
+        obsolete_stems: list[str] = []
+        seen_stems: set[str] = set()
+        for old_video in obsolete_videos:
+            if old_video.path:
+                obsolete_video_paths.add(old_video.path)
+            old_stem = Path(old_video.name or old_video.path or "").stem
+            if old_stem and old_stem != new_stem and old_stem not in seen_stems:
+                seen_stems.add(old_stem)
+                obsolete_stems.append(old_stem)
+        if not obsolete_stems:
+            return []
+
+        # 收集同目录中所有保留视频的主干，防止短前缀旧视频误吞更长保留视频（如 .Plus）的伴随字幕
+        kept_video_stems: set[str] = {new_stem} if new_stem else set()
+        for item in media_files:
+            if item.type != "file" or not item.path or not item.extension:
+                continue
+            if item.extension.lower() in media_exts and item.path not in obsolete_video_paths:
+                kept_stem = Path(item.name or item.path).stem
+                if kept_stem:
+                    kept_video_stems.add(kept_stem)
+
+        companions: list[FileItem] = []
+        seen_paths: set[str] = set()
+        for candidate in media_files:
+            if candidate.type != "file" or not candidate.path or not candidate.extension:
+                continue
+            if (
+                candidate.path in (target_str, target_posix)
+                or candidate.path in obsolete_video_paths
+                or candidate.path in seen_paths
+                or (exclude_path and candidate.path == exclude_path)
+            ):
+                continue
+            ext_dot = f".{candidate.extension.lower()}"
+            if ext_dot != ".nfo" and ext_dot not in sub_exts:
+                continue
+            cand_name = candidate.name or Path(candidate.path).name
+            if not cand_name:
+                continue
+
+            matched_old = False
+            for old_stem in obsolete_stems:
+                if ext_dot == ".nfo":
+                    if cand_name.lower() == f"{old_stem}.nfo".lower():
+                        matched_old = True
+                        break
+                    continue
+
+                # 伴随字幕必须严格以 f"{old_stem}." 开头，且剩余中间段全部由合法字幕标签或碰撞序号构成
+                if not cand_name.startswith(f"{old_stem}."):
+                    continue
+                if any(
+                    len(kept_stem) > len(old_stem) and cand_name.startswith(f"{kept_stem}.")
+                    for kept_stem in kept_video_stems
+                ):
+                    continue
+                mid = cand_name[len(old_stem) : -len(ext_dot)]
+                if not mid:
+                    matched_old = True
+                    break
+                mid_tokens = [tok for tok in mid.lstrip(".").split(".") if tok]
+                if mid_tokens and all(
+                    cls._is_subtitle_tag_token(tok) or (tok.isdigit() and len(tok) <= 2)
+                    for tok in mid_tokens
+                ):
+                    matched_old = True
+                    break
+
+            if matched_old:
+                seen_paths.add(candidate.path)
+                companions.append(candidate)
+
+        return companions
 
     @classmethod
     def __delete_version_files(
@@ -2125,7 +2737,7 @@ class TransHandler:
         source_variant: Optional[str] = None,
     ) -> bool:
         """
-        删除目录下的所有同版本旧文件
+        删除目录下的所有同版本旧文件，并联动清理被删旧视频的同主干伴随字幕与 .nfo。
         :param storage_oper: 存储操作对象
         :param path: 新版本目标文件路径
         :param exclude_path: 需要额外保留的新文件路径
@@ -2147,17 +2759,51 @@ class TransHandler:
         if not media_files:
             logger.info(f"目录 {path.parent} 中没有文件")
             return False
-        # 删除文件
-        for media_file in cls._iter_matching_version_files(
+        # 筛选并删除旧版本视频文件
+        obsolete_videos = cls._iter_matching_version_files(
             media_files,
             path,
             meta,
             exclude_path=exclude_path,
             source_variant=source_variant,
-        ):
+        )
+        for media_file in obsolete_videos:
             logger.info(f"正在删除文件：{media_file.name}")
             storage_oper.delete(media_file)
+        # 联动清理归属于被删旧视频的伴随字幕与 .nfo
+        for companion_file in cls._iter_obsolete_companion_files(
+            media_files,
+            obsolete_videos,
+            path,
+            exclude_path=exclude_path,
+        ):
+            logger.info(f"正在联动清理旧版本伴随文件：{companion_file.name}")
+            storage_oper.delete(companion_file)
         return True
+
+    @staticmethod
+    def _sanitize_rename_dict_fields(rename_dict: dict) -> dict:
+        """
+        对单路径段字段执行兜底路径分隔符与目录穿越清洗，防止绕过 TemplateContextBuilder 注入额外目录层。
+        """
+        sanitized: dict = {}
+        for k, v in rename_dict.items():
+            if isinstance(k, str) and k.startswith("_"):
+                continue
+            if isinstance(k, str) and isinstance(v, str) and k in _SINGLE_SEGMENT_RENAME_FIELDS:
+                cleaned = v.replace("\x00", "")
+                cleaned = _CONTROL_CHARS_RE.sub(" ", cleaned).strip()
+                cleaned = cleaned.replace("/", "／").replace("\\", "＼")
+                if k in _STRICT_PATH_RENAME_FIELDS:
+                    cleaned = _MULTI_DOTS_RE.sub(lambda m: "．" * len(m.group(0)), cleaned)
+                elif _PURE_DOTS_RE.fullmatch(cleaned):
+                    cleaned = "．" * len(cleaned)
+                if k in _STRICT_PATH_RENAME_FIELDS and not cleaned:
+                    continue
+                sanitized[k] = cleaned
+            else:
+                sanitized[k] = v
+        return sanitized
 
     @staticmethod
     def get_rename_path(
@@ -2189,15 +2835,15 @@ class TransHandler:
         if build_event and build_event.event_data:
             rename_dict = build_event.event_data.rename_dict
 
-        # 使用受限沙箱环境渲染模板，并剥离下划线开头的内部原始对象（如 __meta__ / __mediainfo__）
+        # 使用受限沙箱环境渲染模板，并剥离下划线开头的内部原始对象（如 __meta__ / __mediainfo__），
+        # 同时对单段字段执行路径分隔符与 '..' 兜底清洗，防止字段注入额外目录层。
         safe_rename_dict = (
-            {
-                k: v
-                for k, v in rename_dict.items()
-                if not (isinstance(k, str) and k.startswith("_"))
-            }
+            TransHandler._sanitize_rename_dict_fields(rename_dict)
             if isinstance(rename_dict, dict)
             else {}
+        )
+        safe_rename_dict = TemplateHelper.dedupe_video_codec_bit(
+            template_string, safe_rename_dict
         )
         template = _RENAME_SANDBOX_ENV.from_string(template_string)
         # 渲染生成的字符串

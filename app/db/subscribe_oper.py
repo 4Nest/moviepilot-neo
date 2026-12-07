@@ -16,7 +16,14 @@ from app.db.models.subscribehistory import SubscribeHistory
 from app.helper.torrent import normalize_filter_payload
 from app.utils.media import MEDIA_SOURCE_ID_FIELDS, normalize_media_source, parse_media_key, resolve_media_identity
 
-INTEGER_FLAG_FIELDS = ("best_version", "best_version_full", "search_imdbid", "manual_total_episode", "skip_library_check")
+INTEGER_FLAG_FIELDS = (
+    "best_version",
+    "best_version_full",
+    "search_imdbid",
+    "manual_total_episode",
+    "skip_library_check",
+    "include_variants",
+)
 
 _ADD_SYNC_LOCKS_GUARD = threading.Lock()
 _ADD_SYNC_LOCKS: Dict[Tuple[Any, ...], List[Any]] = {}
@@ -115,6 +122,32 @@ def _normalize_optional_text(value: Optional[str]) -> Optional[str]:
     return normalized or None
 
 
+def _normalize_variant_type_list(value: Any) -> List[str]:
+    """将订阅衍生类型白名单归一化为去重后的非空字符串列表。"""
+    if value is None:
+        return []
+    raw_items: List[Any]
+    if isinstance(value, str):
+        raw_items = [part for part in value.replace("，", ",").split(",")]
+    elif isinstance(value, (list, tuple, set)):
+        raw_items = list(value)
+    else:
+        return []
+    result: List[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if item is None:
+            continue
+        cleaned = str(item).strip()
+        if not cleaned:
+            continue
+        key = cleaned.casefold()
+        if key not in seen:
+            seen.add(key)
+            result.append(cleaned)
+    return result
+
+
 def _normalize_integer_flags(payload: dict, fields: Tuple[str, ...] = INTEGER_FLAG_FIELDS) -> dict:
     """
     将历史兼容的布尔开关转换为整型值，避免 PostgreSQL 严格类型检查失败，
@@ -131,6 +164,10 @@ def _normalize_integer_flags(payload: dict, fields: Tuple[str, ...] = INTEGER_FL
     if "save_path" in normalized_payload:
         normalized_payload["save_path"] = _normalize_optional_text(
             normalized_payload["save_path"]
+        )
+    if "include_variant_types" in normalized_payload:
+        normalized_payload["include_variant_types"] = _normalize_variant_type_list(
+            normalized_payload.get("include_variant_types")
         )
     if "version_rules" in normalized_payload and normalized_payload["version_rules"] is not None:
         version_rules = copy.deepcopy(normalized_payload["version_rules"])
@@ -218,6 +255,10 @@ class SubscribeOper(DbOper):
             "description": mediainfo.overview,
             "search_imdbid": 1 if payload.get("search_imdbid") else 0,
             "skip_library_check": 1 if payload.get("skip_library_check") else 0,
+            "include_variants": 1 if payload.get("include_variants") else 0,
+            "include_variant_types": _normalize_variant_type_list(
+                payload.get("include_variant_types")
+            ),
             "date": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
         })
         payload = _normalize_integer_flags(payload)

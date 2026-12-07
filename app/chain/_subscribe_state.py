@@ -4,6 +4,7 @@ import copy
 import json
 import re
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from app import schemas
@@ -13,6 +14,13 @@ from app.core.context import Context, MediaInfo
 from app.core.meta import MetaBase
 from app.core.meta.releasegroup import ReleaseGroupsMatcher
 from app.core.meta.streamingplatform import StreamingPlatforms
+from app.core.meta.variant import (
+    ContentVariantMatcher,
+    extract_matched_variant_tokens,
+    get_variant_include_probes,
+    match_subtitle_safe,
+    normalize_content_variant_key,
+)
 from app.core.metainfo import MetaInfo
 from app.db.models.subscribe import Subscribe
 from app.helper.directory import validate_download_save_path
@@ -152,6 +160,8 @@ PRIVILEGED_SUBSCRIBE_WRITE_FIELDS = (
     "effect",
     "version_rules",
     "skip_library_check",
+    "include_variants",
+    "include_variant_types",
     "best_version",
     "best_version_full",
     "search_imdbid",
@@ -495,16 +505,29 @@ def _media_identities_match(target: Any, candidate: Any, *, supplement: Any = No
     return all(target_ids[src] == candidate_ids[src] for src in common_sources)
 
 
-def _slim_mediainfo_for_match(mediainfo: Optional[MediaInfo]) -> Optional[MediaInfo]:
+def _slim_mediainfo_for_match(
+    mediainfo: Optional[MediaInfo],
+    *,
+    keep_names: bool = True,
+) -> Optional[MediaInfo]:
     """
     构造用于订阅匹配与缓存回写的媒体信息轻量副本，不原地修改共享入参，
     同时保留 FilterModule.__match_tmdb 依赖的轻量元数据字段。
+
+    默认 ``keep_names=True`` 保留 ``names`` 别名/译名列表供 ``TorrentHelper.match_torrent``
+    执行英文发布名与中文别名复核；写入 RSS/爬虫缓存时显式传 ``keep_names=False``。
     """
     if not mediainfo:
         return mediainfo
     slim_fn = getattr(TorrentsChain, "_slim_mediainfo_for_cache", None)
     if callable(slim_fn):
-        return slim_fn(mediainfo)
+        try:
+            return slim_fn(mediainfo, keep_names=keep_names)
+        except TypeError:
+            slim = slim_fn(mediainfo)
+            if keep_names and slim is not None and hasattr(slim, "names"):
+                slim.names = list(getattr(mediainfo, "names", None) or [])
+            return slim
     # 兜底浅拷贝裁剪：严禁原地 clear()，保留 production_countries/genres/spoken_languages 等轻量过滤字段
     slim = copy.copy(mediainfo)
     for field_name, empty_val in (
@@ -514,7 +537,6 @@ def _slim_mediainfo_for_match(mediainfo: Optional[MediaInfo]) -> Optional[MediaI
         ("anilist_info", {}),
         ("seasons", {}),
         ("season_info", []),
-        ("names", []),
         ("actors", []),
         ("directors", []),
         ("production_companies", []),
@@ -524,6 +546,8 @@ def _slim_mediainfo_for_match(mediainfo: Optional[MediaInfo]) -> Optional[MediaI
     ):
         if hasattr(slim, field_name):
             setattr(slim, field_name, copy.deepcopy(empty_val))
+    if hasattr(slim, "names"):
+        slim.names = list(getattr(mediainfo, "names", None) or []) if keep_names else []
     for keep_field in ("production_countries", "genres", "spoken_languages"):
         if getattr(mediainfo, keep_field, None) is not None:
             setattr(slim, keep_field, copy.deepcopy(getattr(mediainfo, keep_field)))
@@ -2665,10 +2689,36 @@ def filter_subscribe_download_histories(
     ]
 
 
-def parse_downloaded_by_season_histories(histories: Optional[List[Any]]) -> Dict[int, set]:
+def _resolve_history_content_variant(history: Any) -> Optional[str]:
+    """从下载/整理历史记录的种子名、描述或目标路径解析内容变体规范标签；正片返回 None。"""
+    torrent_name = getattr(history, "torrent_name", None) or ""
+    torrent_desc = getattr(history, "torrent_description", None) or ""
+    dest = getattr(history, "dest", None) or ""
+    src = getattr(history, "src", None) or ""
+    matcher = ContentVariantMatcher()
+    for candidate in (torrent_name, Path(dest).stem if dest else "", Path(src).stem if src else ""):
+        if not candidate:
+            continue
+        matched = matcher.match(title=str(candidate))
+        if matched:
+            return matched
+    if torrent_desc:
+        matched = match_subtitle_safe(str(torrent_desc), title=str(torrent_name) if torrent_name else None)
+        if matched:
+            return matched
+    return None
+
+
+def parse_downloaded_by_season_histories(
+    histories: Optional[List[Any]],
+    *,
+    exclude_variants: bool = False,
+) -> Dict[int, set]:
     """从下载历史列表按季还原已下载集号映射，返回 ``{季号: {集号}}``（支持 S01-S02 等多季范围）。"""
     result: Dict[int, set] = {}
     for history in histories or []:
+        if exclude_variants and _resolve_history_content_variant(history):
+            continue
         season_nums = _parse_history_seasons(getattr(history, "seasons", None))
         if not season_nums:
             continue
@@ -2678,6 +2728,50 @@ def parse_downloaded_by_season_histories(histories: Optional[List[Any]]) -> Dict
             if parsed_episodes:
                 episodes.update(parsed_episodes)
     return result
+
+
+def parse_history_variant_keys(
+    histories: Optional[List[Any]],
+    *,
+    target_season: Optional[int] = None,
+    check_local_dest_exists: bool = False,
+) -> set[Tuple[int, int, str]]:
+    """
+    从下载或整理历史记录提取已覆盖的衍生内容槽位集合 ``{(season, episode, normalized_variant)}``。
+
+    - 若历史记录无明确集号（整季衍生合集），使用 ``episode = -1`` 标记整季槽位；
+    - ``check_local_dest_exists=True`` 时用于整理历史查重：仅计入成功且本地目标文件仍存在（或远端存储）的记录，
+      确保用户删除本地媒体库衍生文件后允许重新拉取。
+    """
+    keys: set[Tuple[int, int, str]] = set()
+    for history in histories or []:
+        if check_local_dest_exists:
+            if not getattr(history, "status", False):
+                continue
+            dest_storage = getattr(history, "dest_storage", None) or "local"
+            dest_path = getattr(history, "dest", None)
+            if dest_storage == "local" and dest_path and not Path(dest_path).exists():
+                continue
+        raw_variant = _resolve_history_content_variant(history)
+        norm_variant = normalize_content_variant_key(raw_variant)
+        if not norm_variant:
+            continue
+        season_nums = _parse_history_seasons(getattr(history, "seasons", None))
+        if not season_nums:
+            if target_season is not None:
+                season_nums = [target_season]
+            else:
+                continue
+        parsed_episodes = _parse_episode_numbers_text(getattr(history, "episodes", None))
+        for season_num in season_nums:
+            if target_season is not None and season_num != target_season:
+                continue
+            if parsed_episodes:
+                for ep in parsed_episodes:
+                    keys.add((season_num, int(ep), norm_variant))
+            else:
+                keys.add((season_num, -1, norm_variant))
+    return keys
 
 
 def compute_backfill_episodes_update(
@@ -3804,4 +3898,389 @@ def build_subscribe_added_report(
         "backdrop": mediainfo.get_backdrop_image(),
         "vote": mediainfo.vote_average,
         "description": mediainfo.overview,
+    }
+
+
+# 订阅 include 显式变体检测用的中性对照哨兵（不含任何变体词、制作组、分辨率），
+# 用于识别 ".*" / ".+" / "\w+" 等泛化通配正则，防止其误触发衍生放行。
+_NEUTRAL_INCLUDE_SENTINELS: Tuple[str, ...] = (
+    "",
+    "__MP_NEUTRAL_MAIN_EPISODE__",
+    "普通正片第一集",
+)
+
+
+def resolve_context_content_variant(
+    meta: Optional[MetaBase],
+    torrent_info: Optional[Any] = None,
+) -> Optional[str]:
+    """
+    提取候选上下文或入库元数据对应的内容变体标识；兼容旧 RSS 缓存未写入字段的兜底补全。
+
+    :param meta: 元数据对象
+    :param torrent_info: 可选种子信息对象（补全原标题与副标题）
+    :return: 规范化内容变体标识；正片返回 None
+    """
+    explicit = getattr(meta, "content_variant", None) if meta is not None else None
+    if explicit:
+        return str(explicit).strip() or None
+    # 若新版本 MetaInfo 已经显式赋值过 content_variant（即便为 None 表示确认正片），不重复扫描
+    if meta is not None and "content_variant" in getattr(meta, "__dict__", {}):
+        return None
+    title_candidate = (
+        getattr(torrent_info, "title", None)
+        or getattr(meta, "org_string", None)
+        or getattr(meta, "title", None)
+        or ""
+    )
+    subtitle_candidate = (
+        getattr(torrent_info, "description", None)
+        or getattr(meta, "subtitle", None)
+        or ""
+    )
+    matched = ContentVariantMatcher().match(title=title_candidate)
+    if not matched and subtitle_candidate:
+        matched = match_subtitle_safe(subtitle_candidate, title=title_candidate)
+    return matched or None
+
+
+def _strip_variant_tokens_for_ablation(text: str, tokens: Tuple[str, ...]) -> str:
+    """
+    从候选标题文本中仅剥离命中变体的衍生词片段，用于差分校验联合 include 正则是否真正依赖衍生词。
+    """
+    stripped = text
+    for token in sorted({tok.strip() for tok in tokens if tok and tok.strip()}, key=len, reverse=True):
+        escaped = re.escape(token)
+        if token.isascii():
+            stripped = re.sub(
+                rf"(?<![A-Za-z0-9]){escaped}(?![A-Za-z0-9])",
+                " ",
+                stripped,
+                flags=re.IGNORECASE,
+            )
+        else:
+            stripped = re.sub(escaped, " ", stripped, flags=re.IGNORECASE)
+    return stripped
+
+
+def normalize_include_variant_types(raw: Any) -> List[str]:
+    """将订阅允许的衍生类型配置归一化为去重后的非空字符串列表。"""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        items = raw.replace("，", ",").split(",")
+    elif isinstance(raw, (list, tuple, set)):
+        items = list(raw)
+    else:
+        return []
+    cleaned: List[str] = []
+    seen: set[str] = set()
+    for item in items:
+        if item is None:
+            continue
+        text = str(item).strip()
+        if not text:
+            continue
+        key = text.casefold()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(text)
+    return cleaned
+
+
+def resolve_allowed_variant_type_keys(raw: Any) -> set[str]:
+    """
+    将用户勾选的衍生类型白名单（支持英文规范标签、中文简称或自定义栏目名）转换为归一化比较键集合。
+    """
+    allowed: set[str] = set()
+    matcher = ContentVariantMatcher()
+    for item in normalize_include_variant_types(raw):
+        direct_key = normalize_content_variant_key(item)
+        if direct_key:
+            allowed.add(direct_key)
+        canonical = matcher.match(title=item)
+        if canonical:
+            canonical_key = normalize_content_variant_key(canonical)
+            if canonical_key:
+                allowed.add(canonical_key)
+    return allowed
+
+
+def subscription_uses_variant_companion_track(subscribe: Any) -> bool:
+    """
+    判断订阅是否启用「正片主轨 + 衍生伴随轨」双通道模式。
+
+    仅剧集订阅且开启 ``include_variants`` 时启用；启用后衍生单期走独立伴随轨道按
+    ``(season, episode, normalized_variant)`` 分桶下载与去重，永不扣减正片缺集或提前终结订阅。
+    """
+    media_type = _resolve_subscribe_media_type(getattr(subscribe, "type", None))
+    return media_type == MediaType.TV and bool(getattr(subscribe, "include_variants", 0))
+
+
+def is_variant_companion_context(
+    subscribe: Any,
+    context: Optional[Context],
+) -> bool:
+    """
+    判断单个候选资源是否应分流至衍生伴随轨。
+
+    特例：当订阅显式设置 ``start_episode == 0`` 且候选为 ``SxxE00`` 先导集（``Pilot`` 且仅含第 0 集）时，
+    仍归入正片主轨以正常推进第 0 集进度；其余所有非空变体在伴随轨启用时一律走独立伴随通道。
+    """
+    if context is None or not subscription_uses_variant_companion_track(subscribe):
+        return False
+    variant = resolve_context_content_variant(
+        getattr(context, "meta_info", None),
+        getattr(context, "torrent_info", None),
+    )
+    normalized = normalize_content_variant_key(variant)
+    if not normalized:
+        return False
+    meta = getattr(context, "meta_info", None)
+    ep_list = list(getattr(meta, "episode_list", None) or [])
+    if normalized == "pilot" and getattr(subscribe, "start_episode", None) == 0 and ep_list == [0]:
+        return False
+    return True
+
+
+def is_variant_companion_transfer(
+    subscribe: Any,
+    *,
+    content_variant: Optional[str],
+    transferred_episodes: Optional[set[int]] = None,
+) -> bool:
+    """
+    判断本次整理入库的衍生文件是否属于双通道伴随衍生，不应扣减正片订阅的 ``note`` 与 ``lack_episode``。
+    """
+    normalized = normalize_content_variant_key(content_variant)
+    if not normalized or not subscription_uses_variant_companion_track(subscribe):
+        return False
+    if (
+        normalized == "pilot"
+        and getattr(subscribe, "start_episode", None) == 0
+        and transferred_episodes == {0}
+    ):
+        return False
+    return True
+
+
+def describe_variant_skip_reason(subscribe: Any) -> str:
+    """
+    生成内容变体被订阅策略拦截时的精准日志原因，避免白名单拦截误报「默认仅追正片」。
+
+    :param subscribe: 目标订阅对象或版本运行视图
+    :return: 面向日志的简明跳过原因
+    """
+    if getattr(subscribe, "include_variants", 0):
+        allowed_types = normalize_include_variant_types(
+            getattr(subscribe, "include_variant_types", None)
+        )
+        if allowed_types:
+            return f"未命中衍生白名单（{'/'.join(allowed_types)}）"
+    return "默认仅追正片"
+
+
+def subscription_allows_content_variant(
+    subscribe: Any,
+    *,
+    content_variant: Optional[str],
+    source_title: str = "",
+    subtitle: str = "",
+) -> bool:
+    """
+    判断带内容变体的种子或入库文件是否允许归属当前订阅。
+
+    放行规则（默认双保险，仅追正片）：
+    1. 正片（``content_variant`` 为空）始终放行；
+    2. 订阅开启 ``include_variants`` 时：
+       - 若 ``include_variant_types`` 为空，全部变体放行；
+       - 若 ``include_variant_types`` 非空，仅放行命中白名单的规范变体；
+    3. 订阅未开启 ``include_variants`` 时，仅 ``start_episode=0`` 的 ``Pilot`` 或 ``include`` 正则显式匹配该变体时放行：
+       - 先用中性哨兵拦截 ``.*`` / ``.+`` / ``\\w+`` 等泛化通配正则；
+       - 对受控变体探测词（规范标签、对应中英文规范词、以及当前标题中实际命中变体的原始衍生词片段，
+         严禁掺入制作组与片名）执行正则检测，避免 ``include="ADWeb"`` 等普通规则误放行衍生资源；
+       - 兼容联合正则（如 ``Plus.*ADWeb`` / ``(?=.*ADWeb)(?=.*加更)``）：当原文本命中且剥离衍生词后
+         不再命中时，确认该正则显式依赖此衍生词并予以放行。
+
+    :param subscribe: 目标订阅对象或版本运行视图
+    :param content_variant: 候选资源或入库文件的内容变体标识
+    :param source_title: 候选源标题或文件名
+    :param subtitle: 可选副标题
+    :return: True 表示放行（允许选种/同步入库进度），False 表示隔离跳过
+    """
+    normalized_variant = normalize_content_variant_key(content_variant)
+    if not normalized_variant:
+        return True
+    if getattr(subscribe, "include_variants", 0):
+        allowed_keys = resolve_allowed_variant_type_keys(
+            getattr(subscribe, "include_variant_types", None)
+        )
+        if not allowed_keys:
+            return True
+        return normalized_variant in allowed_keys
+    # 显式配置从第 0 集（start_episode=0）开始追更的订阅，天然需要纳入 E00/Pilot 先导集
+    if normalized_variant == "pilot" and getattr(subscribe, "start_episode", None) == 0:
+        return True
+    include_rule = (getattr(subscribe, "include", None) or "").strip()
+    if not include_rule:
+        return False
+
+    base_probes = get_variant_include_probes(content_variant)
+    matched_tokens = extract_matched_variant_tokens(source_title, subtitle=subtitle)
+    raw_probes: List[str] = []
+    for item in (*base_probes, *matched_tokens):
+        cleaned_item = (item or "").strip()
+        if cleaned_item and cleaned_item not in raw_probes:
+            raw_probes.append(cleaned_item)
+
+    try:
+        cleaned_rule = validate_subscribe_regex_pattern("包含", include_rule)
+    except ValueError:
+        lowered_rule = include_rule.casefold()
+        return any(probe.casefold() in lowered_rule for probe in raw_probes)
+    if not cleaned_rule:
+        return False
+    try:
+        pattern = re.compile(cleaned_rule, re.IGNORECASE)
+    except re.error:
+        lowered_rule = include_rule.casefold()
+        return any(probe.casefold() in lowered_rule for probe in raw_probes)
+
+    # 中性哨兵拦截泛化通配正则（如 ".*" / ".+" / "\w+" / "[\u4e00-\u9fff]+"）
+    is_generic_wildcard = any(pattern.search(sentinel) for sentinel in _NEUTRAL_INCLUDE_SENTINELS)
+    if is_generic_wildcard:
+        lowered_rule = include_rule.casefold()
+        return any(probe.casefold() in lowered_rule for probe in raw_probes)
+
+    # 1. 受控变体探测词直接匹配（包含带边界点形态以兼容 r"\.Plus\."）
+    for probe in raw_probes:
+        if pattern.search(probe) or pattern.search(f".{probe}."):
+            return True
+
+    # 2. 差分剥离校验：支持联合条件（如 "(?=.*ADWeb)(?=.*Plus)"、"Plus.*ADWeb"），
+    # 仅当匹配结果决定性依赖衍生词时放行，普通 "ADWeb" / "2160p" 剥离后仍命中故被拒绝。
+    combined_source = " ".join(part for part in (source_title, subtitle) if part).strip()
+    ablation_tokens = matched_tokens or tuple(base_probes)
+    if combined_source and ablation_tokens and pattern.search(combined_source):
+        stripped_source = _strip_variant_tokens_for_ablation(combined_source, ablation_tokens)
+        if not pattern.search(stripped_source):
+            return True
+
+    return False
+
+
+def merge_download_facts_on_latest(
+    latest: Subscribe,
+    *,
+    covered_episodes: List[int],
+    written_priorities: Dict[str, int],
+    base_update: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    在订阅写锁内基于最新持久化行合并下载事实，防止旧快照覆盖并发线程已提交的进度（#7755）。
+
+    合并铁律：
+    - ``note`` 与最新行取集合并集，只增不丢；
+    - ``episode_priority`` 单集优先级只升不降；
+    - ``current_priority`` 整体优先级只升不降。
+
+    :param latest: 写锁内重新从 DB 读取的最新订阅行
+    :param covered_episodes: 本轮下载覆盖的集号列表
+    :param written_priorities: 本轮下载写入的单集优先级映射
+    :param base_update: 锁外预计算的基础更新字典（用于读取 current_priority / last_update）
+    :return: 应提交至数据库的最新合并载荷
+    """
+    merged: Dict[str, Any] = {}
+    if covered_episodes:
+        existing_note = {
+            int(ep)
+            for ep in (getattr(latest, "note", None) or [])
+            if not isinstance(ep, bool) and str(ep).isdigit()
+        }
+        merged["note"] = sorted(existing_note | {int(ep) for ep in covered_episodes})
+
+    if getattr(latest, "type", None) == MediaType.TV.value and (covered_episodes or written_priorities):
+        latest_priority = get_episode_priority(latest)
+        for ep_key, candidate_prio in (written_priorities or {}).items():
+            old_prio = latest_priority.get(str(ep_key))
+            if old_prio is None or candidate_prio > old_prio:
+                latest_priority[str(ep_key)] = candidate_prio
+        merged["episode_priority"] = latest_priority
+
+    if "current_priority" in base_update:
+        candidate_overall = base_update["current_priority"]
+        latest_overall = getattr(latest, "current_priority", None)
+        if candidate_overall is not None and (
+            latest_overall is None or candidate_overall > latest_overall
+        ):
+            merged["current_priority"] = candidate_overall
+
+    if merged and "last_update" in base_update:
+        merged["last_update"] = base_update["last_update"]
+    return merged
+
+
+def _prune_no_exists_with_episodes(
+    subscribe: Subscribe,
+    no_exists: Optional[Dict[Union[int, str], Dict[int, schemas.NotExistMediaInfo]]],
+    extra_covered: set[int],
+) -> Optional[Dict[Union[int, str], Dict[int, schemas.NotExistMediaInfo]]]:
+    """
+    从缺集映射副本中剔除并发新写入的已覆盖集号，避免锁外旧缺集快照把已入库/已下载集算回缺失。
+
+    注意：当某季全部剩余缺失集被并发覆盖后，必须移除该季条目而非留空列表，
+    否则 ``compute_lack_episode`` 会把空列表误判为整季缺失 ``total_episode``。
+    """
+    if not no_exists or not extra_covered:
+        return no_exists
+    pruned = copy.deepcopy(no_exists)
+    for media_key in _subscribe_media_keys(subscribe):
+        seasons = pruned.get(media_key)
+        if not isinstance(seasons, dict):
+            continue
+        season_info = seasons.get(subscribe.season)
+        if season_info is None or not getattr(season_info, "episodes", None):
+            continue
+        remaining = [
+            ep for ep in season_info.episodes if ep not in extra_covered
+        ]
+        if remaining:
+            season_info.episodes = remaining
+        else:
+            seasons.pop(subscribe.season, None)
+    return pruned
+
+
+def rebase_progress_fields_on_latest(
+    latest: Subscribe,
+    *,
+    stale_note: Optional[List[Any]],
+    no_exists: Optional[Dict[Union[int, str], Dict[int, schemas.NotExistMediaInfo]]] = None,
+    touch_last_update: Optional[bool] = False,
+) -> Dict[str, Any]:
+    """
+    在写锁内基于最新订阅行重算 ``lack_episode`` 与 ``current_priority``，
+    若锁前并发写入新增了 ``note`` 集号则自动从缺集映射中剔除，并返回真实变化字段。
+    """
+    stale_set = {
+        int(ep)
+        for ep in (stale_note or [])
+        if not isinstance(ep, bool) and str(ep).isdigit()
+    }
+    latest_set = {
+        int(ep)
+        for ep in (getattr(latest, "note", None) or [])
+        if not isinstance(ep, bool) and str(ep).isdigit()
+    }
+    concurrent_added = latest_set - stale_set
+    effective_no_exists = _prune_no_exists_with_episodes(latest, no_exists, concurrent_added)
+    recomputed = prepare_subscribe_progress_fields(
+        subscribe=latest,
+        no_exists=effective_no_exists,
+        touch_last_update=touch_last_update,
+    )
+    return {
+        key: value
+        for key, value in recomputed.items()
+        if getattr(latest, key, None) != value
     }

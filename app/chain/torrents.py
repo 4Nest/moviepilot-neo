@@ -13,6 +13,7 @@ from cachetools import TTLCache
 from fastapi.concurrency import run_in_threadpool
 
 from app.helper.site import SiteHealthSentinel, SitesHelper
+from app.helper.thread import ThreadHelper
 from app.utils.crypto import HashUtils
 
 from app.chain import ChainBase
@@ -38,12 +39,26 @@ class _RssRenewState:
     notified_at: Optional[float] = None
 
 
+@dataclass
+class _SiteRefreshOutcome:
+    """
+    单个站点在本轮刷新中的增量产出，用于在最终缓存锁内无冲突合并。
+    """
+    domain: str
+    cleared_no_cache: bool = False
+    new_contexts: Optional[List[Context]] = None
+    skipped: bool = False
+
+
 _RSS_RENEW_STATE_TTL = 24 * 3600
 _RSS_RENEW_RETRY_INITIAL = 5 * 60
 _RSS_RENEW_RETRY_MAX = 3600
+_REFRESH_MAX_CONCURRENCY = 6
 _rss_renew_lock = threading.Lock()
 _rss_renew_states: TTLCache = TTLCache(maxsize=512, ttl=_RSS_RENEW_STATE_TTL)
 _torrents_cache_lock = threading.Lock()
+_refresh_sites_lock = threading.Lock()
+_refreshing_sites: set[str] = set()
 _rss_health_local = threading.local()
 
 
@@ -83,10 +98,15 @@ def build_legacy_torrent_cache_hash(torrent: Optional[TorrentInfo]) -> str:
     )
 
 
-def slim_mediainfo_for_cache(mediainfo: Optional[MediaInfo]) -> Optional[MediaInfo]:
+def slim_mediainfo_for_cache(
+    mediainfo: Optional[MediaInfo],
+    *,
+    keep_names: bool = False,
+) -> Optional[MediaInfo]:
     """
-    构造用于缓存落盘的媒体信息轻量副本，不原地修改入参，
+    构造用于缓存落盘或订阅匹配的媒体信息轻量副本，不原地修改入参，
     同时保留 FilterModule.__match_tmdb 依赖的轻量元数据字段。
+    当 ``keep_names=True`` 时保留 ``names`` 别名/译名列表供标题复核使用。
     """
     if not mediainfo:
         return mediainfo
@@ -97,7 +117,7 @@ def slim_mediainfo_for_cache(mediainfo: Optional[MediaInfo]) -> Optional[MediaIn
     slim.anilist_info = {}
     slim.seasons = {}
     slim.season_info = []
-    slim.names = []
+    slim.names = list(getattr(mediainfo, "names", None) or []) if keep_names else []
     slim.actors = []
     slim.directors = []
     slim.production_companies = []
@@ -501,11 +521,15 @@ class TorrentsChain(ChainBase):
         return (StringUtils.clear_upper(value or "") or "").strip()
 
     @staticmethod
-    def _slim_mediainfo_for_cache(mediainfo: Optional[MediaInfo]) -> Optional[MediaInfo]:
+    def _slim_mediainfo_for_cache(
+        mediainfo: Optional[MediaInfo],
+        *,
+        keep_names: bool = False,
+    ) -> Optional[MediaInfo]:
         """
         构造用于缓存落盘的媒体信息轻量副本，委托模块级实现供外部复用。
         """
-        return slim_mediainfo_for_cache(mediainfo)
+        return slim_mediainfo_for_cache(mediainfo, keep_names=keep_names)
 
     @staticmethod
     def _context_signature(context: Optional[Context]) -> Tuple[str, str]:
@@ -773,79 +797,75 @@ class TorrentsChain(ChainBase):
             del rss_items
         return ret_torrents
 
-    def refresh(
-            self,
-            stype: Optional[str] = None,
-            sites: List[int] = None,
-            progress_callback: Optional[Callable[..., None]] = None,
-    ) -> Dict[str, List[Context]]:
+    @staticmethod
+    def _is_no_cache_site(domain: str) -> bool:
         """
-        刷新站点最新资源，识别并缓存起来
-        :param stype: 强制指定缓存类型，spider:爬虫缓存，rss:rss缓存
-        :param sites: 强制指定站点ID列表，为空则读取设置的订阅站点
-        :param progress_callback: 资源刷新进度更新回调
+        判断站点是否不需要缓存，忽略空白或空字符串关键字防止全站误匹配。
         """
+        raw_keys = settings.NO_CACHE_SITE_KEY or ""
+        for url_key in raw_keys.split(','):
+            key = url_key.strip()
+            if key and key in domain:
+                return True
+        return False
 
-        def __is_no_cache_site(_domain: str) -> bool:
-            """
-            判断站点是否不需要缓存，忽略空白或空字符串关键字防止全站误匹配。
-            """
-            raw_keys = settings.NO_CACHE_SITE_KEY or ""
-            for url_key in raw_keys.split(','):
-                key = url_key.strip()
-                if key and key in _domain:
-                    return True
-            return False
+    @staticmethod
+    def _build_dedup_signature(item: Optional[TorrentInfo]) -> Tuple[str, str, str, Any]:
+        """
+        构造同站同轮及缓存去重签名，纳入 enclosure 与 size，防止同标题多版本被误吞。
+        """
+        item_enclosure = (getattr(item, "enclosure", None) or "").strip()
+        item_size = getattr(item, "size", None) or 0
+        return (
+            getattr(item, "title", None) or "",
+            getattr(item, "description", None) or "",
+            item_enclosure,
+            item_size,
+        )
 
-        # 刷新类型
-        if not stype:
-            stype = settings.SUBSCRIBE_MODE
+    @staticmethod
+    def _refresh_concurrency(total_indexers: int) -> int:
+        """
+        计算本轮多站刷新的有界并发工作数：单站不启额外线程，多站受线程池大小与上限双重约束。
+        """
+        if total_indexers <= 1:
+            return max(total_indexers, 0)
+        configured_pool = getattr(settings.CONF, "threadpool", None) or 4
+        max_workers = max(1, min(int(configured_pool), _REFRESH_MAX_CONCURRENCY))
+        return min(total_indexers, max_workers)
 
-        # 刷新站点
-        if not sites:
-            sites = SystemConfigOper().get(SystemConfigKey.RssSites) or []
-
-        # 读取指定模式的缓存，防止跨模式串读与污染
-        with _torrents_cache_lock:
-            torrents_cache = self._get_torrents_compat(stype=stype)
-
-        # 缓存过滤掉无效种子
-        for _domain, _torrents in torrents_cache.items():
-            torrents_cache[_domain] = [_torrent for _torrent in _torrents
-                                       if not TorrentHelper().is_invalid(_torrent.torrent_info.enclosure)]
-
-        # 需要刷新的站点domain
-        domains = []
-        indexers = [
-            indexer for indexer in SitesHelper().get_indexers()
-            if not sites or indexer.get("id") in sites
-        ]
-        total_indexers = len(indexers)
-        if progress_callback:
-            progress_callback(
-                value=0,
-                text=f"开始刷新站点资源，共 {total_indexers} 个站点 ...",
-                data={"total": total_indexers, "finished": 0},
+    @classmethod
+    def _context_snapshot_fingerprint(cls, contexts: List[Context]) -> List[Tuple[Tuple[str, str, str, Any], int, bool]]:
+        """
+        生成单个站点缓存列表的轻量内容指纹，用于精确判定合并后是否发生实际变更。
+        """
+        return [
+            (
+                cls._build_dedup_signature(getattr(ctx, "torrent_info", None)),
+                getattr(ctx, "media_recognize_fail_count", 0) or 0,
+                bool(getattr(ctx, "candidate_recognized", False)),
             )
-        # 遍历站点缓存资源
-        for index, indexer in enumerate(indexers, start=1):
-            if global_vars.is_system_stopped:
-                break
-            if progress_callback:
-                progress_callback(
-                    value=(index - 1) / total_indexers * 100 if total_indexers else 100,
-                    text=(
-                        f"正在刷新站点资源（{index}/{total_indexers}）"
-                        f"{indexer.get('name')} ..."
-                    ),
-                    data={
-                        "total": total_indexers,
-                        "finished": index - 1,
-                        "current": indexer.get("id"),
-                    },
-                )
-            domain = StringUtils.get_url_domain(indexer.get("domain"))
-            domains.append(domain)
+            for ctx in contexts
+        ]
+
+    def _refresh_single_indexer(
+            self,
+            indexer: dict,
+            stype: str,
+            cached_contexts: List[Context],
+    ) -> _SiteRefreshOutcome:
+        """
+        在缓存写锁外独占执行单个站点的抓取、去重与媒体识别，保证同站点绝不并发重入。
+        """
+        domain = StringUtils.get_url_domain(indexer.get("domain"))
+        site_lock_key = domain or f"site:{indexer.get('id')}"
+        with _refresh_sites_lock:
+            if site_lock_key in _refreshing_sites:
+                logger.info(f"站点 {indexer.get('name')}（{domain}）正在刷新中，跳过并发重入")
+                return _SiteRefreshOutcome(domain=domain, skipped=True)
+            _refreshing_sites.add(site_lock_key)
+
+        try:
             # spider 模式后续由 IndexerModule.__search_check 占位半开试探，此处仅做只读预检避免自锁
             circuit_open, circuit_until = SiteHealthSentinel.is_circuit_open(
                 domain,
@@ -856,11 +876,15 @@ class TorrentsChain(ChainBase):
                     f"{indexer.get('name')} 处于站点健康熔断保护期，"
                     f"本轮跳过资源刷新，恢复时间：{circuit_until}"
                 )
-                continue
+                return _SiteRefreshOutcome(domain=domain, skipped=True)
+
             prev_reported = getattr(_rss_health_local, "reported_domains", None)
             site_reported: set[str] = set()
             if stype != "spider":
                 _rss_health_local.reported_domains = site_reported
+
+            cleared_no_cache = False
+            new_contexts: List[Context] = []
             try:
                 torrents: List[TorrentInfo] = []
                 if stype == "spider":
@@ -893,7 +917,7 @@ class TorrentsChain(ChainBase):
                             SiteHealthSentinel.record_failure(domain, error_reason=str(err))
                             site_reported.add(domain)
                         logger.error(f"站点 {indexer.get('name')} RSS刷新异常：{err}")
-                        continue
+                        return _SiteRefreshOutcome(domain=domain, skipped=True)
                     if domain not in site_reported:
                         if torrents:
                             SiteHealthSentinel.record_success(domain)
@@ -907,19 +931,8 @@ class TorrentsChain(ChainBase):
                 seen_signatures = set()
                 seen_enclosures = set()
                 unique_torrents: List[TorrentInfo] = []
-
-                def _build_dedup_signature(item: TorrentInfo) -> Tuple[str, str, str, Any]:
-                    item_enclosure = (getattr(item, "enclosure", None) or "").strip()
-                    item_size = getattr(item, "size", None) or 0
-                    return (
-                        getattr(item, "title", None) or "",
-                        getattr(item, "description", None) or "",
-                        item_enclosure,
-                        item_size,
-                    )
-
                 for torrent in torrents:
-                    signature = _build_dedup_signature(torrent)
+                    signature = self._build_dedup_signature(torrent)
                     enclosure = signature[2]
                     if signature in seen_signatures or (enclosure and enclosure in seen_enclosures):
                         continue
@@ -930,26 +943,30 @@ class TorrentsChain(ChainBase):
                 # 取前N条
                 torrents = unique_torrents[:settings.CONF.refresh]
                 if torrents:
-                    if __is_no_cache_site(domain):
-                        # 不需要缓存的站点，直接处理
+                    if self._is_no_cache_site(domain):
+                        # 不需要缓存的站点，直接处理并清空该站旧缓存
                         logger.info(f'{indexer.get("name")} 有 {len(torrents)} 个种子 (不缓存)')
-                        torrents_cache[domain] = []
+                        cleared_no_cache = True
                     else:
-                        # 过滤出没有处理过的种子 - 优化：使用集合查找，避免重复创建字符串列表
+                        # 过滤出没有处理过的种子 - 使用集合查找，避免重复创建字符串列表
                         cached_signatures = {
-                            _build_dedup_signature(t.torrent_info)
-                            for t in torrents_cache.get(domain) or []
+                            self._build_dedup_signature(t.torrent_info)
+                            for t in cached_contexts
+                            if getattr(t, "torrent_info", None)
                         }
                         torrents = [
                             torrent for torrent in torrents
-                            if _build_dedup_signature(torrent) not in cached_signatures
+                            if self._build_dedup_signature(torrent) not in cached_signatures
                         ]
                     if torrents:
                         logger.info(f'{indexer.get("name")} 有 {len(torrents)} 个新种子')
                     else:
                         logger.info(f'{indexer.get("name")} 没有新种子')
-                        continue
-                    new_contexts: List[Context] = []
+                        return _SiteRefreshOutcome(
+                            domain=domain,
+                            cleared_no_cache=cleared_no_cache,
+                            new_contexts=[],
+                        )
                     try:
                         for torrent in torrents:
                             if global_vars.is_system_stopped:
@@ -1017,49 +1034,233 @@ class TorrentsChain(ChainBase):
                                 context.media_recognize_fail_count = 1
                             new_contexts.append(context)
                     finally:
-                        if new_contexts:
-                            existing_contexts = torrents_cache.get(domain) or []
-                            merged_contexts = new_contexts + existing_contexts
-                            if settings.CONF.torrents and len(merged_contexts) > settings.CONF.torrents:
-                                # 保留最新前 N 条种子，避免截断淘汰本轮刚刷出的最新资源
-                                merged_contexts = merged_contexts[:settings.CONF.torrents]
-                            torrents_cache[domain] = merged_contexts
                         torrents.clear()
                         del torrents
                 else:
                     logger.info(f'{indexer.get("name")} 没有获取到种子')
             except Exception as err:
                 logger.error(f"刷新站点 {indexer.get('name')} 资源失败，已跳过该站点：{err}")
+                if not new_contexts and not cleared_no_cache:
+                    return _SiteRefreshOutcome(domain=domain, skipped=True)
             finally:
                 if stype != "spider":
                     if domain not in site_reported:
                         SiteHealthSentinel.release_half_open(domain)
                     _rss_health_local.reported_domains = prev_reported
 
-        # 并发安全保存缓存到本地，合并刷新期间可能由订阅匹配回写的识别失败计数
-        cache_file = self._spider_file if stype == "spider" else self._rss_file
-        with _torrents_cache_lock:
-            latest_cache = self._get_torrents_compat(stype=stype)
-            for _domain, _contexts in torrents_cache.items():
-                latest_by_sig = {}
-                for latest_ctx in latest_cache.get(_domain) or []:
-                    sig, enc = self._context_signature(latest_ctx)
-                    if enc:
-                        latest_by_sig[("enc", enc)] = latest_ctx
-                    if sig:
-                        latest_by_sig[("sig", sig)] = latest_ctx
-                for ctx in _contexts:
-                    sig, enc = self._context_signature(ctx)
-                    latest_ctx = (
-                        latest_by_sig.get(("enc", enc)) if enc else None
-                    ) or latest_by_sig.get(("sig", sig))
-                    if latest_ctx is not None:
-                        ctx.media_recognize_fail_count = max(
-                            getattr(ctx, "media_recognize_fail_count", 0) or 0,
-                            getattr(latest_ctx, "media_recognize_fail_count", 0) or 0,
-                        )
-            self.save_cache(torrents_cache, cache_file)
+            return _SiteRefreshOutcome(
+                domain=domain,
+                cleared_no_cache=cleared_no_cache,
+                new_contexts=new_contexts,
+            )
+        finally:
+            with _refresh_sites_lock:
+                _refreshing_sites.discard(site_lock_key)
 
+    def refresh(
+            self,
+            stype: Optional[str] = None,
+            sites: List[int] = None,
+            progress_callback: Optional[Callable[..., None]] = None,
+    ) -> Dict[str, List[Context]]:
+        """
+        刷新站点最新资源，识别并缓存起来
+        :param stype: 强制指定缓存类型，spider:爬虫缓存，rss:rss缓存
+        :param sites: 强制指定站点ID列表，为空则读取设置的订阅站点
+        :param progress_callback: 资源刷新进度更新回调
+        """
+        # 刷新类型
+        if not stype:
+            stype = settings.SUBSCRIBE_MODE
+
+        # 刷新站点
+        if not sites:
+            sites = SystemConfigOper().get(SystemConfigKey.RssSites) or []
+
+        # 读取指定模式的缓存副本用于预去重，防止跨模式串读与并发线程原地污染；
+        # 同时追踪旧缓存兼容清洗（如 HTML 描述或缺失字段回填），确保旧格式首次刷新时落盘升级。
+        prev_compat_flag = getattr(_rss_health_local, "compat_migrated_flag", None)
+        compat_migrated_flag = [False]
+        _rss_health_local.compat_migrated_flag = compat_migrated_flag
+        try:
+            with _torrents_cache_lock:
+                initial_cache = self._get_torrents_compat(stype=stype)
+
+            torrent_helper = TorrentHelper()
+            base_cache: Dict[str, List[Context]] = {
+                _domain: [
+                    _torrent for _torrent in (_torrents or [])
+                    if getattr(_torrent, "torrent_info", None)
+                    and not torrent_helper.is_invalid(_torrent.torrent_info.enclosure)
+                ]
+                for _domain, _torrents in (initial_cache or {}).items()
+            }
+
+            indexers = [
+                indexer for indexer in SitesHelper().get_indexers()
+                if not sites or indexer.get("id") in sites
+            ]
+            total_indexers = len(indexers)
+            if progress_callback:
+                progress_callback(
+                    value=0,
+                    text=f"开始刷新站点资源，共 {total_indexers} 个站点 ...",
+                    data={"total": total_indexers, "finished": 0},
+                )
+
+            # 不同站点的抓取与识别互不依赖：按有界并发工作池执行，本线程始终参与消费任务，
+            # 即使共享线程池已满也能由本线程独立完成全部站点，并在退出前取消未启动队列任务避免死锁。
+            outcomes: Dict[int, _SiteRefreshOutcome] = {}
+            state = {"next": 0, "finished": 0}
+            state_lock = threading.Lock()
+
+            def _next_indexer() -> Optional[Tuple[int, dict]]:
+                with state_lock:
+                    if global_vars.is_system_stopped or state["next"] >= total_indexers:
+                        return None
+                    position = state["next"]
+                    state["next"] += 1
+                    indexer = indexers[position]
+                    if progress_callback:
+                        progress_callback(
+                            value=state["finished"] / total_indexers * 100 if total_indexers else 100,
+                            text=(
+                                f"正在刷新站点资源（{position + 1}/{total_indexers}）"
+                                f"{indexer.get('name')} ..."
+                            ),
+                            data={
+                                "total": total_indexers,
+                                "finished": state["finished"],
+                                "current": indexer.get("id"),
+                            },
+                        )
+                    return position, indexer
+
+            def _worker() -> None:
+                while (claimed := _next_indexer()) is not None:
+                    position, indexer = claimed
+                    domain = StringUtils.get_url_domain(indexer.get("domain"))
+                    outcome = self._refresh_single_indexer(
+                        indexer=indexer,
+                        stype=stype,
+                        cached_contexts=base_cache.get(domain) or [],
+                    )
+                    with state_lock:
+                        outcomes[position] = outcome
+                        state["finished"] += 1
+
+            workers = self._refresh_concurrency(total_indexers)
+            futures = [ThreadHelper().submit(_worker) for _ in range(max(workers - 1, 0))]
+            try:
+                _worker()
+            finally:
+                for future in futures:
+                    if not future.cancel():
+                        future.result()
+
+            domains: List[str] = []
+            ordered_outcomes: List[_SiteRefreshOutcome] = []
+            for position in sorted(outcomes):
+                outcome = outcomes[position]
+                domains.append(outcome.domain)
+                ordered_outcomes.append(outcome)
+
+            # 并发安全合并最新缓存并仅在发生实际变更时写盘，避免无变化轮次反复整包序列化写盘/写 Redis
+            cache_file = self._spider_file if stype == "spider" else self._rss_file
+            max_torrents = settings.CONF.torrents
+            with _torrents_cache_lock:
+                latest_cache = self._get_torrents_compat(stype=stype)
+                merged_cache: Dict[str, List[Context]] = {}
+                changed = compat_migrated_flag[0]
+
+                for _domain, _torrents in (latest_cache or {}).items():
+                    original_list = list(_torrents or [])
+                    cleaned_list = [
+                        _torrent for _torrent in original_list
+                        if getattr(_torrent, "torrent_info", None)
+                        and not torrent_helper.is_invalid(_torrent.torrent_info.enclosure)
+                    ]
+                    if len(cleaned_list) != len(original_list):
+                        changed = True
+                    merged_cache[_domain] = cleaned_list
+
+                for outcome in ordered_outcomes:
+                    domain = outcome.domain
+                    if outcome.skipped:
+                        continue
+                    existing_list = merged_cache.get(domain) or []
+                    latest_by_sig: Dict[Tuple[str, str], Context] = {}
+                    for latest_ctx in existing_list:
+                        sig, enc = self._context_signature(latest_ctx)
+                        if enc:
+                            latest_by_sig[("enc", enc)] = latest_ctx
+                        if sig:
+                            latest_by_sig[("sig", sig)] = latest_ctx
+
+                    new_contexts = list(outcome.new_contexts or [])
+                    if outcome.cleared_no_cache:
+                        for ctx in new_contexts:
+                            sig, enc = self._context_signature(ctx)
+                            latest_ctx = (
+                                latest_by_sig.get(("enc", enc)) if enc else None
+                            ) or latest_by_sig.get(("sig", sig))
+                            if latest_ctx is not None:
+                                ctx.media_recognize_fail_count = max(
+                                    getattr(ctx, "media_recognize_fail_count", 0) or 0,
+                                    getattr(latest_ctx, "media_recognize_fail_count", 0) or 0,
+                                )
+                        candidate_list = new_contexts
+                        if max_torrents and len(candidate_list) > max_torrents:
+                            candidate_list = candidate_list[:max_torrents]
+                        if (
+                            self._context_snapshot_fingerprint(candidate_list)
+                            != self._context_snapshot_fingerprint(existing_list)
+                        ):
+                            merged_cache[domain] = candidate_list
+                            changed = True
+                        elif candidate_list:
+                            merged_cache[domain] = candidate_list
+                    elif new_contexts:
+                        existing_signatures = {
+                            self._build_dedup_signature(ctx.torrent_info)
+                            for ctx in existing_list
+                            if getattr(ctx, "torrent_info", None)
+                        }
+                        truly_new: List[Context] = []
+                        for ctx in new_contexts:
+                            if self._build_dedup_signature(ctx.torrent_info) in existing_signatures:
+                                continue
+                            sig, enc = self._context_signature(ctx)
+                            latest_ctx = (
+                                latest_by_sig.get(("enc", enc)) if enc else None
+                            ) or latest_by_sig.get(("sig", sig))
+                            if latest_ctx is not None:
+                                ctx.media_recognize_fail_count = max(
+                                    getattr(ctx, "media_recognize_fail_count", 0) or 0,
+                                    getattr(latest_ctx, "media_recognize_fail_count", 0) or 0,
+                                )
+                            truly_new.append(ctx)
+                            existing_signatures.add(self._build_dedup_signature(ctx.torrent_info))
+                        if truly_new:
+                            merged_list = truly_new + existing_list
+                            if max_torrents and len(merged_list) > max_torrents:
+                                # 保留最新前 N 条种子，避免截断淘汰本轮刚刷出的最新资源
+                                merged_list = merged_list[:max_torrents]
+                            merged_cache[domain] = merged_list
+                            changed = True
+                        elif max_torrents and len(existing_list) > max_torrents:
+                            merged_cache[domain] = existing_list[:max_torrents]
+                            changed = True
+                    elif domain in merged_cache and max_torrents and len(existing_list) > max_torrents:
+                        merged_cache[domain] = existing_list[:max_torrents]
+                        changed = True
+
+                if changed:
+                    self.save_cache(merged_cache, cache_file)
+        finally:
+            _rss_health_local.compat_migrated_flag = prev_compat_flag
+
+        torrents_cache = merged_cache
         # 去除不在站点范围内的缓存种子
         if sites and torrents_cache:
             torrents_cache = {k: v for k, v in torrents_cache.items() if k in domains}
@@ -1074,18 +1275,30 @@ class TorrentsChain(ChainBase):
         return torrents_cache
 
     @staticmethod
-    def _ensure_context_compatibility(torrents_cache: Dict[str, List[Context]], stype: Optional[str] = None):
+    def _ensure_context_compatibility(
+            torrents_cache: Dict[str, List[Context]],
+            stype: Optional[str] = None,
+    ) -> bool:
         """
-        确保Context对象的兼容性，为旧版本添加缺失的字段
+        确保Context对象的兼容性，为旧版本添加缺失的字段，返回是否发生了兼容修复。
         """
+        migrated = False
         for domain, contexts in torrents_cache.items():
             for context in contexts:
                 context_fields = vars(context)
                 # 旧缓存可能含 RSS 的 HTML 正文；在签名比较和识别前清理，刷新时自然落盘。
                 if context.torrent_info:
-                    context.torrent_info.description = StringUtils.strip_html(context.torrent_info.description)
+                    orig_desc = context.torrent_info.description
+                    cleaned_desc = StringUtils.strip_html(orig_desc)
+                    if cleaned_desc != orig_desc:
+                        context.torrent_info.description = cleaned_desc
+                        migrated = True
                 if context.meta_info:
-                    context.meta_info.subtitle = StringUtils.strip_html(context.meta_info.subtitle)
+                    orig_sub = context.meta_info.subtitle
+                    cleaned_sub = StringUtils.strip_html(orig_sub)
+                    if cleaned_sub != orig_sub:
+                        context.meta_info.subtitle = cleaned_sub
+                        migrated = True
                 # 旧 pickle 实例会读到 dataclass 类默认值，必须检查实例字段，避免跳过兼容回填。
                 if "media_recognize_fail_count" not in context_fields:
                     context.media_recognize_fail_count = 0
@@ -1094,20 +1307,30 @@ class TorrentsChain(ChainBase):
                             resolve_media_identity(media=context.media_info)
                     ):
                         context.media_recognize_fail_count = 1
+                    migrated = True
                 if "resource_source" not in context_fields:
                     context.resource_source = "spider" if stype == "spider" else "rss"
+                    migrated = True
                 if "candidate_recognized" not in context_fields:
                     context.candidate_recognized = bool(
                         context.media_info
                         and all(resolve_media_identity(media=context.media_info))
                     )
+                    migrated = True
                 if "match_source" not in context_fields:
                     context.match_source = (
                         TorrentsChain._get_media_id_match_source(context.media_info)
                         if context.candidate_recognized else "unknown"
                     )
+                    migrated = True
                 if "media_info_is_target" not in context_fields:
                     context.media_info_is_target = False
+                    migrated = True
+        if migrated:
+            flag = getattr(_rss_health_local, "compat_migrated_flag", None)
+            if isinstance(flag, list) and flag:
+                flag[0] = True
+        return migrated
 
     @staticmethod
     def _get_media_id_match_source(mediainfo: Optional[MediaInfo]) -> str:

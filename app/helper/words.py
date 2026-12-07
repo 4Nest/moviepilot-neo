@@ -11,6 +11,7 @@ _WORDS_TABLE_TO_CONFIG_KEY: Dict[str, str] = {
     "releaseGroups": SystemConfigKey.CustomReleaseGroups.value,
     "customization": SystemConfigKey.Customization.value,
     "excludeWords": SystemConfigKey.TransferExcludeWords.value,
+    "contentVariantRules": SystemConfigKey.ContentVariantRules.value,
 }
 
 

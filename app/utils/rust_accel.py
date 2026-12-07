@@ -79,6 +79,8 @@ def filter_torrents(
     """
     if not is_enabled():
         return None
+    if _rule_set_uses_any_of(rule_set) and not supports_filter_rule_any_of():
+        return None
     try:
         args = (
             groups,
@@ -192,6 +194,21 @@ def find_metainfo(title: str) -> Optional[dict]:
 def supports_anime_episode_revision() -> bool:
     """按扩展能力标记启用动漫修订版解析，兼容未更新的安装包。"""
     return is_enabled() and getattr(_moviepilot_rust, "ANIME_EPISODE_REVISION", 0) == 1
+
+
+def supports_filter_rule_any_of() -> bool:
+    """按扩展能力标记启用结构化 any_of 过滤规则，兼容未更新的 Rust 安装包。"""
+    return is_enabled() and getattr(_moviepilot_rust, "FILTER_RULE_ANY_OF", 0) == 1
+
+
+def _rule_set_uses_any_of(rule_set: dict) -> bool:
+    """判断规则集是否包含结构化 any_of 分支，供旧版 Rust 扩展自动回退 Python。"""
+    if not isinstance(rule_set, dict):
+        return False
+    return any(
+        isinstance(spec, dict) and bool(spec.get("any_of"))
+        for spec in rule_set.values()
+    )
 
 
 @lru_cache(maxsize=1)

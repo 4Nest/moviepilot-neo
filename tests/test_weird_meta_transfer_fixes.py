@@ -120,10 +120,10 @@ def test_flat_movie_latest_overwrite_checks_year_before_deleting():
 
 @pytest.mark.parametrize(
     "variant_suffix",
-    ["加更版", "纯享", "花絮", "彩蛋", "未播", "番外", "采访", "先导"],
+    ["加更版", "纯享", "花絮", "彩蛋", "未播", "番外", "特辑", "先导片"],
 )
 def test_content_variant_latest_does_not_delete_main_episode(variant_suffix: str):
-    """加更/纯享/花絮/彩蛋/未播/番外/采访/先导等衍生文件入库严禁删除同集正片。"""
+    """加更/纯享/花絮/彩蛋/未播/番外/特辑/先导片等衍生文件入库严禁删除同集正片。"""
     main_file = FileItem(
         storage="local",
         path="/tv/奔跑吧/Season 12/奔跑吧 - S12E01 - 第1期.mkv",

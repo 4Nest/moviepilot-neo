@@ -624,9 +624,16 @@ def test_colliding_revision_id_still_detected_and_cli_works(
 
     with test_engine.connect() as conn:
         rev = conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert rev == "d1e2f3a4b5c6"
+        assert rev == "f3a4b5c6d7e8"
         cols = {c["name"] for c in sa.inspect(conn).get_columns("subscribe")}
-        assert {"tmdbid", "doubanid", "bangumiid", "version_rules"} <= cols
+        assert {
+            "tmdbid",
+            "doubanid",
+            "bangumiid",
+            "version_rules",
+            "include_variants",
+            "include_variant_types",
+        } <= cols
     test_engine.dispose()
 
 

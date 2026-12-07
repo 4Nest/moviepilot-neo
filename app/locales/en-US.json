@@ -104,6 +104,8 @@
     "通行密钥注册验证失败，请重新发起注册后重试": "Passkey registration verification failed. Start registration again and retry",
     "通行密钥注册失败，请稍后重试": "Passkey registration failed. Try again later",
     "认证失败": "Authentication failed",
+    "未配置 API_TOKEN": "API_TOKEN is not configured",
+    "认证失败：请提供有效的 X-API-KEY 或 Bearer API_TOKEN": "Authentication failed: please provide a valid X-API-KEY or Bearer API_TOKEN",
     "认证请求已失效": "The authentication request has expired",
     "通行密钥已删除": "Passkey deleted",
     "通行密钥不存在或无权删除": "The passkey does not exist or you do not have permission to delete it",

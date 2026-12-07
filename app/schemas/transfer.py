@@ -315,3 +315,7 @@ class TransferNamePreviewData(BaseModel):
         default=None,
         description="结合匹配媒体库目录与重命名模板后的完整目标路径；未匹配到已配置整理目录时为空",
     )
+    content_variant: Optional[str] = Field(
+        default=None,
+        description="识别出的独立内容变体标识（如 Plus、Preview、Pure、Extra），正片为空",
+    )

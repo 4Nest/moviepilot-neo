@@ -408,6 +408,97 @@ def test_subscribe_interaction_submodule_independent_and_facade_delegation():
     fake_server.sub_done_async.assert_called_once()
 
 
+def test_subscribe_interaction_progress_aligns_with_version_progress_and_best_version():
+    """验证 /subscribes 列表与详情卡使用 version_progress 与 Web 卡片同源进度，不再展示父行冻结旧值。"""
+    # 1. 单版本订阅：父行 lack_episode 冻结在 261（旧 39/300），真实进度在 version_progress 为 180/300
+    single_ver = Subscribe(
+        id=4,
+        name="凡人修仙传",
+        year="2020",
+        type="电视剧",
+        season=1,
+        start_episode=1,
+        total_episode=300,
+        lack_episode=261,
+        state="R",
+        last_update="2026-01-01 00:00:00",
+        version_rules=[{"id": "sub1", "name": "官组", "enabled": True, "settings": {}}],
+        version_progress={
+            "sub1": {
+                "note": [179, 180],
+                "known_episodes": list(range(1, 179)),
+                "lack_episode": 120,
+                "last_update": "2026-12-07 08:20:00",
+            }
+        },
+    )
+    assert _subscribe_interaction._format_subscribe_progress_compact(single_ver) == "S01 180/300"
+    assert _subscribe_interaction.format_subscribe_progress(single_ver) == "第1季 [180/300]"
+    html_list = _subscribe_interaction.format_subscribe_list_html([single_ver], request_id="r1")
+    assert "S01 180/300" in html_list
+    assert "39/300" not in html_list
+    detail_html = _subscribe_interaction._format_subscribe_detail_html(single_ver)
+    assert "第1季 [180/300]" in detail_html
+    assert "2026-12-07 08:20:00" in detail_html
+
+    # 2. 多版本订阅：列表按启用版本最小折算进度，详情卡同时展示各启用版本独立进度与汇总洗版标记
+    multi_ver = Subscribe(
+        id=427,
+        name="界门之下",
+        year="2026",
+        type="电视剧",
+        season=1,
+        start_episode=1,
+        total_episode=25,
+        lack_episode=25,
+        state="R",
+        version_rules=[
+            {"id": "4k", "name": "4K", "enabled": True, "settings": {"best_version": 1}},
+            {"id": "1080p", "name": "1080p", "enabled": True, "settings": {}},
+        ],
+        version_progress={
+            "4k": {
+                "note": list(range(1, 20)),
+                "episode_priority": {str(i): 100 for i in range(1, 13)},
+                "last_update": "2026-12-07 08:00:00",
+            },
+            "1080p": {
+                "note": list(range(1, 20)),
+                "last_update": "2026-12-07 08:10:00",
+            },
+        },
+    )
+    assert _subscribe_interaction._format_subscribe_progress_compact(multi_ver) == "S01 12/25"
+    multi_detail = _subscribe_interaction._format_subscribe_detail_html(multi_ver)
+    assert "4K <code>12/25</code>" in multi_detail
+    assert "1080p <code>19/25</code>" in multi_detail
+    assert "已开启" in multi_detail
+    assert "2026-12-07 08:10:00" in multi_detail
+
+    # 3. 普通洗版订阅：列表展示已下载集数（对齐 Web 卡片），详情卡同时标出已洗版集数
+    washed_sub = Subscribe(
+        id=423,
+        name="一斩苍穹",
+        year="2026",
+        type="电视剧",
+        season=1,
+        start_episode=1,
+        total_episode=26,
+        lack_episode=7,
+        best_version=1,
+        episode_priority={str(i): 100 for i in range(1, 11)},
+        state="R",
+    )
+    assert _subscribe_interaction._format_subscribe_progress_compact(washed_sub) == "S01 19/26"
+    assert _subscribe_interaction.format_subscribe_progress(washed_sub, include_washed=True) == "第1季 [19/26 · 洗版 10/26]"
+
+    # 4. 脏 lack_episode < 0 截断不超总数，且 lack_episode=None 结合 start_episode 合理回退
+    clamped = _make_sub(season=1, total_episode=25, lack_episode=-3)
+    assert _subscribe_interaction._format_subscribe_progress_compact(clamped) == "S01 25/25"
+    initial_mid = _make_sub(season=1, total_episode=25, lack_episode=None, start_episode=5)
+    assert _subscribe_interaction._format_subscribe_progress_compact(initial_mid) == "S01 4/25"
+
+
 # ---------------------------------------------------------------------------
 # 4. DB/Oper 原子删除、add/async_add 公共身份拼装与 search/match 公共 helper
 # ---------------------------------------------------------------------------

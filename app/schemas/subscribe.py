@@ -90,6 +90,7 @@ _SUBSCRIBE_NULLABLE_FIELDS: frozenset[str] = frozenset({
     "save_path",
     "search_imdbid",
     "skip_library_check",
+    "include_variants",
     "date",
     "custom_words",
     "media_category",
@@ -100,6 +101,7 @@ _SUBSCRIBE_NULLABLE_FIELDS: frozenset[str] = frozenset({
 _SUBSCRIBE_COLLECTION_FIELDS: frozenset[str] = frozenset({
     "sites",
     "filter_groups",
+    "include_variant_types",
     "version_rules",
     "version_progress",
     "episode_priority",
@@ -491,15 +493,16 @@ def compute_subscribe_version_total_episode(
     settings = rule.get("settings", {}) if isinstance(rule, dict) else rule.settings
     if not isinstance(settings, dict):
         settings = settings.model_dump(exclude_unset=True)
-    parent_total = subscribe.total_episode or 0
+    parent_total = getattr(subscribe, "total_episode", None) or 0
     configured_total = settings.get("total_episode") or parent_total
     if settings.get("manual_total_episode", getattr(subscribe, "manual_total_episode", 0)):
         return configured_total
-    episode_group = settings.get("episode_group", subscribe.episode_group) or None
-    if len(subscribe.version_rules or []) == 1 and episode_group == (subscribe.episode_group or None):
+    parent_episode_group = getattr(subscribe, "episode_group", None) or None
+    episode_group = settings.get("episode_group", parent_episode_group) or None
+    if len(getattr(subscribe, "version_rules", None) or []) == 1 and episode_group == parent_episode_group:
         return parent_total or configured_total
     rule_id = rule.get("id") if isinstance(rule, dict) else rule.id
-    progress = (subscribe.version_progress or {}).get(str(rule_id))
+    progress = (getattr(subscribe, "version_progress", None) or {}).get(str(rule_id))
     if not isinstance(progress, dict) and progress is not None:
         progress = progress.model_dump(exclude_unset=True)
     if progress and "episode_group" in progress and (progress["episode_group"] or None) == episode_group:
@@ -541,10 +544,10 @@ def _compute_version_completed_episode(
 
     version_best_version = settings.get("best_version")
     if version_best_version is None:
-        version_best_version = subscribe.best_version
+        version_best_version = getattr(subscribe, "best_version", None)
     version_best_full = settings.get("best_version_full")
     if version_best_full is None:
-        version_best_full = subscribe.best_version_full
+        version_best_full = getattr(subscribe, "best_version_full", None)
     effective_best_version = bool(version_best_version) or bool(version_best_full)
 
     if effective_best_version:
@@ -584,9 +587,9 @@ def _compute_version_completed_episode(
 
     version_skip_library = settings.get("skip_library_check")
     if version_skip_library is None:
-        version_skip_library = subscribe.skip_library_check
+        version_skip_library = getattr(subscribe, "skip_library_check", None)
     known = []
-    if single_version and not version_skip_library:
+    if single_version and not version_skip_library and entry is not None:
         known = (
             entry.get("known_episodes")
             if isinstance(entry, dict)
@@ -619,16 +622,16 @@ def compute_subscribe_completed_episode(subscribe: "Subscribe") -> Optional[int]
     单版本沿用该版本自身口径；多版本启用时按各启用版本真实完成进度的最小值折算，
     避免把不同版本 ``note`` 取并集或用单版本 ``start_episode`` 污染全局进度。
     """
-    total_episode = subscribe.total_episode or 0
-    if subscribe.type != MediaType.TV.value or not total_episode:
+    total_episode = getattr(subscribe, "total_episode", None) or 0
+    if getattr(subscribe, "type", None) != MediaType.TV.value or not total_episode:
         return None
 
-    start_episode = _resolve_schema_start_episode(subscribe.start_episode, fallback=1)
+    start_episode = _resolve_schema_start_episode(getattr(subscribe, "start_episode", None), fallback=1)
     target_count = max(total_episode - start_episode + 1, 0)
     skipped_count = min(max(start_episode - 1, 0), total_episode)
     version_rules = getattr(subscribe, "version_rules", None) or []
     if version_rules:
-        progress = subscribe.version_progress or {}
+        progress = getattr(subscribe, "version_progress", None) or {}
         single_version = len(version_rules) == 1
         enabled_stats: List[tuple[int, int]] = []
         for rule in version_rules:
@@ -656,23 +659,26 @@ def compute_subscribe_completed_episode(subscribe: "Subscribe") -> Optional[int]
             for version_done, version_total in enabled_stats
         ]
         return min(scaled)
-    effective_best_version = bool(subscribe.best_version) or bool(subscribe.best_version_full)
+    effective_best_version = bool(getattr(subscribe, "best_version", None)) or bool(
+        getattr(subscribe, "best_version_full", None)
+    )
     if not effective_best_version:
-        lack = subscribe.lack_episode or 0
+        lack = getattr(subscribe, "lack_episode", None) or 0
         return min(max(total_episode - lack, 0), total_episode)
 
-    if subscribe.best_version_full:
+    if getattr(subscribe, "best_version_full", None):
         if target_count == 0:
             return skipped_count
-        done_count = target_count if subscribe.current_priority == 100 else 0
+        done_count = target_count if getattr(subscribe, "current_priority", None) == 100 else 0
         missing_count = max(target_count - done_count, 0)
         return min(max(total_episode - missing_count, 0), total_episode)
 
-    episode_priority = subscribe.episode_priority or {}
-    if not episode_priority and subscribe.current_priority is not None:
+    episode_priority = getattr(subscribe, "episode_priority", None) or {}
+    current_priority = getattr(subscribe, "current_priority", None)
+    if not episode_priority and current_priority is not None:
         # 兼容只有整体优先级的洗版快照，响应派生值需与链路侧按集口径保持一致。
         episode_priority = {
-            str(episode): int(subscribe.current_priority)
+            str(episode): int(current_priority)
             for episode in range(start_episode, total_episode + 1)
         }
     priority_completed = sum(
@@ -901,6 +907,10 @@ class Subscribe(BaseModel):
     search_imdbid: Optional[int] = 0
     # 是否跳过媒体库存在检测 0否 1是
     skip_library_check: Optional[int] = 0
+    # 是否包含衍生内容（加更、纯享、抢鲜、花絮等） 0否(默认仅追正片) 1是
+    include_variants: Optional[int] = 0
+    # 允许的衍生内容类型列表（空表示开启包含衍生时全收）
+    include_variant_types: Optional[List[str]] = Field(default_factory=list)
     # 时间
     date: Optional[str] = None
     # 自定义识别词

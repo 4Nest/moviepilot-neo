@@ -1766,6 +1766,10 @@ async def get_user_global_setting(
             "WORKFLOW_SHARE_MANAGE": bool(
                 is_server_admin or permissions.get("workflow_share_manage")
             ),
+            "TV_RENAME_FORMAT_HAS_VARIANT": any(
+                re.search(r"\bvariant\b", expr)
+                for expr in re.findall(r"\{\{([^}]+)\}\}", str(settings.TV_RENAME_FORMAT or ""))
+            ),
         }
     )
     return schemas.Response(success=True, data=info)

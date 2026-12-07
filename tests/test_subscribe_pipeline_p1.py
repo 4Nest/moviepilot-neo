@@ -499,10 +499,11 @@ def test_torrents_update_cache_contexts_persists_fail_count_and_keeps_other_entr
 
 
 def test_torrents_compat_supports_zero_arg_get_torrents_override(monkeypatch):
-    """兼容无参覆写 get_torrents() 的旧插件或测试替身，不因显式传 stype 抛出 TypeError。"""
+    """兼容无参覆写 get_torrents() 的旧插件或测试替身，不因显式传 stype 抛出 TypeError，且仅在有变化时写盘。"""
     chain = object.__new__(TorrentsChain)
     saved = []
-    monkeypatch.setattr(chain, "get_torrents", lambda: {})
+    calls = []
+    monkeypatch.setattr(chain, "get_torrents", lambda: calls.append("called") or {})
     monkeypatch.setattr(chain, "save_cache", lambda cache, filename: saved.append((filename, cache)))
     monkeypatch.setattr(
         torrents_module,
@@ -516,7 +517,21 @@ def test_torrents_compat_supports_zero_arg_get_torrents_override(monkeypatch):
     )
 
     assert chain.refresh(stype="rss") == {}
-    assert saved and saved[-1][0] == chain._rss_file
+    assert len(calls) >= 1
+    assert saved == []
+
+    # 若缓存存在失效种子被清理，则按 stype 正确写回对应缓存文件
+    stale_ctx = Context(
+        torrent_info=TorrentInfo(title="Invalid.Show", enclosure="https://invalid.example/1.torrent")
+    )
+    monkeypatch.setattr(chain, "get_torrents", lambda: {"site.example": [stale_ctx]})
+    monkeypatch.setattr(
+        torrents_module,
+        "TorrentHelper",
+        lambda: SimpleNamespace(is_invalid=lambda url: url == "https://invalid.example/1.torrent"),
+    )
+    assert chain.refresh(stype="rss") == {"site.example": []}
+    assert saved and saved[-1] == (chain._rss_file, {"site.example": []})
 
 
 def test_search_parse_result_closes_progress_on_empty_filter_and_preserves_mediainfo(

@@ -1,6 +1,7 @@
 """聊天机器人 /subscribes 交互式管理子模块（分页展示、按钮回调与文本状态机）。"""
 
 import contextlib
+from datetime import datetime
 import html as html_utils
 import re
 from typing import Any, Callable, List, Optional, Tuple, Union
@@ -21,6 +22,11 @@ from app.helper.interaction import (
 )
 from app.helper.server import MoviePilotServerHelper
 from app.log import logger
+from app.schemas.subscribe import (
+    _compute_version_completed_episode,
+    _resolve_schema_start_episode,
+    compute_subscribe_completed_episode,
+)
 from app.schemas.types import EventType, MediaType, MessageChannel
 
 # 全局 /subscribes 斜杠命令会话管理器
@@ -62,19 +68,160 @@ def _format_subscribe_state_badge(state: Optional[str]) -> str:
     return mapping.get(state or "", state or "-")
 
 
+def _get_valid_version_rules(subscribe: Subscribe) -> List[Any]:
+    """提取订阅上配置的有效版本规则列表。"""
+    rules = getattr(subscribe, "version_rules", None) or []
+    return [rule for rule in rules if isinstance(rule, dict) or hasattr(rule, "id")]
+
+
+def _resolve_subscribe_progress_counts(
+    subscribe: Subscribe,
+) -> Tuple[int, int, Optional[int]]:
+    """
+    计算与 Web 订阅卡片同源的进度计数，返回 ``(downloaded, total, washed)``。
+
+    - 存在 ``version_rules``（单版本或多版本）时复用 ``compute_subscribe_completed_episode``，
+      读取 ``version_progress`` 真实进度，避免展示父行冻结的旧 ``lack_episode``；
+    - 无版本规则时按 ``total_episode - lack_episode`` 收敛至 ``[0, total_episode]``，
+      开启洗版时额外返回已洗版达标集数 ``washed``。
+    """
+    raw_total = getattr(subscribe, "total_episode", None) or 0
+    try:
+        total = int(raw_total)
+    except (TypeError, ValueError):
+        return 0, 0, None
+    if total <= 0:
+        return 0, 0, None
+
+    if _get_valid_version_rules(subscribe):
+        completed = compute_subscribe_completed_episode(subscribe)
+        if completed is None:
+            return 0, total, None
+        return min(max(int(completed), 0), total), total, None
+
+    raw_lack = getattr(subscribe, "lack_episode", None)
+    if raw_lack is None:
+        start = _resolve_schema_start_episode(
+            getattr(subscribe, "start_episode", None), fallback=1
+        )
+        lack = max(total - start + 1, 0) if total >= start else total
+    else:
+        try:
+            lack = int(raw_lack)
+        except (TypeError, ValueError):
+            lack = total
+    downloaded = min(max(total - lack, 0), total)
+
+    effective_best = bool(getattr(subscribe, "best_version", None)) or bool(
+        getattr(subscribe, "best_version_full", None)
+    )
+    washed: Optional[int] = None
+    if effective_best:
+        completed = compute_subscribe_completed_episode(subscribe)
+        if completed is not None:
+            washed = min(max(int(completed), 0), total)
+    return downloaded, total, washed
+
+
+def _resolve_subscribe_version_breakdown(subscribe: Subscribe) -> List[Tuple[str, int, int]]:
+    """提取多版本订阅各启用版本的名称与独立进度 ``(name, done, total)``（仅 >1 个启用版本时返回）。"""
+    rules = _get_valid_version_rules(subscribe)
+    if len(rules) <= 1:
+        return []
+    parent_total = getattr(subscribe, "total_episode", None) or 0
+    if parent_total <= 0 or getattr(subscribe, "type", None) != MediaType.TV.value:
+        return []
+    parent_start = _resolve_schema_start_episode(
+        getattr(subscribe, "start_episode", None), fallback=1
+    )
+    progress_map = getattr(subscribe, "version_progress", None) or {}
+    enabled_rules = [
+        rule
+        for rule in rules
+        if (rule.get("enabled", True) if isinstance(rule, dict) else getattr(rule, "enabled", True))
+    ]
+    if len(enabled_rules) <= 1:
+        return []
+    breakdown: List[Tuple[str, int, int]] = []
+    for idx, rule in enumerate(enabled_rules, start=1):
+        rule_id = rule.get("id") if isinstance(rule, dict) else getattr(rule, "id", None)
+        rule_name = (
+            rule.get("name") if isinstance(rule, dict) else getattr(rule, "name", None)
+        ) or f"版本{idx}"
+        entry = progress_map.get(str(rule_id))
+        done, version_total = _compute_version_completed_episode(
+            subscribe,
+            rule,
+            entry,
+            parent_start=parent_start,
+            parent_total=parent_total,
+            single_version=False,
+        )
+        if version_total > 0:
+            breakdown.append((str(rule_name), done, version_total))
+    return breakdown
+
+
+def _resolve_subscribe_last_update(subscribe: Subscribe) -> Optional[str]:
+    """汇总父行与现存版本规则中的最新更新时间，对齐 Web API 展示口径。"""
+    candidates: List[Optional[str]] = [getattr(subscribe, "last_update", None)]
+    rules = _get_valid_version_rules(subscribe)
+    progress_map = getattr(subscribe, "version_progress", None) or {}
+    if rules and isinstance(progress_map, dict):
+        for rule in rules:
+            rule_id = rule.get("id") if isinstance(rule, dict) else getattr(rule, "id", None)
+            entry = progress_map.get(str(rule_id))
+            if isinstance(entry, dict):
+                candidates.append(entry.get("last_update"))
+            elif entry is not None:
+                candidates.append(getattr(entry, "last_update", None))
+    latest_dt: Optional[datetime] = None
+    latest_raw: Optional[str] = None
+    fallback_raw: Optional[str] = None
+    for value in candidates:
+        if not value:
+            continue
+        text_val = str(value).strip()
+        if not text_val:
+            continue
+        if fallback_raw is None:
+            fallback_raw = text_val
+        try:
+            parsed = datetime.strptime(text_val, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+        if latest_dt is None or parsed > latest_dt:
+            latest_dt = parsed
+            latest_raw = text_val
+    return latest_raw or fallback_raw
+
+
+def _has_effective_best_version(subscribe: Subscribe) -> bool:
+    """判断父订阅或任一启用版本规则是否开启了洗版。"""
+    if getattr(subscribe, "best_version", None) or getattr(subscribe, "best_version_full", None):
+        return True
+    for rule in _get_valid_version_rules(subscribe):
+        enabled = rule.get("enabled", True) if isinstance(rule, dict) else getattr(rule, "enabled", True)
+        if not enabled:
+            continue
+        rule_settings = rule.get("settings") if isinstance(rule, dict) else getattr(rule, "settings", None)
+        if isinstance(rule_settings, dict):
+            if rule_settings.get("best_version") or rule_settings.get("best_version_full"):
+                return True
+        elif rule_settings is not None:
+            if getattr(rule_settings, "best_version", None) or getattr(rule_settings, "best_version_full", None):
+                return True
+    return False
+
+
 def _format_subscribe_progress_compact(subscribe: Subscribe) -> str:
     """构造适合 Telegram 原生表格单元格展示的紧凑季/进度文本。"""
     if subscribe.type == MediaType.MOVIE.value:
         return "电影"
     season = subscribe.season if subscribe.season is not None else 1
-    if subscribe.total_episode:
-        lack_episode = (
-            subscribe.lack_episode
-            if subscribe.lack_episode is not None
-            else subscribe.total_episode
-        )
-        downloaded = max(subscribe.total_episode - lack_episode, 0)
-        return f"S{season:02d} {downloaded}/{subscribe.total_episode}"
+    downloaded, total, _ = _resolve_subscribe_progress_counts(subscribe)
+    if total > 0:
+        return f"S{season:02d} {downloaded}/{total}"
     return f"S{season:02d}"
 
 
@@ -126,24 +273,34 @@ def _format_subscribe_detail_html(
     if blocks:
         blocks.append("<hr/>")
 
+    progress_text = format_subscribe_progress(subscribe, include_washed=True)
     info_rows: List[Tuple[str, str]] = [
         ("编号", f"<code>{subscribe.id}</code>"),
         ("类型", html_utils.escape(str(subscribe.type or "-"))),
-        ("进度", f"<code>{html_utils.escape(format_subscribe_progress(subscribe))}</code>"),
+        ("进度", f"<code>{html_utils.escape(progress_text)}</code>"),
         ("状态", f"<b>{html_utils.escape(_format_subscribe_state_badge(subscribe.state))}</b>"),
     ]
-    if getattr(subscribe, "best_version", None):
+    version_breakdown = _resolve_subscribe_version_breakdown(subscribe)
+    if version_breakdown:
+        version_text = " · ".join(
+            f"{html_utils.escape(vname)} <code>{vdone}/{vtotal}</code>"
+            for vname, vdone, vtotal in version_breakdown
+        )
+        info_rows.append(("版本", version_text))
+    if _has_effective_best_version(subscribe):
         info_rows.append(("洗版", "<b>已开启</b>"))
     for label, attr in (
         ("质量", "quality"),
         ("分辨率", "resolution"),
         ("特效", "effect"),
         ("关键词", "keyword"),
-        ("更新", "last_update"),
     ):
         val = getattr(subscribe, attr, None)
         if val:
             info_rows.append((label, f"<code>{html_utils.escape(str(val))}</code>"))
+    latest_update = _resolve_subscribe_last_update(subscribe)
+    if latest_update:
+        info_rows.append(("更新", f"<code>{html_utils.escape(latest_update)}</code>"))
 
     rows_html = "".join(
         f"<tr><td><b>{label}</b></td><td>{val_html}</td></tr>"
@@ -179,19 +336,20 @@ def _get_subscribe_image(subscribe: Subscribe) -> Optional[str]:
     return None
 
 
-def format_subscribe_progress(subscribe: Subscribe) -> str:
+def format_subscribe_progress(
+    subscribe: Subscribe,
+    *,
+    include_washed: bool = False,
+) -> str:
     """构造订阅的季号和完成进度说明文本。"""
     if subscribe.type == MediaType.MOVIE.value:
         return "电影"
     season = subscribe.season if subscribe.season is not None else 1
-    if subscribe.total_episode:
-        lack_episode = (
-            subscribe.lack_episode
-            if subscribe.lack_episode is not None
-            else subscribe.total_episode
-        )
-        downloaded = max(subscribe.total_episode - lack_episode, 0)
-        return f"第{season}季 [{downloaded}/{subscribe.total_episode}]"
+    downloaded, total, washed = _resolve_subscribe_progress_counts(subscribe)
+    if total > 0:
+        if include_washed and washed is not None:
+            return f"第{season}季 [{downloaded}/{total} · 洗版 {washed}/{total}]"
+        return f"第{season}季 [{downloaded}/{total}]"
     return f"第{season}季"
 
 

@@ -104,7 +104,8 @@ class FilterTorrentsAction(BaseAction):
                         "include": params.include,
                         "exclude": params.exclude,
                         "size": params.size
-                    }
+                    },
+                    mediainfo=torrent.media_info,
             ):
                 if ActionChain().filter_torrents(
                         rule_groups=params.rule_groups,

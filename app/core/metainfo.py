@@ -44,6 +44,12 @@ from app.core.meta.metavideo import (
     is_resolution_token_in_title,
 )
 from app.core.meta.releasegroup import ReleaseGroupsMatcher
+from app.core.meta.variant import (
+    ContentVariantMatcher,
+    clear_content_variant_cache,
+    get_content_variant_rules,
+    match_subtitle_safe,
+)
 from app.core.meta.words import WordsMatcher
 from app.log import logger
 from app.schemas.types import MediaType
@@ -58,6 +64,8 @@ _ANIME_STANDALONE_EPISODE_BRACKET_RE = re.compile(
     re.IGNORECASE,
 )
 _ANIME_DASH_EPISODE_RE = re.compile(r'\s+-\s+[\dv]{1,4}(?:\s+|(?=[\[【(（])|$)', re.IGNORECASE)
+_EXPLICIT_VIDEO_SE_RE = re.compile(r'(?<![A-Za-z0-9])S\d{1,4}E\d{1,4}(?:E\d{1,4})*(?![0-9])', re.IGNORECASE)
+_LEADING_ANIME_BRACKET_RE = re.compile(r'^\s*[\[【][^\]】]+[\]】]')
 _VIDEO_SEASON_EPISODE_RE = re.compile(
     r"S\d{2}\s*-\s*S\d{2}|S\d{2}|\s+S\d{1,2}|"
     r"EP?\d{2,4}\s*-\s*EP?\d{2,4}|EP?\d{2,4}|\s+EP?\d{1,4}",
@@ -130,6 +138,19 @@ _TRAILING_SEASON_NOISE_RE = re.compile(r"(?i)\s+Season(?:\s+Cour\s*\d+|\s+Part\s
 _ZERO_SEQUEL_NEXT_RE = re.compile(
     r"(?i)^[\s._\-]+0[\s._\-]+(?:S\d{1,2}(?:E\d{1,4})?|EP?\d{1,4}|(?:19|20)\d{2})(?![A-Za-z0-9])"
 )
+# 外挂字幕的语言及强制/默认标记尾缀（与 Rust SUBTITLE_LANGUAGE_SUFFIX_RE 保持一致）
+_SUBTITLE_LANGUAGE_SUFFIX_RE = re.compile(
+    r"(?i)(?:[.](?:chs(?:&eng)?|cht(?:&eng)?|sc|tc|chi|zho|zh(?:[-_](?:hans|hant|cn|tw|hk|sg))?|en(?:[-_](?:us|gb))?|eng|ja|jpn|ko|kor|forced|default|sdh))+$"
+)
+_EXTRA_SUBTITLE_EXTS = frozenset({".ass", ".srt", ".ssa", ".sup", ".vtt", ".sub"})
+
+
+def _normalize_legacy_media_id(value: Optional[str]) -> Optional[str]:
+    """规范化显式数字媒体 ID，拒绝全 0 或空值，与 Rust normalize_legacy_media_id 对齐。"""
+    cleaned = (value or "").strip()
+    if cleaned and cleaned.isdigit() and any(ch != "0" for ch in cleaned):
+        return cleaned
+    return None
 
 
 def _has_episode_offset_word(words: Optional[List[str]]) -> bool:
@@ -428,6 +449,7 @@ def _rust_parse_options_cache_key(options: dict) -> str:
     update(tuple(options.get("media_exts") or []))
     update(options.get("release_groups") or "")
     update(tuple(options.get("customization") or []))
+    update(tuple(options.get("content_variant_rules") or []))
     update(tuple(sorted(
         (str(key), str(value))
         for key, value in streaming_platforms.items()
@@ -504,31 +526,44 @@ def _find_metainfo_python(title: str) -> Tuple[str, dict]:
             ):
                 title = title.replace(f"{{[{result}]}}", '')
 
-    # 支持Emby格式的ID标签；第一个 [tmdbid] 历史上始终优先处理，用于覆盖前面 {[...]} 中的旧标签。
-    tmdb_match = _EMBY_TMDB_RE_LIST[0].search(title)
-    if tmdb_match:
-        metainfo['tmdbid'] = tmdb_match.group(1)
+    # 支持Emby格式的ID标签；第一个 [tmdbid] 历史上始终优先处理，用于覆盖前面 {[...]} 中的旧标签；
+    # 同一标题存在多个合法标签（如片名自带 {tmdb-99999} + 末尾真实 {tmdb-11111}）时取最靠右的最后一个合法 ID。
+    tmdbid_matches = [
+        normalized
+        for match in _EMBY_TMDB_RE_LIST[0].finditer(title)
+        if (normalized := _normalize_legacy_media_id(match.group(1)))
+    ]
+    if _EMBY_TMDB_RE_LIST[0].search(title):
+        if tmdbid_matches:
+            metainfo['tmdbid'] = tmdbid_matches[-1]
         title = _EMBY_TMDB_RE_LIST[0].sub('', title).strip()
-    elif not metainfo['tmdbid']:
-        # 保持原有优先级：[tmdbid] > [tmdb] > {tmdbid} > {tmdb} > 圆括号标签
-        for tmdb_re in _EMBY_TMDB_RE_LIST[1:]:
-            tmdb_match = tmdb_re.search(title)
-            if tmdb_match:
-                metainfo['tmdbid'] = tmdb_match.group(1)
-                title = tmdb_re.sub('', title).strip()
-                break
+    other_tmdb_hits: list[tuple[int, str]] = []
+    for tmdb_re in _EMBY_TMDB_RE_LIST[1:]:
+        for match in tmdb_re.finditer(title):
+            normalized = _normalize_legacy_media_id(match.group(1))
+            if normalized:
+                other_tmdb_hits.append((match.end(), normalized))
+    if not metainfo['tmdbid'] and other_tmdb_hits:
+        other_tmdb_hits.sort(key=lambda item: item[0])
+        metainfo['tmdbid'] = other_tmdb_hits[-1][1]
+    for tmdb_re in _EMBY_TMDB_RE_LIST[1:]:
+        if tmdb_re.search(title):
+            title = tmdb_re.sub('', title).strip()
 
     for source, patterns in _EXTENDED_MEDIA_ID_RE_LIST.items():
         key = f"{source}id"
-        if metainfo.get(key):
-            continue
+        source_hits: list[tuple[int, str]] = []
         for media_id_re in patterns:
-            media_id_match = media_id_re.search(title)
-            if not media_id_match:
-                continue
-            metainfo[key] = media_id_match.group(1)
-            title = media_id_re.sub('', title).strip()
-            break
+            for match in media_id_re.finditer(title):
+                normalized = _normalize_legacy_media_id(match.group(1))
+                if normalized:
+                    source_hits.append((match.end(), normalized))
+        if not metainfo.get(key) and source_hits:
+            source_hits.sort(key=lambda item: item[0])
+            metainfo[key] = source_hits[-1][1]
+        for media_id_re in patterns:
+            if media_id_re.search(title):
+                title = media_id_re.sub('', title).strip()
 
     if metainfo.get('tmdbid'):
         metainfo['media_source'] = 'themoviedb'
@@ -607,13 +642,16 @@ def _build_meta_info(
         apply_words = []
     # 获取标题中媒体信息
     title, metainfo = find_metainfo(title)
-    # 判断是否处理文件
-    media_exts = settings.RMT_MEDIAEXT + settings.RMT_SUBEXT + settings.RMT_AUDIOEXT
-    title_path = Path(title) if title else None
-    if title_path and title_path.suffix.lower() in media_exts:
+    # 判断是否处理文件：仅剥离末尾媒体/字幕后缀，禁止用 Path(title).stem 截断含 '/' 的片名或别名（如 Face/Off）
+    media_exts = {ext.lower() for ext in (settings.RMT_MEDIAEXT + settings.RMT_SUBEXT + settings.RMT_AUDIOEXT)}
+    sub_exts = {ext.lower() for ext in settings.RMT_SUBEXT} | _EXTRA_SUBTITLE_EXTS
+    suffix = Path(title).suffix if title else ""
+    if suffix and suffix.lower() in media_exts and len(title) > len(suffix):
         isfile = True
-        # 去掉后缀
-        title = title_path.stem
+        stem = title[:-len(suffix)]
+        if suffix.lower() in sub_exts:
+            stem = _SUBTITLE_LANGUAGE_SUFFIX_RE.sub("", stem)
+        title = stem
     else:
         isfile = False
     # 识别
@@ -681,11 +719,15 @@ def _rust_default_parse_options() -> dict:
     customization = CustomizationMatcher.normalize_customization(
         WordsHelper.get_merged_words(SystemConfigKey.Customization)
     )
+    content_variant_rules = ContentVariantMatcher.normalize_rules(
+        get_content_variant_rules()
+    )
     options = {
         "custom_words": WordsHelper.get_merged_words(SystemConfigKey.CustomIdentifiers),
         "media_exts": settings.RMT_MEDIAEXT + settings.RMT_SUBEXT + settings.RMT_AUDIOEXT,
         "release_groups": release_groups,
         "customization": customization,
+        "content_variant_rules": content_variant_rules,
         "streaming_platforms": StreamingPlatforms().get_lookup_cache(),
     }
     options[_RUST_PARSE_OPTIONS_CACHE_KEY] = _rust_parse_options_cache_key(options)
@@ -721,15 +763,25 @@ def _rust_parse_options(custom_words: List[str] = None) -> dict:
 
 def clear_rust_parse_options_cache() -> None:
     """
-    清理 Rust Meta 默认解析配置缓存，供系统配置变更后重载使用。
+    清理 Rust Meta 默认解析配置缓存与内容变体识别缓存，供系统配置变更后重载使用。
     """
     _rust_default_parse_options.cache_clear()
     _rust_custom_parse_options.cache_clear()
+    clear_content_variant_cache()
 
 
-def _meta_from_rust(parsed: dict) -> Optional[MetaBase]:
+def _meta_from_rust(
+    parsed: dict,
+    *,
+    path_fallback_candidates: Tuple[str, ...] = (),
+    fallback_subtitle: Optional[str] = None,
+) -> Optional[MetaBase]:
     """
     将 Rust 解析结果灌回现有 MetaVideo/MetaAnime 对象，保留下游属性和方法兼容性。
+
+    当 Rust 扩展尚未原生返回 ``content_variant`` 时在 Python 侧补全；
+    主标题未命中内容变体且存在副标题时，再通过 ``match_subtitle_safe`` 补全，
+    确保 Rust 与 Python 两条路径行为完全一致。
     """
     if not parsed:
         return None
@@ -740,6 +792,26 @@ def _meta_from_rust(parsed: dict) -> Optional[MetaBase]:
         MediaType.COLLECTION.value: MediaType.COLLECTION,
         MediaType.UNKNOWN.value: MediaType.UNKNOWN,
     }
+    if "content_variant" in parsed:
+        content_variant = parsed.get("content_variant") or None
+    else:
+        matcher = ContentVariantMatcher()
+        candidates = path_fallback_candidates or (
+            parsed.get("org_string") or parsed.get("title") or "",
+        )
+        content_variant = None
+        for candidate in candidates:
+            if not candidate:
+                continue
+            matched = matcher.match(title=candidate)
+            if matched:
+                content_variant = matched
+                break
+    if not content_variant:
+        effective_subtitle = parsed.get("subtitle") or fallback_subtitle
+        if effective_subtitle:
+            effective_title = parsed.get("org_string") or parsed.get("title") or ""
+            content_variant = match_subtitle_safe(effective_subtitle, title=effective_title) or None
     fields = {
         "isfile": parsed.get("isfile") or False,
         "title": parsed.get("title") or "",
@@ -756,6 +828,7 @@ def _meta_from_rust(parsed: dict) -> Optional[MetaBase]:
         "total_episode": parsed.get("total_episode") or 0,
         "begin_episode": parsed.get("begin_episode"),
         "end_episode": parsed.get("end_episode"),
+        "_episode_list": list(parsed["episode_list"]) if parsed.get("episode_list") else None,
         # Rust 扩展同样会把独立的 DVD 片源误识别为分段，这里统一纠正
         "part": parsed.get("part") if is_part_value(parsed.get("part")) else None,
         "resource_type": parsed.get("resource_type"),
@@ -767,6 +840,7 @@ def _meta_from_rust(parsed: dict) -> Optional[MetaBase]:
             else parsed.get("resource_team")
         ),
         "customization": parsed.get("customization"),
+        "content_variant": content_variant,
         "web_source": parsed.get("web_source"),
         "video_encode": parsed.get("video_encode"),
         "video_bit": parsed.get("video_bit"),
@@ -1033,7 +1107,7 @@ def MetaInfo(title: str, subtitle: Optional[str] = None, custom_words: List[str]
             subtitle_for_rust, subtitle_apply_words = _apply_words_to_subtitle(subtitle, custom_words)
         rust_options = _rust_parse_options(custom_words)
         rust_raw = rust_accel.parse_metainfo(title, subtitle_for_rust, rust_options)
-        rust_meta = _meta_from_rust(rust_raw)
+        rust_meta = _meta_from_rust(rust_raw, fallback_subtitle=subtitle_for_rust)
         if _rust_offset_diverges_from_python(
             title=title,
             subtitle=subtitle,
@@ -1084,7 +1158,10 @@ def MetaInfoPath(path: Path, custom_words: List[str] = None) -> MetaBase:
     if not _requires_python_metainfo(path_context, custom_words):
         rust_options = _rust_parse_options(custom_words)
         rust_raw = rust_accel.parse_metainfo_path(str(path), rust_options)
-        rust_meta = _meta_from_rust(rust_raw)
+        rust_meta = _meta_from_rust(
+            rust_raw,
+            path_fallback_candidates=(path.stem, path.parent.name, path.parent.parent.name),
+        )
         if _rust_offset_diverges_from_python(
             title=path.name,
             subtitle=None,
@@ -1127,13 +1204,18 @@ def is_anime(name: str) -> bool:
     """
     if not name:
         return False
-    # 集数后的 v2/v3 是动漫发布常见的修正版写法，例如 [01v2]、S03E01v2。
+    # 显式标准 SxxExx 且无行首动漫方括号发布组（如 `声生不息 - S06E01 - [2160p] [100]...`、`现在就出发.S04E01.V2...`）
+    # 优先走 MetaVideo，防止误走 MetaAnime 丢失 year / web_source / audio_encode。
+    if _EXPLICIT_VIDEO_SE_RE.search(name) and not _LEADING_ANIME_BRACKET_RE.match(name):
+        return False
+    # 集数后的 v2/v3 是动漫发布常见的修正版写法，例如 [01v2]、[字幕组] 剧名 S03E01 [V3]。
     # 必须在普通影视 S03 判断之前识别，否则会被错误分流到 MetaVideo。
     if has_versioned_anime_episode(name):
         return True
     if _ANIME_BRACKET_RE.search(name) \
-            or _ANIME_STANDALONE_EPISODE_BRACKET_RE.search(name) \
-            or _ANIME_DASH_EPISODE_RE.search(name):
+            or _ANIME_STANDALONE_EPISODE_BRACKET_RE.search(name):
+        return True
+    if _ANIME_DASH_EPISODE_RE.search(name):
         return True
     if _VIDEO_SEASON_EPISODE_RE.search(name):
         return False

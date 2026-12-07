@@ -99,6 +99,10 @@ class Subscribe(Base):
     search_imdbid = Column(Integer, default=0)
     # 是否跳过媒体库存在检测 0否 1是(开启后媒体库已有集也视为缺失,重新搜索下载)
     skip_library_check = Column(Integer, default=0)
+    # 是否包含衍生内容（加更、纯享、抢鲜、花絮等） 0否(默认仅追正片) 1是
+    include_variants = Column(Integer, default=0)
+    # 允许的衍生内容类型白名单（JSON 列表，如 ["Plus", "Special"]；空列表/NULL 表示开启包含衍生时全收）
+    include_variant_types = Column(JSON, nullable=True, default=list)
     # 是否手动修改过总集数 0否 1是
     manual_total_episode = Column(Integer, default=0)
     # 自定义识别词

@@ -43,6 +43,8 @@ class MetaInfo(BaseModel):
     episode_list: Optional[List[int]] = Field(default_factory=list)
     # Partx Cd Dvd Disk Disc
     part: Optional[str] = None
+    # 独立内容变体标识（如 Plus、Preview、Pure、Extra），正片为空
+    content_variant: Optional[str] = None
     # 识别的资源类型
     resource_type: Optional[str] = None
     # 识别的效果

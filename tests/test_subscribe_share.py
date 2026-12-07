@@ -374,6 +374,31 @@ def test_user_global_setting_returns_granular_share_manage_flags(
     assert perm_mock.await_count == (1 if expect_called else 0)
 
 
+@pytest.mark.parametrize(
+    ("template", "expected"),
+    [
+        ("{{title}}/Season {{season}}/{{title}} - {{season_episode}}{{fileExt}}", False),
+        ("{{title}}/Season {{season}}/{% if variant %}{% endif %}{{title}}{{fileExt}}", False),
+        ("{{title}}/Season {{season}}/{{title}} {{season_episode}}{% if variant %} - {{variant}} -{% endif %}{{fileExt}}", True),
+    ],
+)
+def test_user_global_setting_reports_tv_rename_format_has_variant(monkeypatch, template, expected):
+    """/api/v1/system/global/user 按 TV_RENAME_FORMAT 是否输出 {{variant}} 返回布尔标记。"""
+    from app.api.endpoints import system as system_endpoint
+
+    monkeypatch.setattr(system_endpoint.settings, "TV_RENAME_FORMAT", template)
+    app = FastAPI()
+    app.include_router(system_endpoint.router, prefix="/api/v1/system")
+    user = SimpleNamespace(name="user", is_active=True, is_superuser=False)
+    app.dependency_overrides[get_current_active_user_async] = lambda: user
+
+    with TestClient(app) as client:
+        resp = client.get("/api/v1/system/global/user")
+
+    assert resp.status_code == 200
+    assert resp.json()["data"]["TV_RENAME_FORMAT_HAS_VARIANT"] is expected
+
+
 def test_share_delete_endpoints_enforce_admin_and_forward_share_uid(monkeypatch):
     """非超管调用删除分享路由必须返回 403；超管调用时正确透传 share_uid。"""
     from app.api.endpoints import subscribe as subscribe_endpoint

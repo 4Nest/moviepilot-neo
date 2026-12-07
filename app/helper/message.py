@@ -26,7 +26,7 @@ from app.log import logger
 from app.schemas.message import Notification
 from app.schemas.tmdb import TmdbEpisode
 from app.schemas.transfer import TransferInfo
-from app.schemas.types import SystemConfigKey
+from app.schemas.types import MediaType, SystemConfigKey
 from app.utils.singleton import Singleton, SingletonClass
 from app.utils.string import StringUtils
 from app.utils.system import SystemUtils
@@ -50,6 +50,20 @@ class TemplateContextBuilder:
         "comicat.org", "kisssub.org", "miobt.com",
     }
     MAX_BT_DESCRIPTION_LENGTH = 200
+    # 控制字符（除空字节外折叠为空格）与纯点字符串检测正则
+    _CONTROL_CHARS_RE = re.compile(r"[\x01-\x1f\x7f]+")
+    _PURE_DOTS_RE = re.compile(r"\.+")
+    _MULTI_DOTS_RE = re.compile(r"\.{2,}")
+    # 蓝光原盘目录名中的 SxxDyy 季号（如 BREAKING_BAD_S01D02）
+    _BLURAY_SEASON_DISC_RE = re.compile(
+        r"(?:^|[^A-Za-z0-9])S0*(\d{1,3})D0*\d{1,3}(?:[^A-Za-z0-9]|$)",
+        re.IGNORECASE,
+    )
+    # 显式 Specials / S00 标记（用于区分真实特别季与无季号普通剧集）
+    _EXPLICIT_SPECIAL_SEASON_RE = re.compile(
+        r"(?:^|[\s._\-\[\]()【】])(?:S00(?:E\d+)?|Specials|SPs)(?=$|[\s._\-\[\]()【】])",
+        re.IGNORECASE,
+    )
 
     def build(
             self,
@@ -79,7 +93,7 @@ class TemplateContextBuilder:
         """
         context: Dict[str, Any] = {}
         self._add_episode_details(context, meta, episodes_info)
-        self._add_media_info(context, mediainfo)
+        self._add_media_info(context, mediainfo, meta=meta)
         self._add_transfer_info(context, transferinfo)
         self._add_torrent_info(context, torrentinfo)
         self._add_file_info(context, file_extension)
@@ -93,7 +107,12 @@ class TemplateContextBuilder:
         return {k: v for k, v in context.items() if v is not None}
 
     @classmethod
-    def _add_media_info(cls, context: Dict[str, Any], mediainfo: Optional[MediaInfo]) -> None:
+    def _add_media_info(
+            cls,
+            context: Dict[str, Any],
+            mediainfo: Optional[MediaInfo],
+            meta: Optional[MetaBase] = None,
+    ) -> None:
         """
         将 MediaInfo 中的标题、季年份、海报等业务字段就地写入 ``context``。
 
@@ -114,6 +133,45 @@ class TemplateContextBuilder:
             None,
         )
         media_id = mediainfo.media_id or source_ids.get(media_source)
+        existing_season = context.get("season")
+        existing_season_fmt = context.get("season_fmt")
+        has_meta_context = "season" in context
+        if existing_season not in (None, ""):
+            resolved_season = existing_season
+            resolved_season_fmt = existing_season_fmt or (
+                f"S{int(existing_season):02d}"
+                if str(existing_season).isdigit()
+                else None
+            )
+        elif mediainfo.season is not None:
+            resolved_season = mediainfo.season
+            resolved_season_fmt = existing_season_fmt or season_fmt
+        elif getattr(mediainfo, "type", None) == MediaType.TV and has_meta_context:
+            # 普通 TV 文件/原盘缺失季号时，先尝试从原盘 SxxDyy 提取季号；
+            # 非显式 S00/Specials 则兜底第 1 季，避免 Season {{(season|string).zfill(2)}} 静默落入 Season 00。
+            source_hint = " ".join(
+                part
+                for part in (
+                    str(context.get("original_name") or ""),
+                    str(getattr(meta, "org_string", "") or "") if meta else "",
+                )
+                if part
+            )
+            disc_season_match = cls._BLURAY_SEASON_DISC_RE.search(source_hint)
+            if disc_season_match:
+                disc_season = int(disc_season_match.group(1))
+                resolved_season = str(disc_season)
+                resolved_season_fmt = f"S{disc_season:02d}"
+            elif cls._EXPLICIT_SPECIAL_SEASON_RE.search(source_hint):
+                resolved_season = "0"
+                resolved_season_fmt = "S00"
+            else:
+                resolved_season = "1"
+                resolved_season_fmt = "S01"
+        else:
+            resolved_season = None
+            resolved_season_fmt = existing_season_fmt or season_fmt
+
         base_info = {
             # 标题
             "title": cls.__convert_invalid_characters(mediainfo.title),
@@ -122,9 +180,9 @@ class TemplateContextBuilder:
             # 原语种标题
             "original_title": cls.__convert_invalid_characters(mediainfo.original_title),
             # 季号
-            "season": context.get("season") or mediainfo.season,
+            "season": resolved_season,
             # Sxx
-            "season_fmt": context.get("season_fmt") or season_fmt,
+            "season_fmt": resolved_season_fmt,
             # 年份
             "year": mediainfo.year or context.get("year"),
             # 媒体标题 + 年份
@@ -133,7 +191,11 @@ class TemplateContextBuilder:
             ),
         }
 
-        _meta_season = context.get("season")
+        _effective_season = (
+            resolved_season
+            if resolved_season not in (None, "") and str(resolved_season).isdigit()
+            else None
+        )
         media_info = {
             # 类型
             "type": mediainfo.type.value if getattr(mediainfo, "type", None) else None,
@@ -147,8 +209,8 @@ class TemplateContextBuilder:
             "backdrop": mediainfo.get_backdrop_image(),
             # 季年份根据season值获取
             "season_year": mediainfo.season_years.get(
-                int(_meta_season),
-                None) if (mediainfo.season_years and _meta_season) else None,
+                int(_effective_season),
+                None) if (mediainfo.season_years and _effective_season is not None) else None,
             # 演员
             "actors": "、".join(
                 name
@@ -207,9 +269,9 @@ class TemplateContextBuilder:
             # 原文件名
             "original_name": meta.title,
             # 识别名称（优先使用中文）
-            "name": meta.name,
+            "name": cls.__convert_invalid_characters(meta.name),
             # 识别的英文名称（可能为空）
-            "en_name": meta.en_name,
+            "en_name": cls.__convert_invalid_characters(meta.en_name),
             # 年份
             "year": meta.year,
             # 名字 + 年份
@@ -227,9 +289,11 @@ class TemplateContextBuilder:
             # 季集 SxxExx
             "season_episode": "%s%s" % (meta.season, meta.episode),
             # 段/节
-            "part": meta.part,
+            "part": cls._sanitize_path_field(meta.part),
             # 自定义占位符
-            "customization": meta.customization,
+            "customization": cls._sanitize_path_field(meta.customization),
+            # 内容变体标识（如 Plus、Preview、Pure、Extra），正片为 None
+            "variant": cls._sanitize_path_field(getattr(meta, "content_variant", None)),
             # fps
             "fps": meta.fps,
         }
@@ -246,11 +310,13 @@ class TemplateContextBuilder:
             # 质量
             "resource_term": meta.resource_term,
             # 制作组/字幕组
-            "releaseGroup": cls._format_release_group(
-                meta.title,
-                meta.resource_team,
-                getattr(meta, "org_string", None),
-                getattr(meta, "_release_group_source", None),
+            "releaseGroup": cls.__convert_invalid_characters(
+                cls._format_release_group(
+                    meta.title,
+                    meta.resource_team,
+                    getattr(meta, "org_string", None),
+                    getattr(meta, "_release_group_source", None),
+                )
             ),
             # 视频编码
             "videoCodec": meta.video_encode,
@@ -259,7 +325,7 @@ class TemplateContextBuilder:
             # 音频编码
             "audioCodec": meta.audio_encode,
             # 流媒体平台
-            "webSource": meta.web_source,
+            "webSource": cls.__convert_invalid_characters(meta.web_source),
         }
         context.update({**meta_info, **tech_metadata, **episode_data})
 
@@ -507,14 +573,19 @@ class TemplateContextBuilder:
         }
         context.update(raw_objects)
 
-    @staticmethod
-    def __convert_invalid_characters(filename: str):
+    @classmethod
+    def __convert_invalid_characters(cls, filename: Optional[str]) -> Optional[str]:
         """
-        保留标题原有标点，仅将路径分隔符及当前平台非法字符转换为全角。
+        保留标题原有标点，清洗控制字符与首尾空白，并将路径分隔符、纯点退化段及当前平台非法字符转换为全角。
         """
-        if not filename:
+        if not filename or not isinstance(filename, str):
             return filename
-        # 标题不能引入额外目录；Linux/NAS 支持的冒号等标点无需替换。
+        # 移除空字节，将制表符/换行等控制字符归一化为单空格并去除首尾空白
+        cleaned = filename.replace("\x00", "")
+        cleaned = cls._CONTROL_CHARS_RE.sub(" ", cleaned).strip()
+        if not cleaned:
+            return cleaned
+        # 标题不能引入额外目录；Linux/NAS 支持的冒号等标点在 POSIX 下保持兼容。
         invalid_characters = r'\/:*?"<>|' if SystemUtils.is_windows() else r'\/'
         # 创建半角到全角字符的转换表
         halfwidth_chars = "".join([chr(i) for i in range(33, 127)])
@@ -522,8 +593,27 @@ class TemplateContextBuilder:
         translation_table = str.maketrans(halfwidth_chars, fullwidth_chars)
         # 将不支持的字符替换为对应的全角字符
         for char in invalid_characters:
-            filename = filename.replace(char, char.translate(translation_table))
-        return filename
+            cleaned = cleaned.replace(char, char.translate(translation_table))
+        # 纯点标题（如 "." / ".." / "..."）转为全角点，防止生成退化目录段或触发目录穿越
+        if cls._PURE_DOTS_RE.fullmatch(cleaned):
+            cleaned = "．" * len(cleaned)
+        return cleaned
+
+    @classmethod
+    def _sanitize_path_field(cls, value: Optional[str]) -> Optional[str]:
+        """
+        清洗 variant / customization / part 等单字段值中的路径分隔符、控制字符与 '..'，
+        避免用户自定义规则或占位符拆分额外子目录或绕过目录穿越校验。
+        """
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            value = str(value)
+        cleaned = cls.__convert_invalid_characters(value)
+        if not cleaned:
+            return None
+        cleaned = cls._MULTI_DOTS_RE.sub(lambda m: "．" * len(m.group(0)), cleaned)
+        return cleaned or None
 
 
 class _SafeTemplateEnvironment(ImmutableSandboxedEnvironment):
@@ -678,6 +768,42 @@ class TemplateHelper(metaclass=SingletonClass):
                 sanitized[k] = v
         return sanitized
 
+    @staticmethod
+    def dedupe_video_codec_bit(template_content: str, context: dict) -> dict:
+        """
+        当模板同时引用 ``videoCodec`` 与 ``videoBit`` 且 ``videoCodec`` 尾部已包含相同位深
+        （如 ``x265 10bit`` + ``10bit``）时，仅在本次渲染副本中剥离 ``videoCodec`` 尾部冗余位深，
+        防止渲染产出 ``x265 10bit 10bit``，同时不改动原始元数据字段与单用 ``videoCodec`` 模板。
+        """
+        if (
+            not isinstance(template_content, str)
+            or "videoCodec" not in template_content
+            or "videoBit" not in template_content
+        ):
+            return context
+        video_codec = context.get("videoCodec")
+        video_bit = context.get("videoBit")
+        if not isinstance(video_codec, str) or not isinstance(video_bit, str):
+            return context
+        bit_text = video_bit.strip()
+        if not bit_text:
+            return context
+        codec_text = video_codec.strip()
+        stripped_codec = re.sub(
+            rf"(?:^|[\s._\-]+){re.escape(bit_text)}$",
+            "",
+            codec_text,
+            flags=re.IGNORECASE,
+        ).strip()
+        if stripped_codec != codec_text:
+            deduped = dict(context)
+            if stripped_codec:
+                deduped["videoCodec"] = stripped_codec
+            else:
+                deduped.pop("videoCodec", None)
+            return deduped
+        return context
+
     @classmethod
     def render_with_context(cls, template_content: str, context: dict) -> str:
         """
@@ -686,6 +812,7 @@ class TemplateHelper(metaclass=SingletonClass):
         context: 渲染用的上下文数据
         """
         safe_context = cls._sanitize_template_context(context)
+        safe_context = cls.dedupe_video_codec_bit(template_content, safe_context)
         template = _TEMPLATE_SANDBOX_ENV.from_string(template_content)
         return template.render(safe_context)
 

@@ -289,6 +289,11 @@ class StreamingPlatforms(metaclass=Singleton):
         ("", "LOCIPO"),
         ("DANT", "DANET"),
         ("OV", "OceanVeil"),
+        ("ATV", "Apple TV"),
+        ("ATK", "ATK"),
+        ("HMV", "HMV"),
+        ("JHS", "JioHotstar"),
+        ("KCW", "Kocowa"),
     ]
 
     def __init__(self):

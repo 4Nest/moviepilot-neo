@@ -495,55 +495,13 @@ def _filter_pattern_search(pattern: Union[str, int, float], content: str) -> boo
     return bool(compiled.search(content))
 
 
-@lru_cache(maxsize=256)
 def _parse_filter_size_range(size_range: str) -> Tuple[str, float, Optional[float]]:
     """
-    解析附加过滤的大小范围，单位为 MB。
-
-    支持反区间自动归一（如 ``10-5`` -> ``5-10``）、严格区分 ``>``/``>=`` 与 ``<``/``<=``，
-    并拒绝 NaN、Inf 与负数区间。
+    解析附加过滤的大小范围（默认 MB，支持 B/K/M/G/T 单位、单值最小阈值、比较符与反区间自动归一）。
     """
-    normalized = str(size_range or "").strip()
-    if not normalized:
-        return "unknown", 0, None
-    try:
-        if normalized.startswith(">="):
-            value = float(normalized[2:].strip())
-            if not math.isfinite(value) or value < 0:
-                return "unknown", 0, None
-            return "gte", value * _SIZE_UNIT, None
-        if normalized.startswith(">"):
-            value = float(normalized[1:].strip())
-            if not math.isfinite(value) or value < 0:
-                return "unknown", 0, None
-            return "gt", value * _SIZE_UNIT, None
-        if normalized.startswith("<="):
-            value = float(normalized[2:].strip())
-            if not math.isfinite(value) or value < 0:
-                return "unknown", 0, None
-            return "lte", 0, value * _SIZE_UNIT
-        if normalized.startswith("<"):
-            value = float(normalized[1:].strip())
-            if not math.isfinite(value) or value < 0:
-                return "unknown", 0, None
-            return "lt", 0, value * _SIZE_UNIT
-        if "-" in normalized:
-            parts = normalized.split("-", 1)
-            size_min_str, size_max_str = parts[0].strip(), parts[1].strip()
-            if size_min_str and size_max_str:
-                min_val = float(size_min_str)
-                max_val = float(size_max_str)
-                if not (math.isfinite(min_val) and math.isfinite(max_val)):
-                    return "unknown", 0, None
-                if min_val < 0 or max_val < 0:
-                    return "unknown", 0, None
-                if min_val > max_val:
-                    min_val, max_val = max_val, min_val
-                return "between", min_val * _SIZE_UNIT, max_val * _SIZE_UNIT
-            return "unknown", 0, None
-    except (TypeError, ValueError, OverflowError):
-        return "unknown", 0, None
-    return "unknown", 0, None
+    from app.utils.size_filter import parse_size_range
+
+    return parse_size_range(size_range)
 
 
 def _parse_non_negative_float(value: Any) -> float:
@@ -1560,17 +1518,20 @@ class TorrentHelper:
     def filter_torrent(torrent_info: TorrentInfo,
                        filter_params: Dict[str, Any],
                        rejection_details: Optional[List[dict]] = None,
-                       mediainfo: Optional[MediaInfo] = None) -> bool:
+                       mediainfo: Optional[MediaInfo] = None,
+                       custom_words: Optional[List[str]] = None) -> bool:
         """
         检查种子是否匹配订阅过滤规则，并可收集具体排除条件。
 
         支持 ``include``、``exclude``、``quality``、``resolution``、``effect``、
-        ``size``/``tv_size``/``movie_size`` 以及 ``min_seeders``/``min_seeders_time`` 过滤条件。
+        ``size``/``tv_size``/``movie_size``（剧集自动按单集平均体积折算）以及
+        ``min_seeders``/``min_seeders_time`` 过滤条件。
 
         :param torrent_info: 候选种子信息
         :param filter_params: 过滤参数字典
         :param rejection_details: 可选的排除原因明细收集列表
-        :param mediainfo: 可选的目标媒体信息，用于在 ``tv_size`` 与 ``movie_size`` 间精准路由
+        :param mediainfo: 可选的目标媒体信息，用于在 ``tv_size`` 与 ``movie_size`` 间精准路由及整季集数兜底
+        :param custom_words: 可选的自定义识别词列表，用于准确解析合集集数
         :return: 通过全部生效过滤条件时返回 True，否则返回 False
         """
 
@@ -1630,50 +1591,32 @@ class TorrentHelper:
                 logger.debug(f"{torrent_info.title} 不匹配特效规则 {effect_pattern}")
                 return reject("param_effect_missed", effect)
 
-        # 大小（支持显式 size 与按媒体类型区分的 tv_size / movie_size）
+        # 大小（支持显式 size 与按媒体类型区分的 tv_size / movie_size；剧集统一按单集平均体积折算）
         size_range = _resolve_effective_size_range(torrent_info, filter_params, mediainfo=mediainfo)
         if size_range:
-            torrent_size = _parse_non_negative_float(torrent_info.size)
-            size_rule, size_min, size_max = _parse_filter_size_range(size_range)
-            if size_rule == "between":
-                # 区间
-                if torrent_size < size_min or torrent_size > size_max:
-                    logger.debug(
-                        f"{torrent_info.title} 大小 {StringUtils.str_filesize(torrent_size)} 不满足 {size_range} MB"
-                    )
-                    return reject("param_size_mismatch", f"{size_range} MB", StringUtils.str_filesize(torrent_size))
-            elif size_rule == "gte":
-                # 大于等于
-                threshold_text = size_range.lstrip(">=").strip()
-                if torrent_size < size_min:
-                    logger.debug(
-                        f"{torrent_info.title} 大小 {StringUtils.str_filesize(torrent_size)} 小于 {threshold_text} MB"
-                    )
-                    return reject("param_size_mismatch", f">= {threshold_text} MB", StringUtils.str_filesize(torrent_size))
-            elif size_rule == "gt":
-                # 严格大于
-                threshold_text = size_range.lstrip(">").strip()
-                if torrent_size <= size_min:
-                    logger.debug(
-                        f"{torrent_info.title} 大小 {StringUtils.str_filesize(torrent_size)} 不大于 {threshold_text} MB"
-                    )
-                    return reject("param_size_mismatch", f"> {threshold_text} MB", StringUtils.str_filesize(torrent_size))
-            elif size_rule == "lte":
-                # 小于等于
-                threshold_text = size_range.lstrip("<=").strip()
-                if torrent_size > size_max:
-                    logger.debug(
-                        f"{torrent_info.title} 大小 {StringUtils.str_filesize(torrent_size)} 大于 {threshold_text} MB"
-                    )
-                    return reject("param_size_mismatch", f"<= {threshold_text} MB", StringUtils.str_filesize(torrent_size))
-            elif size_rule == "lt":
-                # 严格小于
-                threshold_text = size_range.lstrip("<").strip()
-                if torrent_size >= size_max:
-                    logger.debug(
-                        f"{torrent_info.title} 大小 {StringUtils.str_filesize(torrent_size)} 不小于 {threshold_text} MB"
-                    )
-                    return reject("param_size_mismatch", f"< {threshold_text} MB", StringUtils.str_filesize(torrent_size))
+            from app.utils.size_filter import (
+                format_actual_size,
+                format_size_rule_expected,
+                match_size_bytes,
+                resolve_episode_count_for_size,
+            )
+
+            raw_size = _parse_non_negative_float(torrent_info.size)
+            episode_count = resolve_episode_count_for_size(
+                title=torrent_info.title,
+                subtitle=getattr(torrent_info, "description", None),
+                mediainfo=mediainfo,
+                custom_words=custom_words,
+            )
+            effective_size = raw_size / max(episode_count, 1)
+            matched_size, size_rule = match_size_bytes(effective_size, size_range)
+            if size_rule != "unknown" and not matched_size:
+                expected_text = format_size_rule_expected(size_range, size_rule=size_rule)
+                actual_text = format_actual_size(raw_size, episode_count)
+                logger.debug(
+                    f"{torrent_info.title} 大小 {actual_text} 不满足 {expected_text}"
+                )
+                return reject("param_size_mismatch", expected_text, actual_text)
 
         # 最小做种数与发种时间宽限（min_seeders / min_seeders_time）
         min_seeders = _parse_positive_int(filter_params.get("min_seeders"))

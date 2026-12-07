@@ -7,7 +7,7 @@ from typing import Iterator, List, Tuple, Union, Dict, Optional
 from pyparsing import ParseBaseException
 
 from app.core.context import TorrentInfo, MediaInfo
-from app.core.metainfo import MetaInfo, clear_rust_parse_options_cache, _rust_parse_options
+from app.core.metainfo import clear_rust_parse_options_cache, _rust_parse_options
 from app.helper.rule import RuleHelper, RuleStringValidationError, describe_rule_string_error
 from app.helper.torrent import compile_safe_filter_regex
 from app.log import logger
@@ -16,7 +16,13 @@ from app.modules.filter.RuleParser import RuleParser
 from app.modules.filter.builtin_rules import BUILTIN_RULE_SET
 from app.schemas.types import ModuleType, OtherModulesType, SystemConfigKey
 from app.utils import rust_accel
-from app.utils.string import StringUtils
+from app.utils.size_filter import (
+    format_actual_size,
+    format_size_rule_expected,
+    match_size_bytes,
+    parse_size_range,
+    resolve_episode_count_for_size,
+)
 
 
 _SIZE_UNIT = 1024 * 1024
@@ -39,50 +45,11 @@ def _regex_search(pattern: Union[str, int, float], content: str) -> bool:
     return bool(compiled.search(content))
 
 
-@lru_cache(maxsize=256)
 def _parse_size_range(size_range: str) -> Tuple[str, float, Optional[float]]:
     """
-    解析大小范围，单位为 MB。
-    返回值中的操作符只供本模块内部使用，避免每个种子重复拆分同一个规则。
+    解析体积范围（默认 MB，支持 B/K/M/G/T 单位、单值最小阈值、比较符与区间）。
     """
-    normalized = str(size_range or "").strip()
-    if not normalized:
-        return "unknown", 0, None
-    try:
-        if normalized.startswith(">="):
-            value = float(normalized[2:].strip())
-            if not math.isfinite(value) or value < 0:
-                return "unknown", 0, None
-            return "gte", value * _SIZE_UNIT, None
-        if normalized.startswith(">"):
-            value = float(normalized[1:].strip())
-            if not math.isfinite(value) or value < 0:
-                return "unknown", 0, None
-            return "gt", value * _SIZE_UNIT, None
-        if normalized.startswith("<="):
-            value = float(normalized[2:].strip())
-            if not math.isfinite(value) or value < 0:
-                return "unknown", 0, None
-            return "lte", 0, value * _SIZE_UNIT
-        if normalized.startswith("<"):
-            value = float(normalized[1:].strip())
-            if not math.isfinite(value) or value < 0:
-                return "unknown", 0, None
-            return "lt", 0, value * _SIZE_UNIT
-        if "-" in normalized:
-            size_min_str, size_max_str = normalized.split("-", 1)
-            size_min_str, size_max_str = size_min_str.strip(), size_max_str.strip()
-            if size_min_str and size_max_str:
-                min_val = float(size_min_str)
-                max_val = float(size_max_str)
-                if not (math.isfinite(min_val) and math.isfinite(max_val)) or min_val < 0 or max_val < 0:
-                    return "unknown", 0, None
-                if min_val > max_val:
-                    min_val, max_val = max_val, min_val
-                return "between", min_val * _SIZE_UNIT, max_val * _SIZE_UNIT
-    except (TypeError, ValueError, OverflowError):
-        return "unknown", 0, None
-    return "unknown", 0, None
+    return parse_size_range(size_range)
 
 
 @lru_cache(maxsize=256)
@@ -103,6 +70,7 @@ class FilterModule(_ModuleBase):
         SystemConfigKey.CustomIdentifiers.value,
         SystemConfigKey.CustomReleaseGroups.value,
         SystemConfigKey.Customization.value,
+        SystemConfigKey.ContentVariantRules.value,
         # 远程同步词表内容变更后重载,刷新 Rust 解析配置缓存
         SystemConfigKey.SyncedWords.value,
         SystemConfigKey.WordsSyncSources.value,
@@ -647,6 +615,9 @@ class FilterModule(_ModuleBase):
         excludes = rule.get("exclude") or []
         if not isinstance(excludes, list):
             excludes = [excludes]
+        any_of = rule.get("any_of") or []
+        if not isinstance(any_of, list):
+            any_of = []
         size_range = rule.get("size_range")
         seeders = rule.get("seeders")
         downloadvolumefactor = rule.get("downloadvolumefactor")
@@ -655,6 +626,7 @@ class FilterModule(_ModuleBase):
         has_other_conditions = bool(
             includes
             or excludes
+            or any_of
             or size_range
             or seeders
             or downloadvolumefactor is not None
@@ -670,12 +642,24 @@ class FilterModule(_ModuleBase):
         for exclude in excludes:
             if _regex_search(exclude, content):
                 yield {"code": "exclude_matched", "expected": str(exclude)}
-        if size_range and not self.__match_size(torrent, size_range, custom_words=custom_words):
-            yield {
-                "code": "size_mismatch",
-                "expected": f"{size_range} MB",
-                "actual": StringUtils.str_filesize(torrent.size),
-            }
+        if any_of and not self.__match_any_of(any_of, content):
+            yield {"code": "include_missed", "expected": str(rule.get("any_of_label") or rule_name)}
+        if size_range:
+            matched_size, episode_count, raw_size, size_rule = self.__evaluate_size(
+                torrent,
+                size_range,
+                mediainfo=mediainfo,
+                custom_words=custom_words,
+            )
+            if not matched_size:
+                yield {
+                    "code": "size_mismatch",
+                    "expected": format_size_rule_expected(
+                        size_range,
+                        size_rule=size_rule if size_rule != "unknown" else None,
+                    ),
+                    "actual": format_actual_size(raw_size, episode_count),
+                }
         if seeders and torrent.seeders < int(seeders):
             yield {
                 "code": "seeders_mismatch",
@@ -703,6 +687,28 @@ class FilterModule(_ModuleBase):
                     "expected": f"{pub_times[0]}-{pub_times[1]} 分钟",
                     "actual": f"{pub_minutes} 分钟",
                 }
+
+    @staticmethod
+    def __match_any_of(branches: List[dict], content: str) -> bool:
+        """
+        判断结构化 any_of 条件组是否至少命中一个有效分支（分支内 include_all 全满足且 exclude 全不命中）。
+        """
+        for branch in branches:
+            if not isinstance(branch, dict):
+                continue
+            include_all = branch.get("include_all") or []
+            if not isinstance(include_all, list):
+                include_all = [include_all]
+            excludes = branch.get("exclude") or []
+            if not isinstance(excludes, list):
+                excludes = [excludes]
+            if not include_all and not excludes:
+                continue
+            if all(_regex_search(pattern, content) for pattern in include_all) and not any(
+                _regex_search(pattern, content) for pattern in excludes
+            ):
+                return True
+        return False
 
     @staticmethod
     def __match_tmdb(tmdb: dict, mediainfo: MediaInfo) -> bool:
@@ -753,51 +759,48 @@ class FilterModule(_ModuleBase):
         return True
 
     @staticmethod
-    def __match_size(
+    def __evaluate_size(
         torrent: TorrentInfo,
         size_range: str,
+        mediainfo: Optional[MediaInfo] = None,
         custom_words: Optional[List[str]] = None,
-    ) -> bool:
+    ) -> Tuple[bool, int, float, str]:
         """
-        判断种子是否匹配大小范围（MB），剧集拆分为每集大小
+        评估种子是否匹配体积范围（剧集自动按单集平均体积折算，整季无显式集数时结合 mediainfo 兜底）。
         """
-        if not size_range:
-            return True
-        # 集数（透传自定义识别词以准确解析合集集数，防止每集体积计算虚高误杀）
-        meta = MetaInfo(
-            title=torrent.title,
-            subtitle=torrent.description,
-            custom_words=custom_words,
-        )
-        episode_count = meta.total_episode or 1
-        # 每集大小
         try:
             raw_size = float(torrent.size or 0)
             if not math.isfinite(raw_size) or raw_size < 0:
                 raw_size = 0.0
         except (TypeError, ValueError, OverflowError):
             raw_size = 0.0
-        torrent_size = raw_size / episode_count
-        # 大小范围
-        size_rule, size_min, size_max = _parse_size_range(size_range)
-        if size_rule == "between":
-            # 区间
-            if size_min <= torrent_size <= size_max:
-                return True
-        elif size_rule == "gte":
-            # 大于等于
-            if torrent_size >= size_min:
-                return True
-        elif size_rule == "gt":
-            # 严格大于
-            if torrent_size > size_min:
-                return True
-        elif size_rule == "lte":
-            # 小于等于
-            if torrent_size <= size_max:
-                return True
-        elif size_rule == "lt":
-            # 严格小于
-            if torrent_size < size_max:
-                return True
-        return False
+        if not size_range:
+            return True, 1, raw_size, ""
+        episode_count = resolve_episode_count_for_size(
+            title=torrent.title,
+            subtitle=torrent.description,
+            mediainfo=mediainfo,
+            custom_words=custom_words,
+        )
+        torrent_size = raw_size / max(episode_count, 1)
+        matched, size_rule = match_size_bytes(torrent_size, size_range)
+        return matched, episode_count, raw_size, size_rule
+
+    @classmethod
+    def __match_size(
+        cls,
+        torrent: TorrentInfo,
+        size_range: str,
+        mediainfo: Optional[MediaInfo] = None,
+        custom_words: Optional[List[str]] = None,
+    ) -> bool:
+        """
+        判断种子是否匹配大小范围，剧集拆分为每集大小。
+        """
+        matched, _, _, _ = cls.__evaluate_size(
+            torrent,
+            size_range,
+            mediainfo=mediainfo,
+            custom_words=custom_words,
+        )
+        return matched

@@ -46,6 +46,11 @@ SUBTITLE_BRACKET_EPISODE_RANGE_RE = re.compile(
     r"(?<!\d)[\[【]\s*(\d{1,4})\s*[-~～–—至]\s*(\d{1,4})\s*(?:(?:Fin|End)(?![a-z0-9])|完[结結])?\s*[\]】](?!\d)",
     re.IGNORECASE,
 )
+_SUBTITLE_VOLUME_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:Vol(?:ume)?|Disc|Disk|BD|DVD|CD|Part|Pt)[\s._\-]*$",
+    re.IGNORECASE,
+)
+_SUBTITLE_STAR_NOTE_RE = re.compile(r"\*[^*]+\*")
 DESCRIPTION_INFO_RE = re.compile(
     r"(?:剧情简介|劇情簡介|类型|類型|主演|演员|演員|导演|導演|编剧|編劇|简介|簡介|剧情|劇情|备注|備註|豆瓣|上映|首播)\s*[:：]",
     re.IGNORECASE,
@@ -55,9 +60,18 @@ DESCRIPTION_NOISE_RE = re.compile(
     re.IGNORECASE,
 )
 VIDEO_BIT_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?P<bit>8|10|12|16)[\s._-]*bits?(?![A-Za-z0-9])",
+    r"(?<![A-Za-z0-9])(?:(?P<bit>8|10|12|16)[\s._-]*bits?|(?:Ma|Hi)(?P<profile_bit>8|10|12)p?)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+CN_EPISODE_PART_RE = re.compile(
+    r"第\s*[0-9一二三四五六七八九十百零两兩〇]+\s*[期集话話幕]\s*"
+    r"(?:[（(\[【]\s*(?P<br>[上中下])\s*[）)\]】]|(?P<bare>[上中下])(?:[集篇部])?(?=$|[\s._\-\[\]()【】（）,，|｜/]))",
+)
+_CN_PART_LABEL_MAP = {
+    "上": "Part1",
+    "中": "PartB",
+    "下": "Part2",
+}
 
 
 _JP_KANJI_DIGIT_MAP = str.maketrans({"弐": "二", "参": "三", "两": "二", "兩": "二", "〇": "零"})
@@ -335,16 +349,44 @@ class MetaBase(object):
                 elif SUBTITLE_FINAL_SEASON_RE.search(title_text) and self.type == MediaType.UNKNOWN:
                     self.type = MediaType.TV
                     self._subtitle_flag = True
+        if not self.part:
+            cn_part_match = CN_EPISODE_PART_RE.search(title_text)
+            if cn_part_match:
+                part_char = cn_part_match.group("br") or cn_part_match.group("bare")
+                mapped_part = _CN_PART_LABEL_MAP.get(part_char)
+                if mapped_part:
+                    self.part = mapped_part
         if self.begin_episode is not None or self.total_episode > 0:
             return
 
         # 集/话及显式范围优先于综艺期数，日文语境或平行译名中的「第N期」按季处理不计入集数。
+        # 当同段已含整季全集声明（如「全103期」）时，忽略星号包裹的局部画质备注（如「*第25集为1080p*」）。
+        has_episode_all = bool(SUBTITLE_EPISODE_ALL_RE.search(title_text))
+        episode_scan_text = (
+            _SUBTITLE_STAR_NOTE_RE.sub(lambda m: " " * len(m.group(0)), title_text)
+            if has_episode_all
+            else title_text
+        )
         candidates = []
-        for match in SUBTITLE_EPISODE_RE.finditer(title_text):
+        for match in SUBTITLE_EPISODE_RE.finditer(episode_scan_text):
             begin = _subtitle_number(match.group(1))
             end = _subtitle_number(match.group(2))
             if begin is None or begin >= 10000 \
                     or (end is not None and not 1 <= begin <= end < 10000):
+                continue
+            # 拦截经典系列电影中文译名（如「星球大战第四集：新希望」）：
+            # 主标题无季集标记时，「中文片名+第X集+冒号副标题」视为电影片名序数而非剧集单集。
+            if (
+                match.group(3) == "集"
+                and end is None
+                and self.begin_season is None
+                and self.begin_episode is None
+                and self.type != MediaType.TV
+                and match.group(0).startswith("第")
+                and match.start() > 0
+                and "\u4e00" <= episode_scan_text[match.start() - 1] <= "\u9fff"
+                and episode_scan_text[match.end():].lstrip().startswith((":", "："))
+            ):
                 continue
             if match.group(3) == "期":
                 if defer_period_episode:
@@ -355,13 +397,17 @@ class MetaBase(object):
                     continue
             candidates.append((int(match.group(3) == "期"), match.start(), begin, end,
                                end - begin + 1 if end is not None else 1))
-        for match in TITLE_EPISODE_RE.finditer(title_text):
+        for match in TITLE_EPISODE_RE.finditer(episode_scan_text):
             candidates.append((0, match.start(), int(match.group(1)), None, 1))
-        for match in SUBTITLE_EPISODE_RANGE_FIN_RE.finditer(title_text):
+        for match in SUBTITLE_EPISODE_RANGE_FIN_RE.finditer(episode_scan_text):
+            if _SUBTITLE_VOLUME_PREFIX_RE.search(episode_scan_text[:match.start()]):
+                continue
             begin, end = int(match.group(1)), int(match.group(2))
             if 1 <= begin <= end < 10000 and not (begin >= 1900 and end <= 2155):
                 candidates.append((0, match.start(), begin, end, end - begin + 1))
-        for match in SUBTITLE_BRACKET_EPISODE_RANGE_RE.finditer(title_text):
+        for match in SUBTITLE_BRACKET_EPISODE_RANGE_RE.finditer(episode_scan_text):
+            if _SUBTITLE_VOLUME_PREFIX_RE.search(episode_scan_text[:match.start()]):
+                continue
             begin, end = int(match.group(1)), int(match.group(2))
             if 1 <= begin < end < 10000 and not (begin >= 1900 and end <= 2155):
                 candidates.append((0, match.start(), begin, end, end - begin + 1))
@@ -570,14 +616,15 @@ class MetaBase(object):
     @staticmethod
     def extract_video_bit(value: Optional[str]) -> Optional[str]:
         """
-        从标题或编码文本中提取视频位深标签。
+        从标题或编码文本中提取视频位深标签（兼容 10bit 与动漫 Ma10p/Hi10p profile 写法）。
         """
         if not value:
             return None
         bit_match = VIDEO_BIT_RE.search(value)
         if not bit_match:
             return None
-        return f"{bit_match.group('bit')}bit"
+        bit_val = bit_match.group("bit") or bit_match.group("profile_bit")
+        return f"{bit_val}bit" if bit_val else None
 
     def is_in_season(self, season: Union[list, int, str]) -> bool:
         """
@@ -804,4 +851,5 @@ class MetaBase(object):
         dicts["edition"] = self.edition
         dicts["name"] = self.name
         dicts["episode_list"] = self.episode_list
+        dicts["content_variant"] = self.content_variant
         return dicts

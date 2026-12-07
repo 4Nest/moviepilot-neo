@@ -216,7 +216,7 @@ def test_tv_bluray_dir_preview_preserves_disk_folder_from_meta_part():
     )
 
     assert transferinfo.success is True
-    assert transferinfo.target_item.path == "/library/Breaking Bad (2008)/Season 2/Disc 1"
+    assert transferinfo.target_item.path == "/library/Breaking Bad (2008) {tmdb-1396}/Season 02/Disc 1"
     assert transferinfo.target_diritem.path == transferinfo.target_item.path
     assert transferinfo.file_list_new == [transferinfo.target_item.path]
 
@@ -229,7 +229,7 @@ def test_tv_bluray_dir_preview_preserves_disc_folder_from_source_name():
     )
 
     assert transferinfo.success is True
-    assert transferinfo.target_item.path == "/library/Breaking Bad (2008)/Season 1/Disc 1"
+    assert transferinfo.target_item.path == "/library/Breaking Bad (2008) {tmdb-1396}/Season 01/Disc 1"
 
 
 def test_tv_bluray_dir_preview_falls_back_to_source_name_without_disc_number():
@@ -241,7 +241,7 @@ def test_tv_bluray_dir_preview_falls_back_to_source_name_without_disc_number():
     )
 
     assert transferinfo.success is True
-    assert transferinfo.target_item.path == f"/library/Breaking Bad (2008)/Season 3/{source_name}"
+    assert transferinfo.target_item.path == f"/library/Breaking Bad (2008) {{tmdb-1396}}/Season 03/{source_name}"
 
 
 def test_movie_bluray_dir_preview_keeps_movie_root_layout():
@@ -252,7 +252,7 @@ def test_movie_bluray_dir_preview_keeps_movie_root_layout():
     )
 
     assert transferinfo.success is True
-    assert transferinfo.target_item.path == "/library/Test Movie (2026)"
+    assert transferinfo.target_item.path == "/library/Test Movie (2026) {tmdb-1396}"
 
 
 def _make_preview_chain(fileitems):

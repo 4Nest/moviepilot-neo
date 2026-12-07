@@ -6,6 +6,7 @@ import anitopy
 from app.core.meta.customization import CustomizationMatcher
 from app.core.meta.metabase import MetaBase, title_case_en_name
 from app.core.meta.releasegroup import ReleaseGroupsMatcher
+from app.core.meta.variant import ContentVariantMatcher, match_subtitle_safe
 from app.log import logger
 from app.utils.string import StringUtils
 from app.utils.zhconv import convert as zhconv_convert
@@ -70,6 +71,7 @@ ANIME_VIDEO_ENCODE_RE = re.compile(
     re.IGNORECASE,
 )
 MIXED_CHINESE_TOKEN_RE = re.compile(r'[\d|#:：\-()（）\u4e00-\u9fff]')
+_PURE_CHINESE_TITLE_RE = re.compile(r'^[\u4e00-\u9fff\s：:！!？?·・《》「」]+$')
 VERSIONED_ANIME_EPISODE_RE = re.compile(
     r"(?P<episode>"
     r"(?<![A-Za-z0-9])(?:S\d{1,3}E\d{1,4}|EP?\d{1,4})|"
@@ -369,6 +371,27 @@ class MetaAnime(MetaBase):
                         name = bracket_name
                 else:
                     name = valid_fallback_name
+                # 修复 anitopy 将紧贴在片名后、方括号集号前的片名数字（如 Mob Psycho 100 [01]）误归为 episode_number_alt
+                alt_ep = anitopy_info.get("episode_number_alt")
+                main_ep = anitopy_info.get("episode_number")
+                if isinstance(alt_ep, list):
+                    alt_ep = alt_ep[0] if alt_ep else None
+                if isinstance(main_ep, list):
+                    main_ep = main_ep[0] if main_ep else None
+                if (
+                    name
+                    and alt_ep
+                    and main_ep
+                    and str(alt_ep).isdigit()
+                    and not str(alt_ep).startswith("0")
+                    and len(str(alt_ep)) <= 3
+                    and re.search(
+                        rf"{re.escape(name.strip())}\s+{re.escape(str(alt_ep))}\s*[\[【]\s*{re.escape(str(main_ep))}(?:[-~]\d+)?(?:v\d+)?\s*[\]】]",
+                        original_title,
+                        re.IGNORECASE,
+                    )
+                ):
+                    name = f"{name.strip()} {alt_ep}"
                 # 拆份中英文名称
                 if name:
                     _split_flag = True
@@ -548,6 +571,12 @@ class MetaAnime(MetaBase):
                 self.resource_team = matched_team or fallback_team or None
                 # 自定义占位符
                 self.customization = CustomizationMatcher().match(title=original_title) or None
+                # 内容变体标识（主标题优先，未命中时再做副标题安全兜底）
+                self.content_variant = (
+                    ContentVariantMatcher().match(title=original_title)
+                    or (match_subtitle_safe(self.subtitle, title=original_title) if self.subtitle else "")
+                    or None
+                )
                 # 视频编码
                 self.video_encode = anitopy_info.get("video_term")
                 if isinstance(self.video_encode, list):
@@ -631,7 +660,11 @@ class MetaAnime(MetaBase):
                     else:
                         titles.append("%s%s" % (left_char, name.split("/")[0].strip()))
                 elif name:
-                    if StringUtils.is_chinese(name) and not StringUtils.is_all_chinese(name):
+                    if (
+                        StringUtils.is_chinese(name)
+                        and not StringUtils.is_all_chinese(name)
+                        and not _PURE_CHINESE_TITLE_RE.fullmatch(name.strip())
+                    ):
                         if not NUMERIC_BRACKET_RE.search(name):
                             name = MIXED_CHINESE_TOKEN_RE.sub('', name).strip()
                         if not name or name.strip().isdigit():

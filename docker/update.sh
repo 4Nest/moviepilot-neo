@@ -45,6 +45,31 @@ function normalize_github_proxy() {
     fi
 }
 
+# 依赖安装以 root 运行时，wheel 成员权限位可能原样落盘，留下 root:0700/0600
+# 文件；降权到非 root 用户（PUID:PGID）的后端随后无法读取 venv。
+# 安装成功后把 venv 权限归一为可读状态（目录加 X、文件加 r），只放宽、不收紧。
+function normalize_venv_permissions() {
+    local venv_path="${VENV_PATH:-}"
+    [[ -n "${venv_path}" ]] || return 0
+    # 拒绝包含 .. 的路径，避免解析后指向系统目录。
+    case "${venv_path}" in
+        *..*) return 0 ;;
+    esac
+    venv_path="${venv_path%/}"
+    # 拒绝危险的 venv 根路径，避免递归改动系统目录。
+    case "${venv_path:-/}" in
+        /|/app|/public|/opt|/usr|/etc|/var|/home|/root) return 0 ;;
+    esac
+    [[ -d "${venv_path}" ]] || return 0
+    if [[ ! -f "${venv_path}/bin/python3" ]] && [[ ! -f "${venv_path}/bin/python" ]]; then
+        return 0
+    fi
+    if ! chmod -R a+rX "${venv_path}"; then
+        WARN "→ 虚拟环境权限归一失败，后端可能无法读取新安装的依赖：${venv_path}"
+    fi
+    return 0
+}
+
 # 优先级转换
 function mp_get_version_priority() {
     local version="$1"
@@ -313,10 +338,18 @@ function mp_run_auto_update() {
                     ERROR "依赖编译失败，放弃本次更新并保留原环境"
                     return 1
                 fi
-                if ! env "${pip_env[@]}" "${VENV_PATH}/bin/pip" install "${pip_index_args[@]}" -r "${compiled_req_file}"; then
+                # umask 只在安装子进程内生效，不改变调用方（容器入口）的进程 umask；
+                # 归一权限在安装成功后执行，失败的安装不触碰可能残缺的 venv。
+                local install_status=0
+                (
+                    umask "${UMASK:-000}"
+                    env "${pip_env[@]}" "${VENV_PATH}/bin/pip" install "${pip_index_args[@]}" -r "${compiled_req_file}"
+                ) || install_status=$?
+                if (( install_status != 0 )); then
                     ERROR "依赖安装失败，放弃本次更新并保留原环境"
                     return 1
                 fi
+                normalize_venv_permissions
                 INFO "正在更新 CloakBrowser 浏览器内核"
                 if ! env "${pip_env[@]}" "${VENV_PATH}/bin/python" -m cloakbrowser install; then
                     WARN "CloakBrowser 浏览器内核更新失败，后续首次使用时可能重新下载"
@@ -502,4 +535,6 @@ function mp_run_auto_update() {
     return 0
 }
 
-mp_run_auto_update
+if [[ "${MP_UPDATE_SOURCE_ONLY:-false}" != "true" ]]; then
+    mp_run_auto_update
+fi

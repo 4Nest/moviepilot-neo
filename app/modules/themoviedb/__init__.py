@@ -651,11 +651,16 @@ class TheMovieDbModule(_ModuleBase):
             if not info and meta and not tmdbid:
                 # 准备搜索名称
                 names = self._prepare_search_names(meta)
+                had_network_error = False
                 for name in names:
                     info = self._search_by_name(name, meta, group_seasons)
                     if info:
                         # 查到就退出
                         break
+                    if info is None:
+                        had_network_error = True
+                if not info and had_network_error:
+                    info = None
                 # 补充全量信息
                 if info and not info.get("genres"):
                     info = self.tmdb.get_info(mtype=info.get("media_type"),
@@ -737,11 +742,16 @@ class TheMovieDbModule(_ModuleBase):
             if not info and meta and not tmdbid:
                 # 准备搜索名称
                 names = self._prepare_search_names(meta)
+                had_network_error = False
                 for name in names:
                     info = await self._async_search_by_name(name, meta, group_seasons)
                     if info:
                         # 查到就退出
                         break
+                    if info is None:
+                        had_network_error = True
+                if not info and had_network_error:
+                    info = None
                 # 补充全量信息
                 if info and not info.get("genres"):
                     info = await self.tmdb.async_get_info(mtype=info.get("media_type"),

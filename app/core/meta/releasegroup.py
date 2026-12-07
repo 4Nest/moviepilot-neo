@@ -94,10 +94,12 @@ class ReleaseGroupsMatcher(metaclass=Singleton):
         "tccf": [],
         "tjupt": ['TJUPT'],
         "totheglory": ['TTG', 'WiKi', 'NGB', 'DoA', '(?:ARi|ExRE)N'],
-        "U2": [],
+        "U2": ['U2'],
         "ultrahd": [],
-        "others": ['B(?:MDru|eyondHD|TN)', 'C(?:fandora|trlhd|MRG)', 'DON', 'EVO', 'FLUX', 'HONE(?:yG|)',
-                   'N(?:oGroup|T(?:b|G))', 'PandaMoon', 'SMURF', 'T(?:EPES|aengoo|rollHD)'],
+        "others": ['B(?:MDru|eyondHD|TN)', 'C(?:fandora|trlhd|MRG|HORTLE)', 'DON', 'EDITH', 'EVO', 'FLUX',
+                   'F(?:raMeSToR|ULLBRUTALiTY)', 'HONE(?:yG|)', 'Kitsune', 'MMR',
+                   'N(?:oGroup|T(?:b|G))', 'PandaMoon', 'playWEB', 'RAWR', 'SMURF',
+                   'T(?:EPES|MT|aengoo|rollHD)', 'VARYG', 'ZmWeb'],
         "anime": ['ANi', 'HYSUB', 'KTXP', 'LoliHouse', 'MCE', 'Nekomoe kissaten', 'SweetSub', 'MingY',
                   '(?:Lilith|NC)-Raws', '织梦字幕组', '枫叶字幕组', '猎户手抄部', '喵萌奶茶屋', '漫猫字幕社',
                   '霜庭云花Sub', '北宇治字幕组', '氢气烤肉架', '云歌字幕组', '萌樱字幕组', '极影字幕社',
@@ -215,7 +217,10 @@ class ReleaseGroupsMatcher(metaclass=Singleton):
         if groups in self.__groups_re_cache:
             return self.__groups_re_cache[groups]
         try:
-            groups_re = re.compile(r"(?<=[-@\[￡【&])(?:(?:%s))(?=$|[@.\s\]\[】&])" % groups, re.I)
+            groups_re = re.compile(
+                r"(?<=[-@\[￡【&])(?:(?:%s))(?=$|[@.\s\]\[】&]|-(?:Part|CD|Disc|DVD)(?:\d+|[ABC]|I{1,3})(?![A-Za-z0-9]))" % groups,
+                re.I,
+            )
         except re.error:
             sanitized_parts = [
                 sanitized
@@ -225,7 +230,7 @@ class ReleaseGroupsMatcher(metaclass=Singleton):
             if sanitized_parts:
                 try:
                     groups_re = re.compile(
-                        r"(?<=[-@\[￡【&])(?:(?:%s))(?=$|[@.\s\]\[】&])" % "|".join(sanitized_parts),
+                        r"(?<=[-@\[￡【&])(?:(?:%s))(?=$|[@.\s\]\[】&]|-(?:Part|CD|Disc|DVD)(?:\d+|[ABC]|I{1,3})(?![A-Za-z0-9]))" % "|".join(sanitized_parts),
                         re.I,
                     )
                 except re.error as err:
@@ -306,9 +311,9 @@ class ReleaseGroupsMatcher(metaclass=Singleton):
             rf"(?:"
             rf"[\[【](?P<br_encoder>[^\[\]【】\s@&/\\:*?\"<>|]+)@(?P<br_group>{member_pattern})[\]】]"
             rf"|"
-            rf"(?:^|(?P<sep>[-.\s\[￡【(]))(?P<encoder>[A-Za-z0-9_\u4e00-\u9fff]+)"
+            rf"(?:^|(?P<sep>[-.\s\[￡【(]))(?P<encoder>[A-Za-z0-9_#\u00b2\u00b3\u00b9\u2070-\u2079\u4e00-\u9fff]+)"
             rf"@(?P<group>{member_pattern})"
-            rf"(?=$|[.\s\]\[】【&)_]|-(?:v\d+|fix)(?![A-Za-z0-9]))"
+            rf"(?=$|[.\s\]\[】【&)_]|-(?:v\d+|fix|(?:Part|CD|Disc|DVD)(?:\d+|[ABC]|I{{1,3}}))(?![A-Za-z0-9]))"
             rf")",
             re.I,
         )
