@@ -1394,6 +1394,7 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
             )
 
         completing = False
+        multipart_finished = False
         should_abort_on_exit = False
         try:
             if file_size == 0:
@@ -1467,11 +1468,13 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
                 result = bucket.complete_multipart_upload(
                     object_name, upload_id, ordered_parts, headers=headers
                 )
+                multipart_finished = True
                 self._cache_delete(resume_key)
                 if not _verify_oss_callback_result(result):
                     return None
         except oss2.exceptions.OssError as e:
             if e.code == "FileAlreadyExists":
+                multipart_finished = True
                 self._cache_delete(resume_key)
                 logger.warn(f"【115】{target_name} 已存在")
             else:
@@ -1487,7 +1490,10 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
             logger.error(f"【115】{target_name} 上传异常: {e}")
             return None
         finally:
-            if upload_id and should_abort_on_exit:
+            # 尚无任何已确认分片时直接清理记录并中止空会话，避免 OSS 孤儿分片会话泄漏；
+            # 已有分片确认时保留会话与记录供下次断点续传。
+            if upload_id and not multipart_finished and (should_abort_on_exit or not uploaded_parts):
+                self._cache_delete(resume_key)
                 self.__safe_abort_multipart(bucket, object_name, upload_id)
             progress_callback(100)
 
