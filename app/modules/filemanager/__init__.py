@@ -484,6 +484,7 @@ class FileManagerModule(_ModuleBase):
                                 fileitem=fileitem,
                                 message=f"{target_path} 不是有效目录")
         # 获取目标路径
+        explicit_target_path: Optional[Path] = None
         if target_directory:
             # 目标媒体库目录未设置
             if not target_directory.library_path:
@@ -514,6 +515,7 @@ class FileManagerModule(_ModuleBase):
             need_rename = True
             need_notify = False
             overwrite_mode = "never"
+            explicit_target_path = target_path
             # 手动整理的场景，有自定义目标路径
             target_path = handler.get_dest_path(mediainfo=mediainfo, target_path=target_path,
                                                 need_type_folder=library_type_folder,
@@ -578,7 +580,8 @@ class FileManagerModule(_ModuleBase):
                                       episodes_info=episodes_info,
                                       preview=preview,
                                       source_oper=source_oper,
-                                      target_oper=target_oper)
+                                      target_oper=target_oper,
+                                      explicit_target_path=explicit_target_path)
 
     def media_files(self, mediainfo: MediaInfo) -> List[FileItem]:
         """

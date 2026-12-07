@@ -1,5 +1,6 @@
 from .downloadfailure import DownloadFailure
 from .downloadhistory import DownloadHistory, DownloadFiles
+from .mcpapikey import McpApiKey
 from .mediaserver import MediaServerItem
 from .message import Message
 from .passkey import PassKey

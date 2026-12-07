@@ -501,6 +501,52 @@ def test_custom_words_merges_with_global_and_empty_list_preserves_global(monkeyp
 
 
 @pytest.mark.parametrize("use_rust", [True, False])
+def test_custom_words_at_global_placeholder_ordering_and_dedup(monkeypatch, use_rust: bool):
+    """验证 @global 占位符在 Python/Rust 双路径按声明位置展开、忽略大小写空白、重复仅展开一次且防自引用。"""
+    _patch_global_words(
+        monkeypatch,
+        [
+            "@global",
+            "RAW => STEP2",
+            "S01 <> 1080p >> EP+10",
+        ],
+    )
+    try:
+        # 1) 局部规则位于 @global 之前，可抢先改写命中全局规则链；重复 @global 不重复偏移集数
+        custom_rules = [
+            "ORIGIN => RAW",
+            "  @GLOBAL  ",
+            "STEP2 => FINAL",
+            "@global",
+        ]
+        merged = _rust_parse_options(custom_rules)["custom_words"]
+        assert merged == [
+            "ORIGIN => RAW",
+            "RAW => STEP2",
+            "S01 <> 1080p >> EP+10",
+            "STEP2 => FINAL",
+        ]
+        assert not any(w.strip().lower() == "@global" for w in merged)
+
+        meta = _parse_both_modes(
+            "ORIGIN S01E02 1080p",
+            custom_words=custom_rules,
+            use_rust=use_rust,
+        )
+        assert meta.name == "Final"
+        assert meta.begin_season == 1
+        assert meta.begin_episode == 12  # 仅偏移一次 +10，不会因第二个 @global 变成 22
+
+        # 2) 默认词表也会剥离误写入全局的 @global，防止把标题里的 @global 误删
+        default_opts = _rust_parse_options(None)
+        assert "@global" not in default_opts["custom_words"]
+        prepared_literal, _ = WordsMatcher().prepare("Show @global S01E01", custom_words=["@global"])
+        assert "@global" in prepared_literal
+    finally:
+        clear_rust_parse_options_cache()
+
+
+@pytest.mark.parametrize("use_rust", [True, False])
 def test_episode_offset_preserves_year_pix_and_handles_ranges_and_non_positive(
     use_rust: bool,
 ):

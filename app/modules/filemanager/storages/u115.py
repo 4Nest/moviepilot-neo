@@ -1,25 +1,29 @@
 import base64
+import hashlib
 import inspect
+import json
+import math
 import posixpath
 import secrets
 import time
 from pathlib import Path
 from threading import Lock
-from typing import List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 from hashlib import sha256
 
 import oss2
 import httpx
 from oss2 import SizedFileAdapter, determine_part_size
 from oss2.models import PartInfo
-from cryptography.hazmat.primitives import hashes
 
 from app import schemas
+from app.core.cache import CacheBackend, FileCache
 from app.core.config import settings, global_vars
 from app.log import logger
 from app.modules.filemanager import StorageBase
 from app.modules.filemanager.storages import StorageQueryError, transfer_process
 from app.schemas.types import StorageSchema
+from app.utils.fileio import DropBehindReader, streaming_digests
 from app.utils.singleton import WeakSingleton
 from app.utils.string import StringUtils
 from app.utils.limit import QpsRateLimiter, RateStats
@@ -30,6 +34,13 @@ lock = Lock()
 
 MIN_U115_UPLOAD_PART_SIZE = 1 * 1024 * 1024
 U115_UPLOAD_PART_COUNT_TARGET = 96
+U115_PREID_BYTES = 128 * 1024 * 1024
+U115_RAPID_UPLOAD_CONFIRM_DELAYS = (0.25, 0.5, 1.0)
+U115_UPLOAD_CACHE_REGION = "u115_upload"
+U115_UPLOAD_CACHE_TTL = 7 * 24 * 60 * 60
+U115_HASH_CACHE_MAX_ENTRIES = 256
+U115_HASH_INDEX_KEY = "hash_index_v1"
+U115_RESUME_STATE_VERSION = 1
 U115_DEFAULT_ACCEPTED_CODES = (0, 20004)
 U115_GET_INFO_ACCEPTED_CODES = (*U115_DEFAULT_ACCEPTED_CODES, 430004)
 U115_UPLOAD_PART_SIZE_STEPS = (
@@ -83,6 +94,8 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         self._rate_stats = RateStats(source="115")
         self._usage_cache: Optional[schemas.StorageUsage] = None
         self._usage_cache_until = 0.0
+        self._upload_cache: Optional[CacheBackend] = None
+        self._upload_cache_lock = Lock()
 
     def _init_session(self):
         """
@@ -475,36 +488,52 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         return ret_data
 
     @staticmethod
-    def _calc_sha1(filepath: Path, size: Optional[int] = None) -> str:
+    def _new_sha1():
+        """创建非密码学用途的 SHA1 摘要对象，兼容不同 OpenSSL/Python 构建。"""
+        try:
+            return hashlib.sha1(usedforsecurity=False)
+        except TypeError:
+            return hashlib.sha1()
+
+    @classmethod
+    def _calc_upload_sha1(cls, filepath: Path) -> Tuple[str, str]:
         """
-        流式分块计算文件 SHA1（符合 115 规范，避免 128MB 整块读入引发 OOM）
+        单遍流式计算 115 上传所需的完整 SHA1 与前 128 MiB preid，边读边回收页缓存。
+        """
+        full_hashers, prefix_hashers = streaming_digests(
+            filepath,
+            full_factories={"sha1": cls._new_sha1},
+            prefix_factories={"preid": (U115_PREID_BYTES, cls._new_sha1)},
+        )
+        return full_hashers["sha1"].hexdigest(), prefix_hashers["preid"].hexdigest()
+
+    @classmethod
+    def _calc_sha1(cls, filepath: Path, size: Optional[int] = None) -> str:
+        """
+        流式分块计算文件 SHA1（符合 115 规范，边读边回收页缓存避免 OOM）。
         size: 前多少字节；None 表示计算全文件
         """
-        sha1 = hashes.Hash(hashes.SHA1())
-        buf_size = 1024 * 1024
-        remaining = size
-        with open(filepath, "rb") as f:
-            while True:
-                to_read = buf_size if remaining is None else min(buf_size, remaining)
-                if to_read <= 0:
-                    break
-                chunk = f.read(to_read)
-                if not chunk:
-                    break
-                sha1.update(chunk)
-                if remaining is not None:
-                    remaining -= len(chunk)
-        return sha1.finalize().hex()
+        if size is None:
+            full_hashers, _ = streaming_digests(
+                filepath,
+                full_factories={"sha1": cls._new_sha1},
+            )
+            return full_hashers["sha1"].hexdigest()
+        _, prefix_hashers = streaming_digests(
+            filepath,
+            prefix_factories={"sha1": (size, cls._new_sha1)},
+        )
+        return prefix_hashers["sha1"].hexdigest()
 
-    @staticmethod
-    def _calc_range_sha1(filepath: Path, start: int, end: int) -> str:
+    @classmethod
+    def _calc_range_sha1(cls, filepath: Path, start: int, end: int) -> str:
         """
         流式计算文件 [start, end] 闭区间内容的大写 SHA1，用于 115 上传二次认证。
         """
-        sha1 = hashes.Hash(hashes.SHA1())
+        sha1 = cls._new_sha1()
         buf_size = 1024 * 1024
         remaining = max(0, end - start + 1)
-        with open(filepath, "rb") as f:
+        with open(filepath, "rb") as raw_f, DropBehindReader(raw_f) as f:
             f.seek(start)
             while remaining > 0:
                 chunk = f.read(min(buf_size, remaining))
@@ -512,7 +541,168 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
                     break
                 sha1.update(chunk)
                 remaining -= len(chunk)
-        return sha1.finalize().hex().upper()
+        return sha1.hexdigest().upper()
+
+    def _is_in_cooldown(self) -> bool:
+        """判断当前是否处于 115 共享风控冷却期内。"""
+        limit_lock = getattr(self, "_limit_lock", None)
+        if limit_lock is not None:
+            with limit_lock:
+                wait_until = getattr(self, "_limit_until", 0.0)
+        else:
+            wait_until = getattr(self, "_limit_until", 0.0)
+        return wait_until > time.time()
+
+    def _get_upload_cache(self) -> Optional[CacheBackend]:
+        """惰性获取 115 上传状态缓存（JSON 序列化，不新增数据库迁移）。"""
+        cache = getattr(self, "_upload_cache", None)
+        if cache is not None:
+            return cache
+        cache_lock = getattr(self, "_upload_cache_lock", None)
+        if cache_lock is None:
+            cache_lock = Lock()
+            self._upload_cache_lock = cache_lock
+        with cache_lock:
+            cache = getattr(self, "_upload_cache", None)
+            if cache is None:
+                try:
+                    cache = FileCache(
+                        base=settings.CACHE_PATH, ttl=U115_UPLOAD_CACHE_TTL
+                    )
+                    self._upload_cache = cache
+                except Exception as err:
+                    logger.debug(f"【115】初始化上传缓存失败，降级为无缓存模式: {err}")
+                    return None
+            return cache
+
+    def _cache_get_json(self, key: str) -> Optional[dict]:
+        """从上传缓存读取 JSON 对象，任何异常按未命中处理。"""
+        cache = self._get_upload_cache()
+        if cache is None:
+            return None
+        try:
+            raw = cache.get(key, region=U115_UPLOAD_CACHE_REGION)
+            if not raw:
+                return None
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8")
+            if isinstance(raw, str):
+                data = json.loads(raw)
+                return data if isinstance(data, dict) else None
+            return raw if isinstance(raw, dict) else None
+        except Exception as err:
+            logger.debug(f"【115】读取上传缓存 {key} 失败，忽略并按未命中处理: {err}")
+            return None
+
+    def _cache_set_json(self, key: str, payload: dict) -> None:
+        """以 JSON 字符串写入上传缓存，异常仅记录日志不阻断上传。"""
+        cache = self._get_upload_cache()
+        if cache is None:
+            return
+        try:
+            cache.set(
+                key,
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                ttl=U115_UPLOAD_CACHE_TTL,
+                region=U115_UPLOAD_CACHE_REGION,
+            )
+        except Exception as err:
+            logger.debug(f"【115】写入上传缓存 {key} 失败: {err}")
+
+    def _cache_delete(self, key: str) -> None:
+        """删除上传缓存条目，异常静默记录。"""
+        cache = self._get_upload_cache()
+        if cache is None:
+            return
+        try:
+            cache.delete(key, region=U115_UPLOAD_CACHE_REGION)
+        except Exception as err:
+            logger.debug(f"【115】清理上传缓存 {key} 失败: {err}")
+
+    @staticmethod
+    def _file_identity(local_path: Path) -> List[Any]:
+        """构造本地文件的强身份元组：[绝对路径, st_dev, st_ino, st_size, st_mtime_ns]。"""
+        resolved = str(local_path.resolve())
+        st = local_path.stat()
+        return [resolved, int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns)]
+
+    @staticmethod
+    def _hash_cache_key(identity: List[Any]) -> str:
+        raw = json.dumps(identity, ensure_ascii=False, separators=(",", ":"))
+        return f"hash_{sha256(raw.encode('utf-8')).hexdigest()}"
+
+    @staticmethod
+    def _resume_cache_key(identity: List[Any], target_cid: str, target_name: str) -> str:
+        raw = json.dumps(
+            [identity, str(target_cid), str(target_name)],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return f"resume_{sha256(raw.encode('utf-8')).hexdigest()}"
+
+    def _get_or_calc_upload_digests(
+        self, local_path: Path
+    ) -> Tuple[List[Any], str, str]:
+        """
+        获取或单遍计算本地文件上传摘要 (file_sha1, file_preid)。
+
+        仅当文件强身份完全匹配时复用缓存；哈希计算后重新 stat，
+        若计算期间文件发生变化则跳过写入缓存，避免缓存正在写入中的文件。
+        """
+        identity_before = self._file_identity(local_path)
+        cache_key = self._hash_cache_key(identity_before)
+        cached = self._cache_get_json(cache_key)
+        if (
+            cached
+            and cached.get("identity") == identity_before
+            and isinstance(cached.get("sha1"), str)
+            and isinstance(cached.get("preid"), str)
+            and len(cached["sha1"]) == 40
+            and len(cached["preid"]) == 40
+        ):
+            logger.debug(f"【115】命中本地文件哈希缓存，跳过重复读取: {local_path.name}")
+            return identity_before, cached["sha1"], cached["preid"]
+
+        file_sha1, file_preid = self._calc_upload_sha1(local_path)
+        try:
+            identity_after = self._file_identity(local_path)
+        except OSError:
+            identity_after = []
+
+        if identity_after == identity_before:
+            self._store_hash_cache_entry(cache_key, identity_before, file_sha1, file_preid)
+        else:
+            logger.debug(
+                f"【115】文件 {local_path.name} 在哈希计算期间发生变更，跳过写入哈希缓存"
+            )
+            identity_before = identity_after or identity_before
+        return identity_before, file_sha1, file_preid
+
+    def _store_hash_cache_entry(
+        self, cache_key: str, identity: List[Any], file_sha1: str, file_preid: str
+    ) -> None:
+        """写入哈希缓存并维护最多 256 条的 FIFO/LRU 有界淘汰索引。"""
+        self._cache_set_json(
+            cache_key,
+            {
+                "identity": identity,
+                "sha1": file_sha1,
+                "preid": file_preid,
+                "updated_at": int(time.time()),
+            },
+        )
+        cache_lock = getattr(self, "_upload_cache_lock", None)
+        if cache_lock is None:
+            cache_lock = Lock()
+            self._upload_cache_lock = cache_lock
+        with cache_lock:
+            idx_data = self._cache_get_json(U115_HASH_INDEX_KEY) or {}
+            keys = [k for k in (idx_data.get("keys") or []) if isinstance(k, str) and k != cache_key]
+            keys.append(cache_key)
+            while len(keys) > U115_HASH_CACHE_MAX_ENTRIES:
+                evict_key = keys.pop(0)
+                self._cache_delete(evict_key)
+            self._cache_set_json(U115_HASH_INDEX_KEY, {"keys": keys})
 
     @staticmethod
     def _has_parent_traversal(raw_path: Optional[str]) -> bool:
@@ -652,43 +842,142 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
             modify_time=int(time.time()),
         )
 
-    def upload(
+    def __fileitem_from_info(
         self,
-        target_dir: schemas.FileItem,
+        data: dict,
+        path: Path,
+        *,
+        fallback_size: Optional[int] = None,
+    ) -> schemas.FileItem:
+        """由 115 `/open/folder/get_info` 响应构造标准 FileItem。"""
+        is_dir = str(data.get("file_category")) == "0"
+        file_name = data.get("file_name") or path.name
+        size_val: Optional[int] = None
+        if not is_dir:
+            if data.get("size_byte") is not None:
+                try:
+                    size_val = int(data["size_byte"])
+                except (TypeError, ValueError):
+                    size_val = None
+            elif data.get("size") not in (None, ""):
+                try:
+                    size_val = int(StringUtils.num_filesize(data["size"]))
+                except (TypeError, ValueError):
+                    size_val = None
+            if size_val is None and fallback_size is not None:
+                size_val = fallback_size
+        return schemas.FileItem(
+            storage=self.schema.value,
+            fileid=str(data["file_id"]),
+            path=self._format_item_path(path, is_dir),
+            type="dir" if is_dir else "file",
+            name=file_name,
+            basename=Path(file_name).stem,
+            extension=Path(file_name).suffix[1:] or None if not is_dir else None,
+            pickcode=data.get("pick_code"),
+            size=size_val,
+            modify_time=data.get("utime"),
+        )
+
+    @staticmethod
+    def __extract_exact_info_size(info_resp: dict) -> Optional[int]:
+        """提取 get_info 返回的精确文件字节数（未填充时返回 None）。"""
+        size_byte = info_resp.get("size_byte")
+        if size_byte not in (None, ""):
+            try:
+                return int(size_byte)
+            except (TypeError, ValueError):
+                return None
+        raw_size = info_resp.get("size")
+        if raw_size not in (None, ""):
+            if isinstance(raw_size, int) and not isinstance(raw_size, bool):
+                return raw_size
+            if isinstance(raw_size, str) and raw_size.strip().isdigit():
+                return int(raw_size.strip())
+            try:
+                parsed = int(StringUtils.num_filesize(raw_size))
+                return parsed if parsed > 0 else None
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def __confirm_rapid_upload(
+        self,
+        file_id: Any,
+        target_path: Path,
         local_path: Path,
-        new_name: Optional[str] = None,
-    ) -> Optional[schemas.FileItem]:
+        file_size: int,
+    ) -> schemas.FileItem:
         """
-        实现带秒传、断点续传和二次认证的文件上传
+        秒传成功后的立即确认与有界短退避。
+
+        首次立即查询 `/open/folder/get_info`，未确认时按 (0.25, 0.5, 1.0) 秒退避重试；
+        共享风控冷却期内跳过确认直接走兜底；确认失败时按路径查询或本地信息兜底。
         """
+        target_name = target_path.name
+        if file_id and not self._is_in_cooldown():
+            try:
+                expected_id = str(int(file_id))
+            except (TypeError, ValueError):
+                expected_id = None
 
-        def encode_callback(cb: str) -> str:
-            """
-            编码 115 OSS 回调参数。
-            """
-            return oss2.utils.b64encode_as_string(cb)
+            if expected_id is not None:
+                logger.debug(f"【115】{target_name} 使用秒传返回ID立即确认文件信息")
+                size_missing_candidate: Optional[dict] = None
+                total_attempts = 1 + len(U115_RAPID_UPLOAD_CONFIRM_DELAYS)
+                for attempt in range(total_attempts):
+                    if attempt > 0:
+                        if self._is_in_cooldown():
+                            break
+                        time.sleep(U115_RAPID_UPLOAD_CONFIRM_DELAYS[attempt - 1])
+                    if self._is_in_cooldown():
+                        break
+                    info_resp = self._request_api(
+                        "GET",
+                        "/open/folder/get_info",
+                        "data",
+                        params={"file_id": int(expected_id)},
+                        no_error_log=True,
+                    )
+                    if (
+                        isinstance(info_resp, dict)
+                        and str(info_resp.get("file_id", "")) == expected_id
+                        and str(info_resp.get("file_category", "")) == "1"
+                    ):
+                        remote_size = self.__extract_exact_info_size(info_resp)
+                        if remote_size == file_size:
+                            return self.__fileitem_from_info(
+                                info_resp, target_path, fallback_size=file_size
+                            )
+                        if remote_size is None:
+                            size_missing_candidate = info_resp
 
-        target_name = new_name or local_path.name
-        target_path = Path(target_dir.path) / target_name
-        # 计算文件特征值
-        file_size = local_path.stat().st_size
-        file_sha1 = self._calc_sha1(local_path)
-        file_preid = self._calc_sha1(local_path, 128 * 1024 * 1024)
+                if size_missing_candidate is not None:
+                    return self.__fileitem_from_info(
+                        size_missing_candidate, target_path, fallback_size=file_size
+                    )
 
-        # 获取目标目录 CID（根目录补 "0"，缺 fileid 时按路径查询）
-        target_cid = target_dir.fileid
-        if not target_cid:
-            if target_dir.path == "/":
-                target_cid = "0"
-            else:
-                resolved_dir = self.get_item(Path(target_dir.path))
-                if not resolved_dir or not resolved_dir.fileid:
-                    logger.warn(f"【115】获取目标上传目录 {target_dir.path} 失败！")
-                    return None
-                target_cid = resolved_dir.fileid
-        target_param = f"U_1_{target_cid}"
+        uploaded_item = None if self._is_in_cooldown() else self.get_item(target_path)
+        return uploaded_item or self.__build_uploaded_fileitem(
+            target_path, local_path, file_size
+        )
 
-        # Step 1: 初始化上传
+    @staticmethod
+    def __expected_part_size(part_number: int, part_size: int, file_size: int) -> int:
+        """计算第 part_number 片（1-based）的预期字节数。"""
+        offset = (part_number - 1) * part_size
+        return min(part_size, max(0, file_size - offset))
+
+    def __negotiate_upload_session(
+        self,
+        local_path: Path,
+        target_name: str,
+        file_size: int,
+        target_param: str,
+        file_sha1: str,
+        file_preid: str,
+    ) -> Optional[dict]:
+        """执行 115 Step 1 上传初始化与 Step 2 二次认证，返回整合后的会话元数据。"""
         init_data = {
             "file_name": target_name,
             "file_size": file_size,
@@ -702,14 +991,12 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         if not init_resp.get("state"):
             logger.warn(f"【115】初始化上传失败: {init_resp.get('error')}")
             return None
-        # 结果
-        init_result = init_resp.get("data")
+        init_result = init_resp.get("data") or {}
         logger.debug(f"【115】上传 Step 1 初始化结果: {init_result}")
-        # 回调信息
+
         bucket_name = init_result.get("bucket")
         object_name = init_result.get("object")
         callback = init_result.get("callback")
-        # 二次认证信息
         sign_check = init_result.get("sign_check")
         pick_code = init_result.get("pick_code")
         sign_key = init_result.get("sign_key")
@@ -719,10 +1006,7 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
             sign_checks = sign_check.split("-")
             start = int(sign_checks[0])
             end = int(sign_checks[1])
-            # 计算指定区间的SHA1（流式读取避免大区间内存峰值）
             sign_val = self._calc_range_sha1(local_path, start, end)
-            # 重新初始化请求
-            # sign_key，sign_val(根据sign_check计算的值大写的sha1值)
             init_data.update(
                 {"pick_code": pick_code, "sign_key": sign_key, "sign_val": sign_val}
             )
@@ -732,52 +1016,261 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
             if not init_resp.get("state"):
                 logger.warn(f"【115】上传二次认证失败: {init_resp.get('error')}")
                 return None
-            # 二次认证结果
-            init_result = init_resp.get("data")
+            init_result = init_resp.get("data") or {}
             logger.debug(f"【115】上传 Step 2 二次认证结果: {init_result}")
-            if not pick_code:
-                pick_code = init_result.get("pick_code")
-            if not bucket_name:
-                bucket_name = init_result.get("bucket")
-            if not object_name:
-                object_name = init_result.get("object")
-            if not callback:
-                callback = init_result.get("callback")
+            pick_code = pick_code or init_result.get("pick_code")
+            bucket_name = bucket_name or init_result.get("bucket")
+            object_name = object_name or init_result.get("object")
+            callback = callback or init_result.get("callback")
 
-        # Step 3: 秒传
+        return {
+            "init_result": init_result,
+            "bucket_name": bucket_name,
+            "object_name": object_name,
+            "callback": callback,
+            "pick_code": pick_code,
+        }
+
+    @staticmethod
+    def __safe_abort_multipart(bucket: Any, object_name: str, upload_id: str) -> None:
+        """尽力中止失效的 OSS 分片上传会话。"""
+        abort_fn = getattr(bucket, "abort_multipart_upload", None)
+        if not callable(abort_fn):
+            return
+        try:
+            abort_fn(object_name, upload_id)
+        except Exception as abort_err:
+            logger.debug(f"【115】中止分片上传失败: {abort_err}")
+
+    def __list_authoritative_parts(
+        self,
+        bucket: Any,
+        object_name: str,
+        upload_id: str,
+        total_parts: int,
+        part_size: int,
+        file_size: int,
+        recorded_parts: Dict[str, dict],
+    ) -> Optional[Dict[int, PartInfo]]:
+        """
+        分页查询 OSS `list_parts` 并与本地续传记录执行严格一致性校验。
+
+        任一分片越界、重复、ETag 为空、大小与预期不符或与本地记录冲突时返回 None。
+        """
+        list_parts_fn = getattr(bucket, "list_parts", None)
+        if not callable(list_parts_fn):
+            return None
+        verified: Dict[int, PartInfo] = {}
+        marker = ""
+        try:
+            while True:
+                res = list_parts_fn(object_name, upload_id, marker=marker)
+                for part in getattr(res, "parts", None) or []:
+                    part_num = getattr(part, "part_number", None)
+                    etag = getattr(part, "etag", None)
+                    size = getattr(part, "size", None)
+                    if (
+                        not isinstance(part_num, int)
+                        or isinstance(part_num, bool)
+                        or part_num < 1
+                        or part_num > total_parts
+                        or part_num in verified
+                    ):
+                        return None
+                    if not isinstance(etag, str) or not etag.strip():
+                        return None
+                    expected_size = self.__expected_part_size(part_num, part_size, file_size)
+                    if size != expected_size:
+                        return None
+                    rec = recorded_parts.get(str(part_num))
+                    if not isinstance(rec, dict):
+                        return None
+                    rec_etag = str(rec.get("etag") or "").strip('"')
+                    remote_etag = etag.strip('"')
+                    if rec_etag != remote_etag or rec.get("size") != expected_size:
+                        return None
+                    verified[part_num] = PartInfo(part_num, etag)
+                if not getattr(res, "is_truncated", False):
+                    break
+                next_marker = getattr(res, "next_marker", None)
+                if not next_marker or str(next_marker) == str(marker):
+                    break
+                marker = str(next_marker)
+        except Exception as err:
+            logger.debug(f"【115】查询 OSS 已上传分片列表失败，回退全新上传: {err}")
+            return None
+        return verified
+
+    def __try_restore_multipart(
+        self,
+        *,
+        resume_key: str,
+        identity: List[Any],
+        file_sha1: str,
+        file_size: int,
+        target_cid: str,
+        target_name: str,
+        target_param: str,
+        auth: oss2.StsAuth,
+        endpoint: str,
+        expected_part_size: int,
+    ) -> Optional[Tuple[Any, str, str, str, dict, str, int, Dict[int, PartInfo]]]:
+        """
+        尝试基于本地续传记录恢复旧分片上传会话。
+
+        成功返回 `(bucket, bucket_name, object_name, upload_id, callback, pick_code, part_size, uploaded_parts)`；
+        任一校验不满足时自动清理记录并尝试中止旧 OSS 会话后返回 None。
+        """
+        state = self._cache_get_json(resume_key)
+        if not state:
+            return None
+        saved_bucket = state.get("bucket")
+        saved_object = state.get("object")
+        saved_upload_id = state.get("upload_id")
+        saved_pick_code = state.get("pick_code")
+        saved_part_size = state.get("part_size")
+        saved_parts = state.get("parts")
+
+        valid_meta = (
+            state.get("version") == U115_RESUME_STATE_VERSION
+            and state.get("identity") == identity
+            and state.get("file_sha1") == file_sha1
+            and state.get("target_cid") == str(target_cid)
+            and state.get("target_name") == target_name
+            and isinstance(saved_bucket, str)
+            and bool(saved_bucket)
+            and isinstance(saved_object, str)
+            and bool(saved_object)
+            and isinstance(saved_upload_id, str)
+            and bool(saved_upload_id)
+            and isinstance(saved_pick_code, str)
+            and bool(saved_pick_code)
+            and isinstance(saved_part_size, int)
+            and not isinstance(saved_part_size, bool)
+            and saved_part_size == expected_part_size
+            and isinstance(saved_parts, dict)
+        )
+        if not valid_meta:
+            self._cache_delete(resume_key)
+            return None
+
+        old_bucket = oss2.Bucket(auth, endpoint, saved_bucket)  # noqa
+        resume_resp = self._request_api(
+            "POST",
+            "/open/upload/resume",
+            "data",
+            data={
+                "file_size": file_size,
+                "target": target_param,
+                "fileid": file_sha1,
+                "pick_code": saved_pick_code,
+            },
+        )
+        if not isinstance(resume_resp, dict):
+            self._cache_delete(resume_key)
+            self.__safe_abort_multipart(old_bucket, saved_object, saved_upload_id)
+            return None
+
+        resp_bucket = resume_resp.get("bucket") or saved_bucket
+        resp_object = resume_resp.get("object") or saved_object
+        fresh_callback = resume_resp.get("callback")
+        if (
+            resp_bucket != saved_bucket
+            or resp_object != saved_object
+            or not isinstance(fresh_callback, dict)
+            or not fresh_callback.get("callback")
+            or not fresh_callback.get("callback_var")
+        ):
+            self._cache_delete(resume_key)
+            self.__safe_abort_multipart(old_bucket, saved_object, saved_upload_id)
+            return None
+
+        total_parts = math.ceil(file_size / saved_part_size)
+        verified_parts = self.__list_authoritative_parts(
+            old_bucket,
+            saved_object,
+            saved_upload_id,
+            total_parts,
+            saved_part_size,
+            file_size,
+            saved_parts,
+        )
+        if verified_parts is None:
+            self._cache_delete(resume_key)
+            self.__safe_abort_multipart(old_bucket, saved_object, saved_upload_id)
+            return None
+
+        logger.info(
+            f"【115】{target_name} 命中分片断点续传，已验证 {len(verified_parts)}/{total_parts} 片"
+        )
+        return (
+            old_bucket,
+            saved_bucket,
+            saved_object,
+            saved_upload_id,
+            fresh_callback,
+            saved_pick_code,
+            saved_part_size,
+            verified_parts,
+        )
+
+    def upload(
+        self,
+        target_dir: schemas.FileItem,
+        local_path: Path,
+        new_name: Optional[str] = None,
+    ) -> Optional[schemas.FileItem]:
+        """
+        实现带单遍哈希复用、秒传快速确认、二次认证与分片断点续传的文件上传。
+        """
+
+        def encode_callback(cb: str) -> str:
+            """编码 115 OSS 回调参数。"""
+            return oss2.utils.b64encode_as_string(cb)
+
+        target_name = new_name or local_path.name
+        target_path = Path(target_dir.path) / target_name
+        # 单遍流式计算（或命中缓存复用）文件特征值，并同步获取本地文件强身份
+        identity, file_sha1, file_preid = self._get_or_calc_upload_digests(local_path)
+        file_size = int(identity[3])
+
+        # 获取目标目录 CID（根目录补 "0"，缺 fileid 时按路径查询）
+        target_cid = target_dir.fileid
+        if not target_cid:
+            if target_dir.path == "/":
+                target_cid = "0"
+            else:
+                resolved_dir = self.get_item(Path(target_dir.path))
+                if not resolved_dir or not resolved_dir.fileid:
+                    logger.warn(f"【115】获取目标上传目录 {target_dir.path} 失败！")
+                    return None
+                target_cid = resolved_dir.fileid
+        target_param = f"U_1_{target_cid}"
+        resume_key = self._resume_cache_key(identity, str(target_cid), target_name)
+
+        # Step 1 & Step 2: 初始化上传与二次认证
+        session = self.__negotiate_upload_session(
+            local_path=local_path,
+            target_name=target_name,
+            file_size=file_size,
+            target_param=target_param,
+            file_sha1=file_sha1,
+            file_preid=file_preid,
+        )
+        if not session:
+            return None
+        init_result = session["init_result"]
+        bucket_name = session["bucket_name"]
+        object_name = session["object_name"]
+        callback = session["callback"]
+        pick_code = session["pick_code"]
+
+        # Step 3: 秒传（立即确认 + 有界短退避）
         if init_result.get("status") == 2:
             logger.info(f"【115】{target_name} 秒传成功")
-            file_id = init_result.get("file_id", None)
-            if file_id:
-                logger.debug(f"【115】{target_name} 使用秒传返回ID获取文件信息")
-                time.sleep(2)
-                info_resp = self._request_api(
-                    "GET",
-                    "/open/folder/get_info",
-                    "data",
-                    params={"file_id": int(file_id)},
-                )
-                if info_resp:
-                    return schemas.FileItem(
-                        storage=self.schema.value,
-                        fileid=str(info_resp["file_id"]),
-                        path=target_path.as_posix()
-                        + ("/" if info_resp["file_category"] == "0" else ""),
-                        type="file" if info_resp["file_category"] == "1" else "dir",
-                        name=info_resp["file_name"],
-                        basename=Path(info_resp["file_name"]).stem,
-                        extension=Path(info_resp["file_name"]).suffix[1:]
-                        if info_resp["file_category"] == "1"
-                        else None,
-                        pickcode=info_resp["pick_code"],
-                        size=StringUtils.num_filesize(info_resp["size"])
-                        if info_resp["file_category"] == "1"
-                        else None,
-                        modify_time=info_resp["utime"],
-                    )
-            uploaded_item = self.get_item(target_path)
-            return uploaded_item or self.__build_uploaded_fileitem(
-                target_path, local_path, file_size
+            self._cache_delete(resume_key)
+            return self.__confirm_rapid_upload(
+                init_result.get("file_id"), target_path, local_path, file_size
             )
 
         # Step 4: 获取上传凭证
@@ -788,38 +1281,70 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         logger.debug(
             f"【115】上传 Step 4 获取上传凭证成功，endpoint={token_resp.get('endpoint')}"
         )
-        # 上传凭证
         endpoint = token_resp.get("endpoint")
-        AccessKeyId = token_resp.get("AccessKeyId")
-        AccessKeySecret = token_resp.get("AccessKeySecret")
-        SecurityToken = token_resp.get("SecurityToken")
-
-        # Step 5: 断点续传
-        resume_resp = self._request_api(
-            "POST",
-            "/open/upload/resume",
-            "data",
-            data={
-                "file_size": file_size,
-                "target": target_param,
-                "fileid": file_sha1,
-                "pick_code": pick_code,
-            },
-        )
-        if resume_resp:
-            logger.debug(f"【115】上传 Step 5 断点续传结果: {resume_resp}")
-            if resume_resp.get("callback"):
-                callback = resume_resp["callback"]
-
-        # Step 6: 对象存储上传
         auth = oss2.StsAuth(
-            access_key_id=AccessKeyId,
-            access_key_secret=AccessKeySecret,
-            security_token=SecurityToken,
+            access_key_id=token_resp.get("AccessKeyId"),
+            access_key_secret=token_resp.get("AccessKeySecret"),
+            security_token=token_resp.get("SecurityToken"),
         )
-        bucket = oss2.Bucket(auth, endpoint, bucket_name)  # noqa
 
-        # 请求头
+        # Step 5 & Step 6: 0 字节单次上传或分片断点续传
+        progress_callback = transfer_process(local_path.as_posix())
+        part_size = (
+            determine_part_size(
+                file_size, preferred_size=self.__get_upload_part_size(file_size)
+            )
+            if file_size > 0
+            else 0
+        )
+
+        restored = None
+        if file_size > 0:
+            restored = self.__try_restore_multipart(
+                resume_key=resume_key,
+                identity=identity,
+                file_sha1=file_sha1,
+                file_size=file_size,
+                target_cid=str(target_cid),
+                target_name=target_name,
+                target_param=target_param,
+                auth=auth,
+                endpoint=endpoint,
+                expected_part_size=part_size,
+            )
+
+        if restored is not None:
+            (
+                bucket,
+                bucket_name,
+                object_name,
+                upload_id,
+                callback,
+                pick_code,
+                part_size,
+                uploaded_parts,
+            ) = restored
+        else:
+            # 未命中续传时，按当前会话的 pick_code 刷新回调并准备全新上传
+            resume_resp = self._request_api(
+                "POST",
+                "/open/upload/resume",
+                "data",
+                data={
+                    "file_size": file_size,
+                    "target": target_param,
+                    "fileid": file_sha1,
+                    "pick_code": pick_code,
+                },
+            )
+            if resume_resp:
+                logger.debug(f"【115】上传 Step 5 断点续传结果: {resume_resp}")
+                if resume_resp.get("callback"):
+                    callback = resume_resp["callback"]
+            bucket = oss2.Bucket(auth, endpoint, bucket_name)  # noqa
+            upload_id = None
+            uploaded_parts = {}
+
         headers = {
             "X-oss-callback": encode_callback(callback["callback"]),
             "x-oss-callback-var": encode_callback(callback["callback_var"]),
@@ -842,37 +1367,74 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
             logger.info(f"【115】{target_name} 上传成功")
             return True
 
-        progress_callback = transfer_process(local_path.as_posix())
-        upload_id: Optional[str] = None
-        multipart_completed = False
+        def _persist_resume_state(active_upload_id: str, parts_map: Dict[int, PartInfo]) -> None:
+            serialized_parts = {
+                str(num): {
+                    "etag": info.etag,
+                    "size": self.__expected_part_size(num, part_size, file_size),
+                }
+                for num, info in parts_map.items()
+            }
+            self._cache_set_json(
+                resume_key,
+                {
+                    "version": U115_RESUME_STATE_VERSION,
+                    "identity": identity,
+                    "file_sha1": file_sha1,
+                    "target_cid": str(target_cid),
+                    "target_name": target_name,
+                    "pick_code": pick_code,
+                    "bucket": bucket_name,
+                    "object": object_name,
+                    "upload_id": active_upload_id,
+                    "part_size": part_size,
+                    "parts": serialized_parts,
+                    "updated_at": int(time.time()),
+                },
+            )
+
+        completing = False
+        should_abort_on_exit = False
         try:
-            # 0 字节文件使用单次 put_object 上传，避免分片上传 parts=[] 失败
             if file_size == 0:
                 logger.info(f"【115】开始单次上传空文件: {local_path} -> {target_path}")
                 result = bucket.put_object(object_name, b"", headers=headers)
+                self._cache_delete(resume_key)
                 if not _verify_oss_callback_result(result):
                     return None
             else:
-                part_size = determine_part_size(
-                    file_size, preferred_size=self.__get_upload_part_size(file_size)
+                total_parts = math.ceil(file_size / part_size)
+                if not upload_id:
+                    logger.info(
+                        f"【115】开始上传: {local_path} -> {target_path}，分片大小：{StringUtils.str_filesize(part_size)}"
+                    )
+                    upload_id = bucket.init_multipart_upload(
+                        object_name, params={"encoding-type": "url", "sequential": ""}
+                    ).upload_id
+                    _persist_resume_state(upload_id, uploaded_parts)
+
+                uploaded_bytes = sum(
+                    self.__expected_part_size(num, part_size, file_size)
+                    for num in uploaded_parts
                 )
-                logger.info(
-                    f"【115】开始上传: {local_path} -> {target_path}，分片大小：{StringUtils.str_filesize(part_size)}"
-                )
-                upload_id = bucket.init_multipart_upload(
-                    object_name, params={"encoding-type": "url", "sequential": ""}
-                ).upload_id
-                parts = []
-                with open(local_path, "rb") as fileobj:
-                    part_number = 1
-                    offset = 0
-                    while offset < file_size:
+                if uploaded_bytes > 0:
+                    progress_callback((uploaded_bytes * 100) / file_size)
+
+                with open(local_path, "rb") as raw_file, DropBehindReader(raw_file) as fileobj:
+                    for part_number in range(1, total_parts + 1):
+                        if part_number in uploaded_parts:
+                            continue
                         if global_vars.is_transfer_stopped(local_path.as_posix()):
-                            logger.info(f"【115】{local_path} 上传已取消！")
+                            logger.info(f"【115】{local_path} 上传已取消（已保留分片续传进度）！")
                             return None
-                        num_to_upload = min(part_size, file_size - offset)
+                        offset = (part_number - 1) * part_size
+                        num_to_upload = self.__expected_part_size(
+                            part_number, part_size, file_size
+                        )
+                        if fileobj.tell() != offset:
+                            fileobj.seek(offset)
                         logger.info(
-                            f"【115】开始上传 {target_name} 分片 {part_number}: {offset} -> {offset + num_to_upload}"
+                            f"【115】开始上传 {target_name} 分片 {part_number}/{total_parts}: {offset} -> {offset + num_to_upload}"
                         )
                         part_result = bucket.upload_part(
                             object_name,
@@ -880,24 +1442,43 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
                             part_number,
                             data=SizedFileAdapter(fileobj, num_to_upload),
                         )
-                        parts.append(PartInfo(part_number, part_result.etag))
-                        logger.info(f"【115】{target_name} 分片 {part_number} 上传完成")
-                        offset += num_to_upload
-                        part_number += 1
-                        progress = (offset * 100) / file_size
-                        progress_callback(progress)
+                        fileobj.release_consumed()
+                        uploaded_parts[part_number] = PartInfo(
+                            part_number, part_result.etag
+                        )
+                        _persist_resume_state(upload_id, uploaded_parts)
+                        logger.info(
+                            f"【115】{target_name} 分片 {part_number}/{total_parts} 上传完成"
+                        )
+                        uploaded_bytes += num_to_upload
+                        progress_callback((uploaded_bytes * 100) / file_size)
 
+                expected_part_nums = set(range(1, total_parts + 1))
+                if set(uploaded_parts.keys()) != expected_part_nums:
+                    logger.error(
+                        f"【115】{target_name} 分片集合不完整，放弃合并并清理续传记录"
+                    )
+                    self._cache_delete(resume_key)
+                    should_abort_on_exit = True
+                    return None
+
+                ordered_parts = [uploaded_parts[i] for i in range(1, total_parts + 1)]
+                completing = True
                 result = bucket.complete_multipart_upload(
-                    object_name, upload_id, parts, headers=headers
+                    object_name, upload_id, ordered_parts, headers=headers
                 )
-                multipart_completed = True
+                self._cache_delete(resume_key)
                 if not _verify_oss_callback_result(result):
                     return None
         except oss2.exceptions.OssError as e:
             if e.code == "FileAlreadyExists":
-                multipart_completed = True
+                self._cache_delete(resume_key)
                 logger.warn(f"【115】{target_name} 已存在")
             else:
+                if completing:
+                    # 完成阶段 OssError（如会话已失效或分片损坏）清除续传状态并中止旧会话
+                    self._cache_delete(resume_key)
+                    should_abort_on_exit = True
                 logger.error(
                     f"【115】{target_name} 上传失败: {e.status}, 错误码: {e.code}, 详情: {e.message}"
                 )
@@ -906,13 +1487,8 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
             logger.error(f"【115】{target_name} 上传异常: {e}")
             return None
         finally:
-            if upload_id and not multipart_completed:
-                abort_fn = getattr(bucket, "abort_multipart_upload", None)
-                if callable(abort_fn):
-                    try:
-                        abort_fn(object_name, upload_id)
-                    except Exception as abort_err:
-                        logger.debug(f"【115】中止分片上传失败: {abort_err}")
+            if upload_id and should_abort_on_exit:
+                self.__safe_abort_multipart(bucket, object_name, upload_id)
             progress_callback(100)
 
         # 返回结果
@@ -1144,21 +1720,7 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         if not data or not data.get("file_id"):
             # 115 对记录不存在和路径不存在返回不同业务码，两者都可确认目标不存在
             return None
-        is_dir = data["file_category"] == "0"
-        return schemas.FileItem(
-            storage=self.schema.value,
-            fileid=str(data["file_id"]),
-            path=self._format_item_path(path, is_dir),
-            type="file" if data["file_category"] == "1" else "dir",
-            name=data["file_name"],
-            basename=Path(data["file_name"]).stem,
-            extension=Path(data["file_name"]).suffix[1:]
-            if data["file_category"] == "1"
-            else None,
-            pickcode=data["pick_code"],
-            size=data["size_byte"] if data["file_category"] == "1" else None,
-            modify_time=data["utime"],
-        )
+        return self.__fileitem_from_info(data, path)
 
     def get_item(self, path: Path) -> Optional[schemas.FileItem]:
         """

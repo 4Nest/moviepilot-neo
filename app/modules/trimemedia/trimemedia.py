@@ -868,13 +868,13 @@ class TrimeMedia:
 
     def get_image_cookies(self, image_url: str):
         """
-        获得指定图片的Cookies
+        仅在目标图片 URL 与当前飞牛影视内网 host 或外网 play_host 严格同源时返回鉴权 Cookies，
+        按协议、主机和端口限制凭据范围，避免跨源泄露 Trim-MC-token。
         """
-        if not self.is_authenticated():
+        if not self.is_authenticated() or not self._api or not image_url:
             return None
-        if not image_url or not SecurityUtils.is_safe_url(
-            image_url, [self._api.host], strict=True
-        ):
+        candidate_hosts = [host for host in (self._api.host, self._playhost) if host]
+        if not any(SecurityUtils.is_same_origin(image_url, host) for host in candidate_hosts):
             return None
         cookies = {"Trim-MC-token": self._api.token}
         if self._access_code:

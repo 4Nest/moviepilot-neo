@@ -1472,7 +1472,7 @@ def test_scheduler_hot_reload_preserves_running_state_clears_event_and_guards_in
     monkeypatch.setattr(scheduler, "init_plugin_jobs", lambda: None)
     monkeypatch.setattr(scheduler_module, "MediaServerChain", lambda: SimpleNamespace(sync=lambda: None))
     monkeypatch.setattr(scheduler_module, "SiteChain", lambda: SimpleNamespace(sync_cookies=lambda: None, refresh_userdatas=lambda: None))
-    monkeypatch.setattr(scheduler_module, "SubscribeChain", lambda: SimpleNamespace(check=lambda: None, search=lambda: None, refresh=lambda: None, follow=lambda: None, cache_calendar=lambda: None))
+    monkeypatch.setattr(scheduler_module, "SubscribeChain", lambda: SimpleNamespace(check=lambda: None, search=lambda: None, refresh=lambda: None, follow=lambda: None))
     monkeypatch.setattr(scheduler_module, "TransferChain", lambda: SimpleNamespace(process=lambda: None))
     monkeypatch.setattr(scheduler_module, "WordsSyncChain", lambda: SimpleNamespace(auto_sync=lambda: None))
     monkeypatch.setattr(scheduler_module, "SchedulerChain", lambda: SimpleNamespace(cleanup=lambda: None, scheduler_job=lambda: None))
@@ -1485,6 +1485,7 @@ def test_scheduler_hot_reload_preserves_running_state_clears_event_and_guards_in
     assert scheduler._event.is_set() is False
     assert scheduler._jobs["subscribe_search"]["running"] is True
     assert scheduler._jobs["subscribe_search"]["last_started_at"] == "2026-12-04 10:00:00"
+    assert "subscribe_calendar_cache" not in scheduler._jobs
     subscribe_job = next(item for item in added_jobs if item.get("id") == "subscribe_search")
     assert subscribe_job["hours"] == 24
 

@@ -259,28 +259,6 @@ def test_check_preserves_secondary_ids_and_skips_paused_subscriptions(monkeypatc
     assert 303 not in updates
 
 
-def test_cache_calendar_skips_paused_subscriptions(monkeypatch):
-    """cache_calendar() 应跳过暂停态 S 订阅，不对暂停订阅发起识别。"""
-    active = _make_subscribe(id=311, state="R", tmdbid=111, type=MediaType.MOVIE.value, season=None)
-    paused = _make_subscribe(id=312, state="S", tmdbid=222, type=MediaType.MOVIE.value, season=None)
-    oper = Mock()
-    oper.async_list = AsyncMock(return_value=[active, paused])
-    monkeypatch.setattr(subscribe_module, "SubscribeOper", lambda: oper)
-
-    chain = object.__new__(SubscribeChain)
-    recognized_ids = []
-
-    async def _async_recognize(**kwargs):
-        recognized_ids.append(kwargs.get("tmdbid"))
-        return MediaInfo(source="themoviedb", media_id="111", type=MediaType.MOVIE, title="A", tmdb_id=111)
-
-    monkeypatch.setattr(chain, "async_recognize_media", _async_recognize)
-
-    asyncio.run(chain.cache_calendar())
-
-    assert recognized_ids == [111]
-
-
 def test_fine_grained_sync_and_async_subscribe_lock_coordinates_without_deadlock():
     """同订阅 ID 的同步与异步细粒度写锁应严格互斥，不同订阅 ID 互不阻塞。"""
     timeline = []

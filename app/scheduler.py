@@ -612,11 +612,6 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
                     "func": ResourceHelper.check_and_update,
                     "running": False,
                 },
-                "subscribe_calendar_cache": {
-                    "name": "订阅日历缓存",
-                    "func": SubscribeChain().cache_calendar,
-                    "running": False,
-                },
                 "full_gc": {
                     "name": "主动内存回收",
                     "func": self.full_gc,
@@ -854,17 +849,6 @@ class Scheduler(ConfigReloadMixin, metaclass=SingletonClass):
                     hours=6,
                     kwargs={"job_id": "resource_update"},
                 )
-
-            # 订阅日历缓存
-            self._scheduler.add_job(
-                self.start,
-                "interval",
-                id="subscribe_calendar_cache",
-                name="订阅日历缓存",
-                hours=6,
-                next_run_time=datetime.now(pytz.timezone(settings.TZ)) + timedelta(minutes=2),
-                kwargs={"job_id": "subscribe_calendar_cache"},
-            )
 
             # 主动内存回收
             if settings.MEMORY_GC_INTERVAL:

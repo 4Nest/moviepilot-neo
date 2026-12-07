@@ -284,9 +284,9 @@ def _compile_offset_regexes(
 
 def _compile_single_word_rule(word: str) -> Optional[_CompiledWordRule]:
     """
-    把单行自定义识别词解析并预编译为不可变规则对象，跳过空行与注释行。
+    把单行自定义识别词解析并预编译为不可变规则对象，跳过空行、注释行与 @global 占位符。
     """
-    if not word or word.startswith("#"):
+    if not word or word.startswith("#") or WordsMatcher.is_global_words_token(word):
         return None
     try:
         parsed = WordsMatcher._parse_word(word)  # pylint: disable=protected-access
@@ -527,37 +527,89 @@ class WordsMatcher(metaclass=Singleton):
     自定义识别词匹配器。
     """
 
-    @staticmethod
+    GLOBAL_WORDS_TOKEN = "@global"
+
+    @classmethod
+    def is_global_words_token(cls, word: Optional[str]) -> bool:
+        """
+        判断单行识别词是否为 `@global` 全局规则位置占位符（忽略首尾空白与大小写）。
+        """
+        return isinstance(word, str) and word.strip().casefold() == cls.GLOBAL_WORDS_TOKEN
+
+    @classmethod
+    def sanitize_global_words(cls, global_words: Optional[List[str]]) -> List[str]:
+        """
+        规范化全局识别词列表：去除空项、去重并剥离误写入的 `@global` 以防自引用或误作屏蔽词。
+        """
+        cleaned: List[str] = []
+        seen = set()
+        for word in global_words or ():
+            if not word or cls.is_global_words_token(word) or word in seen:
+                continue
+            seen.add(word)
+            cleaned.append(word)
+        return cleaned
+
+    @classmethod
     def merge_words_lists(
+        cls,
         global_words: Optional[List[str]],
         custom_words: Optional[List[str]],
     ) -> List[str]:
         """
-        合并全局与局部自定义识别词（全局在前、局部在后），去重并保留原有顺序。
+        合并全局与局部自定义识别词，去重并保留首次出现的执行顺序。
+
+        - 未声明 `@global` 时：默认全局在前、局部在后合并，保留全局通用规则；
+        - 局部规则中单独一行声明 `@global`（忽略大小写与首尾空白）时：
+          在首次 `@global` 声明位置原地展开全局规则（后续重复 `@global` 跳过，避免重复集数偏移），
+          便于把订阅专属规则置于全局规则之前或之后精确编排。
 
         :param global_words: 全局自定义识别词列表
         :param custom_words: 局部（如订阅）自定义识别词列表
         :return: 合并后的识别词列表
         """
+        clean_global = cls.sanitize_global_words(global_words)
+        if not custom_words:
+            return clean_global
+
+        has_global_token = any(cls.is_global_words_token(word) for word in custom_words)
         merged: List[str] = []
         seen = set()
-        for word in (*(global_words or ()), *(custom_words or ())):
-            if word and word not in seen:
-                seen.add(word)
-                merged.append(word)
+
+        def _append_unique(items: List[str]) -> None:
+            for item in items:
+                if item and item not in seen:
+                    seen.add(item)
+                    merged.append(item)
+
+        if has_global_token:
+            global_expanded = False
+            for word in custom_words:
+                if not word:
+                    continue
+                if cls.is_global_words_token(word):
+                    if not global_expanded:
+                        _append_unique(clean_global)
+                        global_expanded = True
+                    continue
+                if word not in seen:
+                    seen.add(word)
+                    merged.append(word)
+            return merged
+
+        _append_unique(clean_global)
+        _append_unique(list(custom_words))
         return merged
 
     @classmethod
     def resolve_words(cls, custom_words: Optional[List[str]] = None) -> List[str]:
         """
-        获取当前生效的自定义识别词：有订阅词时与全局词表合并，不再吞噬全局词表。
+        获取当前生效的自定义识别词：有订阅词时按 `@global` 声明位置或默认全局在前的规则合并。
 
         :param custom_words: 临时或订阅自定义识别词列表
         :return: 生效的完整识别词列表
         """
         global_words = WordsHelper.get_merged_words(SystemConfigKey.CustomIdentifiers) or []
-        if not custom_words:
-            return list(global_words)
         return cls.merge_words_lists(global_words, custom_words)
 
     def prepare(self, title: Optional[str], custom_words: List[str] = None) -> Tuple[str, List[str]]:

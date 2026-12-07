@@ -4,11 +4,12 @@
 
 import asyncio
 import hmac
+import inspect
 import json
 import re
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Annotated, Any, Awaitable, Callable, Dict, List, Optional, Union
+from typing import Annotated, Any, Awaitable, Callable, Dict, List, Literal, Optional, Union
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
@@ -27,14 +28,31 @@ from app.chain.workflow import WorkflowChain
 from app.core.config import settings
 from app.core.event import eventmanager
 from app.core.metainfo import MetaInfo
+from app.core.security import require_interactive_session
 from app.db.downloadhistory_oper import DownloadHistoryOper
+from app.db.mcpapikey_oper import (
+    McpApiKeyOper,
+    McpApiKeySnapshot,
+    format_utc_iso,
+    is_key_expired,
+    is_personal_mcp_key,
+)
+from app.db.models.user import User
 from app.db.site_oper import SiteOper
 from app.db.subscribe_oper import SubscribeOper
 from app.db.transferhistory_oper import TransferHistoryOper
+from app.db.user_oper import (
+    UserOper,
+    get_current_active_user_async,
+    get_current_admin_async,
+)
 from app.db.workflow_oper import WorkflowOper
 from app.helper.log import LogHelper
 from app.log import logger
 from app.schemas.mcp import (
+    McpApiKeyCreateRequest,
+    McpApiKeyCreateResponse,
+    McpApiKeyInfo,
     McpJsonRpcError,
     McpJsonRpcResponse,
     McpPromptArgument,
@@ -86,16 +104,28 @@ _SUBSCRIBE_UPDATABLE_FIELDS = frozenset({
 _BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
 
 
+@dataclass(frozen=True)
+class McpPrincipal:
+    """MCP 请求实时鉴权主体：区分全局 API_TOKEN（管理员集成）与用户个人 MCP 密钥。"""
+
+    auth_type: Literal["global_api_token", "personal_mcp_key"]
+    is_admin: bool
+    username: str
+    user_id: Optional[int] = None
+    key_id: Optional[str] = None
+
+
 @dataclass
 class McpTool:
     """
-    MCP 工具定义：名称、说明、参数 JSON Schema、行为注解与异步处理器
+    MCP 工具定义：名称、说明、参数 JSON Schema、行为注解、权限边界与异步处理器
     """
     name: str
     description: str
     input_schema: Dict[str, Any]
-    handler: Callable[[Dict[str, Any]], Awaitable[str]]
+    handler: Callable[..., Awaitable[str]]
     annotations: McpToolAnnotations = field(default_factory=McpToolAnnotations)
+    admin_only: bool = False
 
 
 @dataclass
@@ -106,8 +136,9 @@ class McpResource:
     uri: str
     name: str
     description: str
-    handler: Callable[[], Awaitable[str]]
+    handler: Callable[..., Awaitable[str]]
     mime_type: str = "application/json"
+    admin_only: bool = False
 
 
 @dataclass
@@ -119,28 +150,88 @@ class McpPrompt:
     description: str
     arguments: List[McpPromptArgument]
     builder: Callable[[Dict[str, Any]], Dict[str, Any]]
+    admin_only: bool = False
 
 
-def _verify_mcp_auth(request: Request) -> str:
+def _is_canonical_admin_user(user: Any) -> bool:
+    """判断用户是否为系统活跃的 canonical admin（与全站 get_current_admin 口径一致）。"""
+    return bool(
+        user
+        and getattr(user, "is_active", False)
+        and getattr(user, "is_superuser", False)
+        and getattr(user, "name", None) == settings.SUPERUSER
+    )
+
+
+def _default_admin_principal() -> McpPrincipal:
+    """返回默认的管理员集成主体，便于内部或单测直接调用工具处理器。"""
+    return McpPrincipal(
+        auth_type="global_api_token",
+        is_admin=True,
+        username=settings.SUPERUSER,
+    )
+
+
+def _serialize_mcp_key_info(record: McpApiKeySnapshot) -> McpApiKeyInfo:
+    """将 McpApiKeySnapshot 序列化为脱敏响应结构。"""
+    return McpApiKeyInfo(
+        key_id=str(record.key_id),
+        name=str(record.name),
+        key_prefix=str(record.key_prefix),
+        created_at=format_utc_iso(record.created_at),
+        expires_at=format_utc_iso(record.expires_at),
+        last_used_at=format_utc_iso(record.last_used_at),
+        is_expired=is_key_expired(record),
+    )
+
+
+def _verify_mcp_auth(request: Request) -> McpPrincipal:
     """
-    MCP 鉴权依赖：兼容 X-API-KEY 请求头、Authorization: Bearer <API_TOKEN> 与 URL ?apikey= 查询参数。
-    使用恒定时间比对，避免时序侧信道。
+    MCP 鉴权依赖：
+    - 个人 MCP 密钥（`mpm_` 前缀）：仅接受 X-API-KEY 或 Authorization: Bearer 请求头，
+      严禁通过 URL `?apikey=` 传递；实时查库校验密钥有效性、未过期及用户活跃态与权限。
+    - 全局 API_TOKEN：保持 100% 向后兼容（支持 X-API-KEY、Bearer 与 ?apikey=，管理员级权限）。
     """
+    header_candidate = (request.headers.get("X-API-KEY") or "").strip()
+    if not header_candidate:
+        auth_header = (request.headers.get("Authorization") or "").strip()
+        if auth_header.lower().startswith("bearer "):
+            header_candidate = auth_header[7:].strip()
+    query_candidate = (request.query_params.get("apikey") or "").strip()
+
+    # 明确拒绝通过 URL 查询参数传递个人 MCP 密钥，防止泄露到代理/访问日志
+    if not header_candidate and is_personal_mcp_key(query_candidate):
+        raise HTTPException(
+            status_code=401,
+            detail="个人 MCP 密钥仅支持通过 X-API-KEY 或 Authorization 请求头传递，禁止放入 URL 参数",
+        )
+
+    if is_personal_mcp_key(header_candidate):
+        auth_result = McpApiKeyOper().authenticate(header_candidate)
+        if not auth_result:
+            raise HTTPException(
+                status_code=401,
+                detail="个人 MCP 密钥无效、已过期或账号已停用",
+            )
+        record, user = auth_result
+        return McpPrincipal(
+            auth_type="personal_mcp_key",
+            is_admin=_is_canonical_admin_user(user),
+            username=str(user.name),
+            user_id=int(user.id),
+            key_id=str(record.key_id),
+        )
+
+    candidate = header_candidate or query_candidate
     expected = str(settings.API_TOKEN or "").strip()
     if not expected:
         raise HTTPException(status_code=401, detail="未配置 API_TOKEN")
-
-    candidate = (request.headers.get("X-API-KEY") or "").strip()
-    if not candidate:
-        auth_header = (request.headers.get("Authorization") or "").strip()
-        if auth_header.lower().startswith("bearer "):
-            candidate = auth_header[7:].strip()
-    if not candidate:
-        candidate = (request.query_params.get("apikey") or "").strip()
-
     if not candidate or not hmac.compare_digest(candidate, expected):
-        raise HTTPException(status_code=401, detail="认证失败：请提供有效的 X-API-KEY 或 Bearer API_TOKEN")
-    return candidate
+        raise HTTPException(
+            status_code=401,
+            detail="认证失败：请提供有效的 X-API-KEY 或 Bearer API_TOKEN",
+        )
+    return _default_admin_principal()
 
 
 def _model_to_dict(instance: Any) -> Dict[str, Any]:
@@ -495,12 +586,26 @@ async def _tool_torrent_search(arguments: Dict[str, Any]) -> str:
     })
 
 
-async def _tool_subscribe_list(arguments: Dict[str, Any]) -> str:
+def _assert_subscribe_ownership(subscribe: Any, principal: McpPrincipal) -> None:
+    """非管理员仅允许访问或操作归属本人的订阅。"""
+    if principal.is_admin:
+        return
+    owner = getattr(subscribe, "username", None)
+    if not owner or owner != principal.username:
+        raise PermissionError("无权访问或修改其他用户的订阅")
+
+
+async def _tool_subscribe_list(
+    arguments: Dict[str, Any],
+    principal: Optional[McpPrincipal] = None,
+) -> str:
     """
     查询订阅列表
 
     默认保持向后兼容返回字典数组；传入 compact=True / keyword / type / limit 时可做过滤与精简投影。
+    非管理员个人 MCP 密钥仅返回归属本人的订阅。
     """
+    actor = principal or _default_admin_principal()
     state = arguments.get("state")
     if state is not None and state not in ("R", "P", "S", "N"):
         raise ValueError("state 仅支持 R/P/S/N")
@@ -519,6 +624,8 @@ async def _tool_subscribe_list(arguments: Dict[str, Any]) -> str:
     results = []
     kw_low = keyword.strip().casefold() if keyword else ""
     for subscribe in subscribes:
+        if not actor.is_admin and getattr(subscribe, "username", None) != actor.username:
+            continue
         if mtype and getattr(subscribe, "type", None) != mtype.value:
             continue
         if kw_low and kw_low not in str(getattr(subscribe, "name", "") or "").casefold():
@@ -531,10 +638,14 @@ async def _tool_subscribe_list(arguments: Dict[str, Any]) -> str:
     return _dumps(results)
 
 
-async def _tool_subscribe_add(arguments: Dict[str, Any]) -> str:
+async def _tool_subscribe_add(
+    arguments: Dict[str, Any],
+    principal: Optional[McpPrincipal] = None,
+) -> str:
     """
     识别媒体信息并添加订阅（完整支持内容变体开关、衍生类型白名单、洗版与过滤规则）
     """
+    actor = principal or _default_admin_principal()
     title = arguments.get("title")
     if not title or not isinstance(title, str):
         raise ValueError("缺少必填参数 title")
@@ -608,17 +719,21 @@ async def _tool_subscribe_add(arguments: Dict[str, Any]) -> str:
         tmdbid=tmdbid,
         media_source=arguments.get("media_source"),
         media_id=str(arguments["media_id"]) if arguments.get("media_id") else None,
-        username=settings.SUPERUSER,
+        username=actor.username,
         exist_ok=True,
         **extra_kwargs,
     )
     return _dumps({"success": bool(sid), "id": sid, "message": message})
 
 
-async def _tool_subscribe_update(arguments: Dict[str, Any]) -> str:
+async def _tool_subscribe_update(
+    arguments: Dict[str, Any],
+    principal: Optional[McpPrincipal] = None,
+) -> str:
     """
     按订阅 ID 更新订阅参数（支持暂停/恢复、内容变体开关与白名单、洗版、过滤词与规则组）
     """
+    actor = principal or _default_admin_principal()
     sid = arguments.get("id")
     if not _is_strict_int(sid) or sid <= 0:
         raise ValueError("缺少必填参数 id（正整数）")
@@ -627,6 +742,7 @@ async def _tool_subscribe_update(arguments: Dict[str, Any]) -> str:
     existing = await run_in_threadpool(subscribe_oper.get, sid)
     if not existing:
         raise ValueError(f"订阅不存在：{sid}")
+    _assert_subscribe_ownership(existing, actor)
 
     patch: Dict[str, Any] = {}
     for key, value in arguments.items():
@@ -664,10 +780,14 @@ async def _tool_subscribe_update(arguments: Dict[str, Any]) -> str:
     })
 
 
-async def _tool_subscribe_search(arguments: Dict[str, Any]) -> str:
+async def _tool_subscribe_search(
+    arguments: Dict[str, Any],
+    principal: Optional[McpPrincipal] = None,
+) -> str:
     """
     触发单条订阅或全部运行中订阅立即执行资源搜索（后台异步执行，避免 HTTP 超时）
     """
+    actor = principal or _default_admin_principal()
     sid = arguments.get("id")
     if sid is not None and (not _is_strict_int(sid) or sid <= 0):
         raise ValueError("id 必须为正整数")
@@ -679,6 +799,7 @@ async def _tool_subscribe_search(arguments: Dict[str, Any]) -> str:
         subscribe = await run_in_threadpool(SubscribeOper().get, sid)
         if not subscribe:
             raise ValueError(f"订阅不存在：{sid}")
+        _assert_subscribe_ownership(subscribe, actor)
         _spawn_background_task(
             run_in_threadpool(
                 SubscribeChain().search,
@@ -697,6 +818,9 @@ async def _tool_subscribe_search(arguments: Dict[str, Any]) -> str:
             "force_search": force_search,
             "message": f"已在后台触发订阅「{getattr(subscribe, 'name', sid)}」搜索",
         })
+
+    if not actor.is_admin:
+        raise PermissionError("仅管理员可触发全量订阅搜索，请指定本人订阅 id")
 
     _spawn_background_task(
         run_in_threadpool(
@@ -717,13 +841,17 @@ async def _tool_subscribe_search(arguments: Dict[str, Any]) -> str:
     })
 
 
-async def _tool_subscribe_delete(arguments: Dict[str, Any]) -> str:
+async def _tool_subscribe_delete(
+    arguments: Dict[str, Any],
+    principal: Optional[McpPrincipal] = None,
+) -> str:
     """
     删除订阅并广播删除事件
 
     :param arguments: 工具参数，id 必填
     :return: 删除结果的 JSON 文本
     """
+    actor = principal or _default_admin_principal()
     sid = arguments.get("id")
     if not _is_strict_int(sid) or sid <= 0:
         raise ValueError("缺少必填参数 id（正整数）")
@@ -731,6 +859,7 @@ async def _tool_subscribe_delete(arguments: Dict[str, Any]) -> str:
     subscribe = await run_in_threadpool(subscribe_oper.get, sid)
     if not subscribe:
         raise ValueError(f"订阅不存在：{sid}")
+    _assert_subscribe_ownership(subscribe, actor)
     subscribe_info = _model_to_dict(subscribe)
     await run_in_threadpool(subscribe_oper.delete, sid)
     await eventmanager.async_send_event(
@@ -777,13 +906,17 @@ async def _tool_download_control(arguments: Dict[str, Any]) -> str:
     return _dumps({"success": bool(ret), "hash": hash_str, "action": action})
 
 
-async def _tool_download_add(arguments: Dict[str, Any]) -> str:
+async def _tool_download_add(
+    arguments: Dict[str, Any],
+    principal: Optional[McpPrincipal] = None,
+) -> str:
     """
     手动添加种子或磁力链接下载并自动识别媒体。
 
     :param arguments: 种子链接或 Base64 内容，以及可选的识别和下载参数
     :return: 下载任务 ID 与结果消息的 JSON 文本
     """
+    actor = principal or _default_admin_principal()
     enclosure = arguments.get("enclosure")
     torrent_content = arguments.get("torrent_content")
     has_enclosure = isinstance(enclosure, str) and bool(enclosure.strip())
@@ -813,7 +946,7 @@ async def _tool_download_add(arguments: Dict[str, Any]) -> str:
         downloader=arguments.get("downloader"),
         save_path=arguments.get("save_path"),
         allow_unrecognized=allow_unrecognized,
-        current_user=SimpleNamespace(name=settings.SUPERUSER),
+        current_user=SimpleNamespace(name=actor.username),
     )
     return _dumps({
         "success": response.success,
@@ -1122,19 +1255,22 @@ async def _tool_system_logs(arguments: Dict[str, Any]) -> str:
 # ==================== 只读 Resources ====================
 
 
-async def _resource_system_status() -> str:
+async def _resource_system_status(principal: Optional[McpPrincipal] = None) -> str:
+    _ = principal
     return await _tool_system_status({})
 
 
-async def _resource_active_subscribes() -> str:
-    return await _tool_subscribe_list({"state": "R", "compact": True, "limit": 100})
+async def _resource_active_subscribes(principal: Optional[McpPrincipal] = None) -> str:
+    return await _tool_subscribe_list({"state": "R", "compact": True, "limit": 100}, principal=principal)
 
 
-async def _resource_sites_status() -> str:
+async def _resource_sites_status(principal: Optional[McpPrincipal] = None) -> str:
+    _ = principal
     return await _tool_site_list({"active_only": False})
 
 
-async def _resource_recent_error_logs() -> str:
+async def _resource_recent_error_logs(principal: Optional[McpPrincipal] = None) -> str:
+    _ = principal
     return await _tool_system_logs({"scope": "all", "level": "WARNING", "limit": 30})
 
 
@@ -1144,24 +1280,28 @@ MCP_RESOURCES: List[McpResource] = [
         name="系统运行状态摘要",
         description="MoviePilot Neo 版本、订阅数、下载中任务数、启用站点数、整理队列与 Rust 加速状态",
         handler=_resource_system_status,
+        admin_only=True,
     ),
     McpResource(
         uri="moviepilot://subscribes/active",
         name="运行中订阅摘要",
         description="全部处于订阅中（R）状态的影视/综艺订阅精简列表，含进度与内容变体策略",
         handler=_resource_active_subscribes,
+        admin_only=False,
     ),
     McpResource(
         uri="moviepilot://sites/status",
         name="站点配置与限流概览",
         description="全部站点启用状态、优先级与流控参数（已脱敏，不含 Cookie/Token）",
         handler=_resource_sites_status,
+        admin_only=True,
     ),
     McpResource(
         uri="moviepilot://logs/errors",
         name="近期告警与错误日志",
         description="最近 30 条 WARNING 及以上级别的结构化系统日志，用于快速排错",
         handler=_resource_recent_error_logs,
+        admin_only=True,
     ),
 ]
 MCP_RESOURCE_MAP: Dict[str, McpResource] = {res.uri: res for res in MCP_RESOURCES}
@@ -1263,6 +1403,7 @@ MCP_PROMPTS: List[McpPrompt] = [
         description="排查近期文件整理失败或衍生重命名冲突原因",
         arguments=[McpPromptArgument(name="title", description="可选片名过滤关键词", required=False)],
         builder=_prompt_check_transfer_failures,
+        admin_only=True,
     ),
 ]
 MCP_PROMPT_MAP: Dict[str, McpPrompt] = {p.name: p for p in MCP_PROMPTS}
@@ -1336,6 +1477,7 @@ MCP_TOOLS: List[McpTool] = [
         },
         handler=_tool_torrent_search,
         annotations=McpToolAnnotations(title="搜索站点种子", readOnlyHint=True, idempotentHint=True, openWorldHint=True),
+        admin_only=True,
     ),
     McpTool(
         name="subscribe.list",
@@ -1463,6 +1605,7 @@ MCP_TOOLS: List[McpTool] = [
         },
         handler=_tool_download_list,
         annotations=McpToolAnnotations(title="查询下载中任务", readOnlyHint=True, idempotentHint=True),
+        admin_only=True,
     ),
     McpTool(
         name="download.control",
@@ -1478,6 +1621,7 @@ MCP_TOOLS: List[McpTool] = [
         },
         handler=_tool_download_control,
         annotations=McpToolAnnotations(title="控制下载任务", readOnlyHint=False, destructiveHint=True),
+        admin_only=True,
     ),
     McpTool(
         name="download.add",
@@ -1507,6 +1651,7 @@ MCP_TOOLS: List[McpTool] = [
         },
         handler=_tool_download_add,
         annotations=McpToolAnnotations(title="添加下载任务", readOnlyHint=False, destructiveHint=False, openWorldHint=True),
+        admin_only=True,
     ),
     McpTool(
         name="download.history",
@@ -1520,6 +1665,7 @@ MCP_TOOLS: List[McpTool] = [
         },
         handler=_tool_download_history,
         annotations=McpToolAnnotations(title="查询下载历史", readOnlyHint=True, idempotentHint=True),
+        admin_only=True,
     ),
     McpTool(
         name="transfer.preview",
@@ -1538,6 +1684,7 @@ MCP_TOOLS: List[McpTool] = [
         },
         handler=_tool_transfer_preview,
         annotations=McpToolAnnotations(title="预览重命名与整理路径", readOnlyHint=True, idempotentHint=True),
+        admin_only=True,
     ),
     McpTool(
         name="transfer.history",
@@ -1553,6 +1700,7 @@ MCP_TOOLS: List[McpTool] = [
         },
         handler=_tool_transfer_history,
         annotations=McpToolAnnotations(title="查询整理历史", readOnlyHint=True, idempotentHint=True),
+        admin_only=True,
     ),
     McpTool(
         name="transfer.queue",
@@ -1560,6 +1708,7 @@ MCP_TOOLS: List[McpTool] = [
         input_schema={"type": "object", "properties": {}},
         handler=_tool_transfer_queue,
         annotations=McpToolAnnotations(title="查询整理队列", readOnlyHint=True, idempotentHint=True),
+        admin_only=True,
     ),
     McpTool(
         name="transfer.run",
@@ -1567,6 +1716,7 @@ MCP_TOOLS: List[McpTool] = [
         input_schema={"type": "object", "properties": {}},
         handler=_tool_transfer_run,
         annotations=McpToolAnnotations(title="触发立即整理", readOnlyHint=False, destructiveHint=False),
+        admin_only=True,
     ),
     McpTool(
         name="site.list",
@@ -1579,6 +1729,7 @@ MCP_TOOLS: List[McpTool] = [
         },
         handler=_tool_site_list,
         annotations=McpToolAnnotations(title="查询站点列表", readOnlyHint=True, idempotentHint=True),
+        admin_only=True,
     ),
     McpTool(
         name="workflow.list",
@@ -1586,6 +1737,7 @@ MCP_TOOLS: List[McpTool] = [
         input_schema={"type": "object", "properties": {}},
         handler=_tool_workflow_list,
         annotations=McpToolAnnotations(title="查询工作流列表", readOnlyHint=True, idempotentHint=True),
+        admin_only=True,
     ),
     McpTool(
         name="workflow.run",
@@ -1600,6 +1752,7 @@ MCP_TOOLS: List[McpTool] = [
         },
         handler=_tool_workflow_run,
         annotations=McpToolAnnotations(title="执行工作流", readOnlyHint=False, destructiveHint=False),
+        admin_only=True,
     ),
     McpTool(
         name="system.status",
@@ -1607,6 +1760,7 @@ MCP_TOOLS: List[McpTool] = [
         input_schema={"type": "object", "properties": {}},
         handler=_tool_system_status,
         annotations=McpToolAnnotations(title="查询系统状态", readOnlyHint=True, idempotentHint=True),
+        admin_only=True,
     ),
     McpTool(
         name="system.logs",
@@ -1624,6 +1778,7 @@ MCP_TOOLS: List[McpTool] = [
         },
         handler=_tool_system_logs,
         annotations=McpToolAnnotations(title="查询系统日志", readOnlyHint=True, idempotentHint=True),
+        admin_only=True,
     ),
 ]
 
@@ -1706,10 +1861,42 @@ async def handle_initialize(params: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-async def handle_tools_list() -> Dict[str, Any]:
+def _visible_tools(principal: McpPrincipal) -> List[McpTool]:
+    """按当前请求主体实时权限筛选可见工具列表。"""
+    if principal.is_admin:
+        return MCP_TOOLS
+    return [tool for tool in MCP_TOOLS if not tool.admin_only]
+
+
+def _visible_resources(principal: McpPrincipal) -> List[McpResource]:
+    """按当前请求主体实时权限筛选可见只读资源列表。"""
+    if principal.is_admin:
+        return MCP_RESOURCES
+    return [res for res in MCP_RESOURCES if not res.admin_only]
+
+
+def _visible_prompts(principal: McpPrincipal) -> List[McpPrompt]:
+    """按当前请求主体实时权限筛选可见提示词模板列表。"""
+    if principal.is_admin:
+        return MCP_PROMPTS
+    return [prompt for prompt in MCP_PROMPTS if not prompt.admin_only]
+
+
+async def _invoke_tool_handler(
+    tool: McpTool, arguments: Dict[str, Any], principal: McpPrincipal
+) -> str:
+    """调用工具处理器；若处理器声明了 principal 参数则透传实时主体。"""
+    sig = inspect.signature(tool.handler)
+    if "principal" in sig.parameters:
+        return await tool.handler(arguments, principal=principal)
+    return await tool.handler(arguments)
+
+
+async def handle_tools_list(principal: Optional[McpPrincipal] = None) -> Dict[str, Any]:
     """
-    处理工具列表请求（含 MCP annotations 读写/高危分级提示）
+    处理工具列表请求（含 MCP annotations 读写/高危分级提示与按用户实时权限裁剪）
     """
+    actor = principal or _default_admin_principal()
     return {
         "tools": [
             {
@@ -1718,15 +1905,18 @@ async def handle_tools_list() -> Dict[str, Any]:
                 "inputSchema": tool.input_schema,
                 "annotations": tool.annotations.model_dump(exclude_none=True),
             }
-            for tool in MCP_TOOLS
+            for tool in _visible_tools(actor)
         ]
     }
 
 
-async def handle_tools_call(params: Dict[str, Any]) -> Dict[str, Any]:
+async def handle_tools_call(
+    params: Dict[str, Any], principal: Optional[McpPrincipal] = None
+) -> Dict[str, Any]:
     """
-    处理工具调用请求，业务异常以 isError 结果返回；字典结果同步附带 structuredContent
+    处理工具调用请求，先做实时权限校验，业务异常以 isError 结果返回；字典结果同步附带 structuredContent
     """
+    actor = principal or _default_admin_principal()
     tool_name = params.get("name")
     arguments = params.get("arguments", {})
 
@@ -1738,9 +1928,11 @@ async def handle_tools_call(params: Dict[str, Any]) -> Dict[str, Any]:
     tool = _resolve_tool(tool_name)
     if not tool:
         raise ValueError(f"工具 '{tool_name}' 未找到")
+    if tool.admin_only and not actor.is_admin:
+        raise PermissionError(f"当前账号无权调用管理员级工具：{tool.name}")
 
     try:
-        result_text = await tool.handler(arguments)
+        result_text = await _invoke_tool_handler(tool, arguments, actor)
         response_payload: Dict[str, Any] = {"content": [{"type": "text", "text": result_text}]}
         try:
             parsed = json.loads(result_text)
@@ -1749,7 +1941,7 @@ async def handle_tools_call(params: Dict[str, Any]) -> Dict[str, Any]:
         except Exception:
             pass
         return response_payload
-    except ValueError:
+    except (ValueError, PermissionError):
         raise
     except Exception as e:
         logger.error(f"工具调用失败: {tool_name}, 错误: {e}", exc_info=True)
@@ -1759,8 +1951,9 @@ async def handle_tools_call(params: Dict[str, Any]) -> Dict[str, Any]:
         }
 
 
-async def handle_resources_list() -> Dict[str, Any]:
-    """处理只读资源清单请求"""
+async def handle_resources_list(principal: Optional[McpPrincipal] = None) -> Dict[str, Any]:
+    """处理只读资源清单请求（按实时权限裁剪）"""
+    actor = principal or _default_admin_principal()
     return {
         "resources": [
             {
@@ -1769,20 +1962,29 @@ async def handle_resources_list() -> Dict[str, Any]:
                 "description": res.description,
                 "mimeType": res.mime_type,
             }
-            for res in MCP_RESOURCES
+            for res in _visible_resources(actor)
         ]
     }
 
 
-async def handle_resources_read(params: Dict[str, Any]) -> Dict[str, Any]:
-    """处理只读资源读取请求"""
+async def handle_resources_read(
+    params: Dict[str, Any], principal: Optional[McpPrincipal] = None
+) -> Dict[str, Any]:
+    """处理只读资源读取请求（按实时权限校验并隔离个人订阅范围）"""
+    actor = principal or _default_admin_principal()
     uri = params.get("uri")
     if not uri or not isinstance(uri, str):
         raise ValueError("缺少必填参数 uri")
     resource = MCP_RESOURCE_MAP.get(uri)
     if not resource:
         raise ValueError(f"资源 '{uri}' 未找到")
-    text = await resource.handler()
+    if resource.admin_only and not actor.is_admin:
+        raise PermissionError(f"当前账号无权读取管理员级资源：{resource.uri}")
+    sig = inspect.signature(resource.handler)
+    if "principal" in sig.parameters:
+        text = await resource.handler(principal=actor)
+    else:
+        text = await resource.handler()
     return {
         "contents": [
             {
@@ -1794,8 +1996,9 @@ async def handle_resources_read(params: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-async def handle_prompts_list() -> Dict[str, Any]:
-    """处理提示词模板清单请求"""
+async def handle_prompts_list(principal: Optional[McpPrincipal] = None) -> Dict[str, Any]:
+    """处理提示词模板清单请求（按实时权限裁剪）"""
+    actor = principal or _default_admin_principal()
     return {
         "prompts": [
             {
@@ -1803,19 +2006,24 @@ async def handle_prompts_list() -> Dict[str, Any]:
                 "description": prompt.description,
                 "arguments": [arg.model_dump() for arg in prompt.arguments],
             }
-            for prompt in MCP_PROMPTS
+            for prompt in _visible_prompts(actor)
         ]
     }
 
 
-async def handle_prompts_get(params: Dict[str, Any]) -> Dict[str, Any]:
-    """处理提示词模板渲染请求"""
+async def handle_prompts_get(
+    params: Dict[str, Any], principal: Optional[McpPrincipal] = None
+) -> Dict[str, Any]:
+    """处理提示词模板渲染请求（按实时权限校验）"""
+    actor = principal or _default_admin_principal()
     name = params.get("name")
     if not name or not isinstance(name, str):
         raise ValueError("缺少必填参数 name")
     prompt = MCP_PROMPT_MAP.get(name)
     if not prompt:
         raise ValueError(f"提示词 '{name}' 未找到")
+    if prompt.admin_only and not actor.is_admin:
+        raise PermissionError(f"当前账号无权使用管理员级提示词：{prompt.name}")
     arguments = params.get("arguments") or {}
     if not isinstance(arguments, dict):
         raise ValueError("arguments 必须为对象")
@@ -1829,10 +2037,12 @@ async def _dispatch_jsonrpc_method(
     method: Any,
     params: Dict[str, Any],
     request_id: Union[str, int, None],
+    principal: Optional[McpPrincipal] = None,
 ) -> Union[JSONResponse, Response]:
     """
     分派一个已通过基础格式校验的 MCP JSON-RPC 方法
     """
+    actor = principal or _default_admin_principal()
     if method == "initialize":
         result = await handle_initialize(params)
         return JSONResponse(content=create_jsonrpc_response(request_id, result))
@@ -1844,22 +2054,22 @@ async def _dispatch_jsonrpc_method(
             content=create_jsonrpc_error(request_id, -32600, f"{method} must be a notification"),
         )
     if method == "tools/list":
-        result = await handle_tools_list()
+        result = await handle_tools_list(actor)
         return JSONResponse(content=create_jsonrpc_response(request_id, result))
     if method == "tools/call":
-        result = await handle_tools_call(params)
+        result = await handle_tools_call(params, actor)
         return JSONResponse(content=create_jsonrpc_response(request_id, result))
     if method == "resources/list":
-        result = await handle_resources_list()
+        result = await handle_resources_list(actor)
         return JSONResponse(content=create_jsonrpc_response(request_id, result))
     if method == "resources/read":
-        result = await handle_resources_read(params)
+        result = await handle_resources_read(params, actor)
         return JSONResponse(content=create_jsonrpc_response(request_id, result))
     if method == "prompts/list":
-        result = await handle_prompts_list()
+        result = await handle_prompts_list(actor)
         return JSONResponse(content=create_jsonrpc_response(request_id, result))
     if method == "prompts/get":
-        result = await handle_prompts_get(params)
+        result = await handle_prompts_get(params, actor)
         return JSONResponse(content=create_jsonrpc_response(request_id, result))
     if method == "ping":
         return JSONResponse(content=create_jsonrpc_response(request_id, {}))
@@ -1874,7 +2084,7 @@ async def _dispatch_jsonrpc_method(
     response_model=None,
 )
 async def mcp_stream_not_supported(
-    _: Annotated[str, Depends(_verify_mcp_auth)],
+    _: Annotated[McpPrincipal, Depends(_verify_mcp_auth)],
 ) -> Response:
     """
     按 MCP Streamable HTTP 规范对无状态服务端返回 405 Method Not Allowed，
@@ -1889,11 +2099,12 @@ async def mcp_stream_not_supported(
     response_model=McpJsonRpcResponse,
     responses={
         400: {"model": McpJsonRpcError, "description": "JSON-RPC 请求错误"},
+        403: {"model": McpJsonRpcError, "description": "当前账号无权执行该操作"},
         204: {"description": "JSON-RPC 通知已接收"},
     },
 )
 async def mcp_jsonrpc(
-    request: Request, _: Annotated[str, Depends(_verify_mcp_auth)]
+    request: Request, principal: Annotated[McpPrincipal, Depends(_verify_mcp_auth)]
 ) -> Union[JSONResponse, Response]:
     """
     MCP 标准 JSON-RPC 2.0 端点
@@ -1935,7 +2146,13 @@ async def mcp_jsonrpc(
         params = {}
 
     try:
-        return await _dispatch_jsonrpc_method(method, params, request_id)
+        return await _dispatch_jsonrpc_method(method, params, request_id, principal=principal)
+    except PermissionError as e:
+        logger.warning(f"MCP 权限拒绝（user={principal.username}）: {e}")
+        return JSONResponse(
+            status_code=403,
+            content=create_jsonrpc_error(request_id, -32003, "Forbidden", str(e)),
+        )
     except ValueError as e:
         logger.warning(f"MCP 请求参数错误: {e}")
         return JSONResponse(
@@ -1958,7 +2175,7 @@ async def mcp_jsonrpc(
     response_model=None,
 )
 async def delete_mcp_session(
-    _: Annotated[str, Depends(_verify_mcp_auth)],
+    _: Annotated[McpPrincipal, Depends(_verify_mcp_auth)],
 ) -> Response:
     """
     终止 MCP 会话（无状态模式下仅返回成功）
@@ -1966,14 +2183,114 @@ async def delete_mcp_session(
     return Response(status_code=204)
 
 
+# ==================== 个人 MCP API 密钥管理接口（仅交互式网页会话） ====================
+
+
+@router.get(
+    "/keys",
+    summary="查询当前用户的个人 MCP API 密钥列表",
+    response_model=List[McpApiKeyInfo],
+    dependencies=[Depends(require_interactive_session)],
+)
+async def list_my_mcp_keys(
+    response: Response,
+    current_user: User = Depends(get_current_active_user_async),
+) -> Any:
+    """列出当前登录用户本人的个人 MCP API 密钥（脱敏，不含摘要与明文）。"""
+    response.headers["Cache-Control"] = "no-store, private"
+    records = await run_in_threadpool(McpApiKeyOper().list_for_user, current_user)
+    return [_serialize_mcp_key_info(record) for record in records]
+
+
+@router.post(
+    "/keys",
+    summary="为当前用户签发个人 MCP API 密钥",
+    response_model=McpApiKeyCreateResponse,
+    dependencies=[Depends(require_interactive_session)],
+)
+async def create_my_mcp_key(
+    payload: McpApiKeyCreateRequest,
+    response: Response,
+    current_user: User = Depends(get_current_active_user_async),
+) -> Any:
+    """为当前登录用户创建一把个人 MCP API 密钥，明文仅在本次响应中返回一次。"""
+    response.headers["Cache-Control"] = "no-store, private"
+    try:
+        record, plaintext = await run_in_threadpool(
+            McpApiKeyOper().create_for_user,
+            current_user,
+            name=payload.name,
+            expires_days=payload.expires_days,
+        )
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+    info = _serialize_mcp_key_info(record)
+    return McpApiKeyCreateResponse(**info.model_dump(), api_key=plaintext)
+
+
+@router.delete(
+    "/keys/{key_id}",
+    summary="吊销当前用户指定的个人 MCP API 密钥",
+    response_model=schemas.Response,
+    dependencies=[Depends(require_interactive_session)],
+)
+async def revoke_my_mcp_key(
+    key_id: str,
+    current_user: User = Depends(get_current_active_user_async),
+) -> Any:
+    """立即吊销当前登录用户本人的一把个人 MCP API 密钥。"""
+    deleted = await run_in_threadpool(McpApiKeyOper().revoke_for_user, current_user, key_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="MCP 密钥不存在或已吊销")
+    return schemas.Response(success=True, message="MCP 密钥已吊销")
+
+
+@router.get(
+    "/keys/users/{user_id}",
+    summary="管理员审计指定用户的个人 MCP API 密钥列表",
+    response_model=List[McpApiKeyInfo],
+    dependencies=[Depends(require_interactive_session)],
+)
+async def admin_list_user_mcp_keys(
+    user_id: int,
+    response: Response,
+    _: User = Depends(get_current_admin_async),
+) -> Any:
+    """超级管理员查看指定用户的个人 MCP API 密钥列表。"""
+    response.headers["Cache-Control"] = "no-store, private"
+    target_user = await UserOper().async_get_by_id(user_id)
+    if not target_user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    records = await run_in_threadpool(McpApiKeyOper().list_for_user, target_user)
+    return [_serialize_mcp_key_info(record) for record in records]
+
+
+@router.delete(
+    "/keys/users/{user_id}/{key_id}",
+    summary="管理员强制吊销指定用户的个人 MCP API 密钥",
+    response_model=schemas.Response,
+    dependencies=[Depends(require_interactive_session)],
+)
+async def admin_revoke_user_mcp_key(
+    user_id: int,
+    key_id: str,
+    _: User = Depends(get_current_admin_async),
+) -> Any:
+    """超级管理员强制吊销指定用户的一把个人 MCP API 密钥。"""
+    deleted = await run_in_threadpool(McpApiKeyOper().revoke_by_admin, user_id, key_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="MCP 密钥不存在或已吊销")
+    return schemas.Response(success=True, message="MCP 密钥已吊销")
+
+
 @router.get(
     "/tools",
     summary="列出所有可用工具",
     response_model=List[McpToolInfo],
 )
-async def list_tools(_: Annotated[str, Depends(_verify_mcp_auth)]) -> Any:
+async def list_tools(principal: Annotated[McpPrincipal, Depends(_verify_mcp_auth)]) -> Any:
     """
-    获取所有可用的工具列表
+    获取当前主体有权访问的可用工具列表
     """
     return [
         {
@@ -1982,7 +2299,7 @@ async def list_tools(_: Annotated[str, Depends(_verify_mcp_auth)]) -> Any:
             "inputSchema": tool.input_schema,
             "annotations": tool.annotations.model_dump(exclude_none=True),
         }
-        for tool in MCP_TOOLS
+        for tool in _visible_tools(principal)
     ]
 
 
@@ -1992,7 +2309,7 @@ async def list_tools(_: Annotated[str, Depends(_verify_mcp_auth)]) -> Any:
     response_model=schemas.Response,
 )
 async def call_tool(
-    request: ToolCallRequest, _: Annotated[str, Depends(_verify_mcp_auth)]
+    request: ToolCallRequest, principal: Annotated[McpPrincipal, Depends(_verify_mcp_auth)]
 ) -> Any:
     """
     调用指定工具（REST 便捷入口，等价于 JSON-RPC tools/call）
@@ -2000,9 +2317,13 @@ async def call_tool(
     tool = _resolve_tool(request.tool_name)
     if not tool:
         return schemas.Response(success=False, message=f"工具 '{request.tool_name}' 未找到")
+    if tool.admin_only and not principal.is_admin:
+        raise HTTPException(status_code=403, detail="当前账号无权调用管理员级 MCP 工具")
     try:
-        result_text = await tool.handler(request.arguments)
+        result_text = await _invoke_tool_handler(tool, request.arguments, principal)
         return schemas.Response(success=True, data=ToolCallData(result=result_text).model_dump())
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail="当前账号无权执行该 MCP 操作") from e
     except Exception as e:
         logger.error(f"调用工具 {request.tool_name} 失败: {e}", exc_info=True)
         return schemas.Response(success=False, message=f"调用工具失败: {str(e)}")
@@ -2014,14 +2335,16 @@ async def call_tool(
     response_model=McpToolInfo,
 )
 async def get_tool_info(
-    tool_name: str, _: Annotated[str, Depends(_verify_mcp_auth)]
+    tool_name: str, principal: Annotated[McpPrincipal, Depends(_verify_mcp_auth)]
 ) -> Any:
     """
-    获取指定工具的详细信息（兼容下划线别名）
+    获取指定工具的详细信息（兼容下划线别名，按实时权限校验）
     """
     tool = _resolve_tool(tool_name)
     if not tool:
         raise HTTPException(status_code=404, detail=f"工具 '{tool_name}' 未找到")
+    if tool.admin_only and not principal.is_admin:
+        raise HTTPException(status_code=403, detail="当前账号无权查看管理员级 MCP 工具")
     return {
         "name": tool.name,
         "description": tool.description,
@@ -2035,8 +2358,8 @@ async def get_tool_info(
     summary="列出只读资源",
     response_model=List[McpResourceInfo],
 )
-async def list_resources(_: Annotated[str, Depends(_verify_mcp_auth)]) -> Any:
-    """REST 便捷入口：列出全部只读资源摘要"""
+async def list_resources(principal: Annotated[McpPrincipal, Depends(_verify_mcp_auth)]) -> Any:
+    """REST 便捷入口：列出当前主体有权访问的只读资源摘要"""
     return [
         {
             "uri": res.uri,
@@ -2044,7 +2367,7 @@ async def list_resources(_: Annotated[str, Depends(_verify_mcp_auth)]) -> Any:
             "description": res.description,
             "mimeType": res.mime_type,
         }
-        for res in MCP_RESOURCES
+        for res in _visible_resources(principal)
     ]
 
 
@@ -2053,13 +2376,13 @@ async def list_resources(_: Annotated[str, Depends(_verify_mcp_auth)]) -> Any:
     summary="列出提示词模板",
     response_model=List[McpPromptInfo],
 )
-async def list_prompts(_: Annotated[str, Depends(_verify_mcp_auth)]) -> Any:
-    """REST 便捷入口：列出全部运维提示词模板"""
+async def list_prompts(principal: Annotated[McpPrincipal, Depends(_verify_mcp_auth)]) -> Any:
+    """REST 便捷入口：列出当前主体有权访问的提示词模板"""
     return [
         {
             "name": prompt.name,
             "description": prompt.description,
             "arguments": [arg.model_dump() for arg in prompt.arguments],
         }
-        for prompt in MCP_PROMPTS
+        for prompt in _visible_prompts(principal)
     ]

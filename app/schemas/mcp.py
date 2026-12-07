@@ -96,3 +96,36 @@ class McpJsonRpcResponse(BaseModel):
     jsonrpc: str = Field(default="2.0", description="协议版本")
     id: Optional[Union[str, int]] = Field(default=None, description="请求ID")
     result: Any = Field(default=None, description="调用结果")
+
+
+class McpApiKeyCreateRequest(BaseModel):
+    """
+    创建用户个人 MCP API 密钥的请求参数
+    """
+    name: str = Field(..., min_length=1, max_length=64, description="密钥备注名称")
+    expires_days: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=3650,
+        description="有效期天数（留空表示永不过期，范围 1-3650 天）",
+    )
+
+
+class McpApiKeyInfo(BaseModel):
+    """
+    个人 MCP API 密钥脱敏元数据
+    """
+    key_id: str = Field(description="密钥唯一标识")
+    name: str = Field(description="备注名称")
+    key_prefix: str = Field(description="脱敏展示前缀")
+    created_at: Optional[str] = Field(default=None, description="创建时间（UTC ISO8601）")
+    expires_at: Optional[str] = Field(default=None, description="过期时间（UTC ISO8601）")
+    last_used_at: Optional[str] = Field(default=None, description="最近使用时间（UTC ISO8601）")
+    is_expired: bool = Field(default=False, description="是否已过期")
+
+
+class McpApiKeyCreateResponse(McpApiKeyInfo):
+    """
+    创建个人 MCP API 密钥时的一次性返回结构（含仅返回一次的完整明文密钥）
+    """
+    api_key: str = Field(description="一次性完整明文密钥，关闭后不可再次查看")

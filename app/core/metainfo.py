@@ -723,7 +723,9 @@ def _rust_default_parse_options() -> dict:
         get_content_variant_rules()
     )
     options = {
-        "custom_words": WordsHelper.get_merged_words(SystemConfigKey.CustomIdentifiers),
+        "custom_words": WordsMatcher.sanitize_global_words(
+            WordsHelper.get_merged_words(SystemConfigKey.CustomIdentifiers)
+        ),
         "media_exts": settings.RMT_MEDIAEXT + settings.RMT_SUBEXT + settings.RMT_AUDIOEXT,
         "release_groups": release_groups,
         "customization": customization,
@@ -749,7 +751,7 @@ def _rust_parse_options(custom_words: List[str] = None) -> dict:
     """
     收集 Rust Meta 解析所需的运行时配置，避免 Rust 层直接访问数据库和 settings。
 
-    空列表沿用全局规则；传入非空局部识别词时与全局规则合并，全局在前、局部在后。
+    空列表沿用全局规则；传入非空局部识别词时与全局规则合并（支持 `@global` 占位符指定全局规则展开位置）。
     """
     default_options = _rust_default_parse_options()
     if not custom_words:

@@ -429,6 +429,49 @@ class TransHandler:
             size=size if item_type == "file" else None,
         )
 
+    @staticmethod
+    def _normalize_nested_dir_segment(segment: str) -> str:
+        """规整目录段用于重复嵌套检测，将 Season 01 与 Season 1 视作等价季目录。"""
+        cleaned = (segment or "").strip()
+        season_match = re.fullmatch(r"season\s+0*(\d+)", cleaned, re.IGNORECASE)
+        if season_match:
+            return f"season {int(season_match.group(1))}"
+        return cleaned.casefold()
+
+    @classmethod
+    def _detect_nested_target_overlap(
+        cls,
+        target_path: Path,
+        relative_dirs: Tuple[str, ...],
+        explicit_target_path: Optional[Path] = None,
+    ) -> Optional[Tuple[Path, str]]:
+        """
+        检测显式传入的目标路径末尾是否已包含重命名模板的目录前缀（如 标题 (年份) 或 标题 (年份)/Season 1），
+        命中时返回冲突路径与重叠层级文本，防止手动整理拼出嵌套重复目录。
+        """
+        rel_parts = [part for part in relative_dirs if part and part not in (".", "/", "\\")]
+        if not rel_parts:
+            return None
+        norm_rel = [cls._normalize_nested_dir_segment(part) for part in rel_parts]
+        candidate_paths: List[Path] = []
+        for candidate in (explicit_target_path, target_path):
+            if candidate and candidate not in candidate_paths:
+                candidate_paths.append(candidate)
+        for candidate in candidate_paths:
+            anchor = candidate.anchor
+            base_parts = [
+                part for part in candidate.parts
+                if part and part != anchor and part not in (".", "/", "\\")
+            ]
+            if not base_parts:
+                continue
+            norm_base = [cls._normalize_nested_dir_segment(part) for part in base_parts]
+            max_overlap = min(len(norm_base), len(norm_rel))
+            for overlap_len in range(max_overlap, 0, -1):
+                if norm_base[-overlap_len:] == norm_rel[:overlap_len]:
+                    return candidate, "/".join(rel_parts[:overlap_len])
+        return None
+
     def transfer_media(
         self,
         fileitem: FileItem,
@@ -445,6 +488,7 @@ class TransHandler:
         overwrite_mode: Optional[str] = None,
         episodes_info: List[TmdbEpisode] = None,
         preview: Optional[bool] = False,
+        explicit_target_path: Optional[Path] = None,
     ) -> TransferInfo:
         """
         识别并整理一个文件或者一个目录下的所有文件
@@ -546,6 +590,33 @@ class TransHandler:
                             need_notify=need_notify,
                         )
                         return result
+                    if explicit_target_path is not None:
+                        try:
+                            rel_dir_parts = new_path.relative_to(target_path).parts
+                        except ValueError:
+                            rel_dir_parts = ()
+                        overlap = self._detect_nested_target_overlap(
+                            target_path=target_path,
+                            relative_dirs=rel_dir_parts,
+                            explicit_target_path=explicit_target_path,
+                        )
+                        if overlap:
+                            conflict_path, overlap_text = overlap
+                            errmsg = (
+                                f"目标路径 {conflict_path} 已包含重命名模板目录（{overlap_text}），"
+                                "请选择媒体库根目录或留空自动匹配，避免产生嵌套重复目录"
+                            )
+                            logger.warn(f"{fileitem.name} {errmsg}")
+                            self.__update_result(
+                                result=result,
+                                success=False,
+                                message=errmsg,
+                                fileitem=fileitem,
+                                fail_list=[fileitem.path],
+                                transfer_type=transfer_type,
+                                need_notify=False if preview else need_notify,
+                            )
+                            return result
                 else:
                     new_path = target_path / fileitem.name
                 if preview:
@@ -779,6 +850,33 @@ class TransHandler:
                             need_notify=need_notify,
                         )
                         return result
+                    if explicit_target_path is not None:
+                        try:
+                            rel_dir_parts = new_file.relative_to(target_path).parent.parts
+                        except ValueError:
+                            rel_dir_parts = ()
+                        overlap = self._detect_nested_target_overlap(
+                            target_path=target_path,
+                            relative_dirs=rel_dir_parts,
+                            explicit_target_path=explicit_target_path,
+                        )
+                        if overlap:
+                            conflict_path, overlap_text = overlap
+                            errmsg = (
+                                f"目标路径 {conflict_path} 已包含重命名模板目录（{overlap_text}），"
+                                "请选择媒体库根目录或留空自动匹配，避免产生嵌套重复目录"
+                            )
+                            logger.warn(f"{fileitem.name} {errmsg}")
+                            self.__update_result(
+                                result=result,
+                                success=False,
+                                message=errmsg,
+                                fileitem=fileitem,
+                                fail_list=[fileitem.path],
+                                transfer_type=transfer_type,
+                                need_notify=False if preview else need_notify,
+                            )
+                            return result
                 else:
                     safe_name = self._truncate_path_component(
                         fileitem.name or "",

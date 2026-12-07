@@ -106,6 +106,13 @@
     "认证失败": "Authentication failed",
     "未配置 API_TOKEN": "API_TOKEN is not configured",
     "认证失败：请提供有效的 X-API-KEY 或 Bearer API_TOKEN": "Authentication failed: please provide a valid X-API-KEY or Bearer API_TOKEN",
+    "个人 MCP 密钥仅支持通过 X-API-KEY 或 Authorization 请求头传递，禁止放入 URL 参数": "Personal MCP keys must be sent via the X-API-KEY or Authorization header and cannot be passed in URL parameters",
+    "个人 MCP 密钥无效、已过期或账号已停用": "Personal MCP key is invalid, expired, or the account is disabled",
+    "MCP 密钥不存在或已吊销": "MCP key does not exist or has already been revoked",
+    "MCP 密钥已吊销": "MCP key has been revoked",
+    "当前账号无权调用管理员级 MCP 工具": "Current account does not have permission to call admin-level MCP tools",
+    "当前账号无权查看管理员级 MCP 工具": "Current account does not have permission to view admin-level MCP tools",
+    "当前账号无权执行该 MCP 操作": "Current account does not have permission to perform this MCP operation",
     "认证请求已失效": "The authentication request has expired",
     "通行密钥已删除": "Passkey deleted",
     "通行密钥不存在或无权删除": "The passkey does not exist or you do not have permission to delete it",
@@ -327,7 +334,6 @@
     "站点数据刷新": "Refresh Site Data",
     "推荐缓存": "Recommendation Cache",
     "插件市场缓存": "Plugin Market Cache",
-    "订阅日历缓存": "Subscription Calendar Cache",
     "主动内存回收": "Manual Memory Reclamation",
     "安装版本统计上报": "Installation Version Statistics Report",
     "开始清理数据表 ...": "Starting data table cleanup ...",
@@ -353,7 +359,6 @@
     "订阅资源匹配完成": "Subscription resource matching completed",
     "订阅元数据更新完成": "Subscription metadata update completed",
     "未配置 Follow 订阅用户，跳过刷新": "No Follow subscription users configured, skipping refresh",
-    "订阅日历预缓存完成": "Subscription calendar precache completed",
     "内容不能为空": "Content cannot be empty",
     "通知渠道配置必须是列表": "Notification channel configuration must be a list",
     "词表同步源必须为列表": "Word list sync sources must be a list",
@@ -1535,6 +1540,10 @@
       "target": "Subscription metadata ({index}/{total}) update completed"
     },
     {
+      "source": "订阅元数据（{index}/{total}）跳过异常项",
+      "target": "Subscription metadata ({index}/{total}) skipped failed item"
+    },
+    {
       "source": "开始刷新 Follow 订阅分享，共 {count} 条 ...",
       "target": "Starting Follow subscription sharing refresh, {count} items ..."
     },
@@ -1545,18 +1554,6 @@
     {
       "source": "Follow 订阅分享刷新完成，新增 {count} 个订阅",
       "target": "Follow subscription sharing refresh completed, added {count} subscriptions"
-    },
-    {
-      "source": "开始预缓存订阅日历，共 {count} 个订阅 ...",
-      "target": "Starting subscription calendar precache, {count} subscriptions ..."
-    },
-    {
-      "source": "正在预缓存订阅日历（{index}/{total}）{name} ...",
-      "target": "Precaching subscription calendar ({index}/{total}) {name} ..."
-    },
-    {
-      "source": "订阅日历（{index}/{total}）预缓存完成",
-      "target": "Subscription calendar ({index}/{total}) precache completed"
     },
     {
       "source": "开始执行工作流 {name} ...",

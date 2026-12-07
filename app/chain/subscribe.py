@@ -7,6 +7,7 @@ import random
 import re
 import threading
 import time
+import traceback
 import weakref
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -3214,143 +3215,165 @@ class SubscribeChain(ChainBase):
         for index, subscribe in _iter_subscribes_with_log_context(subscribes):
             if global_vars.is_system_stopped:
                 break
-            if getattr(subscribe, "state", None) == "S":
-                logger.debug(f"订阅 {subscribe.name} 已暂停，跳过元数据与进度更新")
+            try:
+                self._check_single_subscribe(
+                    subscribeoper=subscribeoper,
+                    subscribe=subscribe,
+                    index=index,
+                    total_num=total_num,
+                    progress_callback=progress_callback,
+                )
+            except Exception as err:
+                logger.error(
+                    f"订阅 {subscribe.name}（ID={subscribe.id}）元数据更新异常，"
+                    f"已跳过并继续处理后续订阅：{err}"
+                )
+                logger.debug(traceback.format_exc())
                 if progress_callback:
                     progress_callback(
                         value=index / total_num * 100 if total_num else 100,
-                        text=f"订阅元数据（{index}/{total_num}）更新完成",
+                        text=f"订阅元数据（{index}/{total_num}）跳过异常项",
                         data={"total": total_num, "finished": index},
                     )
-                continue
-            logger.info(f"开始更新订阅元数据：{subscribe.name} ...")
+        if progress_callback:
+            progress_callback(value=100, text="订阅元数据更新完成")
+
+    def _check_single_subscribe(
+        self,
+        *,
+        subscribeoper: SubscribeOper,
+        subscribe: Subscribe,
+        index: int,
+        total_num: int,
+        progress_callback: Optional[Callable[..., None]] = None,
+    ) -> None:
+        """执行单条订阅的元数据与进度刷新，供批处理巡检隔离单条异常。"""
+        if getattr(subscribe, "state", None) == "S":
+            logger.debug(f"订阅 {subscribe.name} 已暂停，跳过元数据与进度更新")
             if progress_callback:
                 progress_callback(
-                    value=(index - 1) / total_num * 100 if total_num else 100,
-                    text=f"正在更新订阅元数据（{index}/{total_num}）{subscribe.name} ...",
-                    data={
-                        "total": total_num,
-                        "finished": index - 1,
-                        "current": subscribe.id,
-                    },
+                    value=index / total_num * 100 if total_num else 100,
+                    text=f"订阅元数据（{index}/{total_num}）更新完成",
+                    data={"total": total_num, "finished": index},
                 )
-            try:
-                meta = build_subscribe_meta(subscribe)
-            except ValueError:
-                logger.error(f"订阅 {subscribe.name} 类型错误：{subscribe.type}")
-                continue
-            mediainfo: MediaInfo = self.recognize_media(
-                meta=meta,
-                mtype=meta.type,
-                **_subscribe_recognize_kwargs(subscribe),
-                episode_group=subscribe.episode_group,
-                cache=False,
+            return
+        logger.info(f"开始更新订阅元数据：{subscribe.name} ...")
+        if progress_callback:
+            progress_callback(
+                value=(index - 1) / total_num * 100 if total_num else 100,
+                text=f"正在更新订阅元数据（{index}/{total_num}）{subscribe.name} ...",
+                data={
+                    "total": total_num,
+                    "finished": index - 1,
+                    "current": subscribe.id,
+                },
             )
-            if not mediainfo:
-                logger.warn(
-                    f"未识别到媒体信息，标题：{subscribe.name}，tmdbid：{subscribe.tmdbid}，doubanid：{subscribe.doubanid}"
-                )
-                continue
-            _subscribe_state.normalize_recognized_media(mediainfo, subscribe.season)
+        try:
+            meta = build_subscribe_meta(subscribe)
+        except ValueError:
+            logger.error(f"订阅 {subscribe.name} 类型错误：{subscribe.type}")
+            return
+        mediainfo: MediaInfo = self.recognize_media(
+            meta=meta,
+            mtype=meta.type,
+            **_subscribe_recognize_kwargs(subscribe),
+            episode_group=subscribe.episode_group,
+            cache=False,
+        )
+        if not mediainfo:
+            logger.warn(
+                f"未识别到媒体信息，标题：{subscribe.name}，tmdbid：{subscribe.tmdbid}，doubanid：{subscribe.doubanid}"
+            )
+            return
+        _subscribe_state.normalize_recognized_media(mediainfo, subscribe.season)
 
-            # 锁外预识别启用版本中独立配置的剧集组元数据，避免在订阅写锁内阻塞网络请求
-            parent_group = _normalize_optional_text(getattr(subscribe, "episode_group", None))
-            version_group_mediainfos: Dict[str, MediaInfo] = {}
-            if subscribe.type == MediaType.TV.value and getattr(subscribe, "version_rules", None):
-                for rule in expand_subscribe_version_rules(subscribe):
-                    rule_settings = rule.get("settings") if isinstance(rule.get("settings"), dict) else {}
-                    if rule_settings.get("manual_total_episode") or "episode_group" not in rule_settings:
-                        continue
-                    ver_group = _normalize_optional_text(rule_settings.get("episode_group"))
-                    if ver_group == parent_group:
-                        continue
-                    group_key = ver_group or ""
-                    if group_key in version_group_mediainfos:
-                        continue
-                    ver_mediainfo = self.recognize_media(
+        # 锁外预识别启用版本中独立配置的剧集组元数据，避免在订阅写锁内阻塞网络请求
+        parent_group = _normalize_optional_text(getattr(subscribe, "episode_group", None))
+        version_group_mediainfos: Dict[str, MediaInfo] = {}
+        if subscribe.type == MediaType.TV.value and getattr(subscribe, "version_rules", None):
+            for rule in expand_subscribe_version_rules(subscribe):
+                rule_settings = rule.get("settings") if isinstance(rule.get("settings"), dict) else {}
+                if rule_settings.get("manual_total_episode") or "episode_group" not in rule_settings:
+                    continue
+                ver_group = _normalize_optional_text(rule_settings.get("episode_group"))
+                if ver_group == parent_group:
+                    continue
+                group_key = ver_group or ""
+                if group_key in version_group_mediainfos:
+                    continue
+                ver_mediainfo = self.recognize_media(
+                    meta=meta,
+                    mtype=meta.type,
+                    **_subscribe_recognize_kwargs(subscribe),
+                    episode_group=ver_group,
+                    cache=False,
+                )
+                if ver_mediainfo:
+                    version_group_mediainfos[group_key] = ver_mediainfo
+
+        with self.subscribe_lock(subscribe.id) as locked:
+            if not locked:
+                logger.warning(f"订阅 {subscribe.name} 更新元数据获取写锁超时，跳过")
+                return
+            latest = self._reload_subscribe_for_write(subscribeoper, subscribe)
+            if latest is None:
+                logger.info(f"订阅 {subscribe.name}（ID={subscribe.id}）已删除或归档，跳过元数据写回")
+                return
+            if getattr(latest, "state", None) == "S":
+                logger.debug(f"订阅 {latest.name} 已暂停，跳过进度与元数据写回")
+                return
+
+            episodes = mediainfo.seasons.get(latest.season) or []
+            progress_update = {}
+            latest_best_version = _subscribe_state.is_best_version_enabled(latest)
+            latest_parent_group = _normalize_optional_text(getattr(latest, "episode_group", None))
+            single_version_manual_locked = (
+                len(getattr(latest, "version_rules", None) or []) == 1
+                and isinstance(latest.version_rules[0], dict)
+                and isinstance(latest.version_rules[0].get("settings"), dict)
+                and bool(latest.version_rules[0]["settings"].get("manual_total_episode"))
+                and (
+                    "episode_group" not in latest.version_rules[0]["settings"]
+                    or _normalize_optional_text(latest.version_rules[0]["settings"].get("episode_group"))
+                    == latest_parent_group
+                )
+            )
+            parent_refreshed_total: Optional[int] = None
+            if (
+                latest.type == MediaType.TV.value
+                and not latest.manual_total_episode
+                and not single_version_manual_locked
+                and len(episodes)
+            ):
+                current_total_episode = _subscribe_state.resolve_season_total_episode(episodes)
+                total_episode = self.__apply_episodes_refresh(
+                    current_total_episode,
+                    season=latest.season,
+                    mediainfo=mediainfo,
+                    tmdbid=latest.tmdbid,
+                    doubanid=latest.doubanid,
+                    bangumiid=latest.bangumiid,
+                    anilistid=latest.anilistid,
+                    media_source=latest.media_source,
+                    media_id=latest.media_id,
+                    subscribe_id=latest.id,
+                    scene="refresh",
+                )
+                parent_refreshed_total = total_episode
+                old_total_episode = latest.total_episode or 0
+                if total_episode and total_episode < old_total_episode:
+                    total_episode = self.__resolve_total_episode_decrease(
+                        subscribe=latest,
+                        candidate_total=total_episode,
                         meta=meta,
-                        mtype=meta.type,
-                        **_subscribe_recognize_kwargs(subscribe),
-                        episode_group=ver_group,
-                        cache=False,
-                    )
-                    if ver_mediainfo:
-                        version_group_mediainfos[group_key] = ver_mediainfo
-
-            with self.subscribe_lock(subscribe.id) as locked:
-                if not locked:
-                    logger.warning(f"订阅 {subscribe.name} 更新元数据获取写锁超时，跳过")
-                    continue
-                latest = self._reload_subscribe_for_write(subscribeoper, subscribe)
-                if latest is None:
-                    logger.info(f"订阅 {subscribe.name}（ID={subscribe.id}）已删除或归档，跳过元数据写回")
-                    continue
-                if getattr(latest, "state", None) == "S":
-                    logger.debug(f"订阅 {latest.name} 已暂停，跳过进度与元数据写回")
-                    continue
-
-                episodes = mediainfo.seasons.get(latest.season) or []
-                progress_update = {}
-                latest_best_version = _subscribe_state.is_best_version_enabled(latest)
-                latest_parent_group = _normalize_optional_text(getattr(latest, "episode_group", None))
-                single_version_manual_locked = (
-                    len(getattr(latest, "version_rules", None) or []) == 1
-                    and isinstance(latest.version_rules[0], dict)
-                    and isinstance(latest.version_rules[0].get("settings"), dict)
-                    and bool(latest.version_rules[0]["settings"].get("manual_total_episode"))
-                    and (
-                        "episode_group" not in latest.version_rules[0]["settings"]
-                        or _normalize_optional_text(latest.version_rules[0]["settings"].get("episode_group"))
-                        == latest_parent_group
-                    )
-                )
-                parent_refreshed_total: Optional[int] = None
-                if (
-                    latest.type == MediaType.TV.value
-                    and not latest.manual_total_episode
-                    and not single_version_manual_locked
-                    and len(episodes)
-                ):
-                    current_total_episode = _subscribe_state.resolve_season_total_episode(episodes)
-                    total_episode = self.__apply_episodes_refresh(
-                        current_total_episode,
-                        season=latest.season,
                         mediainfo=mediainfo,
-                        tmdbid=latest.tmdbid,
-                        doubanid=latest.doubanid,
-                        bangumiid=latest.bangumiid,
-                        anilistid=latest.anilistid,
-                        media_source=latest.media_source,
-                        media_id=latest.media_id,
-                        subscribe_id=latest.id,
-                        scene="refresh",
+                        mediakey=_subscribe_media_key(latest),
                     )
-                    parent_refreshed_total = total_episode
-                    old_total_episode = latest.total_episode or 0
-                    if total_episode and total_episode < old_total_episode:
-                        total_episode = self.__resolve_total_episode_decrease(
-                            subscribe=latest,
-                            candidate_total=total_episode,
-                            meta=meta,
-                            mediainfo=mediainfo,
-                            mediakey=_subscribe_media_key(latest),
-                        )
-                    if total_episode and total_episode != old_total_episode:
-                        progress_update = self.__prepare_total_episode_change_fields(
-                            subscribe=latest,
-                            total_episode=total_episode,
-                            old_total_episode=old_total_episode,
-                        )
-                    else:
-                        total_episode = latest.total_episode
-                        progress_update = {"lack_episode": latest.lack_episode}
-                        if latest_best_version and latest.type == MediaType.TV.value:
-                            progress_update = self.__prepare_subscribe_progress_fields(
-                                subscribe=latest, no_exists={}
-                            )
-                    logger.info(
-                        f"订阅 {latest.name} 总集数变化，更新总集数为{total_episode}，"
-                        f"缺失集数为{progress_update.get('lack_episode', latest.lack_episode)} ..."
+                if total_episode and total_episode != old_total_episode:
+                    progress_update = self.__prepare_total_episode_change_fields(
+                        subscribe=latest,
+                        total_episode=total_episode,
+                        old_total_episode=old_total_episode,
                     )
                 else:
                     total_episode = latest.total_episode
@@ -3359,48 +3382,39 @@ class SubscribeChain(ChainBase):
                         progress_update = self.__prepare_subscribe_progress_fields(
                             subscribe=latest, no_exists={}
                         )
+                logger.info(
+                    f"订阅 {latest.name} 总集数变化，更新总集数为{total_episode}，"
+                    f"缺失集数为{progress_update.get('lack_episode', latest.lack_episode)} ..."
+                )
+            else:
+                total_episode = latest.total_episode
+                progress_update = {"lack_episode": latest.lack_episode}
+                if latest_best_version and latest.type == MediaType.TV.value:
+                    progress_update = self.__prepare_subscribe_progress_fields(
+                        subscribe=latest, no_exists={}
+                    )
 
-                if latest.type == MediaType.TV.value and getattr(latest, "version_rules", None):
-                    base_progress = getattr(latest, "version_progress", None)
-                    ver_progress = copy.deepcopy(base_progress) if isinstance(base_progress, dict) else {}
-                    ver_progress_changed = False
-                    for rule in expand_subscribe_version_rules(latest):
-                        rule_settings = rule.get("settings") if isinstance(rule.get("settings"), dict) else {}
-                        if rule_settings.get("manual_total_episode"):
+            if latest.type == MediaType.TV.value and getattr(latest, "version_rules", None):
+                base_progress = getattr(latest, "version_progress", None)
+                ver_progress = copy.deepcopy(base_progress) if isinstance(base_progress, dict) else {}
+                ver_progress_changed = False
+                for rule in expand_subscribe_version_rules(latest):
+                    rule_settings = rule.get("settings") if isinstance(rule.get("settings"), dict) else {}
+                    if rule_settings.get("manual_total_episode"):
+                        continue
+                    ver_group = (
+                        _normalize_optional_text(rule_settings.get("episode_group"))
+                        if "episode_group" in rule_settings
+                        else latest_parent_group
+                    )
+                    if ver_group == latest_parent_group:
+                        ver_mediainfo = mediainfo
+                        ver_episodes = episodes
+                        if not ver_episodes:
                             continue
-                        ver_group = (
-                            _normalize_optional_text(rule_settings.get("episode_group"))
-                            if "episode_group" in rule_settings
-                            else latest_parent_group
-                        )
-                        if ver_group == latest_parent_group:
-                            ver_mediainfo = mediainfo
-                            ver_episodes = episodes
-                            if not ver_episodes:
-                                continue
-                            if parent_refreshed_total is not None:
-                                ver_total = parent_refreshed_total
-                            else:
-                                ver_total = self.__apply_episodes_refresh(
-                                    _subscribe_state.resolve_season_total_episode(ver_episodes),
-                                    season=latest.season,
-                                    mediainfo=ver_mediainfo,
-                                    tmdbid=latest.tmdbid,
-                                    doubanid=latest.doubanid,
-                                    bangumiid=latest.bangumiid,
-                                    anilistid=latest.anilistid,
-                                    media_source=latest.media_source,
-                                    media_id=latest.media_id,
-                                    subscribe_id=latest.id,
-                                    scene="refresh",
-                                )
+                        if parent_refreshed_total is not None:
+                            ver_total = parent_refreshed_total
                         else:
-                            ver_mediainfo = version_group_mediainfos.get(ver_group or "")
-                            if not ver_mediainfo:
-                                continue
-                            ver_episodes = (ver_mediainfo.seasons or {}).get(latest.season) or []
-                            if not ver_episodes:
-                                continue
                             ver_total = self.__apply_episodes_refresh(
                                 _subscribe_state.resolve_season_total_episode(ver_episodes),
                                 season=latest.season,
@@ -3414,74 +3428,92 @@ class SubscribeChain(ChainBase):
                                 subscribe_id=latest.id,
                                 scene="refresh",
                             )
-                        rule_id = str(rule.get("id"))
-                        entry = dict(ver_progress.get(rule_id) or {})
-                        view = build_subscribe_version_view(latest, rule)
-                        old_ver_total = (
-                            entry.get("total_episode")
-                            if entry.get("total_episode")
-                            else (view.total_episode or 0)
+                    else:
+                        ver_mediainfo = version_group_mediainfos.get(ver_group or "")
+                        if not ver_mediainfo:
+                            continue
+                        ver_episodes = (ver_mediainfo.seasons or {}).get(latest.season) or []
+                        if not ver_episodes:
+                            continue
+                        ver_total = self.__apply_episodes_refresh(
+                            _subscribe_state.resolve_season_total_episode(ver_episodes),
+                            season=latest.season,
+                            mediainfo=ver_mediainfo,
+                            tmdbid=latest.tmdbid,
+                            doubanid=latest.doubanid,
+                            bangumiid=latest.bangumiid,
+                            anilistid=latest.anilistid,
+                            media_source=latest.media_source,
+                            media_id=latest.media_id,
+                            subscribe_id=latest.id,
+                            scene="refresh",
                         )
-                        if ver_group == latest_parent_group and len(latest.version_rules or []) == 1:
-                            if not entry.get("total_episode") and old_total_episode:
-                                old_ver_total = old_total_episode
-                        view.total_episode = old_ver_total
-                        if ver_total and ver_total < old_ver_total:
-                            ver_total = self.__resolve_total_episode_decrease(
-                                subscribe=view,
-                                candidate_total=ver_total,
-                                meta=meta,
-                                mediainfo=ver_mediainfo,
-                                mediakey=_subscribe_media_key(latest),
-                            )
-                        if (
-                            ver_total
-                            and (
-                                ver_total != old_ver_total
-                                or entry.get("total_episode") != ver_total
-                                or _normalize_optional_text(entry.get("episode_group")) != ver_group
-                            )
-                        ):
-                            ver_fields = self.__prepare_total_episode_change_fields(
-                                subscribe=view,
-                                total_episode=ver_total,
-                                old_total_episode=old_ver_total,
-                            )
-                            for vkey, vval in ver_fields.items():
-                                setattr(view, vkey, vval)
-                            view.episode_group = ver_group
-                            entry["total_episode"] = ver_total
-                            entry["episode_group"] = ver_group
-                            entry["lack_episode"] = self.compute_lack_episode(view, no_exists=None)
-                            view.lack_episode = entry["lack_episode"]
-                            if _subscribe_state.is_best_version_enabled(view):
-                                entry["episode_priority"] = copy.deepcopy(view.episode_priority or {})
-                                entry["current_priority"] = view.current_priority
-                            entry["completed"] = self.is_subscribe_complete(view)
-                            ver_progress[rule_id] = entry
-                            ver_progress_changed = True
-                    if ver_progress_changed:
-                        progress_update["version_progress"] = ver_progress
+                    rule_id = str(rule.get("id"))
+                    entry = dict(ver_progress.get(rule_id) or {})
+                    view = build_subscribe_version_view(latest, rule)
+                    old_ver_total = (
+                        entry.get("total_episode")
+                        if entry.get("total_episode")
+                        else (view.total_episode or 0)
+                    )
+                    if ver_group == latest_parent_group and len(latest.version_rules or []) == 1:
+                        if not entry.get("total_episode") and old_total_episode:
+                            old_ver_total = old_total_episode
+                    view.total_episode = old_ver_total
+                    if ver_total and ver_total < old_ver_total:
+                        ver_total = self.__resolve_total_episode_decrease(
+                            subscribe=view,
+                            candidate_total=ver_total,
+                            meta=meta,
+                            mediainfo=ver_mediainfo,
+                            mediakey=_subscribe_media_key(latest),
+                        )
+                    if (
+                        ver_total
+                        and (
+                            ver_total != old_ver_total
+                            or entry.get("total_episode") != ver_total
+                            or _normalize_optional_text(entry.get("episode_group")) != ver_group
+                        )
+                    ):
+                        ver_fields = self.__prepare_total_episode_change_fields(
+                            subscribe=view,
+                            total_episode=ver_total,
+                            old_total_episode=old_ver_total,
+                        )
+                        for vkey, vval in ver_fields.items():
+                            setattr(view, vkey, vval)
+                        view.episode_group = ver_group
+                        entry["total_episode"] = ver_total
+                        entry["episode_group"] = ver_group
+                        entry["lack_episode"] = self.compute_lack_episode(view, no_exists=None)
+                        view.lack_episode = entry["lack_episode"]
+                        if _subscribe_state.is_best_version_enabled(view):
+                            entry["episode_priority"] = copy.deepcopy(view.episode_priority or {})
+                            entry["current_priority"] = view.current_priority
+                        entry["completed"] = self.is_subscribe_complete(view)
+                        ver_progress[rule_id] = entry
+                        ver_progress_changed = True
+                if ver_progress_changed:
+                    progress_update["version_progress"] = ver_progress
 
-                update_data = _subscribe_state.build_check_metadata_update(
-                    mediainfo=mediainfo,
-                    total_episode=total_episode,
-                    progress_update=progress_update,
-                )
-                for key, value in progress_update.items():
-                    setattr(latest, key, value)
-                    if latest is not subscribe:
-                        setattr(subscribe, key, value)
-                subscribeoper.update(latest.id, update_data)
-            logger.info(f"{subscribe.name} 订阅元数据更新完成")
-            if progress_callback:
-                progress_callback(
-                    value=index / total_num * 100 if total_num else 100,
-                    text=f"订阅元数据（{index}/{total_num}）更新完成",
-                    data={"total": total_num, "finished": index},
-                )
+            update_data = _subscribe_state.build_check_metadata_update(
+                mediainfo=mediainfo,
+                total_episode=total_episode,
+                progress_update=progress_update,
+            )
+            for key, value in progress_update.items():
+                setattr(latest, key, value)
+                if latest is not subscribe:
+                    setattr(subscribe, key, value)
+            subscribeoper.update(latest.id, update_data)
+        logger.info(f"{subscribe.name} 订阅元数据更新完成")
         if progress_callback:
-            progress_callback(value=100, text="订阅元数据更新完成")
+            progress_callback(
+                value=index / total_num * 100 if total_num else 100,
+                text=f"订阅元数据（{index}/{total_num}）更新完成",
+                data={"total": total_num, "finished": index},
+            )
 
     def get_subscribe_by_source(self, source: str) -> Optional[Subscribe]:
         """从来源关键字反查活动订阅（支持按主键精确校验与剧集组隔离）。"""
@@ -3661,84 +3693,6 @@ class SubscribeChain(ChainBase):
                     "added": success_count,
                 },
             )
-
-    async def cache_calendar(
-        self,
-        progress_callback: Optional[Callable[..., None]] = None,
-    ) -> None:
-        """
-        预缓存订阅日历，实际上就是查询一遍所有订阅的媒体信息。
-
-        :param progress_callback: 定时服务进度更新回调
-        """
-        logger.info("开始预缓存订阅日历 ...")
-        subscribes = await SubscribeOper().async_list()
-        total_num = len(subscribes)
-        if progress_callback:
-            progress_callback(
-                value=0,
-                text=f"开始预缓存订阅日历，共 {total_num} 个订阅 ...",
-                data={"total": total_num, "finished": 0},
-            )
-        for index, subscribe in enumerate(subscribes, start=1):
-            if global_vars.is_system_stopped:
-                break
-            if getattr(subscribe, "state", None) == "S":
-                logger.debug(f"订阅 {subscribe.name} 已暂停，跳过日历预缓存")
-                if progress_callback:
-                    progress_callback(
-                        value=index / total_num * 100 if total_num else 100,
-                        text=f"订阅日历（{index}/{total_num}）预缓存完成",
-                        data={"total": total_num, "finished": index},
-                    )
-                continue
-            if progress_callback:
-                progress_callback(
-                    value=(index - 1) / total_num * 100 if total_num else 100,
-                    text=f"正在预缓存订阅日历（{index}/{total_num}）{subscribe.name} ...",
-                    data={
-                        "total": total_num,
-                        "finished": index - 1,
-                        "current": subscribe.id,
-                    },
-                )
-            try:
-                mtype = MediaType(subscribe.type)
-            except ValueError:
-                logger.error(f"订阅 {subscribe.name} 类型错误：{subscribe.type}")
-                continue
-            mediainfo: MediaInfo = await self.async_recognize_media(
-                mtype=mtype,
-                **_subscribe_recognize_kwargs(subscribe),
-                episode_group=subscribe.episode_group,
-                cache=False,
-            )
-            if not mediainfo:
-                logger.warn(
-                    f"未识别到媒体信息，标题：{subscribe.name}，"
-                    f"媒体源：{subscribe.media_source}，媒体ID：{subscribe.media_id}"
-                )
-                continue
-            if mtype == MediaType.TV and mediainfo.source == "themoviedb" and mediainfo.tmdb_id:
-                episodes = await TmdbChain().async_tmdb_episodes(
-                    tmdbid=mediainfo.tmdb_id,
-                    season=subscribe.season,
-                    episode_group=subscribe.episode_group,
-                )
-                if not episodes:
-                    logger.warn(
-                        f"未识别到季集信息，标题：{subscribe.name}，tmdbid：{mediainfo.tmdb_id}，季：{subscribe.season}"
-                    )
-                    continue
-            if progress_callback:
-                progress_callback(
-                    value=index / total_num * 100 if total_num else 100,
-                    text=f"订阅日历（{index}/{total_num}）预缓存完成",
-                    data={"total": total_num, "finished": index},
-                )
-        logger.info("订阅日历预缓存完成")
-        if progress_callback:
-            progress_callback(value=100, text="订阅日历预缓存完成")
 
     # ------------------------------------------------------------------
     # 下载事实落库、进度刷新与完成归档
