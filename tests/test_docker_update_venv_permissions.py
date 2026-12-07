@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
+import sys
 import textwrap
 import zipfile
 from pathlib import Path
@@ -184,7 +185,7 @@ def test_update_sh_normalizes_venv_permissions_after_pip_install_and_skips_on_fa
     (app_dir / "requirements.in").write_text("fastapi==0.136.3\n", encoding="utf-8")
     (public_dir / "index.html").write_text("old\n", encoding="utf-8")
 
-    real_python = REPO_ROOT / "venv" / "bin" / "python"
+    real_python = Path(sys.executable)
     (venv_bin / "python").symlink_to(real_python)
     (venv_bin / "python3").symlink_to(real_python)
 
