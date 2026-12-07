@@ -75,11 +75,160 @@ def test_rss_retains_joint_group_before_subtitle(parse_rss, query):
 
 
 def test_rss_locates_subtitle_before_size_and_uploader(parse_rss):
-    """RSS 尾部大小和发布者不能被误当成描述。"""
+    """RSS 尾部大小和发布者应与副标题一并剥离，避免残留尾缀污染标题与识别。"""
     item = parse_rss("Movie 2160p[导演剪辑版 [双语字幕]][3.32 GB][Uploader]",
                      query="ismalldescr=1&isize=1&iuplder=1")
-    assert item["title"] == "Movie 2160p[3.32 GB][Uploader]"
+    assert item["title"] == "Movie 2160p"
     assert item["description"] == "导演剪辑版 [双语字幕]"
+
+
+@pytest.mark.parametrize("query,raw_title", [
+    (
+        "icat=1&ismalldescr=1&isize=1&itags=1",
+        "[剧集]Swallowed Star S07E253 2026 2160p WEB-DL H265 DDP2.0-ADWeb"
+        "[[国创连载] 吞噬星空 第七季 第253集][1.88 GB][国语 | 中字 | 动画 | 官方]",
+    ),
+    (
+        "icat=1&ismalldescr=1&isize=1&iuplder=1&itags=1",
+        "[剧集]Swallowed Star S07E253 2026 2160p WEB-DL H265 DDP2.0-ADWeb"
+        "[[国创连载] 吞噬星空 第七季 第253集][1.88 GB][DVp7][国语 | 中字 | 动画 | 官方]",
+    ),
+    (
+        "itemcategory=1&itemsmalldescr=1&itemsize=1&iuploader=1&itemtags=1",
+        "[剧集]Swallowed Star S07E253 2026 2160p WEB-DL H265 DDP2.0-ADWeb"
+        "[[国创连载] 吞噬星空 第七季 第253集][1.88 GB][DVp7][国语 | 中字 | 动画 | 官方]",
+    ),
+    (
+        "icat=1&ismalldescr=1&itags=1",
+        "[剧集]Swallowed Star S07E253 2026 2160p WEB-DL H265 DDP2.0-ADWeb"
+        "[[国创连载] 吞噬星空 第七季 第253集][国语 | 中字 | 动画 | 官方]",
+    ),
+    (
+        "icat=1&ismalldescr=1&isize=1",
+        "[剧集]Swallowed Star S07E253 2026 2160p WEB-DL H265 DDP2.0-ADWeb"
+        "[[国创连载] 吞噬星空 第七季 第253集][1.88 GB][国语 | 中字 | 动画 | 官方]",
+    ),
+])
+def test_rss_separates_category_subtitle_size_uploader_and_tags(parse_rss, query, raw_title):
+    """观众站等 NexusPHP 组合参数应干净分离主标题、嵌套副标题与站点标签。"""
+    item = parse_rss(raw_title, "", query=query, feed_url="https://audiences.me/torrentrss.php")
+    assert item["title"] == "Swallowed Star S07E253 2026 2160p WEB-DL H265 DDP2.0-ADWeb"
+    assert item["description"] == "[国创连载] 吞噬星空 第七季 第253集"
+    assert item["labels"] == ["国语", "中字", "动画", "官方"]
+
+
+def test_rss_tags_only_and_multiword_english_tag(parse_rss):
+    """仅开启 itags 时应剥离标签并保留 Dolby Vision 等含空格英文标签。"""
+    item = parse_rss(
+        "Dune.Part.Two.2024.2160p.WEB-DL-ADWeb[Dolby Vision | HDR10+ | 国语 | 官方]",
+        "原始描述",
+        query="itags=1",
+    )
+    assert item["title"] == "Dune.Part.Two.2024.2160p.WEB-DL-ADWeb"
+    assert item["description"] == "原始描述"
+    assert item["labels"] == ["Dolby Vision", "HDR10+", "国语", "官方"]
+
+
+@pytest.mark.parametrize("query,raw_title,expected_title,expected_desc,expected_labels", [
+    (
+        "icat=1&ismalldescr=1&isize=1&iuplder=1&itags=1",
+        "[电影]Fire Festival 1985 1080p Blu-ray AVC DTS-HD MA 2.0-ApheX"
+        "[火祭 / 火まつり / Himatsuri][43.42 GB][xzm39][]",
+        "Fire Festival 1985 1080p Blu-ray AVC DTS-HD MA 2.0-ApheX",
+        "火祭 / 火まつり / Himatsuri",
+        None,
+    ),
+    (
+        "itags=1",
+        "Fire Festival 1985 1080p Blu-ray AVC DTS-HD MA 2.0-ApheX[]",
+        "Fire Festival 1985 1080p Blu-ray AVC DTS-HD MA 2.0-ApheX",
+        "",
+        None,
+    ),
+    (
+        "icat=1&ismalldescr=1&isize=1&itags=1",
+        "[电影]Fire Festival 1985 1080p[火祭 / 火まつり / Himatsuri][43.42 GB]",
+        "Fire Festival 1985 1080p",
+        "火祭 / 火まつり / Himatsuri",
+        None,
+    ),
+    (
+        "ismalldescr=1&itags=1",
+        "Movie 2024 2160p[星际穿越，诺兰神作]",
+        "Movie 2024 2160p",
+        "星际穿越，诺兰神作",
+        None,
+    ),
+    (
+        "ismalldescr=1&itags=1",
+        "Movie 2024 2160p[官方]",
+        "Movie 2024 2160p",
+        "",
+        ["官方"],
+    ),
+    (
+        "ismalldescr=1&isize=1&itags=1",
+        "Movie 2024 2160p[中文副标题][国语 | 中字][3.20 GB]",
+        "Movie 2024 2160p",
+        "中文副标题",
+        ["国语", "中字"],
+    ),
+])
+def test_rss_handles_empty_tags_missing_fields_and_swapped_order(
+    parse_rss, query, raw_title, expected_title, expected_desc, expected_labels,
+):
+    """空标签 []、省略标签占位、仅单标签及 [标签][大小] 反转顺序均不得错位。"""
+    item = parse_rss(raw_title, "", query=query)
+    assert item["title"] == expected_title
+    assert item["description"] == expected_desc
+    if expected_labels is None:
+        assert "labels" not in item
+    else:
+        assert item["labels"] == expected_labels
+
+
+@pytest.mark.parametrize("raw_title", [
+    "[三明治摆烂组&LoliHouse] Example - 01 [1080p]",
+    "[幻樱字幕组] Example - 01 [1080p]",
+])
+def test_rss_icat_protects_fansub_group_prefix(parse_rss, raw_title):
+    """即使带 icat=1，行首字幕组/联合制作组也不得被当作分类前缀误剥。"""
+    item = parse_rss(raw_title, "", query="icat=1")
+    assert item["title"] == raw_title
+
+
+def test_rss_backfills_size_from_size_bracket_when_enclosure_missing_length(monkeypatch):
+    """当 enclosure 缺少 length 时，isize=1 剥离的体积括号应自动回填字节大小。"""
+    xml = (
+        "<rss><channel><item>"
+        "<title>Movie 2024 2160p[中文副标题][1.88 GB][官方]</title>"
+        "<link>https://example.com/details.php?id=9</link>"
+        '<enclosure url="https://example.com/download.php?id=9" />'
+        "</item></channel></rss>"
+    )
+    response = SimpleNamespace(status_code=200, content=xml.encode("utf-8"), text=xml)
+    monkeypatch.setattr(rss_module.RequestUtils, "get_res", lambda *_a, **_kw: response)
+    monkeypatch.setattr(rss_module.rust_accel, "parse_rss_items", lambda *_a, **_kw: None)
+    item = RssHelper().parse("https://example.com/torrentrss.php?ismalldescr=1&isize=1&itags=1")[0]
+    assert item["title"] == "Movie 2024 2160p"
+    assert item["description"] == "中文副标题"
+    assert item["labels"] == ["官方"]
+    assert item["size"] == 2018634629
+
+
+def test_audiences_rss_link_extraction_supports_new_input_dom_and_itemtags():
+    """观众站 RSS 配置应启用 itemtags 并兼容新版 input[data-rss-copy-url] 与旧版 faqlink。"""
+    conf = RssHelper.rss_link_conf["audiences.me"]
+    assert conf["params"]["itemtags"] == 1
+    html_new = (
+        '<input type="text" readonly value="https://audiences.me/torrentrss.php?rows=50&amp;ismalldescr=1&amp;itags=1&amp;rsskey=abc" data-rss-copy-url="1">'
+        '<input type="text" readonly value="https://audiences.me/torrentrss.php?rows=50&amp;ismalldescr=1&amp;itags=1&amp;linktype=dl&amp;rsskey=abc" data-rss-copy-url="1">'
+    )
+    extracted = RssHelper._extract_rss_link(html_new, "https://audiences.me/getrss.php", conf["xpath"])
+    assert extracted == "https://audiences.me/torrentrss.php?rows=50&ismalldescr=1&itags=1&linktype=dl&rsskey=abc"
+    html_legacy = '<a class="faqlink" href="torrentrss.php?rows=50&amp;ismalldescr=1&amp;rsskey=abc">RSS</a>'
+    extracted_legacy = RssHelper._extract_rss_link(html_legacy, "https://audiences.me/getrss.php", conf["xpath"])
+    assert extracted_legacy == "https://audiences.me/torrentrss.php?rows=50&ismalldescr=1&rsskey=abc"
 
 
 @pytest.mark.parametrize("title", [

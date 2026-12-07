@@ -98,3 +98,62 @@ def test_execute_propagates_proxy_to_torrent_info(monkeypatch, rss_items, use_pr
     expected_proxy = {"https": "http://proxy.local:7890"} if use_proxy else None
     assert captured["proxy"] == expected_proxy
     assert context.torrents[0].torrent_info.site_proxy is use_proxy
+
+
+def test_rss_labels_propagate_to_torrent_filter_and_notification(monkeypatch):
+    """RSS 分离出的站点标签应完整透传至 TorrentInfo、规则过滤与通知模板渲染。"""
+    from app.helper.torrent import TorrentHelper
+    from app.modules.telegram.rich import build_rich_message
+
+    parsed_item = {
+        "title": "Swallowed Star S07E253 2026 2160p WEB-DL H265 DDP2.0-ADWeb",
+        "description": "[国创连载] 吞噬星空 第七季 第253集",
+        "labels": ["国语", "中字", "动画", "官方"],
+        "enclosure": "https://audiences.me/download.php?id=1",
+        "link": "https://audiences.me/details.php?id=1",
+        "size": 2018634629,
+        "pubdate": datetime(2026, 12, 7, 19, 32, 18),
+    }
+    rss = Mock()
+    rss.parse.side_effect = lambda *_args, **_kwargs: [dict(parsed_item)]
+    site = {"id": 1, "name": "观众", "rss": "https://audiences.me/torrentrss.php?icat=1&ismalldescr=1&isize=1&itags=1"}
+    monkeypatch.setattr(torrents_module, "RssHelper", lambda: rss)
+    monkeypatch.setattr(torrents_module, "SitesHelper", lambda: SimpleNamespace(get_indexer=lambda _: site))
+
+    # 1. 站点 RSS 链路
+    site_torrents = object.__new__(TorrentsChain).rss("audiences.me")
+    assert len(site_torrents) == 1
+    site_torrent = site_torrents[0]
+    assert site_torrent.title == parsed_item["title"]
+    assert site_torrent.description == parsed_item["description"]
+    assert site_torrent.labels == ["国语", "中字", "动画", "官方"]
+
+    # 2. 工作流 RSS 链路
+    monkeypatch.setattr(rss_module, "RssHelper", lambda: rss)
+    monkeypatch.setattr(rss_module.global_vars, "is_workflow_stopped", lambda _: False)
+    wf_ctx = FetchRssAction("fetch-rss").execute(
+        workflow_id=1,
+        params={"url": site["rss"], "match_media": False},
+        context=ActionContext(),
+    )
+    assert wf_ctx.torrents[0].torrent_info.labels == ["国语", "中字", "动画", "官方"]
+
+    # 3. 过滤规则与通知模板均可独立读取 labels / description / torrent_title
+    assert TorrentHelper().filter_torrent(site_torrent, {"include": "官方"}) is True
+    assert TorrentHelper().filter_torrent(site_torrent, {"exclude": "国语"}) is False
+    tpl_ctx = TemplateContextBuilder().build(torrentinfo=site_torrent)
+    rendered = TemplateHelper.render_with_context(
+        "站点：{{ site_name }}\n标签：{{ labels }}\n名称：{{ torrent_title }}\n描述：{{ description }}",
+        tpl_ctx,
+    )
+    assert "标签：国语 中字 动画 官方" in rendered
+    assert "名称：Swallowed Star S07E253 2026 2160p WEB-DL H265 DDP2.0-ADWeb" in rendered
+    assert "描述：[国创连载] 吞噬星空 第七季 第253集" in rendered
+    rich_msg, _files = build_rich_message(
+        title="吞噬星空 (2020) S01E253 开始下载",
+        text=rendered,
+        torrent_link=site_torrent.page_url,
+    )
+    rich_html = rich_msg["html"]
+    assert "<code>国语</code> <code>中字</code> <code>动画</code> <code>官方</code>" in rich_html
+    assert "[国创连载] 吞噬星空 第七季 第253集" in rich_html

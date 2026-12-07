@@ -780,6 +780,7 @@ class TorrentsChain(ChainBase):
                     site_public=bool(site.get("public")),
                     title=item.get("title"),
                     description=item.get("description"),
+                    labels=list(item.get("labels") or []),
                     enclosure=item.get("enclosure"),
                     page_url=item.get("link"),
                     size=item.get("size"),

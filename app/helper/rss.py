@@ -381,6 +381,22 @@ class RssHelper:
         r"(?<![A-Za-z0-9])(?:(?:19|20)\d{2}|S\d{1,2}(?:E\d{1,3})?)(?![A-Za-z0-9])",
         re.IGNORECASE,
     )
+    _RSS_SIZE_BRACKET_RE = re.compile(
+        r"^\d+(?:\.\d+)?\s*(?:[KMGTPE]i?B|Bytes?|B)$",
+        re.IGNORECASE,
+    )
+    _RSS_TAG_SPLIT_RE = re.compile(r"\s*[|,，、;；]\s*")
+    _RSS_SUBTITLE_EPISODE_RE = re.compile(
+        r"(?:第\s*\d+\s*[集期话話季部卷篇]|(?<![A-Za-z0-9])S\d{1,2}E\d{1,3}(?![A-Za-z0-9]))",
+        re.IGNORECASE,
+    )
+    _RSS_KNOWN_PT_TAGS_LOWER = frozenset({
+        "官方", "官种", "官字组", "原创", "国语", "粤语", "中字", "英字", "双语",
+        "中英", "简繁", "特效", "diy", "动画", "动漫", "完结", "禁转", "限转",
+        "首发", "应求", "零魔", "合集", "分集", "高码", "驻站", "国漫", "无损",
+        "杜比视界", "dolby vision", "dv", "hdr", "hdr10", "hdr10+", "hlg", "sdr",
+        "mv", "卡拉ok", "live现场", "演唱会", "音乐专辑", "hr", "vip", "免费", "free",
+    })
     # 各站点RSS链接获取配置
     rss_link_conf = {
         "default": {
@@ -486,11 +502,12 @@ class RssHelper:
             }
         },
         "audiences.me": {
-            "xpath": "//a[@class='faqlink']/@href",
+            "xpath": "//input[@data-rss-copy-url]/@value | //a[@class='faqlink']/@href",
             "url": "getrss.php",
             "params": {
                 "inclbookmarked": 0,
                 "itemsmalldescr": 1,
+                "itemtags": 1,
                 "showrows": 50,
                 "search_mode": 1,
                 "torrent_type": 1,
@@ -625,6 +642,22 @@ class RssHelper:
         return rust_items[:self.MAX_RSS_ITEMS]
 
     @staticmethod
+    def _split_leading_bracket(title: str) -> Optional[tuple[str, str]]:
+        """读取行首完整方括号，返回括号内文本与剩余标题。"""
+        stripped = title.lstrip()
+        if not stripped.startswith("["):
+            return None
+        depth = 0
+        for index, ch in enumerate(stripped):
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    return stripped[1:index].strip(), stripped[index + 1:].lstrip()
+        return None
+
+    @staticmethod
     def _split_trailing_bracket(title: str) -> Optional[tuple[str, str, str]]:
         """读取末尾完整方括号，保留副标题内部的嵌套括号。"""
         title = title.rstrip()
@@ -639,6 +672,179 @@ class RssHelper:
                 if depth == 0:
                     return title[:index], title[index + 1:-1].strip(), title[index:]
         return None
+
+    @staticmethod
+    def _parse_query_params(url: str) -> dict[str, list[str]]:
+        """将 URL 查询参数键统一规整为小写，避免大小写变体漏匹配。"""
+        raw_params = parse_qs(urlsplit(url or "").query)
+        normalized: dict[str, list[str]] = {}
+        for key, values in raw_params.items():
+            normalized.setdefault(key.lower(), []).extend(values)
+        return normalized
+
+    @staticmethod
+    def _has_query_flag(params: dict[str, list[str]], *keys: str) -> bool:
+        """判断指定 RSS 开关参数是否启用（非空且非 0/false/no/off）。"""
+        for key in keys:
+            for val in params.get(key.lower(), ()):
+                cleaned = val.strip().lower()
+                if cleaned and cleaned not in {"0", "false", "no", "off"}:
+                    return True
+        return False
+
+    @staticmethod
+    def _is_protected_title_bracket(text: str) -> bool:
+        """判断括号内容是否为制作组、编码或分辨率等标题组成部分，防止被误当作副标题剥离。"""
+        return bool(
+            re.fullmatch(r"[A-Za-z0-9_&@.+-]+", text)
+            or re.fullmatch(r"[\w.+-]+(?:\s*[&@]\s*[\w.+-]+)+", text)
+            or re.fullmatch(
+                r"(?:(?:\d{3,4}[pi]|\d{1,2}bit|HEVC|AVC|[xh]26[45]|AAC|FLAC|CHS|CHT)\s*)+",
+                text, re.IGNORECASE,
+            )
+            or text.endswith(("字幕组", "压制组", "制作组"))
+        )
+
+    @staticmethod
+    def _is_category_prefix_bracket(text: str) -> bool:
+        """判断 icat 模式下行首方括号是否为合法分类名，避开字幕组与联合制作组前缀。"""
+        if not text or len(text) > 40:
+            return False
+        if "[" in text or "]" in text or "&" in text or "@" in text:
+            return False
+        if text.endswith(("字幕组", "压制组", "制作组")):
+            return False
+        return True
+
+    @classmethod
+    def _parse_rss_tags(cls, raw: str) -> list[str]:
+        """拆分 RSS 尾部站点标签并去重保序，保留多词英文标签并兼容竖线、逗号及全已知空格分隔。"""
+        cleaned = (raw or "").strip()
+        if not cleaned:
+            return []
+        if cls._RSS_TAG_SPLIT_RE.search(cleaned):
+            parts = [part.strip() for part in cls._RSS_TAG_SPLIT_RE.split(cleaned) if part.strip()]
+        elif cleaned.casefold() in cls._RSS_KNOWN_PT_TAGS_LOWER:
+            parts = [cleaned]
+        else:
+            ws_parts = [part.strip() for part in cleaned.split() if part.strip()]
+            if len(ws_parts) >= 2 and all(part.casefold() in cls._RSS_KNOWN_PT_TAGS_LOWER for part in ws_parts):
+                parts = ws_parts
+            else:
+                parts = [cleaned]
+        return list(dict.fromkeys(parts))
+
+    @classmethod
+    def _looks_like_rss_tags_bracket(
+        cls,
+        content: str,
+        rest: str,
+        *,
+        explicit: bool,
+        has_subtitle: bool,
+    ) -> bool:
+        """判断末尾方括号是否为 NexusPHP 站点标签，避免与体积、嵌套副标题或制作组错位。"""
+        if not rest.strip():
+            return False
+        if not content:
+            # 仅显式开启 itags 时消费空标签占位 []（如 Audiences 无标签种子）
+            return explicit
+        if cls._RSS_SIZE_BRACKET_RE.fullmatch(content):
+            return False
+        if "[" in content or "]" in content:
+            return False
+        if cls._RSS_SUBTITLE_EPISODE_RE.search(content):
+            return False
+
+        has_prev_bracket = rest.rstrip().endswith("]")
+        parts = cls._parse_rss_tags(content)
+        if not parts:
+            return False
+        if any(len(part) > 24 for part in parts) or len(content) > 160:
+            return False
+
+        if not explicit:
+            # 无显式 itags 参数时的保守兜底：仅当位于其他括号之后、使用 | 分隔且命中已知 PT 标签
+            return (
+                has_prev_bracket
+                and "|" in content
+                and len(parts) >= 2
+                and any(part.casefold() in cls._RSS_KNOWN_PT_TAGS_LOWER for part in parts)
+            )
+
+        if "|" in content and len(parts) >= 2:
+            return True
+        if len(parts) >= 2:
+            if has_prev_bracket or not has_subtitle:
+                return True
+            return all(part.casefold() in cls._RSS_KNOWN_PT_TAGS_LOWER for part in parts)
+
+        # 单段标签：排除制作组、联合组、多别名副标题与句子标点
+        if (
+            "&" in content
+            or "@" in content
+            or " / " in content
+            or content.endswith(("字幕组", "压制组", "制作组"))
+            or re.search(r"[。！？!?]", content)
+        ):
+            return False
+        if len(content) > 20:
+            return False
+        if has_prev_bracket or not has_subtitle:
+            return True
+        return (
+            content.casefold() in cls._RSS_KNOWN_PT_TAGS_LOWER
+            or bool(re.fullmatch(r"[A-Z0-9+]{2,8}", content))
+        )
+
+    @classmethod
+    def _looks_like_rss_uploader_bracket(
+        cls,
+        content: str,
+        rest: str,
+        *,
+        has_size: bool,
+        has_subtitle: bool,
+    ) -> bool:
+        """判断末尾方括号是否为 NexusPHP 发布者字段，避免误吞体积或副标题。"""
+        if not rest.strip():
+            return False
+        if not content:
+            return True
+        if has_size and cls._RSS_SIZE_BRACKET_RE.fullmatch(content):
+            return False
+        if "[" in content or "]" in content:
+            return False
+        if cls._RSS_SUBTITLE_EPISODE_RE.search(content):
+            return False
+        if has_subtitle and not rest.rstrip().endswith("]"):
+            if len(content) > 32 or " / " in content:
+                return False
+            if cls._CJK_CHAR_RE.search(content) and len(content.split()) >= 2:
+                return False
+        return True
+
+    @classmethod
+    def _try_strip_rss_tags(
+        cls,
+        title: str,
+        *,
+        explicit: bool,
+        has_subtitle: bool,
+    ) -> tuple[str, list[str], bool]:
+        """尝试从标题末尾剥离站点标签方括号并返回清理后标题、解析标签列表与是否命中。"""
+        group = cls._split_trailing_bracket(title)
+        if not group:
+            return title, [], False
+        rest, content, _ = group
+        if not cls._looks_like_rss_tags_bracket(
+            content,
+            rest,
+            explicit=explicit,
+            has_subtitle=has_subtitle,
+        ):
+            return title, [], False
+        return rest.rstrip(), cls._parse_rss_tags(content), True
 
     @staticmethod
     def _normalize_imdb_attr(raw_value: Optional[str]) -> Optional[str]:
@@ -924,13 +1130,18 @@ class RssHelper:
         return None
 
     def _normalize_items(self, items: list[dict], url: str) -> list[dict]:
-        """拆分 RSS 副标题、还原站点标题占位符并清理 HTML，Python 与 Rust 解析路径共用。"""
-        params = parse_qs(urlsplit(url).query)
-        include_description = any(
-            params.get(key) == ["1"] for key in ("ismalldescr", "itemsmalldescr")
+        """拆分 RSS 分类、副标题、体积、发布者与标签，还原占位符并清理 HTML，Python 与 Rust 解析路径共用。"""
+        params = self._parse_query_params(url)
+        has_ifree = self._has_query_flag(params, "ifree", "itemfree")
+        has_category = self._has_query_flag(params, "icat", "itemcategory")
+        include_description = self._has_query_flag(params, "ismalldescr", "itemsmalldescr")
+        has_size = self._has_query_flag(params, "isize", "itemsize")
+        has_uploader = self._has_query_flag(params, "iuplder", "iuploader", "itemuploader")
+        has_tags = self._has_query_flag(params, "itags", "itag", "itemtags", "itemtag")
+        has_nexus_flags = (
+            has_ifree or has_category or include_description
+            or has_size or has_uploader or has_tags
         )
-        has_ifree = params.get("ifree") == ["1"]
-        suffix_fields = ("iuplder", "isize") if include_description else ()
         for item in items:
             item["size"] = _parse_rss_non_negative_int(item.get("size"))
             title = self._normalize_title_placeholders(_sanitize_rss_title(item.get("title") or ""))
@@ -943,39 +1154,83 @@ class RssHelper:
                 if has_ifree:
                     title = self._IFREE_CATEGORY_PREFIX_RE.sub("", title)
                 item["title"] = title
+            if has_category:
+                leading = self._split_leading_bracket(title)
+                if leading:
+                    cat_text, rest = leading
+                    if rest and self._is_category_prefix_bracket(cat_text):
+                        title = rest
             description = item.get("description") or ""
-            suffix = ""
-            for key in suffix_fields:
-                if params.get(key) != ["1"]:
-                    continue
+            extracted_labels: list[str] = []
+            tags_stripped = False
+            meta_suffix_stripped = False
+
+            # NexusPHP 尾部按 [副标题][大小][发布者][标签] 拼接，从右向左按类型校验剥离，避免缺项错位。
+            if has_tags or has_nexus_flags:
+                title, parsed_tags, tags_stripped = self._try_strip_rss_tags(
+                    title,
+                    explicit=has_tags,
+                    has_subtitle=include_description,
+                )
+                if parsed_tags:
+                    extracted_labels.extend(parsed_tags)
+
+            if has_uploader:
                 group = self._split_trailing_bracket(title)
-                if not group:
-                    break
-                title, _, bracket = group
-                suffix = bracket + suffix
-            else:
+                if group:
+                    rest, uploader_text, _ = group
+                    if self._looks_like_rss_uploader_bracket(
+                        uploader_text,
+                        rest,
+                        has_size=has_size,
+                        has_subtitle=include_description,
+                    ):
+                        title = rest.rstrip()
+                        meta_suffix_stripped = True
+
+            if has_size:
                 group = self._split_trailing_bracket(title)
-                if not group:
-                    continue
+                if group:
+                    rest, size_text, _ = group
+                    if rest.strip() and self._RSS_SIZE_BRACKET_RE.fullmatch(size_text):
+                        title = rest.rstrip()
+                        meta_suffix_stripped = True
+                        if not item.get("size"):
+                            parsed_size = _parse_rss_non_negative_int(StringUtils.num_filesize(size_text))
+                            if parsed_size > 0:
+                                item["size"] = parsed_size
+
+            # 兼容少数魔改站点将 [标签] 放在 [大小]/[发布者] 之前的情况
+            if not tags_stripped and meta_suffix_stripped and (has_tags or has_nexus_flags):
+                title, parsed_tags, tags_stripped = self._try_strip_rss_tags(
+                    title,
+                    explicit=has_tags,
+                    has_subtitle=include_description,
+                )
+                if parsed_tags:
+                    extracted_labels.extend(parsed_tags)
+
+            group = self._split_trailing_bracket(title)
+            if group:
                 name, subtitle, _ = group
-                if not name.strip() or not subtitle:
-                    continue
-                if not include_description and subtitle != description.strip():
-                    continue
-                # 没有副标题的条目末尾可能仍是制作组或编码标签，重复描述也不能删除这些标签。
                 if (
-                    re.fullmatch(r"[A-Za-z0-9_&@.+-]+", subtitle)
-                    or re.fullmatch(r"[\w.+-]+(?:\s*[&@]\s*[\w.+-]+)+", subtitle)
-                    or re.fullmatch(
-                        r"(?:(?:\d{3,4}[pi]|\d{1,2}bit|HEVC|AVC|[xh]26[45]|AAC|FLAC|CHS|CHT)\s*)+",
-                        subtitle, re.IGNORECASE,
-                    )
-                    or subtitle.endswith(("字幕组", "压制组", "制作组"))
+                    name.strip()
+                    and subtitle
+                    and (include_description or subtitle == description.strip())
+                    and not self._is_protected_title_bracket(subtitle)
                 ):
-                    continue
-                item["title"] = name.rstrip() + suffix
-                if include_description:
-                    item["description"] = subtitle
+                    title = name.rstrip()
+                    if include_description:
+                        item["description"] = subtitle
+
+            item["title"] = title
+            if extracted_labels:
+                existing_labels = [
+                    str(label).strip()
+                    for label in (item.get("labels") or [])
+                    if label is not None and str(label).strip()
+                ]
+                item["labels"] = list(dict.fromkeys([*existing_labels, *extracted_labels]))
         for item in items:
             if item.get("description"):
                 item["description"] = StringUtils.strip_html(item["description"])
