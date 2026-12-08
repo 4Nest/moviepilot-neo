@@ -599,7 +599,10 @@ class TransHandler:
                             need_notify=need_notify,
                         )
                         return result
-                    if explicit_target_path is not None:
+                    if explicit_target_path is not None and mediainfo.type in (
+                        MediaType.MOVIE,
+                        MediaType.TV,
+                    ):
                         try:
                             rel_dir_parts = new_path.relative_to(target_path).parts
                         except ValueError:
@@ -859,7 +862,10 @@ class TransHandler:
                             need_notify=need_notify,
                         )
                         return result
-                    if explicit_target_path is not None:
+                    if explicit_target_path is not None and mediainfo.type in (
+                        MediaType.MOVIE,
+                        MediaType.TV,
+                    ):
                         try:
                             rel_dir_parts = new_file.relative_to(target_path).parent.parts
                         except ValueError:

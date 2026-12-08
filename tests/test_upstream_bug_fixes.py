@@ -7,13 +7,14 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from app.chain.download import DownloadChain
 from app.chain.subscribe import SubscribeChain
 from app.core.context import MediaInfo
 from app.core.metainfo import MetaInfo
 from app.modules.filemanager import FileManagerModule
 from app.modules.filemanager.transhandler import TransHandler
 from app.modules.trimemedia.trimemedia import TrimeMedia
-from app.schemas import FileItem
+from app.schemas import DownloaderTorrent, FileItem, TransferDirectoryConf
 from app.schemas.types import MediaType
 
 
@@ -195,6 +196,181 @@ def test_detect_nested_target_overlap_catches_raw_explicit_path_with_category_su
         explicit_target_path=Path("/media/国漫/吞噬星空 (2020)/Season 1"),
     )
     assert overlap == (Path("/media/国漫/吞噬星空 (2020)/Season 1"), "吞噬星空 (2020)/Season 1")
+
+
+def test_manual_transfer_rejects_nested_bluray_directory_target(monkeypatch, tmp_path: Path):
+    """蓝光原盘目录手动整理时，显式 target_path 已含剧名或季目录同样必须拦截。"""
+    src_dir = tmp_path / "Swallowed.Star.S01.2020.BDMV"
+    src_dir.mkdir()
+
+    monkeypatch.setattr(
+        "app.modules.filemanager.transhandler.settings.TV_RENAME_FORMAT",
+        "{{title}} ({{year}})/Season {{season}}/{{title}} - {{season_episode}}{{fileExt}}",
+    )
+
+    fileitem = FileItem(
+        storage="local",
+        type="dir",
+        path=src_dir.as_posix(),
+        name=src_dir.name,
+        basename=src_dir.name,
+    )
+    meta = MetaInfo("Swallowed.Star.S01.2020.BDMV")
+    mediainfo = MediaInfo(title="吞噬星空", year="2020", type=MediaType.TV, tmdb_id=114695)
+
+    module = FileManagerModule()
+    result = module.transfer(
+        fileitem=fileitem,
+        meta=meta,
+        mediainfo=mediainfo,
+        target_storage="local",
+        target_path=Path("/media/国漫/吞噬星空 (2020)/Season 1"),
+        transfer_type="move",
+        source_oper=MagicMock(),
+        target_oper=MagicMock(),
+        preview=True,
+        library_category_folder=False,
+    )
+
+    assert result.success is False
+    assert "吞噬星空 (2020)/Season 1" in (result.message or "")
+
+
+def test_configured_target_directory_is_not_blocked_by_explicit_nesting_guard(monkeypatch, tmp_path: Path):
+    """已匹配媒体库目录配置（target_directory）时，沿用目录配置路径合同不触发显式路径拦截。"""
+    src_file = tmp_path / "Dune.Part.Two.2024.2160p.WEB-DL.mkv"
+    src_file.write_bytes(b"video")
+
+    monkeypatch.setattr(
+        "app.modules.filemanager.transhandler.settings.MOVIE_RENAME_FORMAT",
+        "{{title}} ({{year}})/{{title}} ({{year}}){{fileExt}}",
+    )
+
+    fileitem = FileItem(
+        storage="local",
+        type="file",
+        path=src_file.as_posix(),
+        name=src_file.name,
+        basename=src_file.stem,
+        extension="mkv",
+        size=5,
+    )
+    meta = MetaInfo(src_file.name)
+    mediainfo = MediaInfo(title="沙丘2", year="2024", type=MediaType.MOVIE, tmdb_id=693134)
+    target_dir = TransferDirectoryConf(
+        name="电影库",
+        library_storage="local",
+        library_path="/media/电影/沙丘2 (2024)",
+        transfer_type="move",
+        renaming=True,
+        scraping=False,
+        notify=False,
+        overwrite_mode="never",
+    )
+
+    module = FileManagerModule()
+    result = module.transfer(
+        fileitem=fileitem,
+        meta=meta,
+        mediainfo=mediainfo,
+        target_directory=target_dir,
+        source_oper=MagicMock(),
+        target_oper=MagicMock(),
+        preview=True,
+    )
+    assert result.success is True
+
+
+def test_manual_transfer_checks_nested_overlap_after_plugin_rename(monkeypatch, tmp_path: Path):
+    """插件改写重命名路径后，防目录嵌套校验应基于插件改写后的实际相对路径生效。"""
+    src_file = tmp_path / "Dune.Part.Two.2024.2160p.WEB-DL.mkv"
+    src_file.write_bytes(b"video")
+
+    monkeypatch.setattr(
+        "app.modules.filemanager.transhandler.settings.MOVIE_RENAME_FORMAT",
+        "{{title}} ({{year}})/{{title}} ({{year}}){{fileExt}}",
+    )
+    monkeypatch.setattr(
+        TransHandler,
+        "get_rename_path",
+        lambda self, path, **_kw: Path(path) / "自定义片名 (2024)" / "自定义片名 (2024).mkv",
+    )
+
+    fileitem = FileItem(
+        storage="local",
+        type="file",
+        path=src_file.as_posix(),
+        name=src_file.name,
+        basename=src_file.stem,
+        extension="mkv",
+        size=5,
+    )
+    meta = MetaInfo(src_file.name)
+    mediainfo = MediaInfo(title="沙丘2", year="2024", type=MediaType.MOVIE, tmdb_id=693134)
+
+    module = FileManagerModule()
+    result = module.transfer(
+        fileitem=fileitem,
+        meta=meta,
+        mediainfo=mediainfo,
+        target_storage="local",
+        target_path=Path("/media/电影/自定义片名 (2024)"),
+        transfer_type="move",
+        source_oper=MagicMock(),
+        target_oper=MagicMock(),
+        preview=True,
+    )
+    assert result.success is False
+    assert "自定义片名 (2024)" in (result.message or "")
+
+
+# ----------------------------------------------------------------------
+# 4. 下载列表隐藏内部任务标识标签 (#7789)
+# ----------------------------------------------------------------------
+
+
+def test_downloading_hides_internal_task_reference_tags(monkeypatch):
+    """下载列表应隐藏 mp-task-<32hex> 内部标识标签、原序保留用户标签，且不调用下载器改签操作。"""
+    ref_lower = "mp-task-0123456789abcdef0123456789abcdef"
+    ref_upper = "mp-task-ABCDEF0123456789ABCDEF0123456789"
+    raw_torrents = [
+        DownloaderTorrent(
+            hash="h1",
+            downloader="qb",
+            tags=f"moviepilot, {ref_lower}, 动画, {ref_upper}",
+        ),
+        DownloaderTorrent(
+            hash="h2",
+            downloader="qb",
+            tags=ref_lower,
+        ),
+        DownloaderTorrent(
+            hash="h3",
+            downloader="qb",
+            tags=f"mp-task-short, {ref_lower}-extra, my-{ref_lower}, moviepilot",
+        ),
+        DownloaderTorrent(
+            hash="h4",
+            downloader="qb",
+            tags=None,
+        ),
+    ]
+
+    chain = object.__new__(DownloadChain)
+    set_tag_mock = MagicMock()
+    monkeypatch.setattr(chain, "list_torrents", lambda **_kw: raw_torrents)
+    monkeypatch.setattr(chain, "_attach_download_history", lambda _torrents: None)
+    monkeypatch.setattr(chain, "set_torrents_tag", set_tag_mock)
+
+    visible = chain.downloading(name="qb")
+
+    assert [item.tags for item in visible] == [
+        "moviepilot, 动画",
+        "",
+        f"mp-task-short, {ref_lower}-extra, my-{ref_lower}, moviepilot",
+        None,
+    ]
+    set_tag_mock.assert_not_called()
 
 
 # ----------------------------------------------------------------------

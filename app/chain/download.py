@@ -3061,14 +3061,35 @@ class DownloadChain(ChainBase):
             torrent.userid = history.userid
             torrent.username = history.username
 
+    _TASK_REFERENCE_TAG_PATTERN = re.compile(r"^mp-task-[0-9a-fA-F]{32}$")
+
+    @classmethod
+    def _hide_internal_tags(cls, torrent: DownloaderTorrent) -> None:
+        """
+        从展示标签中移除内部任务追踪标识（如 mp-task-<32hex>），下载器上的原始标签不受影响。
+
+        仅移除完整匹配内部任务标识格式的标签，其余用户标签按原始顺序完整保留。
+        """
+        if torrent.tags is None:
+            return
+        remaining = ",".join(
+            tag
+            for tag in torrent.tags.split(",")
+            if not cls._TASK_REFERENCE_TAG_PATTERN.fullmatch(tag.strip())
+        )
+        if remaining != torrent.tags:
+            torrent.tags = remaining
+
     def downloading(self, name: Optional[str] = None) -> List[DownloaderTorrent]:
         """
-        查询正在下载的任务
+        查询正在下载的任务（返回前从展示标签中隐藏内部任务标识，不影响下载器原始标签）
         """
         torrents = self.list_torrents(downloader=name, status=TorrentStatus.DOWNLOADING)
         if not torrents:
             return []
 
+        for torrent in torrents:
+            self._hide_internal_tags(torrent)
         self._attach_download_history(torrents)
         return torrents
 
