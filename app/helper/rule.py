@@ -1,10 +1,12 @@
 import re
 from typing import TYPE_CHECKING, Iterable, List, Optional
 
+from pydantic import ValidationError
 from pyparsing import ParseBaseException
 
 from app.core.context import MediaInfo
 from app.db.systemconfig_oper import SystemConfigOper
+from app.log import logger
 from app.schemas import FilterRuleGroup, CustomRule, SearchDiagnosticRuleGroup
 from app.schemas.types import SystemConfigKey
 
@@ -85,10 +87,26 @@ class RuleHelper:
         """
         获取用户所有规则组
         """
-        rule_groups: List[dict] = SystemConfigOper().get(SystemConfigKey.UserFilterRuleGroups)
+        rule_groups = SystemConfigOper().get(SystemConfigKey.UserFilterRuleGroups)
         if not rule_groups:
             return []
-        return [FilterRuleGroup(**group) for group in rule_groups]
+        if not isinstance(rule_groups, list):
+            logger.warning(
+                f"UserFilterRuleGroups 配置格式无效（{type(rule_groups).__name__}），已忽略"
+            )
+            return []
+        result: List[FilterRuleGroup] = []
+        for group in rule_groups:
+            if not isinstance(group, dict):
+                logger.warning(f"UserFilterRuleGroups 配置项格式不正确，已跳过：{group!r}")
+                continue
+            try:
+                result.append(FilterRuleGroup(**group))
+            except ValidationError as err:
+                logger.error(
+                    f"UserFilterRuleGroups 配置 {group.get('name')!r} 校验失败，已跳过：{err}"
+                )
+        return result
 
     def get_rule_group(self, group_name: str) -> Optional[FilterRuleGroup]:
         """
@@ -243,10 +261,27 @@ class RuleHelper:
         """
         获取用户所有自定义规则
         """
-        rules: List[dict] = SystemConfigOper().get(SystemConfigKey.CustomFilterRules)
+        rules = SystemConfigOper().get(SystemConfigKey.CustomFilterRules)
         if not rules:
             return []
-        return [CustomRule(**rule) for rule in rules]
+        if not isinstance(rules, list):
+            logger.warning(
+                f"CustomFilterRules 配置格式无效（{type(rules).__name__}），已忽略"
+            )
+            return []
+        result: List[CustomRule] = []
+        for rule in rules:
+            if not isinstance(rule, dict):
+                logger.warning(f"CustomFilterRules 配置项格式不正确，已跳过：{rule!r}")
+                continue
+            try:
+                result.append(CustomRule(**rule))
+            except ValidationError as err:
+                logger.error(
+                    f"CustomFilterRules 配置 {rule.get('id') or rule.get('name')!r} "
+                    f"校验失败，已跳过：{err}"
+                )
+        return result
 
     def get_custom_rule(self, rule_id: str) -> Optional[CustomRule]:
         """

@@ -33,6 +33,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from app import schemas
 from app.chain.media import MediaChain
+from app.utils.scraping import sanitize_scraping_switchs
 from app.chain._subscribe_state import (
     SUBSCRIBE_BACKFILL_FIELDS,
     normalize_subscribe_media_type,
@@ -752,6 +753,21 @@ def _validate_subscribe_setting_value(key: str, value: Any) -> Any:
 
 def _validate_setting_value(key: str, value: Any) -> Any:
     """按配置键校验高风险系统设置，并转换为可持久化 JSON 数据。"""
+    if key == SystemConfigKey.ScrapingSwitchs.value:
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise HTTPException(status_code=422, detail="刮削开关设置必须是字典格式")
+        sanitized = sanitize_scraping_switchs(value)
+        if sanitized.dropped_keys:
+            logger.warning(
+                f"保存 ScrapingSwitchs 时已忽略不支持的刮削项：{', '.join(sorted(sanitized.dropped_keys))}"
+            )
+        if sanitized.downgraded_items:
+            logger.warning(
+                f"保存 ScrapingSwitchs 时已降级不兼容策略：{', '.join(sorted(sanitized.downgraded_items))}"
+            )
+        return sanitized.cleaned
     if key in (
         SystemConfigKey.SubscribeCategoryRules.value,
         SystemConfigKey.DefaultMovieSubscribeConfig.value,
@@ -2012,6 +2028,19 @@ async def get_setting(
     if key == SystemConfigKey.NotificationTemplates.value:
         value, changed = MessageTemplateHelper.repair_legacy_templates(value)
         if changed:
+            await SystemConfigOper().async_set(key, value)
+    if key == SystemConfigKey.ScrapingSwitchs.value and value is not None:
+        sanitized = sanitize_scraping_switchs(value)
+        if sanitized.changed:
+            if sanitized.dropped_keys:
+                logger.warning(
+                    f"读取 ScrapingSwitchs 时已自动清理不支持的刮削项：{', '.join(sorted(sanitized.dropped_keys))}"
+                )
+            if sanitized.downgraded_items:
+                logger.warning(
+                    f"读取 ScrapingSwitchs 时已自动降级不兼容策略：{', '.join(sorted(sanitized.downgraded_items))}"
+                )
+            value = sanitized.cleaned
             await SystemConfigOper().async_set(key, value)
     return schemas.Response(success=True, data={"value": value})
 

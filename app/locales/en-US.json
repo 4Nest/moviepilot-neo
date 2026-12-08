@@ -396,6 +396,7 @@
     "配置载荷必须是字典": "Configuration payload must be a JSON object",
     "订阅下载回填配置必须是字段列表": "Subscription download backfill configuration must be a list of fields",
     "默认订阅规则必须是字典格式": "Default subscription rules must be a JSON object",
+    "刮削开关设置必须是字典格式": "Scraping switches configuration must be a JSON object",
     "分类订阅规则必须是列表格式": "Category subscription rules must be a list",
     "头像文件不能为空": "Avatar file cannot be empty",
     "头像文件大小不能超过 2MB": "Avatar file size cannot exceed 2MB",

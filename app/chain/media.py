@@ -1,10 +1,11 @@
 import os
 import re
+from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
-from typing import Optional, List, Tuple, Union
+from typing import Any, Optional, List, Tuple, Union
 
 from app import schemas
 from app.chain import ChainBase
@@ -30,6 +31,7 @@ from app.schemas.types import (
 from app.utils.http import RequestUtils
 from app.utils.media import normalize_media_source, resolve_media_identity
 from app.utils.mixins import ConfigReloadMixin
+from app.utils.scraping import parse_scraping_switch_key, resolve_scraping_policy
 from app.utils.singleton import Singleton
 from app.utils.string import StringUtils
 
@@ -89,7 +91,7 @@ class ScrapingOption:
 class ScrapingConfig:
     """媒体刮削配置"""
 
-    def __init__(self, config_dict: dict[str, str] = None):
+    def __init__(self, config_dict: Optional[dict[str, Any]] = None):
         """
         初始化配置对象
         :param config_dict: 用户配置字典（扁平化格式），为 None 时使用默认配置
@@ -98,16 +100,42 @@ class ScrapingConfig:
         # 合并用户配置和默认配置
         if config_dict is None:
             config_dict = {}
+        elif not isinstance(config_dict, Mapping):
+            logger.warning(
+                f"刮削配置格式无效，期望字典类型但收到 {type(config_dict).__name__}，已回退默认配置"
+            )
+            config_dict = {}
 
-        # 以默认配置为基础，用用户配置覆盖
-        _config = self.get_default_config()
+        # 以默认配置为基础，用合法的用户配置覆盖，跳过不支持的键与不兼容策略
+        _config: dict[str, Any] = self.get_default_config()
         for key, value in config_dict.items():
-            _config[key] = value
+            parsed_key = parse_scraping_switch_key(key)
+            if parsed_key is None:
+                logger.warning(f"已忽略不支持的刮削配置项：{key!r}")
+                continue
+            _, _, canonical_key = parsed_key
+            resolved_policy = resolve_scraping_policy(value)
+            if resolved_policy is None:
+                logger.warning(
+                    f"已忽略不兼容的刮削策略：{key!r}={value!r}，保持默认策略"
+                )
+                _config.setdefault(canonical_key, ScrapingPolicy.MISSINGONLY)
+                continue
+            _config[canonical_key] = resolved_policy
 
         for key, value in _config.items():
-            if "_" in key:
-                items = key.split("_", 1)
-                self._policies[tuple(items)] = ScrapingOption(*items, value)
+            parsed_key = parse_scraping_switch_key(key)
+            if parsed_key is None:
+                continue
+            target_enum, metadata_enum, _ = parsed_key
+            try:
+                option = ScrapingOption(target_enum, metadata_enum, value)
+            except (ValueError, TypeError) as err:
+                logger.warning(f"加载刮削配置项 {key!r}={value!r} 失败，已跳过：{err}")
+                continue
+            self._policies[
+                (option.type.name.lower(), option.metadata.name.lower())
+            ] = option
 
     def option(
             self, item: Union[str, ScrapingTarget], metadata: Union[str, ScrapingMetadata]
@@ -115,8 +143,12 @@ class ScrapingConfig:
 
         if isinstance(item, ScrapingTarget):
             item = item.name.lower()
+        elif isinstance(item, str):
+            item = item.strip().lower()
         if isinstance(metadata, ScrapingMetadata):
             metadata = metadata.name.lower()
+        elif isinstance(metadata, str):
+            metadata = metadata.strip().lower()
 
         return self._policies.get(
             (item, metadata), ScrapingOption(item, metadata, ScrapingPolicy.SKIP)
@@ -129,7 +161,14 @@ class ScrapingConfig:
 
         :return: MediaScrapingConfig 实例
         """
-        user_config = SystemConfigOper().get(SystemConfigKey.ScrapingSwitchs) or {}
+        user_config = SystemConfigOper().get(SystemConfigKey.ScrapingSwitchs)
+        if user_config is None:
+            user_config = {}
+        elif not isinstance(user_config, Mapping):
+            logger.warning(
+                f"系统刮削配置 ScrapingSwitchs 格式无效（{type(user_config).__name__}），已使用默认配置"
+            )
+            user_config = {}
         return cls(user_config)
 
     @staticmethod

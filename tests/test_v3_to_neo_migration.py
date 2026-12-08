@@ -74,6 +74,17 @@ def _build_realistic_v3_sqlite_db(db_path: Path, *, revision: str = "4f62a73e81c
                 expires_at FLOAT NOT NULL
             );
 
+            CREATE TABLE webpushsubscription (
+                id INTEGER NOT NULL PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES user(id) ON DELETE CASCADE,
+                endpoint TEXT NOT NULL
+            );
+
+            CREATE TABLE musicartistalias (
+                id INTEGER NOT NULL PRIMARY KEY,
+                alias VARCHAR NOT NULL
+            );
+
             CREATE TABLE systemconfig (
                 id INTEGER NOT NULL PRIMARY KEY,
                 key VARCHAR NOT NULL,
@@ -397,12 +408,40 @@ def _build_realistic_v3_sqlite_db(db_path: Path, *, revision: str = "4f62a73e81c
             },
         ]
 
+        scraping_switchs_payload = {
+            "movie_nfo": "missingOnly",
+            "movie_poster": "upgrade",
+            "tv_nfo": "overwrite",
+            "episode_thumb": False,
+            "music_nfo": "missingOnly",
+            "music_poster": "missingOnly",
+            "music_lyrics": "upgrade",
+        }
+
+        media_servers_payload = [
+            {
+                "name": "主Emby",
+                "type": "emby",
+                "enabled": True,
+                "config": {"host": "http://emby:8096"},
+                "v3_extra": "drop",
+            },
+            {
+                "name": "音乐库",
+                "type": "navidrome",
+                "enabled": True,
+                "config": {"host": "http://navidrome:4533"},
+            },
+        ]
+
         sys_rows = [
             ("UserInstalledPlugins", ["EmbyUserManager", "SeedCleaner__clone1"]),
             ("PluginFolders", {"常用": ["EmbyUserManager", "SeedCleaner__clone1"]}),
             ("MediaClassificationPolicy", policy_payload),
             ("Directories", directories_payload),
+            ("MediaServers", media_servers_payload),
             ("Notifications", notifications_payload),
+            ("ScrapingSwitchs", scraping_switchs_payload),
             (
                 "NotificationTemplates",
                 {
@@ -411,6 +450,8 @@ def _build_realistic_v3_sqlite_db(db_path: Path, *, revision: str = "4f62a73e81c
                 },
             ),
             ("AIAgentConfig", {"model": "gpt"}),
+            ("DanmakuConfig", {"enabled": True}),
+            ("ChannelSettings", {"version": 1}),
             ("CustomFilterRules", [{"id": "中字优先", "name": "中字优先", "include": "中字"}]),
             ("UserFilterRuleGroups", [{"name": "默认组", "rule_string": "中字优先 & 4K"}]),
         ]
@@ -545,6 +586,30 @@ def test_v3_to_neo_full_migration_and_orm_operations(
         assert cfgs["PluginFolders"]["常用"] == ["EmbyUserManager"]
         assert "MediaClassificationPolicy" not in cfgs
         assert "AIAgentConfig" not in cfgs
+        assert "DanmakuConfig" not in cfgs
+        assert "ChannelSettings" not in cfgs
+
+        # 校验 ScrapingSwitchs 已剔除 v3 音乐键并降级 upgrade 策略，且兼容原始驼峰与布尔配置
+        assert cfgs["ScrapingSwitchs"] == {
+            "movie_nfo": "missingOnly",
+            "movie_poster": "missingOnly",
+            "tv_nfo": "overwrite",
+            "episode_thumb": False,
+        }
+        assert report.sanitized_scraping_switchs_dropped == [
+            "music_lyrics",
+            "music_nfo",
+            "music_poster",
+        ]
+        assert report.sanitized_scraping_switchs_downgraded == [
+            "movie_poster='upgrade'->missingOnly"
+        ]
+
+        # 校验 MediaServers 已移除 navidrome 并裁剪多余字段
+        assert len(cfgs["MediaServers"]) == 1
+        assert cfgs["MediaServers"][0]["name"] == "主Emby"
+        assert "v3_extra" not in cfgs["MediaServers"][0]
+        assert report.removed_unsupported_media_servers == ["音乐库 (navidrome)"]
 
         parsed_dirs = [TransferDirectoryConf(**d) for d in cfgs["Directories"]]
         assert len(parsed_dirs) == 1
@@ -580,6 +645,8 @@ def test_v3_to_neo_full_migration_and_orm_operations(
     remaining_tables = set(inspector.get_table_names())
     assert "plugininstance" not in remaining_tables
     assert "transferpending" not in remaining_tables
+    assert "webpushsubscription" not in remaining_tables
+    assert "musicartistalias" not in remaining_tables
     assert "schedulerhistory" in remaining_tables
 
     second_report = migrate_v3_database_if_needed(
@@ -624,7 +691,7 @@ def test_colliding_revision_id_still_detected_and_cli_works(
 
     with test_engine.connect() as conn:
         rev = conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert rev == "b5c6d7e8f9a0"
+        assert rev == "c6d7e8f9a0b1"
         cols = {c["name"] for c in sa.inspect(conn).get_columns("subscribe")}
         assert {
             "tmdbid",

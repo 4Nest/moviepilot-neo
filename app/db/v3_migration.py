@@ -37,6 +37,7 @@ from app.schemas.system import (
     TransferDirectoryConf,
     WechatNotificationConfig,
 )
+from app.utils.scraping import sanitize_scraping_switchs
 
 # 迁移完成后锚定的 NEO Alembic 前置版本；随后由 update_db() 继续执行 a7383c1d9e20 直达 head。
 NEO_PRE_FILTER_RULE_REVISION = "c9d0e1f2a3b4"
@@ -49,6 +50,8 @@ V3_ONLY_TABLES: frozenset[str] = frozenset({
     "agenttaskrun",
     "channelauthorization",
     "channelbinding",
+    "downloadpending",
+    "musicartistalias",
     "outbox",
     "outboxmessage",
     "pluginidentity",
@@ -64,6 +67,7 @@ V3_ONLY_TABLES: frozenset[str] = frozenset({
     "transferpending",
     "transfersettlementreceipt",
     "transfersettlementreceipt_3_0_16_archive",
+    "webpushsubscription",
     "widgetregistration",
 })
 
@@ -71,8 +75,14 @@ V3_ONLY_TABLES: frozenset[str] = frozenset({
 V3_DEPRECATED_SYSTEM_CONFIG_KEYS: frozenset[str] = frozenset({
     "AIAgentConfig",
     "AIAgentMcpServers",
+    "ChannelSettings",
+    "DanmakuBindings",
+    "DanmakuConfig",
     "DefaultMusicSubscribeConfig",
+    "GithubAuth",
     "MediaClassificationPolicy",
+    "MediaServerUserCredentials",
+    "NativePasskeyInstanceUrls",
     "PluginInstances",
     "PluginInstancesImported",
     "SubscribeSearchStrategy",
@@ -262,7 +272,10 @@ class V3MigrationReport:
     category_yaml_written: bool = False
     sanitized_directories: int = 0
     removed_music_directories: int = 0
+    removed_unsupported_media_servers: list[str] = field(default_factory=list)
     removed_unsupported_notifications: list[str] = field(default_factory=list)
+    sanitized_scraping_switchs_dropped: list[str] = field(default_factory=list)
+    sanitized_scraping_switchs_downgraded: list[str] = field(default_factory=list)
     removed_deprecated_config_keys: list[str] = field(default_factory=list)
     backfilled_media_rows: dict[str, int] = field(default_factory=dict)
     removed_music_subscribes: int = 0
@@ -891,6 +904,14 @@ def _sanitize_system_configs(
             if not isinstance(item, Mapping):
                 changed = True
                 continue
+            if (
+                key_name == "MediaServers"
+                and str(item.get("type") or "").strip().lower() == "navidrome"
+            ):
+                ms_name = str(item.get("name") or "navidrome")
+                report.removed_unsupported_media_servers.append(f"{ms_name} (navidrome)")
+                changed = True
+                continue
             filtered = _filter_model_fields(item, allowed)
             for def_k, def_v in defaults.items():
                 if def_k not in filtered:
@@ -902,6 +923,11 @@ def _sanitize_system_configs(
         if changed:
             sys_configs[key_name] = cleaned_list
             _upsert_system_config(connection, key_name, cleaned_list, dry_run=dry_run)
+        if key_name == "MediaServers" and report.removed_unsupported_media_servers:
+            report.warnings.append(
+                "已移除 NEO 不支持的媒体服务器："
+                + ", ".join(report.removed_unsupported_media_servers)
+            )
 
     # 3. Notifications（仅保留 telegram / wechat / apppush 并清洗子参数）
     raw_notifs = sys_configs.get("Notifications")
@@ -992,7 +1018,34 @@ def _sanitize_system_configs(
             sys_configs["NotificationTemplates"] = updated_tpls
             _upsert_system_config(connection, "NotificationTemplates", updated_tpls, dry_run=dry_run)
 
-    # 6. 删除 v3 专属废弃键
+    # 6. ScrapingSwitchs（清理 v3 音乐刮削项并降级不兼容策略）
+    raw_scraping = sys_configs.get("ScrapingSwitchs")
+    if raw_scraping is not None:
+        sanitized_scraping = sanitize_scraping_switchs(raw_scraping)
+        if sanitized_scraping.changed:
+            report.sanitized_scraping_switchs_dropped = sorted(sanitized_scraping.dropped_keys)
+            report.sanitized_scraping_switchs_downgraded = sorted(
+                sanitized_scraping.downgraded_items
+            )
+            if report.sanitized_scraping_switchs_dropped:
+                report.warnings.append(
+                    "已忽略 NEO 不支持的刮削配置项："
+                    + ", ".join(report.sanitized_scraping_switchs_dropped)
+                )
+            if report.sanitized_scraping_switchs_downgraded:
+                report.warnings.append(
+                    "已降级 NEO 不支持的刮削策略："
+                    + ", ".join(report.sanitized_scraping_switchs_downgraded)
+                )
+            sys_configs["ScrapingSwitchs"] = sanitized_scraping.cleaned
+            _upsert_system_config(
+                connection,
+                "ScrapingSwitchs",
+                sanitized_scraping.cleaned,
+                dry_run=dry_run,
+            )
+
+    # 7. 删除 v3 专属废弃键
     deprecated_present = {k for k in sys_configs if k in V3_DEPRECATED_SYSTEM_CONFIG_KEYS}
     if deprecated_present:
         report.removed_deprecated_config_keys = sorted(deprecated_present)
@@ -1487,12 +1540,14 @@ def _align_schema_and_cleanup_v3_tables(
         "transfersettlementreceipt",
         "transfersettlementreceipt_3_0_16_archive",
         "transferpending",
+        "webpushsubscription",
         "widgetregistration",
         *sorted(V3_ONLY_TABLES - {
             "transferexecutionstep",
             "transfersettlementreceipt",
             "transfersettlementreceipt_3_0_16_archive",
             "transferpending",
+            "webpushsubscription",
             "widgetregistration",
         }),
     ]

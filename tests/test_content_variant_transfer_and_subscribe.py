@@ -501,11 +501,11 @@ def test_check_transfer_complete_isolates_variant_from_main_subscription(
 
 
 def test_alembic_single_head_and_include_variants_migration_idempotency(tmp_path: Path) -> None:
-    """验证 Alembic 单头线性衔接至最新 head（b5c6d7e8f9a0），且迁移 upgrade/downgrade 均幂等。"""
+    """验证 Alembic 单头线性衔接至最新 head（c6d7e8f9a0b1），且迁移 upgrade/downgrade 均幂等。"""
     cfg = Config()
     cfg.set_main_option("script_location", "database")
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["b5c6d7e8f9a0"]
+    assert script.get_heads() == ["c6d7e8f9a0b1"]
 
     db_path = tmp_path / "migration_test.db"
     engine = sa.create_engine(f"sqlite:///{db_path}")

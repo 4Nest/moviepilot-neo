@@ -1,7 +1,10 @@
 from typing import List, Optional
 
+from pydantic import ValidationError
+
 from app import schemas
 from app.db.systemconfig_oper import SystemConfigOper
+from app.log import logger
 from app.schemas.types import SystemConfigKey
 
 
@@ -15,10 +18,38 @@ class StorageHelper:
         """
         获取所有存储设置
         """
-        storage_confs: List[dict] = SystemConfigOper().get(SystemConfigKey.Storages)
+        storage_confs = SystemConfigOper().get(SystemConfigKey.Storages)
         if not storage_confs:
             return []
-        return [schemas.StorageConf(**s) for s in storage_confs]
+        if not isinstance(storage_confs, list):
+            logger.warning(f"Storages 配置格式无效（{type(storage_confs).__name__}），已忽略")
+            return []
+        allowed_fields = set(schemas.StorageConf.model_fields.keys())
+        result: List[schemas.StorageConf] = []
+        for conf in storage_confs:
+            if not isinstance(conf, dict):
+                logger.warning(f"Storages 配置项格式不正确，已跳过：{conf!r}")
+                continue
+            try:
+                result.append(schemas.StorageConf(**conf))
+            except ValidationError as err:
+                extra_keys = sorted(set(conf.keys()) - allowed_fields)
+                if extra_keys:
+                    filtered = {k: v for k, v in conf.items() if k in allowed_fields}
+                    try:
+                        result.append(schemas.StorageConf(**filtered))
+                        logger.warning(
+                            f"Storages 配置 {conf.get('name') or conf.get('type')!r} "
+                            f"包含未识别字段 {', '.join(extra_keys)}，已忽略多余字段加载"
+                        )
+                        continue
+                    except ValidationError as retry_err:
+                        err = retry_err
+                logger.error(
+                    f"Storages 配置 {conf.get('name') or conf.get('type')!r} "
+                    f"校验失败，已跳过：{err}"
+                )
+        return result
 
     def get_storage(self, storage: str) -> Optional[schemas.StorageConf]:
         """

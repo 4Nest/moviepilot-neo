@@ -2,6 +2,8 @@ import re
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
 
+from pydantic import ValidationError
+
 from app import schemas
 from app.core.context import MediaInfo
 from app.db.systemconfig_oper import SystemConfigOper
@@ -179,10 +181,38 @@ class DirectoryHelper:
         """
         获取所有下载目录
         """
-        dir_confs: List[dict] = SystemConfigOper().get(SystemConfigKey.Directories)
+        dir_confs = SystemConfigOper().get(SystemConfigKey.Directories)
         if not dir_confs:
             return []
-        return [schemas.TransferDirectoryConf(**d) for d in dir_confs]
+        if not isinstance(dir_confs, list):
+            logger.warning(f"Directories 配置格式无效（{type(dir_confs).__name__}），已忽略")
+            return []
+        allowed_fields = set(schemas.TransferDirectoryConf.model_fields.keys())
+        result: List[schemas.TransferDirectoryConf] = []
+        for conf in dir_confs:
+            if not isinstance(conf, dict):
+                logger.warning(f"Directories 配置项格式不正确，已跳过：{conf!r}")
+                continue
+            try:
+                result.append(schemas.TransferDirectoryConf(**conf))
+            except ValidationError as err:
+                extra_keys = sorted(set(conf.keys()) - allowed_fields)
+                if extra_keys:
+                    filtered = {k: v for k, v in conf.items() if k in allowed_fields}
+                    try:
+                        result.append(schemas.TransferDirectoryConf(**filtered))
+                        logger.warning(
+                            f"Directories 配置 {conf.get('name') or conf.get('download_path')!r} "
+                            f"包含未识别字段 {', '.join(extra_keys)}，已忽略多余字段加载"
+                        )
+                        continue
+                    except ValidationError as retry_err:
+                        err = retry_err
+                logger.error(
+                    f"Directories 配置 {conf.get('name') or conf.get('download_path')!r} "
+                    f"校验失败，已跳过：{err}"
+                )
+        return result
 
     def get_download_dirs(self) -> List[schemas.TransferDirectoryConf]:
         """
