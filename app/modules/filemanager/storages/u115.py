@@ -907,12 +907,16 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         target_path: Path,
         local_path: Path,
         file_size: int,
+        *,
+        target_cid: Optional[str] = None,
+        file_sha1: Optional[str] = None,
     ) -> schemas.FileItem:
         """
-        秒传成功后的立即确认与有界短退避。
+        秒传成功后的立即确认与有界短退避，并按需收敛同内容重名副本。
 
         首次立即查询 `/open/folder/get_info`，未确认时按 (0.25, 0.5, 1.0) 秒退避重试；
         共享风控冷却期内跳过确认直接走兜底；确认失败时按路径查询或本地信息兜底。
+        秒传回执与路径命中不同 ID 时，仅在同目录、同名、精确大小及 SHA1 均一致后清理本次冗余副本。
         """
         target_name = target_path.name
         if file_id and not self._is_in_cooldown():
@@ -946,21 +950,143 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
                     ):
                         remote_size = self.__extract_exact_info_size(info_resp)
                         if remote_size == file_size:
-                            return self.__fileitem_from_info(
+                            confirmed = self.__fileitem_from_info(
                                 info_resp, target_path, fallback_size=file_size
+                            )
+                            return self.__reconcile_rapid_upload(
+                                confirmed, target_cid=target_cid, file_sha1=file_sha1
                             )
                         if remote_size is None:
                             size_missing_candidate = info_resp
 
                 if size_missing_candidate is not None:
-                    return self.__fileitem_from_info(
+                    confirmed = self.__fileitem_from_info(
                         size_missing_candidate, target_path, fallback_size=file_size
+                    )
+                    return self.__reconcile_rapid_upload(
+                        confirmed, target_cid=target_cid, file_sha1=file_sha1
                     )
 
         uploaded_item = None if self._is_in_cooldown() else self.get_item(target_path)
         return uploaded_item or self.__build_uploaded_fileitem(
             target_path, local_path, file_size
         )
+
+    def __reconcile_rapid_upload(
+        self,
+        uploaded: schemas.FileItem,
+        *,
+        target_cid: Optional[str],
+        file_sha1: Optional[str],
+    ) -> schemas.FileItem:
+        """
+        收敛秒传偶发的同内容重名副本，使回执与后续路径查询指向同一文件。
+
+        正常情况只追加一次路径查询；两个 ID 不同时才分页核对目录内的同名、大小和 SHA1。
+        仅删除本次秒传返回的冗余副本，保留路径命中项及其他既有文件；证据不足时沿用原回执。
+        """
+        if (
+            not target_cid
+            or not file_sha1
+            or not uploaded.fileid
+            or not uploaded.path
+            or self._is_in_cooldown()
+        ):
+            return uploaded
+        target_path = Path(uploaded.path)
+        retained = self.get_item(target_path)
+        if (
+            retained is None
+            or not retained.fileid
+            or str(retained.fileid) == str(uploaded.fileid)
+            or retained.type != "file"
+            or retained.name != target_path.name
+            or retained.size != uploaded.size
+        ):
+            return uploaded
+        try:
+            matched_ids = self.__rapid_upload_content_ids(
+                target_cid=str(target_cid),
+                target_name=target_path.name,
+                expected_size=uploaded.size,
+                file_sha1=file_sha1,
+            )
+            if not {str(uploaded.fileid), str(retained.fileid)}.issubset(matched_ids):
+                return uploaded
+            current = self.get_item_strict(target_path)
+        except Exception as err:
+            logger.warn(f"【115】{target_path} 重名副本核验失败，保留原秒传回执：{err}")
+            return uploaded
+        if (
+            current is None
+            or str(current.fileid) != str(retained.fileid)
+            or current.type != "file"
+            or current.name != target_path.name
+            or current.size != uploaded.size
+        ):
+            return uploaded
+        try:
+            if not self.delete(uploaded):
+                raise ValueError("删除接口未确认成功")
+        except Exception as err:
+            raise StorageQueryError(
+                f"【115】{target_path} 秒传已完成，但冗余副本清理结果不确定，"
+                f"请人工复核，禁止自动重传：{err}"
+            ) from err
+        logger.info(
+            f"【115】{target_path} 已清理本次秒传冗余副本 {uploaded.fileid}，保留 {current.fileid}"
+        )
+        return current
+
+    def __rapid_upload_content_ids(
+        self,
+        *,
+        target_cid: str,
+        target_name: str,
+        expected_size: Optional[int],
+        file_sha1: str,
+    ) -> set[str]:
+        """
+        分页取得目标目录中与秒传内容完全匹配（同目录、同名、同大小、同 SHA1）的文件 ID 集合。
+        """
+        matched: set[str] = set()
+        if expected_size is None:
+            return matched
+        try:
+            cid_int = int(target_cid)
+        except (TypeError, ValueError) as err:
+            raise StorageQueryError(f"【115】目标目录 ID 非法：{target_cid}") from err
+        offset = 0
+        expected_sha1 = file_sha1.casefold()
+        while True:
+            entries = self._request_api(
+                "GET",
+                "/open/ufile/files",
+                "data",
+                params={
+                    "cid": cid_int,
+                    "limit": 1000,
+                    "offset": offset,
+                    "cur": True,
+                    "show_dir": 1,
+                },
+            )
+            if not isinstance(entries, list):
+                raise StorageQueryError(f"【115】无法核验目录 {target_cid} 的重名文件")
+            for entry in entries:
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("fid")
+                    and str(entry.get("fc")) == "1"
+                    and entry.get("fn") == target_name
+                    and str(entry.get("fs")) == str(expected_size)
+                    and isinstance(entry.get("sha1"), str)
+                    and entry["sha1"].casefold() == expected_sha1
+                ):
+                    matched.add(str(entry["fid"]))
+            if len(entries) < 1000:
+                return matched
+            offset += len(entries)
 
     @staticmethod
     def __expected_part_size(part_number: int, part_size: int, file_size: int) -> int:
@@ -1265,12 +1391,17 @@ class U115Pan(StorageBase, metaclass=WeakSingleton):
         callback = session["callback"]
         pick_code = session["pick_code"]
 
-        # Step 3: 秒传（立即确认 + 有界短退避）
+        # Step 3: 秒传（立即确认 + 有界短退避 + 同内容重名副本收敛）
         if init_result.get("status") == 2:
             logger.info(f"【115】{target_name} 秒传成功")
             self._cache_delete(resume_key)
             return self.__confirm_rapid_upload(
-                init_result.get("file_id"), target_path, local_path, file_size
+                init_result.get("file_id"),
+                target_path,
+                local_path,
+                file_size,
+                target_cid=str(target_cid),
+                file_sha1=file_sha1,
             )
 
         # Step 4: 获取上传凭证

@@ -181,23 +181,38 @@ def test_u115_rapid_upload_immediate_confirm_and_short_backoff(
     sleeps: List[float] = []
     monkeypatch.setattr(u115_module.time, "sleep", lambda s: sleeps.append(s))
 
-    # 场景 1：首次立即确认成功 -> 0 次 sleep，1 次 get_info
+    # 场景 1：首次立即确认成功 -> 0 次 sleep，1 次按 ID 确认 + 1 次按路径核验同 ID 副本
     storage = _make_u115()
-    get_info_calls = 0
+    get_info_id_calls = 0
+    get_info_path_calls = 0
 
     def fake_api_immediate(method, endpoint, result_key=None, **kwargs):
-        nonlocal get_info_calls
+        nonlocal get_info_id_calls, get_info_path_calls
         if endpoint == "/open/upload/init":
             return {"state": True, "data": {"status": 2, "file_id": 777}}
         if endpoint == "/open/folder/get_info":
-            get_info_calls += 1
+            params = kwargs.get("params") or {}
+            if "file_id" in params:
+                get_info_id_calls += 1
+                return {
+                    "file_id": "777",
+                    "file_category": "1",
+                    "file_name": "ep01.mkv",
+                    "pick_code": "pc777",
+                    "size_byte": len(content),
+                    "utime": 1700000000,
+                }
+            get_info_path_calls += 1
             return {
-                "file_id": "777",
-                "file_category": "1",
-                "file_name": "ep01.mkv",
-                "pick_code": "pc777",
-                "size_byte": len(content),
-                "utime": 1700000000,
+                "state": True,
+                "data": {
+                    "file_id": "777",
+                    "file_category": "1",
+                    "file_name": "ep01.mkv",
+                    "pick_code": "pc777",
+                    "size_byte": len(content),
+                    "utime": 1700000000,
+                },
             }
         raise AssertionError(f"unexpected endpoint: {endpoint}")
 
@@ -207,7 +222,8 @@ def test_u115_rapid_upload_immediate_confirm_and_short_backoff(
     assert item.fileid == "777"
     assert item.size == len(content)
     assert sleeps == []
-    assert get_info_calls == 1
+    assert get_info_id_calls == 1
+    assert get_info_path_calls == 1
 
     # 场景 2：前 2 次返回不匹配/空，第 3 次确认成功 -> 只 sleep 前两段 (0.25, 0.5)
     sleeps.clear()
@@ -459,3 +475,86 @@ def test_u115_multipart_resume_skips_uploaded_parts_and_validates_safety(
     assert res3 is not None
     assert "uid-bad" in aborted_uploads
     assert [c[1] for c in upload_part_calls] == [1, 2, 3]
+
+
+def test_u115_rapid_upload_reconciles_duplicate_same_content_only(tmp_path: Path):
+    """验证秒传双 ID 回执仅在同目录、同名、同大小且同 SHA1 全部一致时清理本次冗余副本，删除失败抛 StorageQueryError。"""
+    from app.modules.filemanager.storages import StorageQueryError
+
+    storage = _make_u115()
+    payload = b"same-content-movie-stream" * 64
+    local_file = tmp_path / "dup.mkv"
+    local_file.write_bytes(payload)
+    expected_sha1 = hashlib.sha1(payload).hexdigest().upper()
+    target_dir = schemas.FileItem(storage="u115", type="dir", path="/movies/", name="movies", fileid="77")
+
+    deleted_ids: list[str] = []
+    files_listing: list[dict] = []
+    delete_result = True
+
+    def fake_api(method: str, endpoint: str, result_key=None, **kwargs):
+        if endpoint == "/open/upload/init":
+            return {"state": True, "data": {"status": 2, "file_id": "2002"}}
+        if endpoint == "/open/folder/get_info":
+            return {
+                "file_id": "2002",
+                "file_category": "1",
+                "file_name": "dup.mkv",
+                "size_byte": len(payload),
+                "pick_code": "pc-2002",
+                "utime": 1700000002,
+            }
+        if endpoint == "/open/ufile/files":
+            return list(files_listing)
+        raise AssertionError((method, endpoint, kwargs))
+
+    retained_item = schemas.FileItem(
+        storage="u115",
+        type="file",
+        path="/movies/dup.mkv",
+        name="dup.mkv",
+        fileid="1001",
+        size=len(payload),
+        pickcode="pc-1001",
+    )
+
+    def fake_delete(item: schemas.FileItem) -> bool:
+        deleted_ids.append(str(item.fileid))
+        return delete_result
+
+    storage._request_api = fake_api
+    storage.get_item = lambda _p: retained_item
+    storage.get_item_strict = lambda _p: retained_item
+    storage.delete = fake_delete
+
+    # 1) 同目录、同名、同大小、同 SHA1 全部匹配 -> 删除冗余副本 2002，返回保留项 1001
+    files_listing[:] = [
+        {"fid": "1001", "fc": "1", "fn": "dup.mkv", "fs": str(len(payload)), "sha1": expected_sha1.lower()},
+        {"fid": "2002", "fc": "1", "fn": "dup.mkv", "fs": str(len(payload)), "sha1": expected_sha1},
+    ]
+    res_ok = storage.upload(target_dir, local_file)
+    assert res_ok is not None
+    assert res_ok.fileid == "1001"
+    assert deleted_ids == ["2002"]
+
+    # 2) SHA1 不一致 -> 绝不删除，保留原秒传回执 2002
+    deleted_ids.clear()
+    files_listing[:] = [
+        {"fid": "1001", "fc": "1", "fn": "dup.mkv", "fs": str(len(payload)), "sha1": "0" * 40},
+        {"fid": "2002", "fc": "1", "fn": "dup.mkv", "fs": str(len(payload)), "sha1": expected_sha1},
+    ]
+    res_mismatch = storage.upload(target_dir, local_file)
+    assert res_mismatch is not None
+    assert res_mismatch.fileid == "2002"
+    assert deleted_ids == []
+
+    # 3) 删除接口失败 -> 抛出 StorageQueryError 阻止不确定结果静默通过
+    delete_result = False
+    files_listing[:] = [
+        {"fid": "1001", "fc": "1", "fn": "dup.mkv", "fs": str(len(payload)), "sha1": expected_sha1},
+        {"fid": "2002", "fc": "1", "fn": "dup.mkv", "fs": str(len(payload)), "sha1": expected_sha1},
+    ]
+    with pytest.raises(StorageQueryError):
+        storage.upload(target_dir, local_file)
+    assert deleted_ids == ["2002"]
+

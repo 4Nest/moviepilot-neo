@@ -296,6 +296,32 @@ async def query_queue(_: User = Depends(get_current_admin)) -> Any:
 
 
 @router.delete(
+    "/queue/all", summary="批量停止并清空整理队列", response_model=schemas.Response
+)
+async def clear_queue(_: User = Depends(get_current_admin)) -> Any:
+    """
+    批量取消所有尚未开始的待整理任务，并向运行中整理任务发送停止信号。
+    :param _: 管理员校验
+    """
+    result = TransferChain().clear_queue()
+    cancelled = int(result.get("cancelled", 0))
+    stopping = int(result.get("stopping", 0))
+    if cancelled == 0 and stopping == 0:
+        message = "当前没有可停止的整理任务"
+    elif stopping > 0 and cancelled > 0:
+        message = f"已取消 {cancelled} 个待整理任务，并向 {stopping} 个运行中任务发送停止信号"
+    elif stopping > 0:
+        message = f"已向 {stopping} 个运行中整理任务发送停止信号"
+    else:
+        message = f"已停止并清空 {cancelled} 个待整理任务"
+    return schemas.Response(
+        success=True,
+        message=message,
+        data={"cancelled": cancelled, "stopping": stopping},
+    )
+
+
+@router.delete(
     "/queue", summary="从整理队列中删除任务", response_model=schemas.Response
 )
 async def remove_queue(

@@ -2262,13 +2262,36 @@ def migrate_legacy_progress_to_first_version(
     return existing_progress
 
 
+def _sync_decision_summary_target_range(
+    summary: Any,
+    subscribe_like: Any,
+) -> Tuple[Any, bool]:
+    """当订阅起止集数变更后，同步刷新既有决策摘要中的 SxxEaa-Ebb 目标区间文本。"""
+    if not isinstance(summary, dict):
+        return summary, False
+    if getattr(subscribe_like, "type", None) != MediaType.TV.value:
+        return summary, False
+    target = summary.get("target")
+    if not isinstance(target, str) or not re.match(r"^S\d{2}E\d{2}-E\d{2}$", target.strip()):
+        return summary, False
+    start = _resolve_start_episode(getattr(subscribe_like, "start_episode", None))
+    end = getattr(subscribe_like, "total_episode", None) or start
+    new_target = f"S{int(getattr(subscribe_like, 'season', None) or 1):02d}E{start:02d}-E{end:02d}"
+    if new_target == target:
+        return summary, False
+    updated = copy.deepcopy(summary)
+    updated["target"] = new_target
+    return updated, True
+
+
 def _reconcile_version_progress_on_update(
     subscribe: Subscribe,
     new_rules: List[dict],
+    parent_updates: Optional[dict] = None,
 ) -> Optional[dict]:
     """
-    更新 version_rules 时同步清理已删除版本的孤儿进度键，并在版本总集数、起始集、
-    剧集组或洗版模式变更时刷新对应版本进度条目，避免旧快照压死新配置。
+    更新 version_rules 或父级继承字段时同步清理已删除版本的孤儿进度键，并在版本总集数、起始集、
+    剧集组或洗版模式变更时刷新对应版本进度条目，避免旧快照或旧父值压死新配置。
     """
     existing_progress = getattr(subscribe, "version_progress", None)
     if not isinstance(existing_progress, dict) or not existing_progress:
@@ -2294,6 +2317,17 @@ def _reconcile_version_progress_on_update(
     changed = set(reconciled.keys()) != {str(k) for k in existing_progress.keys()}
 
     parent_snapshot = copy.copy(subscribe)
+    if isinstance(parent_updates, dict):
+        for parent_key in (
+            "start_episode",
+            "total_episode",
+            "episode_group",
+            "skip_library_check",
+            "best_version",
+            "best_version_full",
+        ):
+            if parent_key in parent_updates:
+                setattr(parent_snapshot, parent_key, parent_updates[parent_key])
     parent_snapshot.version_rules = new_rules
     parent_snapshot.version_progress = reconciled
 
@@ -2323,14 +2357,14 @@ def _reconcile_version_progress_on_update(
             entry_changed = True
             if new_total_int > int(old_entry_total):
                 if new_settings.get("best_version_full") or (
-                    new_settings.get("best_version_full") is None and getattr(subscribe, "best_version_full", 0)
+                    new_settings.get("best_version_full") is None and getattr(parent_snapshot, "best_version_full", 0)
                 ):
                     entry["current_priority"] = 0
 
         new_group = _normalize_optional_text(
             new_settings.get("episode_group")
             if "episode_group" in new_settings
-            else getattr(subscribe, "episode_group", None)
+            else getattr(parent_snapshot, "episode_group", None)
         )
         old_entry_group = _normalize_optional_text(entry.get("episode_group"))
         if "episode_group" in entry and new_group != old_entry_group:
@@ -2339,7 +2373,17 @@ def _reconcile_version_progress_on_update(
             entry_changed = True
 
         for tracked_key in ("start_episode", "best_version", "best_version_full", "skip_library_check"):
-            if new_settings.get(tracked_key) != old_settings.get(tracked_key):
+            old_effective = (
+                old_settings.get(tracked_key)
+                if old_settings.get(tracked_key) is not None
+                else getattr(subscribe, tracked_key, None)
+            )
+            new_effective = (
+                new_settings.get(tracked_key)
+                if new_settings.get(tracked_key) is not None
+                else getattr(parent_snapshot, tracked_key, None)
+            )
+            if new_settings.get(tracked_key) != old_settings.get(tracked_key) or new_effective != old_effective:
                 entry_changed = True
 
         if entry_changed:
@@ -2363,6 +2407,11 @@ def _reconcile_version_progress_on_update(
             if view.type == MediaType.TV.value:
                 entry["lack_episode"] = compute_lack_episode(view, no_exists=None)
                 view.lack_episode = entry["lack_episode"]
+                synced_ds, ds_changed = _sync_decision_summary_target_range(
+                    entry.get("decision_summary"), view
+                )
+                if ds_changed:
+                    entry["decision_summary"] = synced_ds
             entry["completed"] = is_subscribe_complete(view)
 
     return reconciled if changed else None
@@ -2379,6 +2428,14 @@ def prepare_update_subscribe_fields(
     """
     payload = dict(subscribe_dict)
     fields_set = getattr(subscribe_in, "model_fields_set", set()) or set()
+    _parent_version_inherited_fields = {
+        "start_episode",
+        "total_episode",
+        "episode_group",
+        "skip_library_check",
+        "best_version",
+        "best_version_full",
+    }
     if "version_rules" in fields_set:
         new_rules = payload.get("version_rules") or []
         payload["version_mode"] = "all" if subscribe_in.version_rules else "any"
@@ -2389,10 +2446,18 @@ def prepare_update_subscribe_fields(
             payload["version_progress"] = migrated_progress
         else:
             reconciled_progress = _reconcile_version_progress_on_update(
-                subscribe, new_rules
+                subscribe, new_rules, parent_updates=payload
             )
             if reconciled_progress is not None:
                 payload["version_progress"] = reconciled_progress
+    elif getattr(subscribe, "version_rules", None) and (fields_set & _parent_version_inherited_fields):
+        reconciled_progress = _reconcile_version_progress_on_update(
+            subscribe,
+            list(getattr(subscribe, "version_rules", None) or []),
+            parent_updates=payload,
+        )
+        if reconciled_progress is not None:
+            payload["version_progress"] = reconciled_progress
     payload["username"] = subscribe.username
     has_version_rules = bool(
         payload.get("version_rules")
@@ -2417,6 +2482,13 @@ def prepare_update_subscribe_fields(
                 setattr(candidate, key, payload[key])
         new_total = candidate.total_episode or 0
         new_start = _resolve_start_episode(getattr(candidate, "start_episode", None))
+
+        if new_start != old_start or new_total != old_total:
+            synced_ds, ds_changed = _sync_decision_summary_target_range(
+                getattr(subscribe, "decision_summary", None), candidate
+            )
+            if ds_changed:
+                payload["decision_summary"] = synced_ds
 
         if new_total > 0:
             if is_best_version_enabled(candidate):
@@ -2462,6 +2534,16 @@ def prepare_update_subscribe_fields(
             payload["lack_episode"] = (subscribe.lack_episode or 0) + (
                 subscribe_in.total_episode - (subscribe.total_episode or 0)
             )
+    if has_version_rules and ("start_episode" in fields_set or "total_episode" in fields_set):
+        parent_candidate = copy.copy(subscribe)
+        for key in ("total_episode", "start_episode"):
+            if key in payload:
+                setattr(parent_candidate, key, payload[key])
+        synced_ds, ds_changed = _sync_decision_summary_target_range(
+            getattr(subscribe, "decision_summary", None), parent_candidate
+        )
+        if ds_changed:
+            payload["decision_summary"] = synced_ds
     return payload
 
 

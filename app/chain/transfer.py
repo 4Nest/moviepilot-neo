@@ -2253,6 +2253,43 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         self._pop_pending_dest_cleanup(fileitem)
         self.jobview.remove_task(fileitem)
 
+    def clear_queue(self) -> Dict[str, int]:
+        """
+        批量停止并清空整理队列：移除所有待整理（waiting）任务，并向运行中（running）任务发送停止信号。
+        """
+        jobs = self.get_queue_tasks()
+        cancelled = 0
+        stopping = 0
+        seen_keys: set[Tuple[str, str]] = set()
+        for job in jobs or []:
+            for task in list(getattr(job, "tasks", None) or []):
+                fileitem = getattr(task, "fileitem", None)
+                if not fileitem:
+                    continue
+                file_key = self._normalize_transient_file_key(fileitem)
+                if file_key:
+                    if file_key in seen_keys:
+                        continue
+                    seen_keys.add(file_key)
+                state = getattr(task, "state", None)
+                if state == "waiting":
+                    self._mark_file_cancelled(fileitem)
+                    self._pop_pending_dest_cleanup(fileitem)
+                    self.jobview.remove_task(fileitem)
+                    if fileitem.path:
+                        global_vars.stop_transfer(fileitem.path)
+                    cancelled += 1
+                elif state == "running":
+                    self._mark_file_cancelled(fileitem)
+                    self._pop_pending_dest_cleanup(fileitem)
+                    if fileitem.path:
+                        global_vars.stop_transfer(fileitem.path)
+                    stopping += 1
+        return {
+            "cancelled": cancelled,
+            "stopping": stopping,
+        }
+
     def __start_job_execution(self, task: TransferTask):
         """在作业视图支持执行租约时标记主程序任务开始执行。"""
         marker = getattr(self.jobview, "start_execution", None)
