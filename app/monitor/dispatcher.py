@@ -1,12 +1,16 @@
+from copy import deepcopy
 import re
 import traceback
 from pathlib import Path
 from threading import Lock
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
+from app.chain import transfer as transfer_chain_mod
 from app.chain.transfer import TransferChain
 from app.core.cache import TTLCache
 from app.core.config import settings
+from app.core.meta import MetaBase
+from app.core.metainfo import MetaInfoPath
 from app.db.transferhistory_oper import TransferHistoryOper
 from app.log import logger
 from app.schemas import FileItem
@@ -34,6 +38,12 @@ class TransferDispatcher:
         # 历史查询失败待重试的文件
         self._pending_retries: Dict[str, Dict[str, Any]] = {}
         self._pending_guard = Lock()
+        # 近期本地主视频元数据缓存（按目录缓存，防止 move 移走主视频后延迟/异名伴随字幕失去参照）
+        self._recent_main_metas = TTLCache(
+            region="monitor_main_meta",
+            maxsize=512,
+            ttl=300,
+        )
 
     @staticmethod
     def _is_bluray_sub(_path: Path) -> bool:
@@ -145,6 +155,115 @@ class TransferDispatcher:
             self.handle_file(storage=item["storage"], event_path=item["event_path"],
                              file_size=item["file_size"])
 
+    @classmethod
+    def _is_video_path(cls, file_path: Path) -> bool:
+        """判断监控事件路径是否为视频主文件。"""
+        return cls._has_suffix_in(file_path, list(settings.RMT_MEDIAEXT or []) + [".webm"])
+
+    @classmethod
+    def _is_extra_path(cls, file_path: Path) -> bool:
+        """判断监控事件路径是否为伴随字幕或外挂音轨。"""
+        return cls._has_suffix_in(
+            file_path,
+            list(settings.RMT_SUBEXT or []) + list(settings.RMT_AUDIOEXT or []),
+        )
+
+    def _cache_local_main_meta(
+        self,
+        storage: str,
+        fileitem: FileItem,
+        event_path: Path,
+    ) -> None:
+        """
+        对真实存在的本地主视频在整理前缓存 L1+L2 补全后的元数据，
+        供主视频被 move 移走后紧随其后的同目录异名或延迟伴随字幕回退同步。
+        """
+        if str(storage or "local").strip().lower() != "local":
+            return
+        try:
+            if not event_path.is_file():
+                return
+            main_meta = MetaInfoPath(event_path)
+            if not main_meta:
+                return
+            transfer_chain = TransferChain()
+            if hasattr(transfer_chain, "enrich_local_path_meta"):
+                transfer_chain.enrich_local_path_meta(
+                    meta=main_meta,
+                    file_path=event_path,
+                    fileitem=fileitem,
+                    filetype="file",
+                    sync_sibling_main=False,
+                )
+            dir_key = f"local:{event_path.parent.as_posix()}"
+            existing = dict(self._recent_main_metas.get(dir_key) or {})
+            if len(existing) >= 64 and event_path.as_posix() not in existing:
+                oldest_key = next(iter(existing))
+                existing.pop(oldest_key, None)
+            existing[event_path.as_posix()] = (fileitem, main_meta)
+            self._recent_main_metas[dir_key] = existing
+        except Exception as err:
+            logger.debug(f"缓存本地主视频元数据失败（{event_path}）：{err}")
+
+    def _resolve_cached_companion_meta(
+        self,
+        storage: str,
+        extra_fileitem: FileItem,
+        event_path: Path,
+    ) -> Optional[MetaBase]:
+        """
+        本地伴随字幕/外挂音轨触发整理时，若同目录主视频已被 move 移走，
+        从近期主视频缓存中按 stem 或同媒体身份匹配并同步其权威技术字段。
+        """
+        if str(storage or "local").strip().lower() != "local":
+            return None
+        try:
+            dir_key = f"local:{event_path.parent.as_posix()}"
+            cached_entries: Dict[str, Tuple[FileItem, MetaBase]] = (
+                self._recent_main_metas.get(dir_key) or {}
+            )
+            if not cached_entries:
+                return None
+            # 仅承接源文件已离开原目录（如被 move 移走）的近期主视频；主视频仍在磁盘时交由 do_transfer 正常匹配
+            moved_entries = [
+                (main_item, main_meta)
+                for raw_path, (main_item, main_meta) in cached_entries.items()
+                if not Path(raw_path).exists()
+            ]
+            if not moved_entries:
+                return None
+
+            matched_main_item = transfer_chain_mod.TransferChain.match_related_main_fileitem(
+                extra_fileitem=extra_fileitem,
+                main_fileitems=[item for item, _ in moved_entries],
+            )
+            if matched_main_item:
+                matched_meta = next(
+                    (
+                        main_meta
+                        for main_item, main_meta in moved_entries
+                        if main_item.path == matched_main_item.path
+                    ),
+                    None,
+                )
+                return deepcopy(matched_meta) if matched_meta else None
+
+            extra_meta = MetaInfoPath(event_path)
+            if not extra_meta:
+                return None
+            same_media_metas = [
+                main_meta
+                for _, main_meta in moved_entries
+                if transfer_chain_mod.TransferChain.is_same_media_meta(main_meta, extra_meta)
+            ]
+            if len(same_media_metas) == 1:
+                return transfer_chain_mod.TransferChain.sync_companion_meta(
+                    extra_meta, same_media_metas[0]
+                )
+        except Exception as err:
+            logger.debug(f"解析近期主视频伴随字幕缓存失败（{event_path}）：{err}")
+        return None
+
     def handle_file(self, storage: str, event_path: Path, file_size: float = None) -> bool:
         """
         整理一个文件。
@@ -192,18 +311,38 @@ class TransferDispatcher:
                     logger.info(f"开始整理蓝光原盘: {event_path}")
                 else:
                     logger.info(f"开始整理文件: {event_path}")
-                # 开始整理
-                TransferChain().do_transfer(
-                    fileitem=FileItem(
-                        storage=storage,
-                        path=src_path,
-                        type="file" if not is_bluray_folder else "dir",
-                        name=event_path.name,
-                        basename=event_path.stem,
-                        extension=event_path.suffix[1:],
-                        size=file_size
-                    )
+                fileitem = FileItem(
+                    storage=storage,
+                    path=src_path,
+                    type="file" if not is_bluray_folder else "dir",
+                    name=event_path.name,
+                    basename=event_path.stem,
+                    extension=event_path.suffix[1:],
+                    size=file_size,
                 )
+                is_video_file = not is_bluray_folder and self._is_video_path(event_path)
+                if is_video_file:
+                    self._cache_local_main_meta(storage, fileitem, event_path)
+                    # 主视频整理开启 sync_extra_files=True，同批次带走并同步同目录伴随字幕/音轨
+                    TransferChain().do_transfer(
+                        fileitem=fileitem,
+                        sync_extra_files=True,
+                    )
+                elif not is_bluray_folder and self._is_extra_path(event_path):
+                    companion_meta = self._resolve_cached_companion_meta(
+                        storage=storage,
+                        extra_fileitem=fileitem,
+                        event_path=event_path,
+                    )
+                    if companion_meta is not None:
+                        TransferChain().do_transfer(
+                            fileitem=fileitem,
+                            meta=companion_meta,
+                        )
+                    else:
+                        TransferChain().do_transfer(fileitem=fileitem)
+                else:
+                    TransferChain().do_transfer(fileitem=fileitem)
                 return True
             except Exception as e:
                 logger.error("目录监控整理文件发生错误：%s - %s" % (str(e), traceback.format_exc()))

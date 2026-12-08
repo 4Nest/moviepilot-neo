@@ -1,25 +1,34 @@
+from copy import deepcopy
 import fnmatch
 import math
 import mimetypes
 import posixpath
 import re
 from pathlib import Path
-from typing import Any, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException
 from starlette.background import BackgroundTask
 from starlette.responses import FileResponse, StreamingResponse
 
 from app import schemas
+from app.chain import transfer as transfer_chain_mod
 from app.chain.media import MediaChain
 from app.chain.storage import StorageChain
 from app.chain.transfer import TransferChain
 from app.core.config import settings
+from app.core.context import MediaInfo
+from app.core.meta import MetaBase
+from app.db.downloadhistory_oper import DownloadHistoryOper
 from app.db.models import User
 from app.db.user_oper import get_current_admin, get_current_admin_async
+from app.helper.directory import DirectoryHelper
+from app.helper.mediainfo_probe import is_mediainfo_probe_enabled
 from app.helper.progress import ProgressHelper
 from app.log import logger
+from app.modules.filemanager.transhandler import TransHandler
 from app.schemas.types import ProgressKey, StorageSchema
+from app.utils.media import resolve_media_identity
 from app.utils.string import StringUtils
 
 router = APIRouter()
@@ -298,7 +307,9 @@ def rename(
     # 重命名目录内文件
     if recursive:
         transferchain = TransferChain()
-        media_exts = settings.RMT_MEDIAEXT + settings.RMT_SUBEXT + settings.RMT_AUDIOEXT
+        media_exts = {ext.lower() for ext in (settings.RMT_MEDIAEXT or ())}
+        sub_exts = {ext.lower() for ext in (settings.RMT_SUBEXT or ())}
+        audio_exts = {ext.lower() for ext in (settings.RMT_AUDIOEXT or ())}
         # 递归修改目录内文件（智能识别命名）
         sub_files: Optional[List[schemas.FileItem]] = StorageChain().list_files(fileitem)
         if sub_files:
@@ -308,39 +319,259 @@ def rename(
             try:
                 total = len(sub_files)
                 handled = 0
+                mediainfo_probe_enabled = is_mediainfo_probe_enabled()
+                download_history_meta_cache: Dict[
+                    Tuple[str, str, Tuple[str, ...]], Optional[MetaBase]
+                ] = {}
+                try:
+                    downloadhis: Optional[DownloadHistoryOper] = DownloadHistoryOper()
+                except Exception as err:
+                    logger.debug(f"初始化 DownloadHistoryOper 失败，跳过 L1 补齐：{err}")
+                    downloadhis = None
+
+                # 分类待处理条目并确保先处理主视频/本地 BDMV，再处理伴随字幕与外挂音轨
+                rename_entries: List[Tuple[int, str, schemas.FileItem, Path]] = []
                 for sub_file in sub_files:
-                    handled += 1
-                    progress.update(
-                        value=handled / total * 100, text=f"正在处理 {sub_file.name} ..."
-                    )
-                    if sub_file.type == "dir":
-                        continue
-                    if not sub_file.extension:
-                        continue
-                    if f".{sub_file.extension.lower()}" not in media_exts:
-                        continue
                     sub_path = (
                         Path(sub_file.path)
                         if sub_file.path
                         else Path(fileitem.path) / (sub_file.name or "")
                     )
-                    context = MediaChain().recognize_by_path(
-                        sub_path,
-                        obtain_images=False,
+                    effective_storage = str(
+                        sub_file.storage or fileitem.storage or StorageSchema.Local.value
+                    ).strip().lower()
+                    if sub_file.type == "dir":
+                        if (
+                            effective_storage == StorageSchema.Local.value
+                            and transfer_chain_mod.TransferChain.is_local_bluray_dir(sub_path)
+                        ):
+                            rename_entries.append((0, "bluray_dir", sub_file, sub_path))
+                        else:
+                            handled += 1
+                            progress.update(
+                                value=handled / total * 100,
+                                text=f"正在处理 {sub_file.name} ...",
+                            )
+                        continue
+
+                    raw_ext = (
+                        f".{sub_file.extension.lstrip('.').lower()}"
+                        if sub_file.extension
+                        else sub_path.suffix.lower()
                     )
-                    if not context or not context.media_info:
-                        return schemas.Response(
-                            success=False, message=f"{sub_path.name} 未识别到媒体信息"
+                    if not raw_ext:
+                        handled += 1
+                        progress.update(
+                            value=handled / total * 100,
+                            text=f"正在处理 {sub_file.name} ...",
                         )
-                    new_path = transferchain.recommend_name(
-                        meta=context.meta_info, mediainfo=context.media_info
+                        continue
+                    if raw_ext in media_exts or raw_ext == ".webm":
+                        rename_entries.append((0, "media", sub_file, sub_path))
+                    elif raw_ext in sub_exts:
+                        rename_entries.append((1, "subtitle", sub_file, sub_path))
+                    elif raw_ext in audio_exts:
+                        rename_entries.append((1, "audio", sub_file, sub_path))
+                    else:
+                        handled += 1
+                        progress.update(
+                            value=handled / total * 100,
+                            text=f"正在处理 {sub_file.name} ...",
+                        )
+
+                rename_entries.sort(key=lambda entry: entry[0])
+                enriched_mains_by_dir: Dict[
+                    str, List[Tuple[schemas.FileItem, MetaBase, MediaInfo]]
+                ] = {}
+
+                for _, entry_kind, sub_file, sub_path in rename_entries:
+                    handled += 1
+                    progress.update(
+                        value=handled / total * 100, text=f"正在处理 {sub_file.name} ..."
                     )
-                    if not new_path:
-                        return schemas.Response(
-                            success=False, message=f"{sub_path.name} 未识别到新名称"
+                    resolved_item = schemas.FileItem(
+                        storage=sub_file.storage or fileitem.storage or StorageSchema.Local.value,
+                        type="dir" if entry_kind == "bluray_dir" else "file",
+                        path=sub_path.as_posix(),
+                        name=sub_file.name or sub_path.name,
+                        basename=sub_file.basename or (
+                            sub_path.name if entry_kind == "bluray_dir" else sub_path.stem
+                        ),
+                        extension=(
+                            None
+                            if entry_kind == "bluray_dir"
+                            else (sub_file.extension or sub_path.suffix.lstrip(".") or None)
+                        ),
+                    )
+                    dir_key = sub_path.parent.as_posix()
+
+                    if entry_kind in {"media", "bluray_dir"}:
+                        context = MediaChain().recognize_by_path(
+                            sub_path,
+                            obtain_images=False,
                         )
+                        if not context or not context.media_info:
+                            return schemas.Response(
+                                success=False, message=f"{sub_path.name} 未识别到媒体信息"
+                            )
+                        if context.meta_info and hasattr(transferchain, "enrich_local_path_meta"):
+                            transferchain.enrich_local_path_meta(
+                                meta=context.meta_info,
+                                file_path=sub_path,
+                                fileitem=resolved_item,
+                                mediainfo=context.media_info,
+                                filetype="dir" if entry_kind == "bluray_dir" else "file",
+                                download_history_oper=downloadhis,
+                                download_history_meta_cache=download_history_meta_cache,
+                                mediainfo_probe_enabled=mediainfo_probe_enabled,
+                                sync_sibling_main=False,
+                            )
+                        if entry_kind == "media" and context.meta_info:
+                            enriched_mains_by_dir.setdefault(dir_key, []).append(
+                                (resolved_item, deepcopy(context.meta_info), context.media_info)
+                            )
+                        new_path = transferchain.recommend_name(
+                            meta=context.meta_info, mediainfo=context.media_info
+                        )
+                        if not new_path:
+                            return schemas.Response(
+                                success=False, message=f"{sub_path.name} 未识别到新名称"
+                            )
+                        if entry_kind == "bluray_dir":
+                            media_root = DirectoryHelper.get_media_root_path(
+                                rename_format=settings.RENAME_FORMAT(context.media_info.type),
+                                rename_path=Path(new_path),
+                            )
+                            if media_root:
+                                target_name = media_root.name
+                            else:
+                                parents = Path(new_path).parents
+                                target_name = (
+                                    parents[1].name
+                                    if len(parents) > 2
+                                    else (parents[0].name if parents else Path(new_path).name)
+                                )
+                        else:
+                            target_name = Path(new_path).name
+                    else:
+                        # 伴随字幕/外挂音轨：优先同步同目录已补全主视频的权威技术字段
+                        dir_mains = enriched_mains_by_dir.get(dir_key, [])
+                        matched_main_tuple: Optional[
+                            Tuple[schemas.FileItem, MetaBase, MediaInfo]
+                        ] = None
+                        matched_by_stem = False
+                        if dir_mains:
+                            matched_main_item = (
+                                transfer_chain_mod.TransferChain.match_related_main_fileitem(
+                                    extra_fileitem=resolved_item,
+                                    main_fileitems=[m[0] for m in dir_mains],
+                                )
+                            )
+                            if matched_main_item:
+                                matched_main_tuple = next(
+                                    (
+                                        entry
+                                        for entry in dir_mains
+                                        if entry[0].path == matched_main_item.path
+                                    ),
+                                    None,
+                                )
+                                matched_by_stem = matched_main_tuple is not None
+
+                        context = MediaChain().recognize_by_path(
+                            sub_path,
+                            obtain_images=False,
+                        )
+                        if not matched_main_tuple and dir_mains and context and context.meta_info:
+                            same_media_matches = [
+                                entry
+                                for entry in dir_mains
+                                if transfer_chain_mod.TransferChain.is_same_media_meta(
+                                    entry[1], context.meta_info
+                                )
+                            ]
+                            if len(same_media_matches) == 1:
+                                matched_main_tuple = same_media_matches[0]
+                            elif context.media_info:
+                                # 中英文异名字幕（如 沙丘.mkv 配 Dune.2021.en.srt）：按已识别媒体身份 + 兼容季集回退匹配
+                                sub_identity = resolve_media_identity(media=context.media_info)
+                                if sub_identity and sub_identity[1]:
+                                    identity_matches = []
+                                    for entry in dir_mains:
+                                        if resolve_media_identity(media=entry[2]) != sub_identity:
+                                            continue
+                                        m_ep = getattr(entry[1], "begin_episode", None)
+                                        s_ep = getattr(context.meta_info, "begin_episode", None)
+                                        if (m_ep is None) != (s_ep is None) or (
+                                            m_ep is not None and int(m_ep) != int(s_ep)
+                                        ):
+                                            continue
+                                        m_se = getattr(entry[1], "begin_season", None)
+                                        s_se = getattr(context.meta_info, "begin_season", None)
+                                        if (
+                                            (m_se is None and s_se in (None, 1))
+                                            or (s_se is None and m_se in (None, 1))
+                                            or (
+                                                m_se is not None
+                                                and s_se is not None
+                                                and int(m_se) == int(s_se)
+                                            )
+                                        ):
+                                            identity_matches.append(entry)
+                                    if len(identity_matches) == 1:
+                                        matched_main_tuple = identity_matches[0]
+
+                        if matched_main_tuple:
+                            _, main_meta, main_mediainfo = matched_main_tuple
+                            sub_mediainfo = (
+                                context.media_info
+                                if (context and context.media_info)
+                                else main_mediainfo
+                            )
+                            if matched_by_stem or not (context and context.meta_info):
+                                sub_meta = deepcopy(main_meta)
+                            else:
+                                sub_meta = transfer_chain_mod.TransferChain.sync_companion_meta(
+                                    context.meta_info, main_meta
+                                )
+                            # 保留伴随文件自身文件名，确保 recommend_name 提取到正确扩展名
+                            sub_meta.title = sub_path.name
+                        else:
+                            if not context or not context.media_info:
+                                return schemas.Response(
+                                    success=False, message=f"{sub_path.name} 未识别到媒体信息"
+                                )
+                            sub_meta = context.meta_info
+                            sub_mediainfo = context.media_info
+                            if sub_meta and hasattr(transferchain, "enrich_local_path_meta"):
+                                transferchain.enrich_local_path_meta(
+                                    meta=sub_meta,
+                                    file_path=sub_path,
+                                    fileitem=resolved_item,
+                                    mediainfo=sub_mediainfo,
+                                    filetype="file",
+                                    download_history_oper=downloadhis,
+                                    download_history_meta_cache=download_history_meta_cache,
+                                    mediainfo_probe_enabled=False,
+                                    sync_sibling_main=False,
+                                )
+
+                        new_path = transferchain.recommend_name(
+                            meta=sub_meta, mediainfo=sub_mediainfo
+                        )
+                        if not new_path:
+                            return schemas.Response(
+                                success=False, message=f"{sub_path.name} 未识别到新名称"
+                            )
+                        if entry_kind == "subtitle":
+                            target_name = TransHandler.rename_subtitle_path(
+                                resolved_item, Path(new_path)
+                            ).name
+                        else:
+                            target_name = Path(new_path).name
+
                     ret: schemas.Response = rename(
-                        fileitem=sub_file, new_name=Path(new_path).name, recursive=False
+                        fileitem=sub_file, new_name=target_name, recursive=False
                     )
                     if not ret.success:
                         return schemas.Response(

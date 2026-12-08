@@ -31,6 +31,14 @@ from app.db.systemconfig_oper import SystemConfigOper
 from app.db.transferhistory_oper import TransferHistoryOper
 from app.helper.directory import DirectoryHelper, collect_shared_download_roots
 from app.helper.format import EpisodeFormatRuleHelper, FormatParser
+from app.helper import mediainfo_probe as mediainfo_probe_helper
+from app.helper.mediainfo_probe import (
+    copy_missing_tech_meta,
+    enrich_meta_from_download_history,
+    enrich_meta_from_mediainfo,
+    is_mediainfo_probe_enabled,
+    sync_companion_tech_meta,
+)
 from app.helper.progress import ProgressHelper
 from app.helper.words import WordsHelper
 from app.log import logger
@@ -179,9 +187,101 @@ SUBTITLE_STEM_TAGS = {
     "zh_sg",
     "zh_tw",
     "zho",
+    "chs&cht",
+    "chs-cht",
+    "chs_cht",
+    "sc_eng",
+    "sc-jp",
+    "tc_eng",
+    "tc-jp",
+    "中文",
     "中英",
     "中字",
     "中文字幕",
+    "中英双字",
+    "中英双语",
+    "双语",
+    "双语字幕",
+    "简",
+    "简中",
+    "简日",
+    "简繁",
+    "简英",
+    "简体",
+    "简体中文",
+    "简体中字",
+    "繁",
+    "繁中",
+    "繁日",
+    "繁英",
+    "繁体",
+    "繁体中文",
+    "繁体中字",
+    "日本語",
+    "日語",
+}
+# 动漫/野生字幕常见的括号语言尾缀（支持方括号、圆括号及中文全角括号）
+_SUBTITLE_BRACKET_TAIL_RE = re.compile(
+    r"[\s._\-]*(?:\[([^\[\]]+)\]|\(([^()]+)\)|【([^【】]+)】|（([^（）]+)）)\s*$"
+)
+# 短横线分隔时仅剥离无歧义字幕专属标记，避免误伤 "-HK"/"-CN" 或制作组名
+_SUBTITLE_HYPHEN_TAGS = frozenset({
+    "big5",
+    "chs",
+    "chs&cht",
+    "chs&eng",
+    "chs&jpn",
+    "chs-cht",
+    "chs-eng",
+    "chs-jpn",
+    "chs_cht",
+    "chs_eng",
+    "chs_jpn",
+    "cht",
+    "cht&eng",
+    "cht&jpn",
+    "cht-eng",
+    "cht-jpn",
+    "cht_eng",
+    "cht_jpn",
+    "default",
+    "forced",
+    "jpsc",
+    "jptc",
+    "sc",
+    "sc&eng",
+    "sc&jp",
+    "sc-eng",
+    "sc-jp",
+    "sc_eng",
+    "sc_jp",
+    "tc",
+    "tc&eng",
+    "tc&jp",
+    "tc-eng",
+    "tc-jp",
+    "tc_eng",
+    "tc_jp",
+    "zh-cn",
+    "zh-hans",
+    "zh-hant",
+    "zh-hk",
+    "zh-mo",
+    "zh-sg",
+    "zh-tw",
+    "zh_cn",
+    "zh_hans",
+    "zh_hant",
+    "zh_hk",
+    "zh_mo",
+    "zh_sg",
+    "zh_tw",
+    "中文",
+    "中英",
+    "中字",
+    "中文字幕",
+    "中英双字",
+    "中英双语",
     "双语",
     "双语字幕",
     "简中",
@@ -190,14 +290,32 @@ SUBTITLE_STEM_TAGS = {
     "简英",
     "简体",
     "简体中文",
+    "简体中字",
     "繁中",
     "繁日",
     "繁英",
     "繁体",
     "繁体中文",
+    "繁体中字",
     "日本語",
     "日語",
-}
+})
+
+
+def _sync_companion_tech_meta(
+    target: MetaBase,
+    source: MetaBase,
+    *,
+    override_physical: bool = True,
+) -> List[str]:
+    """
+    调用共享契约将主视频物理/发行/变体字段同步到伴随字幕或外挂音轨；
+    优先调用 ``sync_companion_tech_meta`` 覆盖冲突物理字段，兼容回退 ``copy_missing_tech_meta``。
+    """
+    sync_fn = getattr(mediainfo_probe_helper, "sync_companion_tech_meta", sync_companion_tech_meta)
+    if callable(sync_fn):
+        return sync_fn(target, source, override_physical=override_physical)
+    return copy_missing_tech_meta(target, source)
 
 
 class JobManager:
@@ -3481,11 +3599,36 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             target_value = normalizer(target_value)
         return source_value == target_value
 
+    @staticmethod
+    def __season_attr_compatible(source: MetaBase, target: MetaBase) -> bool:
+        """
+        比较起始季号；无显式季号（None）默认按第 1 季与 ``begin_season=1`` 兼容，
+        但绝不与第 2 季及以上或第 0 季（SP）混配。
+        """
+        source_season = getattr(source, "begin_season", None)
+        target_season = getattr(target, "begin_season", None)
+        if source_season is None and target_season is None:
+            return True
+        if source_season is None:
+            return int(target_season) == 1
+        if target_season is None:
+            return int(source_season) == 1
+        return int(source_season) == int(target_season)
+
     def __is_same_media_meta(
             self, source_meta: MetaBase, target_meta: MetaBase
     ) -> bool:
         """
         判断两个文件识别出的媒体身份是否一致。
+        """
+        return self.is_same_media_meta(source_meta, target_meta)
+
+    @classmethod
+    def is_same_media_meta(
+            cls, source_meta: MetaBase, target_meta: MetaBase
+    ) -> bool:
+        """
+        判断两个文件识别出的媒体身份是否一致（无显式季号默认与第 1 季兼容）。
         """
         if not source_meta or not target_meta:
             return False
@@ -3495,17 +3638,68 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 target_meta.name
         ):
             return False
-        if not self.__optional_attr_equal(source_meta, target_meta, "year", str):
+        if not cls.__optional_attr_equal(source_meta, target_meta, "year", str):
+            return False
+        if not cls.__season_attr_compatible(source_meta, target_meta):
             return False
         for attr in (
-                "begin_season",
                 "end_season",
                 "begin_episode",
                 "end_episode",
         ):
-            if not self.__optional_attr_equal(source_meta, target_meta, attr, int):
+            if not cls.__optional_attr_equal(source_meta, target_meta, attr, int):
                 return False
         return True
+
+    @staticmethod
+    def sync_companion_meta(
+            extra_meta: MetaBase,
+            main_meta: MetaBase,
+    ) -> MetaBase:
+        """
+        以主视频为权威来源同步伴随字幕或外挂音轨的技术/发行/变体字段，
+        同时保留伴随文件自身的 ``title``/``org_string``/``apply_words``，确保落盘与主视频 100% 同前缀。
+        """
+        synced_extra_meta = deepcopy(extra_meta)
+        _sync_companion_tech_meta(
+            synced_extra_meta,
+            main_meta,
+            override_physical=True,
+        )
+        # 对所有参与重命名模板的技术/发行/变体字段，均以主视频为唯一权威口径（含清除字幕自身误标字段）
+        for attr in (
+                "resource_type",
+                "resource_pix",
+                "resource_effect",
+                "video_encode",
+                "video_bit",
+                "audio_encode",
+                "fps",
+                "web_source",
+                "customization",
+                "content_variant",
+        ):
+            if hasattr(main_meta, attr) or hasattr(synced_extra_meta, attr):
+                setattr(synced_extra_meta, attr, getattr(main_meta, attr, None))
+        if hasattr(main_meta, "resource_team") or hasattr(synced_extra_meta, "resource_team"):
+            main_team = getattr(main_meta, "resource_team", None)
+            synced_extra_meta.resource_team = main_team
+            if main_team:
+                synced_extra_meta._release_group_source = (
+                    getattr(main_meta, "_release_group_source", None)
+                    or getattr(main_meta, "org_string", None)
+                    or getattr(main_meta, "title", None)
+                )
+            elif hasattr(synced_extra_meta, "_release_group_source"):
+                synced_extra_meta._release_group_source = None
+        # 若主视频与字幕因 begin_season=None vs 1 兼容匹配，对齐季号使季目录与 SxxExx 渲染一致
+        main_season = getattr(main_meta, "begin_season", None)
+        extra_season = getattr(synced_extra_meta, "begin_season", None)
+        if main_season is not None and extra_season is None:
+            synced_extra_meta.begin_season = main_season
+        elif main_season is None and extra_season == 1:
+            synced_extra_meta.begin_season = None
+        return synced_extra_meta
 
     @staticmethod
     def __get_file_key(fileitem: FileItem) -> Tuple[str, str]:
@@ -3524,17 +3718,83 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         return Path(file_name).stem.lower()
 
     @classmethod
+    def _strip_one_subtitle_tail_tag(cls, stem: str) -> Optional[str]:
+        """
+        从字幕主干最右侧剥离一层合法的语言/轨道尾缀；支持点分隔、动漫括号（如 [CHS]/[简日]/[GB]/[BIG5]）、
+        下划线（如 _sc/_tc/_chs/_cht/_sc_jp）及无歧义短横线尾缀。
+        """
+        if not stem:
+            return None
+
+        # 1. 点分隔尾缀（如 .zh-cn / .default / .chi / .chs&eng）
+        media_stem, separator, suffix = stem.rpartition(".")
+        if separator and media_stem and suffix in SUBTITLE_STEM_TAGS:
+            return media_stem
+
+        # 2. 括号尾缀（如 [CHS] / [CHT] / [简日] / [繁日] / [GB] / [BIG5] / (SC) / 【中字】）
+        bracket_match = _SUBTITLE_BRACKET_TAIL_RE.search(stem)
+        if bracket_match and bracket_match.start() > 0:
+            bracket_content = next(
+                (grp for grp in bracket_match.groups() if grp is not None),
+                "",
+            ).strip().lower()
+            if bracket_content in SUBTITLE_STEM_TAGS:
+                stripped = stem[: bracket_match.start()]
+                if stripped:
+                    return stripped
+
+        # 3. 下划线尾缀：优先尝试双段组合（如 _sc_jp / _zh_cn / _chs_eng），再尝试单段（如 _sc / _tc / _chs / _cht）
+        prefix_1, sep_1, seg_2 = stem.rpartition("_")
+        if sep_1 and prefix_1:
+            prefix_2, sep_2, seg_1 = prefix_1.rpartition("_")
+            if sep_2 and prefix_2 and f"{seg_1}_{seg_2}" in SUBTITLE_STEM_TAGS:
+                return prefix_2
+            if seg_2 in SUBTITLE_STEM_TAGS:
+                return prefix_1
+
+        # 4. 短横线无歧义字幕专属尾缀（如 -zh-cn / -chs / -cht / -sc / -tc / -简日）
+        h_prefix_1, h_sep_1, h_seg_2 = stem.rpartition("-")
+        if h_sep_1 and h_prefix_1:
+            h_prefix_2, h_sep_2, h_seg_1 = h_prefix_1.rpartition("-")
+            if h_sep_2 and h_prefix_2 and f"{h_seg_1}-{h_seg_2}" in _SUBTITLE_HYPHEN_TAGS:
+                return h_prefix_2
+            if h_seg_2 in _SUBTITLE_HYPHEN_TAGS:
+                return h_prefix_1
+
+        return None
+
+    @classmethod
+    def _iter_subtitle_candidate_stems(cls, subtitle_fileitem: FileItem) -> List[str]:
+        """
+        生成字幕从完整 stem 到彻底剥离尾缀的候选主干列表（从长到短去重），
+        既保留带地区/双字母片名的精确匹配，又覆盖多层语言标记剥离。
+        """
+        current_stem = cls.__get_file_stem(subtitle_fileitem)
+        if not current_stem:
+            return []
+        candidates = [current_stem]
+        while True:
+            stripped = cls._strip_one_subtitle_tail_tag(current_stem)
+            if not stripped or stripped == current_stem:
+                break
+            candidates.append(stripped)
+            current_stem = stripped
+        return candidates
+
+    @classmethod
     def __get_subtitle_media_stem(cls, subtitle_fileitem: FileItem) -> str:
         """
         获取字幕对应主视频的候选主干名。
         """
-        current_stem = cls.__get_file_stem(subtitle_fileitem)
-        while current_stem:
-            media_stem, separator, suffix = current_stem.rpartition(".")
-            if not separator or suffix not in SUBTITLE_STEM_TAGS:
-                return current_stem
-            current_stem = media_stem
-        return current_stem
+        candidates = cls._iter_subtitle_candidate_stems(subtitle_fileitem)
+        return candidates[-1] if candidates else ""
+
+    @classmethod
+    def get_subtitle_media_stem(cls, subtitle_fileitem: FileItem) -> str:
+        """
+        获取字幕剥离语言/默认/强制及常见动漫非点分隔尾缀后的主视频主干名。
+        """
+        return cls.__get_subtitle_media_stem(subtitle_fileitem)
 
     def __get_extra_media_stem(self, extra_fileitem: FileItem) -> str:
         """
@@ -3544,6 +3804,81 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             return self.__get_subtitle_media_stem(extra_fileitem)
         return self.__get_file_stem(extra_fileitem)
 
+    @classmethod
+    def _is_subtitle_ext_file(
+            cls,
+            fileitem: FileItem,
+            subtitle_exts: Optional[List[str]] = None,
+    ) -> bool:
+        """
+        按扩展名集合判断是否为字幕文件（兼容静态调用）。
+        """
+        ext = (
+            f".{fileitem.extension.lstrip('.').lower()}"
+            if fileitem and fileitem.extension
+            else (Path(fileitem.path).suffix.lower() if fileitem and fileitem.path else "")
+        )
+        if not ext:
+            return False
+        exts = subtitle_exts if subtitle_exts is not None else (settings.RMT_SUBEXT or [])
+        return ext in {e.lower() for e in exts}
+
+    @classmethod
+    def _is_audio_ext_file(
+            cls,
+            fileitem: FileItem,
+            audio_exts: Optional[List[str]] = None,
+    ) -> bool:
+        """
+        按扩展名集合判断是否为外挂音频文件（兼容静态调用）。
+        """
+        ext = (
+            f".{fileitem.extension.lstrip('.').lower()}"
+            if fileitem and fileitem.extension
+            else (Path(fileitem.path).suffix.lower() if fileitem and fileitem.path else "")
+        )
+        if not ext:
+            return False
+        exts = audio_exts if audio_exts is not None else (settings.RMT_AUDIOEXT or [])
+        return ext in {e.lower() for e in exts}
+
+    @classmethod
+    def match_related_main_fileitem(
+            cls,
+            extra_fileitem: FileItem,
+            main_fileitems: List[FileItem],
+            *,
+            subtitle_exts: Optional[List[str]] = None,
+            audio_exts: Optional[List[str]] = None,
+    ) -> Optional[FileItem]:
+        """
+        在候选主视频列表中查找与附加文件（字幕/外挂音轨）主干精确匹配的唯一主视频；
+        字幕按“原始完整 stem -> 逐层剥离尾缀”优先级匹配，防止误伤自带地区/语言词片名。
+        """
+        is_subtitle = cls._is_subtitle_ext_file(extra_fileitem, subtitle_exts=subtitle_exts)
+        is_audio = cls._is_audio_ext_file(extra_fileitem, audio_exts=audio_exts)
+        if not (is_subtitle or is_audio):
+            return None
+
+        candidate_stems = (
+            cls._iter_subtitle_candidate_stems(extra_fileitem)
+            if is_subtitle
+            else [cls.__get_file_stem(extra_fileitem)]
+        )
+        for candidate_stem in candidate_stems:
+            if not candidate_stem:
+                continue
+            matched_items = [
+                main_fileitem
+                for main_fileitem in main_fileitems
+                if cls.__get_file_stem(main_fileitem) == candidate_stem
+            ]
+            if len(matched_items) == 1:
+                return matched_items[0]
+            if len(matched_items) > 1:
+                return None
+        return None
+
     def __get_related_main_file_key(
             self,
             extra_fileitem: FileItem,
@@ -3552,22 +3887,249 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         """
         获取与附加文件名完全匹配的主视频键。
         """
-        if not (
-                self.__is_subtitle_file(extra_fileitem)
-                or self.__is_audio_file(extra_fileitem)
-        ):
-            return None
+        matched = self.match_related_main_fileitem(
+            extra_fileitem=extra_fileitem,
+            main_fileitems=main_fileitems,
+            subtitle_exts=self._subtitle_exts,
+            audio_exts=self._audio_exts,
+        )
+        return self.__get_file_key(matched) if matched else None
 
-        extra_media_stem = self.__get_extra_media_stem(extra_fileitem)
-        matched_items: List[FileItem] = []
-        for main_fileitem in main_fileitems:
-            main_stem = self.__get_file_stem(main_fileitem)
-            if main_stem and main_stem == extra_media_stem:
-                matched_items.append(main_fileitem)
+    @staticmethod
+    def is_local_bluray_dir(target_path: Path) -> bool:
+        """
+        判断本地路径是否为包含 BDMV 子目录的蓝光原盘目录。
+        """
+        try:
+            if not target_path.is_dir():
+                return False
+            if (target_path / "BDMV").is_dir():
+                return True
+            return any(
+                child.is_dir() and child.name.upper() == "BDMV"
+                for child in target_path.iterdir()
+            )
+        except OSError:
+            return False
 
-        if len(matched_items) != 1:
-            return None
-        return self.__get_file_key(matched_items[0])
+    def enrich_local_path_meta(
+            self,
+            meta: MetaBase,
+            file_path: Path,
+            *,
+            fileitem: Optional[FileItem] = None,
+            mediainfo: Optional[MediaInfo] = None,
+            filetype: Optional[str] = None,
+            download_hash: Optional[str] = None,
+            custom_words: Optional[List[str]] = None,
+            download_history_oper: Optional[DownloadHistoryOper] = None,
+            download_history_meta_cache: Optional[
+                Dict[Tuple[str, str, Tuple[str, ...]], Optional[MetaBase]]
+            ] = None,
+            mediainfo_probe_enabled: Optional[bool] = None,
+            rename_formats: Optional[List[str]] = None,
+            enable_download_history: bool = True,
+            sync_sibling_main: bool = False,
+    ) -> List[str]:
+        """
+        为本地路径（单文件、蓝光 BDMV 目录或伴随字幕）统一执行 L1 下载历史回填与 L2 MediaInfo 探针补齐，
+        供 ``/storage/rename``、``/transfer/name``、``/transfer/name/preview``、多选批量整理与目录监控共享。
+        """
+        if not meta or not file_path:
+            return []
+
+        storage = str((fileitem.storage if fileitem else None) or "local").strip().lower()
+        is_local = storage == "local"
+        try:
+            is_bluray_dir = (
+                is_local
+                and filetype != "file"
+                and (not fileitem or fileitem.type != "file")
+                and self.is_local_bluray_dir(file_path)
+            )
+        except OSError:
+            is_bluray_dir = False
+
+        try:
+            is_local_file = is_local and not is_bluray_dir and file_path.is_file()
+        except OSError:
+            is_local_file = False
+
+        filled: List[str] = []
+        history_cache = (
+            download_history_meta_cache
+            if download_history_meta_cache is not None
+            else {}
+        )
+        if enable_download_history:
+            try:
+                oper = download_history_oper or DownloadHistoryOper()
+                download_history = self._resolve_download_history(
+                    downloadhis=oper,
+                    file_path=file_path,
+                    bluray_dir=is_bluray_dir,
+                    download_hash=download_hash,
+                )
+            except Exception as err:
+                logger.debug(f"反查下载历史失败，跳过 L1 补齐（{file_path}）：{err}")
+                download_history = None
+            if download_history:
+                effective_custom_words = (
+                    custom_words
+                    if custom_words is not None
+                    else self._get_subscribe_custom_words(download_history)
+                )
+                filled.extend(
+                    enrich_meta_from_download_history(
+                        meta,
+                        download_history,
+                        custom_words=effective_custom_words,
+                        cache=history_cache,
+                    )
+                )
+
+        probe_on = (
+            is_mediainfo_probe_enabled()
+            if mediainfo_probe_enabled is None
+            else bool(mediainfo_probe_enabled)
+        )
+        if not is_local or (not is_bluray_dir and not is_local_file):
+            return filled
+
+        target_formats = rename_formats
+        if target_formats is None and mediainfo and getattr(mediainfo, "type", None):
+            target_formats = [settings.RENAME_FORMAT(mediainfo.type)]
+
+        ext = file_path.suffix.lower()
+        media_exts = {e.lower() for e in (settings.RMT_MEDIAEXT or [])}
+        sub_exts = {e.lower() for e in (settings.RMT_SUBEXT or [])}
+        audio_exts = {e.lower() for e in (settings.RMT_AUDIOEXT or [])}
+
+        # 本地伴随字幕/外挂音轨单路径查询：尝试匹配同目录主视频并同步其 L1+L2 权威技术字段
+        if sync_sibling_main and is_local_file and (ext in sub_exts or ext in audio_exts):
+            try:
+                sibling_mains = [
+                    FileItem(
+                        storage="local",
+                        type="file",
+                        path=sibling.as_posix(),
+                        name=sibling.name,
+                        basename=sibling.stem,
+                        extension=sibling.suffix.lstrip("."),
+                    )
+                    for sibling in file_path.parent.iterdir()
+                    if sibling.is_file()
+                    and (sibling.suffix.lower() in media_exts or sibling.suffix.lower() == ".webm")
+                ]
+            except OSError:
+                sibling_mains = []
+            if sibling_mains:
+                current_extra_item = FileItem(
+                    storage="local",
+                    type="file",
+                    path=file_path.as_posix(),
+                    name=file_path.name,
+                    basename=file_path.stem,
+                    extension=file_path.suffix.lstrip("."),
+                )
+                matched_main = self.match_related_main_fileitem(
+                    extra_fileitem=current_extra_item,
+                    main_fileitems=sibling_mains,
+                )
+                if not matched_main:
+                    same_media_mains: List[FileItem] = []
+                    for candidate in sibling_mains:
+                        candidate_meta = MetaInfoPath(
+                            Path(candidate.path),
+                            custom_words=custom_words,
+                        )
+                        if self.is_same_media_meta(candidate_meta, meta):
+                            same_media_mains.append(candidate)
+                    if len(same_media_mains) == 1:
+                        matched_main = same_media_mains[0]
+                if matched_main:
+                    main_path = Path(matched_main.path)
+                    main_meta = MetaInfoPath(main_path, custom_words=custom_words)
+                    if main_meta:
+                        self.enrich_local_path_meta(
+                            main_meta,
+                            main_path,
+                            fileitem=matched_main,
+                            mediainfo=mediainfo,
+                            filetype="file",
+                            download_hash=download_hash,
+                            custom_words=custom_words,
+                            download_history_oper=download_history_oper,
+                            download_history_meta_cache=history_cache,
+                            mediainfo_probe_enabled=probe_on,
+                            rename_formats=target_formats,
+                            enable_download_history=enable_download_history,
+                            sync_sibling_main=False,
+                        )
+                        synced = self.sync_companion_meta(meta, main_meta)
+                        for attr in (
+                                "resource_type",
+                                "resource_pix",
+                                "resource_effect",
+                                "video_encode",
+                                "video_bit",
+                                "audio_encode",
+                                "fps",
+                                "web_source",
+                                "customization",
+                                "content_variant",
+                                "resource_team",
+                                "_release_group_source",
+                                "begin_season",
+                        ):
+                            if hasattr(synced, attr):
+                                setattr(meta, attr, getattr(synced, attr, None))
+                        filled.append("companion_sync")
+            return filled
+
+        if not probe_on:
+            return filled
+
+        if is_bluray_dir:
+            probe_item = FileItem(
+                storage="local",
+                type="dir",
+                path=file_path.as_posix(),
+                name=file_path.name,
+                basename=file_path.name,
+            )
+            filled.extend(
+                enrich_meta_from_mediainfo(
+                    meta,
+                    probe_item,
+                    is_bluray_dir=True,
+                    rename_formats=target_formats,
+                    enabled=True,
+                )
+            )
+            return filled
+
+        if ext in {".strm", ".iso"} or (ext not in media_exts and ext != ".webm"):
+            return filled
+
+        probe_item = FileItem(
+            storage="local",
+            type="file",
+            path=file_path.as_posix(),
+            name=file_path.name,
+            basename=file_path.stem,
+            extension=file_path.suffix.lstrip("."),
+        )
+        filled.extend(
+            enrich_meta_from_mediainfo(
+                meta,
+                probe_item,
+                is_bluray_dir=False,
+                rename_formats=target_formats,
+                enabled=True,
+            )
+        )
+        return filled
 
     @staticmethod
     def __normalize_dir_path(dir_path: Union[str, Path]) -> str:
@@ -3849,24 +4411,76 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         # 汇总错误信息
         err_msgs: List[str] = []
         matched_episode_format_template = False
+        # 批次级缓存：L1 下载历史解析缓存与 L2 MediaInfo 探针开关快照
+        download_history_meta_cache: Dict[
+            Tuple[str, str, Tuple[str, ...]], Optional[MetaBase]
+        ] = {}
+        mediainfo_probe_enabled = is_mediainfo_probe_enabled()
+        known_rename_formats: Optional[List[str]] = (
+            [settings.RENAME_FORMAT(mediainfo.type)]
+            if mediainfo and getattr(mediainfo, "type", None)
+            else None
+        )
+
+        def _enrich_file_meta(
+                built_meta: MetaBase,
+                *,
+                custom_word_list: Optional[List[str]] = None,
+                file_download_history: Optional[DownloadHistory] = None,
+                current_file_item: Optional[FileItem] = None,
+                is_bluray_dir: bool = False,
+        ) -> MetaBase:
+            """
+            先用下载历史种子名/副标题做 L1 空位回填，若开启开关且模板仍缺物理参数，再按需做 L2 MediaInfo 本地探针补齐。
+            """
+            if file_download_history:
+                enrich_meta_from_download_history(
+                    built_meta,
+                    file_download_history,
+                    custom_words=custom_word_list,
+                    cache=download_history_meta_cache,
+                )
+            if (
+                    mediainfo_probe_enabled
+                    and current_file_item
+                    and (is_bluray_dir or self.__is_media_file(current_file_item))
+            ):
+                enrich_meta_from_mediainfo(
+                    built_meta,
+                    current_file_item,
+                    is_bluray_dir=is_bluray_dir,
+                    rename_formats=known_rename_formats,
+                    enabled=True,
+                )
+            return built_meta
 
         def _build_file_meta(
                 source_path: Path,
                 custom_word_list: Optional[List[str]] = None,
+                *,
+                file_download_history: Optional[DownloadHistory] = None,
+                current_file_item: Optional[FileItem] = None,
+                is_bluray_dir: bool = False,
         ) -> Optional[MetaBase]:
             """
-            构建整理任务使用的文件元数据，并应用手动季集/自定义格式覆盖。
+            构建整理任务使用的文件元数据，并应用手动季集/自定义格式覆盖及 L1/L2 缺参补全。
             """
             built_meta = deepcopy(meta) if meta else _build_path_meta(
                 source_path, custom_word_list=custom_word_list
             )
             if not built_meta:
                 return None
-            if not meta:
-                # _build_path_meta 已经应用过手动季集/自定义格式覆盖；
-                # 这里避免再次偏移集数，导致手动整理的集数偏移翻倍。
-                return built_meta
-            return _apply_meta_overrides(built_meta, source_path)
+            if meta:
+                built_meta = _apply_meta_overrides(built_meta, source_path)
+            if not built_meta:
+                return None
+            return _enrich_file_meta(
+                built_meta,
+                custom_word_list=custom_word_list,
+                file_download_history=file_download_history,
+                current_file_item=current_file_item,
+                is_bluray_dir=is_bluray_dir,
+            )
 
         def _build_path_meta(
                 source_path: Path,
@@ -4062,6 +4676,9 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 custom_word_list=_get_cached_subscribe_custom_words(
                     main_download_history
                 ),
+                file_download_history=main_download_history,
+                current_file_item=main_fileitem,
+                is_bluray_dir=main_bluray_dir,
             )
 
         def _append_item(
@@ -4188,6 +4805,41 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                             )
                             if main_meta:
                                 inherited_map[self.__get_file_key(current_item)] = deepcopy(main_meta)
+                        elif sibling_main_items:
+                            # 严格/非点剥离 stem 未命中时，回退按同媒体身份匹配同目录唯一主视频
+                            current_path = Path(current_item.path)
+                            current_download_history = _resolve_cached_download_history(
+                                downloadhis=download_history_oper,
+                                target_file_path=current_path,
+                                is_bluray_dir=False,
+                                target_download_hash=download_hash,
+                            )
+                            current_custom_words = _get_cached_subscribe_custom_words(
+                                current_download_history
+                            )
+                            extra_meta = _build_path_meta(
+                                current_path,
+                                custom_word_list=current_custom_words,
+                            )
+                            if extra_meta:
+                                matched_main_items: List[FileItem] = []
+                                for sibling_main in sibling_main_items:
+                                    sibling_path_meta = _build_path_meta(
+                                        Path(sibling_main.path),
+                                        custom_word_list=current_custom_words,
+                                    )
+                                    if self.__is_same_media_meta(sibling_path_meta, extra_meta):
+                                        matched_main_items.append(sibling_main)
+                                if len(matched_main_items) == 1:
+                                    main_meta = _build_main_meta(
+                                        matched_main_items[0],
+                                        False,
+                                        download_history_oper,
+                                    )
+                                    if main_meta:
+                                        inherited_map[self.__get_file_key(current_item)] = (
+                                            self.sync_companion_meta(extra_meta, main_meta)
+                                        )
                         return list(items), inherited_map
 
             if not main_items:
@@ -4231,6 +4883,9 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 main_meta = _build_file_meta(
                     main_path,
                     custom_word_list=subscribe_custom_words,
+                    file_download_history=main_download_history,
+                    current_file_item=main_item,
+                    is_bluray_dir=main_bluray_dir,
                 )
                 if not main_meta:
                     continue
@@ -4238,6 +4893,8 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 dir_key = self.__get_file_parent_key(main_item)
                 main_fileitems = main_items_by_dir.get(dir_key) or [main_item]
                 main_file_key = self.__get_file_key(main_item)
+                # 缓存已补全的主视频元数据，主循环直接复用避免重复探针
+                inherited_map[main_file_key] = deepcopy(main_meta)
                 for extra_item, extra_bluray_dir in extra_items_by_dir.get(dir_key, []):
                     if self.__get_file_key(extra_item) in seen_file_keys:
                         continue
@@ -4256,14 +4913,18 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                                 inherited_map[self.__get_file_key(extra_item)] = deepcopy(main_meta)
                         continue
 
-                    if single_file_mode or not sync_extra_files:
+                    if single_file_mode:
                         continue
 
                     extra_meta = _get_cached_extra_meta(
                         Path(extra_item.path),
                         subscribe_custom_words,
                     )
-                    if not self.__is_same_media_meta(main_meta, extra_meta):
+                    matched_same_media = self.__is_same_media_meta(main_meta, extra_meta)
+                    # 外部显式传入 meta 整理单主视频目录时，将同目录未认领伴随字幕也同步绑定到该唯一主视频
+                    if not matched_same_media and not (
+                            meta is not None and len(main_fileitems) == 1
+                    ):
                         continue
                     if _append_item(
                             planned_items,
@@ -4271,7 +4932,12 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                             extra_item,
                             extra_bluray_dir,
                     ):
-                        inherited_map[self.__get_file_key(extra_item)] = deepcopy(extra_meta)
+                        if meta is not None:
+                            inherited_map[self.__get_file_key(extra_item)] = deepcopy(main_meta)
+                        else:
+                            inherited_map[self.__get_file_key(extra_item)] = (
+                                self.sync_companion_meta(extra_meta, main_meta)
+                            )
 
             for item, is_bluray_dir in items:
                 _append_item(planned_items, seen_file_keys, item, is_bluray_dir)
@@ -4393,22 +5059,22 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                     target_download_hash=download_hash,
                 )
 
-                if not meta:
-                    # 文件元数据(优先使用订阅识别词)
-                    inherited_meta = inherited_meta_map.get(
-                        self.__get_file_key(file_item)
-                    )
-                    if inherited_meta:
-                        file_meta = deepcopy(inherited_meta)
-                    else:
-                        file_meta = _build_file_meta(
-                            file_path,
-                            custom_word_list=_get_cached_subscribe_custom_words(
-                                download_history
-                            ),
-                        )
+                # 统一优先复用规划阶段已同步/补全的元数据（含外部显式传 meta 时的目录伴随字幕同步）
+                inherited_meta = inherited_meta_map.get(
+                    self.__get_file_key(file_item)
+                )
+                if inherited_meta:
+                    file_meta = deepcopy(inherited_meta)
                 else:
-                    file_meta = _build_file_meta(file_path)
+                    file_meta = _build_file_meta(
+                        file_path,
+                        custom_word_list=_get_cached_subscribe_custom_words(
+                            download_history
+                        ),
+                        file_download_history=download_history,
+                        current_file_item=file_item,
+                        is_bluray_dir=bluray_dir,
+                    )
 
                 if not file_meta:
                     all_success = False
@@ -4929,6 +5595,7 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             bangumiid: Optional[int] = None,
             anilistid: Optional[int] = None,
             reorganize: Optional[bool] = False,
+            meta: MetaBase = None,
     ) -> Tuple[bool, Union[str, dict]]:
         """
         手动整理，支持复杂条件，带进度显示
@@ -4989,6 +5656,7 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             # 开始整理
             state, errmsg = self.do_transfer(
                 fileitem=fileitem,
+                meta=meta,
                 target_storage=target_storage,
                 target_path=target_path,
                 mediainfo=mediainfo,
@@ -5019,6 +5687,7 @@ class TransferChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             # 没有输入TMDBID时，按文件识别
             state, errmsg = self.do_transfer(
                 fileitem=fileitem,
+                meta=meta,
                 target_storage=target_storage,
                 target_path=target_path,
                 media_source=media_source,

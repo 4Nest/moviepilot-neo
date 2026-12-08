@@ -96,7 +96,7 @@ class ReleaseGroupsMatcher(metaclass=Singleton):
         "totheglory": ['TTG', 'WiKi', 'NGB', 'DoA', '(?:ARi|ExRE)N'],
         "U2": ['U2'],
         "ultrahd": [],
-        "others": ['B(?:MDru|eyondHD|TN)', 'C(?:fandora|trlhd|MRG|HORTLE)', 'DON', 'EDITH', 'EVO', 'FLUX',
+        "others": ['B(?:MDru|eyondHD|TN)', 'C(?:fandora|trlhd|MRG|HORTLE)', 'DON', 'EDITH', 'EPSiLON', 'EVO', 'FLUX',
                    'F(?:raMeSToR|ULLBRUTALiTY)', 'HONE(?:yG|)', 'Kitsune', 'MMR',
                    'N(?:oGroup|T(?:b|G))', 'PandaMoon', 'playWEB', 'RAWR', 'SMURF',
                    'T(?:EPES|MT|aengoo|rollHD)', 'VARYG', 'ZmWeb'],

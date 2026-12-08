@@ -196,6 +196,20 @@ def _is_safe_http_url(url: Optional[str]) -> bool:
         return False
 
 
+def _is_safe_button_url(url: Optional[str]) -> bool:
+    """判断按钮链接是否为 Telegram 允许的 http/https/tg:// 地址。"""
+    if not url:
+        return False
+    raw = str(url).strip()
+    if _is_safe_http_url(raw):
+        return True
+    try:
+        parsed = urlparse(raw)
+        return parsed.scheme == "tg" and bool(parsed.netloc or parsed.path)
+    except ValueError:
+        return False
+
+
 def _inline_markdown_to_rich_html(text: str) -> str:
     """将常见行内 Markdown（代码、粗体、删除线、链接）安全转为 Rich HTML。"""
     if not text:
@@ -1605,7 +1619,10 @@ def render_rich_button_rows_html(
                 style_attr = f' style="{style}"'
 
             if button.get("url"):
-                href = escape_rich_html(str(button["url"]))
+                raw_url = str(button["url"]).strip()
+                if not _is_safe_button_url(raw_url):
+                    continue
+                href = escape_rich_html(raw_url)
                 if style == "link":
                     style_attr = ""
                 btn_tags.append(
@@ -2000,7 +2017,10 @@ def build_inline_keyboard_dict(
                 continue
             item: Dict[str, Any] = {"text": str(button["text"])}
             if button.get("url"):
-                item["url"] = str(button["url"])
+                raw_url = str(button["url"]).strip()
+                if not _is_safe_button_url(raw_url):
+                    continue
+                item["url"] = raw_url
             elif button.get("copy_text") is not None:
                 if not allow_extended:
                     # 旧服务端不支持 copy_text；若有备用 callback_data 则回退，否则跳过该按钮

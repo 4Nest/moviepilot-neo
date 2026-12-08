@@ -327,3 +327,103 @@ def test_dual_reorganize_idempotence_subtitles_and_ma10p() -> None:
     r_ma10, p_ma10 = _parse_both("[VCB-Studio] Jujutsu Kaisen [01][Ma10p_1080p][x265_flac].mkv")
     assert r_ma10.video_bit == p_ma10.video_bit == "10bit"
     assert ContentVariantMatcher().match("大侦探 - S10E01 - [2160p] [Airport].default.chi.zh-cn.ass", rules=()) == "Airport"
+
+
+def test_dual_glued_codec_dot_x26x_epsilon_bluray_uhd_diy_and_extra_codecs() -> None:
+    """验证审计确认的 5 项 MetaInfo 双端确定性修复（粘连编码、x.264/x.265、EPSiLON、Blu-ray.UHD.DIY、VP9/MP3/ALAC/EAC3）。"""
+    clear_content_variant_cache()
+    clear_rust_parse_options_cache()
+
+    # 1. DDP5.1H.264 粘连编码（Rust/Python 100% 一致）
+    r_glued, p_glued = _parse_both("Glued.Codec.S01E01.2024.1080p.WEB-DL.DDP5.1H.264-ADWeb.mkv")
+    assert r_glued.audio_encode == p_glued.audio_encode == "DDP 5.1"
+    assert r_glued.video_encode == p_glued.video_encode == "H264"
+
+    # 2. x.265 / x.264 / 10bit.x.265 点分隔编码双端不丢失
+    r_x265, p_x265 = _parse_both("Dot.Codec.2024.1080p.BluRay.x.265.10bit.AAC-FRDS.mkv")
+    assert r_x265.video_encode == p_x265.video_encode == "x265 10bit"
+    assert r_x265.video_bit == p_x265.video_bit == "10bit"
+
+    r_x264, p_x264 = _parse_both("Dot.Codec.2024.1080p.BluRay.x.264.AC3-CMCT.mkv")
+    assert r_x264.video_encode == p_x264.video_encode == "x264"
+
+    r_prebit, p_prebit = _parse_both("Dot.Codec.2024.1080p.BluRay.10bit.x.265.AAC-FRDS.mkv")
+    assert r_prebit.video_encode == p_prebit.video_encode == "x265 10bit"
+
+    # 3. 国外 REMUX 主流官组 EPSiLON
+    r_eps, p_eps = _parse_both(
+        "The.Dark.Knight.2008.2160p.UHD.BluRay.REMUX.HEVC.HDR.DTS-HD.MA.5.1-EPSiLON.mkv"
+    )
+    assert r_eps.resource_team == p_eps.resource_team == "EPSiLON"
+
+    # 4. 蓝光原盘 Blu-ray.UHD.DIY 词序
+    r_diy, p_diy = _parse_both(
+        "Top.Gun.Maverick.2022.2160p.Blu-ray.UHD.DIY.HEVC.TrueHD.7.1.Atmos-Group.mkv"
+    )
+    assert r_diy.resource_type == p_diy.resource_type == "UHD BluRay DIY"
+
+    # 5. VP9 / MP3 / ALAC / EAC3 幂等回读且不误伤普通片名
+    r_vp9, p_vp9 = _parse_both("Movie.2024.1080p.WEB-DL.VP9.10bit.EAC3.5.1-GRP.mkv")
+    assert r_vp9.video_encode == p_vp9.video_encode == "VP9 10bit"
+    assert r_vp9.video_bit == p_vp9.video_bit == "10bit"
+    assert r_vp9.audio_encode == p_vp9.audio_encode == "EAC3 5.1"
+
+    r_mp3, p_mp3 = _parse_both("Movie.2024.1080p.WEB-DL.H264.MP3.2.0-GRP.mkv")
+    assert r_mp3.audio_encode == p_mp3.audio_encode == "MP3 2.0"
+
+    r_alac, p_alac = _parse_both("Movie.2024.1080p.WEB-DL.H264.ALAC.2.0-GRP.mkv")
+    assert r_alac.audio_encode == p_alac.audio_encode == "ALAC 2.0"
+
+    r_guard, p_guard = _parse_both("VP9.Documentary.2024.1080p.WEB-DL.H264.AAC-GRP.mkv")
+    assert r_guard.en_name == p_guard.en_name == "Vp9 Documentary"
+    assert r_guard.video_encode == p_guard.video_encode == "H264"
+
+
+def test_dual_mixed_range_season_pack_variant_guardrails() -> None:
+    """验证整季与范围混装包护栏（主标题、副标题、路径父目录）在 Rust 与 Python 双端 0 误标。"""
+    clear_content_variant_cache()
+    clear_rust_parse_options_cache()
+
+    mixed_title_cases = [
+        ("再见爱人4 全12期 含加更版/先导片 1080P WEB-DL", None),
+        ("某综艺 第一季 1-12期 + 纯享 1080p", None),
+        ("某综艺 第一季 第1-12期 附先导片 1080p", None),
+        ("某综艺 S01E01-E12 含加更 1080p", None),
+        ("某综艺 S01E01-E12 含加更版/先导片 1080p", None),
+        ("某综艺 S01E01-E12 + 纯享 1080p", None),
+        ("某综艺 先导片+1-12期 1080p", None),
+        ("某综艺 先导片+S01E01-E12 1080p", None),
+        ("Show.S01E01-E12.2024.1080p.WEB-DL 含Plus", None),
+        ("Show.S01.2024.1080p.WEB-DL", "某综艺 第一季 1-12期 + 纯享"),
+        ("Show.S01E01-E12.2024.1080p.WEB-DL", "某综艺 第一季 第1-12期 附先导片"),
+        ("Show.S01E01-E12.2024.1080p.WEB-DL", "某综艺 第一季 含加更版/先导片"),
+        ("Show.S01E05.mkv", "某综艺 第一季 1-12期 + 纯享"),
+        ("Show.S01E05.mkv", "某综艺 第一季 第1-12期 附先导片"),
+        ("Show.S01E05.mkv", "再见爱人4 全12期 含加更版/先导片 1080P WEB-DL"),
+    ]
+    for title, subtitle in mixed_title_cases:
+        r_meta, p_meta = _parse_both(title, subtitle=subtitle)
+        assert r_meta.content_variant is None, (title, subtitle)
+        assert p_meta.content_variant is None, (title, subtitle)
+
+    # 范围混装父目录不污染子集正片
+    for path_str in [
+        "/downloads/再见爱人4 全12期 含加更版/再见爱人4 第01期 1080P.mp4",
+        "/downloads/某综艺 1-12期 + 纯享/Show.S01E05.1080p.mkv",
+        "/downloads/某综艺 第1-12期 附先导片/Show.S01E05.1080p.mkv",
+        "/downloads/某综艺 S01E01-E12 含加更/Show.S01E05.1080p.mkv",
+    ]:
+        r_path, p_path = _parse_path_both(Path(path_str))
+        assert r_path.content_variant is None, path_str
+        assert p_path.content_variant is None, path_str
+
+    # 合法纯衍生范围包（无混装连接词或前置衍生词）继续保留变体识别
+    for pos_title, expected in [
+        ("奔跑吧 第01-02期 加更版 1080p", "Plus"),
+        ("奔跑吧 S14E01-E02 加更版 1080p", "Plus"),
+        ("现在就出发 加更版 1-12期 2160p-ADWeb", "Plus"),
+        ("Show.S01E01-E02.Plus.2026.2160p.WEB-DL-ADWeb.mkv", "Plus"),
+    ]:
+        r_pos, p_pos = _parse_both(pos_title)
+        assert r_pos.content_variant == expected, pos_title
+        assert p_pos.content_variant == expected, pos_title

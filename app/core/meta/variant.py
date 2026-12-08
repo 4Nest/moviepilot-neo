@@ -179,7 +179,7 @@ _SLOT_WESTERN_CONTEXT_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:"
     r"AMZN|NF|DSNP|ATVP|HULU|PBS|CBC|ITV|ITVX|DISC|"
     r"RAWR|NTb|FLUX|BTN|DARKFLiX|EDITH|PCOK|HMAX|PMTP|ALL4|BBC|SAiNT|ZdS|"
-    r"TEPES|SMURF|VARYG|CMRG|EVO|DON|CtrlHD|FraMeSToR|Kitsune|"
+    r"TEPES|SMURF|VARYG|CMRG|EVO|EPSiLON|DON|CtrlHD|FraMeSToR|Kitsune|"
     r"Netflix|Amazon|Disney|Hulu|Peacock|Paramount|Showtime|HBOMax|Apple[\s._\-]TV"
     r")(?![A-Za-z0-9])",
     re.IGNORECASE | re.ASCII,
@@ -357,6 +357,7 @@ _RENAMED_SLOT_GROUP_EXCLUDED: frozenset[str] = frozenset({
     "don",
     "dream",
     "edith",
+    "epsilon",
     "evo",
     "flux",
     "framestor",
@@ -759,29 +760,58 @@ _SUBTITLE_MAIN_PROGRAM_RE = re.compile(r"(?<!非)(?<!不是)(?<!并非)正片")
 _SUBTITLE_SEASON_HEADER_RE = re.compile(
     r"(?:第\s*[0-9一二三四五六七八九十百零两兩〇]+\s*季|(?:19|20)\d{2}\s*年?度?)"
 )
-# 2. 整季包/原盘特征，命中时剥离「含/附/带/追加/全花絮/导评/+加更/先导片+/花絮中字」等附赠声明段
+# 2. 整季包/范围混装包/原盘特征，命中时剥离「含/附/带/追加/全花絮/导评/+加更/先导片+/花絮中字」等附赠声明段
 _SUBTITLE_FULL_SEASON_PACK_RE = re.compile(
     r"(?:全|共)\s*[0-9一二三四五六七八九十百零两兩〇]+\s*[期集话話]|全集|全季|合集"
+)
+_RANGE_EPISODE_PACK_RE = re.compile(
+    r"(?:^|[^0-9\-])(?P<cn_range>(?:第\s*)?[0-9一二三四五六七八九十百零两兩〇]+\s*[期集话話]?\s*[-~～–—至]\s*(?:第\s*)?[0-9一二三四五六七八九十百零两兩〇]+\s*[期集话話])|"
+    r"(?:^|[^A-Za-z0-9])(?P<en_range>(?:S\d{1,4}[\s._\-]?)?EP?\d{1,4}(?:\s*[-~～–—至]\s*(?:S\d{1,4}[\s._\-]?)?EP?\d{1,4}|[-~～–—至]\d{1,3}))(?=$|[^A-Za-z0-9])",
+    re.IGNORECASE,
+)
+_RANGE_PACK_MIXED_AFTER_RE = re.compile(
+    r"(?:内含|另附|附赠|附贈|附带|附帶|赠送|贈送|追加|含|附|带|帶)\s*\S|"
+    r"全花絮|导评|導評|"
+    r"[+＋/／&＆及和]\s*(?:先导片|超前营业|超前营夜|超前企划|超前彩蛋|超前探班|超长营业|"
+    r"特别加更|加更版?|加时版?|加码|舞台纯享版?|纯享版?|直拍|沉浸版|花絮(?:中字|字幕)?|"
+    r"番外|未播|彩蛋|特辑|精编版?|精剪版?|精华版?|衍生|抢[鲜先]版?|抢先逛|陪看|观演区|"
+    r"福利篇|会员精选|会员版|VIP版|评论|評論|导评|導評|Plus|Pure|Preview|Extra|Pilot|Bonus|Special)",
+    re.IGNORECASE,
 )
 _SUBTITLE_STANDALONE_BONUS_DISC_RE = re.compile(
     r"(?<![含附带帶加])(?:花絮[碟盘盤]|特典[碟盘盤]|Bonus[\s._\-]+Disc)",
     re.IGNORECASE,
 )
-_TITLE_SINGLE_EPISODE_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:S\d{1,4}[\s._\-]?EP?\d{1,4}|EP?\d{1,4})(?![A-Za-z0-9])",
+_TITLE_EPISODE_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?P<ep>S\d{1,4}[\s._\-]?EP?\d{1,4}|EP?\d{1,4})(?![A-Za-z0-9])",
+    re.IGNORECASE | re.ASCII,
+)
+_EPISODE_RANGE_AFTER_RE = re.compile(
+    r"^(?:\s*[\-~～–—至]\s*(?:S\d{1,4}[\s._\-]?)?EP?\d{1,4}(?=$|[^0-9A-Za-z])|"
+    r"[\-~～–—至]\d{1,3}(?=$|[^0-9A-Za-z]))",
+    re.IGNORECASE | re.ASCII,
+)
+_EPISODE_RANGE_BEFORE_RE = re.compile(
+    r"EP?\d{1,4}\s*[\-~～–—至]\s*$",
     re.IGNORECASE | re.ASCII,
 )
 _SUBTITLE_PACK_OR_DISC_RE = re.compile(
     r"(?:全|共)\s*[0-9一二三四五六七八九十百零两兩〇]+\s*[期集话話]|全集|全季|合集|原[盘盤]|打包|(?<![A-Za-z0-9])(?:Complete|DIY)(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
+_SUBTITLE_LEADING_JOINED_BONUS_TAIL_RE = re.compile(
+    r"(?:(?:先导片|超前营业|超前营夜|超前企划|超前彩蛋|超前探班|加更版?|舞台纯享版?|纯享版?|花絮|番外|彩蛋|特辑|衍生|抢[鲜先]版?)\s*[+＋/／&＆及和]\s*)+$"
+)
 _SUBTITLE_LEADING_JOINED_BONUS_RE = re.compile(
-    r"(?:(?:先导片|超前营业|超前营夜|超前企划|超前彩蛋|超前探班|加更版?|舞台纯享版?|纯享版?|花絮|番外|彩蛋|特辑|衍生|抢[鲜先]版?)\s*[+/／&＆及和]\s*)+"
-    r"(?=(?:全|共)\s*[0-9一二三四五六七八九十百零两兩〇]+\s*[期集话話]|全集|全季|合集)"
+    r"(?:(?:先导片|超前营业|超前营夜|超前企划|超前彩蛋|超前探班|加更版?|舞台纯享版?|纯享版?|花絮|番外|彩蛋|特辑|衍生|抢[鲜先]版?)\s*[+＋/／&＆及和]\s*)+"
+    r"(?=(?:全|共)\s*[0-9一二三四五六七八九十百零两兩〇]+\s*[期集话話]|全集|全季|合集|"
+    r"(?:第\s*)?[0-9一二三四五六七八九十百零两兩〇]+\s*[期集话話]?\s*[-~～–—至]\s*(?:第\s*)?[0-9一二三四五六七八九十百零两兩〇]+\s*[期集话話]|"
+    r"(?:S\d{1,4}[\s._\-]?)?EP?\d{1,4}(?:\s*[-~～–—至]\s*(?:S\d{1,4}[\s._\-]?)?EP?\d{1,4}|[-~～–—至]\d{1,3})(?=$|[^A-Za-z0-9]))",
+    re.IGNORECASE,
 )
 _SUBTITLE_BONUS_CLAUSE_RE = re.compile(
-    r"[\s\[【(（|｜/+,，、]*"
-    r"(?:(?:内含|另附|附赠|附贈|附带|附帶|赠送|贈送|追加|含|附|带|帶)(?=[^\s])|全花絮|导评|導評).*$"
+    r"[\s\[【(（|｜/+＋,，、]*"
+    r"(?:(?:内含|另附|附赠|附贈|附带|附帶|赠送|贈送|追加|含|附|带|帶)(?=\s*\S)|全花絮|导评|導評).*$"
 )
 _SUBTITLE_BRACKET_BONUS_RE = re.compile(
     r"[【\[（(][^】\]）)]*(?:花絮(?:中字|字幕)|导评|導評)[^】\]）)]*[】\]）)]"
@@ -790,7 +820,9 @@ _SUBTITLE_PARTIAL_VARIANT_NOTE_RE = re.compile(
     r"\*?[^\s*|｜]*部分(?:加更|花絮|特辑)[^\s*|｜]*\*?"
 )
 _SUBTITLE_JOINED_BONUS_RE = re.compile(
-    r"(?:\s*[+/／&＆及和]\s*(?:评论|評論|导评|導評|花絮(?:中字|字幕)?|加更版?|特辑|番外|彩蛋|纯享版?|先导片|衍生))+"
+    r"(?:\s*[+＋/／&＆及和]\s*(?:评论|評論|导评|導評|花絮(?:中字|字幕)?|特别加更|加更版?|加时版?|加码|"
+    r"特辑|番外|未播|彩蛋|舞台纯享版?|纯享版?|直拍|沉浸版|先导片|超前营业|超前营夜|超前企划|超前彩蛋|"
+    r"超前探班|超长营业|抢[鲜先]版?|抢先逛|陪看|观演区|福利篇|精编版?|精剪版?|精华版?|会员精选|会员版|VIP版|衍生))+"
 )
 _SUBTITLE_BONUS_SUB_TAG_RE = re.compile(r"花絮(?:中字|字幕)")
 
@@ -1067,6 +1099,7 @@ def extract_matched_variant_tokens(
     def _collect(text: str) -> None:
         cleaned = _AT_GROUP_RE.sub("", text) if "@" in text else text
         se_match = _SE_ANCHOR_RE.search(cleaned)
+        main_season_pack_end = _find_main_season_pack_end(cleaned)
         if normalized_rules:
             bundle = _compile_custom_rules_cached(normalized_rules)
             if bundle.rules and (bundle.prefilter is None or bundle.prefilter.search(cleaned)):
@@ -1088,8 +1121,10 @@ def extract_matched_variant_tokens(
                 for en_match in _POST_SE_EN_HIGH_CONF_RE.finditer(tail):
                     tok = en_match.group("token")
                     canonical = _canonicalize_en_token(tok)
+                    abs_start = tail_start + en_match.start("token")
                     if (
-                        not _is_false_plus_match(cleaned, tail_start + en_match.start("token"), canonical)
+                        (main_season_pack_end is None or abs_start < main_season_pack_end)
+                        and not _is_false_plus_match(cleaned, abs_start, canonical)
                         and not _is_false_en_episode_phrase(
                             tail,
                             en_match.start("token"),
@@ -1103,8 +1138,10 @@ def extract_matched_variant_tokens(
                     for en_match in _POST_SE_EN_CONTEXTUAL_RE.finditer(tail):
                         tok = en_match.group("token")
                         canonical = _canonicalize_en_token(tok)
+                        abs_start = tail_start + en_match.start("token")
                         if (
-                            not _is_false_plus_match(cleaned, tail_start + en_match.start("token"), canonical)
+                            (main_season_pack_end is None or abs_start < main_season_pack_end)
+                            and not _is_false_plus_match(cleaned, abs_start, canonical)
                             and not _is_western_risky_context_variant(
                                 canonical,
                                 tail[en_match.end("token"):],
@@ -1115,7 +1152,10 @@ def extract_matched_variant_tokens(
             for phrase_match in _PHRASE_EN_VARIANT_RE.finditer(cleaned):
                 tok = phrase_match.group("token")
                 canonical = _canonicalize_en_token(tok)
-                if not _is_false_plus_match(cleaned, phrase_match.start("token"), canonical):
+                if (
+                    (main_season_pack_end is None or phrase_match.start("token") < main_season_pack_end)
+                    and not _is_false_plus_match(cleaned, phrase_match.start("token"), canonical)
+                ):
                     _add(tok)
         if _is_chinese_slot_context(text):
             for slot_match in _STRUCTURED_SLOT_RE.finditer(cleaned):
@@ -1135,7 +1175,7 @@ def extract_matched_variant_tokens(
         renamed_slot = _match_renamed_zh_slot(cleaned)
         if renamed_slot:
             _add(renamed_slot)
-        if not cleaned.isascii():
+        if not cleaned.isascii() and main_season_pack_end is None:
             for zh_match in _ZH_VARIANT_RE.finditer(cleaned):
                 tok = zh_match.group("token")
                 canonical = _canonicalize_zh_token(tok)
@@ -1446,6 +1486,59 @@ def _match_renamed_zh_slot(cleaned: str) -> str:
     return ""
 
 
+def _has_single_episode_marker(text: str) -> bool:
+    """判断标题是否包含独立的单集号（排除 ``S01E01-E12``、``S01E01-12``、``E01~E12`` 等多集范围标记）。"""
+    for match in _TITLE_EPISODE_TOKEN_RE.finditer(text):
+        ep_start = match.start("ep")
+        ep_end = match.end("ep")
+        if (
+            not _EPISODE_RANGE_AFTER_RE.match(text[ep_end:])
+            and not _EPISODE_RANGE_BEFORE_RE.search(text[:ep_start])
+        ):
+            return True
+    return False
+
+
+def _find_main_season_pack_end(text: str) -> Optional[int]:
+    """
+    判断文本是否属于正片整季/范围混装包（覆盖 ``全12期 含加更版/先导片``、``1-12期 + 纯享``、
+    ``第1-12期 附先导片``、``S01E01-E12 含加更`` 等），若是则返回主包标记结束下标。
+    """
+    if _has_single_episode_marker(text) or _SUBTITLE_STANDALONE_BONUS_DISC_RE.search(text):
+        return None
+    pack_match = _SUBTITLE_FULL_SEASON_PACK_RE.search(text)
+    if pack_match:
+        prefix = text[:pack_match.start()]
+        prefix_clean = _SUBTITLE_LEADING_JOINED_BONUS_TAIL_RE.sub("", prefix)
+        if not _ZH_VARIANT_RE.search(prefix_clean):
+            return pack_match.end()
+    for range_match in _RANGE_EPISODE_PACK_RE.finditer(text):
+        group_name = "cn_range" if range_match.group("cn_range") is not None else "en_range"
+        range_start = range_match.start(group_name)
+        range_end = range_match.end(group_name)
+        prefix = text[:range_start]
+        prefix_clean = _SUBTITLE_LEADING_JOINED_BONUS_TAIL_RE.sub("", prefix)
+        stripped_leading = len(prefix_clean) != len(prefix)
+        after = text[range_end:]
+        if not _ZH_VARIANT_RE.search(prefix_clean) and (
+            stripped_leading or _RANGE_PACK_MIXED_AFTER_RE.search(after)
+        ):
+            return range_end
+    return None
+
+
+def _is_pack_title(title: str | None) -> bool:
+    """判断主标题本身是否为整季/多集范围包（不含独立单集号且非独立花絮碟）。"""
+    if not title:
+        return False
+    if _has_single_episode_marker(title) or _SUBTITLE_STANDALONE_BONUS_DISC_RE.search(title):
+        return False
+    return bool(
+        _SUBTITLE_FULL_SEASON_PACK_RE.search(title)
+        or _RANGE_EPISODE_PACK_RE.search(title)
+    )
+
+
 def _has_standalone_episode_zero(text: str) -> bool:
     """判断标题是否包含独立先导集 ``SxxE00``（排除 ``E001`` 与 ``S01E00-E12`` 整季合集）。"""
     for match in _EPISODE_ZERO_RE.finditer(text):
@@ -1661,6 +1754,9 @@ def _match_variant_cached(title: str, normalized_rules: tuple[str, ...]) -> str:
         if custom_hit:
             return custom_hit
 
+    # 预判定整季/范围混装包位置（与 Rust find_main_season_pack_end 对齐）
+    main_season_pack_end = _find_main_season_pack_end(cleaned)
+
     # 2. 高确定性英文变体（快速 C 子串预检短路）
     if _has_en_variant_hint(cleaned):
         found_se = _get_se_match()
@@ -1671,8 +1767,10 @@ def _match_variant_cached(title: str, normalized_rules: tuple[str, ...]) -> str:
             for en_match in _POST_SE_EN_HIGH_CONF_RE.finditer(tail):
                 raw_tok = en_match.group("token")
                 canonical = _canonicalize_en_token(raw_tok)
+                abs_start = tail_start + en_match.start("token")
                 if (
-                    not _is_false_plus_match(cleaned, tail_start + en_match.start("token"), canonical)
+                    (main_season_pack_end is None or abs_start < main_season_pack_end)
+                    and not _is_false_plus_match(cleaned, abs_start, canonical)
                     and not _is_false_en_episode_phrase(
                         tail,
                         en_match.start("token"),
@@ -1685,8 +1783,10 @@ def _match_variant_cached(title: str, normalized_rules: tuple[str, ...]) -> str:
             if not _is_western_drama_context(title):
                 for en_match in _POST_SE_EN_CONTEXTUAL_RE.finditer(tail):
                     canonical = _canonicalize_en_token(en_match.group("token"))
+                    abs_start = tail_start + en_match.start("token")
                     if (
-                        not _is_false_plus_match(cleaned, tail_start + en_match.start("token"), canonical)
+                        (main_season_pack_end is None or abs_start < main_season_pack_end)
+                        and not _is_false_plus_match(cleaned, abs_start, canonical)
                         and not _is_western_risky_context_variant(
                             canonical,
                             tail[en_match.end("token"):],
@@ -1696,10 +1796,12 @@ def _match_variant_cached(title: str, normalized_rules: tuple[str, ...]) -> str:
                         return canonical
 
         # 季集之前的明确多词英文变体短语（如 UBWEB 的 Extra.Version / Advanced.Bonus.Scene / Bonus Disc）
-        phrase_match = _PHRASE_EN_VARIANT_RE.search(cleaned)
-        if phrase_match:
+        for phrase_match in _PHRASE_EN_VARIANT_RE.finditer(cleaned):
             canonical = _canonicalize_en_token(phrase_match.group("token"))
-            if not _is_false_plus_match(cleaned, phrase_match.start("token"), canonical):
+            if (
+                (main_season_pack_end is None or phrase_match.start("token") < main_season_pack_end)
+                and not _is_false_plus_match(cleaned, phrase_match.start("token"), canonical)
+            ):
                 return canonical
 
     # 3. 结构化槽位识别（仅在华语综艺上下文生效）+ 已重命名路径槽位/末尾 [Variant] 反解析
@@ -1710,21 +1812,12 @@ def _match_variant_cached(title: str, normalized_rules: tuple[str, ...]) -> str:
     if renamed_hit:
         return renamed_hit
 
-    # 4. 中文高确定性词典（纯 ASCII 标题快速短路；整季合集附赠声明如「全18期+加更」「全集+加更版」「先导片+全12期」不误判为纯衍生）
-    if not cleaned.isascii():
-        pack_checked = _SUBTITLE_LEADING_JOINED_BONUS_RE.sub("", cleaned)
-        pack_match = _SUBTITLE_FULL_SEASON_PACK_RE.search(pack_checked)
-        is_main_season_pack = bool(
-            pack_match
-            and not _TITLE_SINGLE_EPISODE_RE.search(cleaned)
-            and not _SUBTITLE_STANDALONE_BONUS_DISC_RE.search(cleaned)
-            and not _ZH_VARIANT_RE.search(pack_checked[:pack_match.start()])
-        )
-        if not is_main_season_pack:
-            for zh_match in _ZH_VARIANT_RE.finditer(cleaned):
-                canonical = _canonicalize_zh_token(zh_match.group("token"))
-                if not _is_false_pure_match(cleaned, zh_match.start("token"), canonical):
-                    return canonical
+    # 4. 中文高确定性词典（纯 ASCII 标题快速短路；整季/范围混装包附赠声明不误判为纯衍生）
+    if not cleaned.isascii() and main_season_pack_end is None:
+        for zh_match in _ZH_VARIANT_RE.finditer(cleaned):
+            canonical = _canonicalize_zh_token(zh_match.group("token"))
+            if not _is_false_pure_match(cleaned, zh_match.start("token"), canonical):
+                return canonical
 
     # 5. SxxE00 兜底（无更具体变体且非整季合集区间时归为 Pilot）
     if _has_standalone_episode_zero(cleaned):
@@ -1770,19 +1863,18 @@ def _extract_safe_subtitle_header(subtitle: str, title: str | None = None) -> st
 
     is_standalone_bonus_disc = bool(_SUBTITLE_STANDALONE_BONUS_DISC_RE.search(header))
 
-    # 2. 整季/全集正片包短路（支持中文数字「全十期」「全十二期」、前置并列「先导片+全12期」与「全集/合集+加更」）
-    header_without_leading_bonus = _SUBTITLE_LEADING_JOINED_BONUS_RE.sub("", header)
-    pack_match = _SUBTITLE_FULL_SEASON_PACK_RE.search(header_without_leading_bonus)
-    if pack_match and not is_standalone_bonus_disc:
-        has_single_episode = bool(title and _TITLE_SINGLE_EPISODE_RE.search(title))
-        if not has_single_episode:
-            prefix_before_pack = header_without_leading_bonus[:pack_match.start()]
-            # 若剥离前置「先导片+」并列项后全集声明之前不存在衍生词（正片全集包而非「加更版 全12期」纯衍生包），直接短路为正片
-            if not _ZH_VARIANT_RE.search(prefix_before_pack):
-                return ""
+    # 2. 整季/范围混装正片包短路（支持「全12期 含加更版/先导片」「1-12期 + 纯享」「第1-12期 附先导片」「S01E01-E12 含加更」及前置并列）
+    if not is_standalone_bonus_disc:
+        has_single_episode = bool(title and _has_single_episode_marker(title))
+        if not has_single_episode and _find_main_season_pack_end(header) is not None:
+            return ""
 
-    # 3. 整季包/原盘附赠声明段剔除（如「原盘DIY 附导评与花絮」「DIY国简粤繁+评论+花絮字幕」「【花絮中字】」）
-    if not is_standalone_bonus_disc and _SUBTITLE_PACK_OR_DISC_RE.search(header):
+    # 3. 整季包/范围包/原盘附赠声明段剔除（如「原盘DIY 附导评与花絮」「1-12期 + 纯享」「第1-12期 附先导片」「【花絮中字】」）
+    if not is_standalone_bonus_disc and (
+        _SUBTITLE_PACK_OR_DISC_RE.search(header)
+        or _RANGE_EPISODE_PACK_RE.search(header)
+        or _is_pack_title(title)
+    ):
         header = _SUBTITLE_LEADING_JOINED_BONUS_RE.sub(" ", header)
         header = _SUBTITLE_BRACKET_BONUS_RE.sub(" ", header)
         header = _SUBTITLE_PARTIAL_VARIANT_NOTE_RE.sub(" ", header)
@@ -1798,13 +1890,19 @@ def _match_subtitle_safe_cached(
     subtitle: str,
     normalized_rules: tuple[str, ...],
     has_single_episode: bool,
+    title_is_pack: bool = False,
 ) -> str:
     """
     对副标题安全兜底识别结果做有界 LRU 缓存。
     """
+    synthetic_title: str | None = None
+    if has_single_episode:
+        synthetic_title = "S01E01"
+    elif title_is_pack:
+        synthetic_title = "S01E01-E12"
     safe_header = _extract_safe_subtitle_header(
         subtitle,
-        title="S01E01" if has_single_episode else None,
+        title=synthetic_title,
     )
     if not safe_header:
         return ""
@@ -1829,8 +1927,10 @@ def match_subtitle_safe(
         return ""
     raw_rules = rules if rules is not None else get_content_variant_rules()
     normalized_rules = tuple(ContentVariantMatcher.normalize_rules(raw_rules)) if raw_rules else ()
-    has_single_episode = bool(title and _TITLE_SINGLE_EPISODE_RE.search(str(title)))
-    return _match_subtitle_safe_cached(str(subtitle), normalized_rules, has_single_episode)
+    title_str = str(title) if title else None
+    has_single_episode = bool(title_str and _has_single_episode_marker(title_str))
+    title_is_pack = _is_pack_title(title_str) if not has_single_episode else False
+    return _match_subtitle_safe_cached(str(subtitle), normalized_rules, has_single_episode, title_is_pack)
 
 
 def clear_content_variant_cache() -> None:

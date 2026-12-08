@@ -57,7 +57,7 @@ _WINDOWS_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 _DOUBLE_DASH_GAP_RE = re.compile(r"(?:\s+-\s+){2,}")
 _TRAILING_DASH_GAP_RE = re.compile(r"\s+-\s*$")
 _LEADING_DASH_GAP_RE = re.compile(r"^\s*-\s+")
-_DASH_BEFORE_BRACKET_RE = re.compile(r"\s+-\s{2,}(?=\[)")
+_DASH_MULTI_SPACE_RE = re.compile(r"\s+-\s{2,}(?=\S)")
 _DASH_BEFORE_PART_RE = re.compile(
     r"\s+-\s+-(Part|CD|Disc|Disk|DVD)(\s*\d+)\b",
     re.IGNORECASE,
@@ -117,13 +117,14 @@ _TRANSIENT_ERROR_TYPES = (
     requests.exceptions.ConnectionError,
 )
 # 目录末尾年份与元数据 ID / 版本标签后缀，如 " (2026)"、" (2026) {tmdb-71546}"、" {tmdb-71546}"
-_DIR_TRAILING_TAG_TOKEN = (
-    r"\s*(?:"
+_DIR_TRAILING_TAG_CORE = (
+    r"(?:"
     r"\((?:18|19|20)\d{2}\)"
     r"|\{(?:tmdb|tmdbid|imdb|imdbid|tvdb|tvdbid|douban|doubanid|bangumi|bangumiid|anilist|anilistid|edition)[-=][^}]+\}"
     r"|\[(?:tmdb|tmdbid|imdb|imdbid|tvdb|tvdbid|douban|doubanid|bangumi|bangumiid|anilist|anilistid|edition)[-=][^\]]+\]"
     r")"
 )
+_DIR_TRAILING_TAG_TOKEN = rf"\s*{_DIR_TRAILING_TAG_CORE}"
 _DIR_TRAILING_YEAR_RE = re.compile(
     rf"((?:{_DIR_TRAILING_TAG_TOKEN})+)$",
     re.IGNORECASE,
@@ -137,8 +138,16 @@ _FILENAME_PLAIN_SE_ANCHOR_RE = re.compile(
     r"((?:^|[\s._])S\d{1,4}E\d{1,4}(?:\s*-\s*E?\d{1,4})?)(?=$|[\s.\-_\[【(（])",
     re.IGNORECASE | re.ASCII,
 )
+_FILENAME_MOVIE_TAG_GROUP_RE = re.compile(
+    rf"(?:[\s.]*{_DIR_TRAILING_TAG_CORE})+",
+    re.IGNORECASE,
+)
+_MOVIE_META_PREFIX_RE = re.compile(
+    rf"^((?:[\s.]*{_DIR_TRAILING_TAG_CORE})+)",
+    re.IGNORECASE,
+)
 _FILENAME_MOVIE_META_TAIL_RE = re.compile(
-    rf"((?:{_DIR_TRAILING_TAG_TOKEN})+(?:\s+-\s+.*|-(?:Part|CD|Disc|Disk|DVD)\s*\d+)?)$",
+    rf"((?:[\s.]*{_DIR_TRAILING_TAG_CORE})+(?:\s+-\s+.*|[\s.]+[^\n]+|-(?:Part|CD|Disc|Disk|DVD)\s*\d+)?)$",
     re.IGNORECASE,
 )
 _FILENAME_TRAILING_QUALIFIER_RE = re.compile(
@@ -1549,6 +1558,13 @@ class TransHandler:
         tail_tags.reverse()
         return f".{'.'.join(tail_tags)}."
 
+    @classmethod
+    def rename_subtitle_path(cls, sub_item: FileItem, new_file: Path) -> Path:
+        """
+        对外暴露的字幕目标路径重命名辅助方法，复用主整理链路语言与默认/强制后缀规则。
+        """
+        return cls.__rename_subtitles(sub_item, new_file)
+
     @staticmethod
     def __rename_subtitles(sub_item: FileItem, new_file: Path) -> Path:
         """
@@ -2328,34 +2344,115 @@ class TransHandler:
                     if trimmed_head:
                         return f"{trimmed_head}{se_anchor}{end_tag}"
 
-        # 2. 电影/无季集场景：优先保留 (year) / {tmdb-ID} 及后续版本/分卷尾缀
-        tail_match = _FILENAME_MOVIE_META_TAIL_RE.search(stem) or _FILENAME_TRAILING_QUALIFIER_RE.search(stem)
-        if tail_match and tail_match.start() > 0:
-            head = stem[: tail_match.start()]
-            tail = tail_match.group(1)
+        # 2. 电影/无季集场景：优先保留 (year) / {tmdb-ID} 及后续版本/技术参数/分卷尾缀
+        # （兼容 " (2024) - 2160p"、" (2024) HDR 2160p ..."、".(2024).HDR.2160p" 等全部模板）
+        movie_head: Optional[str] = None
+        movie_tail: Optional[str] = None
+        movie_tag_matches = [
+            m
+            for m in _FILENAME_MOVIE_TAG_GROUP_RE.finditer(stem)
+            if m.start() > 0 and (m.end() == len(stem) or stem[m.end()] in " .-_")
+        ]
+        if movie_tag_matches:
+            anchor_match = movie_tag_matches[-1]
+            movie_head = stem[: anchor_match.start()]
+            movie_tail = stem[anchor_match.start():]
+        else:
+            tail_match = (
+                _FILENAME_MOVIE_META_TAIL_RE.search(stem)
+                or _FILENAME_TRAILING_QUALIFIER_RE.search(stem)
+            )
+            if tail_match and tail_match.start() > 0:
+                movie_head = stem[: tail_match.start()]
+                movie_tail = tail_match.group(1)
+
+        if movie_head is not None and movie_tail is not None:
+            head = movie_head
+            tail = movie_tail
             tail_bytes = len(tail.encode("utf-8"))
             min_head_bytes = min(len(head.encode("utf-8")), 30)
             if tail_bytes + min_head_bytes <= budget:
                 trimmed_head = cls._truncate_utf8_bytes(head, budget - tail_bytes).rstrip(" .-")
                 if trimmed_head:
                     return f"{trimmed_head}{tail}"
-            # 若电影尾缀含超长规格串，至少保住末尾短区分后缀或年份/ID
-            meta_only = _DIR_TRAILING_YEAR_RE.search(tail)
-            end_only = _FILENAME_TRAILING_QUALIFIER_RE.search(tail)
-            compact_tail = ""
-            if meta_only:
-                compact_tail = meta_only.group(1)
-            elif end_only and len(end_only.group(1).encode("utf-8")) < tail_bytes:
-                compact_tail = end_only.group(1)
-            if compact_tail:
-                compact_bytes = len(compact_tail.encode("utf-8"))
-                if compact_bytes + min_head_bytes <= budget:
-                    trimmed_head = cls._truncate_utf8_bytes(head, budget - compact_bytes).rstrip(" .-")
-                    if trimmed_head:
-                        return f"{trimmed_head}{compact_tail}"
+            # 若电影尾缀含超长规格串，优先保住开头的 (year)/{tmdb-ID} + 末尾短区分后缀，剩余预算保留技术参数
+            meta_prefix_match = _MOVIE_META_PREFIX_RE.match(tail)
+            if meta_prefix_match:
+                meta_prefix = meta_prefix_match.group(1)
+                after_meta = tail[meta_prefix_match.end():]
+                end_only = _FILENAME_TRAILING_QUALIFIER_RE.search(after_meta)
+                end_tag = ""
+                middle = after_meta
+                meta_prefix_bytes = len(meta_prefix.encode("utf-8"))
+                if end_only and end_only.start() >= 0:
+                    candidate_end = end_only.group(1)
+                    if (
+                        meta_prefix_bytes
+                        + len(candidate_end.encode("utf-8"))
+                        + min_head_bytes
+                        <= budget
+                    ):
+                        end_tag = candidate_end
+                        middle = after_meta[: end_only.start()]
+                fixed_bytes = meta_prefix_bytes + len(end_tag.encode("utf-8"))
+                if fixed_bytes + min_head_bytes <= budget:
+                    remaining = budget - fixed_bytes
+                    if middle:
+                        head_budget = min(
+                            len(head.encode("utf-8")),
+                            max(min_head_bytes, remaining // 2),
+                        )
+                        middle_budget = remaining - head_budget
+                        trimmed_head = cls._truncate_utf8_bytes(head, head_budget).rstrip(" .-")
+                        trimmed_middle = cls._truncate_utf8_bytes(middle, middle_budget).rstrip(" .-")
+                        if trimmed_head:
+                            return f"{trimmed_head}{meta_prefix}{trimmed_middle}{end_tag}"
+                    else:
+                        trimmed_head = cls._truncate_utf8_bytes(head, remaining).rstrip(" .-")
+                        if trimmed_head:
+                            return f"{trimmed_head}{meta_prefix}{end_tag}"
+            else:
+                end_only = _FILENAME_TRAILING_QUALIFIER_RE.search(tail)
+                if end_only and len(end_only.group(1).encode("utf-8")) < tail_bytes:
+                    compact_tail = end_only.group(1)
+                    compact_bytes = len(compact_tail.encode("utf-8"))
+                    if compact_bytes + min_head_bytes <= budget:
+                        trimmed_head = cls._truncate_utf8_bytes(
+                            head, budget - compact_bytes
+                        ).rstrip(" .-")
+                        if trimmed_head:
+                            return f"{trimmed_head}{compact_tail}"
 
         trimmed = cls._truncate_utf8_bytes(stem, budget).rstrip(" .")
         return trimmed or cls._truncate_utf8_bytes(stem, budget)
+
+    @classmethod
+    def _split_subtitle_compound_suffix(cls, component: str) -> Tuple[str, str]:
+        """
+        将字幕文件名精准拆分为 ``(主干, 复合语言/轨道/扩展名后缀)``。
+        仅从右向左剥离合法字幕标签（``_is_subtitle_tag_token``）与 1~2 位数字序号，
+        绝不误吞主视频末尾的 ``.1-ADWeb`` / ``.H265`` / ``.BluRay`` 等技术/制作组片段。
+        """
+        dot = component.rfind(".")
+        if dot <= 0:
+            return component, ""
+        ext = component[dot:]
+        if not re.fullmatch(rf"\.{_KNOWN_SUBTITLE_EXTS_PATTERN}", ext, re.IGNORECASE):
+            return component, ""
+        body = component[:dot]
+        suffix_parts: List[str] = [ext]
+        while True:
+            prev_dot = body.rfind(".")
+            if prev_dot <= 0:
+                break
+            token = body[prev_dot + 1:]
+            if cls._is_subtitle_tag_token(token) or (token.isdigit() and 1 <= len(token) <= 2):
+                suffix_parts.append(f".{token}")
+                body = body[:prev_dot]
+            else:
+                break
+        suffix_parts.reverse()
+        return body, "".join(suffix_parts)
 
     @classmethod
     def _truncate_path_component(
@@ -2373,10 +2470,9 @@ class TransHandler:
         suffix = ""
         body = component
         if preserve_extension:
-            compound_match = _SUBTITLE_COMPOUND_EXT_RE.search(component)
-            if compound_match and compound_match.start() > 0:
-                suffix = compound_match.group(1)
-                body = component[: compound_match.start()]
+            sub_body, sub_suffix = cls._split_subtitle_compound_suffix(component)
+            if sub_suffix and sub_body:
+                body, suffix = sub_body, sub_suffix
             else:
                 dot = component.rfind(".")
                 if dot > 0:
@@ -2444,7 +2540,7 @@ class TransHandler:
         stem = _DASH_BEFORE_PART_RE.sub(r"-\1\2", stem)
         stem = _DASH_BEFORE_DOT_RE.sub(" - ", stem)
         stem = _DASH_BEFORE_HYPHEN_RE.sub(" - ", stem)
-        stem = _DASH_BEFORE_BRACKET_RE.sub(" - ", stem)
+        stem = _DASH_MULTI_SPACE_RE.sub(" - ", stem)
         stem = _TRAILING_DASH_GAP_RE.sub("", stem)
         stem = _LEADING_DASH_GAP_RE.sub("", stem)
         stem = stem.strip().rstrip(" .")

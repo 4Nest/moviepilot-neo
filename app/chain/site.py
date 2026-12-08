@@ -6,7 +6,7 @@ import threading
 import time
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from app.helper.site import SiteHealthSentinel, SiteResourceRegistry, SitesHelper
 from lxml import etree
@@ -302,6 +302,58 @@ class SiteChain(ChainBase):
         site_id = site.get("id") if isinstance(site, dict) else None
         return f"site:{site_id}" if isinstance(site_id, int) and site_id > 0 else None
 
+    @staticmethod
+    def _normalize_http_url(url: Optional[str]) -> Optional[str]:
+        """校验并规整外部跳转 URL，仅放行具备有效主机名的 http/https 链接。"""
+        if not url:
+            return None
+        candidate = str(url).strip()
+        if not candidate:
+            return None
+        try:
+            parsed = urlsplit(candidate)
+        except ValueError:
+            return None
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            return None
+        return candidate
+
+    @classmethod
+    def _build_site_message_buttons(
+        cls,
+        message_link: Optional[str] = None,
+        site_url: Optional[str] = None,
+        head: Optional[str] = None,
+    ) -> Optional[List[List[dict]]]:
+        """为站点消息构造直达跳转按钮，兼容 Telegram Rich Message 与经典内联键盘。"""
+        resolved_message_link = cls._normalize_http_url(message_link)
+        if resolved_message_link:
+            parsed = urlsplit(resolved_message_link)
+            path_lower = (parsed.path or "").lower()
+            query_lower = (parsed.query or "").lower()
+            is_site_root = (
+                not parsed.query
+                and not parsed.fragment
+                and (parsed.path or "") in {"", "/"}
+            )
+            if is_site_root:
+                label = "前往站点"
+            elif parsed.fragment and (
+                "details.php" in path_lower or str(head or "").strip() == "新评论"
+            ):
+                label = "查看评论"
+            elif "details.php" in path_lower:
+                label = "查看种子"
+            elif "viewmessage" in query_lower or "messages.php" in path_lower:
+                label = "查看消息"
+            else:
+                label = "查看详情"
+            return [[{"text": label, "url": resolved_message_link}]]
+        resolved_site_url = cls._normalize_http_url(site_url)
+        if resolved_site_url:
+            return [[{"text": "前往站点", "url": resolved_site_url}]]
+        return None
+
     def _post_site_messages(self, site: dict, userdata: SiteUserData) -> None:
         """
         发送站点未读消息，并按解析器提供的来源标识做持久化去重。
@@ -311,12 +363,14 @@ class SiteChain(ChainBase):
         """
         if not userdata.message_unread:
             return
+        site_url = site.get("url")
         if not userdata.message_unread_contents:
             self.post_message(Notification(
                 mtype=NotificationType.SiteMessage,
                 title=f"站点 {site.get('name')} 收到 "
                       f"{userdata.message_unread} 条新消息，请登陆查看",
-                link=site.get("url"),
+                link=site_url,
+                buttons=self._build_site_message_buttons(site_url=site_url),
                 icon=self._site_notification_icon(site),
             ))
             return
@@ -333,7 +387,12 @@ class SiteChain(ChainBase):
                 mtype=NotificationType.SiteMessage,
                 title=msg_title,
                 text=msg_text,
-                link=message_link or site.get("url"),
+                link=message_link or site_url,
+                buttons=self._build_site_message_buttons(
+                    message_link=message_link,
+                    site_url=site_url,
+                    head=head,
+                ),
                 icon=self._site_notification_icon(site),
             ))
 

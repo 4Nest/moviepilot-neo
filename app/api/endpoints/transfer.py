@@ -1,11 +1,13 @@
+from copy import deepcopy
 import re
 from pathlib import Path
-from typing import Any, List, Annotated, Optional
+from typing import Any, Dict, List, Annotated, Optional, Tuple
 
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from app import schemas
+from app.chain import transfer as transfer_chain_mod
 from app.chain.media import MediaChain
 from app.chain.transfer import TransferChain
 from app.core.config import settings, global_vars
@@ -18,6 +20,7 @@ from app.db.models import User
 from app.db.models.transferhistory import TransferHistory
 from app.db.user_oper import get_current_admin
 from app.helper.directory import DirectoryHelper, build_media_library_path
+from app.helper.format import FormatParser
 from app.log import logger
 from app.schemas import (
     MediaType,
@@ -47,7 +50,16 @@ def query_name(
     )
     if not context or not context.media_info:
         return schemas.Response(success=False, message="未识别到媒体信息")
-    new_path = TransferChain().recommend_name(
+    transferchain = TransferChain()
+    if context.meta_info and path and hasattr(transferchain, "enrich_local_path_meta"):
+        transferchain.enrich_local_path_meta(
+            meta=context.meta_info,
+            file_path=Path(path),
+            mediainfo=context.media_info,
+            filetype=filetype,
+            sync_sibling_main=True,
+        )
+    new_path = transferchain.recommend_name(
         meta=context.meta_info, mediainfo=context.media_info
     )
     if not new_path:
@@ -95,14 +107,23 @@ def _build_preview_metainfo(
         for ext in (
             *(settings.RMT_MEDIAEXT or ()),
             *(settings.RMT_AUDIOEXT or ()),
+            *(settings.RMT_SUBEXT or ()),
+            ".webm",
         )
     }
-    if has_path_sep and title_path.suffix.lower() in known_extensions:
+    is_existing_dir = False
+    if has_path_sep:
+        try:
+            is_existing_dir = title_path.is_dir()
+        except OSError:
+            is_existing_dir = False
+
+    if has_path_sep and (title_path.suffix.lower() in known_extensions or is_existing_dir):
         metainfo: MetaBase = MetaInfoPath(
             title_path,
             custom_words=custom_word_list,
         )
-        metainfo.title = title
+        metainfo.title = title_path.name if is_existing_dir else title
     else:
         metainfo = MetaInfo(title, subtitle, custom_words=custom_word_list)
     return metainfo, src_path
@@ -213,8 +234,23 @@ def preview_name(
         return schemas.Response(success=False, message="未识别到媒体信息")
 
     category_path = (mediainfo.category or "").strip() or None
+    transferchain = TransferChain()
+    if src_path and hasattr(transferchain, "enrich_local_path_meta"):
+        try:
+            src_exists = src_path.exists()
+        except OSError:
+            src_exists = False
+        if src_exists:
+            custom_word_list = custom_words.split("\n") if custom_words else None
+            transferchain.enrich_local_path_meta(
+                meta=metainfo,
+                file_path=src_path,
+                mediainfo=mediainfo,
+                custom_words=custom_word_list,
+                sync_sibling_main=True,
+            )
     try:
-        new_path = TransferChain().recommend_name(
+        new_path = transferchain.recommend_name(
             meta=metainfo,
             mediainfo=mediainfo,
         )
@@ -711,43 +747,89 @@ def manual_transfer(
         source["mtype"] = mtype
         source["epformat"] = epformat
 
-    def _run_chain_manual_transfer(source: dict, sync_extra_files: bool):
+    def _run_chain_manual_transfer(
+        source: dict,
+        sync_extra_files: bool,
+        meta: Optional[MetaBase] = None,
+    ):
         """
         按整理源自身的上下文调用整理链手动整理。
         """
         options = source["options"]
-        return TransferChain().manual_transfer(
-            fileitem=source["fileitem"],
-            target_storage=transer_item.target_storage,
-            target_path=target_path,
-            tmdbid=options["tmdbid"],
-            doubanid=options["doubanid"],
-            bangumiid=options["bangumiid"],
-            anilistid=options["anilistid"],
-            media_source=options["media_source"],
-            media_id=options["media_id"],
-            mtype=source["mtype"],
-            season=options["season"],
-            episode_group=options["episode_group"],
-            transfer_type=transer_item.transfer_type,
-            epformat=source["epformat"],
-            min_filesize=transer_item.min_filesize,
-            scrape=transer_item.scrape,
-            library_type_folder=transer_item.library_type_folder,
-            library_category_folder=transer_item.library_category_folder,
-            force=source["force"],
-            background=background,
-            downloader=options["downloader"],
-            download_hash=options["download_hash"],
-            preview=transer_item.preview,
-            reorganize=transer_item.reorganize,
-            sync_extra_files=sync_extra_files,
-            cleanup_dest_fileitem=options["cleanup_dest_fileitem"],
-        )
+        call_kwargs: Dict[str, Any] = {
+            "fileitem": source["fileitem"],
+            "target_storage": transer_item.target_storage,
+            "target_path": target_path,
+            "tmdbid": options["tmdbid"],
+            "doubanid": options["doubanid"],
+            "bangumiid": options["bangumiid"],
+            "anilistid": options["anilistid"],
+            "media_source": options["media_source"],
+            "media_id": options["media_id"],
+            "mtype": source["mtype"],
+            "season": options["season"],
+            "episode_group": options["episode_group"],
+            "transfer_type": transer_item.transfer_type,
+            "epformat": source["epformat"],
+            "min_filesize": transer_item.min_filesize,
+            "scrape": transer_item.scrape,
+            "library_type_folder": transer_item.library_type_folder,
+            "library_category_folder": transer_item.library_category_folder,
+            "force": source["force"],
+            "background": background,
+            "downloader": options["downloader"],
+            "download_hash": options["download_hash"],
+            "preview": transer_item.preview,
+            "reorganize": transer_item.reorganize,
+            "sync_extra_files": sync_extra_files,
+            "cleanup_dest_fileitem": options["cleanup_dest_fileitem"],
+        }
+        if meta is not None:
+            call_kwargs["meta"] = meta
+        return TransferChain().manual_transfer(**call_kwargs)
 
     explicit_selected_files = bool(transer_item.fileitems)
     # 前端显式选择的文件或多条历史记录需要逐个处理并汇总结果
     batch_mode = explicit_selected_files or len(sources) > 1
+
+    def _source_ext(item: FileItem) -> str:
+        """提取文件项小写扩展名（含前导点）。"""
+        if not item or item.type != "file":
+            return ""
+        if item.extension:
+            return f".{item.extension.lstrip('.').lower()}"
+        return Path(item.path).suffix.lower() if item.path else ""
+
+    def _source_parent_key(item: FileItem) -> Tuple[str, str]:
+        """生成批量同目录归属键。"""
+        storage = str(item.storage or "local").strip().lower()
+        parent = Path(str(item.path).replace("\\", "/")).parent.as_posix().rstrip("/") or "/"
+        return storage, parent
+
+    def _apply_source_overrides(target_meta: MetaBase, source: dict) -> MetaBase:
+        """应用手动整理季号与自定义集数格式覆盖。"""
+        options = source["options"]
+        if options.get("season") is not None:
+            target_meta.begin_season = options["season"]
+        epformat = source.get("epformat")
+        if epformat:
+            formatter = FormatParser(
+                eformat=epformat.format,
+                details=epformat.detail,
+                part=epformat.part,
+                offset=epformat.offset,
+            )
+            begin_ep, end_ep, part = formatter.split_episode(
+                file_name=Path(source["fileitem"].path).name,
+                file_meta=target_meta,
+            )
+            if begin_ep is not None:
+                target_meta.begin_episode = begin_ep
+            if part is not None:
+                target_meta.part = part
+            if end_ep is not None:
+                target_meta.end_episode = end_ep
+        return target_meta
 
     def _build_failure_preview_item(file_item: FileItem, message: str) -> dict:
         """
@@ -788,10 +870,183 @@ def manual_transfer(
         preview_items: List[dict] = []
         error_messages: List[str] = []
         all_success = True
-        for source in sources:
+        media_exts = {ext.lower() for ext in (settings.RMT_MEDIAEXT or ())}
+        extra_exts = {
+            ext.lower()
+            for ext in (*(settings.RMT_SUBEXT or ()), *(settings.RMT_AUDIOEXT or ()))
+        }
+        batch_sources = list(sources)
+        cached_main_metas_by_dir: Dict[
+            Tuple[str, str], List[Tuple[FileItem, MetaBase]]
+        ] = {}
+
+        # 当显式多选同时包含同目录主视频和伴随字幕/音轨时，先整理主视频并在 move 前预热缓存其补全后的 meta，
+        # 防止先移走主视频后紧接着整理的伴随字幕失去参照而缺参失配。
+        if explicit_selected_files:
+            main_dirs = {
+                _source_parent_key(src["fileitem"])
+                for src in batch_sources
+                if _source_ext(src["fileitem"]) in media_exts
+                or _source_ext(src["fileitem"]) == ".webm"
+            }
+            paired_dirs = {
+                _source_parent_key(src["fileitem"])
+                for src in batch_sources
+                if _source_ext(src["fileitem"]) in extra_exts
+                and _source_parent_key(src["fileitem"]) in main_dirs
+            }
+            if paired_dirs:
+                batch_sources.sort(
+                    key=lambda src: (
+                        1 if _source_ext(src["fileitem"]) in extra_exts else 0
+                    )
+                )
+                enrich_chain = TransferChain()
+                download_history_meta_cache: Dict[
+                    Tuple[str, str, Tuple[str, ...]], Optional[MetaBase]
+                ] = {}
+                for src in batch_sources:
+                    src_item = src["fileitem"]
+                    src_ext = _source_ext(src_item)
+                    if src_ext not in media_exts and src_ext != ".webm":
+                        continue
+                    dir_key = _source_parent_key(src_item)
+                    if dir_key not in paired_dirs:
+                        continue
+                    main_path = Path(src_item.path)
+                    main_meta = MetaInfoPath(main_path)
+                    if not main_meta:
+                        continue
+                    _apply_source_overrides(main_meta, src)
+                    if hasattr(enrich_chain, "enrich_local_path_meta"):
+                        known_formats = (
+                            [settings.RENAME_FORMAT(src["mtype"])]
+                            if src.get("mtype")
+                            else None
+                        )
+                        enrich_chain.enrich_local_path_meta(
+                            meta=main_meta,
+                            file_path=main_path,
+                            fileitem=src_item,
+                            filetype="file",
+                            download_hash=src["options"].get("download_hash"),
+                            download_history_meta_cache=download_history_meta_cache,
+                            rename_formats=known_formats,
+                            sync_sibling_main=False,
+                        )
+                    cached_main_metas_by_dir.setdefault(dir_key, []).append(
+                        (src_item, main_meta)
+                    )
+
+        for source in batch_sources:
             src_fileitem = source["fileitem"]
+            companion_meta: Optional[MetaBase] = None
+            if (
+                explicit_selected_files
+                and cached_main_metas_by_dir
+                and _source_ext(src_fileitem) in extra_exts
+            ):
+                dir_mains = cached_main_metas_by_dir.get(
+                    _source_parent_key(src_fileitem), []
+                )
+                if dir_mains:
+                    matched_main_item = (
+                        transfer_chain_mod.TransferChain.match_related_main_fileitem(
+                            extra_fileitem=src_fileitem,
+                            main_fileitems=[m[0] for m in dir_mains],
+                        )
+                    )
+                    if matched_main_item:
+                        matched_main_meta = next(
+                            (
+                                m_meta
+                                for m_item, m_meta in dir_mains
+                                if m_item.path == matched_main_item.path
+                            ),
+                            None,
+                        )
+                        if matched_main_meta:
+                            companion_meta = deepcopy(matched_main_meta)
+                    else:
+                        extra_meta = MetaInfoPath(Path(src_fileitem.path))
+                        if extra_meta:
+                            _apply_source_overrides(extra_meta, source)
+                            same_media_metas = [
+                                m_meta
+                                for _, m_meta in dir_mains
+                                if transfer_chain_mod.TransferChain.is_same_media_meta(
+                                    m_meta, extra_meta
+                                )
+                            ]
+                            if len(same_media_metas) == 1:
+                                companion_meta = (
+                                    transfer_chain_mod.TransferChain.sync_companion_meta(
+                                        extra_meta,
+                                        same_media_metas[0],
+                                    )
+                                )
+                            elif len(dir_mains) == 1:
+                                # 同目录本次仅显式选中 1 个主视频（如中英文异名 沙丘.mkv + Dune.2021.en.srt）：
+                                # 校验无季集/明确年份冲突后，按该唯一主视频同步技术参数
+                                only_main_meta = dir_mains[0][1]
+                                main_year = getattr(only_main_meta, "year", None)
+                                extra_year = getattr(extra_meta, "year", None)
+                                year_conflict = bool(
+                                    main_year and extra_year and str(main_year) != str(extra_year)
+                                )
+                                main_ep = getattr(only_main_meta, "begin_episode", None)
+                                extra_ep = getattr(extra_meta, "begin_episode", None)
+                                ep_compatible = (
+                                    (main_ep is None and extra_ep is None)
+                                    or (
+                                        main_ep is not None
+                                        and extra_ep is not None
+                                        and int(main_ep) == int(extra_ep)
+                                    )
+                                )
+                                main_season = getattr(only_main_meta, "begin_season", None)
+                                extra_season = getattr(extra_meta, "begin_season", None)
+                                season_compatible = (
+                                    (main_season is None and extra_season is None)
+                                    or (main_season is None and extra_season == 1)
+                                    or (extra_season is None and main_season == 1)
+                                    or (
+                                        main_season is not None
+                                        and extra_season is not None
+                                        and int(main_season) == int(extra_season)
+                                    )
+                                )
+                                has_explicit_media = any(
+                                    source["options"].get(k)
+                                    for k in (
+                                        "tmdbid",
+                                        "doubanid",
+                                        "bangumiid",
+                                        "anilistid",
+                                        "media_id",
+                                    )
+                                )
+                                both_movies = (
+                                    only_main_meta.type == MediaType.MOVIE
+                                    and extra_meta.type == MediaType.MOVIE
+                                )
+                                if (
+                                    not year_conflict
+                                    and ep_compatible
+                                    and season_compatible
+                                    and (has_explicit_media or both_movies)
+                                ):
+                                    companion_meta = (
+                                        transfer_chain_mod.TransferChain.sync_companion_meta(
+                                            extra_meta,
+                                            only_main_meta,
+                                        )
+                                    )
+
             state, errormsg = _run_chain_manual_transfer(
-                source, sync_extra_files=not explicit_selected_files
+                source,
+                sync_extra_files=not explicit_selected_files,
+                meta=companion_meta,
             )
             if transer_item.preview:
                 if isinstance(errormsg, dict):

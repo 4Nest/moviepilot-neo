@@ -58,7 +58,7 @@ _LEADING_CHANNEL_PIX_RE = re.compile(
     r"^(?:CCTV|ZJTV|BTV|BRTV|JSTV|HNTV|DFTV|GDTV|SZTV)[\s._-]*(?P<pix>4K|8K|UHD|HD)(?=[\s._\-]+\S)",
     re.IGNORECASE,
 )
-_CHANNEL_CODEC_GLUE_RE = re.compile(r"(?<=\d\.\d)(?=[HhXx]\.?26[45](?![0-9]))")
+_CHANNEL_CODEC_GLUE_RE = re.compile(r"(?<=[0-9]\.[0-9])(?=[HhXx]\.?26[45](?![0-9]))")
 _PIX_REMASTER_FOLLOW_TOKENS = frozenset({
     "REMASTERED",
     "REMASTER",
@@ -99,7 +99,7 @@ _TRAILING_SEASON_WORD_RE = re.compile(r"(?i)(?:^|\s+)Season\s*$")
 # 补齐 Pinyin2Hanzi 词表缺失的标准汉语拼音 üe 韵母音节（与 Rust golia_pinyin 对齐）
 _EXTRA_PINYIN_SYLLABLES = frozenset({"yue", "jue", "que", "xue", "nue", "lue"})
 DIY_TITLE_RE = re.compile(
-    r'-DIY@|Blu[\s._\-]?Ray(?:[\s._\-]+REMUX)?[\s._\-]+DIY(?=$|[\s._\-\[\]()【】])',
+    r'-DIY@|Blu[\s._\-]?Ray(?:[\s._\-]+(?:UHD|REMUX)){0,2}[\s._\-]+DIY(?=$|[\s._\-\[\]()【】])',
     re.IGNORECASE,
 )
 # 蓝光原盘目录标准季+碟号粘连格式（如 BREAKING_BAD_S01D02 / Show.S03D1），展开为 Sxx DiscN
@@ -368,8 +368,8 @@ class MetaVideo(MetaBase):
                         r"|CD[\s.]*[1-9]|DVD[\s.]*[1-9]|DISK[\s.]*[1-9]|DISC[\s.]*[1-9]|\s+GB"
     _resources_pix_re = r"^[SBUHD]*(\d{3,4}[PI]+)|\d{3,4}X(\d{3,4})"
     _resources_pix_re2 = r"(^[248]+K)"
-    _video_encode_re = r"^(H26[45])$|^(x26[45])$|^AVC$|^HEVC$|^VC\d?$|^MPEG\d?$|^Xvid$|^DivX$|^AV1$|^HDR\d*$|^AVS(\+|[23])$"
-    _audio_encode_re = r"^DTS:?X$|^DTS\d?$|^DTSHD$|^DTSHDMA$|^HDMA\d?$|^Atmos$|^TrueHD\d?$|^AC3$|^\dAudios?$|^DDPA\d?$|^DDP\d?$|^DD\+\d?$|^DD\d?$|^LPCM\d?$|^PCM\d?$|^MP2\d?$|^AAC\d?$|^FLAC\d?$|^HD\d?$|^MA\d?$|^HR\d?$|^Opus\d?$|^Vorbis\d?$|^AV[3S]A$"
+    _video_encode_re = r"^(H26[45])$|^(x26[45])$|^AVC$|^HEVC$|^VC\d?$|^MPEG\d?$|^Xvid$|^DivX$|^AV1$|^VP9$|^HDR\d*$|^AVS(\+|[23])$"
+    _audio_encode_re = r"^DTS:?X$|^DTS\d?$|^DTSHD$|^DTSHDMA$|^HDMA\d?$|^Atmos$|^TrueHD\d?$|^EAC3$|^AC3$|^\dAudios?$|^DDPA\d?$|^DDP\d?$|^DD\+\d?$|^DD\d?$|^LPCM\d?$|^PCM\d?$|^MP2\d?$|^MP3$|^AAC\d?$|^FLAC\d?$|^ALAC\d?$|^HD\d?$|^MA\d?$|^HR\d?$|^Opus\d?$|^Vorbis\d?$|^AV[3S]A$"
     _fps_re = r"(\d{2,3})(?=FPS)"
     _season_pattern = re.compile(_season_re, re.IGNORECASE)
     _episode_pattern = re.compile(_episode_re, re.IGNORECASE)
@@ -1448,12 +1448,24 @@ class MetaVideo(MetaBase):
                 self._last_token = token.upper() if token.upper() == "H" else token.lower()
         elif token in ["264", "265"] \
                 and self._last_token_type == "videoencode" \
-                and self._last_token in ['H', 'X']:
-            self.video_encode = "%s%s" % (self._last_token, token)
+                and self._last_token.upper() in ('H', 'X'):
+            codec = "%s%s" % (self._last_token, token)
+            if self.video_encode == "10bit":
+                self.video_encode = f"{codec} 10bit"
+            else:
+                self.video_encode = codec
+            self._last_token = codec
+            self._continue_flag = False
         elif token.isdigit() \
                 and self._last_token_type == "videoencode" \
                 and self._last_token in ['VC', 'MPEG']:
-            self.video_encode = "%s%s" % (self._last_token, token)
+            codec = "%s%s" % (self._last_token, token)
+            if self.video_encode == "10bit":
+                self.video_encode = f"{codec} 10bit"
+            else:
+                self.video_encode = codec
+            self._last_token = codec
+            self._continue_flag = False
         elif token.upper() == "10BIT":
             self._last_token_type = "videoencode"
             if not self.video_encode:
@@ -1520,7 +1532,7 @@ class MetaVideo(MetaBase):
             if self.audio_encode:
                 if self._last_token.isdigit():
                     self.audio_encode = "%s.%s" % (self.audio_encode, token)
-                elif self.audio_encode[-1].isdigit() and not self._last_token.endswith(("AC3", "MP2")):
+                elif self.audio_encode[-1].isdigit() and not self._last_token.endswith(("AC3", "MP2", "MP3")):
                     self.audio_encode = "%s %s.%s" % (self.audio_encode[:-1], self.audio_encode[-1], token)
                 else:
                     self.audio_encode = "%s %s" % (self.audio_encode, token)

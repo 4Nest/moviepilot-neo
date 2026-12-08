@@ -22,11 +22,13 @@ def _reset_site_health_sentinel():
     """隔离每个测试前后的站点健康哨兵、通知测试冷却状态与热更注册表缓存，避免跨用例状态泄漏。"""
     from app.api.endpoints import system as system_endpoint
     from app.api.endpoints.plugin import reset_plugin_metrics_cache_for_tests
+    from app.chain import ChainBase
     from app.chain.site import SiteChain
     from app.chain.torrents import reset_rss_renew_state_for_tests
     from app.helper.plugin import PluginHelper
     from app.helper.site import SiteHealthSentinel, SiteResourceRegistry
     from app.modules.indexer.spider.fluxtorrent import reset_fluxtorrent_throttle_for_tests
+    from app.utils.singleton import Singleton, SingletonClass
 
     def _clear_runtime_caches() -> None:
         SiteHealthSentinel.reset_for_tests()
@@ -38,6 +40,14 @@ def _reset_site_health_sentinel():
         PluginHelper.clear_repo_failures()
         with system_endpoint._notification_test_lock:
             system_endpoint._notification_test_last_attempts.clear()
+        # 清理前序用例在 mock ChainBase.__init__ 期间缓存的半初始化残缺单例，避免跨用例污染
+        for singleton_cache in (Singleton._instances, SingletonClass._instances):
+            for cache_key in list(singleton_cache.keys()):
+                instance = singleton_cache.get(cache_key)
+                if isinstance(instance, ChainBase) and not (
+                    hasattr(instance, "pluginmanager") and hasattr(instance, "modulemanager")
+                ):
+                    singleton_cache.pop(cache_key, None)
 
     _clear_runtime_caches()
     yield

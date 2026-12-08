@@ -222,6 +222,8 @@ class SystemConfigKey(Enum):
     Directories = "Directories"
     # 挂载型本地盘是否删除空目录
     MountedLocalDiskDeleteEmptyDirs = "MountedLocalDiskDeleteEmptyDirs"
+    # 整理重命名缺参时是否按需调用 MediaInfo 探测本地视频文件头
+    TransferMediaInfoProbe = "TransferMediaInfoProbe"
     # 存储配置
     Storages = "Storages"
     # 搜索站点范围

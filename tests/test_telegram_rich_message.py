@@ -2630,3 +2630,101 @@ def test_audit_hardening_merge_keys_send_test_gaps_security_tmdb_and_preview(mon
     assert "<code>4K HDR</code>" in movie_md_html
     assert "<script>" not in movie_md_html
     assert "&lt;script&gt;" in movie_md_html
+
+
+def test_site_comment_message_renders_embedded_url_button_in_rich_and_legacy_modes(monkeypatch):
+    """站点新评论消息在 Rich Message 中应内嵌可点击直达按钮，在经典模式保留 Inline URL 按钮。"""
+    sent_notifications = []
+    chain = object.__new__(SiteChain)
+    chain.messageoper = SimpleNamespace(exists_by_source=lambda _source: False)
+    monkeypatch.setattr(chain, "post_message", sent_notifications.append)
+    chain._post_site_messages(
+        site={"name": "观众", "url": "https://audiences.me/"},
+        userdata=SimpleNamespace(
+            message_unread=1,
+            message_unread_contents=[(
+                "新评论",
+                "2026-12-08 11:36:14",
+                "你发布的种子收到了新评论 Tales of Qin Mu S01E112 2024 2160p Bilibili WEB-DL SDRE H264 AAC-ADWeb.\n\n"
+                "评论者：匿名\n评论内容：\n麻烦问下大佬，这个SDRE和那个有啥区别呢？搜了半天没找到 [em11]",
+                None,
+                "https://audiences.me/details.php?id=729762#22431",
+            )],
+        ),
+    )
+    assert len(sent_notifications) == 1
+    note = sent_notifications[0]
+    assert note.buttons == [[{
+        "text": "查看评论",
+        "url": "https://audiences.me/details.php?id=729762#22431",
+    }]]
+
+    # 1) Rich Message 模式：内嵌 <tg-button-row> 胶囊按钮，位于表格后、<footer> 前
+    captured_rich = []
+    with _make_rich_telegram() as tg:
+        def _fake_api(method_name, payload, files=None):
+            captured_rich.append((method_name, payload, files))
+            return {"message_id": 501, "chat": {"id": 998877}}
+
+        tg._call_telegram_api = _fake_api  # type: ignore[method-assign]
+        res = tg.send_msg(
+            title=note.title,
+            text=note.text,
+            link=note.link,
+            buttons=note.buttons,
+        )
+    assert res and res["success"] is True
+    assert len(captured_rich) == 1
+    method_name, payload, _ = captured_rich[0]
+    assert method_name == "sendRichMessage"
+    assert "reply_markup" not in payload
+    html_out = payload["rich_message"]["html"]
+    expected_btn = (
+        '<tg-button-row><tg-button type="url" '
+        'url="https://audiences.me/details.php?id=729762#22431">查看评论</tg-button></tg-button-row>'
+    )
+    assert expected_btn in html_out
+    assert html_out.index("</table>") < html_out.index(expected_btn) < html_out.index("<footer>时间：2026-12-08 11:36:14</footer>")
+
+    # 2) 经典模式降级：保留 InlineKeyboardMarkup URL 按钮，不恢复正文「查看详情」
+    captured_legacy = []
+    with _make_rich_telegram() as tg_legacy:
+        tg_legacy._rich_message_enabled = False
+        tg_legacy._bot.send_message.side_effect = (
+            lambda **kw: captured_legacy.append(kw) or SimpleNamespace(message_id=502, chat=SimpleNamespace(id=998877))
+        )
+        res_legacy = tg_legacy.send_msg(
+            title=note.title,
+            text=note.text,
+            link=note.link,
+            buttons=note.buttons,
+        )
+    assert res_legacy and res_legacy["success"] is True
+    assert len(captured_legacy) == 1
+    assert "查看详情" not in captured_legacy[0]["text"]
+    markup = captured_legacy[0]["reply_markup"]
+    assert markup is not None
+    assert markup.keyboard[0][0].text == "查看评论"
+    assert markup.keyboard[0][0].url == "https://audiences.me/details.php?id=729762#22431"
+
+
+def test_rich_url_button_rejects_unsafe_schemes_and_allows_http_and_tg():
+    """URL 按钮序列化器应拦截 javascript:/file: 等非法协议，仅放行 http/https/tg://。"""
+    buttons = [[
+        {"text": "坏链接", "url": "javascript:alert(1)"},
+        {"text": "好链接", "url": "https://audiences.me/details.php?id=1#2"},
+        {"text": "TG链接", "url": "tg://user?id=777000"},
+    ]]
+    embedded, ok = embed_buttons_into_rich_message({"html": "<p>测试</p>"}, buttons)
+    assert ok is True
+    assert "javascript:" not in embedded["html"]
+    assert 'url="https://audiences.me/details.php?id=1#2"' in embedded["html"]
+    assert 'url="tg://user?id=777000"' in embedded["html"]
+
+    kb = build_inline_keyboard_dict(buttons)
+    assert kb == {
+        "inline_keyboard": [[
+            {"text": "好链接", "url": "https://audiences.me/details.php?id=1#2"},
+            {"text": "TG链接", "url": "tg://user?id=777000"},
+        ]]
+    }

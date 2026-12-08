@@ -789,8 +789,20 @@ class TemplateHelper(metaclass=SingletonClass):
         if not bit_text:
             return context
         codec_text = video_codec.strip()
+        bit_num_match = re.fullmatch(
+            r"(?:(?P<bit>\d{1,2})[\s._-]*bits?|(?:hi|ma)(?P<profile_bit>\d{1,2})p?)",
+            bit_text,
+            flags=re.IGNORECASE,
+        )
+        if bit_num_match:
+            bit_num = bit_num_match.group("bit") or bit_num_match.group("profile_bit")
+            bit_pattern = (
+                rf"(?:{re.escape(bit_num)}[\s._-]*bits?|(?:hi|ma){re.escape(bit_num)}p?)"
+            )
+        else:
+            bit_pattern = re.escape(bit_text)
         stripped_codec = re.sub(
-            rf"(?:^|[\s._\-]+){re.escape(bit_text)}$",
+            rf"(?:^|[\s._\-]+){bit_pattern}$",
             "",
             codec_text,
             flags=re.IGNORECASE,
