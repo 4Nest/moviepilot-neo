@@ -933,8 +933,8 @@ class TorrentHelper:
             return cache_path, None, "", [], "无法打开链接"
         elif req.status_code == 429:
             return cache_path, None, "", [], "触发站点流控，请稍后重试"
-        elif req.status_code in (502, 503, 504):
-            # 网关/服务不可用属于瞬态故障，不得写入 24h 无效种子黑名单
+        elif req.status_code in (401, 403, 502, 503, 504):
+            # 认证/权限拒绝（如缺登录态、Cookie 失效或风控拦截）及网关瞬态故障，不得写入 24h 无效种子黑名单
             return cache_path, None, "", [], f"下载种子出错，状态码：{req.status_code}"
         else:
             # 把错误的种子记下来，避免重复使用；短时签名链接禁止拉黑

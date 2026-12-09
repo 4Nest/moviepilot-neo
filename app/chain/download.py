@@ -808,6 +808,133 @@ class DownloadChain(ChainBase):
                 return self.download_torrent(torrent, on_failure=on_failure)
             raise
 
+    @staticmethod
+    def _extract_download_target_url(enclosure: Optional[str]) -> Optional[str]:
+        """从直链或 [base64]url 间接换票地址中提取实际待请求的 HTTP(S) URL。"""
+        raw = (enclosure or "").strip()
+        if not raw or raw.startswith("magnet:"):
+            return None
+        if raw.startswith("["):
+            match = re.match(r"^\[[^\]]*\](.+)$", raw)
+            if not match:
+                return None
+            raw = match.group(1).strip()
+        parsed = urlparse(raw)
+        if (
+            parsed.scheme.lower() not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return None
+        return raw
+
+    @staticmethod
+    def _is_site_auth_eligible(target_url: str, site: Any) -> bool:
+        """
+        严格校验目标下载地址是否归属指定已配置站点，防止跨站或协议降级泄露站点 Cookie。
+        """
+        if not site:
+            return False
+        target_parsed = urlparse(target_url)
+        target_scheme = (target_parsed.scheme or "").lower()
+        target_host = (target_parsed.hostname or "").rstrip(".").lower()
+        if (
+            target_scheme not in ("http", "https")
+            or not target_host
+            or target_parsed.username is not None
+            or target_parsed.password is not None
+        ):
+            return False
+
+        site_parsed = urlparse(getattr(site, "url", "") or "")
+        site_scheme = (site_parsed.scheme or "").lower()
+        site_url_host = (site_parsed.hostname or "").rstrip(".").lower()
+        if site_scheme == "https" and target_scheme != "https":
+            return False
+
+        if site_url_host and target_host == site_url_host:
+            if site_parsed.port is not None:
+                default_target_port = 443 if target_scheme == "https" else 80
+                target_port = target_parsed.port or default_target_port
+                if target_port != site_parsed.port:
+                    return False
+            return True
+
+        site_domain = (getattr(site, "domain", "") or "").strip().lower().rstrip(".")
+        if "." in site_domain and (
+            target_host == site_domain or target_host.endswith(f".{site_domain}")
+        ):
+            return True
+
+        return False
+
+    @classmethod
+    def _hydrate_torrent_site_auth(cls, torrent: Optional[TorrentInfo]) -> None:
+        """
+        为手动/MCP 等入口传入的裸站点种子链接按已配置站点自动回填认证与元数据。
+
+        仅在同站且非协议降级的前提下补齐缺失字段，不覆盖调用方已显式提供的值。
+        """
+        if not torrent or not torrent.enclosure or getattr(torrent, "_site_auth_hydrated", False):
+            return
+        if torrent.site_cookie and torrent.site_name:
+            return
+        if torrent.site and torrent.site_name and getattr(torrent, "site_public", None):
+            return
+
+        target_url = cls._extract_download_target_url(torrent.enclosure)
+        if not target_url:
+            return
+
+        torrent._site_auth_hydrated = True
+        target_host = (urlparse(target_url).hostname or "").rstrip(".").lower()
+        if not target_host:
+            return
+
+        candidate_domains: List[str] = [target_host]
+        base_domain = (StringUtils.get_url_domain(f"https://{target_host}") or "").strip().lower().rstrip(".")
+        if base_domain and base_domain not in candidate_domains:
+            candidate_domains.append(base_domain)
+
+        matched_site = None
+        try:
+            site_oper = SiteOper()
+            if isinstance(torrent.site, int) and not isinstance(torrent.site, bool) and torrent.site > 0:
+                candidate = site_oper.get(torrent.site)
+                if cls._is_site_auth_eligible(target_url, candidate):
+                    matched_site = candidate
+            if not matched_site:
+                for domain in candidate_domains:
+                    candidate = site_oper.get_by_domain(domain)
+                    if cls._is_site_auth_eligible(target_url, candidate):
+                        matched_site = candidate
+                        break
+        except Exception as err:
+            logger.debug(f"按下载链接匹配站点认证信息失败，忽略并按原参数继续：{err}")
+            return
+
+        if not matched_site:
+            return
+
+        if not torrent.site and getattr(matched_site, "id", None):
+            torrent.site = matched_site.id
+        if not torrent.site_name and getattr(matched_site, "name", None):
+            torrent.site_name = matched_site.name
+        if not torrent.site_cookie and getattr(matched_site, "cookie", None):
+            torrent.site_cookie = matched_site.cookie
+        if not torrent.site_ua and getattr(matched_site, "ua", None):
+            torrent.site_ua = matched_site.ua
+        if not torrent.site_proxy and getattr(matched_site, "proxy", None):
+            torrent.site_proxy = bool(matched_site.proxy)
+        if not torrent.site_order and getattr(matched_site, "pri", None):
+            torrent.site_order = matched_site.pri
+        if not torrent.site_downloader and getattr(matched_site, "downloader", None):
+            torrent.site_downloader = matched_site.downloader
+        if getattr(torrent, "site_public", None) is None and getattr(matched_site, "public", None) is not None:
+            torrent.site_public = bool(matched_site.public)
+        logger.debug(f"已为下载链接自动匹配站点认证：{getattr(matched_site, 'name', '')} ({target_host})")
+
     def download_torrent(self, torrent: TorrentInfo,
                          channel: MessageChannel = None,
                          source: Optional[str] = None,
@@ -832,6 +959,7 @@ class DownloadChain(ChainBase):
             return None, "", []
         if torrent.enclosure.startswith("magnet:"):
             return torrent.enclosure, "", []
+        self._hydrate_torrent_site_auth(torrent)
         site_cookie = torrent.site_cookie
         indirect_download = torrent.enclosure.startswith("[")
         redirect_error = ""
@@ -987,6 +1115,7 @@ class DownloadChain(ChainBase):
         _torrent = context.torrent_info
         _media = context.media_info
         _meta = context.meta_info
+        self._hydrate_torrent_site_auth(_torrent)
         _site_downloader = _torrent.site_downloader
         # 显式指定 > 站点指定 > BT(公开)站点默认
         _bt_conf = None

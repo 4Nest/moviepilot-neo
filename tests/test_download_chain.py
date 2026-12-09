@@ -1023,3 +1023,200 @@ def test_batch_download_preserves_gapped_torrent_episode_list(monkeypatch):
     assert downloads == [context]
     assert context.meta_info.episode_list == [26, 28, 29]
     assert lefts[1][1].episodes == [27]
+
+
+def test_download_torrent_hydrates_site_auth_for_bare_pt_url(monkeypatch):
+    """手动/MCP 传入已配置 PT 站裸下载链接时，应自动补齐站点 Cookie、UA、代理与站点元数据。"""
+    audiences_site = SimpleNamespace(
+        id=12,
+        name="观众",
+        domain="audiences.me",
+        url="https://audiences.me/",
+        cookie="c_secure_uid=123; c_secure_pass=secret",
+        ua="Audiences-UA/1.0",
+        proxy=1,
+        pri=3,
+        downloader="qb-pt",
+        public=0,
+    )
+
+    class _FakeSiteOper:
+        def get(self, _sid):
+            return None
+
+        def get_by_domain(self, domain):
+            return audiences_site if domain == "audiences.me" else None
+
+    captured = {}
+
+    class _FakeTorrentHelper:
+        def download_torrent(self, **kwargs):
+            captured.update(kwargs)
+            return Path("a.torrent"), b"d4:infod4:name4:demoee", "demo", ["demo.mkv"], ""
+
+    monkeypatch.setattr(download_module, "SiteOper", _FakeSiteOper)
+    monkeypatch.setattr(download_module, "TorrentHelper", _FakeTorrentHelper)
+
+    chain = DownloadChain.__new__(DownloadChain)
+    torrent = TorrentInfo(
+        title="药屋少女的呢喃 S01E58",
+        enclosure="https://audiences.me/download.php?id=754276",
+    )
+
+    content, folder, files = chain.download_torrent(torrent, notify=False)
+
+    assert content == b"d4:infod4:name4:demoee"
+    assert folder == "demo"
+    assert files == ["demo.mkv"]
+    assert captured["cookie"] == "c_secure_uid=123; c_secure_pass=secret"
+    assert captured["ua"] == "Audiences-UA/1.0"
+    assert captured["proxy"] is True
+    assert torrent.site == 12
+    assert torrent.site_name == "观众"
+    assert torrent.site_downloader == "qb-pt"
+    assert torrent.site_public is False
+
+
+def test_hydrate_site_auth_supports_subdomain_and_indirect_expression(monkeypatch):
+    """子域名直链（如 pt.keepfrds.com）与间接换票表达式应命中主域已配置站点。"""
+    sites = {
+        "keepfrds.com": SimpleNamespace(
+            id=5,
+            name="朋友",
+            domain="keepfrds.com",
+            url="https://pt.keepfrds.com/",
+            cookie="frds_cookie=ok",
+            ua="FRDS-UA/1.0",
+            proxy=0,
+            pri=2,
+            downloader=None,
+            public=0,
+        ),
+        "m-team.cc": SimpleNamespace(
+            id=8,
+            name="馒头",
+            domain="m-team.cc",
+            url="https://kp.m-team.cc/",
+            cookie="mt_cookie=ok",
+            ua="MT-UA/1.0",
+            proxy=1,
+            pri=1,
+            downloader="qb-mt",
+            public=0,
+        ),
+    }
+
+    class _FakeSiteOper:
+        def get(self, _sid):
+            return None
+
+        def get_by_domain(self, domain):
+            return sites.get(domain)
+
+    monkeypatch.setattr(download_module, "SiteOper", _FakeSiteOper)
+
+    frds_torrent = TorrentInfo(
+        title="Signal.S01E01",
+        enclosure="https://pt.keepfrds.com/download.php?id=1001",
+    )
+    DownloadChain._hydrate_torrent_site_auth(frds_torrent)
+    assert frds_torrent.site_cookie == "frds_cookie=ok"
+    assert frds_torrent.site_ua == "FRDS-UA/1.0"
+    assert frds_torrent.site_name == "朋友"
+
+    mt_torrent = TorrentInfo(
+        title="Demo.S01E01",
+        enclosure="[eyJjb29raWUiOiB0cnVlfQ==]https://api.m-team.cc/api/torrent/genDlToken?id=99",
+    )
+    DownloadChain._hydrate_torrent_site_auth(mt_torrent)
+    assert mt_torrent.site_cookie == "mt_cookie=ok"
+    assert mt_torrent.site_proxy is True
+    assert mt_torrent.site_downloader == "qb-mt"
+
+
+@pytest.mark.parametrize(
+    "bad_url,explicit_site_id",
+    [
+        ("https://audiences.me.evil.com/download.php?id=1", None),
+        ("https://evil.com/download.php?ref=audiences.me", None),
+        ("http://audiences.me/download.php?id=1", None),
+        ("https://user:pass@audiences.me/download.php?id=1", None),
+        ("https://evil.com/steal.torrent", 12),
+    ],
+)
+def test_hydrate_site_auth_rejects_cross_site_downgrade_and_spoofed_site_id(
+    monkeypatch,
+    bad_url: str,
+    explicit_site_id: int | None,
+):
+    """跨站伪造、HTTPS->HTTP 降级、带 userinfo 或伪造 site ID 均严禁泄露站点 Cookie。"""
+    audiences_site = SimpleNamespace(
+        id=12,
+        name="观众",
+        domain="audiences.me",
+        url="https://audiences.me/",
+        cookie="c_secure_pass=secret",
+        ua="Audiences-UA/1.0",
+        proxy=1,
+        pri=1,
+        downloader="qb-pt",
+        public=0,
+    )
+
+    class _FakeSiteOper:
+        def get(self, sid):
+            return audiences_site if sid == 12 else None
+
+        def get_by_domain(self, domain):
+            return audiences_site if domain == "audiences.me" else None
+
+    monkeypatch.setattr(download_module, "SiteOper", _FakeSiteOper)
+
+    torrent = TorrentInfo(
+        site=explicit_site_id,
+        title="Untrusted.Release",
+        enclosure=bad_url,
+    )
+    DownloadChain._hydrate_torrent_site_auth(torrent)
+
+    assert torrent.site_cookie is None
+    assert torrent.site_ua is None
+    assert not torrent.site_proxy
+
+
+@pytest.mark.parametrize("status_code,expect_blacklisted", [
+    (401, False),
+    (403, False),
+    (404, True),
+])
+def test_torrent_helper_does_not_blacklist_auth_401_403_errors(
+    monkeypatch,
+    status_code: int,
+    expect_blacklisted: bool,
+):
+    """401/403 认证权限拒绝不得写入 24h 无效种子黑名单，404 资源不存在仍照常拉黑。"""
+    from app.helper.torrent import TorrentHelper
+
+    helper = TorrentHelper()
+    helper.add_invalid = MagicMock()
+    monkeypatch.setattr(
+        "app.helper.torrent.FileCache",
+        lambda *_a, **_kw: SimpleNamespace(get=lambda *_ga, **_gkw: None),
+    )
+    monkeypatch.setattr(
+        helper,
+        "_request_torrent",
+        lambda **_kw: SimpleNamespace(status_code=status_code, content=b"", text="", headers={}),
+    )
+
+    _, content, _, _, error_msg = helper.download_torrent(
+        url=f"https://audiences.me/download.php?id={status_code}",
+        cache_invalid=True,
+    )
+
+    assert content is None
+    assert str(status_code) in (error_msg or "")
+    if expect_blacklisted:
+        helper.add_invalid.assert_called_once()
+    else:
+        helper.add_invalid.assert_not_called()

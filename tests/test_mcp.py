@@ -266,6 +266,51 @@ async def test_tools_call_download_add(mcp_app, auth_headers, monkeypatch):
     assert captured["download"]["username"] == settings.SUPERUSER
 
 
+async def test_tools_call_download_add_passes_site_metadata_for_pt_url(
+    mcp_app, auth_headers, monkeypatch
+):
+    """MCP download.add 应支持透传可选站点元数据供后端同站认证回填，同时不要求客户端传递 Cookie。"""
+    captured = {}
+
+    class FakeMediaChain:
+        def recognize_by_meta(self, metainfo, **kwargs):
+            return MediaInfo(title="药屋少女的呢喃", type=MediaType.TV)
+
+    class FakeDownloadChain:
+        def download_single(self, **kwargs):
+            captured["context"] = kwargs["context"]
+            return "download-audiences"
+
+    monkeypatch.setattr(download_endpoint, "MediaChain", FakeMediaChain)
+    monkeypatch.setattr(download_endpoint, "DownloadChain", FakeDownloadChain)
+
+    async with make_client(mcp_app) as client:
+        response = await client.post(
+            "/mcp",
+            headers=auth_headers,
+            json=make_rpc("tools/call", {
+                "name": "download.add",
+                "arguments": {
+                    "enclosure": "https://audiences.me/download.php?id=754276",
+                    "title": "药屋少女的呢喃 S01E58",
+                    "site": 12,
+                    "site_name": "观众",
+                    "page_url": "https://audiences.me/details.php?id=754276",
+                },
+            }),
+        )
+
+    assert response.status_code == 200
+    payload = json.loads(response.json()["result"]["content"][0]["text"])
+    assert payload["success"] is True
+    assert payload["data"] == {"download_id": "download-audiences"}
+    torrent = captured["context"].torrent_info
+    assert torrent.site == 12
+    assert torrent.site_name == "观众"
+    assert torrent.page_url == "https://audiences.me/details.php?id=754276"
+    assert torrent.enclosure == "https://audiences.me/download.php?id=754276"
+
+
 async def test_tools_call_download_add_requires_content(mcp_app, auth_headers):
     async with make_client(mcp_app) as client:
         response = await client.post(

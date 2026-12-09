@@ -927,11 +927,23 @@ async def _tool_download_add(
     tmdbid = arguments.get("tmdbid")
     if tmdbid is not None and (not _is_strict_int(tmdbid) or tmdbid <= 0):
         raise ValueError("tmdbid 必须为正整数")
+    site = arguments.get("site")
+    if site is not None and (not _is_strict_int(site) or site <= 0):
+        raise ValueError("site 必须为正整数")
+    site_name = arguments.get("site_name")
+    if site_name is not None and not isinstance(site_name, str):
+        raise ValueError("site_name 必须为字符串")
+    page_url = arguments.get("page_url")
+    if page_url is not None and not isinstance(page_url, str):
+        raise ValueError("page_url 必须为字符串")
     allow_unrecognized = arguments.get("allow_unrecognized", False)
     if not isinstance(allow_unrecognized, bool):
         raise ValueError("allow_unrecognized 必须为布尔值")
 
     torrent_in = schemas.TorrentInfo(
+        site=site,
+        site_name=site_name.strip() if isinstance(site_name, str) and site_name.strip() else None,
+        page_url=page_url.strip() if isinstance(page_url, str) and page_url.strip() else None,
         title=arguments.get("title"),
         description=arguments.get("description"),
         enclosure=enclosure,
@@ -1629,8 +1641,11 @@ MCP_TOOLS: List[McpTool] = [
         input_schema={
             "type": "object",
             "properties": {
-                "enclosure": {"type": "string", "description": "磁力链接或 .torrent HTTP(S) URL"},
+                "enclosure": {"type": "string", "description": "磁力链接或 .torrent HTTP(S) URL（已配置站点自动携带后端站点认证）"},
                 "torrent_content": {"type": "string", "description": "Base64 编码的 .torrent 文件内容"},
+                "site": {"type": "integer", "description": "可选来源站点 ID（如 search.torrents 返回的 site）"},
+                "site_name": {"type": "string", "description": "可选来源站点名称"},
+                "page_url": {"type": "string", "description": "可选种子详情页 URL"},
                 "title": {"type": "string", "description": "自定义识别标题，省略时自动提取"},
                 "description": {"type": "string", "description": "种子副标题"},
                 "downloader": {"type": "string", "description": "指定下载器名称，省略时使用默认下载器"},
