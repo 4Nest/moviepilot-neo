@@ -122,9 +122,9 @@ class ConfigModel(BaseModel):
     ADVANCED_MODE: bool = True
 
     # ==================== 安全认证配置 ====================
-    # 密钥
+    # 密钥（未配置时首次启动自动生成并持久化至 app.env）
     SECRET_KEY: str = secrets.token_urlsafe(32)
-    # RESOURCE密钥
+    # RESOURCE密钥（进程级随机，重启自动作废旧图片代理 URL 签名）
     RESOURCE_SECRET_KEY: str = secrets.token_urlsafe(32)
     # 允许的域名
     ALLOWED_HOSTS: list = Field(default_factory=lambda: ["*"])
@@ -619,6 +619,22 @@ class Settings(BaseSettings, ConfigModel, LogConfigModel):
         return value, str(value) != str(original_value)
 
     @staticmethod
+    def validate_secret_key(value: Any, original_value: Any) -> Tuple[str, bool]:
+        """
+        校验并确保系统 SECRET_KEY 存在。
+
+        未显式配置或为空白时自动生成高强度随机密钥，交由调用方持久化到 app.env，
+        避免每次更新重启都更换密钥导致外部 Redis HMAC 缓存与登录态全部失效。
+        严禁在日志中输出密钥明文。
+        """
+        cleaned = value.strip() if isinstance(value, str) else ""
+        if not cleaned:
+            new_secret = secrets.token_urlsafe(32)
+            logger.info("'SECRET_KEY' 未设置，已自动生成新的系统密钥")
+            return new_secret, True
+        return cleaned, cleaned != str(original_value)
+
+    @staticmethod
     def generic_type_converter(
         value: Any,
         original_value: Any,
@@ -734,6 +750,15 @@ class Settings(BaseSettings, ConfigModel, LogConfigModel):
             cls.update_env_config("API_TOKEN", raw_api_token, converted_value)
             data["API_TOKEN"] = converted_value
 
+        # 处理 SECRET_KEY 特殊验证：首次启动未配置时自动生成并落盘，保持跨重启稳定
+        raw_secret_key = data.get("SECRET_KEY")
+        converted_secret, secret_needs_update = cls.validate_secret_key(
+            raw_secret_key, raw_secret_key
+        )
+        if secret_needs_update:
+            cls.update_env_config("SECRET_KEY", raw_secret_key, converted_secret)
+            data["SECRET_KEY"] = converted_secret
+
         # 对其他字段进行类型转换
         for field_name, field_info in cls.model_fields.items():
             if field_name not in data:
@@ -761,11 +786,15 @@ class Settings(BaseSettings, ConfigModel, LogConfigModel):
         更新 env 配置
         """
         message = None
+        is_sensitive = field_name in SENSITIVE_READ_BLOCKLIST
         is_converted = original_value is not None and str(original_value) != str(
             converted_value
         )
         if is_converted:
-            message = f"配置项 '{field_name}' 的值 '{original_value}' 无效，已替换为 '{converted_value}'"
+            if is_sensitive:
+                message = f"敏感配置项 '{field_name}' 的值无效，已自动替换"
+            else:
+                message = f"配置项 '{field_name}' 的值 '{original_value}' 无效，已替换为 '{converted_value}'"
             logger.warning(message)
 
         if field_name in os.environ:
@@ -776,27 +805,32 @@ class Settings(BaseSettings, ConfigModel, LogConfigModel):
             return False, message
         else:
             env_path = SystemUtils.get_env_path()
-            env_path.parent.mkdir(parents=True, exist_ok=True)
-            # 当值为 None 时，从 env 文件中删除该键，恢复为默认值
-            if converted_value is None:
-                unset_key(
-                    dotenv_path=env_path,
-                    key_to_unset=field_name,
-                )
-                logger.info(f"配置项 '{field_name}' 已清空，从 'app.env' 中移除")
-                return True, message
-            # 如果是列表、字典或集合类型，将其转换为JSON字符串
-            if isinstance(converted_value, (list, dict, set)):
-                value_to_write = json.dumps(converted_value)
-            else:
-                value_to_write = str(converted_value)
+            try:
+                env_path.parent.mkdir(parents=True, exist_ok=True)
+                # 当值为 None 时，从 env 文件中删除该键，恢复为默认值
+                if converted_value is None:
+                    unset_key(
+                        dotenv_path=env_path,
+                        key_to_unset=field_name,
+                    )
+                    logger.info(f"配置项 '{field_name}' 已清空，从 'app.env' 中移除")
+                    return True, message
+                # 如果是列表、字典或集合类型，将其转换为JSON字符串
+                if isinstance(converted_value, (list, dict, set)):
+                    value_to_write = json.dumps(converted_value)
+                else:
+                    value_to_write = str(converted_value)
 
-            set_key(
-                dotenv_path=env_path,
-                key_to_set=field_name,
-                value_to_set=value_to_write,
-                quote_mode="always",
-            )
+                set_key(
+                    dotenv_path=env_path,
+                    key_to_set=field_name,
+                    value_to_set=value_to_write,
+                    quote_mode="always",
+                )
+            except OSError as err:
+                message = f"写入配置项 '{field_name}' 到 'app.env' 失败：{err}"
+                logger.warning(message)
+                return False, message
             if is_converted:
                 logger.info(f"配置项 '{field_name}' 已自动修正并写入到 'app.env' 文件")
         return True, message

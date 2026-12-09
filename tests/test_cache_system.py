@@ -785,3 +785,123 @@ def test_async_redis_get_failure_backoff_cap_and_recovery(monkeypatch):
         assert identity not in helper._read_failures[loop]
 
     asyncio.run(run_reads())
+
+
+def test_redis_sync_get_and_pop_evict_invalid_hmac_without_error_log(monkeypatch):
+    """同步 Redis 读取到密钥轮换失效或旧无签名载荷时，应自动删键、返回 None 并降级为 warning。"""
+    import pickle
+    from app.helper import redis as redis_mod
+
+    monkeypatch.setattr(settings, "SECRET_KEY", "old-secret-before-upgrade")
+    stale_poster = serialize(b"\xff\xd8\xff\xe0old-poster")
+    stale_legacy = b"PICKLE\x00" + pickle.dumps({"legacy": True})
+    monkeypatch.setattr(settings, "SECRET_KEY", "new-secret-after-upgrade")
+
+    store = {
+        "region:images:key:proxy_1.jpg": stale_poster,
+        "region:images:key:proxy_2.jpg": stale_legacy,
+        "region:passkey:key:chal": stale_poster,
+    }
+    deleted = []
+    errors = []
+    warnings = []
+
+    class FakeClient:
+        def get(self, key):
+            return store.get(key)
+
+        def set(self, key, value, ex=None):
+            store[key] = value
+
+        def delete(self, key):
+            deleted.append(key)
+            store.pop(key, None)
+
+        def getdel(self, key):
+            return store.pop(key, None)
+
+    monkeypatch.setattr(redis_mod.logger, "error", lambda msg, *_a, **_k: errors.append(str(msg)))
+    monkeypatch.setattr(redis_mod.logger, "warning", lambda msg, *_a, **_k: warnings.append(str(msg)))
+
+    helper = RedisHelper.__new__(RedisHelper)
+    helper.client = FakeClient()
+    helper._connect = lambda: None
+
+    assert helper.get("proxy_1.jpg", region="images") is None
+    assert helper.get("proxy_2.jpg", region="images") is None
+    assert helper.pop("chal", region="passkey") is None
+    assert deleted == [
+        "region:images:key:proxy_1.jpg",
+        "region:images:key:proxy_2.jpg",
+    ]
+    assert "region:images:key:proxy_1.jpg" not in store
+    assert "region:images:key:proxy_2.jpg" not in store
+    assert errors == []
+    assert len(warnings) == 3
+
+    # 自愈后重新写入并读取应直接命中
+    helper.set("proxy_1.jpg", b"\xff\xd8\xff\xe0new-poster", region="images")
+    assert helper.get("proxy_1.jpg", region="images") == b"\xff\xd8\xff\xe0new-poster"
+
+
+def test_async_redis_get_evicts_invalid_hmac_without_backoff(monkeypatch):
+    """异步 Redis 遇到验签失效键时应自动删键、不记 ERROR 且不触发连接故障指数退避。"""
+    from app.helper import redis as redis_mod
+
+    singleton_key = (AsyncRedisHelper, (), frozenset())
+    monkeypatch.delitem(Singleton._instances, singleton_key, raising=False)
+
+    monkeypatch.setattr(settings, "SECRET_KEY", "old-async-secret")
+    stale_poster = serialize(b"\xff\xd8\xff\xe0stale-async")
+    monkeypatch.setattr(settings, "SECRET_KEY", "new-async-secret")
+
+    store = {"region:images:key:proxy_async.jpg": stale_poster}
+    deleted = []
+    errors = []
+    warnings = []
+
+    class FakeAsyncClient:
+        def __init__(self):
+            self.get_calls = 0
+
+        async def get(self, key):
+            self.get_calls += 1
+            return store.get(key)
+
+        async def set(self, key, value, ex=None):
+            store[key] = value
+
+        async def delete(self, key):
+            deleted.append(key)
+            store.pop(key, None)
+
+    monkeypatch.setattr(redis_mod.logger, "error", lambda msg, *_a, **_k: errors.append(str(msg)))
+    monkeypatch.setattr(redis_mod.logger, "warning", lambda msg, *_a, **_k: warnings.append(str(msg)))
+
+    async def run_test():
+        helper = AsyncRedisHelper()
+        client = FakeAsyncClient()
+        helper.client = client
+
+        async def fake_connect():
+            return client
+
+        monkeypatch.setattr(helper, "_connect", fake_connect)
+        loop = asyncio.get_running_loop()
+        identity = ("region:images", "proxy_async.jpg")
+
+        assert await helper.get("proxy_async.jpg", region="images") is None
+        assert deleted == ["region:images:key:proxy_async.jpg"]
+        assert "region:images:key:proxy_async.jpg" not in store
+        # 不得写入连接故障退避状态
+        assert identity not in helper._read_failures.get(loop, {})
+        assert errors == []
+        assert len(warnings) == 1
+
+        # 紧接着再次读取不应被冷却短路，写入新值后可立即命中
+        assert await helper.get("proxy_async.jpg", region="images") is None
+        assert client.get_calls == 2
+        await helper.set("proxy_async.jpg", b"\xff\xd8\xff\xe0fresh-async", region="images")
+        assert await helper.get("proxy_async.jpg", region="images") == b"\xff\xd8\xff\xe0fresh-async"
+
+    asyncio.run(run_test())

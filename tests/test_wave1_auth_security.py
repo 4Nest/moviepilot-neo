@@ -1135,6 +1135,41 @@ def test_redis_items_skips_unsigned_legacy_pickle_and_keeps_valid_keys():
     ]
 
 
+def test_redis_bytes_hmac_and_cross_prefix_isolation(monkeypatch):
+    """原始 bytes 走带域分离签名的 BYTES_HMAC，支持空字节、防篡改/防跨前缀重放，并兼容既有 PICKLE_HMAC bytes。"""
+    from app.helper import redis as redis_mod
+
+    png = _make_png_bytes()
+    encoded = serialize(png)
+    assert encoded.startswith(b"BYTES_HMAC\x00")
+    assert deserialize(encoded) == png
+
+    # 空字节也应合法往返
+    empty_encoded = serialize(b"")
+    assert empty_encoded.startswith(b"BYTES_HMAC\x00")
+    assert deserialize(empty_encoded) == b""
+
+    # 篡改载荷必须拒绝
+    tampered = encoded[:-1] + bytes([encoded[-1] ^ 0xFF])
+    with pytest.raises(ValueError, match="Invalid HMAC"):
+        deserialize(tampered)
+
+    # 跨前缀重放（把合法 BYTES_HMAC 载荷改成 PICKLE_HMAC 前缀）必须因域分离验签失败
+    forged_pickle = b"PICKLE_HMAC\x00" + encoded.split(b"\x00", 1)[1]
+    with pytest.raises(ValueError, match="Invalid HMAC"):
+        deserialize(forged_pickle)
+
+    # 兼容仍以旧 PICKLE_HMAC 封装的合法 bytes（升级过渡期同 SECRET_KEY）
+    legacy_signed_bytes = redis_mod._serialize_signed_pickle(png)
+    assert legacy_signed_bytes.startswith(b"PICKLE_HMAC\x00")
+    assert deserialize(legacy_signed_bytes) == png
+
+    # 更换 SECRET_KEY 后旧 BYTES_HMAC 必须验签失败
+    monkeypatch.setattr(settings, "SECRET_KEY", "rotated-redis-hmac-key-2026")
+    with pytest.raises(ValueError, match="Invalid HMAC"):
+        deserialize(encoded)
+
+
 def test_file_backend_blocks_path_traversal_and_absolute_paths(tmp_path):
     """FileBackend 与 AsyncFileBackend 严禁越出 self.base 写/读/删文件。"""
     cache_root = tmp_path / "cache"
@@ -1395,8 +1430,9 @@ def test_directory_helper_handles_none_priority_and_library_only_dirs(monkeypatc
 
 
 def test_settings_auto_generates_api_token_in_empty_env(tmp_path, monkeypatch):
-    """空 app.env 且未设环境变量时实例化 Settings() 必须自动生成有效 API_TOKEN。"""
+    """空 app.env 且未设环境变量时实例化 Settings() 必须自动生成有效 API_TOKEN 与持久化 SECRET_KEY。"""
     monkeypatch.delenv("API_TOKEN", raising=False)
+    monkeypatch.delenv("SECRET_KEY", raising=False)
     empty_env = tmp_path / "app.env"
     empty_env.write_text("", encoding="utf-8")
     monkeypatch.setattr("app.core.config.SystemUtils.get_env_path", staticmethod(lambda: empty_env))
@@ -1405,6 +1441,72 @@ def test_settings_auto_generates_api_token_in_empty_env(tmp_path, monkeypatch):
     fresh_settings = Settings(_env_file=empty_env)
     assert fresh_settings.API_TOKEN is not None
     assert len(fresh_settings.API_TOKEN) >= 16
+    assert fresh_settings.SECRET_KEY
+    assert len(fresh_settings.SECRET_KEY) >= 32
+
+
+def test_settings_persists_secret_key_across_restarts_without_leaking_plaintext(tmp_path, monkeypatch):
+    """SECRET_KEY 首次启动自动持久化至 app.env 且跨重启稳定，日志严禁泄露明文，只读环境降级不崩溃。"""
+    from app.core import config as config_mod
+
+    monkeypatch.delenv("API_TOKEN", raising=False)
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+    monkeypatch.delenv("RESOURCE_SECRET_KEY", raising=False)
+    env_file = tmp_path / "app.env"
+    env_file.write_text("", encoding="utf-8")
+    monkeypatch.setattr("app.core.config.SystemUtils.get_env_path", staticmethod(lambda: env_file))
+    monkeypatch.setattr("app.core.config.SystemUtils.get_config_path", staticmethod(lambda *_a, **_k: tmp_path))
+
+    captured_logs: list[str] = []
+    monkeypatch.setattr(config_mod.logger, "info", lambda msg, *_a, **_k: captured_logs.append(str(msg)))
+    monkeypatch.setattr(config_mod.logger, "warning", lambda msg, *_a, **_k: captured_logs.append(str(msg)))
+
+    first_boot = Settings(_env_file=env_file)
+    assert first_boot.SECRET_KEY
+    env_text = env_file.read_text(encoding="utf-8")
+    assert f"SECRET_KEY='{first_boot.SECRET_KEY}'" in env_text
+    # RESOURCE_SECRET_KEY 仍保持进程级随机，不写盘持久化
+    assert "RESOURCE_SECRET_KEY=" not in env_text
+    # 日志中严禁泄露 SECRET_KEY 明文
+    assert all(first_boot.SECRET_KEY not in line for line in captured_logs)
+
+    # 模拟容器重启：再次加载同一 app.env 必须复用完全相同的 SECRET_KEY，Redis 签名缓存持续命中
+    second_boot = Settings(_env_file=env_file)
+    assert second_boot.SECRET_KEY == first_boot.SECRET_KEY
+
+    monkeypatch.setattr(settings, "SECRET_KEY", first_boot.SECRET_KEY)
+    img_payload = serialize(b"\xff\xd8\xff\xe0poster-bytes")
+    obj_payload = serialize({"tags", 42})
+    monkeypatch.setattr(settings, "SECRET_KEY", second_boot.SECRET_KEY)
+    assert deserialize(img_payload) == b"\xff\xd8\xff\xe0poster-bytes"
+    assert deserialize(obj_payload) == {"tags", 42}
+
+    # 空字符串 SECRET_KEY 触发替换时同样不得泄露新密钥明文
+    captured_logs.clear()
+    blank_env = tmp_path / "blank.env"
+    blank_env.write_text("SECRET_KEY='   '\n", encoding="utf-8")
+    monkeypatch.setattr("app.core.config.SystemUtils.get_env_path", staticmethod(lambda: blank_env))
+    replaced_boot = Settings(_env_file=blank_env)
+    assert replaced_boot.SECRET_KEY
+    assert all(replaced_boot.SECRET_KEY not in line for line in captured_logs)
+
+    # 显式环境变量优先且不回写 app.env
+    env_override_file = tmp_path / "override.env"
+    env_override_file.write_text("", encoding="utf-8")
+    monkeypatch.setattr("app.core.config.SystemUtils.get_env_path", staticmethod(lambda: env_override_file))
+    monkeypatch.setenv("SECRET_KEY", "explicit-docker-env-secret-key-2026")
+    env_boot = Settings(_env_file=env_override_file)
+    assert env_boot.SECRET_KEY == "explicit-docker-env-secret-key-2026"
+    assert "SECRET_KEY=" not in env_override_file.read_text(encoding="utf-8")
+
+    # 只读文件系统写盘失败时降级使用内存随机密钥，不阻断启动
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+    ro_env = tmp_path / "ro.env"
+    ro_env.write_text("", encoding="utf-8")
+    monkeypatch.setattr("app.core.config.SystemUtils.get_env_path", staticmethod(lambda: ro_env))
+    monkeypatch.setattr(config_mod, "set_key", Mock(side_effect=PermissionError("read-only filesystem")))
+    ro_boot = Settings(_env_file=ro_env)
+    assert ro_boot.SECRET_KEY and len(ro_boot.SECRET_KEY) >= 32
 
 
 # ==================== Item 19: AES 中文 UTF-8 字节填充 ====================

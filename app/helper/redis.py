@@ -87,13 +87,30 @@ def _mask_cache_key(key: Union[str, bytes], *, encoded: bool = False) -> str:
 
 
 _PICKLE_HMAC_PREFIX = b"PICKLE_HMAC"
-_PICKLE_HMAC_DIGEST_SIZE = hashlib.sha256().digest_size
+_BYTES_HMAC_PREFIX = b"BYTES_HMAC"
+_HMAC_DIGEST_SIZE = hashlib.sha256().digest_size
+_PICKLE_HMAC_DIGEST_SIZE = _HMAC_DIGEST_SIZE
+
+
+class _CachePayloadVerificationError(ValueError):
+    """Redis 缓存载荷签名校验失败或格式不受信任/已废弃（不可恢复，应淘汰重建）。"""
+
+
+def _sign_cache_payload(prefix: bytes, payload: bytes) -> bytes:
+    """使用系统 SECRET_KEY 为带格式前缀的缓存载荷生成 HMAC-SHA256 签名，确保前缀间域分离并防共享 Redis 投毒。"""
+    key = str(settings.SECRET_KEY or "").encode("utf-8")
+    return hmac.new(key, prefix + b"\x00" + payload, hashlib.sha256).digest()
 
 
 def _sign_pickle_payload(payload: bytes) -> bytes:
     """使用系统 SECRET_KEY 为 pickle 二进制载荷生成 HMAC-SHA256 签名，防共享 Redis 投毒 RCE。"""
-    key = str(settings.SECRET_KEY or "").encode("utf-8")
-    return hmac.new(key, _PICKLE_HMAC_PREFIX + b"\x00" + payload, hashlib.sha256).digest()
+    return _sign_cache_payload(_PICKLE_HMAC_PREFIX, payload)
+
+
+def _serialize_signed_bytes(payload: bytes) -> bytes:
+    """将原始 bytes 载荷封装为带 HMAC-SHA256 签名的 BYTES_HMAC 格式，避免图片等二进制数据额外走 pickle。"""
+    signature = _sign_cache_payload(_BYTES_HMAC_PREFIX, payload)
+    return _BYTES_HMAC_PREFIX + b"\x00" + signature + payload
 
 
 def _serialize_signed_pickle(value: Any) -> bytes:
@@ -107,7 +124,8 @@ def serialize(value: Any) -> bytes:
     """
     将值序列化为二进制数据，根据序列化方式标识格式。
 
-    复杂对象使用带 HMAC-SHA256 签名的 PICKLE_HMAC 封装，防止未授权篡改 Redis 载荷导致反序列化 RCE。
+    原始 bytes 使用带 HMAC-SHA256 签名的 BYTES_HMAC 封装，复杂对象使用带签名的 PICKLE_HMAC 封装，
+    防止未授权篡改共享 Redis 载荷导致反序列化 RCE。
     """
 
     def _is_container_type(t):
@@ -117,6 +135,9 @@ def serialize(value: Any) -> bytes:
         return t in (list, dict, tuple, set)
 
     vt = type(value)
+    # 原始 bytes（如图片、种子二进制等）直走带签名的 BYTES_HMAC，免去额外 pickle 包装开销
+    if vt is bytes:
+        return _serialize_signed_bytes(value)
     # 针对非容器类型使用缓存策略
     if not _is_container_type(vt):
         # 如果已知需要复杂序列化
@@ -147,24 +168,35 @@ def deserialize(value: bytes) -> Any:
     """
     将二进制数据反序列化为原始值，根据格式标识区分序列化方式。
 
-    严禁反序列化未签名的旧 PICKLE 载荷；PICKLE_HMAC 载荷必须通过恒定时间 HMAC 验签后方可 pickle.loads。
+    严禁反序列化未签名的旧 PICKLE 载荷；BYTES_HMAC 与 PICKLE_HMAC 载荷必须通过恒定时间 HMAC 验签后方可解码。
     """
+    if b"\x00" not in value:
+        raise _CachePayloadVerificationError("Invalid cache payload format")
     format_marker, data = value.split(b"\x00", 1)
     if format_marker == b"JSON":
         return json.loads(data.decode("utf-8"))
+    elif format_marker == _BYTES_HMAC_PREFIX:
+        if len(data) < _HMAC_DIGEST_SIZE:
+            raise _CachePayloadVerificationError("Invalid signed bytes payload length")
+        signature = data[:_HMAC_DIGEST_SIZE]
+        payload = data[_HMAC_DIGEST_SIZE:]
+        expected_signature = _sign_cache_payload(_BYTES_HMAC_PREFIX, payload)
+        if not hmac.compare_digest(signature, expected_signature):
+            raise _CachePayloadVerificationError("Invalid HMAC signature for bytes cache payload")
+        return payload
     elif format_marker == _PICKLE_HMAC_PREFIX:
-        if len(data) <= _PICKLE_HMAC_DIGEST_SIZE:
-            raise ValueError("Invalid signed pickle payload length")
-        signature = data[:_PICKLE_HMAC_DIGEST_SIZE]
-        payload = data[_PICKLE_HMAC_DIGEST_SIZE:]
+        if len(data) <= _HMAC_DIGEST_SIZE:
+            raise _CachePayloadVerificationError("Invalid signed pickle payload length")
+        signature = data[:_HMAC_DIGEST_SIZE]
+        payload = data[_HMAC_DIGEST_SIZE:]
         expected_signature = _sign_pickle_payload(payload)
         if not hmac.compare_digest(signature, expected_signature):
-            raise ValueError("Invalid HMAC signature for pickled cache payload")
+            raise _CachePayloadVerificationError("Invalid HMAC signature for pickled cache payload")
         return pickle.loads(payload)
     elif format_marker == b"PICKLE":
-        raise ValueError("Unsigned pickle cache payload rejected")
+        raise _CachePayloadVerificationError("Unsigned pickle cache payload rejected")
     else:
-        raise ValueError("Unknown serialization format")
+        raise _CachePayloadVerificationError("Unknown serialization format")
 
 
 class RedisHelper(ConfigReloadMixin, metaclass=Singleton):
@@ -327,6 +359,30 @@ class RedisHelper(ConfigReloadMixin, metaclass=Singleton):
             )
             return False
 
+    def _evict_invalid_key(
+        self,
+        redis_key: Union[str, bytes],
+        display_key: Union[str, bytes],
+        region: Optional[str],
+        err: Exception,
+        *,
+        encoded: bool = False,
+    ) -> None:
+        """验签失败或遇到废弃载荷时降级告警并清理不可恢复的旧键，防止反复触发错误。"""
+        logger.warning(
+            f"Evicting invalid Redis cache key: "
+            f"{_mask_cache_key(display_key, encoded=encoded)} in region: {region}, error: {err}"
+        )
+        delete_fn = getattr(self.client, "delete", None)
+        if callable(delete_fn):
+            try:
+                delete_fn(redis_key)
+            except Exception as del_err:
+                logger.debug(
+                    f"Failed to evict invalid Redis cache key: "
+                    f"{_mask_cache_key(display_key, encoded=encoded)}, error: {del_err}"
+                )
+
     def get(self, key: str, region: Optional[str] = "DEFAULT") -> Optional[Any]:
         """
         获取缓存的值
@@ -340,7 +396,11 @@ class RedisHelper(ConfigReloadMixin, metaclass=Singleton):
             redis_key = self.__make_redis_key(region, key)
             value = self.client.get(redis_key)
             if value is not None:
-                return deserialize(value)
+                try:
+                    return deserialize(value)
+                except _CachePayloadVerificationError as err:
+                    self._evict_invalid_key(redis_key, key, region, err)
+                    return None
             return None
         except Exception as e:
             logger.error(
@@ -354,7 +414,16 @@ class RedisHelper(ConfigReloadMixin, metaclass=Singleton):
             self._connect()
             redis_key = self.__make_redis_key(region, key)
             value = self.client.getdel(redis_key)
-            return deserialize(value) if value is not None else None
+            if value is None:
+                return None
+            try:
+                return deserialize(value)
+            except _CachePayloadVerificationError as err:
+                logger.warning(
+                    f"Discarded invalid Redis cache key on pop: "
+                    f"{_mask_cache_key(key)} in region: {region}, error: {err}"
+                )
+                return None
         except Exception as e:
             logger.error(
                 f"Failed to pop key: {_mask_cache_key(key)} in region: {region}, error: {e}"
@@ -421,6 +490,9 @@ class RedisHelper(ConfigReloadMixin, metaclass=Singleton):
                     continue
                 try:
                     deserialized = deserialize(value)
+                except _CachePayloadVerificationError as err:
+                    self._evict_invalid_key(key, key, region, err, encoded=True)
+                    continue
                 except ValueError as err:
                     logger.warning(
                         f"Skipping invalid Redis cache item: "
@@ -515,6 +587,31 @@ class AsyncRedisHelper(ConfigReloadMixin, metaclass=Singleton):
                 tasks[identity] = task
             return task
 
+    async def _evict_invalid_key_async(
+        self,
+        client: Any,
+        redis_key: Union[str, bytes],
+        display_key: Union[str, bytes],
+        region: Optional[str],
+        err: Exception,
+        *,
+        encoded: bool = False,
+    ) -> None:
+        """异步路径遇验签失败或废弃载荷时降级告警并清理旧键，不触发 Redis 连接故障退避。"""
+        logger.warning(
+            f"Evicting invalid Redis cache key (async): "
+            f"{_mask_cache_key(display_key, encoded=encoded)} in region: {region}, error: {err}"
+        )
+        delete_fn = getattr(client, "delete", None)
+        if callable(delete_fn):
+            try:
+                await delete_fn(redis_key)
+            except Exception as del_err:
+                logger.debug(
+                    f"Failed to evict invalid Redis cache key (async): "
+                    f"{_mask_cache_key(display_key, encoded=encoded)}, error: {del_err}"
+                )
+
     async def _read_async(
         self,
         key: str,
@@ -533,7 +630,15 @@ class AsyncRedisHelper(ConfigReloadMixin, metaclass=Singleton):
             )
             redis_key = self.__make_redis_key(region, key)
             value = await client.get(redis_key)
-            result = deserialize(value) if value is not None else None
+            if value is None:
+                result = None
+            else:
+                try:
+                    result = deserialize(value)
+                except _CachePayloadVerificationError as err:
+                    await self._evict_invalid_key_async(client, redis_key, key, region, err)
+                    self._clear_async_get_failure(identity)
+                    return None
             self._clear_async_get_failure(identity)
             return result
         except Exception as e:
@@ -814,6 +919,11 @@ class AsyncRedisHelper(ConfigReloadMixin, metaclass=Singleton):
                     continue
                 try:
                     deserialized = deserialize(value)
+                except _CachePayloadVerificationError as err:
+                    await self._evict_invalid_key_async(
+                        self.client, key, key, region, err, encoded=True
+                    )
+                    continue
                 except ValueError as err:
                     logger.warning(
                         f"Skipping invalid Redis cache item (async): "
