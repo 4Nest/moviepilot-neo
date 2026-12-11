@@ -37,7 +37,7 @@ func RunDeterministicShutdown(steps ShutdownSteps) []error {
 		{3, "保存 115 分片上传断点", 3 * time.Second, steps.Save115Resume},
 		{4, "收割外挂插件子进程", 5 * time.Second, steps.ReapPlugins},
 		{5, "排空事件总线、通知与 NeoLog v2", 5 * time.Second, steps.DrainLogsAndBus},
-		{6, "SQLite WAL TRUNCATE 与关闭双连接池", 5 * time.Second, steps.TruncateAndClose},
+		{6, "SQLite WAL TRUNCATE 与关闭双连接池", 15 * time.Second, steps.TruncateAndClose},
 	}
 
 	var errs []error

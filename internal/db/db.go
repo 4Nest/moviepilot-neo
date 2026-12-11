@@ -256,13 +256,37 @@ func (d *DB) Ping(ctx context.Context) error {
 	return nil
 }
 
-// WALTruncate 执行 SQLite WAL 截断落盘（供 6 步确定性 SIGTERM 优雅停机第 6 步调用）。
+// WALTruncate 执行 SQLite WAL 截断落盘（供运行期调用；停机路径请使用 TruncateAndClose 先释放只读连接池）。
 func (d *DB) WALTruncate(ctx context.Context) error {
 	if d == nil || d.Dialect != DialectSQLite || d.WritePool == nil {
 		return nil
 	}
 	_, err := d.WritePool.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
 	return err
+}
+
+// TruncateAndClose 先关闭只读连接池释放 WAL 读快照，再执行 WAL 截断落盘，最后关闭写连接池，避免双连接池自锁超时。
+func (d *DB) TruncateAndClose(ctx context.Context) error {
+	if d == nil {
+		return nil
+	}
+	var errs []error
+	if d.ReadPool != nil && d.ReadPool != d.WritePool {
+		if err := d.ReadPool.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if d.Dialect == DialectSQLite && d.WritePool != nil {
+		if _, err := d.WritePool.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if d.WritePool != nil {
+		if err := d.WritePool.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Close 执行安全关闭连接池（建议停机时先调用 WALTruncate）。
