@@ -34,6 +34,7 @@ type stubDownloaderDriver struct {
 	torrents      []downloader.TorrentItem
 	removedHashes []string
 	addedOpts     []downloader.AddOptions
+	seqHashes     []string
 }
 
 func (d *stubDownloaderDriver) Name() string { return d.name }
@@ -57,7 +58,12 @@ func (d *stubDownloaderDriver) AddTorrent(_ context.Context, opts downloader.Add
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.addedOpts = append(d.addedOpts, opts)
-	return &downloader.AddResult{Hash: "forcedhash000000000000000000000000000001"}, nil
+	h := "forcedhash000000000000000000000000000001"
+	if len(d.seqHashes) > 0 {
+		h = d.seqHashes[0]
+		d.seqHashes = d.seqHashes[1:]
+	}
+	return &downloader.AddResult{Hash: h}, nil
 }
 func (d *stubDownloaderDriver) StartTorrents(_ context.Context, _ []string) error { return nil }
 func (d *stubDownloaderDriver) StopTorrents(_ context.Context, _ []string) error  { return nil }
@@ -1705,7 +1711,8 @@ func TestTransfer500RegressionISOMultiDiscNoiseGuardAndFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	stubDL := &stubDownloaderDriver{
-		name: "qb-reg500",
+		name:      "qb-reg500",
+		seqHashes: []string{aotHash, "forcedhash000000000000000000000000000002"},
 		torrents: []downloader.TorrentItem{
 			{Hash: isoHash, Name: "BiteOfChina", Progress: 100, IsCompleted: true, SavePath: "/dl", ContentPath: "/dl/BiteOfChina", Tags: []string{"MoviePilot"}},
 			{Hash: bdmvHash, Name: "Frieren_BDMV", Progress: 100, IsCompleted: true, SavePath: "/dl", ContentPath: "/dl/Frieren_BDMV", Tags: []string{"MoviePilot"}},
