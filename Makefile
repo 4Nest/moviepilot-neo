@@ -9,7 +9,11 @@ LDFLAGS := -s -w \
 	-X '$(MODULE)/internal/config.BuildSHA=$(BUILD_SHA)' \
 	-X '$(MODULE)/internal/config.BuildTime=$(BUILD_TIME)'
 
-.PHONY: all build build-all build-linux build-plugins build-plugins-linux test test-sdk test-arch test-race clean web-build
+.PHONY: all build build-all build-linux build-plugins build-plugins-linux test test-sdk test-arch test-race clean web-build unraid-hot unraid-hot-plugins unraid-hot-full
+
+UNRAID_HOST ?= unraid
+UNRAID_CONTAINER ?= moviepilot-neo
+UNRAID_CONFIG_DIR ?= /mnt/user/appdata/moviepilot-neo/config
 
 all: build
 
@@ -53,6 +57,37 @@ test-race: test-sdk
 
 web-build:
 	cd web && pnpm install --frozen-lockfile && pnpm build
+
+unraid-hot:
+	@if [ ! -f web/dist/index.html ] || [ -n "$$(find web/src -newer web/dist/index.html -print -quit 2>/dev/null)" ]; then \
+		echo "[unraid-hot] 检测到前端变更或缺少 dist，先构建 web/dist..."; \
+		cd web && pnpm build; \
+	fi
+	$(MAKE) build-linux
+	@echo "[unraid-hot] 正在流式推送 bin/$(APP_NAME)-linux-amd64 至 $(UNRAID_HOST):$(UNRAID_CONTAINER)..."
+	@gzip -1 -c bin/$(APP_NAME)-linux-amd64 | ssh $(UNRAID_HOST) 'set -e; gzip -dc > /tmp/mp-neo-hot.bin && chmod 755 /tmp/mp-neo-hot.bin && docker cp /tmp/mp-neo-hot.bin $(UNRAID_CONTAINER):/app/mp-neo && rm -f /tmp/mp-neo-hot.bin && docker restart $(UNRAID_CONTAINER) >/dev/null'
+	@echo "[unraid-hot] 容器已重启，等待服务就绪..."
+	@for i in $$(seq 1 20); do \
+		if ssh $(UNRAID_HOST) "curl -sf http://127.0.0.1:4500/api/v1/system/version >/dev/null 2>&1 || curl -sf http://127.0.0.1:4500/healthz >/dev/null 2>&1"; then \
+			echo "[unraid-hot] 服务就绪（耗时 $${i}s）"; \
+			exit 0; \
+		fi; \
+		sleep 1; \
+	done; \
+	ssh $(UNRAID_HOST) "docker ps --filter name=$(UNRAID_CONTAINER) --format '{{.Names}} {{.Status}}'"
+
+unraid-hot-plugins: build-plugins-linux
+	@echo "[unraid-hot-plugins] 正在同步内置插件至 $(UNRAID_HOST):$(UNRAID_CONFIG_DIR)/plugins/..."
+	@tar -C bin/plugins-linux-amd64 -cf - . | ssh $(UNRAID_HOST) 'set -e; tar -C $(UNRAID_CONFIG_DIR)/plugins -xf - && chown -R 99:100 $(UNRAID_CONFIG_DIR)/plugins/EmbyUserManager $(UNRAID_CONFIG_DIR)/plugins/SeedCleaner 2>/dev/null || true'
+	@ssh $(UNRAID_HOST) 'docker restart $(UNRAID_CONTAINER) >/dev/null'
+	@echo "[unraid-hot-plugins] 插件已同步并重启 $(UNRAID_CONTAINER)"
+
+unraid-hot-full:
+	cd web && pnpm build
+	cd plugins/embyusermanager/ui && npm run build
+	cd plugins/seedcleaner/ui && npm run build
+	$(MAKE) unraid-hot-plugins
+	$(MAKE) unraid-hot
 
 clean:
 	rm -rf bin/

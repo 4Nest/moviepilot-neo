@@ -42,6 +42,8 @@ var (
 	reSubtitlePath     = regexp.MustCompile(`(?i)^/(?:emby/)?videos/[^/]+/[^/]+/subtitles/\d+/stream\.([^/?]+)$`)
 	reSRTTimeLine      = regexp.MustCompile(`^(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})`)
 	reBaseHTMLCrossOrg = regexp.MustCompile(`(?i)(\.crossOrigin\s*=\s*["']anonymous["']|crossorigin\s*=\s*["']anonymous["'])`)
+	reGetCrossOriginFn = regexp.MustCompile(`(?i)(getCrossOriginValue\s*=\s*function\s*\([^)]*\)\s*\{)[^}]*\}`)
+	reGetCrossOriginMd = regexp.MustCompile(`(?i)(getCrossOriginValue\s*\([^)]*\)\s*\{)\s*return[^}]*\}`)
 )
 
 const (
@@ -351,6 +353,9 @@ func (p *Proxy) handleBaseHTMLPlayerPatch(w http.ResponseWriter, r *http.Request
 	}
 	copyRequestHeaders(upReq.Header, r.Header)
 	upReq.Header.Del("Accept-Encoding")
+	// 防止浏览器条件缓存返回 304 空体从而绕过 JS 跨域补丁
+	upReq.Header.Del("If-None-Match")
+	upReq.Header.Del("If-Modified-Since")
 
 	resp, err := p.httpClient.Do(upReq)
 	if err != nil {
@@ -368,15 +373,25 @@ func (p *Proxy) handleBaseHTMLPlayerPatch(w http.ResponseWriter, r *http.Request
 	patched := PatchBaseHTMLPlayerJS(body)
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.Header().Del("Content-Encoding")
+	if etag := strings.TrimSpace(w.Header().Get("ETag")); etag != "" {
+		if strings.HasSuffix(etag, `"`) {
+			w.Header().Set("ETag", strings.TrimSuffix(etag, `"`)+`-neowarp2"`)
+		} else {
+			w.Header().Set("ETag", etag+`-neowarp2`)
+		}
+	}
+	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(patched)))
 	w.Header().Set("X-Neo-Warp-Patched", "basehtmlplayer")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(patched)
 }
 
-// PatchBaseHTMLPlayerJS 移除或中和 Emby Web HTML5 播放器脚本的 anonymous CORS 约束，允许跨域 302 播 115。
+// PatchBaseHTMLPlayerJS 移除或中和 Emby/Jellyfin Web 播放器脚本的 anonymous CORS 约束，允许跨域 302 播 115。
 func PatchBaseHTMLPlayerJS(src []byte) []byte {
-	out := reBaseHTMLCrossOrg.ReplaceAllStringFunc(string(src), func(m string) string {
+	out := reGetCrossOriginFn.ReplaceAllString(string(src), `${1}return null}`)
+	out = reGetCrossOriginMd.ReplaceAllString(out, `${1}return null}`)
+	out = reBaseHTMLCrossOrg.ReplaceAllStringFunc(out, func(m string) string {
 		if strings.HasPrefix(m, ".") {
 			return ".crossOrigin=null"
 		}

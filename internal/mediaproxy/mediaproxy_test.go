@@ -496,11 +496,18 @@ func TestProgressPrewarmWebPatchEdgeCacheSubtitleGuardFilterAndWS(t *testing.T) 
 		t.Fatalf("片尾 T-180s 未触发下一集预热")
 	}
 
-	// 3. basehtmlplayer.js 跨域补丁 + ExternalPlayerUrl 注入
+	// 3. basehtmlplayer.js 跨域补丁（兼容 Emby 4.10 getCrossOriginValue 且屏蔽 304 缓存透传）+ ExternalPlayerUrl 注入
+	jsReq := httptest.NewRequest(http.MethodGet, "/web/modules/htmlvideoplayer/basehtmlplayer.js", nil)
+	jsReq.Header.Set("If-None-Match", `"stale-etag"`)
 	jsW := httptest.NewRecorder()
-	proxy.ServeHTTP(jsW, httptest.NewRequest(http.MethodGet, "/web/modules/htmlvideoplayer/basehtmlplayer.js", nil))
+	proxy.ServeHTTP(jsW, jsReq)
 	if strings.Contains(jsW.Body.String(), `"anonymous"`) {
 		t.Fatalf("basehtmlplayer.js 跨域补丁未生效: %s", jsW.Body.String())
+	}
+	emby410Src := []byte(`BaseHtmlPlayer.prototype.getCrossOriginValue=function(mediaSource,playMethod){return mediaSource.IsRemote&&"DirectPlay"===playMethod?null:"anonymous"};`)
+	patched410 := string(PatchBaseHTMLPlayerJS(emby410Src))
+	if strings.Contains(patched410, `"anonymous"`) || !strings.Contains(patched410, `return null}`) {
+		t.Fatalf("Emby 4.10 getCrossOriginValue 补丁未生效: %s", patched410)
 	}
 	idxW := httptest.NewRecorder()
 	proxy.ServeHTTP(idxW, httptest.NewRequest(http.MethodGet, "/web/index.html", nil))
