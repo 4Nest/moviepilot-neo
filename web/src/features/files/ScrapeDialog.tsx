@@ -176,7 +176,7 @@ export function ScrapeDialog({
       <DialogContent size="md">
         <DialogHeader>
           <div className="flex items-center gap-2.5 min-w-0">
-            <span className="h-8 w-8 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-primary)] inline-flex items-center justify-center shrink-0">
+            <span className="h-8 w-8 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
               <Sparkles className="h-4 w-4" />
             </span>
             <div className="min-w-0">

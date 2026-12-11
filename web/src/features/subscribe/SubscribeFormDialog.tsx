@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Check,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   ChevronUp,
   ClipboardList,
@@ -32,6 +33,7 @@ import {
   Popover,
   PopoverContent,
   PopoverTrigger,
+  SegmentedControl,
   Select,
   StatusDot,
   Switch,
@@ -41,6 +43,7 @@ import {
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import type { EpisodeGroup, MediaItem, SiteItem, SubscribeItem, SubscribeVersionRule } from '@/lib/api/types'
+import { StoragePathPickerDialog } from '@/features/files/StoragePathPickerDialog'
 import { buildFilterGroupOptions, extractFilterProfileNames, extractUserNote } from './normalizeSubscribe'
 import {
   SUBSCRIBE_EFFECT_OPTIONS,
@@ -56,8 +59,6 @@ type ExtendedSubscribeItem = SubscribeItem & {
   effect?: string
   search_imdbid?: boolean | number
   skip_library_check?: boolean | number
-  early_release?: boolean | number
-  early_release_days?: number
 }
 
 export interface SubscribeFormDialogProps {
@@ -212,6 +213,56 @@ interface DownloaderClientItem {
 interface DirectoryOptionItem {
   value: string
   label: string
+  storage?: string
+}
+
+const RECENT_SAVE_PATHS_KEY = 'mp-neo-subscribe-recent-save-paths'
+const MAX_RECENT_SAVE_PATHS = 8
+
+function loadRecentSavePaths(): string[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_SAVE_PATHS_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    const out: string[] = []
+    const seen = new Set<string>()
+    for (const item of parsed) {
+      if (typeof item !== 'string') continue
+      const trimmed = item.trim()
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed)
+        out.push(trimmed)
+      }
+      if (out.length >= MAX_RECENT_SAVE_PATHS) break
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+function recordRecentSavePath(rawPath: string): string[] {
+  const trimmed = rawPath.trim()
+  const prev = loadRecentSavePaths()
+  if (!trimmed) return prev
+  const next = [trimmed, ...prev.filter(p => p !== trimmed)].slice(0, MAX_RECENT_SAVE_PATHS)
+  try {
+    window.localStorage.setItem(RECENT_SAVE_PATHS_KEY, JSON.stringify(next))
+  } catch {
+    // 忽略无痕模式或存储配额异常
+  }
+  return next
+}
+
+function removeRecentSavePath(targetPath: string): string[] {
+  const next = loadRecentSavePaths().filter(p => p !== targetPath)
+  try {
+    window.localStorage.setItem(RECENT_SAVE_PATHS_KEY, JSON.stringify(next))
+  } catch {
+    // 忽略存储异常
+  }
+  return next
 }
 
 function getApiFailureMessage(res: unknown, fallback: string): string | null {
@@ -258,20 +309,23 @@ function extractRssSiteIds(res: unknown): number[] {
 function extractDirectoryOptions(res: unknown): DirectoryOptionItem[] {
   const payload = unwrapSettingValue(res)
   if (!Array.isArray(payload)) return []
-  const aliasesByPath = new Map<string, string[]>()
+  const metaByPath = new Map<string, { aliases: string[]; storage: string }>()
   for (const raw of payload) {
     if (!raw || typeof raw !== 'object') continue
     const rec = raw as Record<string, unknown>
     const rawPath = typeof rec.download_path === 'string' ? rec.download_path.trim() : ''
     if (!rawPath) continue
-    const aliases = aliasesByPath.get(rawPath) ?? []
+    const rawStorage =
+      typeof rec.storage === 'string' && rec.storage.trim() ? rec.storage.trim().toLowerCase() : 'local'
+    const entry = metaByPath.get(rawPath) ?? { aliases: [], storage: rawStorage }
     const alias = typeof rec.name === 'string' ? rec.name.trim() : ''
-    if (alias && alias !== rawPath && !aliases.includes(alias)) aliases.push(alias)
-    aliasesByPath.set(rawPath, aliases)
+    if (alias && alias !== rawPath && !entry.aliases.includes(alias)) entry.aliases.push(alias)
+    metaByPath.set(rawPath, entry)
   }
-  return Array.from(aliasesByPath.entries()).map(([value, aliases]) => ({
+  return Array.from(metaByPath.entries()).map(([value, { aliases, storage }]) => ({
     value,
     label: aliases.length > 0 ? `${aliases.join(' / ')} (${value})` : value,
+    storage,
   }))
 }
 
@@ -335,6 +389,9 @@ export function SubscribeFormDialog({
   const [showOtherSites, setShowOtherSites] = useState(false)
   const [episodeGroupTipExpanded, setEpisodeGroupTipExpanded] = useState(true)
   const [dirPopoverOpen, setDirPopoverOpen] = useState(false)
+  const [pathPickerOpen, setPathPickerOpen] = useState(false)
+  const [recentSavePaths, setRecentSavePaths] = useState<string[]>(() => loadRecentSavePaths())
+  const savePathInputRef = useRef<HTMLInputElement | null>(null)
   const [downloader, setDownloader] = useState('')
   const [targetStorage, setTargetStorage] = useState('')
   const [savePath, setSavePath] = useState('')
@@ -344,11 +401,11 @@ export function SubscribeFormDialog({
   const [holdForBestVersion, setHoldForBestVersion] = useState(false)
   const [searchImdbId, setSearchImdbId] = useState(false)
   const [skipLibraryCheck, setSkipLibraryCheck] = useState(false)
-  const [earlyRelease, setEarlyRelease] = useState(false)
-  const [earlyReleaseDays, setEarlyReleaseDays] = useState('7')
 
   // 高级 Tab 字段
   const [filterGroups, setFilterGroups] = useState<string[]>([])
+  const [filterPopoverOpen, setFilterPopoverOpen] = useState(false)
+  const [filterSearch, setFilterSearch] = useState('')
   const [releaseGroup, setReleaseGroup] = useState('')
   const [includeRegex, setIncludeRegex] = useState('')
   const [excludeRegex, setExcludeRegex] = useState('')
@@ -407,11 +464,6 @@ export function SubscribeFormDialog({
     setHoldForBestVersion(Boolean(cfg.hold_for_best_version))
     setSearchImdbId(Boolean(cfg.search_imdbid))
     setSkipLibraryCheck(Boolean(cfg.skip_library_check))
-    const cfgEarlyDays = Number(cfg.early_release_days)
-    setEarlyRelease(Boolean(cfg.early_release) || (Number.isFinite(cfgEarlyDays) && cfgEarlyDays > 0))
-    setEarlyReleaseDays(
-      Number.isFinite(cfgEarlyDays) && cfgEarlyDays > 0 ? String(Math.min(30, Math.trunc(cfgEarlyDays))) : '7',
-    )
     setFilterGroups(Array.isArray(cfg.filter_groups) ? cfg.filter_groups.map(String).filter(Boolean) : [])
     setReleaseGroup(typeof cfg.release_group === 'string' ? cfg.release_group : '')
     setIncludeRegex(typeof cfg.include === 'string' ? cfg.include : '')
@@ -437,6 +489,10 @@ export function SubscribeFormDialog({
     setShowOtherSites(false)
     setEpisodeGroupTipExpanded(true)
     setDirPopoverOpen(false)
+    setPathPickerOpen(false)
+    setRecentSavePaths(loadRecentSavePaths())
+    setFilterPopoverOpen(false)
+    setFilterSearch('')
     setDeleteConfirmOpen(false)
     setRawJsonExpanded(false)
 
@@ -468,16 +524,6 @@ export function SubscribeFormDialog({
       setHoldForBestVersion(Boolean(extSub.hold_for_best_version))
       setSearchImdbId(Boolean(extSub.search_imdbid))
       setSkipLibraryCheck(Boolean(extSub.skip_library_check))
-      const noteObj =
-        extSub.note && typeof extSub.note === 'object' ? (extSub.note as Record<string, unknown>) : null
-      const subEarlyDays = Number(extSub.early_release_days ?? noteObj?.early_release_days)
-      const subEarlyFlag =
-        Boolean(extSub.early_release ?? noteObj?.early_release) ||
-        (Number.isFinite(subEarlyDays) && subEarlyDays > 0)
-      setEarlyRelease(subEarlyFlag)
-      setEarlyReleaseDays(
-        Number.isFinite(subEarlyDays) && subEarlyDays > 0 ? String(Math.min(30, Math.trunc(subEarlyDays))) : '7',
-      )
       setFilterGroups(toSafeStringArray(extSub.filter_groups))
       setReleaseGroup(toSafeString(extSub.release_group))
       setIncludeRegex(toSafeString(extSub.include))
@@ -525,8 +571,6 @@ export function SubscribeFormDialog({
       setHoldForBestVersion(false)
       setSearchImdbId(false)
       setSkipLibraryCheck(false)
-      setEarlyRelease(false)
-      setEarlyReleaseDays('7')
       setFilterGroups([])
       setReleaseGroup('')
       setIncludeRegex('')
@@ -561,8 +605,6 @@ export function SubscribeFormDialog({
       setHoldForBestVersion(false)
       setSearchImdbId(false)
       setSkipLibraryCheck(false)
-      setEarlyRelease(false)
-      setEarlyReleaseDays('7')
       setFilterGroups([])
       setReleaseGroup('')
       setIncludeRegex('')
@@ -822,6 +864,21 @@ export function SubscribeFormDialog({
     return Array.from(set)
   }, [profilesQuery.data, filterGroups])
 
+  const groupedFilterProfiles = useMemo(() => {
+    const q = filterSearch.trim().toLowerCase()
+    const matched = q ? allProfileNames.filter(name => name.toLowerCase().includes(q)) : allProfileNames
+    const normal: string[] = []
+    const wash: string[] = []
+    for (const name of matched) {
+      if (name.includes('洗版')) {
+        wash.push(name)
+      } else {
+        normal.push(name)
+      }
+    }
+    return { normal, wash }
+  }, [allProfileNames, filterSearch])
+
   const siteOptions = useMemo(() => sitesQuery.data || [], [sitesQuery.data])
   const rssSiteIds = useMemo(() => rssSitesQuery.data || [], [rssSitesQuery.data])
   const siteById = useMemo(() => {
@@ -891,6 +948,22 @@ export function SubscribeFormDialog({
     [directoriesQuery.data],
   )
 
+  const filteredSavePathCandidates = useMemo(() => {
+    const q = savePath.trim().toLowerCase()
+    const dirSet = new Set(directoryOptions.map(d => d.value))
+    const matchedDirs = q
+      ? directoryOptions.filter(
+          d => d.value.toLowerCase().includes(q) || d.label.toLowerCase().includes(q),
+        )
+      : directoryOptions
+    const dedupRecent = recentSavePaths.filter(p => !dirSet.has(p))
+    const matchedRecent = q ? dedupRecent.filter(p => p.toLowerCase().includes(q)) : dedupRecent
+    return {
+      dirs: matchedDirs,
+      recent: matchedRecent,
+    }
+  }, [directoryOptions, recentSavePaths, savePath])
+
   const episodeGroupSelectOptions = useMemo(() => {
     const base: Array<{ value: string; label: string }> = [
       { value: '', label: '默认播出季' },
@@ -921,6 +994,25 @@ export function SubscribeFormDialog({
 
   const toggleFilterGroup = (name: string) => {
     setFilterGroups(prev => (prev.includes(name) ? prev.filter(n => n !== name) : [...prev, name]))
+  }
+
+  const moveFilterGroup = (idx: number, delta: -1 | 1) => {
+    setFilterGroups(prev => {
+      const nextIdx = idx + delta
+      if (nextIdx < 0 || nextIdx >= prev.length) return prev
+      const next = [...prev]
+      const [item] = next.splice(idx, 1)
+      next.splice(nextIdx, 0, item)
+      return next
+    })
+  }
+
+  const selectSavePath = (nextPath: string) => {
+    setSavePath(nextPath)
+    if (nextPath.trim()) {
+      setRecentSavePaths(recordRecentSavePath(nextPath))
+    }
+    setDirPopoverOpen(false)
   }
 
   const toggleVariantType = (val: string) => {
@@ -965,14 +1057,6 @@ export function SubscribeFormDialog({
           hold_for_best_version: holdForBestVersion,
           search_imdbid: searchImdbId,
           skip_library_check: skipLibraryCheck,
-          ...(mediaType !== '电影'
-            ? {
-                early_release: earlyRelease,
-                early_release_days: earlyRelease
-                  ? Math.max(1, Math.min(30, Math.trunc(Number(earlyReleaseDays) || 7)))
-                  : 0,
-              }
-            : {}),
           filter_groups: filterGroups.filter(Boolean),
           release_group: releaseGroup.trim(),
           include: includeRegex.trim(),
@@ -1065,14 +1149,6 @@ export function SubscribeFormDialog({
         hold_for_best_version: holdForBestVersion,
         search_imdbid: searchImdbId,
         skip_library_check: skipLibraryCheck,
-        ...(mediaType !== '电影'
-          ? {
-              early_release: earlyRelease,
-              early_release_days: earlyRelease
-                ? Math.max(1, Math.min(30, Math.trunc(Number(earlyReleaseDays) || 7)))
-                : 0,
-            }
-          : {}),
         target_storage: optionalString(targetStorage),
         save_path: optionalString(savePath),
         user_note: note.trim(),
@@ -1106,6 +1182,9 @@ export function SubscribeFormDialog({
       if (errMsg) {
         toast.error(errMsg)
         return
+      }
+      if (savePath.trim()) {
+        setRecentSavePaths(recordRecentSavePath(savePath))
       }
       if (defaultConfigMode) {
         toast.success(`已保存默认${defaultConfigType}订阅规则`)
@@ -1153,7 +1232,7 @@ export function SubscribeFormDialog({
         <DialogHeader className="py-3.5 px-5.5 pr-12 border-b-0 pb-2.5">
           <div className="flex items-center justify-between gap-2.5 min-w-0">
             <div className="flex items-center gap-2.5 min-w-0">
-              <span className="h-8 w-8 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-primary)] inline-flex items-center justify-center shrink-0">
+              <span className="h-8 w-8 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
                 <ClipboardList className="h-4.5 w-4.5" />
               </span>
               <div className="min-w-0">
@@ -1198,57 +1277,40 @@ export function SubscribeFormDialog({
           </div>
         </DialogHeader>
 
-        {/* 全宽凹槽双分段切换：「基本」 / 「高级」 */}
+        {/* 全宽凹槽双分段切换：「基本」 / 「高级」（平滑滑块指示器） */}
         <div className="px-5.5 pb-3 border-b border-[var(--border-subtle)] shrink-0">
-          <div className="mp-tab-groove grid grid-cols-2 gap-1 p-[3px] rounded-[11px]" role="tablist">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'basic'}
-              onClick={() => setActiveTab('basic')}
-              className={cn(
-                'h-[34px] rounded-[8px] text-[13px] font-medium transition-all duration-150 cursor-pointer border',
-                activeTab === 'basic'
-                  ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
-                  : 'bg-transparent text-[var(--fg-secondary)] border-transparent hover:text-[var(--fg-primary)]',
-              )}
-            >
-              基本
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'advanced'}
-              onClick={() => setActiveTab('advanced')}
-              className={cn(
-                'h-[34px] rounded-[8px] text-[13px] font-medium transition-all duration-150 cursor-pointer border inline-flex items-center justify-center',
-                activeTab === 'advanced'
-                  ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
-                  : 'bg-transparent text-[var(--fg-secondary)] border-transparent hover:text-[var(--fg-primary)]',
-              )}
-            >
-              高级
-              {filterGroups.length > 0 && (
-                <span className="ml-1.5 px-1.5 py-0 rounded bg-[var(--accent-soft)] text-[var(--accent-primary)] text-[10.5px] font-semibold tabular-nums">
-                  {filterGroups.length}
-                </span>
-              )}
-              {mediaType !== '电影' && episodeGroups.length > 0 && (
-                <span
-                  title={`检测到 ${episodeGroups.length} 个可选剧集组，可在高级中切换`}
-                  className="ml-1.5 px-1.5 py-0 rounded bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[10px] font-medium leading-4"
-                >
-                  剧集组
-                </span>
-              )}
-            </button>
-          </div>
+          <SegmentedControl<'basic' | 'advanced'>
+            fullWidth
+            size="md"
+            roleMode="tab"
+            ariaLabel="订阅设置切换"
+            value={activeTab}
+            onValueChange={setActiveTab}
+            className="rounded-[11px]"
+            options={[
+              { value: 'basic', label: '基本' },
+              {
+                value: 'advanced',
+                label: '高级',
+                badge: filterGroups.length > 0 ? filterGroups.length : undefined,
+                extra:
+                  mediaType !== '电影' && episodeGroups.length > 0 ? (
+                    <span
+                      title={`检测到 ${episodeGroups.length} 个可选剧集组，可在高级中切换`}
+                      className="px-1.5 py-0 rounded bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[10px] font-medium leading-4"
+                    >
+                      剧集组
+                    </span>
+                  ) : undefined,
+              },
+            ]}
+          />
         </div>
 
-        {/* 滚动表单体 */}
-        <DialogBody className="px-5.5 py-4 space-y-4">
+        {/* 滚动表单体（稳定最小高度防切换基本/高级时弹窗突跳） */}
+        <DialogBody className="px-5.5 py-4 min-h-[430px] space-y-4">
           {activeTab === 'basic' ? (
-            <div className="space-y-4">
+            <div key="sub-tab-basic" className="space-y-4 mp-anim-tab-in">
               {/* 独立新建态：搜索影视直填区 */}
               {isStandaloneCreate && (
                 <div className="mp-well p-3.5 space-y-3">
@@ -1625,7 +1687,7 @@ export function SubscribeFormDialog({
                                   'inline-flex items-center gap-1 h-[22px] pl-2 pr-1 rounded-md text-[11.5px] font-medium max-w-full',
                                   inactive
                                     ? 'bg-[var(--tile-bg)] text-[var(--fg-muted)] border border-[var(--border-hairline)]'
-                                    : 'bg-[var(--accent-soft)] text-[var(--accent-primary)]',
+                                    : 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
                                 )}
                               >
                                 <span className="truncate">{label}</span>
@@ -1729,7 +1791,7 @@ export function SubscribeFormDialog({
                             <button
                               type="button"
                               onClick={() => setShowOtherSites(v => !v)}
-                              className="w-full mt-1 px-2 py-1.5 rounded-md text-[11.5px] text-[var(--accent-primary)] hover:bg-[var(--tile-hover-bg)] flex items-center justify-between cursor-pointer"
+                              className="w-full mt-1 px-2 py-1.5 rounded-md text-[11.5px] text-[var(--accent-text)] hover:bg-[var(--tile-hover-bg)] flex items-center justify-between cursor-pointer"
                             >
                               <span>
                                 {showOtherSites ? '收起其他站点' : `显示其他站点（+${otherSites.length}）`}
@@ -1805,7 +1867,7 @@ export function SubscribeFormDialog({
                         <button
                           type="button"
                           onClick={() => setSitesPopoverOpen(false)}
-                          className="px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-primary)] font-medium cursor-pointer"
+                          className="px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium cursor-pointer"
                         >
                           完成
                         </button>
@@ -1824,62 +1886,156 @@ export function SubscribeFormDialog({
                 <div>
                   <Label>保存路径</Label>
                   <div className="flex items-center gap-1.5">
-                    <Input
-                      value={savePath}
-                      onChange={e => setSavePath(e.target.value)}
-                      placeholder="留空自动匹配目录规则"
-                      className="flex-1 min-w-0"
-                    />
-                    {directoryOptions.length > 0 && (
-                      <Popover open={dirPopoverOpen} onOpenChange={setDirPopoverOpen}>
-                        <PopoverTrigger asChild>
-                          <Button
-                            type="button"
-                            size="icon"
-                            variant="secondary"
-                            title="从目录配置选择常用下载路径"
-                            aria-label="选择常用下载路径"
-                            className="h-8.5 w-8.5 shrink-0"
-                          >
-                            <Folder className="h-3.5 w-3.5" />
-                          </Button>
-                        </PopoverTrigger>
-                        <PopoverContent align="end" className="w-72 p-1.5 space-y-0.5">
-                          <div className="px-2 py-1 text-[11px] font-medium text-[var(--fg-muted)]">
-                            常用下载目录
-                          </div>
+                    <Popover open={dirPopoverOpen} onOpenChange={setDirPopoverOpen}>
+                      <PopoverTrigger asChild>
+                        <div className="relative flex-1 min-w-0">
+                          <Input
+                            ref={savePathInputRef}
+                            value={savePath}
+                            onFocus={() => setDirPopoverOpen(true)}
+                            onClick={e => {
+                              e.stopPropagation()
+                              setDirPopoverOpen(true)
+                            }}
+                            onChange={e => {
+                              setSavePath(e.target.value)
+                              setDirPopoverOpen(true)
+                            }}
+                            onKeyDown={e => {
+                              if (e.key === 'Escape') setDirPopoverOpen(false)
+                            }}
+                            placeholder="留空自动匹配目录规则"
+                            className="w-full"
+                          />
+                        </div>
+                      </PopoverTrigger>
+                      <PopoverContent
+                        align="start"
+                        onOpenAutoFocus={e => e.preventDefault()}
+                        onInteractOutside={e => {
+                          if (savePathInputRef.current?.contains(e.target as Node)) {
+                            e.preventDefault()
+                          }
+                        }}
+                        className="w-[var(--radix-popover-trigger-width)] min-w-[260px] p-1.5 space-y-1"
+                      >
+                        <div className="max-h-56 overflow-y-auto space-y-0.5 pr-0.5">
                           <button
                             type="button"
-                            onClick={() => {
-                              setSavePath('')
-                              setDirPopoverOpen(false)
-                            }}
-                            className="w-full px-2 py-1.5 rounded-md text-xs text-left text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer"
+                            onClick={() => selectSavePath('')}
+                            className={cn(
+                              'w-full px-2 py-1.5 rounded-md text-xs text-left cursor-pointer transition-colors',
+                              savePath.trim() === ''
+                                ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
+                                : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
+                            )}
                           >
                             留空（自动匹配目录规则）
                           </button>
-                          {directoryOptions.map(dir => (
-                            <button
-                              key={dir.value}
-                              type="button"
-                              onClick={() => {
-                                setSavePath(dir.value)
-                                setDirPopoverOpen(false)
-                              }}
-                              className={cn(
-                                'w-full px-2 py-1.5 rounded-md text-xs text-left truncate cursor-pointer transition-colors',
-                                savePath === dir.value
-                                  ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] font-medium'
-                                  : 'text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)]',
-                              )}
-                              title={dir.label}
-                            >
-                              {dir.label}
-                            </button>
-                          ))}
-                        </PopoverContent>
-                      </Popover>
-                    )}
+
+                          {filteredSavePathCandidates.dirs.length > 0 && (
+                            <>
+                              <div className="px-2 pt-1.5 pb-0.5 text-[10.5px] font-medium text-[var(--fg-muted)]">
+                                常用下载目录
+                              </div>
+                              {filteredSavePathCandidates.dirs.map(dir => {
+                                const hasAlias = dir.label !== dir.value && dir.label.endsWith(`(${dir.value})`)
+                                const aliasTitle = hasAlias ? dir.label.slice(0, -(` (${dir.value})`).length).trim() : ''
+                                return (
+                                  <button
+                                    key={dir.value}
+                                    type="button"
+                                    aria-label={dir.label}
+                                    onClick={() => selectSavePath(dir.value)}
+                                    className={cn(
+                                      'w-full px-2 py-1.5 rounded-md text-left cursor-pointer transition-colors flex flex-col gap-0.5',
+                                      savePath === dir.value
+                                        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
+                                        : 'text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)]',
+                                    )}
+                                    title={dir.label}
+                                  >
+                                    {aliasTitle ? (
+                                      <>
+                                        <span className="text-xs leading-4 truncate">{aliasTitle}</span>
+                                        <span className="text-[11px] font-mono leading-3.5 text-[var(--fg-muted)] truncate">
+                                          {dir.value}
+                                        </span>
+                                      </>
+                                    ) : (
+                                      <span className="text-xs font-mono leading-4 truncate">{dir.value}</span>
+                                    )}
+                                  </button>
+                                )
+                              })}
+                            </>
+                          )}
+
+                          {filteredSavePathCandidates.recent.length > 0 && (
+                            <>
+                              <div className="px-2 pt-1.5 pb-0.5 text-[10.5px] font-medium text-[var(--fg-muted)]">
+                                最近路径
+                              </div>
+                              {filteredSavePathCandidates.recent.map(recentPath => (
+                                <div
+                                  key={recentPath}
+                                  className={cn(
+                                    'group w-full rounded-md flex items-center justify-between gap-1 pr-1 transition-colors',
+                                    savePath === recentPath
+                                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
+                                      : 'text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)]',
+                                  )}
+                                >
+                                  <button
+                                    type="button"
+                                    onClick={() => selectSavePath(recentPath)}
+                                    className="flex-1 min-w-0 px-2 py-1.5 text-xs font-mono text-left truncate cursor-pointer"
+                                    title={recentPath}
+                                  >
+                                    {recentPath}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label={`移除最近路径 ${recentPath}`}
+                                    title="移除此记录"
+                                    onClick={e => {
+                                      e.stopPropagation()
+                                      setRecentSavePaths(removeRecentSavePath(recentPath))
+                                    }}
+                                    className="h-5 w-5 rounded opacity-60 group-hover:opacity-100 hover:bg-black/15 text-[var(--fg-muted)] hover:text-[var(--fg-primary)] inline-flex items-center justify-center shrink-0 cursor-pointer"
+                                  >
+                                    <X className="h-3 w-3" />
+                                  </button>
+                                </div>
+                              ))}
+                            </>
+                          )}
+
+                          {savePath.trim() !== '' &&
+                            filteredSavePathCandidates.dirs.length === 0 &&
+                            filteredSavePathCandidates.recent.length === 0 && (
+                              <div className="px-2 py-2 text-[11px] text-[var(--fg-muted)]">
+                                无匹配候选，将直接使用当前输入路径
+                              </div>
+                            )}
+                        </div>
+                      </PopoverContent>
+                    </Popover>
+
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="secondary"
+                      title="浏览存储目录"
+                      aria-label="浏览存储目录"
+                      onClick={() => {
+                        setDirPopoverOpen(false)
+                        setPathPickerOpen(true)
+                      }}
+                      className="h-8.5 w-8.5 shrink-0"
+                    >
+                      <Folder className="h-3.5 w-3.5" />
+                    </Button>
                   </div>
                 </div>
               </div>
@@ -1892,12 +2048,14 @@ export function SubscribeFormDialog({
                 </div>
               )}
 
-              {/* .mp-switch-card 紧凑策略开关组 */}
-              <div className="mp-switch-card divide-y divide-[var(--mp-hairline)]">
-                <div className="py-2.5 flex items-center justify-between gap-3">
-                  <div>
-                    <div className="text-[13px] font-medium text-[var(--fg-primary)]">洗版</div>
-                    <div className="text-[11.5px] text-[var(--fg-muted)]">持续监控更高质量资源并自动升级替换</div>
+              {/* 紧凑双列策略开关网格 */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-start">
+                <div className="mp-switch-card px-3 py-2.5 flex items-center justify-between gap-2.5">
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-medium text-[var(--fg-primary)] leading-snug">洗版</div>
+                    <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] leading-snug">
+                      自动监控并升级更高质量资源
+                    </div>
                   </div>
                   <Switch
                     checked={bestVersion}
@@ -1911,14 +2069,14 @@ export function SubscribeFormDialog({
                 {mediaType !== '电影' && (
                   <div
                     className={cn(
-                      'py-2.5 flex items-center justify-between gap-3 transition-opacity',
-                      !bestVersion && 'opacity-50',
+                      'mp-switch-card px-3 py-2.5 flex items-center justify-between gap-2.5 transition-opacity',
+                      !bestVersion && 'opacity-55',
                     )}
                   >
-                    <div>
-                      <div className="text-[13px] font-medium text-[var(--fg-primary)]">整季洗版</div>
-                      <div className="text-[11.5px] text-[var(--fg-muted)]">
-                        {bestVersion ? '仅接受全季合集包进行整季统一洗版' : '开启上方「洗版」后可启用整季统一洗版'}
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-medium text-[var(--fg-primary)] leading-snug">整季洗版</div>
+                      <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] leading-snug">
+                        {bestVersion ? '仅接受全季合集包统一洗版' : '开启左侧「洗版」后可启用'}
                       </div>
                     </div>
                     <Switch
@@ -1929,106 +2087,286 @@ export function SubscribeFormDialog({
                   </div>
                 )}
 
-                <div className="py-2.5 flex items-center justify-between gap-3">
-                  <div>
-                    <div className="text-[13px] font-medium text-[var(--fg-primary)]">完结转洗版待机</div>
-                    <div className="text-[11.5px] text-[var(--fg-muted)]">集齐后自动转入待机洗版状态，低频守候更高画质资源</div>
+                <div className="mp-switch-card px-3 py-2.5 flex items-center justify-between gap-2.5">
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-medium text-[var(--fg-primary)] leading-snug">完结转洗版待机</div>
+                    <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] leading-snug">
+                      集齐后转待机低频守候高画质
+                    </div>
                   </div>
                   <Switch checked={holdForBestVersion} onCheckedChange={setHoldForBestVersion} />
                 </div>
 
-                <div className="py-2.5 flex items-center justify-between gap-3">
-                  <div>
-                    <div className="text-[13px] font-medium text-[var(--fg-primary)]">按 IMDb 编号搜索</div>
-                    <div className="text-[11.5px] text-[var(--fg-muted)]">优先使用 IMDb ID 精准检索支持的站点</div>
+                <div className="mp-switch-card px-3 py-2.5 flex items-center justify-between gap-2.5">
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-medium text-[var(--fg-primary)] leading-snug">按 IMDb 编号搜索</div>
+                    <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] leading-snug">
+                      优先使用 IMDb ID 精准检索
+                    </div>
                   </div>
                   <Switch checked={searchImdbId} onCheckedChange={setSearchImdbId} />
                 </div>
 
-                <div className="py-2.5 flex items-center justify-between gap-3">
-                  <div>
-                    <div className="text-[13px] font-medium text-[var(--fg-primary)]">跳过媒体库检查</div>
-                    <div className="text-[11.5px] text-[var(--fg-muted)]">忽略现有媒体库文件状态，仅依据订阅记录判定缺集</div>
+                <div className="mp-switch-card px-3 py-2.5 flex items-center justify-between gap-2.5">
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-medium text-[var(--fg-primary)] leading-snug">跳过媒体库检查</div>
+                    <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] leading-snug">
+                      仅依据订阅记录判定缺集状态
+                    </div>
                   </div>
                   <Switch checked={skipLibraryCheck} onCheckedChange={setSkipLibraryCheck} />
                 </div>
-
-                {mediaType !== '电影' && (
-                  <div className="py-2.5 space-y-2">
-                    <div className="flex items-center justify-between gap-3">
-                      <div>
-                        <div className="text-[13px] font-medium text-[var(--fg-primary)]">提前更新 / 超前点播</div>
-                        <div className="text-[11.5px] text-[var(--fg-muted)]">
-                          放宽播出日历提前搜索窗口（默认 7 天），适用于偷跑、点映或平台超前点播剧集
-                        </div>
-                      </div>
-                      <Switch
-                        checked={earlyRelease}
-                        onCheckedChange={checked => {
-                          setEarlyRelease(checked)
-                          if (checked && (!earlyReleaseDays.trim() || Number(earlyReleaseDays) <= 0)) {
-                            setEarlyReleaseDays('7')
-                          }
-                        }}
-                      />
-                    </div>
-                    {earlyRelease && (
-                      <div className="flex items-center justify-between gap-3 pl-2 pt-0.5">
-                        <span className="text-xs text-[var(--fg-secondary)]">日历提前窗口（1~30 天）</span>
-                        <div className="inline-flex items-center gap-1.5">
-                          <Input
-                            type="number"
-                            min={1}
-                            max={30}
-                            aria-label="提前更新天数"
-                            value={earlyReleaseDays}
-                            onChange={e => setEarlyReleaseDays(e.target.value)}
-                            className="w-20 h-7.5 text-xs text-right tabular-nums"
-                          />
-                          <span className="text-xs text-[var(--fg-muted)]">天</span>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
               </div>
             </div>
           ) : (
             /* ==================== 高级 Tab ==================== */
-            <div className="space-y-4">
-              {/* 过滤规则组多选 */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
+            <div key="sub-tab-advanced" className="space-y-4 mp-anim-tab-in">
+              {/* 过滤规则组紧凑可搜索多选 Combobox（复用订阅站点同款交互，支持顺位调序） */}
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
                   <Label className="mb-0">优先级过滤规则组（L1-L3）</Label>
-                  <span className="text-[11px] text-[var(--fg-muted)]">
-                    {profilesQuery.isLoading ? '加载中...' : '支持多选，留空使用系统默认'}
+                  <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">
+                    {profilesQuery.isLoading
+                      ? '加载中...'
+                      : filterGroups.length > 0
+                        ? `已选 ${filterGroups.length} 组（按顺位匹配）`
+                        : '留空使用系统默认'}
                   </span>
                 </div>
                 {allProfileNames.length > 0 ? (
-                  <div className="flex flex-wrap gap-1.5">
-                    {allProfileNames.map(name => {
-                      const active = filterGroups.includes(name)
-                      return (
-                        <button
-                          key={name}
-                          type="button"
-                          onClick={() => toggleFilterGroup(name)}
-                          className={cn(
-                            'mp-tile h-7 px-2.5 rounded-[7px] text-xs inline-flex items-center gap-1 cursor-pointer',
-                            active && 'is-selected text-[var(--accent-primary)] font-medium',
+                  <Popover
+                    open={filterPopoverOpen}
+                    onOpenChange={nextOpen => {
+                      setFilterPopoverOpen(nextOpen)
+                      if (!nextOpen) setFilterSearch('')
+                    }}
+                  >
+                    <PopoverTrigger asChild>
+                      <div
+                        role="combobox"
+                        aria-expanded={filterPopoverOpen}
+                        aria-label="选择优先级过滤规则组"
+                        tabIndex={0}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault()
+                            setFilterPopoverOpen(v => !v)
+                          }
+                        }}
+                        className="min-h-[34px] w-full rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] px-2.5 py-1 border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus:border-[var(--accent-primary)] focus:outline-none flex items-center justify-between gap-2 cursor-pointer transition-colors"
+                      >
+                        <div className="flex flex-wrap items-center gap-1 flex-1 min-w-0">
+                          {filterGroups.length === 0 ? (
+                            <span className="text-[13px] text-[var(--fg-muted)] truncate">
+                              留空使用系统默认
+                            </span>
+                          ) : (
+                            filterGroups.map((name, idx) => (
+                              <span
+                                key={name}
+                                className="inline-flex items-center gap-0.5 h-[22px] pl-1.5 pr-1 rounded-md text-[11.5px] font-medium bg-[var(--accent-soft)] text-[var(--accent-text)] max-w-full"
+                              >
+                                <span className="font-mono text-[10.5px] opacity-85 shrink-0">{idx + 1}.</span>
+                                <span className="truncate px-0.5">{name}</span>
+                                {filterGroups.length > 1 && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={idx === 0}
+                                      title="前移优先级"
+                                      aria-label={`前移 ${name}`}
+                                      onClick={e => {
+                                        e.stopPropagation()
+                                        moveFilterGroup(idx, -1)
+                                      }}
+                                      className="h-3.5 w-3.5 rounded hover:bg-black/15 disabled:opacity-30 disabled:cursor-not-allowed inline-flex items-center justify-center cursor-pointer shrink-0"
+                                    >
+                                      <ChevronLeft className="h-2.5 w-2.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={idx === filterGroups.length - 1}
+                                      title="后移优先级"
+                                      aria-label={`后移 ${name}`}
+                                      onClick={e => {
+                                        e.stopPropagation()
+                                        moveFilterGroup(idx, 1)
+                                      }}
+                                      className="h-3.5 w-3.5 rounded hover:bg-black/15 disabled:opacity-30 disabled:cursor-not-allowed inline-flex items-center justify-center cursor-pointer shrink-0"
+                                    >
+                                      <ChevronRight className="h-2.5 w-2.5" />
+                                    </button>
+                                  </>
+                                )}
+                                <button
+                                  type="button"
+                                  aria-label={`移除 ${name}`}
+                                  onClick={e => {
+                                    e.stopPropagation()
+                                    toggleFilterGroup(name)
+                                  }}
+                                  className="h-3.5 w-3.5 rounded hover:bg-black/15 inline-flex items-center justify-center cursor-pointer shrink-0"
+                                >
+                                  <X className="h-2.5 w-2.5" />
+                                </button>
+                              </span>
+                            ))
                           )}
-                        >
-                          <Check
-                            className={cn(
-                              'h-3 w-3 shrink-0 transition-opacity',
-                              active ? 'opacity-100' : 'opacity-25',
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {filterGroups.length > 0 && (
+                            <button
+                              type="button"
+                              title="清空过滤规则组（恢复使用系统默认）"
+                              aria-label="清空过滤规则组"
+                              onClick={e => {
+                                e.stopPropagation()
+                                setFilterGroups([])
+                              }}
+                              className="h-5 w-5 rounded hover:bg-[var(--tile-hover-bg)] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] inline-flex items-center justify-center cursor-pointer"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          )}
+                          <ChevronDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
+                        </div>
+                      </div>
+                    </PopoverTrigger>
+                    <PopoverContent
+                      align="start"
+                      className="w-[var(--radix-popover-trigger-width)] min-w-[280px] p-2 space-y-2"
+                    >
+                      <div className="relative">
+                        <Search className="h-3.5 w-3.5 text-[var(--fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <Input
+                          value={filterSearch}
+                          onChange={e => setFilterSearch(e.target.value)}
+                          placeholder="搜索规则组名称..."
+                          className="pl-8 h-8 text-xs"
+                        />
+                      </div>
+                      <div className="max-h-56 overflow-y-auto space-y-0.5 pr-0.5">
+                        {groupedFilterProfiles.normal.length === 0 && groupedFilterProfiles.wash.length === 0 ? (
+                          <div className="py-4 text-center text-xs text-[var(--fg-muted)]">
+                            {filterSearch.trim() ? '无匹配规则组' : '暂无可选规则组'}
+                          </div>
+                        ) : (
+                          <>
+                            {groupedFilterProfiles.normal.length > 0 && (
+                              <>
+                                <div className="px-2 py-1 text-[10.5px] font-medium text-[var(--fg-muted)]">
+                                  常规规则组（{groupedFilterProfiles.normal.length}）
+                                </div>
+                                {groupedFilterProfiles.normal.map(name => {
+                                  const orderIdx = filterGroups.indexOf(name)
+                                  const active = orderIdx >= 0
+                                  return (
+                                    <button
+                                      key={name}
+                                      type="button"
+                                      onClick={() => toggleFilterGroup(name)}
+                                      className={cn(
+                                        'w-full px-2 py-1.5 rounded-md text-xs flex items-center justify-between gap-2 text-left cursor-pointer transition-colors',
+                                        active
+                                          ? 'bg-[var(--accent-soft)] text-[var(--fg-primary)] font-medium'
+                                          : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
+                                      )}
+                                    >
+                                      <span className="inline-flex items-center gap-2 min-w-0">
+                                        <span
+                                          className={cn(
+                                            'h-4 w-4 rounded-[4px] border inline-flex items-center justify-center shrink-0',
+                                            active
+                                              ? 'bg-[var(--accent-primary)] border-transparent text-white'
+                                              : 'border-[var(--border-strong)] bg-[var(--field-bg)]',
+                                          )}
+                                        >
+                                          {active && <Check className="h-3 w-3 stroke-[2.5]" />}
+                                        </span>
+                                        <span className="truncate">{name}</span>
+                                      </span>
+                                      {active && (
+                                        <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--accent-primary)]/15 text-[var(--accent-text)] font-semibold tabular-nums shrink-0">
+                                          #{orderIdx + 1}
+                                        </span>
+                                      )}
+                                    </button>
+                                  )
+                                })}
+                              </>
                             )}
-                          />
-                          <span>{name}</span>
-                        </button>
-                      )
-                    })}
-                  </div>
+
+                            {groupedFilterProfiles.wash.length > 0 && (
+                              <>
+                                <div className="px-2 pt-1.5 pb-1 text-[10.5px] font-medium text-[var(--fg-muted)]">
+                                  洗版规则组（{groupedFilterProfiles.wash.length}）
+                                </div>
+                                {groupedFilterProfiles.wash.map(name => {
+                                  const orderIdx = filterGroups.indexOf(name)
+                                  const active = orderIdx >= 0
+                                  return (
+                                    <button
+                                      key={name}
+                                      type="button"
+                                      onClick={() => toggleFilterGroup(name)}
+                                      className={cn(
+                                        'w-full px-2 py-1.5 rounded-md text-xs flex items-center justify-between gap-2 text-left cursor-pointer transition-colors',
+                                        active
+                                          ? 'bg-[var(--accent-soft)] text-[var(--fg-primary)] font-medium'
+                                          : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
+                                      )}
+                                    >
+                                      <span className="inline-flex items-center gap-2 min-w-0">
+                                        <span
+                                          className={cn(
+                                            'h-4 w-4 rounded-[4px] border inline-flex items-center justify-center shrink-0',
+                                            active
+                                              ? 'bg-[var(--accent-primary)] border-transparent text-white'
+                                              : 'border-[var(--border-strong)] bg-[var(--field-bg)]',
+                                          )}
+                                        >
+                                          {active && <Check className="h-3 w-3 stroke-[2.5]" />}
+                                        </span>
+                                        <span className="truncate">{name}</span>
+                                      </span>
+                                      {active && (
+                                        <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--accent-primary)]/15 text-[var(--accent-text)] font-semibold tabular-nums shrink-0">
+                                          #{orderIdx + 1}
+                                        </span>
+                                      )}
+                                    </button>
+                                  )
+                                })}
+                              </>
+                            )}
+                          </>
+                        )}
+                      </div>
+                      <div className="pt-1.5 border-t border-[var(--border-subtle)] flex items-center justify-between text-[11px] text-[var(--fg-muted)]">
+                        <span>
+                          {filterGroups.length > 0 ? `已选 ${filterGroups.length} 个规则组` : '留空使用系统默认'}
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {filterGroups.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => setFilterGroups([])}
+                              className="px-2 py-0.5 rounded hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] cursor-pointer"
+                            >
+                              清空
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setFilterPopoverOpen(false)}
+                            className="px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium cursor-pointer"
+                          >
+                            完成
+                          </button>
+                        </div>
+                      </div>
+                    </PopoverContent>
+                  </Popover>
                 ) : (
                   <Select
                     value={filterGroups[0] || ''}
@@ -2110,7 +2448,7 @@ export function SubscribeFormDialog({
                             onClick={() => toggleVariantType(opt.value)}
                             className={cn(
                               'mp-tile h-7 px-2 rounded-[7px] text-xs inline-flex items-center gap-1 cursor-pointer',
-                              active && 'is-selected text-[var(--accent-primary)] font-medium',
+                              active && 'is-selected text-[var(--accent-text)] font-medium',
                             )}
                           >
                             <Check
@@ -2174,7 +2512,7 @@ export function SubscribeFormDialog({
                 <div className="mp-well p-3.5 space-y-3">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div className="flex items-center gap-1.5">
-                      <Layers className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                      <Layers className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                       <span className="text-xs font-semibold text-[var(--fg-primary)]">多版本独立规则（可选）</span>
                       {versionRules.length > 0 && <Badge tone="accent">{versionRules.length} 个版本</Badge>}
                     </div>
@@ -2270,7 +2608,7 @@ export function SubscribeFormDialog({
                                         onClick={() => toggleVersionRuleFilterGroup(idx, gName)}
                                         className={cn(
                                           'mp-tile h-6 px-2 rounded-md text-[11px] inline-flex items-center gap-1 cursor-pointer',
-                                          active && 'is-selected text-[var(--accent-primary)] font-medium',
+                                          active && 'is-selected text-[var(--accent-text)] font-medium',
                                         )}
                                       >
                                         <Check
@@ -2374,7 +2712,33 @@ export function SubscribeFormDialog({
       </DialogContent>
     </Dialog>
 
-    {/* 取消订阅应用内确认弹窗（严禁 window.confirm） */}
+      {/* 保存路径实时目录浏览器（本地存储 / 115 网盘） */}
+      <StoragePathPickerDialog
+        open={pathPickerOpen}
+        onOpenChange={setPathPickerOpen}
+        storage={targetStorage || 'local'}
+        initialPath={savePath || '/'}
+        storageOptions={[
+          { value: 'local', label: '本地存储' },
+          { value: 'u115', label: '115 网盘' },
+        ]}
+        presets={directoryOptions.map(d => ({
+          value: d.value,
+          label: d.label,
+          storage: d.storage || 'local',
+        }))}
+        title="选择保存路径"
+        description="浏览本地存储或 115 网盘目录，单击选中文件夹，双击进入下级目录。"
+        allowClear
+        onSelect={({ path: pickedPath }) => {
+          setSavePath(pickedPath)
+          if (pickedPath.trim()) {
+            setRecentSavePaths(recordRecentSavePath(pickedPath))
+          }
+        }}
+      />
+
+      {/* 取消订阅应用内确认弹窗（严禁 window.confirm） */}
     <Dialog open={deleteConfirmOpen} onOpenChange={setDeleteConfirmOpen}>
       <DialogContent size="sm">
         <DialogHeader>

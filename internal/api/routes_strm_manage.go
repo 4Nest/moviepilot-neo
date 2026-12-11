@@ -64,9 +64,8 @@ func (s *Server) handleCloudStrmSaveMappings(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var req struct {
-		CustomMappings     []strm.SyncMapping `json:"custom_mappings"`
-		BDMVMainStreamStrm *bool              `json:"bdmv_main_stream_strm"`
-		StagingPrefixes    []string           `json:"staging_prefixes"`
+		CustomMappings  []strm.SyncMapping `json:"custom_mappings"`
+		StagingPrefixes []string           `json:"staging_prefixes"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeDetailError(w, http.StatusBadRequest, "STRM 映射参数无效")
@@ -126,9 +125,6 @@ func (s *Server) handleCloudStrmSaveMappings(w http.ResponseWriter, r *http.Requ
 		})
 	}
 	merged["custom_mappings"] = cleanCustom
-	if req.BDMVMainStreamStrm != nil {
-		merged["bdmv_main_stream_strm"] = *req.BDMVMainStreamStrm
-	}
 	if len(req.StagingPrefixes) > 0 {
 		merged["staging_prefixes"] = req.StagingPrefixes
 	}
@@ -153,12 +149,11 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req struct {
-		CloudDir           string `json:"cloud_dir"`
-		StrmDir            string `json:"strm_dir"`
-		StorageSlug        string `json:"storage_slug"`
-		Mode               string `json:"mode"` // incremental | overwrite | sync_clean
-		BDMVMainStreamStrm *bool  `json:"bdmv_main_stream_strm"`
-		Sync               bool   `json:"sync"` // 可选同步执行（单测/小目录）
+		CloudDir    string `json:"cloud_dir"`
+		StrmDir     string `json:"strm_dir"`
+		StorageSlug string `json:"storage_slug"`
+		Mode        string `json:"mode"` // incremental | overwrite | sync_clean
+		Sync        bool   `json:"sync"` // 可选同步执行（单测/小目录）
 	}
 	_ = decodeJSONBody(r, &req)
 
@@ -168,10 +163,6 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 	case strm.GenerateModeIncremental, strm.GenerateModeOverwrite, strm.GenerateModeSyncClean:
 	default:
 		mode = strm.GenerateModeIncremental
-	}
-	bdmvMain := rtCfg.BDMVMainStreamStrm
-	if req.BDMVMainStreamStrm != nil {
-		bdmvMain = *req.BDMVMainStreamStrm
 	}
 
 	var targets []strm.SyncMapping
@@ -219,10 +210,9 @@ func (s *Server) handleCloudStrmGenerate(w http.ResponseWriter, r *http.Request)
 	}
 
 	genReq := strm.GenerateRequest{
-		Mappings:           targets,
-		Mode:               mode,
-		BDMVMainStreamStrm: bdmvMain,
-		StagingPrefixes:    rtCfg.StagingPrefixes,
+		Mappings:        targets,
+		Mode:            mode,
+		StagingPrefixes: rtCfg.StagingPrefixes,
 	}
 	var (
 		status strm.GenerateStatus

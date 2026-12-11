@@ -72,7 +72,7 @@ export interface NormalizedDecisionRound {
   delta_insufficient_count: number
   folded_by_season_pack_count: number
   season_pack_used: boolean
-  dormant_reason?: string
+  skip_reason?: string
   summary_reason?: string
   trace_id?: string
   candidates: NormalizedDecisionCandidate[]
@@ -81,8 +81,6 @@ export interface NormalizedDecisionRound {
 export interface NormalizedDecisionHistory {
   rounds: NormalizedDecisionRound[]
   latest: NormalizedDecisionRound | null
-  nextAirDate?: string
-  countdownDays?: number
   holdMode: boolean
 }
 
@@ -265,11 +263,15 @@ export function getTriggerLabel(trigger?: string | null): string {
   const key = typeof trigger === 'string' ? trigger.trim().toLowerCase() : ''
   switch (key) {
     case 'immediate':
+    case 'new_sub':
       return '新建首搜'
     case 'rss':
       return 'RSS 直推'
+    case 'schedule':
+    case 'scheduled':
     case 'calendar':
-      return '日历补搜'
+    case 'cron':
+      return '定时补搜'
     case 'manual':
       return '手动补搜'
     case 'force_approve':
@@ -392,7 +394,7 @@ function normalizeRound(raw: unknown, idx: number): NormalizedDecisionRound | nu
     delta_insufficient_count: toFiniteInt(rec.delta_insufficient_count, 0),
     folded_by_season_pack_count: toFiniteInt(rec.folded_by_season_pack_count, 0),
     season_pack_used: Boolean(rec.season_pack_used),
-    dormant_reason: toNonEmptyString(rec.dormant_reason),
+    skip_reason: toNonEmptyString(rec.skip_reason),
     summary_reason: toNonEmptyString(rec.reason),
     trace_id: toNonEmptyString(rec.trace_id),
     candidates,
@@ -430,7 +432,7 @@ export function normalizeDecisionHistory(raw: unknown): NormalizedDecisionHistor
 
   const rec = obj as Record<string, unknown>
 
-  // 新结构：{ rounds: DecisionRoundSummary[], next_air_date?, countdown_days?, hold_mode? }
+  // 新结构：{ rounds: DecisionRoundSummary[], hold_mode? }
   if (Array.isArray(rec.rounds)) {
     const indexed = rec.rounds
       .map((item, idx) => ({ round: normalizeRound(item, idx), idx }))
@@ -450,8 +452,6 @@ export function normalizeDecisionHistory(raw: unknown): NormalizedDecisionHistor
     return {
       rounds,
       latest: rounds[0] ?? null,
-      nextAirDate: toNonEmptyString(rec.next_air_date),
-      countdownDays: toOptionalFiniteNumber(rec.countdown_days),
       holdMode: Boolean(rec.hold_mode),
     }
   }
@@ -466,14 +466,12 @@ export function normalizeDecisionHistory(raw: unknown): NormalizedDecisionHistor
     rec.delta_insufficient !== undefined ||
     Array.isArray(rec.candidates) ||
     toNonEmptyString(rec.reason) !== undefined ||
-    toNonEmptyString(rec.dormant_reason) !== undefined
+    toNonEmptyString(rec.skip_reason) !== undefined
 
   if (!hasLegacySignal) {
     return {
       rounds: [],
       latest: null,
-      nextAirDate: toNonEmptyString(rec.next_air_date),
-      countdownDays: toOptionalFiniteNumber(rec.countdown_days),
       holdMode: Boolean(rec.hold_mode),
     }
   }
@@ -497,7 +495,7 @@ export function normalizeDecisionHistory(raw: unknown): NormalizedDecisionHistor
     delta_insufficient_count: toFiniteInt(rec.delta_insufficient, 0),
     folded_by_season_pack_count: 0,
     season_pack_used: false,
-    dormant_reason: toNonEmptyString(rec.dormant_reason),
+    skip_reason: toNonEmptyString(rec.skip_reason),
     summary_reason: toNonEmptyString(rec.reason),
     trace_id: toNonEmptyString(rec.trace_id),
     candidates,
@@ -506,8 +504,6 @@ export function normalizeDecisionHistory(raw: unknown): NormalizedDecisionHistor
   return {
     rounds: [legacyRound],
     latest: legacyRound,
-    nextAirDate: toNonEmptyString(rec.next_air_date),
-    countdownDays: toOptionalFiniteNumber(rec.countdown_days),
     holdMode: Boolean(rec.hold_mode),
   }
 }
@@ -615,27 +611,33 @@ export function getInFlightEpisodes(sub?: Pick<SubscribeItem, 'in_flight_episode
 /**
  * 融合 calendar plan、订阅顶层字段与 decision_summary 提取下集播出与倒计时信息。
  */
+function calcLocalCountdownDays(dateStr?: string): number | undefined {
+  if (!dateStr) return undefined
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateStr.trim())
+  if (!m) return undefined
+  const target = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]))
+  const now = new Date()
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  const diff = Math.round((target.getTime() - today.getTime()) / 86_400_000)
+  return diff >= 0 ? diff : undefined
+}
+
 export function getNextAirInfo(
   sub?: Pick<SubscribeItem, 'next_air_date' | 'next_air_episode' | 'countdown_days' | 'decision_summary'> | null,
   calendarItem?: SubscribeCalendarItem | null,
 ): NextAirInfo {
-  const history = normalizeDecisionHistory(sub?.decision_summary)
-  const plan = calendarItem?.plan
+  const episodes = Array.isArray(calendarItem?.episodes) ? calendarItem.episodes : []
+  const firstEp = episodes.length > 0 ? episodes[0] : undefined
 
-  const nextAirDate =
-    toNonEmptyString(plan?.next_air_date) ||
-    toNonEmptyString(sub?.next_air_date) ||
-    history.nextAirDate
-
+  const nextAirDate = toNonEmptyString(firstEp?.date) || toNonEmptyString(sub?.next_air_date)
   const countdownDays =
-    toOptionalFiniteNumber(plan?.countdown_days) ??
+    calcLocalCountdownDays(firstEp?.date) ??
     toOptionalFiniteNumber(sub?.countdown_days) ??
-    history.countdownDays
+    calcLocalCountdownDays(sub?.next_air_date ?? undefined)
 
-  const unaired = toNumberArray(plan?.unaired_episodes)
   const nextAirEpisode =
-    toOptionalFiniteNumber(sub?.next_air_episode) ??
-    (unaired.length > 0 ? unaired[0] : undefined)
+    (typeof firstEp?.episode === 'number' && firstEp.episode > 0 ? firstEp.episode : undefined) ??
+    toOptionalFiniteNumber(sub?.next_air_episode)
 
   return {
     nextAirDate,

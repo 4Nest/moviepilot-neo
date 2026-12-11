@@ -3,8 +3,8 @@ import * as DialogPrimitive from '@radix-ui/react-dialog'
 import * as DropdownMenuPrimitive from '@radix-ui/react-dropdown-menu'
 import * as PopoverPrimitive from '@radix-ui/react-popover'
 import * as TooltipPrimitive from '@radix-ui/react-tooltip'
-import { X } from 'lucide-react'
-import { Button } from './Primitives'
+import { AlertTriangle, X } from 'lucide-react'
+import { Button, Input } from './Primitives'
 import { cn } from '../cn'
 
 export const Dialog = DialogPrimitive.Root
@@ -43,7 +43,7 @@ export function DialogContent({
         {!hideClose && (
           <DialogPrimitive.Close
             aria-label="关闭"
-            className="absolute right-3.5 top-3.5 rounded-lg p-1.5 text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+            className="absolute right-3.5 top-3.5 rounded-lg p-1.5 text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] active:scale-95 transition-all duration-150 cursor-pointer"
           >
             <X className="h-4 w-4" />
           </DialogPrimitive.Close>
@@ -114,7 +114,7 @@ export function Drawer({
             </div>
             <DialogPrimitive.Close
               aria-label="关闭"
-              className="rounded-lg p-1.5 text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+              className="rounded-lg p-1.5 text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] active:scale-95 transition-all duration-150 cursor-pointer"
             >
               <X className="h-4 w-4" />
             </DialogPrimitive.Close>
@@ -139,7 +139,7 @@ export function DropdownMenuContent({
       <DropdownMenuPrimitive.Content
         sideOffset={sideOffset}
         className={cn(
-          'z-[var(--z-popover)] min-w-44 overflow-hidden rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] p-1 text-[var(--fg-primary)]',
+          'z-[var(--z-popover)] min-w-44 overflow-hidden rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] p-1 text-[var(--fg-primary)] mp-anim-popover-in',
           className,
         )}
         {...props}
@@ -184,7 +184,7 @@ export function PopoverContent({
       <PopoverPrimitive.Content
         sideOffset={sideOffset}
         className={cn(
-          'z-[var(--z-popover)] rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] p-3 text-[var(--fg-primary)] outline-none',
+          'z-[var(--z-popover)] rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] p-3 text-[var(--fg-primary)] outline-none mp-anim-popover-in',
           className,
         )}
         {...props}
@@ -207,7 +207,7 @@ export function TooltipContent({
       <TooltipPrimitive.Content
         sideOffset={sideOffset}
         className={cn(
-          'z-[var(--z-popover)] rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] px-2.5 py-1 text-xs text-[var(--fg-primary)]',
+          'z-[var(--z-popover)] rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] px-2.5 py-1 text-xs text-[var(--fg-primary)] mp-anim-tooltip-in',
           className,
         )}
         {...props}
@@ -259,6 +259,127 @@ export function ConfirmDialog({
             loading={loading}
             onClick={() => void onConfirm()}
           >
+            {confirmText}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+export interface DangerConfirmDialogProps {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  /** 动作标题，如「停止 302 反代？」 */
+  title: string
+  /** 一句话补充说明（可选） */
+  description?: React.ReactNode
+  /** 影响范围列表：逐条说明这个操作会波及什么 */
+  impacts?: React.ReactNode[]
+  /** 危险按钮文案，必须写明具体动作，如「停止反代」「清空日志」 */
+  confirmText: string
+  cancelText?: string
+  /** 提供后需原样输入该文本才可确认（用于不可逆的高危操作） */
+  confirmPhrase?: string
+  loading?: boolean
+  onConfirm: () => void | Promise<void>
+}
+
+/**
+ * 高危操作确认原语：标题 + 影响范围列表 + 具体动作文案的危险按钮，可选「输入名称确认」。
+ * 加载中禁止关闭，关闭后自动清空已输入的确认文本。
+ */
+export function DangerConfirmDialog({
+  open,
+  onOpenChange,
+  title,
+  description,
+  impacts,
+  confirmText,
+  cancelText = '取消',
+  confirmPhrase,
+  loading = false,
+  onConfirm,
+}: DangerConfirmDialogProps) {
+  const [typed, setTyped] = React.useState('')
+  const inputId = React.useId()
+  const phrase = confirmPhrase?.trim() ?? ''
+  const phraseOk = phrase === '' || typed.trim() === phrase
+  const hasImpacts = Boolean(impacts && impacts.length > 0)
+
+  const handleOpenChange = (next: boolean) => {
+    if (!next && loading) return
+    if (!next) setTyped('')
+    onOpenChange(next)
+  }
+
+  const submit = () => {
+    if (!phraseOk || loading) return
+    void onConfirm()
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={handleOpenChange}>
+      <DialogContent size="sm" role="alertdialog" hideClose={loading}>
+        <DialogHeader className="flex items-start gap-3">
+          <span
+            aria-hidden="true"
+            className="mt-0.5 h-8 w-8 shrink-0 rounded-full bg-[var(--status-err-soft)] text-[var(--status-err)] flex items-center justify-center"
+          >
+            <AlertTriangle className="h-4 w-4" />
+          </span>
+          <div className="min-w-0">
+            <DialogTitle>{title}</DialogTitle>
+            {description ? (
+              <DialogDescription className="text-[13px] text-[var(--fg-secondary)] leading-5">{description}</DialogDescription>
+            ) : (
+              <DialogDescription className="sr-only">此操作需要二次确认</DialogDescription>
+            )}
+          </div>
+        </DialogHeader>
+        {(hasImpacts || phrase) && (
+          <DialogBody className="space-y-3.5">
+            {hasImpacts && (
+              <div>
+                <p className="text-xs font-medium text-[var(--fg-secondary)] mb-1.5">将会影响</p>
+                <ul aria-label="影响范围" className="space-y-1 text-[13px] leading-5 text-[var(--fg-primary)]">
+                  {impacts!.map((item, idx) => (
+                    <li key={idx} className="flex items-start gap-2">
+                      <span aria-hidden="true" className="mt-[7px] h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--status-err)]" />
+                      <span className="min-w-0">{item}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {phrase && (
+              <div>
+                <label htmlFor={inputId} className="block text-xs text-[var(--fg-secondary)] mb-1.5">
+                  输入 <span className="font-mono font-semibold text-[var(--fg-primary)] select-all">{phrase}</span> 以确认
+                </label>
+                <Input
+                  id={inputId}
+                  value={typed}
+                  autoComplete="off"
+                  spellCheck={false}
+                  disabled={loading}
+                  onChange={e => setTyped(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      submit()
+                    }
+                  }}
+                />
+              </div>
+            )}
+          </DialogBody>
+        )}
+        <DialogFooter>
+          <Button variant="ghost" size="sm" disabled={loading} onClick={() => handleOpenChange(false)}>
+            {cancelText}
+          </Button>
+          <Button variant="danger" size="sm" loading={loading} disabled={!phraseOk} onClick={submit}>
             {confirmText}
           </Button>
         </DialogFooter>

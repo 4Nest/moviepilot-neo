@@ -8,6 +8,7 @@ import {
 import {
   Badge,
   Button,
+  Collapsible,
   Dialog,
   DialogBody,
   DialogContent,
@@ -203,94 +204,96 @@ export function SiteEditDialog({
                 )}
               </div>
 
-              {authModeTab === 'cookie' ? (
-                <div className="space-y-3">
-                  <div>
-                    <Label>Cookie</Label>
-                    <Textarea
-                      rows={3}
-                      value={editing.cookie || ''}
-                      onChange={e => onChange({ ...editing, cookie: e.target.value })}
-                      placeholder="留空则由 CookieCloud 同步"
-                      className="font-mono text-xs mp-privacy"
-                    />
-                  </div>
-                  <div>
-                    <Label>User-Agent</Label>
-                    <Input
-                      value={editing.ua || ''}
-                      onChange={e => onChange({ ...editing, ua: e.target.value })}
-                      placeholder="留空跟随全局 User-Agent"
-                      className="font-mono text-xs"
-                    />
-                  </div>
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <Label>Authorization Token</Label>
-                    <div className="relative">
-                      <Input
-                        type="text"
-                        value={editing.token || ''}
-                        onChange={e => onChange({ ...editing, token: e.target.value })}
-                        placeholder="Bearer ..."
-                        className={`font-mono text-xs mp-privacy ${editing.token ? 'pr-8' : ''}`}
+              <div className="min-h-[168px]">
+                {authModeTab === 'cookie' ? (
+                  <div key="site-auth-cookie" className="space-y-3 mp-anim-tab-in">
+                    <div>
+                      <Label>Cookie</Label>
+                      <Textarea
+                        rows={3}
+                        value={editing.cookie || ''}
+                        onChange={e => onChange({ ...editing, cookie: e.target.value })}
+                        placeholder="留空则由 CookieCloud 同步"
+                        className="font-mono text-xs mp-privacy"
                       />
-                      {editing.token && (
-                        <button
-                          type="button"
-                          title="复制 Token"
-                          aria-label="复制 Token"
-                          onClick={() => {
-                            void navigator.clipboard?.writeText(editing.token || '')
-                            toast.info('已复制到剪贴板')
-                          }}
-                          className="absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
-                        >
-                          <Copy className="h-3.5 w-3.5" />
-                        </button>
-                      )}
+                    </div>
+                    <div>
+                      <Label>User-Agent</Label>
+                      <Input
+                        value={editing.ua || ''}
+                        onChange={e => onChange({ ...editing, ua: e.target.value })}
+                        placeholder="留空跟随全局 User-Agent"
+                        className="font-mono text-xs"
+                      />
                     </div>
                   </div>
-                  <div>
-                    <Label>API Key</Label>
-                    <div className="relative">
-                      <Input
-                        type="text"
-                        value={editing.apikey || ''}
-                        onChange={e => onChange({ ...editing, apikey: e.target.value })}
-                        placeholder="x-api-key"
-                        className={`font-mono text-xs mp-privacy ${editing.apikey ? 'pr-8' : ''}`}
-                      />
-                      {editing.apikey && (
-                        <button
-                          type="button"
-                          title="复制 API Key"
-                          aria-label="复制 API Key"
-                          onClick={() => {
-                            void navigator.clipboard?.writeText(editing.apikey || '')
-                            toast.info('已复制到剪贴板')
-                          }}
-                          className="absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
-                        >
-                          <Copy className="h-3.5 w-3.5" />
-                        </button>
-                      )}
+                ) : (
+                  <div key="site-auth-api" className="grid grid-cols-1 sm:grid-cols-2 gap-3 mp-anim-tab-in">
+                    <div>
+                      <Label>Authorization Token</Label>
+                      <div className="relative">
+                        <Input
+                          type="text"
+                          value={editing.token || ''}
+                          onChange={e => onChange({ ...editing, token: e.target.value })}
+                          placeholder="Bearer ..."
+                          className={`font-mono text-xs mp-privacy ${editing.token ? 'pr-8' : ''}`}
+                        />
+                        {editing.token && (
+                          <button
+                            type="button"
+                            title="复制 Token"
+                            aria-label="复制 Token"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(editing.token || '')
+                              toast.info('已复制到剪贴板')
+                            }}
+                            className="absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
+                          >
+                            <Copy className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div>
+                      <Label>API Key</Label>
+                      <div className="relative">
+                        <Input
+                          type="text"
+                          value={editing.apikey || ''}
+                          onChange={e => onChange({ ...editing, apikey: e.target.value })}
+                          placeholder="x-api-key"
+                          className={`font-mono text-xs mp-privacy ${editing.apikey ? 'pr-8' : ''}`}
+                        />
+                        {editing.apikey && (
+                          <button
+                            type="button"
+                            title="复制 API Key"
+                            aria-label="复制 API Key"
+                            onClick={() => {
+                              void navigator.clipboard?.writeText(editing.apikey || '')
+                              toast.info('已复制到剪贴板')
+                            }}
+                            className="absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
+                          >
+                            <Copy className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
-                </div>
-              )}
+                )}
+              </div>
             </div>
 
             {/* 访问频率流控 */}
-            <div className="mp-well p-3.5 space-y-3">
+            <div className="mp-well p-3.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-medium text-[var(--fg-primary)]">访问频率流控</span>
                 <Switch checked={rateLimitEnabled} onCheckedChange={setRateLimitEnabled} />
               </div>
-              {rateLimitEnabled && (
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-0.5">
+              <Collapsible open={rateLimitEnabled}>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3">
                   <div>
                     <Label>单位周期</Label>
                     <NumberInput
@@ -319,7 +322,7 @@ export function SiteEditDialog({
                     />
                   </div>
                 </div>
-              )}
+              </Collapsible>
             </div>
 
             {/* 独立开关区（齐平双列） */}

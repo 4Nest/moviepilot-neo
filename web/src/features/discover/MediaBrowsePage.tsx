@@ -101,7 +101,7 @@ function BrowsePersonCard({ person, fallbackSource }: { person: PersonItem; fall
       <div className="mt-2 px-0.5 text-center">
         <div
           title={name}
-          className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate group-hover:text-[var(--accent-primary)] transition-colors"
+          className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate group-hover:text-[var(--accent-text)] transition-colors"
         >
           {name}
         </div>

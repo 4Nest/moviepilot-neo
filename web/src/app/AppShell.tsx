@@ -5,7 +5,7 @@ import { TransferQueueNavbarIndicator } from '@/features/history/TransferQueuePa
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Bell,
-  BookText,
+  CalendarDays,
   CheckCheck,
   ChevronDown,
   ChevronLeft,
@@ -36,7 +36,6 @@ import {
   Power,
   Puzzle,
   RefreshCw,
-  ScanText,
   ScrollText,
   Search,
   Settings,
@@ -49,12 +48,14 @@ import {
   Tv,
   User,
   Users,
+  Wand2,
   Workflow,
   X,
 } from 'lucide-react'
 import {
   Badge,
   Button,
+  DangerConfirmDialog,
   Dialog,
   DialogBody,
   DialogContent,
@@ -73,9 +74,14 @@ import {
   Popover,
   PopoverContent,
   PopoverTrigger,
+  SegmentedControl,
   Skeleton,
   StatusDot,
   Textarea,
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
   Well,
   cn,
   formatDuration,
@@ -93,7 +99,8 @@ import {
   loadStoredSearchSelection,
 } from '@/features/search/SearchSiteDialog'
 import { ThemeCustomizer } from './ThemeCustomizer'
-import { type ActiveShortcutModal, ShortcutMenuPopover, ShortcutModalsHost } from './ShortcutModals'
+import { type ActiveShortcutModal, ShortcutModalsHost, ShortcutToolsMenu } from './ShortcutModals'
+import { SHORTCUT_TOOLS, type ShortcutTool, matchShortcutTools } from './shortcutTools'
 
 interface NavItem {
   to: string
@@ -124,6 +131,7 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       { to: '/recommend', label: '推荐', icon: Star },
       { to: '/discover', label: '探索', icon: Compass },
+      { to: '/calendar', label: '播出日历', icon: CalendarDays },
     ],
   },
   {
@@ -142,7 +150,7 @@ const NAV_GROUPS: NavGroup[] = [
       { to: '/downloads', label: '下载管理', icon: Download },
       { to: '/history', label: '媒体整理', icon: Clapperboard },
       { to: '/files', label: '文件管理', icon: FolderOpen },
-      { to: '/cloud', label: '云盘与 STRM', icon: Cloud },
+      { to: '/cloud', label: 'STRM', icon: Cloud },
     ],
   },
   {
@@ -161,9 +169,9 @@ const ALL_NAV_ITEMS: NavItem[] = NAV_GROUPS.flatMap(g => g.items)
 
 const MOBILE_PRIMARY_TABS: NavItem[] = [
   { to: '/', label: '仪表板', icon: Home, exact: true },
-  { to: '/recommend', label: '推荐', icon: Star },
-  { to: '/discover', label: '探索', icon: Compass },
   { to: '/subscribe/tv', label: '订阅', icon: Tv, matchPrefixes: ['/subscribe'] },
+  { to: '/downloads', label: '下载', icon: Download },
+  { to: '/history', label: '整理', icon: Clapperboard },
 ]
 
 const RECENT_SEARCH_KEY = 'mp-neo-recent-searches'
@@ -232,6 +240,74 @@ function isSystemNotification(msg: NotificationRecord): boolean {
   return mtype.includes('系统') || mtype.includes('站点') || mtype.includes('插件') || mtype.includes('告警')
 }
 
+function isNotificationUnread(msg: NotificationRecord, readAt: number): boolean {
+  const raw = msg.date || msg.reg_time
+  const ts = raw ? Date.parse(raw) : 0
+  if (Number.isFinite(ts) && ts > 0) return ts > readAt
+  return readAt === 0
+}
+
+function getNotificationCategoryMeta(msg: NotificationRecord): {
+  label: string
+  badgeClass: string
+  iconBgClass: string
+  kind: 'organize' | 'download' | 'subscribe' | 'system'
+} {
+  const mtype = (msg.mtype || '').trim()
+  const probe = `${mtype} ${msg.title || ''}`
+  if (/告警|异常|失败|错误|系统|站点|插件|error|warn/i.test(probe) || isSystemNotification(msg)) {
+    return {
+      label: mtype || '系统通知',
+      badgeClass: 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
+      iconBgClass: 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
+      kind: 'system',
+    }
+  }
+  if (/订阅|追更|洗版|subscribe/i.test(probe)) {
+    return {
+      label: mtype || '订阅',
+      badgeClass: 'bg-[var(--accent-soft)] text-[var(--accent-primary)]',
+      iconBgClass: 'bg-[var(--accent-soft)] text-[var(--accent-primary)]',
+      kind: 'subscribe',
+    }
+  }
+  if (/下载|资源|种子|download|torrent/i.test(probe)) {
+    return {
+      label: mtype || '资源下载',
+      badgeClass: 'bg-[var(--status-info-soft)] text-[var(--status-info)]',
+      iconBgClass: 'bg-[var(--status-info-soft)] text-[var(--status-info)]',
+      kind: 'download',
+    }
+  }
+  return {
+    label: mtype || '整理入库',
+    badgeClass: 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]',
+    iconBgClass: 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]',
+    kind: 'organize',
+  }
+}
+
+function formatNotificationSummary(raw?: string): string {
+  if (!raw) return ''
+  const lines = raw
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map(line => line.replace(/[*_`~]/g, '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+  return lines.join(' · ')
+}
+
+function formatNotificationExpandedText(raw?: string): string {
+  if (!raw) return ''
+  return raw
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map(line => line.replace(/\s+$/g, ''))
+    .filter((line, idx, arr) => line.trim() !== '' || (idx > 0 && arr[idx - 1].trim() !== ''))
+    .join('\n')
+    .trim()
+}
+
 function loadRecentSearches(): string[] {
   try {
     if (typeof window === 'undefined' || typeof window.localStorage?.getItem !== 'function') return []
@@ -277,6 +353,7 @@ const NAV_ITEM_KEYWORDS: Record<string, string[]> = {
   '/resource': ['搜索', '搜索结果', '站点资源', '种子', 'resource', 'search'],
   '/recommend': ['推荐', '榜单', '热门', 'recommend'],
   '/discover': ['探索', '发现', '筛选', 'discover'],
+  '/calendar': ['播出日历', '日历', '追番', '放送', '排期', 'calendar'],
   '/subscribe/movie': ['电影', '电影订阅', '订阅', 'subscribe', 'movie'],
   '/subscribe/tv': ['电视剧', '剧集', '剧集订阅', '番剧', '订阅', 'subscribe', 'tv'],
   '/workflows': ['工作流', '自动化', '流程', 'workflow'],
@@ -296,7 +373,36 @@ const NAV_ITEM_KEYWORDS: Record<string, string[]> = {
  * - 下拉分组覆盖：媒体搜索（电影/剧集+4源分段、合集、人物+2源分段）、站点资源（直搜+选站弹窗）、站内直达（整理历史、匹配订阅、匹配功能菜单）；
  * - 无输入时展示最近搜索芯片（支持单条删除/清空）与常用入口。
  */
-function NavbarInlineSearch({ onNavigate }: { onNavigate?: () => void }) {
+/**
+ * 包裹纯图标按钮提供一致的 Radix Tooltip 悬浮提示；无 TooltipProvider 时（如部分单元测试）安全退回纯按钮。
+ */
+function IconTooltip({
+  label,
+  side = 'bottom',
+  enabled = true,
+  children,
+}: {
+  label: string
+  side?: 'top' | 'right' | 'bottom' | 'left'
+  enabled?: boolean
+  children: React.ReactElement
+}) {
+  if (!enabled) return children
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>{children}</TooltipTrigger>
+      <TooltipContent side={side}>{label}</TooltipContent>
+    </Tooltip>
+  )
+}
+
+function NavbarInlineSearch({
+  onNavigate,
+  onRunTool,
+}: {
+  onNavigate?: () => void
+  onRunTool: (tool: ShortcutTool) => void
+}) {
   const navigate = useNavigate()
   const wrapperRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
@@ -393,6 +499,8 @@ function NavbarInlineSearch({ onNavigate }: { onNavigate?: () => void }) {
       return aliases.some(alias => alias.toLowerCase().includes(lower))
     }).slice(0, 6)
   }, [trimmedQuery])
+
+  const matchedTools = useMemo(() => matchShortcutTools(trimmedQuery, 6), [trimmedQuery])
 
   const closeOverlay = () => {
     setDropdownOpen(false)
@@ -500,20 +608,23 @@ function NavbarInlineSearch({ onNavigate }: { onNavigate?: () => void }) {
 
   return (
     <div ref={wrapperRef} className="relative flex items-center min-w-0">
-      {/* 小屏未展开时退化为 34px 图标按钮 */}
+      {/* 小屏未展开时为 40×40 触摸热区图标按钮 */}
       {!mobileExpanded && (
-        <button
-          type="button"
-          onClick={() => {
-            setMobileExpanded(true)
-            setDropdownOpen(true)
-            requestAnimationFrame(() => inputRef.current?.focus())
-          }}
-          aria-label="展开搜索"
-          className="sm:hidden h-[34px] w-[34px] rounded-[8px] flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer"
-        >
-          <Search className="h-[18px] w-[18px]" />
-        </button>
+        <IconTooltip label="搜索媒体或资源">
+          <button
+            type="button"
+            onClick={() => {
+              setMobileExpanded(true)
+              setDropdownOpen(true)
+              requestAnimationFrame(() => inputRef.current?.focus())
+            }}
+            title="搜索媒体或资源"
+            aria-label="展开搜索"
+            className="sm:hidden h-10 w-10 rounded-[8px] flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer"
+          >
+            <Search className="h-[18px] w-[18px]" />
+          </button>
+        </IconTooltip>
       )}
 
       {/* 桌面常驻 clamp(15rem, 32vw, 22rem) × 34px 凹槽输入：回车默认跳转媒体搜索结果页 */}
@@ -744,28 +855,58 @@ function NavbarInlineSearch({ onNavigate }: { onNavigate?: () => void }) {
                   </div>
                 )}
 
-                {/* 3. 本地匹配的功能菜单 */}
-                {matchedMenus.length > 0 && (
-                  <div className="space-y-1.5 pt-2 border-t border-[var(--border-subtle)]">
-                    <div className="px-2.5 text-[11px] font-semibold tracking-wide text-[var(--fg-muted)]">
-                      功能菜单
-                    </div>
-                    <div className="px-1.5 flex flex-wrap gap-1.5">
-                      {matchedMenus.map(item => {
-                        const Icon = item.icon
-                        return (
-                          <button
-                            key={item.to}
-                            type="button"
-                            onClick={() => goMenuPage(item.to)}
-                            className="mp-tile h-7 px-2.5 inline-flex items-center gap-1.5 text-xs text-[var(--fg-primary)] cursor-pointer"
-                          >
-                            <Icon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                            <span>{item.label}</span>
-                          </button>
-                        )
-                      })}
-                    </div>
+                {/* 3. 本地匹配的功能菜单与快捷工具 */}
+                {(matchedMenus.length > 0 || matchedTools.length > 0) && (
+                  <div className="space-y-2 pt-2 border-t border-[var(--border-subtle)]">
+                    {matchedMenus.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="px-2.5 text-[11px] font-semibold tracking-wide text-[var(--fg-muted)]">
+                          功能菜单
+                        </div>
+                        <div className="px-1.5 flex flex-wrap gap-1.5">
+                          {matchedMenus.map(item => {
+                            const Icon = item.icon
+                            return (
+                              <button
+                                key={item.to}
+                                type="button"
+                                onClick={() => goMenuPage(item.to)}
+                                className="mp-tile h-7 px-2.5 inline-flex items-center gap-1.5 text-xs text-[var(--fg-primary)] cursor-pointer"
+                              >
+                                <Icon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                                <span>{item.label}</span>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    )}
+                    {matchedTools.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="px-2.5 text-[11px] font-semibold tracking-wide text-[var(--fg-muted)]">
+                          快捷工具
+                        </div>
+                        <div className="px-1.5 flex flex-wrap gap-1.5">
+                          {matchedTools.map(tool => {
+                            const Icon = tool.icon
+                            return (
+                              <button
+                                key={tool.id}
+                                type="button"
+                                onClick={() => {
+                                  closeOverlay()
+                                  onRunTool(tool)
+                                }}
+                                className="mp-tile h-7 px-2.5 inline-flex items-center gap-1.5 text-xs text-[var(--fg-primary)] cursor-pointer"
+                              >
+                                <Icon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                                <span>{tool.label}</span>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -920,7 +1061,7 @@ function NavbarInlineSearch({ onNavigate }: { onNavigate?: () => void }) {
 }
 
 /**
- * 顶栏通知中心 Popover（420px 宽，支持系统/媒体分组、海报展示、应用内确认清理、分页加载更多与全部已读）。
+ * 顶栏通知中心 Popover（420px/440px 宽，紧凑海报排版、语义分类微标、正文去空行浓缩摘要与点击原地平滑展开/收起）。
  */
 function NotificationPopover({
   notifications,
@@ -938,6 +1079,7 @@ function NotificationPopover({
   const queryClient = useQueryClient()
   const [tab, setTab] = useState<'all' | 'system' | 'media'>('all')
   const [expandedId, setExpandedId] = useState<string | null>(null)
+  const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({})
   const [pendingClearScope, setPendingClearScope] = useState<null | 'all' | 'system' | 'media'>(null)
   const [readAt, setReadAt] = useState<number>(() => {
     try {
@@ -963,18 +1105,11 @@ function NotificationPopover({
   const mediaList = useMemo(() => notifications.filter(n => !isSystemNotification(n)), [notifications])
   const filtered = tab === 'system' ? systemList : tab === 'media' ? mediaList : notifications
 
-  const hasUnread = useMemo(() => {
-    if (notifications.length === 0) return false
-    const latestTs = Math.max(
-      ...notifications.map(n => {
-        const raw = n.date || n.reg_time
-        const t = raw ? Date.parse(raw) : 0
-        return Number.isFinite(t) ? t : 0
-      }),
-    )
-    if (latestTs <= 0) return readAt === 0 && notifications.length > 0
-    return latestTs > readAt
-  }, [notifications, readAt])
+  const unreadCount = useMemo(
+    () => notifications.filter(n => isNotificationUnread(n, readAt)).length,
+    [notifications, readAt],
+  )
+  const hasUnread = unreadCount > 0
 
   const markAllRead = () => {
     const now = Date.now()
@@ -991,35 +1126,45 @@ function NotificationPopover({
 
   return (
     <Popover onOpenChange={open => !open && setPendingClearScope(null)}>
-      <PopoverTrigger asChild>
-        <button
-          type="button"
-          title="通知中心"
-          aria-label="打开通知中心"
-          className="relative h-[34px] w-[34px] rounded-[8px] flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
-        >
-          <Bell className="h-[18px] w-[18px]" />
-          {hasUnread && (
-            <span className="absolute right-[7px] top-[7px] h-[7px] w-[7px] rounded-full bg-[var(--status-err)] ring-2 ring-[var(--bg-canvas)]" />
-          )}
-        </button>
-      </PopoverTrigger>
-      <PopoverContent align="end" className="w-[min(420px,calc(100vw-24px))] p-0 overflow-hidden">
-        {/* 头部 */}
+      <IconTooltip label="通知中心">
+        <PopoverTrigger asChild>
+          <button
+            type="button"
+            title="通知中心"
+            aria-label="打开通知中心"
+            className="relative h-10 w-10 sm:h-[34px] sm:w-[34px] rounded-[8px] flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+          >
+            <Bell className="h-[18px] w-[18px]" />
+            {hasUnread && (
+              <span
+                aria-hidden="true"
+                className="absolute right-[9px] top-[9px] sm:right-[7px] sm:top-[7px] h-[7px] w-[7px] rounded-full bg-[var(--status-err-solid)] ring-2 ring-[var(--bg-canvas)]"
+              />
+            )}
+          </button>
+        </PopoverTrigger>
+      </IconTooltip>
+      <PopoverContent align="end" className="w-[min(420px,calc(100vw-24px))] sm:w-[440px] p-0 overflow-hidden">
+        {/* 顶部清爽栏：标题 + 未读数徽章 + 一键全部已读 + 清空 */}
         <div className="px-3.5 py-2.5 border-b border-[var(--border-subtle)] flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 min-w-0">
             <span className="text-[13.5px] font-semibold text-[var(--fg-primary)]">通知中心</span>
-            <Badge tone="neutral">{notifications.length}</Badge>
+            {unreadCount > 0 ? (
+              <Badge tone="accent">{unreadCount} 未读</Badge>
+            ) : notifications.length > 0 ? (
+              <Badge tone="neutral">{notifications.length}</Badge>
+            ) : null}
           </div>
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               onClick={markAllRead}
+              disabled={!hasUnread}
               title="全部标为已读"
-              className="h-7 px-2 rounded-[6px] inline-flex items-center gap-1 text-[11.5px] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer"
+              className="h-7 px-2 rounded-[6px] inline-flex items-center gap-1 text-[11.5px] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] disabled:opacity-40 disabled:pointer-events-none cursor-pointer transition-colors"
             >
               <CheckCheck className="h-3.5 w-3.5" />
-              <span>已读</span>
+              <span>全部已读</span>
             </button>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
@@ -1027,7 +1172,7 @@ function NotificationPopover({
                   type="button"
                   title="清理通知"
                   aria-label="清理通知"
-                  className="h-7 w-7 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--status-err)] cursor-pointer"
+                  className="h-7 w-7 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--status-err)] cursor-pointer transition-colors"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
@@ -1068,96 +1213,138 @@ function NotificationPopover({
           </div>
         )}
 
-        {/* 分组切换 */}
+        {/* 分组切换分段控件（带平滑滑块指示器） */}
         <div className="px-3 py-2 border-b border-[var(--border-subtle)]">
-          <div className="mp-tab-groove grid grid-cols-3 gap-0.5">
-            {(
-              [
-                { key: 'all', label: '全部', count: notifications.length },
-                { key: 'media', label: '媒体消息', count: mediaList.length },
-                { key: 'system', label: '系统消息', count: systemList.length },
-              ] as const
-            ).map(item => {
-              const active = tab === item.key
-              return (
-                <button
-                  key={item.key}
-                  type="button"
-                  onClick={() => setTab(item.key)}
-                  className={cn(
-                    'h-[26px] rounded-[6px] text-[12px] inline-flex items-center justify-center gap-1 transition-all cursor-pointer border',
-                    active
-                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
-                      : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                  )}
-                >
-                  <span>{item.label}</span>
-                  <span className="text-[10.5px] text-[var(--fg-muted)] tabular-nums">{item.count}</span>
-                </button>
-              )
-            })}
-          </div>
+          <SegmentedControl<'all' | 'media' | 'system'>
+            fullWidth
+            size="sm"
+            ariaLabel="通知分类切换"
+            value={tab}
+            onValueChange={setTab}
+            options={[
+              { value: 'all', label: '全部', badge: notifications.length },
+              { value: 'media', label: '媒体消息', badge: mediaList.length },
+              { value: 'system', label: '系统消息', badge: systemList.length },
+            ]}
+          />
         </div>
 
-        {/* 列表正文 */}
-        <div className="max-h-[min(460px,56vh)] overflow-y-auto divide-y divide-[var(--mp-hairline)]">
+        {/* 通知列表正文 */}
+        <div key={`notify-tab-${tab}`} className="max-h-[min(480px,60vh)] overflow-y-auto divide-y divide-[var(--mp-hairline)] mp-anim-tab-in">
           {filtered.length === 0 ? (
             <div className="py-10 text-center text-xs text-[var(--fg-muted)]">暂无通知消息</div>
           ) : (
             <>
               {filtered.map((msg, idx) => {
                 const key = String(msg.id ?? idx)
-                const isSys = isSystemNotification(msg)
                 const expanded = expandedId === key
+                const unread = isNotificationUnread(msg, readAt)
+                const cat = getNotificationCategoryMeta(msg)
+                const summaryText = formatNotificationSummary(msg.text)
+                const fullText = formatNotificationExpandedText(msg.text)
+                const showPoster = Boolean(msg.image && !brokenImages[key])
+                const canExpand = Boolean(fullText && (fullText.includes('\n') || fullText.length > 48))
+
                 return (
                   <button
                     key={key}
                     type="button"
+                    aria-expanded={expanded}
                     onClick={() => setExpandedId(expanded ? null : key)}
-                    className="w-full text-left px-3.5 py-3 flex items-start gap-3 hover:bg-[var(--tile-bg)] transition-colors cursor-pointer"
-                  >
-                    {!isSys && msg.image ? (
-                      <img
-                        src={msg.image}
-                        alt={msg.title || ''}
-                        loading="lazy"
-                        className="w-[56px] h-[84px] rounded-[7px] object-cover bg-[var(--bg-elevated)] shrink-0"
-                      />
-                    ) : (
-                      <span
-                        className={cn(
-                          'h-10 w-10 rounded-[9px] flex items-center justify-center shrink-0',
-                          isSys
-                            ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)]'
-                            : 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]',
-                        )}
-                      >
-                        {isSys ? <Bell className="h-4 w-4" /> : <Film className="h-4 w-4" />}
-                      </span>
+                    className={cn(
+                      'w-full text-left px-3 py-2.5 flex items-start gap-2.5 transition-colors cursor-pointer',
+                      expanded ? 'bg-[var(--tile-bg)]' : 'hover:bg-[var(--tile-bg)]',
                     )}
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-start justify-between gap-2">
-                        <span className="text-[13px] font-semibold text-[var(--fg-primary)] leading-snug line-clamp-1">
-                          {msg.title || msg.mtype || '系统通知'}
-                        </span>
-                        <span className="text-[11px] text-[var(--fg-muted)] shrink-0 tabular-nums">
-                          {formatRelativeTime(msg.date || msg.reg_time)}
-                        </span>
-                      </div>
-                      {msg.text && (
-                        <p
+                  >
+                    {/* 左侧海报 44×64 或柔和分类图标圆角块 + 未读蓝紫微点 */}
+                    <div className="relative shrink-0 mt-0.5">
+                      {showPoster ? (
+                        <img
+                          src={msg.image}
+                          alt={msg.title || ''}
+                          loading="lazy"
+                          onError={() => setBrokenImages(prev => ({ ...prev, [key]: true }))}
+                          className="w-[44px] h-[64px] rounded-[6px] object-cover bg-[var(--bg-elevated)] border border-[var(--border-hairline)]"
+                        />
+                      ) : (
+                        <span
                           className={cn(
-                            'mt-1 text-xs text-[var(--fg-secondary)] leading-5 whitespace-pre-line',
-                            !expanded && 'line-clamp-2',
+                            'w-[44px] h-[44px] rounded-[8px] flex items-center justify-center',
+                            cat.iconBgClass,
                           )}
                         >
-                          {msg.text}
+                          {cat.kind === 'download' ? (
+                            <Download className="h-4 w-4" />
+                          ) : cat.kind === 'subscribe' ? (
+                            <Sparkles className="h-4 w-4" />
+                          ) : cat.kind === 'system' ? (
+                            <Bell className="h-4 w-4" />
+                          ) : (
+                            <Film className="h-4 w-4" />
+                          )}
+                        </span>
+                      )}
+                      {unread && (
+                        <span
+                          aria-label="未读"
+                          className="absolute -top-1 -left-1 h-2 w-2 rounded-full bg-[var(--accent-primary)] ring-2 ring-[var(--bg-elevated)]"
+                        />
+                      )}
+                    </div>
+
+                    {/* 右侧紧凑三行结构 */}
+                    <div className="flex-1 min-w-0 space-y-1">
+                      {/* 第 1 行：分类语义小徽标 + 渠道 + 相对时间靠右 */}
+                      <div className="flex items-center justify-between gap-2 min-w-0">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className={cn(
+                              'inline-flex items-center h-[18px] px-1.5 rounded-[4px] text-[10.5px] font-medium leading-none shrink-0',
+                              cat.badgeClass,
+                            )}
+                          >
+                            {cat.label}
+                          </span>
+                          {msg.channel && (
+                            <span className="text-[10.5px] text-[var(--fg-muted)] truncate">{msg.channel}</span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <span className="text-[10.5px] text-[var(--fg-muted)] tabular-nums whitespace-nowrap">
+                            {formatRelativeTime(msg.date || msg.reg_time)}
+                          </span>
+                          {canExpand && (
+                            <ChevronDown
+                              className={cn(
+                                'h-3 w-3 text-[var(--fg-muted)] transition-transform duration-150',
+                                expanded && 'rotate-180 text-[var(--accent-primary)]',
+                              )}
+                            />
+                          )}
+                        </div>
+                      </div>
+
+                      {/* 第 2 行：完整可读标题（2 行截断，展开后全显） */}
+                      <div
+                        className={cn(
+                          'text-[12.5px] font-medium leading-snug text-[var(--fg-primary)] break-words',
+                          !expanded && 'line-clamp-2',
+                        )}
+                      >
+                        {msg.title || msg.mtype || '系统通知'}
+                      </div>
+
+                      {/* 第 3 行：清洗去空行浓缩摘要，点击原地平滑展开完整正文 */}
+                      {summaryText && (
+                        <p
+                          className={cn(
+                            'text-[11.5px] text-[var(--fg-secondary)] leading-relaxed break-words',
+                            expanded ? 'whitespace-pre-line pt-0.5 text-[var(--fg-primary)]/85' : 'line-clamp-2',
+                          )}
+                        >
+                          {expanded ? fullText : summaryText}
                         </p>
                       )}
-                      <div className="mt-1.5 flex items-center gap-1.5 text-[10.5px] text-[var(--fg-muted)]">
-                        {msg.mtype && <Badge tone="neutral">{msg.mtype}</Badge>}
-                        {msg.channel && <span>{msg.channel}</span>}
-                      </div>
                     </div>
                   </button>
                 )
@@ -1566,6 +1753,7 @@ export function AppShell() {
   const [aboutOpen, setAboutOpen] = useState(false)
   const [customCssOpen, setCustomCssOpen] = useState(false)
   const [siteAuthOpen, setSiteAuthOpen] = useState(false)
+  const [userMenuOpen, setUserMenuOpen] = useState(false)
   const [restartConfirmOpen, setRestartConfirmOpen] = useState(false)
   const [restartingOverlay, setRestartingOverlay] = useState(false)
   const [customCss, setCustomCss] = useState<string>(() => loadLocalCustomCss())
@@ -1680,6 +1868,27 @@ export function AppShell() {
     retry: false,
   })
 
+  // 仅在打开用户菜单时惰性查询初始化向导状态（未登录或用户菜单关闭时不额外发请求）
+  const setupWizardQuery = useQuery({
+    queryKey: ['system', 'setup-wizard', 'menu-check'],
+    queryFn: () =>
+      api.get<{
+        needs_setup?: boolean
+        completed?: boolean
+        data?: { needs_setup?: boolean; completed?: boolean }
+      }>('system/setup-wizard'),
+    enabled: isAuthenticated && userMenuOpen,
+    staleTime: 60_000,
+    retry: false,
+  })
+
+  const showSetupWizardEntry = useMemo(() => {
+    const raw = setupWizardQuery.data
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
+    const payload = raw.data && typeof raw.data === 'object' ? raw.data : raw
+    return payload.needs_setup === true || payload.completed === false
+  }, [setupWizardQuery.data])
+
   useEffect(() => {
     if (Array.isArray(notificationsQuery.data)) {
       setNotifyHasMore(notificationsQuery.data.length >= 20)
@@ -1787,6 +1996,14 @@ export function AppShell() {
     navigate('/login', { replace: true })
   }
 
+  const runShortcutTool = (tool: ShortcutTool) => {
+    if (tool.action.kind === 'modal') {
+      setActiveShortcutModal(tool.action.modal)
+    } else {
+      navigate(tool.action.to)
+    }
+  }
+
   const appearanceSummary = `${
     themePreference === 'system' ? '自动' : themePreference === 'light' ? '浅色' : '暗色'
   } · ${navLayout === 'horizontal' ? '水平' : isCollapsed ? '折叠' : '垂直'}`
@@ -1797,8 +2014,10 @@ export function AppShell() {
         <div key={group.id}>
           {group.label &&
             (collapsed ? (
-              <div className="my-2.5 flex justify-center" aria-hidden="true">
-                <span className="block h-px w-7 bg-[var(--mp-hairline)]" />
+              <div className="my-2.5 flex items-center justify-center gap-1 px-3" aria-hidden="true">
+                <span className="h-px flex-1 bg-[var(--mp-hairline)]" />
+                <span className="text-[11px] font-medium text-[var(--fg-muted)] leading-none">{group.label}</span>
+                <span className="h-px flex-1 bg-[var(--mp-hairline)]" />
               </div>
             ) : (
               <div
@@ -1814,12 +2033,12 @@ export function AppShell() {
             {group.items.map(item => {
               const Icon = item.icon
               const active = isNavItemActive(item, location.pathname)
-              return (
+              const linkNode = (
                 <Link
-                  key={item.to}
                   to={item.to}
                   onClick={onSelectItem}
                   title={collapsed ? item.label : undefined}
+                  aria-label={collapsed ? item.label : undefined}
                   className={cn(
                     'group h-[33px] mx-[10px] px-[10px] rounded-[8px] flex items-center text-[13.5px] font-medium border transition-all duration-150',
                     collapsed && 'justify-center px-0',
@@ -1838,6 +2057,11 @@ export function AppShell() {
                   {!collapsed && <span className="truncate">{item.label}</span>}
                 </Link>
               )
+              return (
+                <IconTooltip key={item.to} label={item.label} side="right" enabled={collapsed}>
+                  {linkNode}
+                </IconTooltip>
+              )
             })}
           </div>
         </div>
@@ -1846,6 +2070,7 @@ export function AppShell() {
   )
 
   return (
+    <TooltipProvider delayDuration={200}>
     <div className="min-h-screen flex bg-[var(--bg-canvas)] text-[var(--fg-primary)]">
       {/* 桌面固定左侧边栏（垂直/折叠布局，自动模式 >=1280px 展示，桌面模式常驻，移动模式隐藏） */}
       {!isHorizontalDesktop && !isForcedMobile && (
@@ -1880,15 +2105,17 @@ export function AppShell() {
               isCollapsed ? 'justify-center' : 'justify-end',
             )}
           >
-            <button
-              type="button"
-              onClick={toggleSidebar}
-              aria-label={isCollapsed ? '展开侧边栏' : '折叠侧边栏'}
-              title={isCollapsed ? '展开侧边栏' : '折叠侧边栏'}
-              className="h-[30px] w-[30px] rounded-[8px] flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
-            >
-              {isCollapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
-            </button>
+            <IconTooltip label={isCollapsed ? '展开侧边栏' : '折叠侧边栏'} side="right">
+              <button
+                type="button"
+                onClick={toggleSidebar}
+                aria-label={isCollapsed ? '展开侧边栏' : '折叠侧边栏'}
+                title={isCollapsed ? '展开侧边栏' : '折叠侧边栏'}
+                className="h-[30px] w-[30px] rounded-[8px] flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+              >
+                {isCollapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
+              </button>
+            </IconTooltip>
           </div>
         </aside>
       )}
@@ -1911,14 +2138,17 @@ export function AppShell() {
                 <NeoLogoMark className="h-[28px] w-[28px]" />
                 <span className="text-[15px] font-bold tracking-[0.08em] leading-none">NEO</span>
               </Link>
-              <button
-                type="button"
-                onClick={() => setOverlayNavOpen(false)}
-                aria-label="关闭导航"
-                className="h-8 w-8 rounded-[8px] flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
+              <IconTooltip label="关闭导航">
+                <button
+                  type="button"
+                  onClick={() => setOverlayNavOpen(false)}
+                  title="关闭导航"
+                  aria-label="关闭导航"
+                  className="h-10 w-10 rounded-[8px] flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </IconTooltip>
             </div>
             {renderSidebarNavItems(false, () => setOverlayNavOpen(false))}
           </aside>
@@ -1937,21 +2167,24 @@ export function AppShell() {
           )}
         >
           {/* 第一行：主顶栏 56px */}
-          <div className={cn(containerTrackClass, 'h-[56px] flex items-center justify-between gap-3')}>
-            <div className="flex items-center gap-2.5 min-w-0">
-              {/* 移动/平板汉堡按钮（桌面强制模式隐藏，移动强制模式常显） */}
+          <div className={cn(containerTrackClass, 'h-[56px] flex items-center justify-between gap-2 sm:gap-3')}>
+            <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
+              {/* 移动/平板汉堡按钮（桌面强制模式隐藏，移动强制模式常显，移动端 ≥40px 触摸热区） */}
               {!isForcedDesktop && (
-                <button
-                  type="button"
-                  onClick={() => setOverlayNavOpen(true)}
-                  aria-label="打开导航菜单"
-                  className={cn(
-                    'h-[34px] w-[34px] rounded-[8px] flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] shrink-0 cursor-pointer',
-                    !isForcedMobile && 'xl:hidden',
-                  )}
-                >
-                  <Menu className="h-[19px] w-[19px]" />
-                </button>
+                <IconTooltip label="打开导航菜单">
+                  <button
+                    type="button"
+                    onClick={() => setOverlayNavOpen(true)}
+                    title="打开导航菜单"
+                    aria-label="打开导航菜单"
+                    className={cn(
+                      'h-10 w-10 sm:h-[34px] sm:w-[34px] rounded-[8px] flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] shrink-0 cursor-pointer',
+                      !isForcedMobile && 'xl:hidden',
+                    )}
+                  >
+                    <Menu className="h-[19px] w-[19px]" />
+                  </button>
+                </IconTooltip>
               )}
 
               {/* 水平导航模式时在顶栏最左展示品牌标志 */}
@@ -1965,80 +2198,62 @@ export function AppShell() {
                 </Link>
               )}
 
-              {/* 原生行内凹槽搜索栏（聚焦下拉卡） */}
-              <NavbarInlineSearch />
+              {/* 原生行内凹槽搜索栏（聚焦下拉卡，含 ⌘K 直达工具） */}
+              <NavbarInlineSearch onRunTool={runShortcutTool} />
             </div>
 
-            {/* 顶栏右侧动作区：3 枚直达快捷工具 + 捷径菜单 + 通知中心 + 用户头像菜单 */}
-            <div className="flex items-center gap-1.5 shrink-0">
-              {/* 1. 名称识别 */}
-              <button
-                type="button"
-                onClick={() => setActiveShortcutModal('recognize')}
-                title="名称识别"
-                aria-label="打开名称识别"
-                className="hidden sm:inline-flex h-[34px] w-[34px] rounded-[8px] items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
-              >
-                <ScanText className="h-[18px] w-[18px]" />
-              </button>
+            {/* 顶栏右侧动作区：带文字标签「工具」下拉 + 实时日志 + 隐私模式 + 通知中心 + 用户头像菜单 */}
+            <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+              {/* 1. 「工具」下拉（收纳名称识别 / 自定义词表 / 规则测试 / 网络测试 / 缓存管理 / 定时服务 / 系统健康 / STRM） */}
+              <ShortcutToolsMenu onRunTool={runShortcutTool} className="hidden sm:inline-flex" />
 
-              {/* 2. 自定义词表 */}
-              <button
-                type="button"
-                onClick={() => setActiveShortcutModal('words')}
-                title="自定义词表"
-                aria-label="打开自定义词表"
-                className="hidden sm:inline-flex h-[34px] w-[34px] rounded-[8px] items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
-              >
-                <BookText className="h-[18px] w-[18px]" />
-              </button>
+              {/* 2. 实时日志弹窗 */}
+              <IconTooltip label="实时日志">
+                <button
+                  type="button"
+                  onClick={() => openLogModal({ scope: 'all' })}
+                  title="实时日志"
+                  aria-label="打开实时日志弹窗"
+                  className="relative h-10 w-10 sm:h-[34px] sm:w-[34px] rounded-[8px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+                >
+                  <ScrollText className="h-[18px] w-[18px]" />
+                  {errorCount1h > 0 && (
+                    <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-[var(--status-err-solid)] text-white text-[11px] leading-none font-semibold tabular-nums flex items-center justify-center">
+                      {errorCount1h > 99 ? '99+' : errorCount1h}
+                    </span>
+                  )}
+                </button>
+              </IconTooltip>
 
-              {/* 3. 实时日志弹窗 */}
-              <button
-                type="button"
-                onClick={() => openLogModal({ scope: 'all' })}
-                title="实时日志"
-                aria-label="打开实时日志弹窗"
-                className="relative h-[34px] w-[34px] rounded-[8px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
-              >
-                <ScrollText className="h-[18px] w-[18px]" />
-                {errorCount1h > 0 && (
-                  <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-[var(--status-err)] text-white text-[10px] font-semibold tabular-nums flex items-center justify-center">
-                    {errorCount1h > 99 ? '99+' : errorCount1h}
-                  </span>
-                )}
-              </button>
-
-              {/* 3.2 全局 115 上传与秒传进度胶囊（仅已认证且活跃时显现） */}
+              {/* 2.2 全局 115 上传与秒传进度胶囊（仅已认证且活跃时显现） */}
               {isAuthenticated && <TransferQueueNavbarIndicator />}
 
-              {/* 3.5 全局隐私高斯模糊开关 */}
-              <button
-                type="button"
-                onClick={togglePrivacyMode}
-                aria-pressed={privacyMode}
-                title={privacyMode ? '隐私模式已开启（点击恢复清晰，悬停单条可临时查看）' : '开启隐私模式（高斯模糊敏感信息）'}
-                aria-label={privacyMode ? '关闭隐私模式' : '开启隐私模式'}
-                className={cn(
-                  'relative h-[34px] w-[34px] rounded-[8px] inline-flex items-center justify-center transition-colors cursor-pointer',
-                  privacyMode
-                    ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] ring-1 ring-[color-mix(in_srgb,var(--accent-primary)_35%,transparent)]'
-                    : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
-                )}
-              >
-                {privacyMode ? <EyeOff className="h-[18px] w-[18px]" /> : <Eye className="h-[18px] w-[18px]" />}
-                {privacyMode && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute right-[6px] top-[6px] h-[6px] w-[6px] rounded-full bg-[var(--accent-primary)] mp-dot-pulse"
-                  />
-                )}
-              </button>
+              {/* 3. 全局隐私高斯模糊开关 */}
+              <IconTooltip label={privacyMode ? '关闭隐私模式' : '开启隐私模式'}>
+                <button
+                  type="button"
+                  onClick={togglePrivacyMode}
+                  aria-pressed={privacyMode}
+                  title={privacyMode ? '隐私模式已开启（点击恢复清晰，悬停单条可临时查看）' : '开启隐私模式（高斯模糊敏感信息）'}
+                  aria-label={privacyMode ? '关闭隐私模式' : '开启隐私模式'}
+                  className={cn(
+                    'relative h-10 w-10 sm:h-[34px] sm:w-[34px] rounded-[8px] inline-flex items-center justify-center transition-colors cursor-pointer',
+                    privacyMode
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] ring-1 ring-[color-mix(in_srgb,var(--accent-primary)_35%,transparent)]'
+                      : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
+                  )}
+                >
+                  {privacyMode ? <EyeOff className="h-[18px] w-[18px]" /> : <Eye className="h-[18px] w-[18px]" />}
+                  {privacyMode && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute right-[8px] top-[8px] sm:right-[6px] sm:top-[6px] h-[6px] w-[6px] rounded-full bg-[var(--accent-primary)] mp-dot-pulse"
+                    />
+                  )}
+                </button>
+              </IconTooltip>
 
-              {/* 4. 捷径网格菜单 */}
-              <ShortcutMenuPopover onOpenModal={setActiveShortcutModal} />
-
-              {/* 5. 通知中心 */}
+              {/* 4. 通知中心 */}
               <NotificationPopover
                 notifications={notifications}
                 hasMore={notifyHasMore}
@@ -2050,30 +2265,33 @@ export function AppShell() {
                 }}
               />
 
-              {/* 6. 用户头像菜单 */}
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <button
-                    type="button"
-                    aria-label="用户菜单"
-                    className="ml-0.5 h-[34px] w-[34px] rounded-full flex items-center justify-center hover:ring-2 hover:ring-[var(--border-strong)] transition-all cursor-pointer"
-                  >
-                    {user?.avatar && !avatarFailed ? (
-                      <img
-                        src={user.avatar}
-                        alt={user.nickname || user.name || 'admin'}
-                        onError={() => setAvatarFailed(true)}
-                        className="h-[32px] w-[32px] rounded-full object-cover border border-[var(--mp-hairline)] mp-privacy-media"
-                      />
-                    ) : (
-                      <span className="h-[32px] w-[32px] rounded-full bg-[var(--accent-soft)] text-[var(--accent-primary)] border border-[var(--mp-hairline)] text-xs font-semibold flex items-center justify-center mp-privacy">
-                        {(user?.nickname || user?.name || 'A').slice(0, 1).toUpperCase()}
-                      </span>
-                    )}
-                  </button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="w-[240px] p-1.5">
-                  {/* 顶部 42px 头像与角色 */}
+              {/* 5. 用户头像菜单（三组分隔：账号 / 界面外观 / 系统维护） */}
+              <DropdownMenu open={userMenuOpen} onOpenChange={setUserMenuOpen}>
+                <IconTooltip label="用户菜单">
+                  <DropdownMenuTrigger asChild>
+                    <button
+                      type="button"
+                      title="用户菜单"
+                      aria-label="用户菜单"
+                      className="ml-0.5 h-10 w-10 sm:h-[34px] sm:w-[34px] rounded-full flex items-center justify-center hover:ring-2 hover:ring-[var(--border-strong)] transition-all cursor-pointer"
+                    >
+                      {user?.avatar && !avatarFailed ? (
+                        <img
+                          src={user.avatar}
+                          alt={user.nickname || user.name || 'admin'}
+                          onError={() => setAvatarFailed(true)}
+                          className="h-[32px] w-[32px] rounded-full object-cover border border-[var(--mp-hairline)] mp-privacy-media"
+                        />
+                      ) : (
+                        <span className="h-[32px] w-[32px] rounded-full bg-[var(--accent-soft)] text-[var(--accent-primary)] border border-[var(--mp-hairline)] text-xs font-semibold flex items-center justify-center mp-privacy">
+                          {(user?.nickname || user?.name || 'A').slice(0, 1).toUpperCase()}
+                        </span>
+                      )}
+                    </button>
+                  </DropdownMenuTrigger>
+                </IconTooltip>
+                <DropdownMenuContent align="end" className="w-[244px] p-1.5">
+                  {/* 顶部 40px 头像与角色 */}
                   <div className="px-2 py-2 flex items-center gap-2.5">
                     {user?.avatar && !avatarFailed ? (
                       <img
@@ -2098,17 +2316,11 @@ export function AppShell() {
                   </div>
                   <DropdownMenuSeparator />
 
+                  {/* 分组 1：账号 */}
+                  <div className="px-2 pt-1 pb-0.5 text-[11px] font-medium text-[var(--fg-muted)]">账号</div>
                   <DropdownMenuItem onSelect={() => navigate('/profile')}>
                     <User className="h-4 w-4 text-[var(--fg-muted)]" />
                     个人资料
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => navigate('/settings')}>
-                    <Settings className="h-4 w-4 text-[var(--fg-muted)]" />
-                    系统设定
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => navigate('/setup')}>
-                    <Sparkles className="h-4 w-4 text-[var(--fg-muted)]" />
-                    装机向导
                   </DropdownMenuItem>
                   <DropdownMenuItem onSelect={() => setSiteAuthOpen(true)}>
                     <KeyRound className="h-4 w-4 text-[var(--fg-muted)]" />
@@ -2117,7 +2329,8 @@ export function AppShell() {
 
                   <DropdownMenuSeparator />
 
-                  {/* UI 模式内联凹槽 3 选胶囊 */}
+                  {/* 分组 2：界面外观 */}
+                  <div className="px-2 pt-1 pb-0.5 text-[11px] font-medium text-[var(--fg-muted)]">界面外观</div>
                   <div className="px-2 py-1.5 space-y-1.5" onClick={e => e.stopPropagation()}>
                     <div className="text-[11px] font-medium text-[var(--fg-muted)]">UI 模式</div>
                     <div className="mp-tab-groove grid grid-cols-3 gap-0.5">
@@ -2147,38 +2360,32 @@ export function AppShell() {
                       })}
                     </div>
                   </div>
-
-                  {/* 隐私模式快速开关 */}
-                  <DropdownMenuItem onSelect={togglePrivacyMode} className="justify-between">
-                    <span className="inline-flex items-center gap-2">
-                      {privacyMode ? (
-                        <EyeOff className="h-4 w-4 text-[var(--accent-primary)]" />
-                      ) : (
-                        <Eye className="h-4 w-4 text-[var(--fg-muted)]" />
-                      )}
-                      <span>隐私保护模式</span>
-                    </span>
-                    <span className={cn('text-[11px]', privacyMode ? 'text-[var(--accent-primary)] font-medium' : 'text-[var(--fg-muted)]')}>
-                      {privacyMode ? '已开启' : '关闭'}
-                    </span>
-                  </DropdownMenuItem>
-
-                  {/* 主题外观入口：唤起右侧 ThemeCustomizer 抽屉 */}
-                  <DropdownMenuItem
-                    onSelect={() => setCustomizerOpen(true)}
-                    className="justify-between mt-0.5"
-                  >
+                  <DropdownMenuItem onSelect={() => setCustomizerOpen(true)} className="justify-between mt-0.5">
                     <span className="inline-flex items-center gap-2">
                       <Palette className="h-4 w-4 text-[var(--accent-primary)]" />
                       <span>主题外观</span>
                     </span>
                     <span className="text-[11px] text-[var(--fg-muted)]">{appearanceSummary}</span>
                   </DropdownMenuItem>
-
                   <DropdownMenuItem onSelect={() => setCustomCssOpen(true)}>
                     <Code2 className="h-4 w-4 text-[var(--fg-muted)]" />
                     自定义 CSS
                   </DropdownMenuItem>
+
+                  <DropdownMenuSeparator />
+
+                  {/* 分组 3：系统维护（重启与退出同归最后一组） */}
+                  <div className="px-2 pt-1 pb-0.5 text-[11px] font-medium text-[var(--fg-muted)]">系统维护</div>
+                  <DropdownMenuItem onSelect={() => navigate('/settings')}>
+                    <Settings className="h-4 w-4 text-[var(--fg-muted)]" />
+                    系统设定
+                  </DropdownMenuItem>
+                  {showSetupWizardEntry && (
+                    <DropdownMenuItem onSelect={() => navigate('/setup')}>
+                      <Wand2 className="h-4 w-4 text-[var(--accent-primary)]" />
+                      初始化向导
+                    </DropdownMenuItem>
+                  )}
                   <DropdownMenuItem onSelect={() => setAboutOpen(true)}>
                     <Info className="h-4 w-4 text-[var(--fg-muted)]" />
                     关于
@@ -2187,20 +2394,10 @@ export function AppShell() {
                     <Power className="h-4 w-4" />
                     重启系统
                   </DropdownMenuItem>
-
-                  <DropdownMenuSeparator />
-
-                  {/* 底部全宽 error tonal 退出按钮 */}
-                  <div className="p-1">
-                    <button
-                      type="button"
-                      onClick={handleLogout}
-                      className="w-full h-[34px] rounded-[8px] bg-[var(--status-err-soft)] text-[var(--status-err)] hover:bg-[var(--status-err)] hover:text-white text-[13px] font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                    >
-                      <LogOut className="h-3.5 w-3.5" />
-                      <span>退出登录</span>
-                    </button>
-                  </div>
+                  <DropdownMenuItem danger onSelect={handleLogout}>
+                    <LogOut className="h-4 w-4" />
+                    退出登录
+                  </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>
@@ -2228,7 +2425,9 @@ export function AppShell() {
           )}
         >
           <AppErrorBoundary resetKey={`${location.pathname}${location.search}`}>
-            <Outlet />
+            <div key={location.pathname} className="mp-anim-page-in">
+              <Outlet />
+            </div>
           </AppErrorBoundary>
         </main>
       </div>
@@ -2274,7 +2473,7 @@ export function AppShell() {
       </nav>
       )}
 
-      {/* 移动端「更多」全量功能抽屉 */}
+      {/* 移动端「更多」全量功能与快捷工具抽屉 */}
       <Drawer
         open={mobileMoreOpen}
         onOpenChange={setMobileMoreOpen}
@@ -2296,7 +2495,7 @@ export function AppShell() {
                       to={item.to}
                       onClick={() => setMobileMoreOpen(false)}
                       className={cn(
-                        'mp-tile flex flex-col items-center justify-center gap-1.5 py-3 px-2 text-xs text-[var(--fg-primary)]',
+                        'mp-tile min-h-[56px] flex flex-col items-center justify-center gap-1.5 py-3 px-2 text-xs text-[var(--fg-primary)]',
                         active && 'is-selected text-[var(--accent-primary)] font-medium',
                       )}
                     >
@@ -2308,6 +2507,28 @@ export function AppShell() {
               </div>
             </div>
           ))}
+          <div>
+            <div className="text-[11.5px] font-medium text-[var(--fg-muted)] mb-2">快捷工具</div>
+            <div className="grid grid-cols-3 gap-2">
+              {SHORTCUT_TOOLS.filter(t => t.id !== 'cloud').map(tool => {
+                const Icon = tool.icon
+                return (
+                  <button
+                    key={tool.id}
+                    type="button"
+                    onClick={() => {
+                      setMobileMoreOpen(false)
+                      runShortcutTool(tool)
+                    }}
+                    className="mp-tile min-h-[56px] flex flex-col items-center justify-center gap-1.5 py-3 px-2 text-xs text-[var(--fg-primary)] cursor-pointer"
+                  >
+                    <Icon className="h-[18px] w-[18px] text-[var(--accent-primary)]" />
+                    <span className="truncate max-w-full">{tool.label}</span>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
         </div>
       </Drawer>
 
@@ -2332,25 +2553,16 @@ export function AppShell() {
       />
       <SiteAuthQuickModal open={siteAuthOpen} onOpenChange={setSiteAuthOpen} />
 
-      <Dialog open={restartConfirmOpen} onOpenChange={setRestartConfirmOpen}>
-        <DialogContent size="sm">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-[var(--status-err)]">
-              <Power className="h-4 w-4" />
-              确认重启系统
-            </DialogTitle>
-            <DialogDescription>重启期间服务将短暂中断，完成后页面会自动探测恢复并刷新。</DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="ghost" size="sm" disabled={restartMut.isPending} onClick={() => setRestartConfirmOpen(false)}>
-              取消
-            </Button>
-            <Button variant="danger" size="sm" loading={restartMut.isPending} onClick={() => restartMut.mutate()}>
-              确认重启
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <DangerConfirmDialog
+        open={restartConfirmOpen}
+        onOpenChange={setRestartConfirmOpen}
+        title="确认重启系统？"
+        description="将向服务进程发送重启指令。"
+        impacts={['正在执行的下载查询、整理与媒体刷新会短暂中断', '重启完成前 Web 控制台暂不可操作']}
+        confirmText="确认重启"
+        loading={restartMut.isPending}
+        onConfirm={() => restartMut.mutate()}
+      />
 
       {/* 服务重启等待恢复全屏遮罩 */}
       {restartingOverlay && (
@@ -2374,5 +2586,6 @@ export function AppShell() {
       {/* 全局 13 域结构化日志弹窗 */}
       <LogModal />
     </div>
+    </TooltipProvider>
   )
 }

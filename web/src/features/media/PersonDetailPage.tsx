@@ -309,7 +309,7 @@ export default function PersonDetailPage() {
             <button
               type="button"
               onClick={() => setBioExpanded(v => !v)}
-              className="mt-2 text-xs font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
+              className="mt-2 text-xs font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
             >
               {bioExpanded ? '收起简介' : '展开全部'}
             </button>

@@ -1,0 +1,183 @@
+import React from 'react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+vi.hoisted(() => {
+  if (typeof globalThis.localStorage?.setItem !== 'function') {
+    const memoryStorage = new Map<string, string>()
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => memoryStorage.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          memoryStorage.set(k, String(v))
+        },
+        removeItem: (k: string) => {
+          memoryStorage.delete(k)
+        },
+        clear: () => memoryStorage.clear(),
+      },
+    })
+  }
+})
+
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
+import { api } from '@/lib/api/client'
+import { useUIStore } from '@/stores/uiStore'
+import DashboardPage from './DashboardPage'
+import {
+  MediaRecommendHeroWidget,
+  MediaStatisticWidget,
+  OpsStatusStrip,
+  RecentImportsWidget,
+} from './DashboardWidgets'
+
+function wrapQuery(ui: React.ReactNode) {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  return (
+    <QueryClientProvider client={qc}>
+      <MemoryRouter>{ui}</MemoryRouter>
+    </QueryClientProvider>
+  )
+}
+
+describe('Dashboard 仪表板首屏与数据一致性', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    useUIStore.getState().resetBentoWidgets()
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+  })
+
+  it('MediaStatisticWidget 在集数无数据时整体显示一致空态，不一边破折号一边显示本月增量', () => {
+    render(
+      wrapQuery(
+        <MediaStatisticWidget
+          loading={false}
+          stat={{
+            movie_count: 874,
+            tv_count: 1046,
+            episode_count: null,
+            user_count: 6,
+            movie_count_month: 2,
+            tv_count_month: 39,
+            episode_count_month: 498,
+          }}
+        />,
+      ),
+    )
+
+    expect(screen.getByText('+2 本月')).toBeInTheDocument()
+    expect(screen.getByText('+39 本月')).toBeInTheDocument()
+    expect(screen.queryByText('+498 本月')).toBeNull()
+    expect(screen.getByText('暂未统计')).toBeInTheDocument()
+  })
+
+  it('RecentImportsWidget 渲染 2:3 懒加载海报缩略图、失败占位以及清晰度/HDR 徽标', () => {
+    render(
+      wrapQuery(
+        <RecentImportsWidget
+          loading={false}
+          items={[
+            {
+              id: 1,
+              title: '灵境行者',
+              year: '2026',
+              type: '电视剧',
+              seasons: 'S01',
+              episodes: 'E05',
+              dest: '/media/Anime/灵境行者 - S01E05 - 2160p DV.mkv',
+              image: 'https://image.tmdb.org/t/p/w500/poster.jpg',
+              status: true,
+            },
+            {
+              id: 2,
+              title: '无图影片',
+              year: '2025',
+              type: '电影',
+              dest: '/media/Movies/NoPoster.1080p.HDR.mkv',
+              status: true,
+            },
+          ]}
+        />,
+      ),
+    )
+
+    const img = screen.getByAltText('灵境行者') as HTMLImageElement
+    expect(img.getAttribute('loading')).toBe('lazy')
+    expect(screen.getByText('2160p')).toBeInTheDocument()
+    expect(screen.getByText('DV')).toBeInTheDocument()
+    expect(screen.getByText('1080p')).toBeInTheDocument()
+    expect(screen.getByText('HDR')).toBeInTheDocument()
+
+    // 图片加载失败时切到占位图（img 移除，无裂图）
+    fireEvent.error(img)
+    expect(screen.queryByAltText('灵境行者')).toBeNull()
+  })
+
+  it('MediaRecommendHeroWidget 默认紧凑高度且 OpsStatusStrip 展示运行态势带', () => {
+    const { container } = render(
+      wrapQuery(
+        <>
+          <OpsStatusStrip
+            dl={{ download_speed: 2048, upload_speed: 1024, download_size: 0, upload_size: 0, free_space: 0 }}
+            activeSubCount={12}
+            totalSubCount={15}
+            activeDownloadCount={3}
+            failedSiteCount={2}
+            cloud115IssueLabel="115 冷却中"
+            storage={{ total_storage: 1000, used_storage: 500, cloud115_total: 2000, cloud115_used: 500 }}
+          />
+          <MediaRecommendHeroWidget
+            items={[{ title: '测试电影', year: '2026', type: '电影', tmdb_id: 123, backdrop_path: '/bg.jpg' }]}
+            loading={false}
+            hasCustomHeight={false}
+            sourcePath="recommend/tmdb_trending"
+            onChangeSource={() => undefined}
+          />
+        </>,
+      ),
+    )
+
+    expect(screen.getByLabelText('运行态势')).toBeInTheDocument()
+    expect(screen.getByText('12 活跃订阅')).toBeInTheDocument()
+    expect(screen.getByText('3 在途下载')).toBeInTheDocument()
+    expect(screen.getByText('3 项')).toBeInTheDocument()
+    expect(screen.getByText('2 站点异常 · 115 冷却中')).toBeInTheDocument()
+    expect(screen.getByText('本地 50.0%')).toBeInTheDocument()
+    expect(screen.getByText('115 25.0%')).toBeInTheDocument()
+
+    const hero = container.querySelector('section.group\\/hero')
+    expect(hero?.className).toContain('lg:h-[218px]')
+  })
+
+  it('DashboardPage 未自定义时显示态势带与推荐置顶，且绝不覆盖用户已保存布局', async () => {
+    // 1. 预设用户已保存的自定义顺序（storage 排第一）
+    localStorage.setItem(
+      'mp-neo-dashboard-grid-layout',
+      JSON.stringify({
+        order: ['storage', 'mediaRecommend'],
+        spans: { storage: 6, mediaRecommend: 6 },
+      }),
+    )
+
+    vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+      if (url === 'dashboard/downloader') return { download_speed: 1024, upload_speed: 512, download_size: 0, upload_size: 0, free_space: 0 }
+      if (url === 'dashboard/storage') return { total_storage: 1000, used_storage: 400 }
+      if (url === 'cloud/guard') return { state: 'healthy' }
+      return []
+    }) as any)
+
+    const { container } = render(wrapQuery(<DashboardPage />))
+    expect(await screen.findByLabelText('运行态势')).toBeInTheDocument()
+
+    await waitFor(() => {
+      const headings = Array.from(container.querySelectorAll('h2')).map(el => el.textContent)
+      expect(headings[0]).toBe('存储空间')
+    })
+  })
+})

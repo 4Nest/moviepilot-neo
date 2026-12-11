@@ -12,12 +12,66 @@ export function formatMediaTypeLabel(raw?: string | null): string {
   return raw!.trim()
 }
 
+const GENRE_ZH_MAP: Record<string, string> = {
+  action: '动作',
+  adventure: '冒险',
+  animation: '动画',
+  anime: '动画',
+  comedy: '喜剧',
+  crime: '犯罪',
+  documentary: '纪录片',
+  drama: '剧情',
+  family: '家庭',
+  fantasy: '奇幻',
+  history: '历史',
+  horror: '恐怖',
+  music: '音乐',
+  mystery: '悬疑',
+  romance: '爱情',
+  'science fiction': '科幻',
+  'sci-fi': '科幻',
+  'sci-fi & fantasy': '科幻奇幻',
+  'action & adventure': '动作冒险',
+  'war & politics': '战争政治',
+  'tv movie': '电视电影',
+  thriller: '惊悚',
+  war: '战争',
+  western: '西部',
+  kids: '儿童',
+  news: '新闻',
+  reality: '真人秀',
+  soap: '肥皂剧',
+  talk: '脱口秀',
+  musical: '歌舞',
+  biography: '传记',
+  sport: '运动',
+  sports: '运动',
+  supernatural: '超自然',
+  psychological: '心理',
+  'slice of life': '日常',
+  mecha: '机战',
+  'mahou shoujo': '魔法少女',
+}
+
+function mapGenreText(name: string): string {
+  const clean = name.trim()
+  if (!clean) return ''
+  const direct = GENRE_ZH_MAP[clean.toLowerCase()]
+  if (direct) return direct
+  if (clean.includes('&') || clean.includes('/')) {
+    const parts = clean.split(/[&/]/).map(s => s.trim()).filter(Boolean)
+    const mapped = parts.map(p => GENRE_ZH_MAP[p.toLowerCase()] || p)
+    if (mapped.some((m, i) => m !== parts[i])) return mapped.join(' · ')
+  }
+  return clean
+}
+
 export function formatGenreName(raw: unknown): string {
   if (!raw) return ''
-  if (typeof raw === 'string') return raw.trim()
+  if (typeof raw === 'string') return mapGenreText(raw)
   if (typeof raw === 'object' && 'name' in raw) {
     const n = (raw as { name?: unknown }).name
-    return typeof n === 'string' ? n.trim() : ''
+    return typeof n === 'string' ? mapGenreText(n) : ''
   }
   return ''
 }

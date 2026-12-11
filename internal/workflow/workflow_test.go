@@ -813,3 +813,233 @@ type rssFuncGateway func(context.Context, RSSRequest) ([]RSSItem, error)
 func (f rssFuncGateway) FetchRSS(ctx context.Context, req RSSRequest) ([]RSSItem, error) {
 	return f(ctx, req)
 }
+
+// ==================== 7. 存量 Python 迁移工作流异形 JSON 兼容反序列化 ====================
+
+func TestLegacyPythonWorkflowCompatUnmarshal(t *testing.T) {
+	// 场景 1：真实 Python MoviePilot 存量 workflow（含 MediaInfo.genres 为对象数组、tvdb_id 数字、TorrentInfo.size 浮点、
+	// execution_state.outputs/errors/action_cache/incremental.seen_at 异形字段、event_conditions 为 []、retry 为数字）
+	legacyPayload := `{
+		"id": 99,
+		"name": "2026年04月新番",
+		"trigger_type": "timer",
+		"timer": "0 */4 * * *",
+		"event_conditions": [],
+		"state": "S",
+		"actions": [
+			{
+				"id": "n1",
+				"type": "NoteAction",
+				"name": "备注步骤",
+				"retry": 3,
+				"timeout": "30",
+				"loop": 0,
+				"loop_interval": 15.0,
+				"data": []
+			},
+			{
+				"id": "n2",
+				"type": "FilterMediasAction",
+				"name": "过滤新番",
+				"data": {"vote": 7.5}
+			}
+		],
+		"flows": [
+			{
+				"id": "e1",
+				"source": "n1",
+				"target": "n2",
+				"sourceHandle": "output",
+				"targetHandle": "input",
+				"animated": 1,
+				"data": []
+			}
+		],
+		"context": {
+			"content": {"legacy_note": "ok"},
+			"progress": 100.0,
+			"medias": [
+				{
+					"source": "themoviedb",
+					"type": "电视剧",
+					"title": "葬送的芙莉莲",
+					"year": 2026,
+					"tmdb_id": 209867,
+					"tvdb_id": 424536,
+					"douban_id": 35927475,
+					"vote_average": 8.9,
+					"genres": [{"id": 16, "name": "动画"}, {"id": 10759, "name": "动作冒险"}],
+					"origin_country": ["JP"],
+					"seasons": {"1": [1, 2, {"episode_number": 3}]}
+				}
+			],
+			"torrents": [
+				{
+					"meta_info": {"title": "Frieren", "year": 2026, "episode_list": [1.0, "2"]},
+					"media_info": {
+						"title": "葬送的芙莉莲",
+						"tvdb_id": 424536,
+						"genres": [{"id": 16, "name": "动画"}]
+					},
+					"torrent_info": {
+						"site": 12.0,
+						"title": "[ANi] Frieren - 01 [1080P]",
+						"size": 1073741824.0,
+						"labels": "中字,1080p",
+						"site_proxy": 1
+					}
+				}
+			],
+			"node_outputs": {
+				"n1": ["raw-list-output"],
+				"n2": {"count": 1}
+			},
+			"execute_history": [
+				{"action": "过滤新番", "result": null, "message": {"detail": "ok"}}
+			]
+		},
+		"execution_config": [],
+		"execution_state": {
+			"version": 1.0,
+			"nodes": {
+				"n1": {"state": "success", "attempt": 1.0, "message": {"ok": true}}
+			},
+			"outputs": {
+				"n1": ["array-output"],
+				"n2": {"kept": 1}
+			},
+			"errors": {
+				"n0": {"code": 500, "msg": "legacy-err"}
+			},
+			"incremental": {
+				"rss1": {
+					"scope_signature": "abcdef1234567890",
+					"baseline_time": "2026-04-01 00:00:00",
+					"seen": ["fp1", 12345],
+					"seen_at": {"fp1": 1775000000.75}
+				}
+			},
+			"action_cache": {
+				"a1": ["k1", 42, {"id": "k3"}],
+				"a2": "single-key"
+			}
+		}
+	}`
+
+	var wf Workflow
+	if err := json.Unmarshal([]byte(legacyPayload), &wf); err != nil {
+		t.Fatalf("存量 Python 迁移工作流反序列化应成功，实际失败: %v", err)
+	}
+	if len(wf.Actions) != 2 || wf.Actions[0].Retry == nil || wf.Actions[0].Retry.MaxAttempts != 3 || wf.Actions[0].Timeout != 30 {
+		t.Fatalf("Action 兼容解析异常: %+v", wf.Actions)
+	}
+	if len(wf.Flows) != 1 || wf.Flows[0].Animated == nil || !*wf.Flows[0].Animated {
+		t.Fatalf("ActionFlow 兼容解析异常: %+v", wf.Flows)
+	}
+	if wf.Context == nil || len(wf.Context.Medias) != 1 {
+		t.Fatalf("Context.Medias 兼容解析异常: %+v", wf.Context)
+	}
+	m := wf.Context.Medias[0]
+	if m.TVDBID != "424536" || m.Year != "2026" || len(m.Genres) != 2 || m.Genres[0] != "动画" || len(m.Seasons[1]) != 3 {
+		t.Fatalf("MediaInfo 异形字段归一异常: %+v", m)
+	}
+	if len(wf.Context.Torrents) != 1 || wf.Context.Torrents[0].TorrentInfo == nil || wf.Context.Torrents[0].TorrentInfo.Size != 1073741824 {
+		t.Fatalf("TorrentContext 兼容解析异常: %+v", wf.Context.Torrents)
+	}
+	if wf.ExecutionState == nil || wf.ExecutionState.Incremental["rss1"] == nil || wf.ExecutionState.Incremental["rss1"].SeenAt["fp1"] != 1775000000 {
+		t.Fatalf("ExecutionState.Incremental 浮点时间戳兼容异常: %+v", wf.ExecutionState)
+	}
+	if len(wf.ExecutionState.ActionCache["a1"]) != 3 || len(wf.ExecutionState.ActionCache["a2"]) != 1 {
+		t.Fatalf("ExecutionState.ActionCache 兼容异常: %+v", wf.ExecutionState.ActionCache)
+	}
+
+	// 验证解码后的工作流可直接执行成功
+	res := ExecuteWorkflow(context.Background(), &wf, ExecuteOptions{FromBegin: true})
+	if !res.Success {
+		t.Fatalf("解码后的存量工作流执行应成功，实际失败: %+v", res)
+	}
+
+	// 场景 2：actions / flows 为 JSON object 字典形态（以 ID 为 key）
+	objectShapePayload := `{
+		"id": 100,
+		"name": "对象形态动作流",
+		"actions": {
+			"act_a": {"type": "NoteAction", "name": "步骤A"},
+			"act_b": {"type": "NoteAction", "name": "步骤B"}
+		},
+		"flows": {
+			"flow_1": {"source": "act_a", "target": "act_b"}
+		},
+		"context": [],
+		"execution_state": []
+	}`
+	var wfObj Workflow
+	if err := json.Unmarshal([]byte(objectShapePayload), &wfObj); err != nil {
+		t.Fatalf("actions/flows 为对象形态时反序列化应成功，实际失败: %v", err)
+	}
+	if len(wfObj.Actions) != 2 || wfObj.Actions[0].ID != "act_a" || wfObj.Actions[1].ID != "act_b" {
+		t.Fatalf("对象形态 actions 转换异常: %+v", wfObj.Actions)
+	}
+	if len(wfObj.Flows) != 1 || wfObj.Flows[0].ID != "flow_1" || wfObj.Flows[0].Source != "act_a" {
+		t.Fatalf("对象形态 flows 转换异常: %+v", wfObj.Flows)
+	}
+	if NormalizeFailPolicy("abort") != "stop" || NormalizeFailPolicy("") != "stop" || NormalizeFailPolicy("continue") != "continue" {
+		t.Fatalf("NormalizeFailPolicy 未正确归一化 abort -> stop")
+	}
+}
+
+type stubSearchGateway struct {
+	titleCalls int
+	mediaCalls int
+	items      []TorrentContext
+}
+
+func (s *stubSearchGateway) SearchByTitle(_ context.Context, _ string, _ []int64) ([]TorrentContext, error) {
+	s.titleCalls++
+	return s.items, nil
+}
+
+func (s *stubSearchGateway) SearchByMedia(_ context.Context, _ domain.MediaInfo, _ []int64) ([]TorrentContext, error) {
+	s.mediaCalls++
+	return s.items, nil
+}
+
+func TestFetchTorrentsActionWithSearchGateway(t *testing.T) {
+	reg := NewRegistry()
+	wf := &Workflow{
+		ID:   501,
+		Name: "动漫压制",
+		Actions: []Action{
+			{
+				ID:         "search1",
+				Type:       "FetchTorrentsAction",
+				Name:       "搜索站点资源",
+				FailPolicy: "abort",
+				Data: map[string]any{
+					"search_type": "keyword",
+					"name":        "芙莉莲",
+					"year":        "2026",
+					"sites":       []int64{1, 2},
+				},
+			},
+		},
+	}
+
+	// 未装配 SearchGateway 时返回明确错误（且 abort 失败策略归一化为 stop，不再误报无效失败策略）
+	resMissing := ExecuteWorkflow(context.Background(), wf, ExecuteOptions{Registry: reg, Deps: &ActionDeps{}, FromBegin: true})
+	if resMissing.Success || !strings.Contains(resMissing.ErrMsg, "站源搜索服务未装配") || strings.Contains(resMissing.ErrMsg, "无效失败策略") {
+		t.Fatalf("未装配 SearchGateway 时错误信息异常: %+v", resMissing)
+	}
+
+	// 装配 SearchGateway 后可正常执行并按年份筛选命中结果
+	gw := &stubSearchGateway{
+		items: []TorrentContext{
+			{MetaInfo: &domain.ParsedMedia{Title: "Frieren", Year: "2026"}, TorrentInfo: &domain.TorrentInfo{SiteID: 1, Title: "Frieren 2026 1080p"}},
+			{MetaInfo: &domain.ParsedMedia{Title: "Old", Year: "2020"}, TorrentInfo: &domain.TorrentInfo{SiteID: 1, Title: "Old 2020 1080p"}},
+		},
+	}
+	resOK := ExecuteWorkflow(context.Background(), wf, ExecuteOptions{Registry: reg, Deps: &ActionDeps{Search: gw}, FromBegin: true})
+	if !resOK.Success || gw.titleCalls != 1 || len(resOK.Context.Torrents) != 1 || resOK.Context.Torrents[0].TorrentInfo.Title != "Frieren 2026 1080p" {
+		t.Fatalf("装配 SearchGateway 后搜索结果异常: ok=%v calls=%d torrents=%+v", resOK.Success, gw.titleCalls, resOK.Context.Torrents)
+	}
+}

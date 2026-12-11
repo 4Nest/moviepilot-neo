@@ -444,7 +444,7 @@ export function SubscribeSeasonDialog({
       <DialogContent size="lg">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <ListVideo className="h-4 w-4 text-[var(--accent-primary)]" />
+            <ListVideo className="h-4 w-4 text-[var(--accent-text)]" />
             选择订阅季
           </DialogTitle>
           <DialogDescription>
@@ -458,7 +458,7 @@ export function SubscribeSeasonDialog({
           {episodeGroups.length > 0 && (
             <div className="space-y-1.5">
               <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--fg-muted)]">
-                <Layers className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                <Layers className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                 <span>剧集组</span>
               </div>
               <div className="flex gap-2 overflow-x-auto mp-no-scrollbar pb-1">
@@ -534,7 +534,7 @@ export function SubscribeSeasonDialog({
                     {/* 季元信息与状态 */}
                     <div className="min-w-0 flex-1 space-y-1.5">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-mono text-xs font-semibold text-[var(--accent-primary)]">
+                        <span className="font-mono text-xs font-semibold text-[var(--accent-text)]">
                           S{String(season.season_number).padStart(2, '0')}
                         </span>
                         <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate">
@@ -587,7 +587,7 @@ export function SubscribeSeasonDialog({
                                 className={cn(
                                   'h-[22px] px-2 rounded-[5px] text-[11px] cursor-pointer transition-all',
                                   activeMode
-                                    ? 'bg-[var(--mp-tab-active-bg)] text-[var(--accent-primary)] font-semibold'
+                                    ? 'bg-[var(--mp-tab-active-bg)] text-[var(--accent-text)] font-semibold'
                                     : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
                                 )}
                               >

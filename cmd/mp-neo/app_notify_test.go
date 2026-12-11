@@ -246,3 +246,105 @@ func TestBusinessEventsRenderNotificationTemplatesAndRespectSwitches(t *testing.
 		t.Fatalf("渠道未勾选资源下载 switchs，不应推送下载事件:\n%s", joined)
 	}
 }
+
+// TestTelegramRichMessageDefaultOnAndSyncHotReload 端到端验证：
+// 1. 存量未显式配置 TELEGRAM_RICH_MESSAGE 的 Telegram 渠道默认启用 Rich Message（无需开关再保存）；
+// 2. POST /api/v1/system/setting/Notifications 保存后同步热更新驱动，零等待立刻测试命中最新开关状态；
+// 3. POST /api/v1/system/notification/test 透传 rich_message=true 可直接按未保存草稿走 sendRichMessage。
+func TestTelegramRichMessageDefaultOnAndSyncHotReload(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		paths []string
+	)
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":701}}`))
+	}))
+	defer tgSrv.Close()
+
+	_, _, authReq, cleanup := newTestAppAndAuth(t)
+	defer cleanup()
+
+	// 1. 保存缺少 TELEGRAM_RICH_MESSAGE 键的存量 Telegram 渠道配置，零等待立即发送测试 -> 应默认走 sendRichMessage
+	saveLegacy := authReq(http.MethodPost, "/api/v1/system/setting/Notifications", []map[string]any{
+		{
+			"name":    "TG存量渠道",
+			"type":    "telegram",
+			"enabled": true,
+			"config": map[string]any{
+				"TELEGRAM_TOKEN":   "123456:LEGACY_TOKEN",
+				"TELEGRAM_CHAT_ID": "998877",
+				"TELEGRAM_API_URL": tgSrv.URL,
+			},
+		},
+	})
+	saveLegacy.Body.Close()
+	if saveLegacy.StatusCode != http.StatusOK {
+		t.Fatalf("保存存量 Notifications 失败: %d", saveLegacy.StatusCode)
+	}
+
+	test1 := authReq(http.MethodPost, "/api/v1/system/notification/test", map[string]any{
+		"channel": "TG存量渠道",
+		"title":   "缺省Rich测试",
+		"text":    "验证未显式写 TELEGRAM_RICH_MESSAGE 时默认开启",
+	})
+	test1.Body.Close()
+	if test1.StatusCode != http.StatusOK {
+		t.Fatalf("发送缺省测试失败: %d", test1.StatusCode)
+	}
+
+	// 2. 显式关闭 TELEGRAM_RICH_MESSAGE=false 并零等待立即发送测试 -> 同步热重载，必须走 sendMessage
+	saveOff := authReq(http.MethodPost, "/api/v1/system/setting/Notifications", []map[string]any{
+		{
+			"name":    "TG存量渠道",
+			"type":    "telegram",
+			"enabled": true,
+			"config": map[string]any{
+				"TELEGRAM_TOKEN":        "123456:LEGACY_TOKEN",
+				"TELEGRAM_CHAT_ID":      "998877",
+				"TELEGRAM_API_URL":      tgSrv.URL,
+				"TELEGRAM_RICH_MESSAGE": false,
+			},
+		},
+	})
+	saveOff.Body.Close()
+	if saveOff.StatusCode != http.StatusOK {
+		t.Fatalf("关闭 RichMessage 保存失败: %d", saveOff.StatusCode)
+	}
+
+	test2 := authReq(http.MethodPost, "/api/v1/system/notification/test", map[string]any{
+		"channel": "TG存量渠道",
+		"title":   "显式关闭Rich测试",
+		"text":    "同步热重载后应立即走传统 sendMessage",
+	})
+	test2.Body.Close()
+
+	// 3. 渠道仍保存为关闭态，但草稿测试透传 rich_message=true -> 应按草稿走 sendRichMessage
+	test3 := authReq(http.MethodPost, "/api/v1/system/notification/test", map[string]any{
+		"channel":      "TG存量渠道",
+		"title":        "草稿强制Rich测试",
+		"text":         "未保存弹窗开关透传验证",
+		"rich_message": true,
+	})
+	test3.Body.Close()
+
+	mu.Lock()
+	got := append([]string(nil), paths...)
+	mu.Unlock()
+	if len(got) != 3 {
+		t.Fatalf("期望收到 3 次 TG API 请求，实际=%v", got)
+	}
+	if !strings.HasSuffix(got[0], "/sendRichMessage") {
+		t.Fatalf("存量缺省配置必须默认走 sendRichMessage，实际=%q", got[0])
+	}
+	if !strings.HasSuffix(got[1], "/sendMessage") {
+		t.Fatalf("显式关闭后同步热重载必须走 sendMessage，实际=%q", got[1])
+	}
+	if !strings.HasSuffix(got[2], "/sendRichMessage") {
+		t.Fatalf("草稿透传 rich_message=true 必须走 sendRichMessage，实际=%q", got[2])
+	}
+}
+

@@ -695,6 +695,12 @@ func (h *HybridRecognizer) ParseWithLabels(ctx context.Context, title, subtitle 
 	return h.applyExtModel(ctx, title, subtitle, false, base, err)
 }
 
+// ParseWithExtra 透传站点标签与订阅级自定义识别词给底层 NeoLex v2 引擎，并按需融合外置模型结果。
+func (h *HybridRecognizer) ParseWithExtra(ctx context.Context, title, subtitle string, labels []string, extraCustomWords []string) (*domain.ParsedMedia, error) {
+	base, err := h.neolex.ParseWithExtra(ctx, title, subtitle, labels, extraCustomWords)
+	return h.applyExtModel(ctx, title, subtitle, false, base, err)
+}
+
 func (h *HybridRecognizer) applyExtModel(ctx context.Context, title, subtitle string, isFile bool, base *domain.ParsedMedia, err error) (*domain.ParsedMedia, error) {
 	if err != nil || h.client == nil || h.client.cfg.Mode == ModeOff || h.client.cfg.Endpoint == "" {
 		return base, err

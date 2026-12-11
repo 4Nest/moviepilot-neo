@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import { api } from '@/lib/api/client'
+import BroadcastCalendarPage from '@/features/calendar/BroadcastCalendarPage'
 import SubscribePage from '@/features/subscribe/SubscribePage'
 import { SubscribeFormDialog } from '@/features/subscribe/SubscribeFormDialog'
 import type { SubscribeCalendarItem, SubscribeItem } from '@/lib/api/types'
@@ -43,13 +44,11 @@ describe('SubscribePage 与 Go 后端契约对齐验证', () => {
       in_flight_episodes: [5, 6],
       note: { hold_for_best_version: true, user_note: '优先 ANi 简繁' },
       decision_summary: {
-        next_air_date: '2026-05-02',
-        countdown_days: 2,
         hold_mode: false,
         rounds: [
           {
-            round_id: 'cal-1',
-            trigger: 'calendar',
+            round_id: 'sched-1',
+            trigger: 'schedule',
             timestamp: '2026-04-29T08:00:00Z',
             total_found: 0,
             selected_count: 0,
@@ -59,7 +58,7 @@ describe('SubscribePage 与 Go 后端契约对齐验证', () => {
             covered_existing_count: 0,
             delta_insufficient_count: 0,
             folded_by_season_pack_count: 0,
-            dormant_reason: '全部缺集尚未开播，休眠等待下集 2026-05-02（2 天后）',
+            skip_reason: '订阅处于暂停或待定态',
             candidates: [],
           },
           {
@@ -141,15 +140,7 @@ describe('SubscribePage 与 Go 后端契约对齐验证', () => {
       name: '葬送的芙莉莲',
       season: 1,
       state: 'R',
-      plan: {
-        subscribe_id: 101,
-        should_search: false,
-        dormant: true,
-        unaired_episodes: [7, 8],
-        next_air_date: '2026-05-02',
-        countdown_days: 2,
-        reason: '全部缺集尚未开播，休眠等待下集 2026-05-02（2 天后）',
-      },
+      episodes: [{ date: '2026-05-02', season: 1, episode: 7, name: '仿佛童话一般' }],
     },
   ]
 
@@ -167,10 +158,10 @@ describe('SubscribePage 与 Go 后端契约对齐验证', () => {
 
     // 状态、进度、在途集数、备注（绝无 [object Object]）
     expect(await screen.findByText('葬送的芙莉莲')).toBeInTheDocument()
-    expect(screen.getByText('已完成 4 / 28 集')).toBeInTheDocument()
+    expect(screen.getByText('已完成 4 / 28')).toBeInTheDocument()
     expect(screen.getByText('在途 E05–E06')).toBeInTheDocument()
     expect(screen.getByText('备注：优先 ANi 简繁')).toBeInTheDocument()
-    expect(screen.getByText('已暂停')).toBeInTheDocument()
+    expect(screen.getAllByText('已暂停').length).toBeGreaterThanOrEqual(1)
     expect(screen.getByText('完结洗版待机')).toBeInTheDocument()
     expect(screen.queryByText(/\[object Object\]/)).not.toBeInTheDocument()
 
@@ -187,14 +178,15 @@ describe('SubscribePage 与 Go 后端契约对齐验证', () => {
       expect(putSpy).toHaveBeenCalledWith('subscribe/status/102', null, { params: { state: 'R' } })
     })
 
-    // 刷新订阅调用 subscribe/refresh
-    fireEvent.click(screen.getByRole('button', { name: /刷新订阅/ }))
+    // 从「更多」菜单点击「刷新订阅」调用 subscribe/refresh
+    fireEvent.keyDown(screen.getByRole('button', { name: '订阅工具菜单' }), { key: 'Enter' })
+    fireEvent.click(await screen.findByRole('menuitem', { name: /刷新订阅/ }))
     await waitFor(() => {
       expect(getSpy).toHaveBeenCalledWith('subscribe/refresh')
     })
 
     // 打开居中决策追踪弹窗：最新一轮大白话结论 -> 展开评分依据 -> 强制下载携带 candidate_id -> 切换旧轮次展示休眠条
-    fireEvent.click(screen.getByRole('button', { name: '决策追踪卡 (2)' }))
+    fireEvent.click(screen.getByRole('button', { name: '查看决策追踪卡 (2)' }))
     expect(await screen.findByText(/本轮已为你选中并推送 1 个最佳资源/)).toBeInTheDocument()
     expect(screen.getAllByText('规则未通过').length).toBeGreaterThanOrEqual(1)
     expect(screen.getAllByText('已推送下载').length).toBeGreaterThanOrEqual(1)
@@ -218,29 +210,36 @@ describe('SubscribePage 与 Go 后端契约对齐验证', () => {
       })
     })
 
-    // 切换到历史休眠轮次，验证休眠提示条渲染
-    fireEvent.click(screen.getByRole('button', { name: /#1 · 开播巡检/ }))
-    expect(await screen.findByText('本轮已触发播出日历休眠')).toBeInTheDocument()
-    expect(screen.getByText(/全部缺集尚未开播/)).toBeInTheDocument()
+    // 切换到历史跳过轮次，验证跳过提示条与「定时补搜」文案
+    fireEvent.click(screen.getByRole('button', { name: /#1 · 定时补搜/ }))
+    expect(await screen.findByText('本轮已跳过搜索')).toBeInTheDocument()
+    expect(screen.getAllByText(/订阅处于暂停或待定态/).length).toBeGreaterThanOrEqual(1)
   })
 
-  it('播出日历标签页融合 subscribe/calendar 展示日期分组、待播集数、倒计时与休眠原因', async () => {
+  it('独立播出日历页融合 subscribe/calendar 展示日期分组、集数徽章与单集标题', async () => {
+    const future = new Date()
+    future.setDate(future.getDate() + 2)
+    const futureDateStr = `${future.getFullYear()}-${String(future.getMonth() + 1).padStart(2, '0')}-${String(future.getDate()).padStart(2, '0')}`
+    const dynamicCalendar: SubscribeCalendarItem[] = [
+      {
+        subscribe_id: 101,
+        name: '葬送的芙莉莲',
+        season: 1,
+        state: 'R',
+        episodes: [{ date: futureDateStr, season: 1, episode: 7, name: '仿佛童话一般' }],
+      },
+    ]
     vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
       if (path === 'subscribe/') return mockSubs
-      if (path === 'subscribe/calendar') return mockCalendar
+      if (path === 'subscribe/calendar') return dynamicCalendar
       return []
     })
 
-    renderWithProviders(<SubscribePage />)
+    renderWithProviders(<BroadcastCalendarPage />)
     expect(await screen.findByText('葬送的芙莉莲')).toBeInTheDocument()
-
-    fireEvent.mouseDown(screen.getByRole('tab', { name: /播出日历/ }))
-    fireEvent.click(screen.getByRole('tab', { name: /播出日历/ }))
-
-    expect(await screen.findByText('2026-05-02')).toBeInTheDocument()
-    expect(screen.getByText('待播 E07–E08')).toBeInTheDocument()
-    expect(screen.getByText('休眠中')).toBeInTheDocument()
-    expect(screen.getByText(/全部缺集尚未开播，休眠等待下集 2026-05-02/)).toBeInTheDocument()
+    expect(screen.getByText(futureDateStr)).toBeInTheDocument()
+    expect(screen.getByText('S01E07')).toBeInTheDocument()
+    expect(screen.getByText('仿佛童话一般')).toBeInTheDocument()
   })
 })
 

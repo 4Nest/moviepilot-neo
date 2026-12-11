@@ -41,6 +41,7 @@ func (s *Server) registerMediaAndDiscoverRoutes() {
 	s.mux.HandleFunc("GET /api/v1/bangumi/person/credits/{id}", s.RequireUser(s.handlePersonCredits))
 	s.mux.HandleFunc("GET /api/v1/bangumi/calendar", s.RequireUser(s.handleBangumiCalendar))
 	s.mux.HandleFunc("GET /api/v1/anilist/trending", s.RequireUser(s.handleAniListTrending))
+	s.mux.HandleFunc("GET /api/v1/anilist/popular-this-season", s.RequireUser(s.handleAniListPopularThisSeason))
 	s.mux.HandleFunc("GET /api/v1/anilist/person/{id}", s.RequireUser(s.handlePersonDetail))
 	s.mux.HandleFunc("GET /api/v1/anilist/person/credits/{id}", s.RequireUser(s.handlePersonCredits))
 }
@@ -50,7 +51,10 @@ func (s *Server) handleMediaRecognize(w http.ResponseWriter, r *http.Request) {
 	title := strings.TrimSpace(r.URL.Query().Get("title"))
 	subtitle := strings.TrimSpace(r.URL.Query().Get("subtitle"))
 	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
-	rawCustomWords := strings.TrimSpace(r.URL.Query().Get("custom_words"))
+	rawCustomWords := strings.TrimRight(r.URL.Query().Get("custom_words"), "\r\n")
+	if strings.TrimSpace(rawCustomWords) == "" {
+		rawCustomWords = ""
+	}
 	isFile := r.URL.Query().Get("isfile") == "true" || r.URL.Query().Get("isfile") == "1"
 
 	var dirChain []string
@@ -77,7 +81,14 @@ func (s *Server) handleMediaRecognize(w http.ResponseWriter, r *http.Request) {
 			parts = strings.Split(rawCustomWords, ",")
 		}
 		for _, part := range parts {
-			if p := strings.TrimSpace(part); p != "" {
+			noCR := strings.TrimRight(part, "\r\n")
+			p := strings.TrimSpace(noCR)
+			if p == "" {
+				continue
+			}
+			if strings.Contains(noCR, "=>") {
+				customWords = append(customWords, strings.TrimLeft(noCR, " \t"))
+			} else {
 				customWords = append(customWords, p)
 			}
 		}
@@ -485,6 +496,10 @@ func (s *Server) handleCatalogQuery(w http.ResponseWriter, r *http.Request, isRe
 	case strings.HasPrefix(source, "anilist"):
 		req.Sources = []string{metadata.SourceAniList}
 		req.Category = "trending"
+		// anilist_popular_this_season 等「热门」榜按人气排序，避免与「正在热播」(TRENDING_DESC) 榜单重复
+		if req.SortBy == "" && strings.Contains(source, "popular") {
+			req.SortBy = "POPULARITY_DESC"
+		}
 	default:
 		req.Sources = []string{source}
 	}
@@ -520,14 +535,26 @@ func (s *Server) handleBangumiCalendar(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAniListTrending(w http.ResponseWriter, r *http.Request) {
+	s.writeAniListSeasonChart(w, r, "TRENDING_DESC")
+}
+
+// handleAniListPopularThisSeason 返回 AniList 本季（可用 season/year 覆盖）按人气排序的季番榜。
+func (s *Server) handleAniListPopularThisSeason(w http.ResponseWriter, r *http.Request) {
+	s.writeAniListSeasonChart(w, r, "POPULARITY_DESC")
+}
+
+func (s *Server) writeAniListSeasonChart(w http.ResponseWriter, r *http.Request, sortBy string) {
 	if s.deps.Metadata == nil {
 		writeJSON(w, http.StatusOK, []any{})
 		return
 	}
 	items, err := s.deps.Metadata.Discover(r.Context(), metadata.DiscoverRequest{
-		Sources:  []string{metadata.SourceAniList},
-		Category: "trending",
-		Page:     parseIntQuery(r, "page", 1),
+		Sources:     []string{metadata.SourceAniList},
+		Category:    "trending",
+		SortBy:      sortBy,
+		AnimeSeason: strings.TrimSpace(r.URL.Query().Get("season")),
+		Year:        parseIntQuery(r, "year", 0),
+		Page:        parseIntQuery(r, "page", 1),
 	})
 	if err != nil || items == nil {
 		writeJSON(w, http.StatusOK, []any{})

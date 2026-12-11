@@ -86,13 +86,11 @@ describe('extractUserNote 安全提取备注文本', () => {
 describe('normalizeDecisionHistory 决策追踪卡归一化', () => {
   it('解析 Go 后端 SubscribeDecisionHistory 多轮结构并按最新轮次排最前', () => {
     const raw = {
-      next_air_date: '2026-05-01',
-      countdown_days: 3,
       hold_mode: true,
       rounds: [
         {
-          round_id: 'calendar-100',
-          trigger: 'calendar',
+          round_id: 'schedule-100',
+          trigger: 'schedule',
           timestamp: '2026-04-27T08:00:00Z',
           total_found: 0,
           selected_count: 0,
@@ -102,7 +100,7 @@ describe('normalizeDecisionHistory 决策追踪卡归一化', () => {
           covered_existing_count: 0,
           delta_insufficient_count: 0,
           folded_by_season_pack_count: 0,
-          dormant_reason: '全部缺集尚未开播，休眠等待下集 2026-05-01（3 天后）',
+          skip_reason: '订阅处于暂停或待定态',
           candidates: [],
         },
         {
@@ -157,14 +155,12 @@ describe('normalizeDecisionHistory 决策追踪卡归一化', () => {
     }
 
     const history = normalizeDecisionHistory(raw)
-    expect(history.nextAirDate).toBe('2026-05-01')
-    expect(history.countdownDays).toBe(3)
     expect(history.holdMode).toBe(true)
     expect(history.rounds).toHaveLength(2)
     // 最新轮次排最前
     expect(history.rounds[0].round_id).toBe('manual-200')
-    expect(history.rounds[1].round_id).toBe('calendar-100')
-    expect(history.rounds[1].dormant_reason).toContain('休眠等待下集')
+    expect(history.rounds[1].round_id).toBe('schedule-100')
+    expect(history.rounds[1].skip_reason).toContain('暂停或待定')
     expect(history.latest?.round_id).toBe('manual-200')
 
     // 4 格统计口径
@@ -286,46 +282,42 @@ describe('进度计算、集数格式化、下集倒计时与过滤规则组选�
     ).toEqual({ total: 0, completed: 3, lack: 0, percent: 100 })
   })
 
-  it('融合订阅自身字段、decision_summary 与 calendar plan 提取下集播出倒计时', () => {
+  it('融合订阅自身字段与新 7 天 episodes 排期提取下集播出倒计时', () => {
+    const target = new Date()
+    target.setDate(target.getDate() + 3)
+    const targetStr = `${target.getFullYear()}-${String(target.getMonth() + 1).padStart(2, '0')}-${String(target.getDate()).padStart(2, '0')}`
+
     const info = getNextAirInfo(
       {
-        decision_summary: {
-          rounds: [],
-          next_air_date: '2026-05-10',
-          countdown_days: 5,
-        },
+        next_air_date: '2026-05-10',
+        countdown_days: 5,
       },
       {
         subscribe_id: 1,
         name: 'Test',
+        season: 1,
         state: 'R',
-        plan: {
-          should_search: false,
-          dormant: true,
-          next_air_date: '2026-05-08',
-          countdown_days: 3,
-          unaired_episodes: [7, 8],
-          reason: '休眠中',
-        },
+        episodes: [
+          { date: targetStr, season: 1, episode: 7, name: '决战' },
+          { date: targetStr, season: 1, episode: 8 },
+        ],
       },
     )
     expect(info).toEqual({
-      nextAirDate: '2026-05-08',
+      nextAirDate: targetStr,
       countdownDays: 3,
       nextAirEpisode: 7,
     })
 
-    const fromDecision = getNextAirInfo({
-      decision_summary: {
-        rounds: [],
-        next_air_date: '2026-05-10',
-        countdown_days: 5,
-      },
+    const fromSub = getNextAirInfo({
+      next_air_date: '2026-05-10',
+      countdown_days: 5,
+      next_air_episode: 9,
     })
-    expect(fromDecision).toEqual({
+    expect(fromSub).toEqual({
       nextAirDate: '2026-05-10',
       countdownDays: 5,
-      nextAirEpisode: undefined,
+      nextAirEpisode: 9,
     })
   })
 

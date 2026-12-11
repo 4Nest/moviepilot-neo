@@ -832,10 +832,27 @@ func (s *Server) loadBaseMediaProxyConfig(r *http.Request) mediaproxy.Config {
 }
 
 func (s *Server) handleSaveMediaProxyConfig(w http.ResponseWriter, r *http.Request) {
-	cfg := DefaultMediaProxyConfig()
-	if err := decodeJSONBody(r, &cfg); err != nil {
-		writeDetailError(w, http.StatusBadRequest, "Neo-Warp 配置格式无效")
-		return
+	// 以现有落库配置 + 当前实时运行态为底，避免仅保存参数时意外篡改主开关启停态
+	cfg := s.loadBaseMediaProxyConfig(r)
+	wasRunning := false
+	if s.deps.MediaProxyCtrl != nil {
+		if st := s.deps.MediaProxyCtrl.Status(); st != nil {
+			wasRunning, _ = st["running"].(bool)
+		}
+		cfg.Enabled = wasRunning
+	}
+	bodyBytes, _ := io.ReadAll(io.LimitReader(r.Body, 2*1024*1024))
+	if len(strings.TrimSpace(string(bodyBytes))) > 0 {
+		if err := json.Unmarshal(bodyBytes, &cfg); err != nil {
+			writeDetailError(w, http.StatusBadRequest, "Neo-Warp 配置格式无效")
+			return
+		}
+		var rawFields map[string]any
+		if json.Unmarshal(bodyBytes, &rawFields) == nil {
+			if _, hasEnabled := rawFields["enabled"]; !hasEnabled && s.deps.MediaProxyCtrl != nil {
+				cfg.Enabled = wasRunning
+			}
+		}
 	}
 	// 硬红线：严禁配置 Plex 反代
 	if strings.EqualFold(strings.TrimSpace(cfg.ServerType), "plex") {
@@ -846,6 +863,13 @@ func (s *Server) handleSaveMediaProxyConfig(w http.ResponseWriter, r *http.Reque
 		writeDetailError(w, http.StatusInternalServerError, "保存 Neo-Warp 配置失败")
 		return
 	}
+	// 若反代正在运行且保存后仍为启用态，自动以新参数热重载
+	if s.deps.MediaProxyCtrl != nil && wasRunning && cfg.Enabled {
+		if err := s.deps.MediaProxyCtrl.Start(r.Context(), cfg); err != nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "配置已保存，但热重载失败：" + err.Error()})
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "Neo-Warp 配置已保存"})
 }
 
@@ -854,7 +878,7 @@ func (s *Server) handleStartMediaProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "Neo-Warp 控制器未初始化"})
 		return
 	}
-	// 先以默认秒开开关为底叠加 DB 已存 NeoWarpConfig，再叠加本次请求体 JSON（支持空体或部分覆写，也允许显式传 false 关闭）
+	// 先以默认秒开开关为底叠加 DB 已存 NeoWarpConfig，再叠加本次请求体 JSON
 	cfg := s.loadBaseMediaProxyConfig(r)
 	if r.Body != nil {
 		bodyBytes, _ := io.ReadAll(io.LimitReader(r.Body, 2*1024*1024))
@@ -869,9 +893,14 @@ func (s *Server) handleStartMediaProxy(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, mediaproxy.ErrPlexProxyForbidden.Error())
 		return
 	}
+	cfg.Enabled = true
 	if err := s.deps.MediaProxyCtrl.Start(r.Context(), cfg); err != nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
+	}
+	// 启动成功后持久化 enabled=true，与主开关状态保持单一真源
+	if s.deps.DB != nil {
+		_ = s.deps.DB.SetConfig(r.Context(), "NeoWarpConfig", cfg)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "Neo-Warp 302 反代已启动"})
 }
@@ -884,6 +913,12 @@ func (s *Server) handleStopMediaProxy(w http.ResponseWriter, r *http.Request) {
 	if err := s.deps.MediaProxyCtrl.Stop(r.Context()); err != nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
+	}
+	// 停止成功后持久化 enabled=false，避免容器重启后与主开关状态冲突
+	if s.deps.DB != nil {
+		cfg := s.loadBaseMediaProxyConfig(r)
+		cfg.Enabled = false
+		_ = s.deps.DB.SetConfig(r.Context(), "NeoWarpConfig", cfg)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "Neo-Warp 302 反代已停止"})
 }

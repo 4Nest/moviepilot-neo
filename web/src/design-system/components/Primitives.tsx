@@ -26,11 +26,11 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
     ref,
   ) => {
     const classes = cn(
-      'inline-flex items-center justify-center gap-1.5 rounded-lg font-medium whitespace-nowrap transition-colors duration-150 select-none cursor-pointer disabled:opacity-45 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45',
+      'inline-flex items-center justify-center gap-1.5 rounded-lg font-medium whitespace-nowrap transition-[background-color,border-color,color,box-shadow,transform] duration-150 active:scale-[0.98] select-none cursor-pointer disabled:pointer-events-none disabled:bg-[var(--bg-disabled)] disabled:text-[var(--fg-disabled)] disabled:border-transparent disabled:shadow-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)]',
       {
         'bg-[var(--accent-primary)] text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] border border-transparent [box-shadow:var(--primary-btn-shadow)] hover:[box-shadow:var(--primary-btn-hover-shadow)]':
           variant === 'primary',
-        'bg-[var(--accent-soft)] text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/22 border border-transparent':
+        'bg-[var(--accent-soft)] text-[var(--accent-text)] hover:bg-[var(--accent-primary)]/22 border border-transparent':
           variant === 'tonal',
         'bg-[var(--tile-bg)] text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] border border-transparent':
           variant === 'secondary',
@@ -38,7 +38,7 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
           variant === 'outline',
         'bg-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] border border-transparent':
           variant === 'ghost',
-        'bg-[var(--status-err-soft)] text-[var(--status-err)] hover:bg-[var(--status-err)] hover:text-white border border-transparent':
+        'bg-[var(--status-err-soft)] text-[var(--status-err)] hover:bg-[var(--status-err-solid)] hover:text-white border border-transparent':
           variant === 'danger',
       },
       {
@@ -46,9 +46,9 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
         'h-8 px-2.5 text-xs': size === 'sm',
         'h-8.5 px-3 text-[13px]': size === 'md',
         'h-10 px-4 text-sm': size === 'lg',
-        'h-8 w-8 p-0': size === 'icon',
-        'h-7 w-7 p-0 rounded-md': size === 'icon-sm',
-        'h-6 w-6 p-0 rounded-md': size === 'icon-xs',
+        'mp-touch-target h-8 w-8 p-0': size === 'icon',
+        'mp-touch-target h-7 w-7 p-0 rounded-md': size === 'icon-sm',
+        'mp-touch-target h-6 w-6 p-0 rounded-md': size === 'icon-xs',
       },
       className,
     )
@@ -74,7 +74,7 @@ export const Input = React.forwardRef<HTMLInputElement, React.InputHTMLAttribute
     <input
       ref={ref}
       className={cn(
-        'h-8.5 w-full rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] px-2.5 text-[13px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/30 transition-colors duration-150 disabled:opacity-50',
+        'h-8.5 w-full rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] px-2.5 text-[13px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/30 transition-[background-color,border-color,box-shadow] duration-150 disabled:opacity-50',
         className,
       )}
       {...props}
@@ -115,7 +115,7 @@ export const SearchInput = React.forwardRef<HTMLInputElement, SearchInputProps>(
             onKeyDown?.(e)
           }}
           className={cn(
-            'w-full rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] pl-8 text-[13px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/30 transition-colors duration-150',
+            'w-full rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] pl-8 text-[13px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/30 transition-[background-color,border-color,box-shadow] duration-150',
             value ? 'pr-7' : 'pr-2.5',
             size === 'sm' ? 'h-8 text-xs' : 'h-8.5',
           )}
@@ -126,7 +126,7 @@ export const SearchInput = React.forwardRef<HTMLInputElement, SearchInputProps>(
             type="button"
             aria-label="清空搜索"
             onClick={handleClear}
-            className="absolute right-1.5 h-5 w-5 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer"
+            className="mp-touch-target absolute right-1.5 h-5 w-5 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer"
           >
             <X className="h-3 w-3" />
           </button>
@@ -142,7 +142,7 @@ export const Textarea = React.forwardRef<HTMLTextAreaElement, React.TextareaHTML
     <textarea
       ref={ref}
       className={cn(
-        'w-full resize-y rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] px-2.5 py-2 text-[13px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/30 transition-colors duration-150 disabled:opacity-50',
+        'w-full resize-y rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] px-2.5 py-2 text-[13px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/30 transition-[background-color,border-color,box-shadow] duration-150 disabled:opacity-50',
         className,
       )}
       {...props}
@@ -163,10 +163,10 @@ export function Badge({ className, tone = 'neutral', ...props }: BadgeProps) {
   return (
     <span
       className={cn(
-        'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium leading-4 tabular-nums',
+        'inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 mp-text-ui font-medium tabular-nums',
         {
           'bg-[var(--tile-bg)] text-[var(--fg-secondary)]': tone === 'neutral',
-          'bg-[var(--accent-soft)] text-[var(--accent-primary)]': tone === 'accent',
+          'bg-[var(--accent-soft)] text-[var(--accent-text)]': tone === 'accent',
           'bg-[var(--status-info-soft)] text-[var(--status-info)]': tone === 'info',
           'bg-[var(--tone-violet-soft)] text-[var(--tone-violet)]': tone === 'violet',
           'bg-[var(--status-ok-soft)] text-[var(--status-ok)]': tone === 'ok',
@@ -400,7 +400,31 @@ export function ProgressBar({
   }[tone]
   return (
     <div className={cn('h-1.5 w-full rounded-full bg-[var(--tile-hover-bg)] overflow-hidden', className)}>
-      <div className={cn('h-full rounded-full transition-all duration-200', barColor)} style={{ width: `${clamped}%` }} />
+      <div
+        className={cn('h-full rounded-full transition-[width] duration-300 ease-[cubic-bezier(0.2,0,0,1)]', barColor)}
+        style={{ width: `${clamped}%` }}
+      />
+    </div>
+  )
+}
+
+/**
+ * 零布局抖动平滑垂直折叠/展开原语（基于 CSS Grid 0fr -> 1fr）。
+ */
+export function Collapsible({
+  open,
+  className,
+  innerClassName,
+  children,
+}: {
+  open: boolean
+  className?: string
+  innerClassName?: string
+  children: React.ReactNode
+}) {
+  return (
+    <div className={cn('mp-collapsible', className)} data-open={open ? 'true' : 'false'} aria-hidden={!open}>
+      <div className={cn('mp-collapsible-inner', innerClassName)}>{children}</div>
     </div>
   )
 }

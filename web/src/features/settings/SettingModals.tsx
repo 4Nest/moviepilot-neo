@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
+  ArrowRight,
   CheckCircle2,
   Cloud,
   Copy,
@@ -37,6 +38,7 @@ import {
   cn,
   formatBytes,
   toast,
+  useUnsavedGuard,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import type { Cloud115AccountInfo } from '@/lib/api/types'
@@ -69,11 +71,15 @@ import { Cloud115QrPanel } from './Cloud115QrPanel'
  * 不再使用 `***` 星号掩码或黑点密码框。
  */
 export function SecretInput({
+  id,
+  'aria-label': ariaLabel,
   value,
   onChange,
   placeholder = '留空或输入凭据',
   className,
 }: {
+  id?: string
+  'aria-label'?: string
   value?: string
   onChange: (val: string) => void
   placeholder?: string
@@ -83,6 +89,8 @@ export function SecretInput({
   return (
     <div className="relative">
       <Input
+        id={id}
+        aria-label={ariaLabel}
         type="text"
         value={val}
         onChange={e => onChange(e.target.value)}
@@ -135,17 +143,23 @@ export function DownloaderModal({
 }) {
   const [draft, setDraft] = useState<DownloaderConf | null>(null)
   const [mappingText, setMappingText] = useState('')
+  const [baselineJson, setBaselineJson] = useState('')
 
   useEffect(() => {
     if (open && initial) {
       const cloned = structuredClone(initial)
       cloned.config = cloned.config || {}
+      const initMapping = formatPathMappingToText(cloned.path_mapping ?? cloned.config?.path_mapping)
       setDraft(cloned)
-      setMappingText(formatPathMappingToText(cloned.path_mapping ?? cloned.config?.path_mapping))
+      setMappingText(initMapping)
+      setBaselineJson(JSON.stringify({ draft: cloned, mappingText: initMapping }))
     }
   }, [open, initial])
 
-  if (!draft) return null
+  const isDirty = Boolean(open && draft && baselineJson && JSON.stringify({ draft, mappingText }) !== baselineJson)
+  const { confirmLeave, guardDialog } = useUnsavedGuard(isDirty)
+
+  if (!draft) return guardDialog
 
   const updateCfg = (key: string, val: any) =>
     setDraft(prev => (prev ? { ...prev, config: { ...(prev.config || {}), [key]: val } } : prev))
@@ -170,7 +184,8 @@ export function DownloaderModal({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <>
+    <Dialog open={open} onOpenChange={next => (next ? onOpenChange(true) : confirmLeave(() => onOpenChange(false)))}>
       <DialogContent size="md">
         <DialogHeader>
           <DialogTitle>{isNew ? '添加下载器' : `编辑下载器 · ${initial?.name}`}</DialogTitle>
@@ -190,16 +205,18 @@ export function DownloaderModal({
               />
             </div>
             <div>
-              <Label>实例名称</Label>
+              <Label htmlFor="dl-modal-name">实例名称</Label>
               <Input
+                id="dl-modal-name"
                 value={draft.name}
                 onChange={e => setDraft(prev => (prev ? { ...prev, name: e.target.value } : prev))}
                 placeholder="如：qB-Main"
               />
             </div>
             <div className="sm:col-span-2">
-              <Label>访问地址</Label>
+              <Label htmlFor="dl-modal-host">访问地址</Label>
               <Input
+                id="dl-modal-host"
                 value={draft.config?.host || ''}
                 onChange={e => updateCfg('host', e.target.value)}
                 placeholder="http://192.168.1.10:8080"
@@ -207,17 +224,18 @@ export function DownloaderModal({
               />
             </div>
             <div>
-              <Label>用户名</Label>
-              <Input value={draft.config?.username || ''} onChange={e => updateCfg('username', e.target.value)} placeholder="admin" />
+              <Label htmlFor="dl-modal-user">用户名</Label>
+              <Input id="dl-modal-user" value={draft.config?.username || ''} onChange={e => updateCfg('username', e.target.value)} placeholder="admin" />
             </div>
             <div>
-              <Label>密码</Label>
-              <SecretInput value={draft.config?.password || ''} onChange={v => updateCfg('password', v)} />
+              <Label htmlFor="dl-modal-pass">密码</Label>
+              <SecretInput id="dl-modal-pass" value={draft.config?.password || ''} onChange={v => updateCfg('password', v)} />
             </div>
             {String(draft.type || 'qbittorrent') === 'qbittorrent' && (
               <div className="sm:col-span-2">
-                <Label>API Key（qBittorrent 5.x 原生令牌，填写后优先于账密）</Label>
+                <Label htmlFor="dl-modal-apikey">API Key（qBittorrent 5.x 原生令牌，填写后优先于账密）</Label>
                 <SecretInput
+                  id="dl-modal-apikey"
                   value={draft.config?.apikey || ''}
                   onChange={v => updateCfg('apikey', v)}
                   placeholder="留空则使用上方用户名与密码"
@@ -225,8 +243,9 @@ export function DownloaderModal({
               </div>
             )}
             <div className="sm:col-span-2">
-              <Label>路径映射（容器路径:本地路径，每行一条）</Label>
+              <Label htmlFor="dl-modal-mapping">路径映射（容器路径:本地路径，每行一条）</Label>
               <Textarea
+                id="dl-modal-mapping"
                 rows={3}
                 value={mappingText}
                 onChange={e => setMappingText(e.target.value)}
@@ -266,8 +285,9 @@ export function DownloaderModal({
 
           {Boolean(draft.bt_default) && (
             <div>
-              <Label>BT 默认保存路径（可选）</Label>
+              <Label htmlFor="dl-modal-bt-path">BT 默认保存路径（可选）</Label>
               <Input
+                id="dl-modal-bt-path"
                 value={draft.bt_save_path || ''}
                 onChange={e => setDraft(prev => (prev ? { ...prev, bt_save_path: e.target.value } : prev))}
                 placeholder="/media/Raw/AnimeBT"
@@ -277,7 +297,7 @@ export function DownloaderModal({
           )}
         </DialogBody>
         <DialogFooter>
-          <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+          <Button variant="ghost" size="sm" onClick={() => confirmLeave(() => onOpenChange(false))}>
             取消
           </Button>
           <Button variant="primary" size="sm" loading={saving} onClick={handleSubmit}>
@@ -286,37 +306,114 @@ export function DownloaderModal({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+    {guardDialog}
+    </>
   )
 }
 
 // ==================== 2. 媒体服务器配置弹窗 ====================
+
+export type MediaServerSyncDeleteMode = 'confirm' | 'auto_strm' | 'auto_both'
+
+export interface MediaServerSaveExtra {
+  syncDelete?: {
+    enabled: boolean
+    mode: MediaServerSyncDeleteMode
+  }
+  plexLocalRefresh?: boolean
+}
+
+interface SyncDeleteConfigSnapshot {
+  enabled?: boolean
+  mode?: string
+}
+
+const SYNC_DELETE_MODE_OPTIONS: Array<{
+  value: MediaServerSyncDeleteMode
+  title: string
+  desc: string
+  danger?: boolean
+}> = [
+  { value: 'confirm', title: 'Telegram 二次确认', desc: '进入待确认列表并推送 TG 审批' },
+  { value: 'auto_strm', title: '仅删本地 STRM', desc: '自动删本地 .strm，保留云端源文件' },
+  { value: 'auto_both', title: '自动同步删 STRM 与云端', desc: '同时删除本地 .strm 与 115 云端源文件', danger: true },
+]
+
+function normalizeSyncDeleteMode(raw?: string): MediaServerSyncDeleteMode {
+  if (raw === 'auto_both' || raw === 'auto_strm' || raw === 'confirm') return raw
+  return 'confirm'
+}
 
 export function MediaServerModal({
   open,
   initial,
   isNew,
   saving,
+  plexLocalRefresh = true,
   onOpenChange,
   onSave,
+  onNavigateSyncDelete,
 }: {
   open: boolean
   initial: MediaServerConf | null
   isNew: boolean
   saving?: boolean
+  plexLocalRefresh?: boolean
   onOpenChange: (open: boolean) => void
-  onSave: (next: MediaServerConf) => void
+  onSave: (next: MediaServerConf, extra?: MediaServerSaveExtra) => void
+  onNavigateSyncDelete?: () => void
 }) {
   const [draft, setDraft] = useState<MediaServerConf | null>(null)
+  const [baselineJson, setBaselineJson] = useState('')
+  const [syncDeleteEnabled, setSyncDeleteEnabled] = useState(true)
+  const [syncDeleteMode, setSyncDeleteMode] = useState<MediaServerSyncDeleteMode>('confirm')
+  const [syncDeleteHydrated, setSyncDeleteHydrated] = useState(false)
+  const [syncDeleteDirty, setSyncDeleteDirty] = useState(false)
+  const [plexPartialRefresh, setPlexPartialRefresh] = useState(true)
+  const [plexRefreshDirty, setPlexRefreshDirty] = useState(false)
+
+  const typeKey = String(draft?.type || initial?.type || 'emby').toLowerCase()
+
+  const syncDeleteQ = useQuery({
+    queryKey: ['cloud', 'sync-delete', 'config'],
+    queryFn: async () => {
+      const res = await api.get<{ data?: SyncDeleteConfigSnapshot }>('cloud/sync-delete/config').catch(() => null)
+      return res?.data || null
+    },
+    enabled: open && typeKey === 'emby',
+    staleTime: 10_000,
+  })
 
   useEffect(() => {
     if (open && initial) {
       const cloned = structuredClone(initial)
       cloned.config = cloned.config || {}
       setDraft(cloned)
+      setBaselineJson(JSON.stringify(cloned))
+      setSyncDeleteHydrated(false)
+      setSyncDeleteDirty(false)
+      setPlexRefreshDirty(false)
+      setPlexPartialRefresh(
+        typeof cloned.config.partial_refresh === 'boolean' ? cloned.config.partial_refresh : plexLocalRefresh !== false,
+      )
     }
-  }, [open, initial])
+  }, [open, initial, plexLocalRefresh])
 
-  if (!draft) return null
+  useEffect(() => {
+    if (!open || typeKey !== 'emby' || syncDeleteHydrated || syncDeleteDirty || !syncDeleteQ.data) return
+    if (typeof syncDeleteQ.data.enabled === 'boolean') {
+      setSyncDeleteEnabled(syncDeleteQ.data.enabled)
+    }
+    setSyncDeleteMode(normalizeSyncDeleteMode(syncDeleteQ.data.mode))
+    setSyncDeleteHydrated(true)
+  }, [open, typeKey, syncDeleteHydrated, syncDeleteDirty, syncDeleteQ.data])
+
+  const isDirty = Boolean(
+    open && draft && ((baselineJson && JSON.stringify(draft) !== baselineJson) || syncDeleteDirty || plexRefreshDirty),
+  )
+  const { confirmLeave, guardDialog } = useUnsavedGuard(isDirty)
+
+  if (!draft) return guardDialog
 
   const updateCfg = (key: string, val: any) =>
     setDraft(prev => (prev ? { ...prev, config: { ...(prev.config || {}), [key]: val } } : prev))
@@ -326,30 +423,48 @@ export function MediaServerModal({
       toast.error('请填写媒体服务器名称')
       return
     }
-    onSave({
-      ...draft,
-      name: draft.name.trim(),
-      config: {
-        ...draft.config,
-        host: (draft.config?.host || '').trim(),
-        play_host: (draft.config?.play_host || '').trim(),
+    const nextConfig: Record<string, any> = {
+      ...draft.config,
+      host: (draft.config?.host || '').trim(),
+      play_host: (draft.config?.play_host || '').trim(),
+    }
+    const extra: MediaServerSaveExtra = {}
+    if (typeKey === 'emby' && syncDeleteDirty) {
+      extra.syncDelete = {
+        enabled: syncDeleteEnabled,
+        mode: syncDeleteMode,
+      }
+    }
+    if (typeKey === 'plex') {
+      nextConfig.partial_refresh = plexPartialRefresh
+      if (plexRefreshDirty || isNew) {
+        extra.plexLocalRefresh = plexPartialRefresh
+      }
+    }
+    onSave(
+      {
+        ...draft,
+        name: draft.name.trim(),
+        config: nextConfig,
       },
-    })
+      extra,
+    )
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <>
+    <Dialog open={open} onOpenChange={next => (next ? onOpenChange(true) : confirmLeave(() => onOpenChange(false)))}>
       <DialogContent size="md">
         <DialogHeader>
           <DialogTitle>{isNew ? '添加媒体服务器' : `编辑媒体服务器 · ${initial?.name}`}</DialogTitle>
-          <DialogDescription>Plex 仅支持局部刷新，不走 302 反代。</DialogDescription>
+          <DialogDescription>Plex 仅支持入库目录局部刷新，不支持 302 播放加速。</DialogDescription>
         </DialogHeader>
         <DialogBody className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div>
               <Label>服务器类型</Label>
               <Select
-                value={String(draft.type || 'emby')}
+                value={typeKey}
                 onValueChange={v => setDraft(prev => (prev ? { ...prev, type: v } : prev))}
                 options={[
                   { value: 'emby', label: 'Emby' },
@@ -359,16 +474,18 @@ export function MediaServerModal({
               />
             </div>
             <div>
-              <Label>实例名称</Label>
+              <Label htmlFor="ms-modal-name">实例名称</Label>
               <Input
+                id="ms-modal-name"
                 value={draft.name}
                 onChange={e => setDraft(prev => (prev ? { ...prev, name: e.target.value } : prev))}
                 placeholder="如：Emby 主库"
               />
             </div>
             <div className="sm:col-span-2">
-              <Label>服务器内网地址</Label>
+              <Label htmlFor="ms-modal-host">服务器内网地址</Label>
               <Input
+                id="ms-modal-host"
                 value={draft.config?.host || ''}
                 onChange={e => updateCfg('host', e.target.value)}
                 placeholder="http://192.168.1.10:8096"
@@ -376,8 +493,9 @@ export function MediaServerModal({
               />
             </div>
             <div className="sm:col-span-2">
-              <Label>外网播放跳转地址（可选）</Label>
+              <Label htmlFor="ms-modal-play-host">外网播放跳转地址（可选）</Label>
               <Input
+                id="ms-modal-play-host"
                 value={draft.config?.play_host || ''}
                 onChange={e => updateCfg('play_host', e.target.value)}
                 placeholder="https://emby.example.com"
@@ -385,15 +503,16 @@ export function MediaServerModal({
               />
             </div>
             <div>
-              <Label>{draft.type === 'plex' ? 'Plex Token' : 'API Key'}</Label>
+              <Label htmlFor="ms-modal-key">{typeKey === 'plex' ? 'Plex Token' : 'API Key'}</Label>
               <SecretInput
-                value={draft.type === 'plex' ? draft.config?.token || draft.config?.apikey || '' : draft.config?.apikey || ''}
-                onChange={v => updateCfg(draft.type === 'plex' ? 'token' : 'apikey', v)}
+                id="ms-modal-key"
+                value={typeKey === 'plex' ? draft.config?.token || draft.config?.apikey || '' : draft.config?.apikey || ''}
+                onChange={v => updateCfg(typeKey === 'plex' ? 'token' : 'apikey', v)}
               />
             </div>
             <div>
-              <Label>管理员用户名（可选）</Label>
-              <Input value={draft.config?.username || ''} onChange={e => updateCfg('username', e.target.value)} placeholder="admin" />
+              <Label htmlFor="ms-modal-user">管理员用户名（可选）</Label>
+              <Input id="ms-modal-user" value={draft.config?.username || ''} onChange={e => updateCfg('username', e.target.value)} placeholder="admin" />
             </div>
           </div>
 
@@ -402,9 +521,103 @@ export function MediaServerModal({
             checked={draft.enabled !== false}
             onCheckedChange={v => setDraft(prev => (prev ? { ...prev, enabled: v } : prev))}
           />
+
+          {typeKey === 'emby' && (
+            <div className="mp-well p-3.5 space-y-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-[12.5px] font-semibold text-[var(--fg-primary)]">Emby 同步删除联动</span>
+                {onNavigateSyncDelete ? (
+                  <button
+                    type="button"
+                    onClick={onNavigateSyncDelete}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
+                  >
+                    <span>前往 STRM → 同步删除</span>
+                    <ArrowRight className="h-3 w-3" />
+                  </button>
+                ) : (
+                  <span className="text-[11px] text-[var(--fg-muted)]">与「STRM → 同步删除」共用配置</span>
+                )}
+              </div>
+
+              <SettingSwitchTile
+                label="启用 Emby 同步删除"
+                description="Emby 删除影片时联动清理 STRM 与云端文件"
+                checked={syncDeleteEnabled}
+                onCheckedChange={v => {
+                  setSyncDeleteEnabled(v)
+                  setSyncDeleteDirty(true)
+                }}
+              />
+
+              <div className={cn('space-y-1.5 transition-opacity', !syncDeleteEnabled && 'opacity-50 pointer-events-none')}>
+                <Label className="mb-0">删片处理策略</Label>
+                <div className="grid grid-cols-1 gap-1.5">
+                  {SYNC_DELETE_MODE_OPTIONS.map(opt => {
+                    const active = syncDeleteMode === opt.value
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        disabled={!syncDeleteEnabled}
+                        onClick={() => {
+                          setSyncDeleteMode(opt.value)
+                          setSyncDeleteDirty(true)
+                        }}
+                        className={cn(
+                          'rounded-lg px-3 py-2 text-left transition-colors cursor-pointer border',
+                          active
+                            ? opt.danger
+                              ? 'bg-[var(--status-err-soft)] border-[color-mix(in_srgb,var(--status-err)_40%,transparent)]'
+                              : 'bg-[var(--accent-soft)] border-[color-mix(in_srgb,var(--accent-primary)_40%,transparent)]'
+                            : 'bg-[var(--bg-surface)]/70 border-transparent hover:bg-[var(--tile-hover-bg)]',
+                        )}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={cn(
+                              'text-xs font-semibold',
+                              active
+                                ? opt.danger
+                                  ? 'text-[var(--status-err)]'
+                                  : 'text-[var(--accent-text)]'
+                                : 'text-[var(--fg-primary)]',
+                            )}
+                          >
+                            {opt.title}
+                          </span>
+                          {opt.danger && <Badge tone={active ? 'err' : 'neutral'}>高危</Badge>}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-[var(--fg-muted)]">{opt.desc}</div>
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <p className="text-[11px] text-[var(--fg-muted)] leading-4">
+                实时同步单一配置源（SyncDeleteConfig）；Scripter-X 一键安装与待确认队列可在「STRM → 同步删除」管理。
+              </p>
+            </div>
+          )}
+
+          {typeKey === 'plex' && (
+            <div className="mp-well p-3 space-y-1.5">
+              <SettingSwitchTile
+                label="Plex 精准局部刷新"
+                description="入库后按最长前缀匹配精准刷新目录，避免全库扫描"
+                checked={plexPartialRefresh}
+                onCheckedChange={v => {
+                  setPlexPartialRefresh(v)
+                  setPlexRefreshDirty(true)
+                  updateCfg('partial_refresh', v)
+                }}
+              />
+            </div>
+          )}
         </DialogBody>
         <DialogFooter>
-          <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+          <Button variant="ghost" size="sm" onClick={() => confirmLeave(() => onOpenChange(false))}>
             取消
           </Button>
           <Button variant="primary" size="sm" loading={saving} onClick={handleSubmit}>
@@ -413,6 +626,8 @@ export function MediaServerModal({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+    {guardDialog}
+    </>
   )
 }
 
@@ -436,6 +651,7 @@ export function StorageModal({
   onCloudAuthorized?: () => void
 }) {
   const [draft, setDraft] = useState<StorageConf | null>(null)
+  const [baselineJson, setBaselineJson] = useState('')
   const [cloudAuthedHint, setCloudAuthedHint] = useState<string | null>(null)
 
   const typeKey = String(draft?.type || initial?.type || 'local').toLowerCase()
@@ -456,11 +672,15 @@ export function StorageModal({
         cloned.config.cookie = cloned.config.cookies
       }
       setDraft(cloned)
+      setBaselineJson(JSON.stringify(cloned))
       setCloudAuthedHint(null)
     }
   }, [open, initial])
 
-  if (!draft) return null
+  const isDirty = Boolean(open && draft && baselineJson && JSON.stringify(draft) !== baselineJson)
+  const { confirmLeave, guardDialog } = useUnsavedGuard(isDirty)
+
+  if (!draft) return guardDialog
 
   const updateCfg = (key: string, val: any) =>
     setDraft(prev => (prev ? { ...prev, config: { ...(prev.config || {}), [key]: val } } : prev))
@@ -496,7 +716,8 @@ export function StorageModal({
       : ''
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <>
+    <Dialog open={open} onOpenChange={next => (next ? onOpenChange(true) : confirmLeave(() => onOpenChange(false)))}>
       <DialogContent size="md">
         <DialogHeader>
           <DialogTitle>{isNew ? '添加存储实例' : `编辑存储 · ${initial?.name}`}</DialogTitle>
@@ -521,8 +742,9 @@ export function StorageModal({
               />
             </div>
             <div>
-              <Label>显示名称</Label>
+              <Label htmlFor="storage-modal-name">显示名称</Label>
               <Input
+                id="storage-modal-name"
                 value={draft.name}
                 onChange={e => setDraft(prev => (prev ? { ...prev, name: e.target.value } : prev))}
                 placeholder="如：115 影音主盘"
@@ -531,8 +753,9 @@ export function StorageModal({
 
             {typeKey === 'local' && (
               <div className="sm:col-span-2">
-                <Label>默认根路径</Label>
+                <Label htmlFor="storage-modal-local-path">默认根路径</Label>
                 <Input
+                  id="storage-modal-local-path"
                   value={draft.config?.path || ''}
                   onChange={e => updateCfg('path', e.target.value)}
                   placeholder="/media"
@@ -555,7 +778,7 @@ export function StorageModal({
                             className="h-9 w-9 rounded-full object-cover border border-[var(--border-subtle)] shrink-0"
                           />
                         ) : (
-                          <div className="h-9 w-9 rounded-full bg-[var(--accent-soft)] text-[var(--accent-primary)] flex items-center justify-center shrink-0">
+                          <div className="h-9 w-9 rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] flex items-center justify-center shrink-0">
                             <Cloud className="h-4 w-4" />
                           </div>
                         )}
@@ -613,7 +836,7 @@ export function StorageModal({
                       setCloudAuthedHint(
                         authedMode === 'oauth'
                           ? '115 Open 官方令牌已授权并自动落库，点击下方「保存存储」即可完成。'
-                          : '115 PKCE 令牌已授权并自动落库，点击下方「保存存储」即可完成。',
+                          : '115 自建应用（PKCE）令牌已授权并自动落库，点击下方「保存存储」即可完成。',
                       )
                     }
                     void api
@@ -645,25 +868,27 @@ export function StorageModal({
                   </div>
                 )}
                 <div>
-                  <Label>
+                  <Label htmlFor="storage-modal-u115-cookie">
                     {isNew ? '手动填写 Cookie（可选，扫码后无需填写）' : 'Cookie（可选，未改动自动保留原值）'}
                   </Label>
                   <SecretInput
+                    id="storage-modal-u115-cookie"
                     value={draft.config?.cookie || ''}
                     onChange={v => updateCfg('cookie', v)}
                     placeholder="UID=...; CID=...; SEID=..."
                   />
                 </div>
                 <div>
-                  <Label>
+                  <Label htmlFor="storage-modal-u115-token">
                     {isNew
-                      ? 'OpenAPI Access Token（可选，完成 115 Open 授权后自动获取）'
-                      : 'OpenAPI Access Token（可选，未改动自动保留原值）'}
+                      ? '开放平台访问令牌（OpenAPI Access Token，扫码授权后自动获取）'
+                      : '开放平台访问令牌（OpenAPI Access Token，留空保留原值）'}
                   </Label>
                   <SecretInput
+                    id="storage-modal-u115-token"
                     value={draft.config?.access_token || ''}
                     onChange={v => updateCfg('access_token', v)}
-                    placeholder="留空或通过上方 115 Open 授权自动获取"
+                    placeholder="留空或通过上方 115 扫码授权自动获取"
                   />
                 </div>
               </div>
@@ -672,8 +897,9 @@ export function StorageModal({
             {['openlist', 'alist', 'smb'].includes(typeKey) && (
               <>
                 <div className="sm:col-span-2">
-                  <Label>服务地址 / 主机</Label>
+                  <Label htmlFor="storage-modal-host">服务地址 / 主机</Label>
                   <Input
+                    id="storage-modal-host"
                     value={draft.config?.host || ''}
                     onChange={e => updateCfg('host', e.target.value)}
                     placeholder={typeKey === 'smb' ? '192.168.1.10' : 'http://192.168.1.10:5244'}
@@ -681,20 +907,21 @@ export function StorageModal({
                   />
                 </div>
                 <div>
-                  <Label>用户名</Label>
-                  <Input value={draft.config?.username || ''} onChange={e => updateCfg('username', e.target.value)} />
+                  <Label htmlFor="storage-modal-user">用户名</Label>
+                  <Input id="storage-modal-user" value={draft.config?.username || ''} onChange={e => updateCfg('username', e.target.value)} />
                 </div>
                 <div>
-                  <Label>密码 / Token</Label>
-                  <SecretInput value={draft.config?.password || ''} onChange={v => updateCfg('password', v)} />
+                  <Label htmlFor="storage-modal-pass">密码 / Token</Label>
+                  <SecretInput id="storage-modal-pass" value={draft.config?.password || ''} onChange={v => updateCfg('password', v)} />
                 </div>
               </>
             )}
 
             {typeKey === 'rclone' && (
               <div className="sm:col-span-2">
-                <Label>Remote 名称与根路径</Label>
+                <Label htmlFor="storage-modal-remote">Remote 名称与根路径</Label>
                 <Input
+                  id="storage-modal-remote"
                   value={draft.config?.remote || ''}
                   onChange={e => updateCfg('remote', e.target.value)}
                   placeholder="gdrive:/media"
@@ -705,14 +932,14 @@ export function StorageModal({
 
             {typeKey === 'alipan' && (
               <div className="sm:col-span-2">
-                <Label>Refresh Token</Label>
-                <SecretInput value={draft.config?.refresh_token || ''} onChange={v => updateCfg('refresh_token', v)} />
+                <Label htmlFor="storage-modal-alipan-token">Refresh Token</Label>
+                <SecretInput id="storage-modal-alipan-token" value={draft.config?.refresh_token || ''} onChange={v => updateCfg('refresh_token', v)} />
               </div>
             )}
           </div>
         </DialogBody>
         <DialogFooter>
-          <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+          <Button variant="ghost" size="sm" onClick={() => confirmLeave(() => onOpenChange(false))}>
             取消
           </Button>
           <Button variant="primary" size="sm" loading={saving} onClick={handleSubmit}>
@@ -721,6 +948,8 @@ export function StorageModal({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+    {guardDialog}
+    </>
   )
 }
 
@@ -744,6 +973,7 @@ export function NotificationChannelModal({
   onTest: (channel: NotificationConf) => Promise<void>
 }) {
   const [draft, setDraft] = useState<NotificationConf | null>(null)
+  const [baselineJson, setBaselineJson] = useState('')
   const [testing, setTesting] = useState(false)
 
   useEffect(() => {
@@ -754,15 +984,20 @@ export function NotificationChannelModal({
         const resolvedApiUrl =
           cloned.config.TELEGRAM_API_URL ?? cloned.config.API_URL ?? cloned.config.api_url ?? ''
         cloned.config.TELEGRAM_API_URL = typeof resolvedApiUrl === 'string' ? resolvedApiUrl : String(resolvedApiUrl || '')
+        cloned.config.TELEGRAM_RICH_MESSAGE = cloned.config.TELEGRAM_RICH_MESSAGE !== false
         delete cloned.config.api_url
         delete cloned.config.api_base_url
         delete cloned.config.API_URL
       }
       setDraft(cloned)
+      setBaselineJson(JSON.stringify(cloned))
     }
   }, [open, initial])
 
-  if (!draft) return null
+  const isDirty = Boolean(open && draft && baselineJson && JSON.stringify(draft) !== baselineJson)
+  const { confirmLeave, guardDialog } = useUnsavedGuard(isDirty)
+
+  if (!draft) return guardDialog
 
   const updateCfg = (key: string, val: any) =>
     setDraft(prev => (prev ? { ...prev, config: { ...(prev.config || {}), [key]: val } } : prev))
@@ -774,6 +1009,7 @@ export function NotificationChannelModal({
     if (String(src.type || 'telegram').toLowerCase() === 'telegram') {
       const apiUrl = String(nextConfig.TELEGRAM_API_URL ?? nextConfig.API_URL ?? nextConfig.api_url ?? '').trim()
       nextConfig.TELEGRAM_API_URL = apiUrl
+      nextConfig.TELEGRAM_RICH_MESSAGE = nextConfig.TELEGRAM_RICH_MESSAGE !== false
       delete nextConfig.api_url
       delete nextConfig.api_base_url
       delete nextConfig.API_URL
@@ -794,7 +1030,8 @@ export function NotificationChannelModal({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <>
+    <Dialog open={open} onOpenChange={next => (next ? onOpenChange(true) : confirmLeave(() => onOpenChange(false)))}>
       <DialogContent size="md">
         <DialogHeader>
           <DialogTitle>{isNew ? '添加通知渠道' : `编辑通知渠道 · ${initial?.name}`}</DialogTitle>
@@ -815,8 +1052,9 @@ export function NotificationChannelModal({
               />
             </div>
             <div>
-              <Label>渠道名称</Label>
+              <Label htmlFor="notif-modal-name">渠道名称</Label>
               <Input
+                id="notif-modal-name"
                 value={draft.name}
                 onChange={e => setDraft(prev => (prev ? { ...prev, name: e.target.value } : prev))}
                 placeholder="如：主 Telegram 机器人"
@@ -826,16 +1064,18 @@ export function NotificationChannelModal({
             {typeKey === 'telegram' && (
               <>
                 <div className="sm:col-span-2">
-                  <Label>Bot Token</Label>
+                  <Label htmlFor="notif-modal-tg-token">Bot Token</Label>
                   <SecretInput
+                    id="notif-modal-tg-token"
                     value={draft.config?.TELEGRAM_TOKEN || ''}
                     onChange={v => updateCfg('TELEGRAM_TOKEN', v)}
                     placeholder="123456:ABC-DEF..."
                   />
                 </div>
                 <div>
-                  <Label>Chat ID</Label>
+                  <Label htmlFor="notif-modal-tg-chatid">Chat ID</Label>
                   <Input
+                    id="notif-modal-tg-chatid"
                     value={draft.config?.TELEGRAM_CHAT_ID || ''}
                     onChange={e => updateCfg('TELEGRAM_CHAT_ID', e.target.value)}
                     placeholder="10086"
@@ -843,8 +1083,9 @@ export function NotificationChannelModal({
                   />
                 </div>
                 <div>
-                  <Label>管理员用户 ID（逗号分隔）</Label>
+                  <Label htmlFor="notif-modal-tg-admins">管理员用户 ID（逗号分隔）</Label>
                   <Input
+                    id="notif-modal-tg-admins"
                     value={draft.config?.TELEGRAM_ADMINS || ''}
                     onChange={e => updateCfg('TELEGRAM_ADMINS', e.target.value)}
                     placeholder="可选"
@@ -852,8 +1093,9 @@ export function NotificationChannelModal({
                   />
                 </div>
                 <div className="sm:col-span-2">
-                  <Label>API 地址（可选）</Label>
+                  <Label htmlFor="notif-modal-tg-apiurl">API 地址（可选）</Label>
                   <Input
+                    id="notif-modal-tg-apiurl"
                     value={draft.config?.TELEGRAM_API_URL ?? draft.config?.API_URL ?? draft.config?.api_url ?? ''}
                     onChange={e => updateCfg('TELEGRAM_API_URL', e.target.value)}
                     placeholder="https://api.telegram.org（留空使用官方地址）"
@@ -962,7 +1204,7 @@ export function NotificationChannelModal({
             <Send className="h-3.5 w-3.5" /> 发送测试
           </Button>
           <div className="flex items-center gap-2">
-            <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+            <Button variant="ghost" size="sm" onClick={() => confirmLeave(() => onOpenChange(false))}>
               取消
             </Button>
             <Button variant="primary" size="sm" loading={saving} onClick={handleSubmit}>
@@ -972,6 +1214,8 @@ export function NotificationChannelModal({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+    {guardDialog}
+    </>
   )
 }
 
@@ -993,15 +1237,24 @@ export function SubscribeCategoryRuleModal({
   onSave: (next: SubscribeCategoryRule) => void
 }) {
   const [draft, setDraft] = useState<SubscribeCategoryRule | null>(null)
+  const [baselineJson, setBaselineJson] = useState('')
 
   useEffect(() => {
-    if (open && initial) setDraft(structuredClone(initial))
+    if (open && initial) {
+      const cloned = structuredClone(initial)
+      setDraft(cloned)
+      setBaselineJson(JSON.stringify(cloned))
+    }
   }, [open, initial])
 
-  if (!draft) return null
+  const isDirty = Boolean(open && draft && baselineJson && JSON.stringify(draft) !== baselineJson)
+  const { confirmLeave, guardDialog } = useUnsavedGuard(isDirty)
+
+  if (!draft) return guardDialog
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <>
+    <Dialog open={open} onOpenChange={next => (next ? onOpenChange(true) : confirmLeave(() => onOpenChange(false)))}>
       <DialogContent size="md">
         <DialogHeader>
           <DialogTitle>分类自动填充规则</DialogTitle>
@@ -1050,7 +1303,7 @@ export function SubscribeCategoryRuleModal({
           </div>
         </DialogBody>
         <DialogFooter>
-          <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>取消</Button>
+          <Button variant="ghost" size="sm" onClick={() => confirmLeave(() => onOpenChange(false))}>取消</Button>
           <Button
             variant="primary"
             size="sm"
@@ -1067,6 +1320,8 @@ export function SubscribeCategoryRuleModal({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+    {guardDialog}
+    </>
   )
 }
 
@@ -1101,7 +1356,9 @@ export function AdvancedSettingsModal({
 
   const [tab, setTab] = useState<AdvancedSettingTabId>(initialTab)
   const [form, setForm] = useState<Record<string, any>>({})
+  const [baselineFormJson, setBaselineFormJson] = useState('')
   const [scraping, setScraping] = useState<Record<string, ScrapingPolicyValue>>({})
+  const [baselineScrapingJson, setBaselineScrapingJson] = useState('')
 
   // 拉取已保存的 ScrapingSwitchs 刮削三态策略，防止每次打开重置默认覆盖
   const scrapingSwitchsQ = useQuery({
@@ -1122,7 +1379,7 @@ export function AdvancedSettingsModal({
     if (open) {
       setTab(initialTab)
       const e = envData || {}
-      setForm({
+      const nextForm = {
         GLOBAL_IMAGE_CACHE: Boolean(e.GLOBAL_IMAGE_CACHE),
         ADVANCED_MODE: Boolean(e.ADVANCED_MODE),
         BIG_MEMORY_MODE: Boolean(e.BIG_MEMORY_MODE),
@@ -1150,7 +1407,9 @@ export function AdvancedSettingsModal({
         LOG_MAX_FILE_SIZE: Number(e.LOG_MAX_FILE_SIZE || 20),
         TRANSFER_THREADS: Number(e.TRANSFER_THREADS || 2),
         PLUGIN_AUTO_RELOAD: Boolean(e.PLUGIN_AUTO_RELOAD),
-      })
+      }
+      setForm(nextForm)
+      setBaselineFormJson(JSON.stringify(nextForm))
     }
   }, [open, initialTab, envData])
 
@@ -1166,19 +1425,28 @@ export function AdvancedSettingsModal({
       }
     }
     setScraping(merged)
+    setBaselineScrapingJson(JSON.stringify(merged))
   }, [open, scrapingSwitchsQ.data])
+
+  const isDirty = Boolean(
+    open &&
+      ((baselineFormJson && JSON.stringify(form) !== baselineFormJson) ||
+        (baselineScrapingJson && JSON.stringify(scraping) !== baselineScrapingJson)),
+  )
+  const { confirmLeave, guardDialog } = useUnsavedGuard(isDirty)
 
   const setField = (k: string, v: any) => setForm(prev => ({ ...prev, [k]: v }))
   const activeMeta = ADVANCED_NAV_ITEMS.find(i => i.id === tab) || ADVANCED_NAV_ITEMS[0]
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <>
+    <Dialog open={open} onOpenChange={next => (next ? onOpenChange(true) : confirmLeave(() => onOpenChange(false)))}>
       <DialogContent size="xl" className="max-w-[58rem] h-[min(82vh,660px)] p-0 overflow-hidden">
         <div className="flex flex-col md:flex-row h-full min-h-0">
           {/* 左侧 176px 导航栏（移动端切为顶部横向分段条） */}
           <aside className="md:w-[176px] shrink-0 bg-[var(--surface-recessed)] border-b md:border-b-0 md:border-r border-[var(--mp-hairline)] flex flex-col">
             <div className="px-4 py-3.5 border-b border-[var(--mp-hairline)] hidden md:flex items-center gap-2">
-              <Cpu className="h-4 w-4 text-[var(--accent-primary)]" />
+              <Cpu className="h-4 w-4 text-[var(--accent-text)]" />
               <span className="text-[13.5px] font-semibold text-[var(--fg-primary)]">高级设置</span>
             </div>
             <nav className="p-2 flex md:flex-col gap-1 overflow-x-auto mp-no-scrollbar">
@@ -1196,7 +1464,7 @@ export function AdvancedSettingsModal({
                         : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] border border-transparent',
                     )}
                   >
-                    <span className={active ? 'text-[var(--accent-primary)]' : 'text-[var(--fg-muted)]'}>{item.icon}</span>
+                    <span className={active ? 'text-[var(--accent-text)]' : 'text-[var(--fg-muted)]'}>{item.icon}</span>
                     <span>{item.label}</span>
                   </button>
                 )
@@ -1211,7 +1479,7 @@ export function AdvancedSettingsModal({
               <DialogDescription>{activeMeta.desc}</DialogDescription>
             </div>
 
-            <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+            <div key={`adv-setting-tab-${tab}`} className="flex-1 overflow-y-auto px-5 py-4 space-y-4 mp-anim-tab-in">
               {tab === 'system' && (
                 <>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -1463,7 +1731,7 @@ export function AdvancedSettingsModal({
             </div>
 
             <div className="px-5 py-3 border-t border-[var(--mp-hairline)] flex items-center justify-end gap-2 shrink-0">
-              <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+              <Button variant="ghost" size="sm" onClick={() => confirmLeave(() => onOpenChange(false))}>
                 <X className="h-3.5 w-3.5" /> 取消
               </Button>
               <Button
@@ -1489,23 +1757,31 @@ export function AdvancedSettingsModal({
         </div>
       </DialogContent>
     </Dialog>
+    {guardDialog}
+    </>
   )
 }
 
 // ==================== 9. 工具弹窗（二级分类 / Filter PK / NeoLex 沙盒） ====================
 
 export function CategoryYamlModal({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+  const [yamlDirty, setYamlDirty] = useState(false)
+  const { confirmLeave, guardDialog } = useUnsavedGuard(open && yamlDirty)
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <>
+    <Dialog open={open} onOpenChange={next => (next ? onOpenChange(true) : confirmLeave(() => onOpenChange(false)))}>
       <DialogContent size="lg">
         <DialogHeader>
           <DialogTitle>二级分类策略 (category.yaml)</DialogTitle>
         </DialogHeader>
         <DialogBody>
-          <CategoryYamlEditor />
+          <CategoryYamlEditor onDirtyChange={setYamlDirty} />
         </DialogBody>
       </DialogContent>
     </Dialog>
+    {guardDialog}
+    </>
   )
 }
 
@@ -1522,7 +1798,7 @@ export function FilterPkModal({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent size="lg">
         <DialogHeader>
-          <DialogTitle>Filter PK 规则对比模拟器</DialogTitle>
+          <DialogTitle>规则对比模拟器（Filter PK）</DialogTitle>
         </DialogHeader>
         <DialogBody>
           <FilterPkSimulator ruleGroups={ruleGroups} />
@@ -1537,7 +1813,7 @@ export function NeoLexSandboxModal({ open, onOpenChange }: { open: boolean; onOp
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent size="lg">
         <DialogHeader>
-          <DialogTitle>NeoLex v2 词法识别沙盒</DialogTitle>
+          <DialogTitle>词法识别对比沙盒（NeoLex v2）</DialogTitle>
         </DialogHeader>
         <DialogBody>
           <NeoLexSandbox />
@@ -1698,13 +1974,16 @@ export function RuleShareModal({
       : JSON.stringify(exportPayload, null, 2)
 
   const parsedImport = inputText.trim() ? decodeRuleSharePayload(inputText) : null
+  const isDirty = open && activeMode === 'import' && inputText.trim().length > 0
+  const { confirmLeave, guardDialog } = useUnsavedGuard(isDirty)
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <>
+    <Dialog open={open} onOpenChange={next => (next ? onOpenChange(true) : confirmLeave(() => onOpenChange(false)))}>
       <DialogContent size="lg">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <Share2 className="h-4 w-4 text-[var(--accent-primary)]" />
+            <Share2 className="h-4 w-4 text-[var(--accent-text)]" />
             过滤规则分享码（导入 / 导出）
           </DialogTitle>
           <DialogDescription>
@@ -1766,10 +2045,11 @@ export function RuleShareModal({
           {activeMode === 'export' ? (
             <div className="space-y-2.5">
               <div className="text-xs text-[var(--fg-muted)]">
-                将导出 <span className="font-semibold text-[var(--fg-primary)]">{profiles.length}</span> 个 L1-L3 过滤规则组
+                将导出 <span className="font-semibold text-[var(--fg-primary)]">{profiles.length}</span> 个三层过滤规则组（L1-L3）
                 {includeCustomRules && customRules.length > 0 ? ` 与 ${customRules.length} 条自定义规则` : ''}。
               </div>
               <Textarea
+                aria-label="导出的过滤规则分享码或 JSON"
                 rows={10}
                 readOnly
                 value={exportText}
@@ -1778,8 +2058,9 @@ export function RuleShareModal({
             </div>
           ) : (
             <div className="space-y-2.5">
-              <Label>粘贴 Base64 分享码（支持 MP-RULE:... 前缀）或原始 JSON</Label>
+              <Label htmlFor="rule-share-import-text">粘贴 Base64 分享码（支持 MP-RULE:... 前缀）或原始 JSON</Label>
               <Textarea
+                id="rule-share-import-text"
                 rows={10}
                 value={inputText}
                 onChange={e => setInputText(e.target.value)}
@@ -1792,7 +2073,7 @@ export function RuleShareModal({
                 <div className="mp-well px-3 py-2 text-xs text-[var(--fg-secondary)] flex items-center gap-2 flex-wrap">
                   <span>解析成功：</span>
                   {parsedImport.profiles.length > 0 && (
-                    <Badge tone="accent">{parsedImport.profiles.length} 个 L1-L3 规则组</Badge>
+                    <Badge tone="accent">{parsedImport.profiles.length} 个三层过滤规则组（L1-L3）</Badge>
                   )}
                   {parsedImport.customRules.length > 0 && (
                     <Badge tone="ok">{parsedImport.customRules.length} 条自定义规则</Badge>
@@ -1805,7 +2086,7 @@ export function RuleShareModal({
         </DialogBody>
 
         <DialogFooter>
-          <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+          <Button variant="ghost" size="sm" onClick={() => confirmLeave(() => onOpenChange(false))}>
             关闭
           </Button>
           {activeMode === 'export' ? (
@@ -1860,5 +2141,7 @@ export function RuleShareModal({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+    {guardDialog}
+    </>
   )
 }

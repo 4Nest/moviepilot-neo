@@ -23,6 +23,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
+	"github.com/4Nest/moviepilot-neo-go/internal/indexer"
 	"github.com/4Nest/moviepilot-neo-go/internal/logging"
 	"github.com/4Nest/moviepilot-neo-go/internal/mediaserver"
 	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
@@ -1006,6 +1007,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			resTerm := ""
+			webSource := ""
 			if s.deps.Recognizer != nil && torrentName != "" {
 				if parsed, perr := s.deps.Recognizer.Parse(r.Context(), torrentName, "", nil, true); perr == nil && parsed != nil {
 					var parts []string
@@ -1015,16 +1017,20 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 					resTerm = strings.Join(parts, " ")
+					webSource = strings.TrimSpace(parsed.WebSource)
 				}
 			}
-			s.deps.Bus.Publish(r.Context(), domain.EventDownloadAdded, map[string]any{
+			dlPayload := map[string]any{
 				"title_year":        titleYear,
+				"type":              mediaType,
 				"season_fmt":        seasons,
 				"season_episode":    seasonEp,
 				"download_episodes": episodes,
 				"site_name":         torrentSite,
+				"webSource":         webSource,
 				"resource_term":     resTerm,
 				"size":              sizeText,
+				"original_name":     torrentName,
 				"torrent_title":     torrentName,
 				"page_url":          pageURL,
 				"description":       torrentDesc,
@@ -1032,11 +1038,15 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				"volume_factor":     volFactor,
 				"hit_and_run":       hrText,
 				"labels":            labelsText,
-				"pubdate":           pubDate,
-				"freedate":          freeDate,
+				"pubdate":           indexer.NormalizeRSSPubDate(pubDate),
+				"freedate":          indexer.NormalizeRSSPubDate(freeDate),
 				"image":             backdropURL,
 				"username":          username,
-			})
+			}
+			if tmdbID > 0 {
+				dlPayload["tmdbid"] = tmdbID
+			}
+			s.deps.Bus.Publish(r.Context(), domain.EventDownloadAdded, dlPayload)
 		}
 	}
 
@@ -3387,7 +3397,11 @@ func (s *Server) handleMediaServerLatest(w http.ResponseWriter, r *http.Request)
 				"server": srv, "id": id, "type": tp, "title": title, "year": year, "tmdbid": tmdbid,
 			}
 			if id != "" {
-				imgURL := "/api/v1/mediaserver/image/" + url.PathEscape(id) + "?type=Primary&maxWidth=360"
+				imgID := id
+				if key := mediaserver.PlexRatingKey(id); key != "" {
+					imgID = key
+				}
+				imgURL := "/api/v1/mediaserver/image/" + url.PathEscape(imgID) + "?type=Primary&maxWidth=360"
 				if srv != "" {
 					imgURL += "&server=" + url.QueryEscape(srv)
 				}
@@ -3546,7 +3560,11 @@ func (s *Server) handleMediaServerLibrary(w http.ResponseWriter, r *http.Request
 				item["item_count"] = itemCount
 			}
 			if lib.ID != "" {
-				item["image"] = "/api/v1/mediaserver/image/" + url.PathEscape(lib.ID) + "?type=Primary&maxWidth=480&server=" + url.QueryEscape(n)
+				imgURL := "/api/v1/mediaserver/image/" + url.PathEscape(lib.ID) + "?type=Primary&maxWidth=480&server=" + url.QueryEscape(n)
+				if strings.EqualFold(lib.ServerType, mediaserver.ServerTypePlex) {
+					imgURL += "&library=1"
+				}
+				item["image"] = imgURL
 			}
 			out = append(out, item)
 		}
@@ -3560,15 +3578,9 @@ func (s *Server) handleMediaServerImageProxy(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	itemID := strings.TrimSpace(r.PathValue("item_id"))
-	if itemID == "" || len(itemID) > 64 {
+	if itemID == "" || len(itemID) > 128 {
 		http.NotFound(w, r)
 		return
-	}
-	for _, ch := range itemID {
-		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') {
-			http.NotFound(w, r)
-			return
-		}
 	}
 	imgType := strings.TrimSpace(r.URL.Query().Get("type"))
 	switch imgType {
@@ -3603,9 +3615,32 @@ func (s *Server) handleMediaServerImageProxy(w http.ResponseWriter, r *http.Requ
 		http.NotFound(w, r)
 		return
 	}
+	if plexCli, ok := cli.(*mediaserver.PlexClient); ok {
+		body, ct, ferr := plexCli.FetchImage(r.Context(), itemID, imgType, maxWidth, r.URL.Query().Get("library") == "1")
+		if ferr != nil {
+			http.NotFound(w, r)
+			return
+		}
+		defer body.Close()
+		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.Copy(w, io.LimitReader(body, 8<<20))
+		return
+	}
+	if len(itemID) > 64 {
+		http.NotFound(w, r)
+		return
+	}
+	for _, ch := range itemID {
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') {
+			http.NotFound(w, r)
+			return
+		}
+	}
 	cfg := cli.Config()
 	baseURL := strings.TrimRight(strings.TrimSpace(cfg.Host), "/")
-	if baseURL == "" || strings.EqualFold(cfg.Type, "plex") {
+	if baseURL == "" {
 		http.NotFound(w, r)
 		return
 	}

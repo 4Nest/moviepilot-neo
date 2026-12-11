@@ -98,12 +98,13 @@ export function SiteTableView({
 
   const allSelected = sites.length > 0 && sites.every(s => selectedIds.has(s.id))
 
-  const renderSortHeader = (key: SortKey, label: string, alignRight = false) => {
+  const renderSortHeader = (key: SortKey, label: string, alignRight = false, hint?: string) => {
     const active = sortKey === key
     return (
       <button
         type="button"
         onClick={() => toggleSort(key)}
+        title={hint}
         className={cn(
           'inline-flex items-center gap-1 text-[11.5px] font-medium transition-colors cursor-pointer select-none',
           alignRight && 'ml-auto',
@@ -113,9 +114,9 @@ export function SiteTableView({
         <span>{label}</span>
         {active ? (
           sortDir === 'asc' ? (
-            <ArrowUp className="h-3 w-3 text-[var(--accent-primary)]" />
+            <ArrowUp className="h-3 w-3 text-[var(--accent-text)]" />
           ) : (
-            <ArrowDown className="h-3 w-3 text-[var(--accent-primary)]" />
+            <ArrowDown className="h-3 w-3 text-[var(--accent-text)]" />
           )
         ) : (
           <ArrowUpDown className="h-3 w-3 opacity-45" />
@@ -133,7 +134,9 @@ export function SiteTableView({
               <th className="w-9 pl-3.5 pr-1 py-2.5">
                 <Checkbox checked={allSelected} onCheckedChange={() => onToggleSelectAll()} aria-label="全选站点" />
               </th>
-              <th className="w-12 px-2 py-2.5">{renderSortHeader('pri', '#')}</th>
+              <th className="w-[68px] px-2 py-2.5">
+                {renderSortHeader('pri', '优先级', false, '数字越小，搜索与下载时越优先使用该站点')}
+              </th>
               <th className="px-3 py-2.5 min-w-[200px]">{renderSortHeader('name', '站点')}</th>
               <th className="px-3 py-2.5 w-[112px]">{renderSortHeader('latency', '状态 / 延迟')}</th>
               <th className="px-3 py-2.5 w-[104px] text-right">{renderSortHeader('upload', '上传', true)}</th>
@@ -141,7 +144,7 @@ export function SiteTableView({
               <th className="px-3 py-2.5 w-[82px] text-right">{renderSortHeader('ratio', '分享率', true)}</th>
               <th className="px-3 py-2.5 w-[88px] text-right">{renderSortHeader('seeding', '做种', true)}</th>
               <th className="px-3 py-2.5 w-[88px] text-[11.5px] font-medium text-[var(--fg-muted)]">特性</th>
-              <th className="pl-2 pr-3.5 py-2.5 w-[136px] text-right text-[11.5px] font-medium text-[var(--fg-muted)]">
+              <th className="pl-2 pr-3.5 py-2.5 w-[160px] text-right text-[11.5px] font-medium text-[var(--fg-muted)]">
                 操作
               </th>
             </tr>
@@ -180,7 +183,10 @@ export function SiteTableView({
                       aria-label={`选择 ${site.name}`}
                     />
                   </td>
-                  <td className="px-2 py-2 font-mono text-[11px] text-[var(--fg-muted)] tabular-nums">
+                  <td
+                    className="px-2 py-2 font-mono text-[11px] text-[var(--fg-muted)] tabular-nums"
+                    title={site.pri ? `优先级 ${site.pri}（数字越小越优先）` : undefined}
+                  >
                     {site.pri ?? '—'}
                   </td>
                   <td className="px-3 py-2">
@@ -190,12 +196,12 @@ export function SiteTableView({
                         <div className="flex items-center gap-1.5">
                           <span className="font-semibold text-[var(--fg-primary)] truncate">{site.name}</span>
                           {isPublic && (
-                            <Badge tone="ok" className="text-[10px] px-1 py-0">
+                            <Badge tone="ok" className="text-[11px] px-1 py-0">
                               BT
                             </Badge>
                           )}
                           {site.is_active === false && (
-                            <Badge tone="neutral" className="text-[10px] px-1 py-0">
+                            <Badge tone="neutral" className="text-[11px] px-1 py-0">
                               停用
                             </Badge>
                           )}
@@ -271,26 +277,34 @@ export function SiteTableView({
                   <td className="pl-2 pr-3.5 py-2" onClick={e => e.stopPropagation()}>
                     <div className="flex items-center justify-end gap-0.5">
                       <Button
-                        size="icon-xs"
+                        size="icon-sm"
                         variant="ghost"
                         loading={testingId === site.id}
                         onClick={() => onTest(site)}
                         title="测活"
+                        aria-label={`测活 ${site.name}`}
                       >
                         <Activity className="h-3.5 w-3.5" />
                       </Button>
                       {!isPublic && (
                         <Button
-                          size="icon-xs"
+                          size="icon-sm"
                           variant="ghost"
                           loading={syncingId === site.id}
                           onClick={() => onSync(site)}
                           title="同步数据"
+                          aria-label={`同步 ${site.name} 站点数据`}
                         >
                           <RefreshCw className="h-3.5 w-3.5" />
                         </Button>
                       )}
-                      <Button size="icon-xs" variant="ghost" onClick={() => onEdit(site)} title="编辑">
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        onClick={() => onEdit(site)}
+                        title="编辑"
+                        aria-label={`编辑 ${site.name}`}
+                      >
                         <Edit3 className="h-3.5 w-3.5" />
                       </Button>
                       <a
@@ -298,15 +312,17 @@ export function SiteTableView({
                         target="_blank"
                         rel="noreferrer"
                         title="打开站点"
-                        className="h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] transition-colors"
+                        aria-label={`在新标签页打开 ${site.name}`}
+                        className="h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/50"
                       >
                         <ExternalLink className="h-3.5 w-3.5" />
                       </a>
                       <Button
-                        size="icon-xs"
+                        size="icon-sm"
                         variant="ghost"
                         onClick={() => onDelete(site)}
                         title="删除"
+                        aria-label={`删除 ${site.name}`}
                         className="hover:text-[var(--status-err)] hover:bg-[var(--status-err-soft)]"
                       >
                         <Trash2 className="h-3.5 w-3.5" />

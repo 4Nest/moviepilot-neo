@@ -157,7 +157,6 @@ export function hydrateSettingsForm(bundle: SettingsHydrationBundle): HydratedSe
     ['TMDB_IMAGE_DOMAIN', 'tmdb_image_domain'],
     ['MOVIE_RENAME_FORMAT', 'movie_rename_format'],
     ['TV_RENAME_FORMAT', 'tv_rename_format'],
-    ['REDIRECT_BASE_URL', 'redirect_base_url'],
     ['U115_AUTH_MODE', 'u115_channel_priority'],
     ['CUSTOMIZATION_PLACEHOLDER', 'customization_placeholder'],
     ['TORRENT_TAG', 'torrent_tag'],
@@ -255,9 +254,6 @@ export function hydrateSettingsForm(bundle: SettingsHydrationBundle): HydratedSe
   if (nonEmptyStr(u115Obj.strm_url_template || u115Obj.dir_strm_template)) {
     patch.dir_strm_template = nonEmptyStr(u115Obj.strm_url_template || u115Obj.dir_strm_template)
   }
-  if (nonEmptyStr(u115Obj.redirect_base_url)) {
-    patch.redirect_base_url = nonEmptyStr(u115Obj.redirect_base_url)
-  }
   if (Number.isFinite(Number(u115Obj.lifeevent_interval_sec)) && Number(u115Obj.lifeevent_interval_sec) > 0) {
     patch.lifeevent_interval_sec = Number(u115Obj.lifeevent_interval_sec)
   }
@@ -269,9 +265,6 @@ export function hydrateSettingsForm(bundle: SettingsHydrationBundle): HydratedSe
   }
   if (typeof u115Obj.strm_follow_subtitles === 'boolean') {
     patch.strm_follow_subtitles = u115Obj.strm_follow_subtitles
-  }
-  if (typeof u115Obj.bdmv_main_stream_strm === 'boolean') {
-    patch.bdmv_main_stream_strm = u115Obj.bdmv_main_stream_strm
   }
   if (nonEmptyStr(u115Obj.audit_12libs_cron)) {
     patch.audit_12libs_cron = nonEmptyStr(u115Obj.audit_12libs_cron)
@@ -434,7 +427,6 @@ export function hydrateSettingsForm(bundle: SettingsHydrationBundle): HydratedSe
   if (mp) {
     if (typeof mp.enabled === 'boolean') patch.neowarp_enabled = mp.enabled
     if (Number.isFinite(Number(mp.listen_port)) && Number(mp.listen_port) > 0) patch.neowarp_port = Number(mp.listen_port)
-    if (nonEmptyStr(mp.redirect_base_url)) patch.redirect_base_url = nonEmptyStr(mp.redirect_base_url)
     if (nonEmptyStr(mp.ip_bucket_mode)) patch.neowarp_ip_bucket_mode = nonEmptyStr(mp.ip_bucket_mode)
     if (Number.isFinite(Number(mp.preheat_lead_seconds)) && Number(mp.preheat_lead_seconds) > 0) {
       patch.neowarp_lead_seconds = Number(mp.preheat_lead_seconds)

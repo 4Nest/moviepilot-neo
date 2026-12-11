@@ -4,7 +4,6 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
-  ChevronDown,
   ChevronRight,
   Download,
   FileUp,
@@ -17,6 +16,7 @@ import {
 import {
   Badge,
   Button,
+  Collapsible,
   Dialog,
   DialogBody,
   DialogContent,
@@ -29,6 +29,7 @@ import {
   Popover,
   PopoverContent,
   PopoverTrigger,
+  SegmentedControl,
   Select,
   Textarea,
   cn,
@@ -37,6 +38,7 @@ import {
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import type { SearchResultContext } from '@/lib/api/types'
+import { StoragePathPickerDialog } from '@/features/files/StoragePathPickerDialog'
 import {
   MEDIA_SOURCE_OPTIONS,
   MediaIdField,
@@ -148,7 +150,7 @@ function getPromotionPillClass(promo: PromotionInfo): string {
     case 'bonus':
       return 'bg-[var(--status-info-soft)] text-[var(--status-info)]'
     default:
-      return 'bg-[var(--accent-soft)] text-[var(--accent-primary)]'
+      return 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
   }
 }
 
@@ -201,8 +203,9 @@ export function AddDownloadDialog({
   const [selectedDownloader, setSelectedDownloader] = useState('')
   const [downloaderTouched, setDownloaderTouched] = useState(false)
   const [savePath, setSavePath] = useState('')
-  const [dirPopoverOpen, setDirPopoverOpen] = useState(false)
   const [dirSuggestOpen, setDirSuggestOpen] = useState(false)
+  const [pathPickerOpen, setPathPickerOpen] = useState(false)
+  const savePathInputRef = useRef<HTMLInputElement | null>(null)
 
   // 手动模式双模输入
   const [manualInputTab, setManualInputTab] = useState<'url' | 'file'>('url')
@@ -269,8 +272,8 @@ export function AddDownloadDialog({
     setDownloaderTouched(false)
     setSelectedDownloader(defaultDownloader || '')
     setSavePath('')
-    setDirPopoverOpen(false)
     setDirSuggestOpen(false)
+    setPathPickerOpen(false)
     setManualInputTab('url')
     setManualUrls('')
     setManualTitle('')
@@ -651,7 +654,7 @@ export function AddDownloadDialog({
         <DialogContent size="md">
           <DialogHeader>
             <div className="flex items-center gap-2.5 min-w-0">
-              <span className="h-8 w-8 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-primary)] inline-flex items-center justify-center shrink-0">
+              <span className="h-8 w-8 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
                 <Download className="h-4 w-4" />
               </span>
               <div className="min-w-0">
@@ -676,155 +679,142 @@ export function AddDownloadDialog({
             {/* 区域 1：手动输入（磁力/直链 或 .torrent 上传） OR 预设种子摘要 */}
             {isManual ? (
               <div className="space-y-3">
-                {/* 双模切换槽 */}
-                <div className="mp-tab-groove grid grid-cols-2 gap-1 p-[3px] rounded-[10px]">
-                  <button
-                    type="button"
-                    onClick={() => setManualInputTab('url')}
-                    className={cn(
-                      'h-8 rounded-[7px] text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer border',
-                      manualInputTab === 'url'
-                        ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
-                        : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                    )}
-                  >
-                    <Link2 className="h-3.5 w-3.5" />
-                    磁力 / 种子链接
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setManualInputTab('file')}
-                    className={cn(
-                      'h-8 rounded-[7px] text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer border',
-                      manualInputTab === 'file'
-                        ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
-                        : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                    )}
-                  >
-                    <FileUp className="h-3.5 w-3.5" />
-                    上传 .torrent 文件
-                    {torrentFiles.length > 0 && (
-                      <Badge tone="accent" className="text-[10px] px-1 py-0">
-                        {torrentFiles.length}
-                      </Badge>
-                    )}
-                  </button>
-                </div>
+                {/* 双模切换槽（带平滑滑动指示器） */}
+                <SegmentedControl<'url' | 'file'>
+                  fullWidth
+                  size="md"
+                  roleMode="tab"
+                  ariaLabel="添加方式切换"
+                  value={manualInputTab}
+                  onValueChange={setManualInputTab}
+                  options={[
+                    { value: 'url', label: '磁力 / 种子链接', icon: <Link2 /> },
+                    {
+                      value: 'file',
+                      label: '上传 .torrent 文件',
+                      icon: <FileUp />,
+                      badge: torrentFiles.length > 0 ? torrentFiles.length : undefined,
+                    },
+                  ]}
+                />
 
-                {manualInputTab === 'url' ? (
-                  <div className="space-y-2.5">
-                    <div>
-                      <div className="flex items-center justify-between mb-1.5">
-                        <Label className="mb-0">种子 / 磁力链接（支持每行一条批量添加）</Label>
-                        {manualUrlLines.length > 0 && (
-                          <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
-                            {manualUrlLines.length} 条
-                          </span>
-                        )}
+                <div className="min-h-[156px]">
+                  {manualInputTab === 'url' ? (
+                    <div key="manual-url" className="space-y-2.5 mp-anim-tab-in">
+                      <div>
+                        <div className="flex items-center justify-between mb-1.5">
+                          <Label className="mb-0">种子 / 磁力链接（支持每行一条批量添加）</Label>
+                          {manualUrlLines.length > 0 && (
+                            <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
+                              {manualUrlLines.length} 条
+                            </span>
+                          )}
+                        </div>
+                        <Textarea
+                          rows={5}
+                          value={manualUrls}
+                          aria-label="种子或磁力链接"
+                          onChange={e => setManualUrls(e.target.value)}
+                          placeholder={'每行一条 magnet:?xt=urn:btih:... 或 https://.../download.torrent'}
+                          className="font-mono text-xs min-h-[126px]"
+                        />
                       </div>
-                      <Textarea
-                        rows={3}
-                        value={manualUrls}
-                        onChange={e => setManualUrls(e.target.value)}
-                        placeholder={'每行一条 magnet:?xt=urn:btih:... 或 https://.../download.torrent'}
-                        className="font-mono text-xs"
+                    </div>
+                  ) : (
+                    <div key="manual-file" className="space-y-2.5 mp-anim-tab-in">
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        accept=".torrent,application/x-bittorrent"
+                        multiple
+                        className="hidden"
+                        aria-label="选择 .torrent 种子文件"
+                        onChange={e => {
+                          if (e.target.files && e.target.files.length > 0) {
+                            void handleFilesSelected(e.target.files)
+                          }
+                          e.target.value = ''
+                        }}
                       />
-                    </div>
-                  </div>
-                ) : (
-                  <div className="space-y-2.5">
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept=".torrent,application/x-bittorrent"
-                      multiple
-                      className="hidden"
-                      aria-label="选择 .torrent 种子文件"
-                      onChange={e => {
-                        if (e.target.files && e.target.files.length > 0) {
-                          void handleFilesSelected(e.target.files)
-                        }
-                        e.target.value = ''
-                      }}
-                    />
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => fileInputRef.current?.click()}
-                      onKeyDown={e => {
-                        if (e.key === 'Enter' || e.key === ' ') {
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => fileInputRef.current?.click()}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault()
+                            fileInputRef.current?.click()
+                          }
+                        }}
+                        onDragOver={e => {
                           e.preventDefault()
-                          fileInputRef.current?.click()
-                        }
-                      }}
-                      onDragOver={e => {
-                        e.preventDefault()
-                        setDraggingOver(true)
-                      }}
-                      onDragLeave={e => {
-                        e.preventDefault()
-                        setDraggingOver(false)
-                      }}
-                      onDrop={handleDropFiles}
-                      className={cn(
-                        'rounded-xl border border-dashed px-4 py-6 text-center transition-colors cursor-pointer select-none',
-                        draggingOver
-                          ? 'border-[var(--accent-primary)] bg-[var(--accent-soft)]'
-                          : 'border-[var(--border-strong)] bg-[var(--surface-recessed)] hover:border-[var(--accent-primary)]/60 hover:bg-[var(--tile-hover-bg)]',
-                      )}
-                    >
-                      <Upload className="h-6 w-6 mx-auto mb-2 text-[var(--accent-primary)]" />
-                      <div className="text-[13px] font-medium text-[var(--fg-primary)]">
-                        点击选择或拖拽 .torrent 文件到此处
+                          setDraggingOver(true)
+                        }}
+                        onDragLeave={e => {
+                          e.preventDefault()
+                          setDraggingOver(false)
+                        }}
+                        onDrop={handleDropFiles}
+                        className={cn(
+                          'min-h-[148px] flex flex-col items-center justify-center rounded-xl border border-dashed px-4 py-5 text-center transition-all duration-150 cursor-pointer select-none',
+                          draggingOver
+                            ? 'border-[var(--accent-primary)] bg-[var(--accent-soft)] scale-[1.005]'
+                            : 'border-[var(--border-strong)] bg-[var(--surface-recessed)] hover:border-[var(--accent-primary)]/60 hover:bg-[var(--tile-hover-bg)]',
+                        )}
+                      >
+                        <Upload className="h-6 w-6 mx-auto mb-2 text-[var(--accent-text)]" />
+                        <div className="text-[13px] font-medium text-[var(--fg-primary)]">
+                          点击选择或拖拽 .torrent 文件到此处
+                        </div>
+                        <div className="mt-1 text-[11.5px] text-[var(--fg-muted)]">
+                          支持单选或多选批量上传，读取后安全推送至下载器
+                        </div>
                       </div>
-                      <div className="mt-1 text-[11.5px] text-[var(--fg-muted)]">
-                        支持单选或多选批量上传，读取后安全推送至下载器
-                      </div>
-                    </div>
 
-                    {torrentFiles.length > 0 && (
-                      <div className="mp-well overflow-hidden">
-                        <div className="px-3 py-1.5 border-b border-[var(--mp-hairline)] flex items-center justify-between text-xs">
-                          <span className="font-medium text-[var(--fg-secondary)]">
-                            已选择 {torrentFiles.length} 个种子文件
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setTorrentFiles([])}
-                            className="text-[11px] text-[var(--fg-muted)] hover:text-[var(--status-err)] cursor-pointer"
-                          >
-                            清空
-                          </button>
-                        </div>
-                        <div className="max-h-36 overflow-y-auto divide-y divide-[var(--mp-hairline)]">
-                          {torrentFiles.map((tf, idx) => (
-                            <div
-                              key={`${tf.name}-${idx}`}
-                              className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                      {torrentFiles.length > 0 && (
+                        <div className="mp-well overflow-hidden mp-anim-fade-in">
+                          <div className="px-3 py-1.5 border-b border-[var(--mp-hairline)] flex items-center justify-between text-xs">
+                            <span className="font-medium text-[var(--fg-secondary)]">
+                              已选择 {torrentFiles.length} 个种子文件
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setTorrentFiles([])}
+                              className="text-[11px] text-[var(--fg-muted)] hover:text-[var(--status-err)] cursor-pointer transition-colors"
                             >
-                              <div className="min-w-0 flex-1">
-                                <div className="font-medium text-[var(--fg-primary)] truncate" title={tf.name}>
-                                  {tf.name}
-                                </div>
-                                <div className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
-                                  {formatBytes(tf.size)}
-                                </div>
-                              </div>
-                              <button
-                                type="button"
-                                aria-label={`移除 ${tf.name}`}
-                                onClick={() => setTorrentFiles(prev => prev.filter((_, i) => i !== idx))}
-                                className="h-6 w-6 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--status-err-soft)] hover:text-[var(--status-err)] cursor-pointer shrink-0"
+                              清空
+                            </button>
+                          </div>
+                          <div className="max-h-36 overflow-y-auto divide-y divide-[var(--mp-hairline)]">
+                            {torrentFiles.map((tf, idx) => (
+                              <div
+                                key={`${tf.name}-${idx}`}
+                                className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
                               >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
-                          ))}
+                                <div className="min-w-0 flex-1">
+                                  <div className="font-medium text-[var(--fg-primary)] truncate" title={tf.name}>
+                                    {tf.name}
+                                  </div>
+                                  <div className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
+                                    {formatBytes(tf.size)}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  aria-label={`移除 ${tf.name}`}
+                                  onClick={() => setTorrentFiles(prev => prev.filter((_, i) => i !== idx))}
+                                  className="h-6 w-6 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--status-err-soft)] hover:text-[var(--status-err)] cursor-pointer transition-colors shrink-0"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
                         </div>
-                      </div>
-                    )}
-                  </div>
-                )}
+                      )}
+                    </div>
+                  )}
+                </div>
 
                 {/* 可选标题 / 分类 / 标签 */}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
@@ -835,6 +825,7 @@ export function AddDownloadDialog({
                       disabled={isManualBatch}
                       onChange={e => setManualTitle(e.target.value)}
                       placeholder={isManualBatch ? '批量模式自动识别' : '留空自动识别'}
+                      aria-label="种子标题"
                     />
                   </div>
                   <div>
@@ -843,6 +834,7 @@ export function AddDownloadDialog({
                       value={manualCategory}
                       onChange={e => setManualCategory(e.target.value)}
                       placeholder="可选，如 Movie"
+                      aria-label="分类"
                     />
                   </div>
                   <div>
@@ -851,6 +843,7 @@ export function AddDownloadDialog({
                       value={manualLabels}
                       onChange={e => setManualLabels(e.target.value)}
                       placeholder="MoviePilot, 4K"
+                      aria-label="标签"
                     />
                   </div>
                 </div>
@@ -877,17 +870,17 @@ export function AddDownloadDialog({
                           </div>
                           <div className="flex items-center gap-1.5 flex-wrap">
                             {t.site_name && (
-                              <span className="text-[10.5px] text-[var(--fg-muted)]">{t.site_name}</span>
+                              <span className="text-[11px] text-[var(--fg-muted)]">{t.site_name}</span>
                             )}
                             {m?.season_episode && (
-                              <span className="px-1.5 py-0 rounded bg-[var(--tile-bg)] text-[10.5px] font-mono text-[var(--fg-secondary)]">
+                              <span className="px-1.5 py-0 rounded bg-[var(--tile-bg)] text-[11px] font-mono text-[var(--fg-secondary)]">
                                 {m.season_episode}
                               </span>
                             )}
                             {promo && (
                               <span
                                 className={cn(
-                                  'px-1.5 py-0 rounded text-[10.5px] font-semibold',
+                                  'px-1.5 py-0 rounded text-[11px] font-semibold',
                                   getPromotionPillClass(promo),
                                 )}
                               >
@@ -919,7 +912,7 @@ export function AddDownloadDialog({
                     <Badge tone="neutral">{singleCtx.torrent_info.site_name}</Badge>
                   )}
                   {singleCtx.meta_info?.season_episode && (
-                    <span className="inline-flex items-center h-5 px-1.5 rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-primary)] text-[11px] font-semibold tabular-nums">
+                    <span className="inline-flex items-center h-5 px-1.5 rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-semibold tabular-nums">
                       {singleCtx.meta_info.season_episode}
                     </span>
                   )}
@@ -967,126 +960,118 @@ export function AddDownloadDialog({
               <div className="relative">
                 <Label>保存路径</Label>
                 <div className="flex items-center gap-1.5">
-                  <div className="relative flex-1 min-w-0">
-                    <Input
-                      value={savePath}
-                      onFocus={() => {
-                        if (directories.length > 0) setDirSuggestOpen(true)
-                      }}
-                      onBlur={() => {
-                        window.setTimeout(() => setDirSuggestOpen(false), 150)
-                      }}
-                      onChange={e => {
-                        setSavePath(e.target.value)
-                        if (directories.length > 0) setDirSuggestOpen(true)
-                      }}
-                      placeholder="留空使用下载器默认目录"
-                      className="font-mono text-xs"
-                    />
-                    {dirSuggestOpen && filteredDirectorySuggestions.length > 0 && (
-                      <div className="absolute left-0 right-0 top-full mt-1 z-30 rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] p-1 max-h-44 overflow-y-auto">
-                        {filteredDirectorySuggestions.map(dir => (
-                          <button
-                            key={dir.value}
-                            type="button"
-                            onMouseDown={e => {
-                              e.preventDefault()
-                              setSavePath(dir.value)
-                              setDirSuggestOpen(false)
-                            }}
-                            className={cn(
-                              'w-full px-2 py-1.5 rounded-md text-xs text-left truncate cursor-pointer transition-colors',
-                              savePath === dir.value
-                                ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] font-medium'
-                                : 'text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)]',
-                            )}
-                            title={dir.label}
-                          >
-                            {dir.label}
-                          </button>
-                        ))}
+                  <Popover open={dirSuggestOpen && directories.length > 0} onOpenChange={setDirSuggestOpen}>
+                    <PopoverTrigger asChild>
+                      <div className="relative flex-1 min-w-0">
+                        <Input
+                          ref={savePathInputRef}
+                          value={savePath}
+                          aria-label="保存路径"
+                          onFocus={() => {
+                            if (directories.length > 0) setDirSuggestOpen(true)
+                          }}
+                          onClick={() => {
+                            if (directories.length > 0) setDirSuggestOpen(true)
+                          }}
+                          onChange={e => {
+                            setSavePath(e.target.value)
+                            if (directories.length > 0) setDirSuggestOpen(true)
+                          }}
+                          onKeyDown={e => {
+                            if (e.key === 'Escape') setDirSuggestOpen(false)
+                          }}
+                          placeholder="留空使用下载器默认目录"
+                          className="font-mono text-xs"
+                        />
                       </div>
-                    )}
-                  </div>
-                  {directories.length > 0 && (
-                    <Popover open={dirPopoverOpen} onOpenChange={setDirPopoverOpen}>
-                      <PopoverTrigger asChild>
-                        <Button
-                          type="button"
-                          size="icon"
-                          variant="secondary"
-                          title="选择常用下载目录"
-                          aria-label="选择常用下载目录"
-                          className="h-8.5 w-8.5 shrink-0"
-                        >
-                          <Folder className="h-3.5 w-3.5" />
-                        </Button>
-                      </PopoverTrigger>
-                      <PopoverContent align="end" className="w-72 p-1.5 space-y-0.5">
-                        <div className="px-2 py-1 text-[11px] font-medium text-[var(--fg-muted)]">
-                          常用下载目录
-                        </div>
+                    </PopoverTrigger>
+                    <PopoverContent
+                      align="start"
+                      onOpenAutoFocus={e => e.preventDefault()}
+                      onInteractOutside={e => {
+                        if (savePathInputRef.current?.contains(e.target as Node)) {
+                          e.preventDefault()
+                        }
+                      }}
+                      className="w-[var(--radix-popover-trigger-width)] min-w-[260px] p-1.5 space-y-0.5"
+                    >
+                      <div className="px-2 py-1 text-[11px] font-medium text-[var(--fg-muted)]">
+                        常用下载目录
+                      </div>
+                      <div className="max-h-56 overflow-y-auto space-y-0.5 pr-0.5">
                         <button
                           type="button"
                           onClick={() => {
                             setSavePath('')
-                            setDirPopoverOpen(false)
+                            setDirSuggestOpen(false)
                           }}
-                          className="w-full px-2 py-1.5 rounded-md text-xs text-left text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer"
+                          className={cn(
+                            'w-full px-2 py-1.5 rounded-md text-xs text-left cursor-pointer transition-colors',
+                            savePath.trim() === ''
+                              ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
+                              : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
+                          )}
                         >
                           留空（使用下载器默认目录）
                         </button>
-                        {directories.map(dir => (
-                          <button
-                            key={dir.value}
-                            type="button"
-                            onClick={() => {
-                              setSavePath(dir.value)
-                              setDirPopoverOpen(false)
-                            }}
-                            className={cn(
-                              'w-full px-2 py-1.5 rounded-md text-xs text-left truncate cursor-pointer transition-colors',
-                              savePath === dir.value
-                                ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] font-medium'
-                                : 'text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)]',
-                            )}
-                            title={dir.label}
-                          >
-                            {dir.label}
-                          </button>
-                        ))}
-                      </PopoverContent>
-                    </Popover>
-                  )}
+                        {filteredDirectorySuggestions.map(dir => {
+                          const hasAlias = dir.label !== dir.value && dir.label.endsWith(`(${dir.value})`)
+                          const aliasTitle = hasAlias ? dir.label.slice(0, -(` (${dir.value})`).length).trim() : ''
+                          return (
+                            <button
+                              key={dir.value}
+                              type="button"
+                              aria-label={dir.label}
+                              onClick={() => {
+                                setSavePath(dir.value)
+                                setDirSuggestOpen(false)
+                              }}
+                              className={cn(
+                                'w-full px-2 py-1.5 rounded-md text-left cursor-pointer transition-colors flex flex-col gap-0.5',
+                                savePath === dir.value
+                                  ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
+                                  : 'text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)]',
+                              )}
+                              title={dir.label}
+                            >
+                              {aliasTitle ? (
+                                <>
+                                  <span className="text-xs leading-4 truncate">{aliasTitle}</span>
+                                  <span className="text-[11px] font-mono leading-3.5 text-[var(--fg-muted)] truncate">
+                                    {dir.value}
+                                  </span>
+                                </>
+                              ) : (
+                                <span className="text-xs font-mono leading-4 truncate">{dir.value}</span>
+                              )}
+                            </button>
+                          )
+                        })}
+                        {filteredDirectorySuggestions.length === 0 && (
+                          <div className="px-2 py-2 text-[11px] text-[var(--fg-muted)]">无匹配常用目录，将直接使用输入路径</div>
+                        )}
+                      </div>
+                    </PopoverContent>
+                  </Popover>
+                  <Button
+                    type="button"
+                    size="icon"
+                    variant="secondary"
+                    title="浏览选择目录"
+                    aria-label="浏览选择目录"
+                    onClick={() => {
+                      setDirSuggestOpen(false)
+                      setPathPickerOpen(true)
+                    }}
+                    className="h-8.5 w-8.5 shrink-0"
+                  >
+                    <Folder className="h-3.5 w-3.5" />
+                  </Button>
                 </div>
               </div>
             </div>
 
-            {/* 快捷目录胶囊行 */}
-            {directories.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] text-[var(--fg-muted)]">快捷目录：</span>
-                {directories.slice(0, 6).map(dir => {
-                  const active = savePath === dir.value
-                  return (
-                    <button
-                      key={dir.value}
-                      type="button"
-                      onClick={() => setSavePath(active ? '' : dir.value)}
-                      title={dir.label}
-                      className={cn(
-                        'mp-tile h-6 px-2 rounded-md text-[11px] max-w-[220px] truncate cursor-pointer',
-                        active && 'is-selected text-[var(--accent-primary)] font-medium',
-                      )}
-                    >
-                      {dir.label}
-                    </button>
-                  )
-                })}
-              </div>
-            )}
-
-            {/* 区域 3：折叠「高级媒体绑定」区（单条推送时可用） */}
+            {/* 区域 3：折叠「高级媒体绑定」区（单条推送时可用，平滑展开收起） */}
             {!isPresetBatch && !isManualBatch && (
               <div className="mp-well overflow-hidden">
                 <button
@@ -1095,11 +1080,12 @@ export function AddDownloadDialog({
                   className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer transition-colors"
                 >
                   <span className="inline-flex items-center gap-1.5">
-                    {advancedOpen ? (
-                      <ChevronDown className="h-3.5 w-3.5" />
-                    ) : (
-                      <ChevronRight className="h-3.5 w-3.5" />
-                    )}
+                    <ChevronRight
+                      className={cn(
+                        'h-3.5 w-3.5 transition-transform duration-200 ease-[cubic-bezier(0.2,0,0,1)]',
+                        advancedOpen && 'rotate-90 text-[var(--accent-text)]',
+                      )}
+                    />
                     高级媒体绑定（手动指定 TMDB / 豆瓣 / Bangumi ID）
                   </span>
                   {mediaId.trim() && (
@@ -1108,7 +1094,7 @@ export function AddDownloadDialog({
                     </Badge>
                   )}
                 </button>
-                {advancedOpen && (
+                <Collapsible open={advancedOpen}>
                   <div className="px-3.5 pb-3.5 pt-2 border-t border-[var(--mp-hairline)] space-y-3">
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                       <div>
@@ -1140,14 +1126,14 @@ export function AddDownloadDialog({
                       </div>
                     </div>
                     {pickedMediaMeta && (
-                      <div className="text-[11.5px] text-[var(--accent-primary)] flex items-center gap-1.5">
+                      <div className="text-[11.5px] text-[var(--accent-text)] flex items-center gap-1.5">
                         <span>已绑定媒体：</span>
                         <span className="font-medium text-[var(--fg-primary)]">{pickedMediaMeta.title}</span>
                         {pickedMediaMeta.type && <Badge tone="neutral">{pickedMediaMeta.type}</Badge>}
                       </div>
                     )}
                   </div>
-                )}
+                </Collapsible>
               </div>
             )}
           </DialogBody>
@@ -1169,6 +1155,22 @@ export function AddDownloadDialog({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* 本地保存路径树形目录选择器 */}
+      <StoragePathPickerDialog
+        open={pathPickerOpen}
+        onOpenChange={setPathPickerOpen}
+        storage="local"
+        initialPath={savePath}
+        storageOptions={[{ value: 'local', label: '本地存储' }]}
+        presets={directories.map(d => ({ storage: 'local', value: d.value, label: d.label }))}
+        title="选择下载保存目录"
+        allowClear
+        onSelect={res => {
+          setSavePath(res.path)
+          setPathPickerOpen(false)
+        }}
+      />
 
       {/* 未识别资源应用内二次确认弹窗（替代 window.confirm，确认后携 allow_unrecognized 重试） */}
       <Dialog

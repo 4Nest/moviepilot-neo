@@ -171,6 +171,7 @@ export function MediaIdSelectorDialog({
                 autoFocus
                 value={keyword}
                 onChange={e => setKeyword(e.target.value)}
+                aria-label="搜索媒体关键词"
                 placeholder="输入片名、番名或关键词搜索..."
                 className="pl-8"
               />
@@ -281,6 +282,7 @@ export function MediaIdField({
             value={value}
             onChange={e => onChange(e.target.value)}
             disabled={disabled}
+            aria-label={getMediaIdLabel(source)}
             placeholder={placeholder || `留空自动识别，或点击右侧搜索 ${getMediaIdLabel(source)}`}
             className="font-mono text-xs pr-7"
           />

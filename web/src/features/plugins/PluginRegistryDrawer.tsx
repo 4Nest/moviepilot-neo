@@ -270,7 +270,7 @@ export function PluginRegistryDrawer({
                     className={cn(
                       'h-6.5 px-2.5 rounded-md text-xs font-medium transition-colors cursor-pointer',
                       trustFilter === item.id
-                        ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)]'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
                         : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
                     )}
                   >

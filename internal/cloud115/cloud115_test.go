@@ -552,15 +552,29 @@ func TestTreeSyncLifeEventOpenAPIFallbackAndCIDHeal(t *testing.T) {
 					"paths":         []map[string]any{{"file_id": "0", "file_name": "根目录"}, {"file_id": "10", "file_name": "media"}},
 				},
 			})
-		case "/user/life_list":
+		case "/behavior/detail":
+			nowTS := time.Now().Unix()
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"state": true,
+				"code":  0,
 				"data": map[string]any{
-					"next_cursor": time.Now().Unix(),
+					"count":     3,
+					"next_page": false,
 					"list": []map[string]any{
+						// 浏览视频事件（type=8）必须被忽略，不污染目录树
 						{
-							"id": "e1", "type": 1, "file_id": "992", "parent_id": "99",
-							"file_name": "ep02.mkv", "pick_code": "pc992", "file_size": 3000, "file_category": 1, "update_time": time.Now().Unix(),
+							"id": "e-browse", "type": 8, "file_id": "11", "parent_id": "10",
+							"file_name": "ep01.mkv", "pick_code": "pc11", "file_size": 1000, "file_category": 1, "update_time": nowTS,
+						},
+						// 上传新文件（type=2）到未缓存父目录 99 -> 触发单点自愈
+						{
+							"id": "e1", "type": 2, "file_id": "992", "parent_id": "99",
+							"file_name": "ep02.mkv", "pick_code": "pc992", "file_size": 3000, "file_category": 1, "update_time": nowTS,
+						},
+						// 旧事件（update_time < cursor）用于验证截断
+						{
+							"id": "e-old", "type": 22, "file_id": "11", "parent_id": "10",
+							"file_name": "ep01.mkv", "file_category": 1, "update_time": nowTS - 3600,
 						},
 					},
 				},
@@ -569,7 +583,7 @@ func TestTreeSyncLifeEventOpenAPIFallbackAndCIDHeal(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// 场景 A：Cookie + OpenAPI -> 走 LifeEvent + 缺失 parent_cid=99 单点自愈
+	// 场景 A：Cookie + OpenAPI -> 走 /behavior/detail LifeEvent + 缺失 parent_cid=99 单点自愈 + 忽略 browse 事件 + 同秒幂等去重
 	cli := NewClient(Config{
 		StorageSlug:    "u115",
 		OpenAPIBaseURL: srv.URL,
@@ -592,8 +606,16 @@ func TestTreeSyncLifeEventOpenAPIFallbackAndCIDHeal(t *testing.T) {
 	if len(inc.HealedCID) != 1 || inc.HealedCID[0] != "99" {
 		t.Fatalf("期望对缺失父 cid=99 触发单点自愈，实际 healed=%v", inc.HealedCID)
 	}
+	if len(inc.Changes) != 1 || inc.Changes[0].RemoteFileID != "992" || inc.Changes[0].Kind != TreeChangeAdd {
+		t.Fatalf("期望仅产生 1 条 992 add 变更（忽略 type=8 浏览与过期删除），实际=%+v", inc.Changes)
+	}
 	if node, _ := cli.TreeStore().GetByFileID(context.Background(), "u115", "992"); node == nil || !strings.HasSuffix(node.CloudPath, "/media/Season 01/ep02.mkv") {
 		t.Fatalf("自愈后新节点路径错误: %+v", node)
+	}
+	// 同秒再次同步应被事件 ID 去重，不重复产生事件
+	inc2, err := syncer.SyncIncremental(context.Background())
+	if err != nil || inc2.Mode != "life_event" || len(inc2.Changes) != 0 {
+		t.Fatalf("同秒重复拉取应幂等返回 0 变更: err=%v res=%+v", err, inc2)
 	}
 
 	// 场景 B：仅 OpenAPI（无 Cookie）-> 自动降级 P2 监控目录巡检
@@ -608,6 +630,92 @@ func TestTreeSyncLifeEventOpenAPIFallbackAndCIDHeal(t *testing.T) {
 	pollRes, err := syncOpen.SyncIncremental(context.Background())
 	if err != nil || pollRes.Mode != "openapi_poll" || len(pollRes.Changes) != 1 {
 		t.Fatalf("纯 OpenAPI 降级巡检失败: err=%v res=%+v", err, pollRes)
+	}
+}
+
+func TestTreeSyncLifeEventOrderTypesAndErrorDetail(t *testing.T) {
+	nowTS := time.Now().Unix()
+	var gotDateParam string
+	returnErr := false
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/behavior/detail" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if returnErr {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": false,
+				"errno": 99,
+				"error": "请重新登录",
+			})
+			return
+		}
+		gotDateParam = r.URL.Query().Get("date")
+		// 模拟 115 倒序返回：最新(delete 22) -> 改名(24) -> 上传(2) -> 建目录(17)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"state": true,
+			"code":  0,
+			"data": map[string]any{
+				"count":     4,
+				"next_page": false,
+				"list": []map[string]any{
+					{"id": "ev4", "type": 22, "file_id": "201", "parent_id": "200", "file_name": "temp.mkv", "file_category": 1, "update_time": nowTS + 3},
+					{"id": "ev3", "type": 24, "file_id": "202", "parent_id": "200", "file_name": "final.mkv", "pick_code": "pc202", "file_size": 4096, "file_category": 1, "update_time": nowTS + 2},
+					{"id": "ev2", "type": 2, "file_id": "201", "parent_id": "200", "file_name": "temp.mkv", "pick_code": "pc201", "file_size": 1024, "file_category": 1, "update_time": nowTS + 1},
+					{"id": "ev1", "type": 17, "file_id": "200", "parent_id": "0", "file_name": "Anime", "pick_code": "pc200", "file_category": 0, "update_time": nowTS},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{
+		StorageSlug:   "u115",
+		WebAPIBaseURL: srv.URL,
+		Cookies:       []CookieCredential{{ID: "c1", App: AppWeb, Cookie: "UID=1;CID=2;SEID=3"}},
+		APIQPS:        100,
+	})
+	defer cli.Close()
+	_ = cli.TreeStore().SetCursor(context.Background(), "u115", nowTS)
+
+	syncer := NewTreeSynchronizer(cli, nil)
+	res, err := syncer.SyncIncremental(context.Background())
+	if err != nil || res.Mode != "life_event" {
+		t.Fatalf("正序重放同步失败: err=%v res=%+v", err, res)
+	}
+	if gotDateParam == "" {
+		t.Fatalf("当日增量应携带 date=YYYY-MM-DD 加速查询")
+	}
+	// 正序执行：ev1(17 new_folder add) -> ev2(2 upload add) -> ev3(24 rename) -> ev4(22 delete)
+	if len(res.Changes) != 4 {
+		t.Fatalf("期望 4 条事件，实际 %d: %+v", len(res.Changes), res.Changes)
+	}
+	if res.Changes[0].Kind != TreeChangeAdd || !res.Changes[0].IsDir || res.Changes[0].CloudPath != "/Anime/" {
+		t.Fatalf("ev1 type=17 应为新增目录 /Anime/，实际=%+v", res.Changes[0])
+	}
+	if res.Changes[1].Kind != TreeChangeAdd || res.Changes[1].CloudPath != "/Anime/temp.mkv" {
+		t.Fatalf("ev2 应在建目录之后直接命中缓存，实际=%+v", res.Changes[1])
+	}
+	if res.Changes[2].Kind != TreeChangeRename || res.Changes[2].CloudPath != "/Anime/final.mkv" {
+		t.Fatalf("ev3 type=24 应为改名事件，实际=%+v", res.Changes[2])
+	}
+	if res.Changes[3].Kind != TreeChangeDelete || res.Changes[3].OldCloudPath != "/Anime/temp.mkv" {
+		t.Fatalf("ev4 type=22 应为删除事件，实际=%+v", res.Changes[3])
+	}
+	// 201 应已从树缓存删除（未被倒序复活），200 与 202 保留
+	if n, _ := cli.TreeStore().GetByFileID(context.Background(), "u115", "201"); n != nil {
+		t.Fatalf("已删除节点 201 不应残留在缓存树中: %+v", n)
+	}
+	if n, _ := cli.TreeStore().GetByFileID(context.Background(), "u115", "200"); n == nil {
+		t.Fatalf("新建目录 200 应保留在缓存树中")
+	}
+
+	// 验证失败响应透传 errno 与 error 文案
+	returnErr = true
+	_, err = syncer.SyncIncremental(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "errno=99") || !strings.Contains(err.Error(), "请重新登录") {
+		t.Fatalf("错误信息应透传 errno 与文案，实际: %v", err)
 	}
 }
 

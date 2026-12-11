@@ -91,9 +91,6 @@ func (s *Server) enrichSubscribeViews(subs []*chain.SubscribeRecord) {
 			continue
 		}
 		if sub.DecisionSummary != nil {
-			if strings.TrimSpace(sub.DecisionSummary.NextAirDate) != "" {
-				sub.NextAirDate = strings.TrimSpace(sub.DecisionSummary.NextAirDate)
-			}
 			// 返回给前端前深拷贝脱敏（不改动原记录，保证 ForceApproveCandidate 仍可使用完整下载链接）
 			sub.DecisionSummary = sanitizeDecisionHistoryForAPI(sub.DecisionSummary)
 		}
@@ -111,25 +108,6 @@ func (s *Server) enrichSubscribeViews(subs []*chain.SubscribeRecord) {
 			if sub.TargetStorage == "" {
 				if v, ok := sub.Note["target_storage"].(string); ok {
 					sub.TargetStorage = v
-				}
-			}
-			if !sub.EarlyRelease {
-				if v, ok := sub.Note["early_release"].(bool); ok {
-					sub.EarlyRelease = v
-				}
-			}
-			if sub.EarlyReleaseDays <= 0 {
-				switch v := sub.Note["early_release_days"].(type) {
-				case float64:
-					if int(v) > 0 {
-						sub.EarlyReleaseDays = int(v)
-						sub.EarlyRelease = true
-					}
-				case int:
-					if v > 0 {
-						sub.EarlyReleaseDays = v
-						sub.EarlyRelease = true
-					}
 				}
 			}
 		}
@@ -201,9 +179,12 @@ func (s *Server) handleSubscribeRefresh(w http.ResponseWriter, r *http.Request) 
 		if subs, err := s.deps.SubscribeRepo.ListActiveSubscribes(r.Context()); err == nil && len(subs) > 0 {
 			rssSiteIDs, explicitEmpty := s.readRssSiteIDs(r.Context())
 			if !explicitEmpty || len(rssSiteIDs) > 0 {
-				if torrents, ferr := s.deps.SiteChain.FetchRSSFeeds(r.Context(), rssSiteIDs, 4); ferr == nil && len(torrents) > 0 {
-					rssFetched = len(torrents)
-					rssMatched, _ = s.deps.SubscribeChain.ProcessRSSBatch(r.Context(), torrents)
+				targetSiteIDs, hasActive := chain.CollectSubscribedRSSSiteIDs(subs, rssSiteIDs)
+				if hasActive {
+					if torrents, ferr := s.deps.SiteChain.FetchRSSFeeds(r.Context(), targetSiteIDs, 4); ferr == nil && len(torrents) > 0 {
+						rssFetched = len(torrents)
+						rssMatched, _ = s.deps.SubscribeChain.ProcessRSSBatch(r.Context(), torrents)
+					}
 				}
 			}
 		}
@@ -270,7 +251,6 @@ var subscribeBoolFields = []string{
 	"include_variants",
 	"backfill_on_first_download",
 	"manual_total_episode",
-	"early_release",
 }
 
 func coerceFlexBool(v any) (bool, bool) {
@@ -434,10 +414,7 @@ func (s *Server) handleAddSubscribe(w http.ResponseWriter, r *http.Request) {
 		}
 		rec.Note["explicit_season_zero"] = true
 	}
-	if rec.EarlyReleaseDays > 0 {
-		rec.EarlyRelease = true
-	}
-	if rec.ReleaseGroup != "" || rec.EpisodeOffset != "" || rec.TargetStorage != "" || rec.EarlyRelease || rec.EarlyReleaseDays > 0 {
+	if rec.ReleaseGroup != "" || rec.EpisodeOffset != "" || rec.TargetStorage != "" {
 		if rec.Note == nil {
 			rec.Note = map[string]any{}
 		}
@@ -449,12 +426,6 @@ func (s *Server) handleAddSubscribe(w http.ResponseWriter, r *http.Request) {
 		}
 		if rec.TargetStorage != "" {
 			rec.Note["target_storage"] = rec.TargetStorage
-		}
-		if rec.EarlyRelease {
-			rec.Note["early_release"] = true
-		}
-		if rec.EarlyReleaseDays > 0 {
-			rec.Note["early_release_days"] = rec.EarlyReleaseDays
 		}
 	}
 	if s.deps.SubscribeChain == nil {
@@ -469,44 +440,6 @@ func (s *Server) handleAddSubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "添加订阅成功", Data: map[string]any{"id": id}})
 	s.invalidateSubscribeCalendarCache()
-
-	// 新建非暂停/非待定订阅后立即异步触发首搜（不阻塞 HTTP 返回；若进程重启未跑完，状态仍为 'N' 由 5 分钟新建任务自动兜底）
-	if rec.State != chain.SubscribeStatePaused && rec.State != chain.SubscribeStatePending {
-		subChain := s.deps.SubscribeChain
-		subName := rec.Name
-		subSeason := rec.Season
-		subLogs := s.deps.Logs
-		go func() {
-			bgCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-			defer cancel()
-			startAt := time.Now()
-			if subLogs != nil {
-				subLogs.Logger(domain.ScopeSubscribe).DebugContext(bgCtx, "新建订阅触发自动首搜", "sub_id", id, "name", subName, "season", subSeason)
-			}
-			round, serr := subChain.ExecuteSubscribeSearch(bgCtx, id, "immediate", nil)
-			s.invalidateSubscribeCalendarCache()
-			if subLogs != nil {
-				if serr != nil {
-					subLogs.Logger(domain.ScopeSubscribe).WarnContext(bgCtx, "新建订阅自动首搜失败，将由定时任务重试",
-						"sub_id", id,
-						"name", subName,
-						"season", subSeason,
-						"reason", serr.Error(),
-						"span_ms", time.Since(startAt).Milliseconds(),
-					)
-				} else if round != nil {
-					subLogs.Logger(domain.ScopeSubscribe).InfoContext(bgCtx, "新建订阅自动首搜完成",
-						"sub_id", id,
-						"name", subName,
-						"season", subSeason,
-						"count", round.TotalFound,
-						"selected", round.SelectedCount,
-						"span_ms", time.Since(startAt).Milliseconds(),
-					)
-				}
-			}
-		}()
-	}
 }
 
 func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
@@ -707,43 +640,6 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 	if present["backfill_on_first_download"] {
 		merged.BackfillOnFirstDL = rec.BackfillOnFirstDL
 	}
-	if present["early_release"] {
-		merged.EarlyRelease = rec.EarlyRelease
-		if !rec.EarlyRelease {
-			merged.EarlyReleaseDays = 0
-		}
-		if merged.Note == nil {
-			merged.Note = map[string]any{}
-		}
-		if merged.EarlyRelease {
-			merged.Note["early_release"] = true
-		} else {
-			delete(merged.Note, "early_release")
-			delete(merged.Note, "early_release_days")
-		}
-	}
-	if present["early_release_days"] {
-		days := rec.EarlyReleaseDays
-		if days < 0 {
-			days = 0
-		}
-		if days > chain.MaxCalendarEarlyDays {
-			days = chain.MaxCalendarEarlyDays
-		}
-		merged.EarlyReleaseDays = days
-		if days > 0 {
-			merged.EarlyRelease = true
-		}
-		if merged.Note == nil {
-			merged.Note = map[string]any{}
-		}
-		if days > 0 {
-			merged.Note["early_release"] = true
-			merged.Note["early_release_days"] = days
-		} else {
-			delete(merged.Note, "early_release_days")
-		}
-	}
 	if present["user_note"] || present["note_is_string"] {
 		merged.UserNote = rec.UserNote
 		if merged.Note == nil {
@@ -758,10 +654,10 @@ func (s *Server) handleUpdateSubscribe(w http.ResponseWriter, r *http.Request) {
 		if merged.Note == nil {
 			merged.Note = map[string]any{}
 		}
-		// 仅合并用户非运行态键，绝不覆盖 missing_episodes / completed_episodes / existing_rel_paths / rss_unlocked_episodes
+		// 仅合并用户非运行态键，绝不覆盖 missing_episodes / completed_episodes / existing_rel_paths
 		for k, v := range rec.Note {
 			switch k {
-			case "missing_episodes", "completed_episodes", "existing_rel_paths", "rss_unlocked_episodes":
+			case "missing_episodes", "completed_episodes", "existing_rel_paths", "rss_unlocked_episodes", "early_release", "early_release_days":
 				continue
 			case "user_note":
 				if s, ok := v.(string); ok {
@@ -914,34 +810,52 @@ func (s *Server) handleSubscribeCalendar(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusOK, []any{})
 		return
 	}
-	out := make([]map[string]any, len(list))
-	if len(list) > 0 {
+	// 电影订阅无需播出日历，仅对剧集/动漫返回未来 7 天真实分集排期
+	tvList := make([]*chain.SubscribeRecord, 0, len(list))
+	for _, sub := range list {
+		if sub == nil || sub.Type == domain.MediaTypeMovie {
+			continue
+		}
+		tvList = append(tvList, sub)
+	}
+	days := parseIntQuery(r, "days", chain.DefaultBroadcastCalendarDays)
+	if days <= 0 {
+		days = chain.DefaultBroadcastCalendarDays
+	}
+	if days > 30 {
+		days = 30
+	}
+	out := make([]map[string]any, len(tvList))
+	if len(tvList) > 0 {
 		sem := make(chan struct{}, 16)
 		var wg sync.WaitGroup
-		for i, sub := range list {
+		for i, sub := range tvList {
 			wg.Add(1)
 			go func(idx int, rec *chain.SubscribeRecord) {
 				defer wg.Done()
 				sem <- struct{}{}
 				defer func() { <-sem }()
 				subCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-				plan := s.deps.SubscribeChain.PlanCalendarBackfill(subCtx, rec)
+				episodes := s.deps.SubscribeChain.BuildBroadcastSchedule(subCtx, rec, days)
 				cancel()
 				out[idx] = map[string]any{
 					"subscribe_id": rec.ID,
 					"name":         rec.Name,
 					"season":       rec.Season,
+					"poster":       rec.Poster,
 					"state":        rec.State,
-					"plan":         plan,
+					"episodes":     episodes,
 				}
 			}(i, sub)
 		}
 		wg.Wait()
 	}
-	s.subCalMu.Lock()
-	s.subCalItems = out
-	s.subCalExpiresAt = time.Now().Add(subscribeCalendarCacheTTL)
-	s.subCalMu.Unlock()
+	if days == chain.DefaultBroadcastCalendarDays {
+		s.subCalMu.Lock()
+		s.subCalItems = out
+		s.subCalExpiresAt = time.Now().Add(subscribeCalendarCacheTTL)
+		s.subCalMu.Unlock()
+	}
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -1149,20 +1063,8 @@ func (s *Server) handleSubscribeRecomputeProgress(w http.ResponseWriter, r *http
 		writeDetailError(w, http.StatusForbidden, "无权重算他人订阅进度")
 		return
 	}
-	plan := s.deps.SubscribeChain.PlanCalendarBackfill(r.Context(), sub)
 	if sub.TotalEpisode <= 0 {
-		maxEp := 0
-		for _, ep := range plan.TargetEpisodes {
-			if ep > maxEp {
-				maxEp = ep
-			}
-		}
-		for _, ep := range plan.UnairedEpisodes {
-			if ep > maxEp {
-				maxEp = ep
-			}
-		}
-		if maxEp > 0 {
+		if maxEp := s.deps.SubscribeChain.ResolveSeasonEpisodeCount(r.Context(), sub); maxEp > 0 {
 			sub.TotalEpisode = maxEp
 		}
 	}

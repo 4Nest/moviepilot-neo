@@ -309,17 +309,16 @@ func TestStrmGeneratorBDMVGuardSyncCleanAndLifeEvent(t *testing.T) {
 	_ = os.WriteFile(orphanPath, []byte("http://stale\n"), 0o644)
 	_ = os.WriteFile(keepSubPath, []byte("keep-me"), 0o644)
 
-	// 1. 默认跳过 BDMV + sync_clean 清理孤儿但保护伴生字幕
+	// 1. 始终跳过全部 BDMV 目录（不拆分零碎 .m2ts）+ sync_clean 清理孤儿但保护伴生字幕
 	st1, err := gen.RunSync(ctx, strm.GenerateRequest{
-		Mappings:           []strm.SyncMapping{mapping},
-		Mode:               strm.GenerateModeSyncClean,
-		BDMVMainStreamStrm: false,
+		Mappings: []strm.SyncMapping{mapping},
+		Mode:     strm.GenerateModeSyncClean,
 	})
 	if err != nil {
 		t.Fatalf("Generator RunSync 失败: %v", err)
 	}
 	if st1.Created != 1 || st1.SkippedBDMV != 2 || st1.CleanedOrphans != 1 {
-		t.Fatalf("默认扫描应创建 1 条普通视频、跳过 2 个 BDMV、清理 1 条孤儿，实际=%+v", st1)
+		t.Fatalf("扫描应创建 1 条普通视频、跳过 2 个 BDMV、清理 1 条孤儿，实际=%+v", st1)
 	}
 	if _, err := os.Stat(orphanPath); !os.IsNotExist(err) {
 		t.Fatalf("sync_clean 应清理孤儿 %s", orphanPath)
@@ -327,22 +326,9 @@ func TestStrmGeneratorBDMVGuardSyncCleanAndLifeEvent(t *testing.T) {
 	if _, err := os.Stat(keepSubPath); err != nil {
 		t.Fatalf("sync_clean 严禁误删受保护伴生字幕 %s", keepSubPath)
 	}
-
-	// 2. 开启 BDMVMainStreamStrm=true -> 仅给单段主正片 SingleBD 生成 1 条 .strm，仍跳过多段切分 SplitBD
-	st2, err := gen.RunSync(ctx, strm.GenerateRequest{
-		Mappings:           []strm.SyncMapping{mapping},
-		Mode:               strm.GenerateModeIncremental,
-		BDMVMainStreamStrm: true,
-	})
-	if err != nil {
-		t.Fatalf("开启 BDMVMainStreamStrm 扫描失败: %v", err)
-	}
-	if st2.Created != 1 || st2.Unchanged != 1 || st2.SkippedBDMV != 1 {
-		t.Fatalf("开启单正片 BDMV 开关应新建 1 条 SingleBD、未变 1 条、跳过 1 条无缝分支 SplitBD，实际=%+v", st2)
-	}
 	singleBDStrm := filepath.Join(strmRoot, "Movies", "SingleBD (2025)", "SingleBD (2025).strm")
-	if raw, err := os.ReadFile(singleBDStrm); err != nil || !strings.Contains(string(raw), "pc_sb_main") {
-		t.Fatalf("单正片 BDMV STRM 未正确生成或未指向主正片: raw=%q err=%v", string(raw), err)
+	if _, err := os.Stat(singleBDStrm); !os.IsNotExist(err) {
+		t.Fatalf("BDMV 原盘目录不应生成 STRM: %s", singleBDStrm)
 	}
 
 	// 3. 验证 EventCloudLifeEvent 实时驱动 add -> rename(伴生字幕跟随) -> delete(保护伴生) & 拦截 /BT

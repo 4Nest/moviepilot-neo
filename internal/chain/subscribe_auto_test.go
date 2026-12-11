@@ -143,7 +143,7 @@ func TestSubscribeNewStateTransitionAndIdempotentNewSub(t *testing.T) {
 			Parsed:  &domain.ParsedMedia{BeginSeason: &s2, BeginEpisode: &s2, ResourcePix: "2160p", ResourceType: "WEB-DL"},
 		},
 	})
-	if err != nil || round2.SelectedCount != 0 || round2.DormantReason == "" {
+	if err != nil || round2.SelectedCount != 0 || round2.SkipReason == "" {
 		t.Fatalf("状态已为 'R' 时 new_sub 必须幂等跳过，实际 round=%+v err=%v", round2, err)
 	}
 

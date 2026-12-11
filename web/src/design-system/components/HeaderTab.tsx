@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ChevronLeft, ChevronRight } from 'lucide-react'
 import neoLogoPng from '@/assets/logos/neo-logo.png'
@@ -22,6 +22,35 @@ export interface HeaderTabProps {
   /** 强制原地内联渲染（不挂载到顶栏 Portal） */
   inline?: boolean
   className?: string
+  /** 页面名称（如「系统设定」），与当前页签拼成页面语义标题 `<h1>`：「系统设定 · 系统」 */
+  title?: string
+  /** 页面已自行渲染可见 `<h1>` 时传 false，避免重复标题 */
+  heading?: boolean
+}
+
+/**
+ * 页面语义标题：默认仅供读屏与标题导航（sr-only），`visible` 时按页面主标题样式可见渲染。
+ * 已使用 HeaderTab 的页面无需再放，HeaderTab 会自动输出。
+ */
+export function PageTitle({
+  children,
+  visible = false,
+  className,
+}: {
+  children: React.ReactNode
+  visible?: boolean
+  className?: string
+}) {
+  return (
+    <h1
+      className={cn(
+        visible ? 'text-[20px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-7' : 'sr-only',
+        className,
+      )}
+    >
+      {children}
+    </h1>
+  )
 }
 
 /**
@@ -29,11 +58,72 @@ export interface HeaderTabProps {
  * 桌面端自动通过 Portal 挂载到吸顶导航栏第二行（`#mp-header-tab-slot`），
  * 左侧为凹槽分段条（高 30px 按钮、9px 凹槽、超长滚轮与左右箭头滚动），右侧为 `.tab-header-append` 页面操作槽。
  */
-export function HeaderTab({ items, value, onChange, append, inline = false, className }: HeaderTabProps) {
+export function HeaderTab({
+  items,
+  value,
+  onChange,
+  append,
+  inline = false,
+  className,
+  title,
+  heading = true,
+}: HeaderTabProps) {
   const [slotEl, setSlotEl] = useState<HTMLElement | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const itemRefs = useRef<Record<string, HTMLButtonElement | null>>({})
+  const mountedRef = useRef(false)
   const [canScrollLeft, setCanScrollLeft] = useState(false)
   const [canScrollRight, setCanScrollRight] = useState(false)
+  const [indicator, setIndicator] = useState<{
+    left: number
+    width: number
+    top: number
+    height: number
+    animate: boolean
+  } | null>(null)
+
+  const measureIndicator = useCallback(
+    (allowAnimate: boolean) => {
+      const btn = itemRefs.current[value]
+      if (!btn || btn.offsetWidth <= 0 || btn.offsetHeight <= 0) {
+        setIndicator(null)
+        return
+      }
+      setIndicator(prev => {
+        const next = {
+          left: btn.offsetLeft,
+          width: btn.offsetWidth,
+          top: btn.offsetTop,
+          height: btn.offsetHeight,
+          animate: allowAnimate && prev !== null,
+        }
+        if (
+          prev &&
+          prev.left === next.left &&
+          prev.width === next.width &&
+          prev.top === next.top &&
+          prev.height === next.height
+        ) {
+          return prev
+        }
+        return next
+      })
+    },
+    [value],
+  )
+
+  useLayoutEffect(() => {
+    measureIndicator(mountedRef.current)
+    mountedRef.current = true
+  }, [measureIndicator, items.length, slotEl])
+
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => measureIndicator(false))
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [measureIndicator, slotEl])
 
   useEffect(() => {
     if (inline || typeof document === 'undefined') {
@@ -77,7 +167,7 @@ export function HeaderTab({ items, value, onChange, append, inline = false, clas
             type="button"
             onClick={() => scrollByDelta(-180)}
             aria-label="向左滚动标签"
-            className="mr-1 h-7 w-7 shrink-0 rounded-md flex items-center justify-center bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer"
+            className="mp-touch-target mr-1 h-7 w-7 shrink-0 rounded-md flex items-center justify-center bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer"
           >
             <ChevronLeft className="h-3.5 w-3.5" />
           </button>
@@ -112,28 +202,52 @@ export function HeaderTab({ items, value, onChange, append, inline = false, clas
             }
           }}
           role="tablist"
-          className="mp-tab-groove mp-no-scrollbar inline-flex items-center gap-0.5 overflow-x-auto max-w-full"
+          className="mp-tab-groove mp-no-scrollbar relative inline-flex items-center gap-0.5 overflow-x-auto max-w-full"
         >
+          {indicator && (
+            <span
+              aria-hidden="true"
+              className={cn(
+                'mp-tab-indicator pointer-events-none absolute left-0 top-0 rounded-[6px] bg-[var(--mp-tab-active-bg)] border border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]',
+                indicator.animate && 'transition-[transform,width] duration-200 ease-[cubic-bezier(0.2,0,0,1)]',
+              )}
+              style={{
+                width: `${indicator.width}px`,
+                height: `${indicator.height}px`,
+                transform: `translate3d(${indicator.left}px, ${indicator.top}px, 0)`,
+              }}
+            />
+          )}
           {items.map(item => {
             const active = item.value === value
             return (
               <button
                 key={item.value}
+                ref={el => {
+                  itemRefs.current[item.value] = el
+                }}
                 type="button"
                 role="tab"
                 aria-selected={active}
                 disabled={item.disabled}
                 onClick={() => onChange(item.value)}
                 className={cn(
-                  'h-[30px] px-[11px] rounded-[6px] inline-flex items-center gap-1.5 text-[13px] whitespace-nowrap shrink-0 transition-all duration-150 cursor-pointer border',
+                  'relative z-[1] h-[30px] px-[11px] rounded-[6px] inline-flex items-center gap-1.5 text-[13px] whitespace-nowrap shrink-0 transition-colors duration-150 cursor-pointer border',
                   active
-                    ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
+                    ? indicator
+                      ? 'bg-transparent text-[var(--fg-primary)] font-semibold border-transparent'
+                      : 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
                     : 'bg-transparent text-[var(--fg-secondary)] font-medium border-transparent hover:text-[var(--fg-primary)]',
                   item.disabled && 'opacity-45 pointer-events-none',
                 )}
               >
                 {item.icon && (
-                  <span className={cn('shrink-0 flex items-center [&>svg]:h-4 [&>svg]:w-4', active ? 'text-[var(--accent-primary)]' : 'text-[var(--fg-muted)]')}>
+                  <span
+                    className={cn(
+                      'shrink-0 flex items-center [&>svg]:h-4 [&>svg]:w-4 transition-colors duration-150',
+                      active ? 'text-[var(--accent-text)]' : 'text-[var(--fg-muted)]',
+                    )}
+                  >
                     {item.icon}
                   </span>
                 )}
@@ -141,9 +255,9 @@ export function HeaderTab({ items, value, onChange, append, inline = false, clas
                 {item.badge !== undefined && item.badge !== '' && (
                   <span
                     className={cn(
-                      'ml-0.5 px-1.5 h-[18px] rounded-[5px] text-[11px] font-medium tabular-nums inline-flex items-center justify-center',
+                      'ml-0.5 px-1.5 h-[18px] rounded-[5px] mp-text-ui font-medium tabular-nums inline-flex items-center justify-center transition-colors duration-150',
                       active
-                        ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)]'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
                         : 'bg-[var(--tile-bg)] text-[var(--fg-muted)]',
                     )}
                   >
@@ -159,7 +273,7 @@ export function HeaderTab({ items, value, onChange, append, inline = false, clas
             type="button"
             onClick={() => scrollByDelta(180)}
             aria-label="向右滚动标签"
-            className="ml-1 h-7 w-7 shrink-0 rounded-md flex items-center justify-center bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer"
+            className="mp-touch-target ml-1 h-7 w-7 shrink-0 rounded-md flex items-center justify-center bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer"
           >
             <ChevronRight className="h-3.5 w-3.5" />
           </button>
@@ -170,11 +284,26 @@ export function HeaderTab({ items, value, onChange, append, inline = false, clas
     </div>
   )
 
+  const activeLabel = items.find(it => it.value === value)?.label
+  const headingText = [title, activeLabel].filter(Boolean).join(' · ')
+  // 标题留在页面内容流中（不随页签条进入顶栏 Portal），保证 <main> 内首个地标即为页面 h1
+  const headingEl = heading && headingText ? <PageTitle>{headingText}</PageTitle> : null
+
   if (slotEl) {
-    return createPortal(content, slotEl)
+    return (
+      <>
+        {headingEl}
+        {createPortal(content, slotEl)}
+      </>
+    )
   }
 
-  return <div className="mb-4">{content}</div>
+  return (
+    <>
+      {headingEl}
+      <div className="mb-4">{content}</div>
+    </>
+  )
 }
 
 /**

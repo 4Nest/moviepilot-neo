@@ -12,12 +12,16 @@ import {
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
+  Wand2,
 } from 'lucide-react'
 import {
   Badge,
   Button,
   EmptyState,
   PageHeader,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
   Surface,
   cn,
   toast,
@@ -28,10 +32,13 @@ import { normalizeNeoWarpMetrics, type RawNeoWarpMetrics } from '@/lib/formatMet
 import type {
   Cloud115AccountInfo,
   CloudGuardStatus,
+  DownloadingTask,
   DownloaderInfo,
   MediaItem,
   MediaStatistic,
+  SiteStatisticItem,
   StorageStat,
+  SubscribeItem,
   TransferHistoryItem,
 } from '@/lib/api/types'
 import { type BentoWidgetId, DEFAULT_BENTO_WIDGETS, useUIStore } from '@/stores/uiStore'
@@ -52,6 +59,7 @@ import {
   MemoryWidget,
   NeoWarpWidget,
   NetworkWidget,
+  OpsStatusStrip,
   PlayingWidget,
   QuickActionsWidget,
   RecentImportsWidget,
@@ -89,6 +97,27 @@ interface PersistedGridLayout {
 }
 
 const DEFAULT_WIDGET_SPANS: Partial<Record<BentoWidgetId, WidgetColSpan>> = {
+  mediaRecommend: 12,
+  speed: 4,
+  scheduler: 8,
+  storage: 4,
+  cloud115: 4,
+  recentImports: 4,
+  mediaStatistic: 6,
+  neowarp: 6,
+  library: 12,
+  latest: 12,
+  playing: 12,
+  weeklyOverview: 4,
+  cpu: 4,
+  memory: 4,
+  network: 4,
+  quickActions: 4,
+  systemInfo: 4,
+}
+
+// 兼容已保存布局但未显式记录 span 的老用户默认值，避免升级后意外改宽其现有布局
+const LEGACY_WIDGET_SPANS: Partial<Record<BentoWidgetId, WidgetColSpan>> = {
   storage: 4,
   mediaStatistic: 8,
   mediaRecommend: 8,
@@ -108,6 +137,26 @@ const DEFAULT_WIDGET_SPANS: Partial<Record<BentoWidgetId, WidgetColSpan>> = {
   systemInfo: 4,
 }
 
+const DEFAULT_LAYOUT_ORDER: BentoWidgetId[] = [
+  'mediaRecommend',
+  'speed',
+  'scheduler',
+  'storage',
+  'cloud115',
+  'recentImports',
+  'mediaStatistic',
+  'neowarp',
+  'library',
+  'latest',
+  'playing',
+  'weeklyOverview',
+  'cpu',
+  'memory',
+  'network',
+  'quickActions',
+  'systemInfo',
+]
+
 const LAYOUT_PRESETS: Array<{
   id: string
   label: string
@@ -118,14 +167,14 @@ const LAYOUT_PRESETS: Array<{
     id: 'default',
     label: '默认均衡',
     visible: [
-      'storage',
-      'mediaStatistic',
       'mediaRecommend',
-      'recentImports',
-      'cloud115',
-      'neowarp',
       'speed',
       'scheduler',
+      'storage',
+      'cloud115',
+      'recentImports',
+      'mediaStatistic',
+      'neowarp',
       'library',
       'latest',
     ],
@@ -202,6 +251,89 @@ function getColSpanClass(span: WidgetColSpan): string {
   return 'lg:col-span-12'
 }
 
+function getColSpanLabel(span: WidgetColSpan): string {
+  return COL_SPAN_OPTIONS.find(opt => opt.value === span)?.label ?? '1/3'
+}
+
+/**
+ * 智能 12 列紧凑装箱算法：
+ * 1. 按当前可见卡片顺序执行 First-Fit 贪心装箱（优先精确凑满 12 列，其次用 4 列卡填补 8 列空洞，最后尝试任意可塞入卡片）；
+ * 2. 对未凑满 12 列的孤立行微调卡片跨度（单张拉满 12 列，两张均分为 6+6 列），确保每行严丝合缝加满 12 列；
+ * 3. 不增删任何已启用卡片。
+ */
+function autoArrangeWidgets(
+  visibleIds: BentoWidgetId[],
+  currentSpans: Partial<Record<BentoWidgetId, WidgetColSpan>>,
+): { order: BentoWidgetId[]; spans: Partial<Record<BentoWidgetId, WidgetColSpan>> } {
+  const remaining = visibleIds.map(id => ({
+    id,
+    span: (currentSpans[id] ?? DEFAULT_WIDGET_SPANS[id] ?? 4) as WidgetColSpan,
+  }))
+  const rows: Array<Array<{ id: BentoWidgetId; span: WidgetColSpan }>> = []
+
+  while (remaining.length > 0) {
+    const first = remaining.shift()!
+    const row = [first]
+    let used: number = first.span
+
+    while (used < 12) {
+      const left = 12 - used
+      // 1. 优先精确填满本行剩余列数
+      let matchIdx = remaining.findIndex(item => item.span === left)
+      // 2. 剩余 8 列且无 8 列卡时，优先挑选 4 列卡以便后续凑成 4+4+4
+      if (matchIdx === -1 && left === 8) {
+        matchIdx = remaining.findIndex(item => item.span === 4)
+      }
+      // 3. 退而求其次，挑选任意能放进剩余空位的卡片
+      if (matchIdx === -1) {
+        matchIdx = remaining.findIndex(item => item.span <= left)
+      }
+      if (matchIdx === -1) break
+      const [picked] = remaining.splice(matchIdx, 1)
+      row.push(picked)
+      used += picked.span
+    }
+
+    rows.push(row)
+  }
+
+  // 防小卡过度拉伸：若存在单张 4 列孤立行，尝试从某张 4+8 行拆出 4 列卡凑成 6+6，并让 8 列大卡自然扩为 12 列
+  const loneFourIdx = rows.findIndex(r => r.length === 1 && r[0].span === 4)
+  if (loneFourIdx >= 0) {
+    const pairIdx = rows.findIndex(
+      (r, idx) => idx !== loneFourIdx && r.length === 2 && r.some(item => item.span === 4) && r.some(item => item.span === 8),
+    )
+    if (pairIdx >= 0) {
+      const donorRow = rows[pairIdx]
+      const fourItemIdx = donorRow.findIndex(item => item.span === 4)
+      const [fourItem] = donorRow.splice(fourItemIdx, 1)
+      rows[loneFourIdx].push(fourItem)
+    }
+  }
+
+  // 对孤立未满行微调 span，确保每一行严格加满 12 列
+  for (const row of rows) {
+    const sum = row.reduce((acc, item) => acc + item.span, 0)
+    if (sum === 12) continue
+    if (row.length === 1) {
+      row[0].span = 12
+    } else if (row.length === 2) {
+      row[0].span = 6
+      row[1].span = 6
+    }
+  }
+
+  const nextOrder: BentoWidgetId[] = []
+  const nextSpans: Partial<Record<BentoWidgetId, WidgetColSpan>> = { ...currentSpans }
+  for (const row of rows) {
+    for (const item of row) {
+      nextOrder.push(item.id)
+      nextSpans[item.id] = item.span
+    }
+  }
+  return { order: nextOrder, spans: nextSpans }
+}
+
 function isValidSpan(v: unknown): v is WidgetColSpan {
   return v === 4 || v === 6 || v === 8 || v === 12
 }
@@ -247,6 +379,7 @@ function unwrapArray<T>(res: unknown): T[] {
 export default function DashboardPage() {
   const queryClient = useQueryClient()
   const [editLayout, setEditLayout] = useState(false)
+  const [addCardOpen, setAddCardOpen] = useState(false)
   const [runningJobId, setRunningJobId] = useState<string | null>(null)
   const [draggingId, setDraggingId] = useState<BentoWidgetId | null>(null)
   const [dragOverId, setDragOverId] = useState<BentoWidgetId | null>(null)
@@ -276,9 +409,10 @@ export default function DashboardPage() {
   const openLogModal = useUIStore(s => s.openLogModal)
 
   // 自定义排序与跨宽状态（本地优先初始化，后台同步 /user/config/DashboardGridLayout）
+  // 仅在未自定义布局时采用新的默认顺序与紧凑横幅跨度，已保存布局完全保留
   const [layoutOrder, setLayoutOrder] = useState<BentoWidgetId[]>(() => {
     const saved = loadLocalGridLayout()
-    const baseIds = bentoWidgets.map(w => w.id)
+    const baseIds = DEFAULT_LAYOUT_ORDER
     if (saved?.order && Array.isArray(saved.order) && saved.order.length > 0) {
       const valid = saved.order.filter(id => baseIds.includes(id))
       for (const id of baseIds) {
@@ -291,7 +425,9 @@ export default function DashboardPage() {
 
   const [layoutSpans, setLayoutSpans] = useState<Partial<Record<BentoWidgetId, WidgetColSpan>>>(() => {
     const saved = loadLocalGridLayout()
-    const merged: Partial<Record<BentoWidgetId, WidgetColSpan>> = { ...DEFAULT_WIDGET_SPANS }
+    const merged: Partial<Record<BentoWidgetId, WidgetColSpan>> = saved
+      ? { ...LEGACY_WIDGET_SPANS }
+      : { ...DEFAULT_WIDGET_SPANS }
     if (saved?.spans && typeof saved.spans === 'object') {
       for (const [k, v] of Object.entries(saved.spans)) {
         if (isValidSpan(v)) merged[k as BentoWidgetId] = v
@@ -359,7 +495,7 @@ export default function DashboardPage() {
           setLayoutOrder(valid)
         }
         if (remote.spans && typeof remote.spans === 'object') {
-          const nextSpans: Partial<Record<BentoWidgetId, WidgetColSpan>> = { ...DEFAULT_WIDGET_SPANS }
+          const nextSpans: Partial<Record<BentoWidgetId, WidgetColSpan>> = { ...LEGACY_WIDGET_SPANS }
           for (const [k, v] of Object.entries(remote.spans)) {
             if (isValidSpan(v)) nextSpans[k as BentoWidgetId] = v
           }
@@ -496,22 +632,40 @@ export default function DashboardPage() {
     window.addEventListener('pointercancel', onUp)
   }
 
-  const handleToggleVisible = (id: BentoWidgetId, moveToEndWhenShowing = false) => {
+  const handleToggleVisible = (id: BentoWidgetId, insertPosition?: 'start' | 'end') => {
     const wasVisible = visibleSet.has(id)
     toggleBentoWidget(id)
     let nextOrder = orderedWidgets.map(w => w.id)
-    if (!wasVisible && moveToEndWhenShowing) {
-      // 新添加的卡片放到可见列表末尾，立即可见
+    if (!wasVisible && insertPosition) {
+      // 新添加的卡片可置顶（立即可见）或放至可见列表末尾
       const otherVis = nextOrder.filter(x => x !== id && visibleSet.has(x))
       const otherHidden = nextOrder.filter(x => x !== id && !visibleSet.has(x))
-      nextOrder = [...otherVis, id, ...otherHidden]
+      nextOrder = insertPosition === 'start' ? [id, ...otherVis, ...otherHidden] : [...otherVis, id, ...otherHidden]
       setLayoutOrder(nextOrder)
+      if (otherHidden.length === 0) {
+        setAddCardOpen(false)
+      }
     }
     const hidden = useUIStore
       .getState()
       .bentoWidgets.filter(w => !w.visible)
       .map(w => w.id)
     persistLayout(nextOrder, layoutSpans, layoutHeights, hidden)
+  }
+
+  const handleAutoArrange = () => {
+    if (visibleWidgets.length === 0) return
+    const { order: arrangedVisible, spans: arrangedSpans } = autoArrangeWidgets(
+      visibleWidgets.map(w => w.id),
+      layoutSpans,
+    )
+    const nextOrder: BentoWidgetId[] = [...arrangedVisible, ...hiddenWidgets.map(w => w.id)]
+    const nextHeights: Partial<Record<BentoWidgetId, number>> = {}
+    setLayoutOrder(nextOrder)
+    setLayoutSpans(arrangedSpans)
+    setLayoutHeights(nextHeights)
+    persistLayout(nextOrder, arrangedSpans, nextHeights)
+    toast.success('已按 12 列自动整齐排版')
   }
 
   const applyPreset = (presetId: string) => {
@@ -537,7 +691,7 @@ export default function DashboardPage() {
 
   const handleResetAllLayout = () => {
     resetBentoWidgets()
-    const defaultOrder = DEFAULT_BENTO_WIDGETS.map(w => w.id)
+    const defaultOrder = [...DEFAULT_LAYOUT_ORDER]
     const defaultSpans = { ...DEFAULT_WIDGET_SPANS }
     const defaultHidden = DEFAULT_BENTO_WIDGETS.filter(w => !w.visible).map(w => w.id)
     setLayoutOrder(defaultOrder)
@@ -550,13 +704,11 @@ export default function DashboardPage() {
   const storageQ = useQuery({
     queryKey: ['dashboard', 'storage'],
     queryFn: () => api.get<StorageStat>('dashboard/storage'),
-    enabled: visibleSet.has('storage'),
   })
 
   const cloud115UsageQ = useQuery({
     queryKey: ['storage', 'usage', 'u115'],
     queryFn: () => api.get<Cloud115AccountInfo>('storage/usage/u115'),
-    enabled: visibleSet.has('storage') || visibleSet.has('cloud115'),
     retry: false,
     staleTime: 60_000,
   })
@@ -567,8 +719,28 @@ export default function DashboardPage() {
       const res: any = await api.get('cloud/guard').catch(() => null)
       return (res?.data || res || null) as (CloudGuardStatus & { tripped?: boolean; reason?: string; cooldown_end?: string }) | null
     },
-    enabled: visibleSet.has('cloud115'),
     refetchInterval: 30_000,
+    retry: false,
+  })
+
+  const subscribeSummaryQ = useQuery({
+    queryKey: ['dashboard', 'subscribes'],
+    queryFn: async () => unwrapArray<SubscribeItem>(await api.get('subscribe/')),
+    staleTime: 30_000,
+    retry: false,
+  })
+
+  const activeDownloadsQ = useQuery({
+    queryKey: ['dashboard', 'active-downloads'],
+    queryFn: async () => unwrapArray<DownloadingTask>(await api.get('download/')),
+    refetchInterval: 10_000,
+    retry: false,
+  })
+
+  const siteStatQ = useQuery({
+    queryKey: ['dashboard', 'site-statistic'],
+    queryFn: async () => unwrapArray<SiteStatisticItem>(await api.get('site/statistic')),
+    staleTime: 60_000,
     retry: false,
   })
 
@@ -602,7 +774,6 @@ export default function DashboardPage() {
   const dlQ = useQuery({
     queryKey: ['dashboard', 'downloader'],
     queryFn: () => api.get<DownloaderInfo>('dashboard/downloader'),
-    enabled: visibleSet.has('speed'),
     refetchInterval: 5000,
   })
 
@@ -819,6 +990,31 @@ export default function DashboardPage() {
     }
   }
 
+  const opsSummary = useMemo(() => {
+    const subs = Array.isArray(subscribeSummaryQ.data) ? subscribeSummaryQ.data : []
+    const activeSubCount = subs.filter(s => {
+      const code = String(s.state || '').trim().toUpperCase()
+      return code !== 'S' && code !== 'F'
+    }).length
+    const dls = Array.isArray(activeDownloadsQ.data) ? activeDownloadsQ.data : []
+    const siteStats = Array.isArray(siteStatQ.data) ? siteStatQ.data : []
+    const failedSiteCount = siteStats.filter(st => Boolean(st.circuit_open) || st.lst_state === 1).length
+    const guard = cloudGuardQ.data
+    let cloud115IssueLabel: string | null = null
+    if (guard?.tripped || guard?.state === 'cooldown') {
+      cloud115IssueLabel = '115 冷却中'
+    } else if (guard?.state === 'degraded') {
+      cloud115IssueLabel = '115 通道降级'
+    }
+    return {
+      activeSubCount,
+      totalSubCount: subs.length,
+      activeDownloadCount: dls.length,
+      failedSiteCount,
+      cloud115IssueLabel,
+    }
+  }, [subscribeSummaryQ.data, activeDownloadsQ.data, siteStatQ.data, cloudGuardQ.data])
+
   return (
     <div className="space-y-4">
       <PageHeader
@@ -832,7 +1028,12 @@ export default function DashboardPage() {
             <Button
               variant={editLayout ? 'primary' : 'secondary'}
               size="sm"
-              onClick={() => setEditLayout(v => !v)}
+              onClick={() =>
+                setEditLayout(v => {
+                  if (v) setAddCardOpen(false)
+                  return !v
+                })
+              }
             >
               {editLayout ? <Check className="h-3.5 w-3.5" /> : <LayoutGrid className="h-3.5 w-3.5" />}
               <span>{editLayout ? '完成编辑' : '自定义'}</span>
@@ -852,7 +1053,7 @@ export default function DashboardPage() {
                   key={p.id}
                   type="button"
                   onClick={() => applyPreset(p.id)}
-                  className="h-6 px-2.5 rounded-[5px] text-[11.5px] font-medium text-[var(--fg-secondary)] hover:bg-[var(--mp-tab-active-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+                  className="h-6 px-2.5 rounded-[5px] text-[12px] font-medium text-[var(--fg-secondary)] hover:bg-[var(--mp-tab-active-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
                 >
                   {p.label}
                 </button>
@@ -862,13 +1063,80 @@ export default function DashboardPage() {
               已启用 {visibleWidgets.length} / {orderedWidgets.length}
             </Badge>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {hiddenWidgets.length > 0 ? (
+              <Popover open={addCardOpen} onOpenChange={setAddCardOpen}>
+                <PopoverTrigger asChild>
+                  <Button size="xs" variant="tonal">
+                    <Plus className="h-3 w-3" />
+                    <span>添加卡片 ({hiddenWidgets.length})</span>
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent align="end" className="w-[336px] sm:w-[388px] p-3 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 pb-1 border-b border-[var(--mp-hairline)]">
+                    <span className="text-xs font-semibold text-[var(--fg-primary)]">可添加的卡片</span>
+                    <span className="text-[11px] text-[var(--fg-muted)]">点击加入画布顶部</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5 max-h-[300px] overflow-y-auto pr-0.5">
+                    {hiddenWidgets.map(w => {
+                      const recommendedSpan = (layoutSpans[w.id] ?? DEFAULT_WIDGET_SPANS[w.id] ?? 4) as WidgetColSpan
+                      return (
+                        <button
+                          key={w.id}
+                          type="button"
+                          onClick={() => handleToggleVisible(w.id, 'start')}
+                          className="group/add mp-tile h-10 px-2.5 rounded-[8px] flex items-center justify-between gap-1.5 text-left hover:border-[var(--accent-primary)] transition-colors cursor-pointer"
+                        >
+                          <div className="min-w-0 flex flex-col">
+                            <span className="text-xs font-medium text-[var(--fg-primary)] group-hover/add:text-[var(--accent-text)] truncate">
+                              {w.label}
+                            </span>
+                            <span className="text-[11px] font-mono text-[var(--fg-muted)] tabular-nums">
+                              推荐 {getColSpanLabel(recommendedSpan)}
+                            </span>
+                          </div>
+                          <Plus className="h-3.5 w-3.5 text-[var(--fg-muted)] group-hover/add:text-[var(--accent-text)] shrink-0 transition-colors" />
+                        </button>
+                      )
+                    })}
+                  </div>
+                </PopoverContent>
+              </Popover>
+            ) : (
+              <Button size="xs" variant="ghost" disabled>
+                已全部添加
+              </Button>
+            )}
+
+            <Button
+              size="xs"
+              variant="secondary"
+              disabled={visibleWidgets.length === 0}
+              onClick={handleAutoArrange}
+              title="清除自定义高度并按 12 列紧凑整齐排版"
+            >
+              <Wand2 className="h-3 w-3" /> 自动排版
+            </Button>
+
             <Button size="xs" variant="ghost" onClick={handleResetAllLayout}>
               <RotateCcw className="h-3 w-3" /> 恢复默认
             </Button>
           </div>
         </div>
       )}
+
+      {/* 顶部一行紧凑运行态势带 */}
+      <OpsStatusStrip
+        dl={dlQ.data}
+        activeSubCount={opsSummary.activeSubCount}
+        totalSubCount={opsSummary.totalSubCount}
+        activeDownloadCount={opsSummary.activeDownloadCount}
+        failedSiteCount={opsSummary.failedSiteCount}
+        cloud115IssueLabel={opsSummary.cloud115IssueLabel}
+        storage={storageQ.data}
+        cloud115={cloud115UsageQ.data}
+        loading={subscribeSummaryQ.isLoading && activeDownloadsQ.isLoading}
+      />
 
       {visibleWidgets.length === 0 ? (
         <Surface>
@@ -931,7 +1199,7 @@ export default function DashboardPage() {
                 className={cn(
                   'relative flex flex-col min-w-0 transition-all duration-150',
                   getColSpanClass(span),
-                  hasCustomHeight && 'self-start',
+                  (hasCustomHeight || w.id === 'mediaRecommend') && 'self-start',
                   editLayout &&
                     'rounded-[14px] p-1.5 bg-[var(--surface-recessed)] border border-dashed border-[var(--border-strong)] cursor-grab active:cursor-grabbing',
                   isDragging && 'opacity-45 scale-[0.985]',
@@ -959,7 +1227,7 @@ export default function DashboardPage() {
                               updateWidgetSpan(w.id, opt.value)
                             }}
                             className={cn(
-                              'h-5 px-1.5 rounded-[4px] text-[10.5px] font-mono tabular-nums cursor-pointer transition-colors',
+                              'h-5 px-1.5 rounded-[4px] text-[11px] font-mono tabular-nums cursor-pointer transition-colors',
                               span === opt.value
                                 ? 'bg-[var(--accent-primary)] text-[var(--accent-fg)] font-semibold'
                                 : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
@@ -1044,7 +1312,7 @@ export default function DashboardPage() {
                     title="按住上下拖拽调节高度，双击恢复自动"
                     className="group/resize mt-1.5 h-6 px-2 rounded-[7px] hover:bg-[var(--tile-hover-bg)] flex items-center justify-between gap-2 cursor-ns-resize select-none touch-none transition-colors"
                   >
-                    <span className="text-[10.5px] text-[var(--fg-muted)] shrink-0">高度</span>
+                    <span className="text-[11px] text-[var(--fg-muted)] shrink-0">高度</span>
                     <span
                       aria-hidden="true"
                       className="h-[3px] w-10 rounded-full bg-[var(--border-strong)] group-hover/resize:bg-[var(--accent-primary)] group-hover/resize:w-14 transition-all"
@@ -1074,9 +1342,9 @@ export default function DashboardPage() {
                         aria-label={hasCustomHeight ? `恢复 ${w.label} 自动高度` : `${w.label} 当前自动高度`}
                         title={hasCustomHeight ? '点击恢复自动高度' : '当前自动高度'}
                         className={cn(
-                          'h-5 min-w-[44px] px-1.5 rounded-[4px] font-mono text-[10.5px] tabular-nums transition-colors',
+                          'h-5 min-w-[44px] px-1.5 rounded-[4px] font-mono text-[11px] tabular-nums transition-colors',
                           hasCustomHeight
-                            ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] hover:bg-[var(--accent-primary)] hover:text-[var(--accent-fg)] cursor-pointer font-semibold'
+                            ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] hover:bg-[var(--accent-primary)] hover:text-[var(--accent-fg)] cursor-pointer font-semibold'
                             : 'text-[var(--fg-muted)] cursor-default',
                         )}
                       >
@@ -1100,29 +1368,6 @@ export default function DashboardPage() {
               </div>
             )
           })}
-        </div>
-      )}
-
-      {/* 编辑态：底部未启用卡片池，一键点击加入画布 */}
-      {editLayout && hiddenWidgets.length > 0 && (
-        <div className="mp-card p-4 space-y-3 border-dashed border-[var(--border-strong)]">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[13px] font-semibold text-[var(--fg-primary)]">可添加的卡片</span>
-            <span className="text-[11.5px] text-[var(--fg-muted)]">点击加入仪表板</span>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            {hiddenWidgets.map(w => (
-              <button
-                key={w.id}
-                type="button"
-                onClick={() => handleToggleVisible(w.id, true)}
-                className="mp-tile h-9 px-3 rounded-[9px] inline-flex items-center gap-2 text-xs font-medium text-[var(--fg-primary)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)] cursor-pointer"
-              >
-                <Plus className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                <span>{w.label}</span>
-              </button>
-            ))}
-          </div>
         </div>
       )}
     </div>

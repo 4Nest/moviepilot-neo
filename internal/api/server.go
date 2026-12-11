@@ -120,6 +120,7 @@ type Dependencies struct {
 
 	DashboardProvider DashboardProvider
 	ExtraRegistrars   []RouteRegistrar
+	OnConfigSaved     func(ctx context.Context, key string)
 }
 
 // Server 封装 L4 HTTP 路由树、中间件链与最近搜索结果缓存。
@@ -137,9 +138,10 @@ type Server struct {
 	subCalItems     []map[string]any
 	subCalExpiresAt time.Time
 
-	tplSaveMu  sync.Mutex
-	tplImgMu   sync.Mutex
-	tplLastImg map[string]string
+	tplSaveMu      sync.Mutex
+	tplImgMu       sync.Mutex
+	tplLastImg     map[string]string
+	imgProxyClient *http.Client
 }
 
 // NewServer 构造并装配完整 HTTP 服务处理器。
@@ -155,8 +157,9 @@ func NewServer(deps Dependencies) *Server {
 	}
 
 	s := &Server{
-		deps: deps,
-		mux:  http.NewServeMux(),
+		deps:           deps,
+		mux:            http.NewServeMux(),
+		imgProxyClient: notify.NewSSRFSafeHTTPClient(10*time.Second, false),
 	}
 	s.registerCoreRoutes()
 	for _, reg := range deps.ExtraRegistrars {
@@ -196,6 +199,22 @@ func (s *Server) telegramClient() *notify.TelegramClient {
 	s.tgMu.RLock()
 	defer s.tgMu.RUnlock()
 	return s.deps.TelegramClient
+}
+
+// SetOnConfigSaved 注册系统配置写库后的同步热重载回调（消除通知渠道等配置保存后的异步竞态窗口）。
+func (s *Server) SetOnConfigSaved(fn func(ctx context.Context, key string)) {
+	s.tgMu.Lock()
+	s.deps.OnConfigSaved = fn
+	s.tgMu.Unlock()
+}
+
+func (s *Server) invokeOnConfigSaved(ctx context.Context, key string) {
+	s.tgMu.RLock()
+	fn := s.deps.OnConfigSaved
+	s.tgMu.RUnlock()
+	if fn != nil {
+		fn(ctx, key)
+	}
 }
 
 func (s *Server) registerCoreRoutes() {

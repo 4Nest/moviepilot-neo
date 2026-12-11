@@ -2,10 +2,11 @@ import React from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { MemoryRouter } from 'react-router-dom'
+import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { toast } from '@/design-system'
 import { api } from '@/lib/api/client'
 import type { SiteItem, SubscribeItem } from '@/lib/api/types'
+import BroadcastCalendarPage from '@/features/calendar/BroadcastCalendarPage'
 import SubscribePage from './SubscribePage'
 import { SubscribeFormDialog } from './SubscribeFormDialog'
 import { SubscribeVersionsDialog } from './SubscribeVersionsDialog'
@@ -98,8 +99,10 @@ describe('老 Neo 订阅卡片点击行为 & 编辑弹窗布局对标回归测�
       expect(screen.queryByText('编辑订阅')).not.toBeInTheDocument()
     })
 
-    // 点击底部「决策追踪卡 (1)」按钮 → 打开决策抽屉且不触发编辑弹窗
-    fireEvent.click(screen.getByRole('button', { name: '决策追踪卡 (1)' }))
+    // 点击底部紧凑决策按钮「决策 (1)」→ 打开决策抽屉且不触发编辑弹窗
+    const decisionBtn = screen.getByTitle('查看决策追踪卡 (1)')
+    expect(decisionBtn).toHaveTextContent('决策 (1)')
+    fireEvent.click(decisionBtn)
     expect(await screen.findByText('决策记录 · 葬送的芙莉莲')).toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: '编辑订阅' })).not.toBeInTheDocument()
   })
@@ -393,8 +396,9 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     expect(await screen.findByText('葬送的芙莉莲')).toBeInTheDocument()
     expect(screen.getByText('进击的巨人')).toBeInTheDocument()
 
-    // 1. 顶栏「默认订阅规则」打开模板配置弹窗并保存 DefaultTvSubscribeConfig
-    fireEvent.click(screen.getByRole('button', { name: /默认订阅规则/ }))
+    // 1. 顶栏「更多」菜单 ->「默认订阅规则」打开模板配置弹窗并保存 DefaultTvSubscribeConfig
+    fireEvent.keyDown(screen.getByRole('button', { name: '订阅工具菜单' }), { key: 'Enter' })
+    fireEvent.click(await screen.findByRole('menuitem', { name: /默认订阅规则/ }))
     expect(await screen.findByText('默认电视剧订阅规则')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('tab', { name: /高级/ }))
     expect(await screen.findByDisplayValue('简体')).toBeInTheDocument()
@@ -406,8 +410,10 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
       )
     })
 
-    // 2. 开启拖拽排序模式，拖放后立即以老 Neo 兼容格式 [{ id }] 写回 SubscribeTvOrder
-    fireEvent.click(screen.getByRole('button', { name: /排序/ }))
+    // 2. 从「更多」菜单开启拖拽排序模式，拖放后立即以老 Neo 兼容格式 [{ id }] 写回 SubscribeTvOrder
+    // 拖放前卡片顺序：[301, 302]；拖放后顺序：[302, 301]
+    fireEvent.keyDown(screen.getByRole('button', { name: '订阅工具菜单' }), { key: 'Enter' })
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^排序$/ }))
     const cards = document.querySelectorAll('[draggable="true"]')
     expect(cards.length).toBe(2)
     fireEvent.dragStart(cards[0])
@@ -418,9 +424,11 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     })
     fireEvent.click(screen.getAllByRole('button', { name: '完成排序' })[0])
 
-    // 3. 卡片三点菜单「强制重新搜索」调 POST subscribe/301/force-search
+    // 3. 卡片三点菜单 ->「立即搜索」子菜单 ->「强制重新搜索」调 POST subscribe/301/force-search（301 此时位于第 2 张卡片）
     const menuTriggers = screen.getAllByRole('button', { name: '更多操作' })
     fireEvent.keyDown(menuTriggers[1], { key: 'Enter' })
+    const searchSubTrigger = await screen.findByRole('menuitem', { name: /立即搜索/ })
+    fireEvent.keyDown(searchSubTrigger, { key: 'ArrowRight' })
     fireEvent.click(await screen.findByRole('menuitem', { name: /强制重新搜索/ }))
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith('subscribe/301/force-search')
@@ -460,14 +468,247 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     expect(screen.queryByText(/运行中 \(R\)/)).not.toBeInTheDocument()
     expect(screen.queryByText(/待机洗版 \(H\)/)).not.toBeInTheDocument()
 
-    // 开启排序模式：提示条不暴露 SubscribeTvOrder
-    fireEvent.click(screen.getByRole('button', { name: /^排序$/ }))
+    // 从「更多」菜单开启排序模式：提示条不暴露 SubscribeTvOrder
+    fireEvent.keyDown(screen.getByRole('button', { name: '订阅工具菜单' }), { key: 'Enter' })
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^排序$/ }))
     expect(screen.queryByText(/SubscribeTvOrder/)).not.toBeInTheDocument()
 
-    // 打开默认订阅规则弹窗：副标题不暴露 DefaultTvSubscribeConfig，开关描述不暴露 H 态
-    fireEvent.click(screen.getByRole('button', { name: /默认订阅规则/ }))
+    // 从「更多」菜单打开默认订阅规则弹窗：副标题不暴露 DefaultTvSubscribeConfig，开关描述不暴露 H 态
+    fireEvent.keyDown(screen.getByRole('button', { name: '订阅工具菜单' }), { key: 'Enter' })
+    fireEvent.click(await screen.findByRole('menuitem', { name: /默认订阅规则/ }))
     expect(await screen.findByText('默认电视剧订阅规则')).toBeInTheDocument()
     expect(screen.queryByText(/DefaultTvSubscribeConfig/)).not.toBeInTheDocument()
     expect(screen.queryByText(/H 态/)).not.toBeInTheDocument()
+  })
+
+  it('订阅列表卡片严格固定等高（auto-rows-fr + h-[142px]）且进度与紧凑决策按钮零遮挡', async () => {
+    const richSub: SubscribeItem = {
+      ...multiVersionSub,
+      id: 401,
+      name: '超长番剧名称用于验证两行截断与底部严格不遮挡测试第一季',
+      total_episode: 300,
+      completed_episodes: Array.from({ length: 76 }, (_, i) => i + 1),
+      lack_episode: 224,
+      in_flight_episodes: [77, 78],
+      best_version: true,
+      countdown_days: 2,
+      username: 'admin',
+      last_update: '2026-12-10T10:00:00Z',
+      decision_summary: {
+        rounds: Array.from({ length: 5 }, (_, idx) => ({
+          round_id: `r-${idx}`,
+          trigger: 'manual',
+          timestamp: `2026-12-10T0${idx}:00:00Z`,
+          total_found: 3,
+          selected_count: 1,
+          rejected_l1_count: 0,
+          rejected_blacklist_count: 0,
+          covered_inflight_count: 0,
+          covered_existing_count: 0,
+          delta_insufficient_count: 0,
+          folded_by_season_pack_count: 0,
+          candidates: [],
+        })),
+      },
+    }
+    const simpleSub: SubscribeItem = {
+      id: 402,
+      name: '短片名',
+      year: '2025',
+      type: '电视剧',
+      tmdbid: 99999,
+      season: 1,
+      total_episode: 12,
+      completed_episodes: [1, 2, 3],
+      lack_episode: 9,
+      state: 'R',
+      username: 'admin',
+    }
+
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'subscribe/') return [richSub, simpleSub]
+      if (path === 'subscribe/calendar') return []
+      return []
+    })
+
+    const { container } = renderWithProviders(<SubscribePage />)
+    expect(await screen.findByText('短片名')).toBeInTheDocument()
+
+    // 网格具备 auto-rows-fr，每张桌面卡片均严格锁定 h-[142px] 紧凑等高
+    const gridEl = container.querySelector('.grid.auto-rows-fr')
+    expect(gridEl).toBeTruthy()
+    const cardEls = container.querySelectorAll('[role="button"].h-\\[142px\\]')
+    expect(cardEls.length).toBe(2)
+
+    // 进度文本防换行 + 紧凑决策按钮 (5) + 底栏元信息行包含在途与多版本
+    const progressEl = screen.getByText('已完成 76 / 300')
+    expect(progressEl.closest('span')?.className).toContain('whitespace-nowrap')
+    const decisionBtn = screen.getByTitle('查看决策追踪卡 (5)')
+    expect(decisionBtn).toHaveTextContent('决策 (5)')
+    expect(screen.getByText(/在途 E77–E78/)).toBeInTheDocument()
+  })
+
+  it('独立播出日历页 (/calendar)：极简 7 天真实排期（连更跨天 + 同日多集合并 + 单集标题 + 点击编辑且无旧日历启停选项）', async () => {
+    const now = new Date()
+    const fmtDate = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+    const todayStr = fmtDate(now)
+    const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1)
+    const tomorrowStr = fmtDate(tomorrow)
+
+    const todaySub: SubscribeItem = {
+      id: 501,
+      name: '日更连播番',
+      year: '2026',
+      type: '电视剧',
+      tmdbid: 50101,
+      season: 1,
+      poster: 'https://img.example/today.jpg',
+      total_episode: 24,
+      completed_episodes: [1, 2, 3, 4],
+      lack_episode: 20,
+      in_flight_episodes: [5],
+      state: 'R',
+    }
+    const weeklySub: SubscribeItem = {
+      id: 502,
+      name: '周更独播剧',
+      year: '2026',
+      type: '电视剧',
+      tmdbid: 50202,
+      season: 2,
+      total_episode: 12,
+      completed_episodes: [1, 2],
+      lack_episode: 10,
+      state: 'R',
+    }
+    const unscheduledSub: SubscribeItem = {
+      id: 503,
+      name: '近期无排期剧',
+      year: '2024',
+      type: '电视剧',
+      tmdbid: 50303,
+      season: 1,
+      total_episode: 12,
+      completed_episodes: Array.from({ length: 12 }, (_, i) => i + 1),
+      lack_episode: 0,
+      state: 'H',
+    }
+
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'subscribe/') return [todaySub, weeklySub, unscheduledSub]
+      if (path === 'subscribe/calendar') {
+        return [
+          {
+            subscribe_id: 501,
+            name: '日更连播番',
+            season: 1,
+            poster: 'https://img.example/today.jpg',
+            state: 'R',
+            episodes: [
+              { date: todayStr, season: 1, episode: 5, name: '暗涌' },
+              { date: todayStr, season: 1, episode: 6, name: '破局' },
+              { date: tomorrowStr, season: 1, episode: 7, name: '第 7 集' }, // 占位名应自动隐藏
+            ],
+          },
+          {
+            subscribe_id: 502,
+            name: '周更独播剧',
+            season: 2,
+            state: 'R',
+            episodes: [{ date: tomorrowStr, season: 2, episode: 8, name: '孤星' }],
+          },
+          {
+            subscribe_id: 503,
+            name: '近期无排期剧',
+            season: 1,
+            state: 'H',
+            episodes: [],
+          },
+        ]
+      }
+      return []
+    })
+
+    renderWithProviders(<BroadcastCalendarPage />)
+    expect((await screen.findAllByText('日更连播番')).length).toBe(2)
+
+    // 7 天连续周历日期胶囊高亮「今天」与「明天」
+    expect(screen.getByRole('tab', { name: /今天/ })).toBeInTheDocument()
+    expect(screen.getByRole('tab', { name: /明天/ })).toBeInTheDocument()
+
+    // 同日多集合并 S01E05-E06，连更次日 S01E07，单集名展示且自动过滤「第 7 集」占位名
+    expect(screen.getByText('S01E05-E06')).toBeInTheDocument()
+    expect(screen.getByText('暗涌 / 破局')).toBeInTheDocument()
+    expect(screen.getByText('S01E07')).toBeInTheDocument()
+    expect(screen.queryByText('第 7 集')).not.toBeInTheDocument()
+    expect(screen.getByText('S02E08')).toBeInTheDocument()
+    expect(screen.getByText('孤星')).toBeInTheDocument()
+    expect(screen.getAllByAltText('日更连播番').length).toBe(2)
+
+    // 极简化验证：无未定档折叠、无进度条统计、无决策卡按钮、无在途下载、无近期无排期剧
+    expect(screen.queryByText('近期无排期剧')).not.toBeInTheDocument()
+    expect(screen.queryByText(/未定档/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/持续追更/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/下载中/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /决策/ })).not.toBeInTheDocument()
+
+    // 点击卡片直接打开「编辑订阅」弹窗，且不再存在「提前更新 / 超前点播」开关
+    fireEvent.click(screen.getByText('周更独播剧'))
+    expect(await screen.findByText('编辑订阅')).toBeInTheDocument()
+    expect(screen.queryByText(/提前更新/)).not.toBeInTheDocument()
+  })
+
+  it('电影订阅页不请求 subscribe/calendar 且旧 ?tab=calendar 自动跳至 /calendar；未来 7 天无排期展示极简空态', async () => {
+    const movieSub: SubscribeItem = {
+      id: 601,
+      name: '星际穿越',
+      year: '2014',
+      type: '电影',
+      tmdbid: 157336,
+      state: 'R',
+    }
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'subscribe/') return [movieSub]
+      return []
+    })
+
+    renderWithProviders(<SubscribePage defaultMediaType="movie" />)
+    expect(await screen.findByText('星际穿越')).toBeInTheDocument()
+    expect(screen.queryByRole('tab', { name: /播出日历/ })).not.toBeInTheDocument()
+    expect(getSpy).not.toHaveBeenCalledWith('subscribe/calendar')
+
+    // 验证桌面卡片使用主题自适应 CSS 变量而非硬编码黑底
+    const cardBtn = screen.getByText('星际穿越').closest('[role="button"]')
+    expect(cardBtn?.className).toContain('bg-[var(--sub-card-bg)]')
+    expect(cardBtn?.className).not.toContain('bg-[#17181c]')
+
+    cleanup()
+
+    // 旧链接 /subscribe/tv?tab=calendar 自动重定向到 /calendar
+    const qcRedirect = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qcRedirect}>
+        <MemoryRouter initialEntries={['/subscribe/tv?tab=calendar']}>
+          <Routes>
+            <Route path="/subscribe/tv" element={<SubscribePage defaultMediaType="tv" />} />
+            <Route path="/calendar" element={<div>已跳转至独立播出日历</div>} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+    expect(await screen.findByText('已跳转至独立播出日历')).toBeInTheDocument()
+
+    cleanup()
+
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'subscribe/') return []
+      if (path === 'subscribe/calendar') return []
+      return []
+    })
+
+    renderWithProviders(<BroadcastCalendarPage />)
+    expect(await screen.findByText('未来 7 天暂无剧集更新排期')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /未定档 \/ 待映/ })).not.toBeInTheDocument()
   })
 })

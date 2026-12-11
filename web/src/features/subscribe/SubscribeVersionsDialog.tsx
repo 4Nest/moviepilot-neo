@@ -159,7 +159,7 @@ export function SubscribeVersionsDialog({
         <DialogContent size="md">
           <DialogHeader>
             <div className="flex items-center gap-2.5 min-w-0">
-              <span className="h-8 w-8 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-primary)] inline-flex items-center justify-center shrink-0">
+              <span className="h-8 w-8 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
                 <Layers className="h-4 w-4" />
               </span>
               <div className="min-w-0">
@@ -245,7 +245,7 @@ export function SubscribeVersionsDialog({
                             completed
                               ? 'text-[var(--status-ok)]'
                               : enabled
-                                ? 'text-[var(--accent-primary)]'
+                                ? 'text-[var(--accent-text)]'
                                 : 'text-[var(--fg-muted)]',
                           )}
                         >
@@ -311,7 +311,7 @@ export function SubscribeVersionsDialog({
                               onOpenChange(false)
                               onOpenDecision(localSub)
                             }}
-                            className="h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--accent-primary)] cursor-pointer transition-colors"
+                            className="h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--accent-text)] cursor-pointer transition-colors"
                           >
                             <Activity className="h-3.5 w-3.5" />
                           </button>

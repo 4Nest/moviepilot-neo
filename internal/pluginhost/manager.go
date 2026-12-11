@@ -644,6 +644,31 @@ func (m *Manager) ListPluginDetails() []PluginDetail {
 	return out
 }
 
+// resolvePluginIcon 只对外暴露真实可用的插件图标：远程/data URI 原样返回；本地相对路径仅在插件目录内确有该文件时返回，
+// 否则回退到约定的 icon.png（存在时）或空串，避免前端为 manifest 声明但未随包分发的图标发起必然 404 的请求。
+func resolvePluginIcon(pluginDir, icon string) string {
+	icon = strings.TrimSpace(icon)
+	lower := strings.ToLower(icon)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "data:image/") {
+		return icon
+	}
+	localAssetExists := func(rel string) bool {
+		clean := strings.TrimPrefix(filepath.ToSlash(filepath.Clean("/"+rel)), "/")
+		if clean == "" || clean == "." || strings.HasPrefix(clean, "..") {
+			return false
+		}
+		st, err := os.Stat(filepath.Join(pluginDir, filepath.FromSlash(clean)))
+		return err == nil && !st.IsDir()
+	}
+	if icon != "" && localAssetExists(icon) {
+		return icon
+	}
+	if localAssetExists("icon.png") {
+		return "icon.png"
+	}
+	return ""
+}
+
 func (m *Manager) buildPluginDetail(mp *managedPlugin) PluginDetail {
 	mp.mu.RLock()
 	manifest := mp.manifest
@@ -721,7 +746,7 @@ func (m *Manager) buildPluginDetail(mp *managedPlugin) PluginDetail {
 		Runtime:            manifest.Runtime,
 		Author:             manifest.Author,
 		AuthorURL:          manifest.AuthorURL,
-		Icon:               manifest.Icon,
+		Icon:               resolvePluginIcon(pluginDir, manifest.Icon),
 		Label:              manifest.Label,
 		Order:              manifest.Order,
 		AuthLevel:          manifest.AuthLevel,

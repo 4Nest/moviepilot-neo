@@ -262,13 +262,15 @@ describe('MediaDetailPage & PersonDetailPage 真实数据接通验证', () => {
     expect(screen.getByAltText('冒险的终点')).toHaveAttribute('src', 'https://image.tmdb.org/t/p/w500/still-e01.jpg')
     expect(getSpy).toHaveBeenCalledWith('tmdb/209867/1')
 
-    // 切换剧集组 -> 立即调用 media/group/seasons/grp-bd 刷新分季
+    // 切换剧集组 -> 立即调用 media/group/seasons/grp-bd 刷新分季，且右侧摘要联动同步
     const groupBtn = await screen.findByRole('button', { name: /BD 蓝光分段/ })
     fireEvent.click(groupBtn)
     await waitFor(() => {
       expect(getSpy).toHaveBeenCalledWith('media/group/seasons/grp-bd', { tmdbid: 209867 })
     })
     expect(await screen.findByText('BD Vol.1-4')).toBeInTheDocument()
+    expect(screen.getByText('组 / 集数')).toBeInTheDocument()
+    expect(screen.getByText('1 组 · 14 集')).toBeInTheDocument()
 
     // 点击「搜索资源」先弹出 SearchSiteDialog，确认后跳转到 /resource
     fireEvent.click(screen.getByRole('button', { name: /搜索资源/ }))

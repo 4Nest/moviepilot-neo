@@ -33,25 +33,72 @@ type Workflow struct {
 	Extra           map[string]json.RawMessage `json:"-"`
 }
 
-// UnmarshalJSON 反序列化 Workflow 并保留所有未定义扩展字段。
+// UnmarshalJSON 反序列化 Workflow 并保留所有未定义扩展字段（兼容存量 Python 迁移工作流异形 JSON 形态）。
 func (w *Workflow) UnmarshalJSON(data []byte) error {
-	type alias Workflow
+	if isJSONNullOrEmpty(data) {
+		return nil
+	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	var a alias
-	if err := json.Unmarshal(data, &a); err != nil {
+	var out Workflow
+	out.ID, _ = decodeFlexInt64(raw["id"])
+	out.Name = decodeFlexString(raw["name"])
+	out.Description = decodeFlexString(raw["description"])
+	out.Timer = decodeFlexString(raw["timer"])
+	out.TriggerType = decodeFlexString(raw["trigger_type"])
+	out.EventType = decodeFlexString(raw["event_type"])
+	out.EventConditions = decodeFlexMap(raw["event_conditions"])
+	out.State = decodeFlexString(raw["state"])
+	out.CurrentAction = decodeFlexString(raw["current_action"])
+	out.Result = decodeFlexString(raw["result"])
+	out.RunCount, _ = decodeFlexInt(raw["run_count"])
+	out.AddTime = decodeFlexString(raw["add_time"])
+	out.LastTime = decodeFlexString(raw["last_time"])
+
+	actions, err := decodeFlexActions(raw["actions"])
+	if err != nil {
 		return err
 	}
-	*w = Workflow(a)
+	out.Actions = actions
+
+	flows, err := decodeFlexFlows(raw["flows"])
+	if err != nil {
+		return err
+	}
+	out.Flows = flows
+
+	if rawCtx, ok := raw["context"]; ok && isJSONObject(rawCtx) {
+		var ac ActionContext
+		if err := json.Unmarshal(rawCtx, &ac); err != nil {
+			return err
+		}
+		out.Context = &ac
+	}
+	if rawCfg, ok := raw["execution_config"]; ok && isJSONObject(rawCfg) {
+		var cfg ExecutionConfig
+		if err := json.Unmarshal(rawCfg, &cfg); err != nil {
+			return err
+		}
+		out.ExecutionConfig = &cfg
+	}
+	if rawState, ok := raw["execution_state"]; ok && isJSONObject(rawState) {
+		var st ExecutionState
+		if err := json.Unmarshal(rawState, &st); err != nil {
+			return err
+		}
+		out.ExecutionState = &st
+	}
+
 	known := map[string]struct{}{
 		"id": {}, "name": {}, "description": {}, "timer": {}, "trigger_type": {},
 		"event_type": {}, "event_conditions": {}, "state": {}, "current_action": {},
 		"result": {}, "run_count": {}, "actions": {}, "flows": {}, "context": {},
 		"execution_config": {}, "execution_state": {}, "add_time": {}, "last_time": {},
 	}
-	w.Extra = extractUnknownFields(raw, known)
+	out.Extra = extractUnknownFields(raw, known)
+	*w = out
 	return nil
 }
 
@@ -124,21 +171,29 @@ type RetryConfig struct {
 	Extra       map[string]json.RawMessage `json:"-"`
 }
 
-// UnmarshalJSON 反序列化 RetryConfig 并保留未知字段。
+// UnmarshalJSON 反序列化 RetryConfig 并保留未知字段（兼容数字、字符串及空数组形态）。
 func (r *RetryConfig) UnmarshalJSON(data []byte) error {
-	type alias RetryConfig
+	if isJSONNullOrEmpty(data) || isJSONArray(data) {
+		return nil
+	}
+	if !isJSONObject(data) {
+		if n, ok := decodeFlexInt(data); ok {
+			*r = RetryConfig{MaxAttempts: n}
+		}
+		return nil
+	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	var a alias
-	if err := json.Unmarshal(data, &a); err != nil {
-		return err
-	}
-	*r = RetryConfig(a)
-	r.Extra = extractUnknownFields(raw, map[string]struct{}{
+	var out RetryConfig
+	out.MaxAttempts, _ = decodeFlexInt(raw["max_attempts"])
+	out.Interval, _ = decodeFlexFloat(raw["interval"])
+	out.Backoff, _ = decodeFlexFloat(raw["backoff"])
+	out.Extra = extractUnknownFields(raw, map[string]struct{}{
 		"max_attempts": {}, "interval": {}, "backoff": {},
 	})
+	*r = out
 	return nil
 }
 
@@ -169,25 +224,49 @@ type Action struct {
 	Extra          map[string]json.RawMessage `json:"-"`
 }
 
-// UnmarshalJSON 反序列化 Action 并无损保留未知字段。
+// UnmarshalJSON 反序列化 Action 并无损保留未知字段（兼容 retry 数字/字符串、data 空数组等存量形态）。
 func (a *Action) UnmarshalJSON(data []byte) error {
-	type alias Action
+	if isJSONNullOrEmpty(data) {
+		return nil
+	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	var al alias
-	if err := json.Unmarshal(data, &al); err != nil {
-		return err
+	var out Action
+	out.ID = decodeFlexString(raw["id"])
+	out.Type = decodeFlexString(raw["type"])
+	out.Name = decodeFlexString(raw["name"])
+	out.Description = decodeFlexString(raw["description"])
+	out.Position = decodeFlexMap(raw["position"])
+	out.Data = decodeFlexMap(raw["data"])
+	out.Inputs = decodeCompatAny(raw["inputs"])
+	out.Outputs = decodeCompatAny(raw["outputs"])
+	out.JoinPolicy = decodeFlexString(raw["join_policy"])
+	out.FailPolicy = decodeFlexString(raw["fail_policy"])
+	out.BranchPolicy = decodeFlexString(raw["branch_policy"])
+	out.ConcurrencyKey = decodeFlexString(raw["concurrency_key"])
+	out.Timeout, _ = decodeFlexInt(raw["timeout"])
+	out.Loop, _ = decodeFlexBool(raw["loop"])
+	out.LoopInterval, _ = decodeFlexInt(raw["loop_interval"])
+
+	if rawRetry, ok := raw["retry"]; ok && !isJSONNullOrEmpty(rawRetry) && !isJSONArray(rawRetry) {
+		var rc RetryConfig
+		if err := json.Unmarshal(rawRetry, &rc); err == nil {
+			if isJSONObject(rawRetry) || rc.MaxAttempts > 0 || rc.Interval > 0 || rc.Backoff > 0 || len(rc.Extra) > 0 {
+				out.Retry = &rc
+			}
+		}
 	}
-	*a = Action(al)
+
 	known := map[string]struct{}{
 		"id": {}, "type": {}, "name": {}, "description": {}, "position": {},
 		"data": {}, "inputs": {}, "outputs": {}, "join_policy": {}, "fail_policy": {},
 		"branch_policy": {}, "concurrency_key": {}, "timeout": {}, "retry": {},
 		"loop": {}, "loop_interval": {},
 	}
-	a.Extra = extractUnknownFields(raw, known)
+	out.Extra = extractUnknownFields(raw, known)
+	*a = out
 	return nil
 }
 
@@ -210,23 +289,30 @@ type ActionFlow struct {
 	Extra        map[string]json.RawMessage `json:"-"`
 }
 
-// UnmarshalJSON 反序列化 ActionFlow 并无损保留未知字段。
+// UnmarshalJSON 反序列化 ActionFlow 并无损保留未知字段（兼容 animated 数字、data 空数组等存量形态）。
 func (f *ActionFlow) UnmarshalJSON(data []byte) error {
-	type alias ActionFlow
+	if isJSONNullOrEmpty(data) {
+		return nil
+	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	var al alias
-	if err := json.Unmarshal(data, &al); err != nil {
-		return err
-	}
-	*f = ActionFlow(al)
+	var out ActionFlow
+	out.ID = decodeFlexString(raw["id"])
+	out.Source = decodeFlexString(raw["source"])
+	out.Target = decodeFlexString(raw["target"])
+	out.Animated = decodeFlexBoolPtr(raw["animated"])
+	out.Data = decodeFlexMap(raw["data"])
+	out.Condition = decodeFlexString(raw["condition"])
+	out.JoinPolicy = decodeFlexString(raw["join_policy"])
+	out.BranchPolicy = decodeFlexString(raw["branch_policy"])
 	known := map[string]struct{}{
 		"id": {}, "source": {}, "target": {}, "animated": {}, "data": {},
 		"condition": {}, "join_policy": {}, "branch_policy": {},
 	}
-	f.Extra = extractUnknownFields(raw, known)
+	out.Extra = extractUnknownFields(raw, known)
+	*f = out
 	return nil
 }
 
@@ -244,17 +330,17 @@ type ExecutionConfig struct {
 
 // UnmarshalJSON 反序列化 ExecutionConfig 并保留未知字段。
 func (c *ExecutionConfig) UnmarshalJSON(data []byte) error {
-	type alias ExecutionConfig
+	if isJSONNullOrEmpty(data) || !isJSONObject(data) {
+		return nil
+	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	var al alias
-	if err := json.Unmarshal(data, &al); err != nil {
-		return err
-	}
-	*c = ExecutionConfig(al)
-	c.Extra = extractUnknownFields(raw, map[string]struct{}{"max_workers": {}})
+	var out ExecutionConfig
+	out.MaxWorkers, _ = decodeFlexInt(raw["max_workers"])
+	out.Extra = extractUnknownFields(raw, map[string]struct{}{"max_workers": {}})
+	*c = out
 	return nil
 }
 
@@ -276,19 +362,23 @@ type NodeExecutionMeta struct {
 
 // UnmarshalJSON 反序列化 NodeExecutionMeta 并保留未知字段。
 func (m *NodeExecutionMeta) UnmarshalJSON(data []byte) error {
-	type alias NodeExecutionMeta
+	if isJSONNullOrEmpty(data) || !isJSONObject(data) {
+		return nil
+	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	var al alias
-	if err := json.Unmarshal(data, &al); err != nil {
-		return err
-	}
-	*m = NodeExecutionMeta(al)
-	m.Extra = extractUnknownFields(raw, map[string]struct{}{
+	var out NodeExecutionMeta
+	out.State = decodeFlexString(raw["state"])
+	out.Attempt, _ = decodeFlexInt(raw["attempt"])
+	out.StartedAt = decodeFlexString(raw["started_at"])
+	out.FinishedAt = decodeFlexString(raw["finished_at"])
+	out.Message = decodeFlexString(raw["message"])
+	out.Extra = extractUnknownFields(raw, map[string]struct{}{
 		"state": {}, "attempt": {}, "started_at": {}, "finished_at": {}, "message": {},
 	})
+	*m = out
 	return nil
 }
 
@@ -310,22 +400,54 @@ type ExecutionState struct {
 	Extra       map[string]json.RawMessage    `json:"-"`
 }
 
-// UnmarshalJSON 反序列化 ExecutionState 并保留未知字段。
+// UnmarshalJSON 反序列化 ExecutionState 并保留未知字段（兼容存量 Python outputs/errors/incremental/action_cache 异形值）。
 func (s *ExecutionState) UnmarshalJSON(data []byte) error {
-	type alias ExecutionState
+	if isJSONNullOrEmpty(data) || !isJSONObject(data) {
+		return nil
+	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	var al alias
-	if err := json.Unmarshal(data, &al); err != nil {
-		return err
+	var out ExecutionState
+	out.Version, _ = decodeFlexInt(raw["version"])
+	if rawNodes, ok := raw["nodes"]; ok && isJSONObject(rawNodes) {
+		var nm map[string]json.RawMessage
+		if json.Unmarshal(rawNodes, &nm) == nil {
+			out.Nodes = make(map[string]*NodeExecutionMeta, len(nm))
+			for k, v := range nm {
+				if isJSONObject(v) {
+					var meta NodeExecutionMeta
+					if json.Unmarshal(v, &meta) == nil {
+						out.Nodes[k] = &meta
+					}
+				}
+			}
+		}
 	}
-	*s = ExecutionState(al)
-	s.Extra = extractUnknownFields(raw, map[string]struct{}{
+	out.Outputs = decodeFlexNodeOutputs(raw["outputs"])
+	out.Errors = decodeFlexStringMap(raw["errors"])
+	out.Runtime = decodeFlexMap(raw["runtime"])
+	if rawInc, ok := raw["incremental"]; ok && isJSONObject(rawInc) {
+		var im map[string]json.RawMessage
+		if json.Unmarshal(rawInc, &im) == nil {
+			out.Incremental = make(map[string]*IncrementalState, len(im))
+			for k, v := range im {
+				if isJSONObject(v) {
+					var inc IncrementalState
+					if json.Unmarshal(v, &inc) == nil {
+						out.Incremental[k] = &inc
+					}
+				}
+			}
+		}
+	}
+	out.ActionCache = decodeFlexActionCache(raw["action_cache"])
+	out.Extra = extractUnknownFields(raw, map[string]struct{}{
 		"version": {}, "nodes": {}, "outputs": {}, "errors": {}, "runtime": {},
 		"incremental": {}, "action_cache": {},
 	})
+	*s = out
 	return nil
 }
 
@@ -341,6 +463,41 @@ type TorrentContext struct {
 	MediaInfo      *domain.MediaInfo      `json:"media_info,omitempty"`
 	TorrentInfo    *domain.TorrentInfo    `json:"torrent_info,omitempty"`
 	FilterDecision *domain.FilterDecision `json:"filter_decision,omitempty"`
+}
+
+// UnmarshalJSON 兼容解码存量 Python Context 对象（含 MediaInfo.genres 对象数组、TorrentInfo.size 浮点等）。
+func (t *TorrentContext) UnmarshalJSON(data []byte) error {
+	if isJSONNullOrEmpty(data) || !isJSONObject(data) {
+		return nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var out TorrentContext
+	if v, ok := raw["meta_info"]; ok && isJSONObject(v) {
+		if pm, err := decodeCompatParsedMedia(v); err == nil {
+			out.MetaInfo = pm
+		}
+	}
+	if v, ok := raw["media_info"]; ok && isJSONObject(v) {
+		if mi, err := decodeCompatMediaInfo(v); err == nil {
+			out.MediaInfo = mi
+		}
+	}
+	if v, ok := raw["torrent_info"]; ok && isJSONObject(v) {
+		if ti, err := decodeCompatTorrentInfo(v); err == nil {
+			out.TorrentInfo = ti
+		}
+	}
+	if v, ok := raw["filter_decision"]; ok && isJSONObject(v) {
+		var fd domain.FilterDecision
+		if json.Unmarshal(v, &fd) == nil {
+			out.FilterDecision = &fd
+		}
+	}
+	*t = out
+	return nil
 }
 
 // FileItem 表示工作流处理的文件条目（本地或云端存储）。
@@ -436,23 +593,35 @@ func (c *ActionContext) EnsurePartitions() {
 	}
 }
 
-// UnmarshalJSON 反序列化 ActionContext 并保留未知字段。
+// UnmarshalJSON 反序列化 ActionContext 并保留未知字段（兼容 Python 存量 MediaInfo.genres 对象数组、TorrentInfo.size 浮点及各类异形字段）。
 func (c *ActionContext) UnmarshalJSON(data []byte) error {
-	type alias ActionContext
+	if isJSONNullOrEmpty(data) || !isJSONObject(data) {
+		return nil
+	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	var al alias
-	if err := json.Unmarshal(data, &al); err != nil {
-		return err
-	}
-	*c = ActionContext(al)
-	c.Extra = extractUnknownFields(raw, map[string]struct{}{
+	var out ActionContext
+	out.Content = decodeFlexString(raw["content"])
+	out.Torrents = decodeCompatTorrentContextList(raw["torrents"])
+	out.Medias = decodeCompatMediaInfoList(raw["medias"])
+	out.FileItems = decodeCompatFileItems(raw["fileitems"])
+	out.Downloads = decodeCompatDownloadTasks(raw["downloads"])
+	out.Sites = decodeCompatSiteItems(raw["sites"])
+	out.Subscribes = decodeCompatSubscribeItems(raw["subscribes"])
+	out.WorkflowContext = decodeFlexMap(raw["workflow_context"])
+	out.NodeOutputs = decodeFlexNodeOutputs(raw["node_outputs"])
+	out.RuntimeState = decodeFlexMap(raw["runtime_state"])
+	out.Artifacts = decodeFlexMap(raw["artifacts"])
+	out.ExecuteHistory = decodeCompatExecuteHistory(raw["execute_history"])
+	out.Progress, _ = decodeFlexInt(raw["progress"])
+	out.Extra = extractUnknownFields(raw, map[string]struct{}{
 		"content": {}, "torrents": {}, "medias": {}, "fileitems": {}, "downloads": {},
 		"sites": {}, "subscribes": {}, "workflow_context": {}, "node_outputs": {},
 		"runtime_state": {}, "artifacts": {}, "execute_history": {}, "progress": {},
 	})
+	*c = out
 	return nil
 }
 
@@ -515,10 +684,10 @@ func NormalizeJoinPolicy(raw string) string {
 	}
 }
 
-// NormalizeFailPolicy 规范化失败处理策略（默认 stop）。
+// NormalizeFailPolicy 规范化失败处理策略（默认 stop，兼容前端 abort 写法）。
 func NormalizeFailPolicy(raw string) string {
 	v := strings.ToLower(strings.TrimSpace(raw))
-	if v == "" {
+	if v == "" || v == "abort" {
 		return "stop"
 	}
 	return v

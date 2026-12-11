@@ -83,7 +83,7 @@ function getStageBadgeMeta(item: ActiveTransferQueueItem): { label: string; clas
     case 'uploading':
       return {
         label: item.stage_label || '115 上传中',
-        className: 'bg-[var(--accent-soft)] text-[var(--accent-primary)]',
+        className: 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
       }
     case 'completing':
       return {
@@ -190,7 +190,7 @@ export function TransferQueueList({
                   className={cn(
                     'h-6 w-6 rounded-md inline-flex items-center justify-center shrink-0',
                     isUploading
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)]'
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
                       : isWaiting
                         ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
                         : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
@@ -213,7 +213,7 @@ export function TransferQueueList({
                     </span>
                     <span
                       className={cn(
-                        'px-1.5 py-[1px] rounded text-[10.5px] font-medium shrink-0 whitespace-nowrap',
+                        'px-1.5 py-[1px] rounded text-[11px] font-medium shrink-0 whitespace-nowrap',
                         badge.className,
                       )}
                     >
@@ -222,7 +222,7 @@ export function TransferQueueList({
                     {item.local_strm_ready && (
                       <span
                         title="等待上传期间已生成本地临时 STRM，媒体服可直接播放"
-                        className="hidden sm:inline-flex items-center gap-1 px-1.5 py-[1px] rounded text-[10px] bg-[var(--status-ok-soft)] text-[var(--status-ok)] shrink-0"
+                        className="hidden sm:inline-flex items-center gap-1 px-1.5 py-[1px] rounded text-[11px] bg-[var(--status-ok-soft)] text-[var(--status-ok)] shrink-0"
                       >
                         <HardDrive className="h-2.5 w-2.5" />
                         本地临时 STRM 可播
@@ -316,7 +316,7 @@ export function TransferQueueList({
                 {isWaiting && item.upload_at && <span>超时转上传 {item.upload_at}</span>}
               </div>
               {item.dest && (
-                <span className="truncate max-w-[260px] text-[10.5px] mp-privacy" title={item.dest}>
+                <span className="truncate max-w-[260px] text-[11px] mp-privacy" title={item.dest}>
                   {item.dest}
                 </span>
               )}
@@ -358,10 +358,11 @@ export function TransferQueueNavbarIndicator() {
         onClick={() => setOpen(v => !v)}
         data-testid="navbar-transfer-progress"
         title="查看 115 上传与秒传队列进度"
+        aria-label="查看 115 上传与秒传队列进度"
         className={cn(
           'h-[32px] px-2.5 rounded-[8px] inline-flex items-center gap-1.5 text-xs font-mono tabular-nums transition-colors cursor-pointer border',
           uploadingItem
-            ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/35 text-[var(--accent-primary)] font-medium'
+            ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/35 text-[var(--accent-text)] font-medium'
             : 'bg-[var(--status-warn-soft)] border-[var(--status-warn)]/30 text-[var(--status-warn)] font-medium',
         )}
       >
@@ -385,13 +386,13 @@ export function TransferQueueNavbarIndicator() {
         <div className="absolute right-0 top-[calc(100%+6px)] z-[var(--z-dropdown)] w-[min(420px,calc(100vw-24px))] rounded-xl bg-[var(--bg-elevated)] border border-[var(--border-subtle)] [box-shadow:var(--menu-shadow)] overflow-hidden">
           <div className="px-3.5 py-2.5 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--fg-primary)]">
-              <CloudUpload className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+              <CloudUpload className="h-3.5 w-3.5 text-[var(--accent-text)]" />
               <span>115 上传与整理队列（{items.length}）</span>
             </div>
             <Link
               to="/history"
               onClick={() => setOpen(false)}
-              className="text-[11px] text-[var(--accent-primary)] hover:underline"
+              className="text-[11px] text-[var(--accent-text)] hover:underline"
             >
               前往整理记录
             </Link>

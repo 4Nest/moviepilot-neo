@@ -141,7 +141,7 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
     expect(screen.getByText('下载管理')).toBeInTheDocument()
     expect(screen.getByText('媒体整理')).toBeInTheDocument()
     expect(screen.getByText('文件管理')).toBeInTheDocument()
-    expect(screen.getByText('云盘与 STRM')).toBeInTheDocument()
+    expect(screen.getByText('STRM')).toBeInTheDocument()
     expect(screen.getByText('插件')).toBeInTheDocument()
     expect(screen.getByText('站点')).toBeInTheDocument()
     expect(screen.getByText('设定')).toBeInTheDocument()
@@ -275,10 +275,11 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
         </QueryClientProvider>,
       )
 
-      // 常态：显示类型微胶囊、金星评分与 TMDB 品牌 SVG 角标
+      // 常态：显示类型微胶囊与金星评分（角标收敛为最多 2 个），且卡片为原生 <a href> 链接
+      const detailLink = screen.getByRole('link', { name: '葬送的芙莉莲' })
+      expect(detailLink.getAttribute('href')).toBe('/media/tmdb%3A209867?type=%E7%94%B5%E8%A7%86%E5%89%A7')
       expect(screen.getByText('剧集')).toBeInTheDocument()
       expect(screen.getByText('8.9')).toBeInTheDocument()
-      expect(screen.getByLabelText('TheMovieDb')).toBeInTheDocument()
 
       // IntersectionObserver 触发 mediaserver/exists 查询后自动亮绿勾
       await waitFor(() => {
@@ -428,7 +429,7 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
     })
     r2.unmount()
 
-    // 3) 名称识别双栏 + 临时自定义识别词(@global) + NeoLex v2 + 整理命名预览
+    // 3) 名称识别双栏 + 默认叠加全局词表（空输入不冗余传 @global）+ NeoLex v2 + 整理命名预览
     let current: ActiveShortcutModal = 'recognize'
     const onChange = vi.fn((next: ActiveShortcutModal) => {
       current = next
@@ -449,9 +450,10 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
         'media/recognize',
         expect.objectContaining({
           title: '[ANi] Frieren - 01 [1080P][DV].mkv',
-          custom_words: '@global',
         }),
       )
+      const lastRecCall = mockedGet.mock.calls.filter(c => c[0] === 'media/recognize').at(-1)
+      expect((lastRecCall?.[1] as Record<string, unknown> | undefined)?.custom_words).toBeUndefined()
       expect(mockedGet).toHaveBeenCalledWith(
         'transfer/name',
         expect.objectContaining({ filename: '[ANi] Frieren - 01 [1080P][DV].mkv' }),
@@ -596,6 +598,20 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
 
     // TMDB 专属：切到电视剧 + 首播时间排序，验证流媒体平台、包含未上映、剔除短剧、最低评分数
     expect(screen.getByLabelText('最低评分数')).toBeInTheDocument()
+    // 默认收起高维筛选：折叠区不可交互，展开按钮显示「筛选」
+    const toggle = screen.getByRole('button', { name: /^筛选/ })
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByRole('button', { name: '科幻' })).not.toBeInTheDocument()
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    fireEvent.click(screen.getByRole('button', { name: '科幻' }))
+    // 收起后以摘要胶囊展示已激活筛选，可逐个移除
+    fireEvent.click(toggle)
+    expect(screen.getByRole('button', { name: '筛选 (1)' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '移除筛选：风格：科幻' }))
+    expect(screen.getByRole('button', { name: /^筛选/ })).toHaveTextContent(/^筛选$/)
+    fireEvent.click(screen.getByRole('button', { name: /^筛选/ }))
+
     fireEvent.click(screen.getByRole('button', { name: '电视剧' }))
     expect(await screen.findByText('剔除短剧')).toBeInTheDocument()
     expect(screen.getByText('平台')).toBeInTheDocument()
@@ -864,14 +880,33 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
     rWizard.unmount()
   })
 
-  it('SetupWizardPage v2：真实回显系统配置、无假默认值、支持 qB 5.x 测试连通性、去掉废弃开关、支持跳过与无损提交', async () => {
-    // 场景 A：存量系统回显真实摘要，已配置徽标展示且无废弃 Emby 删片开关
+  it('SetupWizardPage v2：已完成初始化直接重定向首页（仅初次部署出现），未完成时支持存量回显、qB 5.x 测活、跳过与无损提交', async () => {
+    // 场景 A0：已完成初始化（completed: true）直接重定向回仪表板首页，不再展示装机向导
+    mockedGet.mockImplementation(async (path: string) => {
+      if (path === 'system/setup-wizard') {
+        return { success: true, data: { completed: true, needs_setup: false } }
+      }
+      return []
+    })
+    const rDone = render(
+      <MemoryRouter initialEntries={['/setup']}>
+        <Routes>
+          <Route path="/setup" element={<SetupWizardPage />} />
+          <Route path="/" element={<div>已自动回到首页</div>} />
+        </Routes>
+      </MemoryRouter>,
+    )
+    expect(await screen.findByText('已自动回到首页')).toBeInTheDocument()
+    rDone.unmount()
+
+    // 场景 A：初次部署检测到存量配置（completed: false, auto_detected: true）回显真实摘要且无废弃开关
     mockedGet.mockImplementation(async (path: string) => {
       if (path === 'system/setup-wizard') {
         return {
           success: true,
           data: {
-            completed: true,
+            completed: false,
+            needs_setup: true,
             auto_detected: true,
             skipped: false,
             summary: {

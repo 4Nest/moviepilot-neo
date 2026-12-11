@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -56,6 +57,8 @@ func (s *Server) registerSystemRoutes() {
 	s.mux.HandleFunc("GET /api/v1/system/logging/query", s.RequireResourceAdmin(s.handleLoggingQuery))
 	s.mux.HandleFunc("GET /api/v1/system/logging/stream", s.RequireResourceAdmin(s.handleLoggingStream))
 	s.mux.HandleFunc("PUT /api/v1/system/logging/level", s.RequireInteractiveAdmin(s.handleLoggingSetLevel))
+	s.mux.HandleFunc("POST /api/v1/system/logging/clear", s.RequireInteractiveAdmin(s.handleLoggingClear))
+	s.mux.HandleFunc("DELETE /api/v1/system/logging/clear", s.RequireInteractiveAdmin(s.handleLoggingClear))
 	s.mux.HandleFunc("GET /api/v1/system/logging/trace/{trace_id}", s.RequireResourceAdmin(s.handleLoggingTrace))
 	s.mux.HandleFunc("GET /api/v1/system/logging/download/{target}", s.RequireResourceAdmin(s.handleLoggingDownload))
 
@@ -283,8 +286,9 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 			_ = s.deps.DB.SetConfig(ctx, envKey, val)
 		}
 	}
-	// 配置写回后按需热更新 Phase 2 NeoLex v2 词表与三层过滤规则组
+	// 配置写回后按需热更新 Phase 2 NeoLex v2 词表与三层过滤规则组，并同步刷新通知渠道等运行态驱动
 	s.reloadPhase2OnConfigChange(ctx, key)
+	s.invokeOnConfigSaved(ctx, key)
 	// 兼容旧版前端仍写入 SetupWizard 的场景：同步持久化 SetupWizardState，杜绝新设备反复弹出向导
 	if key == "SetupWizard" && !isExplicitSetupIncomplete(val) {
 		_ = s.deps.DB.SetConfig(ctx, "SetupWizardState", map[string]any{
@@ -561,6 +565,59 @@ func (s *Server) handleLoggingSetLevel(w http.ResponseWriter, r *http.Request) {
 		Success: true,
 		Message: "日志级别已动态生效",
 		Data:    ov,
+	})
+}
+
+func (s *Server) handleLoggingClear(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Logs == nil {
+		writeDetailError(w, http.StatusInternalServerError, "日志服务未初始化")
+		return
+	}
+	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
+	if scope == "" && r.Body != nil {
+		bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 64*1024))
+		if err != nil {
+			writeDetailError(w, http.StatusBadRequest, "读取请求体失败")
+			return
+		}
+		if len(strings.TrimSpace(string(bodyBytes))) > 0 {
+			var req struct {
+				Scope string `json:"scope"`
+			}
+			if err := json.Unmarshal(bodyBytes, &req); err != nil {
+				writeDetailError(w, http.StatusBadRequest, "请求体无效")
+				return
+			}
+			scope = strings.TrimSpace(req.Scope)
+		}
+	}
+	if scope == "" {
+		scope = domain.ScopeAll
+	}
+	normScope, err := logging.NormalizeScope(scope)
+	if err != nil {
+		writeDetailError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	cleared, err := s.deps.Logs.ClearScope(normScope)
+	if err != nil {
+		writeDetailError(w, http.StatusInternalServerError, fmt.Sprintf("清空日志失败: %v", err))
+		return
+	}
+	msg := "已清空全部日志"
+	if normScope != domain.ScopeAll {
+		msg = fmt.Sprintf("已清空 %s 板块日志", normScope)
+	}
+	if cleared > 0 {
+		msg = fmt.Sprintf("%s（清理 %d 条）", msg, cleared)
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: msg,
+		Data: map[string]any{
+			"scope":   normScope,
+			"cleared": cleared,
+		},
 	})
 }
 
@@ -865,9 +922,10 @@ func (s *Server) handleSaveCategoryYAML(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleNotificationTest(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var req struct {
-		Channel string `json:"channel"`
-		Title   string `json:"title"`
-		Text    string `json:"text"`
+		Channel     string `json:"channel"`
+		Title       string `json:"title"`
+		Text        string `json:"text"`
+		RichMessage *bool  `json:"rich_message,omitempty"`
 	}
 	_ = decodeJSONBody(r, &req)
 	if req.Title == "" {
@@ -880,13 +938,21 @@ func (s *Server) handleNotificationTest(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "通知分发器未初始化"})
 		return
 	}
-	msgID, err := s.deps.Notifier.Send(ctx, domain.NotificationMessage{
+	msg := domain.NotificationMessage{
 		Channel: req.Channel,
 		// 连通性测试不绑定业务分类，避免被渠道的 switchs（如缺少"系统"分类）静默过滤导致假成功
 		MType: "",
 		Title: req.Title,
 		Text:  req.Text,
-	})
+	}
+	if req.RichMessage != nil {
+		if *req.RichMessage {
+			msg.ForceRich = true
+		} else {
+			msg.ForcePlain = true
+		}
+	}
+	msgID, err := s.deps.Notifier.Send(ctx, msg)
 	if err != nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
@@ -916,6 +982,67 @@ func (s *Server) handleSystemImageProxyEntry(w http.ResponseWriter, r *http.Requ
 	s.RequireResourceAdmin(s.handleSystemImageProxy)(w, r)
 }
 
+var doubanImgShardHostRe = regexp.MustCompile(`^img\d+\.doubanio\.com$`)
+
+// doubanStableCDNHosts 列出与 img9 共享同一回源、在服务端代理下稳定返回原图的豆瓣官方图片 CDN 节点。
+var doubanStableCDNHosts = []string{
+	"img3.doubanio.com",
+	"img1.doubanio.com",
+	"img2.doubanio.com",
+}
+
+// BuildImageProxyCandidates 为豆瓣多节点图片 CDN 构建优选与容错回退序列：
+// - img9.doubanio.com 在非浏览器代理请求下易被上游返回非图片页，优先使用同源稳定节点 img3/img1/img2；
+// - 其余 img*.doubanio.com 优先请求原地址，异常或非有效图片时依次回退其余同源节点；
+// - 非豆瓣图片域名保持原地址单次请求。
+func BuildImageProxyCandidates(rawURL string) []string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return []string{rawURL}
+	}
+	host := strings.ToLower(u.Hostname())
+	if !doubanImgShardHostRe.MatchString(host) {
+		return []string{rawURL}
+	}
+	port := u.Port()
+	withHost := func(targetHost string) string {
+		cp := *u
+		if port != "" {
+			cp.Host = targetHost + ":" + port
+		} else {
+			cp.Host = targetHost
+		}
+		return cp.String()
+	}
+
+	var hostOrder []string
+	if host == "img9.doubanio.com" {
+		hostOrder = append(hostOrder, doubanStableCDNHosts...)
+		hostOrder = append(hostOrder, host)
+	} else {
+		hostOrder = append(hostOrder, host)
+		hostOrder = append(hostOrder, doubanStableCDNHosts...)
+	}
+
+	out := make([]string, 0, len(hostOrder))
+	seen := make(map[string]struct{}, len(hostOrder))
+	for _, h := range hostOrder {
+		if _, dup := seen[h]; dup {
+			continue
+		}
+		seen[h] = struct{}{}
+		out = append(out, withHost(h))
+	}
+	return out
+}
+
+func (s *Server) getImageProxyClient() *http.Client {
+	if s != nil && s.imgProxyClient != nil {
+		return s.imgProxyClient
+	}
+	return notify.NewSSRFSafeHTTPClient(10*time.Second, false)
+}
+
 func (s *Server) handleSystemImageProxy(w http.ResponseWriter, r *http.Request) {
 	imgURL := strings.TrimSpace(r.URL.Query().Get("imgurl"))
 	if imgURL == "" {
@@ -929,31 +1056,51 @@ func (s *Server) handleSystemImageProxy(w http.ResponseWriter, r *http.Request) 
 		writeDetailError(w, http.StatusForbidden, "目标图片地址被安全策略拦截")
 		return
 	}
-	cli := notify.NewSSRFSafeHTTPClient(10*time.Second, false)
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, imgURL, nil)
-	if err != nil {
-		writeDetailError(w, http.StatusBadRequest, "构造图片请求失败")
+
+	cli := s.getImageProxyClient()
+	candidates := BuildImageProxyCandidates(imgURL)
+	var lastErrStatus = http.StatusBadGateway
+	var lastErrMsg = "获取远程图片失败"
+
+	for _, candURL := range candidates {
+		if candURL != imgURL {
+			if err := notify.ValidateExternalURL(r.Context(), candURL, false); err != nil {
+				continue
+			}
+		}
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, candURL, nil)
+		if err != nil {
+			lastErrStatus = http.StatusBadRequest
+			lastErrMsg = "构造图片请求失败"
+			continue
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+		req.Header.Set("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+		if strings.Contains(strings.ToLower(candURL), "doubanio.com") {
+			req.Header.Set("Referer", "https://movie.douban.com/")
+		}
+		resp, err := cli.Do(req)
+		if err != nil {
+			lastErrStatus = http.StatusBadGateway
+			lastErrMsg = "获取远程图片失败"
+			continue
+		}
+		ct := resp.Header.Get("Content-Type")
+		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices || !strings.HasPrefix(strings.ToLower(ct), "image/") {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			lastErrStatus = http.StatusBadGateway
+			lastErrMsg = "目标响应非有效图片"
+			continue
+		}
+		defer resp.Body.Close()
+		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, io.LimitReader(resp.Body, 15*1024*1024))
 		return
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-	if strings.Contains(strings.ToLower(imgURL), "doubanio.com") {
-		req.Header.Set("Referer", "https://movie.douban.com/")
-	}
-	resp, err := cli.Do(req)
-	if err != nil {
-		writeDetailError(w, http.StatusBadGateway, "获取远程图片失败")
-		return
-	}
-	defer resp.Body.Close()
-	ct := resp.Header.Get("Content-Type")
-	if !strings.HasPrefix(strings.ToLower(ct), "image/") {
-		writeDetailError(w, http.StatusBadGateway, "目标响应非有效图片")
-		return
-	}
-	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Cache-Control", "public, max-age=86400")
-	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, io.LimitReader(resp.Body, 15*1024*1024))
+	writeDetailError(w, lastErrStatus, lastErrMsg)
 }
 
 // ==================== Setup Wizard v2（状态智能判定 / 回显 / 无损落盘 / 连通性测活） ====================

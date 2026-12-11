@@ -9,7 +9,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -65,10 +64,9 @@ const (
 
 // GenerateRequest 表示一次单目录或多映射全量 STRM 扫描生成请求。
 type GenerateRequest struct {
-	Mappings           []SyncMapping `json:"mappings"`
-	Mode               GenerateMode  `json:"mode"` // incremental | overwrite | sync_clean
-	BDMVMainStreamStrm bool          `json:"bdmv_main_stream_strm"`
-	StagingPrefixes    []string      `json:"staging_prefixes,omitempty"`
+	Mappings        []SyncMapping `json:"mappings"`
+	Mode            GenerateMode  `json:"mode"` // incremental | overwrite | sync_clean
+	StagingPrefixes []string      `json:"staging_prefixes,omitempty"`
 }
 
 // GenerateStatus 描述当前/最近一次 STRM 生成任务的实时进度快照。
@@ -332,7 +330,7 @@ func (g *Generator) runLoop(ctx context.Context, req GenerateRequest, mode Gener
 			g.recordError(err)
 			return err
 		}
-		if err := g.scanSingleMapping(ctx, m, mode, req.BDMVMainStreamStrm, req.StagingPrefixes); err != nil {
+		if err := g.scanSingleMapping(ctx, m, mode, req.StagingPrefixes); err != nil {
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -355,7 +353,7 @@ func (g *Generator) recordError(err error) {
 	g.mu.Unlock()
 }
 
-func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode GenerateMode, bdmvMainStream bool, stagingPrefixes []string) error {
+func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode GenerateMode, stagingPrefixes []string) error {
 	slug := strings.TrimSpace(m.StorageSlug)
 	if slug == "" {
 		slug = "u115"
@@ -435,20 +433,10 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 		}
 
 		if bdmvEntry != nil {
-			// BDMV 原盘目录保护：绝不把 BDMV/STREAM/ 下的几十个零碎 .m2ts 全部拆成垃圾 STRM！
-			if !bdmvMainStream {
-				g.mu.Lock()
-				g.status.SkippedBDMV++
-				g.mu.Unlock()
-				continue
-			}
-			if strmOut := g.tryGenerateSingleMainBDMVStrm(ctx, slug, cur.cloudPath, *bdmvEntry, cloudRoot, strmRoot, proj, mode); strmOut != "" {
-				generatedStrms[filepath.Clean(strmOut)] = true
-			} else {
-				g.mu.Lock()
-				g.status.SkippedBDMV++
-				g.mu.Unlock()
-			}
+			// BDMV 原盘目录保护：始终跳过 BDMV 文件夹，绝不把 BDMV/STREAM/ 下的零碎 .m2ts 拆成 STRM
+			g.mu.Lock()
+			g.status.SkippedBDMV++
+			g.mu.Unlock()
 			continue
 		}
 
@@ -499,81 +487,6 @@ func (g *Generator) scanSingleMapping(ctx context.Context, m SyncMapping, mode G
 		})
 	}
 	return nil
-}
-
-// tryGenerateSingleMainBDMVStrm 仅在开启 BDMVMainStreamStrm 时，从 BDMV/STREAM 中检查是否为单段未切分主正片（占比 >= 70%），
-// 满足条件则以原盘目录名生成 1 个整洁 .strm；否则跳过以防无缝分支/多集盘播放残缺。
-func (g *Generator) tryGenerateSingleMainBDMVStrm(
-	ctx context.Context,
-	slug, discCloudDir string,
-	bdmvDir CloudEntry,
-	cloudRoot, strmRoot string,
-	proj domain.PathProjector,
-	mode GenerateMode,
-) string {
-	bdmvChildren, err := g.lister(ctx, slug, bdmvDir.FileID, bdmvDir.Path)
-	if err != nil {
-		return ""
-	}
-	var streamDir *CloudEntry
-	for i := range bdmvChildren {
-		if bdmvChildren[i].IsDir && strings.EqualFold(bdmvChildren[i].Name, "STREAM") {
-			if bdmvChildren[i].Path == "" {
-				bdmvChildren[i].Path = path.Join(bdmvDir.Path, bdmvChildren[i].Name)
-			}
-			streamDir = &bdmvChildren[i]
-			break
-		}
-	}
-	if streamDir == nil {
-		return ""
-	}
-	streams, err := g.lister(ctx, slug, streamDir.FileID, streamDir.Path)
-	if err != nil || len(streams) == 0 {
-		return ""
-	}
-	var (
-		cands      []CloudEntry
-		totalBytes int64
-	)
-	for _, s := range streams {
-		if s.IsDir || !strings.EqualFold(path.Ext(s.Name), ".m2ts") {
-			continue
-		}
-		if s.Path == "" {
-			s.Path = path.Join(streamDir.Path, s.Name)
-		}
-		cands = append(cands, s)
-		totalBytes += s.Size
-	}
-	if len(cands) == 0 {
-		return ""
-	}
-	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].Size != cands[j].Size {
-			return cands[i].Size > cands[j].Size
-		}
-		return cands[i].Name < cands[j].Name
-	})
-	mainFile := cands[0]
-	// 无缝分支多段拼接原盘或剧集多集单碟通常最大流占比远低于 70%，跳过避免缺段播放
-	if totalBytes > 0 && len(cands) > 1 && mainFile.Size*100/totalBytes < 70 {
-		return ""
-	}
-	discName := path.Base(discCloudDir)
-	if discName == "" || discName == "." || discName == "/" {
-		return ""
-	}
-	virtualSub := strings.TrimLeft(strings.TrimPrefix(discCloudDir, cloudRoot), "/")
-	if virtualSub == "" {
-		virtualSub = discName
-	}
-	overrideRel := path.Clean(virtualSub + "/" + discName + ".m2ts")
-	out, werr := g.writeEntryStrm(ctx, slug, mainFile, cloudRoot, strmRoot, proj, mode, overrideRel)
-	if werr != nil {
-		return ""
-	}
-	return out
 }
 
 func (g *Generator) writeEntryStrm(

@@ -79,12 +79,31 @@ func FetchSiteRSS(ctx context.Context, client *http.Client, site *ResolvedSite) 
 		!strings.Contains(headLower, "<rss") && !strings.Contains(headLower, "<feed") {
 		return nil, fmt.Errorf("站点 %s RSS 返回 HTML 页面（可能未登录或 RSS 链接误填）", site.Runtime.Name)
 	}
-	return ParseRSSStream(bytes.NewReader(body), site)
+	return ParseRSSStreamWithURL(bytes.NewReader(body), site, rssURL)
 }
 
 // ParseRSSStream 流式解析 RSS 2.0 与 Atom 源，严格锁定条目直接子元素深度（depth == 2），
-// 防止嵌套 <source><title> 或 <media:group><title> 污染主标题与链接。
+// 防止嵌套 <source><title> 或 <media:group><title> 污染主标题与链接，并按站点 RSS URL 开关执行标题/简介/标签/时间规范化。
 func ParseRSSStream(r io.Reader, site *ResolvedSite) ([]domain.TorrentInfo, error) {
+	rssURL := ""
+	if site != nil {
+		rssURL = strings.TrimSpace(site.Runtime.RSS)
+	}
+	return ParseRSSStreamWithURL(r, site, rssURL)
+}
+
+// ParseRSSStreamWithURL 流式解析 RSS 2.0 与 Atom 源，并结合传入 rssURL 查询参数规范化标题、简介、标签、体积与发布时间。
+func ParseRSSStreamWithURL(r io.Reader, site *ResolvedSite, rssURL string) ([]domain.TorrentInfo, error) {
+	flags := parseRSSURLFlags(rssURL)
+	if site != nil && !flags.isTTG {
+		dom := strings.ToLower(strings.TrimSpace(site.Runtime.Domain))
+		if dom == "" {
+			dom = strings.ToLower(strings.TrimSpace(site.Def.Domain))
+		}
+		if strings.Contains(dom, "totheglory") {
+			flags.isTTG = true
+		}
+	}
 	dec := xml.NewDecoder(r)
 	dec.Strict = false
 
@@ -249,6 +268,10 @@ func ParseRSSStream(r io.Reader, site *ResolvedSite) ([]domain.TorrentInfo, erro
 					if cur.Category == "" && val != "" {
 						cur.Category = val
 					}
+				case "promotion_until":
+					if cur.FreeDate == "" && val != "" && !strings.HasPrefix(val, "0000-00-00") {
+						cur.FreeDate = val
+					}
 				// AniBT 官方 RSS 命名空间字段 (<anibt:torrentUrl>, <anibt:fileSize>, <anibt:animeTitle>, ...)
 				case "torrenturl":
 					if val != "" && (cur.Enclosure == "" || strings.HasPrefix(val, "magnet:")) {
@@ -300,7 +323,10 @@ func ParseRSSStream(r io.Reader, site *ResolvedSite) ([]domain.TorrentInfo, erro
 					if cur.Enclosure == "" && cur.PageURL != "" && strings.HasPrefix(cur.PageURL, "magnet:") {
 						cur.Enclosure = cur.PageURL
 					}
-					items = append(items, cur)
+					normalizeRSSItem(&cur, flags)
+					if cur.Title != "" {
+						items = append(items, cur)
+					}
 				}
 			}
 		}

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { SHORTCUT_TOOLS, type ShortcutTool } from './shortcutTools'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
@@ -9,28 +10,23 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
-  Cloud,
   Copy,
-  Database,
   Film,
   FlaskConical,
   FolderOutput,
   HelpCircle,
-  LayoutGrid,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
   ScanText,
-  ScrollText,
   Search,
   ShieldCheck,
-  Sparkles,
   Tag,
   Trash2,
   Tv,
-  Wifi,
+  Wrench,
 } from 'lucide-react'
 import {
   Badge,
@@ -44,9 +40,11 @@ import {
   DialogTitle,
   Input,
   Label,
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
+  SegmentedControl,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
   Select,
   Skeleton,
   StatusDot,
@@ -65,7 +63,6 @@ import {
 import { api } from '@/lib/api/client'
 import type { MediaItem, ParsedMetaInfo } from '@/lib/api/types'
 import { extractRuleProfiles } from '@/features/search/SearchSiteDialog'
-import { useUIStore } from '@/stores/uiStore'
 import { CacheManagerModal, ModuleHealthCheckPanel, NetTestModal } from './NetTestAndCacheModals'
 
 export type ActiveShortcutModal =
@@ -146,7 +143,7 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 
 /**
  * 名称识别弹窗（桌面双栏 max-w-[65rem]）：
- * - 左栏：标题、副标题、文件路径模式、临时自定义识别词（支持 @global）、追加到全局词表、打开词表
+ * - 左栏：标题、副标题、临时自定义识别词（默认留空、可选叠加全局词表）、文件路径模式、追加到全局词表、打开词表
  * - 右栏：Hero 卡片（跳转 /media/...）、识别前后对比 & 命中识别词 apply_words、NeoLex v2 dialect/confidence/dv_profile、整理命名路径预览（一键复制）
  */
 function RecognizeModal({
@@ -162,7 +159,8 @@ function RecognizeModal({
   const queryClient = useQueryClient()
   const [title, setTitle] = useState('')
   const [subtitle, setSubtitle] = useState('')
-  const [customWords, setCustomWords] = useState('@global')
+  const [customWords, setCustomWords] = useState('')
+  const [mergeGlobalWords, setMergeGlobalWords] = useState(true)
   const [isFile, setIsFile] = useState(false)
   const [result, setResult] = useState<RecognizeResponse | null>(null)
   const [previewPath, setPreviewPath] = useState<string>('')
@@ -175,11 +173,25 @@ function RecognizeModal({
     mutationFn: async () => {
       const cleanTitle = title.trim()
       const cleanSubtitle = subtitle.trim()
-      const cleanWords = customWords.trim()
+      const rawLines = customWords
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(Boolean)
+
+      let effectiveCustomWords: string | undefined
+      if (rawLines.length > 0) {
+        if (mergeGlobalWords) {
+          const hasGlobal = rawLines.some(line => line.toLowerCase() === '@global')
+          effectiveCustomWords = hasGlobal ? rawLines.join('\n') : `@global\n${rawLines.join('\n')}`
+        } else {
+          effectiveCustomWords = rawLines.join('\n')
+        }
+      }
+
       const data = await api.get<RecognizeResponse>('media/recognize', {
         title: cleanTitle,
         subtitle: cleanSubtitle || undefined,
-        custom_words: cleanWords || undefined,
+        custom_words: effectiveCustomWords,
         isfile: isFile ? 'true' : undefined,
       })
       return { data, cleanTitle, cleanSubtitle }
@@ -357,16 +369,17 @@ function RecognizeModal({
                   rows={4}
                   value={customWords}
                   onChange={e => setCustomWords(e.target.value)}
-                  placeholder={'每行一条，仅本次试跑生效\n保留 @global 引用全局词表'}
+                  placeholder="可选，每行一条临时识别词，仅本次试跑生效"
                   className="font-mono text-xs leading-5"
                 />
-                <p className="mt-1 text-[11px] text-[var(--fg-muted)]">
-                  支持 <code className="font-mono">@global</code> 引用全局词表，临时试跑不会修改系统配置。
-                </p>
               </div>
 
-              <div className="flex items-center justify-between gap-2 pt-0.5">
-                <label className="inline-flex items-center gap-2 text-xs text-[var(--fg-secondary)] cursor-pointer">
+              <div className="flex items-center justify-between gap-3 flex-wrap pt-0.5">
+                <label className="inline-flex items-center gap-2 text-xs text-[var(--fg-secondary)] cursor-pointer select-none">
+                  <Switch checked={mergeGlobalWords} onCheckedChange={setMergeGlobalWords} />
+                  <span>叠加全局词表</span>
+                </label>
+                <label className="inline-flex items-center gap-2 text-xs text-[var(--fg-secondary)] cursor-pointer select-none">
                   <Switch checked={isFile} onCheckedChange={setIsFile} />
                   <span>按文件路径模式识别</span>
                 </label>
@@ -798,194 +811,191 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
           </DialogTitle>
           <DialogDescription>6 大词表分区修改后实时热更新至 NeoLex v2 词法与整理引擎，无需重启</DialogDescription>
         </DialogHeader>
-        <DialogBody className="space-y-3.5 max-h-[68vh]">
-          {/* 6 分区切换条（含条数统计与脏标） */}
-          <div className="mp-tab-groove flex items-center gap-0.5 max-w-full overflow-x-auto mp-no-scrollbar">
-            {[
+        <DialogBody className="flex flex-col gap-3.5 overflow-hidden">
+          {/* 6 分区切换条（平滑滑块指示器 + 条数统计 + 脏标） */}
+          <SegmentedControl<WordSectionKey>
+            size="md"
+            roleMode="tab"
+            ariaLabel="自定义词表分区"
+            value={activeKey}
+            onValueChange={setActiveKey}
+            className="shrink-0"
+            options={[
               ...TEXT_WORD_TABS.map(t => ({ key: t.key as WordSectionKey, label: t.shortLabel })),
               { key: 'WordsSyncSources' as WordSectionKey, label: '远程同步' },
-            ].map(tab => {
-              const active = tab.key === activeKey
-              const dirty = isSectionDirty(tab.key)
-              const count = getSectionCount(tab.key)
-              return (
-                <button
-                  key={tab.key}
-                  type="button"
-                  onClick={() => setActiveKey(tab.key)}
-                  className={cn(
-                    'h-[30px] px-2.5 rounded-[6px] text-[12px] whitespace-nowrap inline-flex items-center gap-1.5 transition-all cursor-pointer border shrink-0',
-                    active
-                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
-                      : 'bg-transparent text-[var(--fg-secondary)] border-transparent hover:text-[var(--fg-primary)]',
-                  )}
-                >
-                  <span>{tab.label}</span>
-                  <span className="text-[10.5px] font-mono tabular-nums text-[var(--fg-muted)]">{count}</span>
-                  {dirty && (
-                    <span
-                      title="有未保存修改"
-                      className="h-1.5 w-1.5 rounded-full bg-[var(--status-warn)] shrink-0"
-                    />
-                  )}
-                </button>
-              )
-            })}
-          </div>
+            ].map(tab => ({
+              value: tab.key,
+              label: tab.label,
+              badge: getSectionCount(tab.key),
+              extra: isSectionDirty(tab.key) ? (
+                <span
+                  title="有未保存修改"
+                  className="h-1.5 w-1.5 rounded-full bg-[var(--status-warn)] shrink-0"
+                />
+              ) : undefined,
+            }))}
+          />
 
-          {loadingAll ? (
-            <Skeleton className="h-56 w-full" />
-          ) : activeKey === 'WordsSyncSources' ? (
-            <div className="space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-xs text-[var(--fg-muted)]">配置远程词表订阅地址（JSON / 文本源），定期增量追加生效。</p>
-                <Button
-                  size="xs"
-                  variant="secondary"
-                  onClick={() =>
-                    setSyncSources(prev => [
-                      ...prev,
-                      {
-                        url: '',
-                        enabled: true,
-                        interval_days: 7,
-                        tables: SYNC_TABLE_LABELS.map(t => t.id),
-                      },
-                    ])
-                  }
-                >
-                  <Plus className="h-3 w-3" />
-                  新增同步源
-                </Button>
-              </div>
+          {/* 统一 6 分区固定高度内容容器，切换词表与远程同步时弹窗高度纹丝不动 + 柔和淡入 */}
+          <div key={`words-section-${activeKey}`} className="h-[min(440px,56vh)] min-h-[360px] flex flex-col min-w-0 mp-anim-tab-in">
+            {loadingAll ? (
+              <Skeleton className="flex-1 w-full rounded-lg" />
+            ) : activeKey === 'WordsSyncSources' ? (
+              <div className="flex-1 min-h-0 flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-2 shrink-0">
+                  <p className="text-xs text-[var(--fg-muted)]">配置远程词表订阅地址（JSON / 文本源），定期增量追加生效。</p>
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    onClick={() =>
+                      setSyncSources(prev => [
+                        ...prev,
+                        {
+                          url: '',
+                          enabled: true,
+                          interval_days: 7,
+                          tables: SYNC_TABLE_LABELS.map(t => t.id),
+                        },
+                      ])
+                    }
+                  >
+                    <Plus className="h-3 w-3" />
+                    新增同步源
+                  </Button>
+                </div>
 
-              {syncSources.length === 0 ? (
-                <Well padding="md" className="text-center text-xs text-[var(--fg-muted)]">
-                  暂无远程同步源，可点击「新增同步源」配置 GitHub / Gist 词表地址。
-                </Well>
-              ) : (
-                <div className="space-y-2.5">
-                  {syncSources.map((src, idx) => (
-                    <Well key={idx} padding="sm" className="space-y-2.5">
-                      <div className="flex items-center gap-2">
-                        <Switch
-                          checked={src.enabled}
-                          onCheckedChange={checked =>
-                            setSyncSources(prev => prev.map((it, i) => (i === idx ? { ...it, enabled: checked } : it)))
-                          }
-                        />
-                        <Input
-                          value={src.url}
-                          onChange={e =>
-                            setSyncSources(prev =>
-                              prev.map((it, i) => (i === idx ? { ...it, url: e.target.value } : it)),
-                            )
-                          }
-                          placeholder="https://raw.githubusercontent.com/..."
-                          className="flex-1 font-mono text-xs"
-                        />
-                        <Input
-                          type="number"
-                          min={1}
-                          value={src.interval_days}
-                          onChange={e =>
-                            setSyncSources(prev =>
-                              prev.map((it, i) =>
-                                i === idx ? { ...it, interval_days: Math.max(1, Number(e.target.value) || 1) } : it,
-                              ),
-                            )
-                          }
-                          aria-label="同步间隔天数"
-                          className="w-20 text-xs tabular-nums"
-                        />
-                        <span className="text-[11px] text-[var(--fg-muted)] shrink-0">天</span>
-                        <Button
-                          size="icon"
-                          variant="ghost"
-                          aria-label="删除同步源"
-                          onClick={() => setSyncSources(prev => prev.filter((_, i) => i !== idx))}
-                        >
-                          <Trash2 className="h-3.5 w-3.5 text-[var(--status-err)]" />
-                        </Button>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {SYNC_TABLE_LABELS.map(tb => {
-                          const checked = src.tables.includes(tb.id)
-                          return (
-                            <button
-                              key={tb.id}
-                              type="button"
-                              onClick={() =>
+                <div className="flex-1 min-h-0 overflow-y-auto pr-0.5">
+                  {syncSources.length === 0 ? (
+                    <Well
+                      padding="md"
+                      className="h-full min-h-[220px] flex items-center justify-center text-center text-xs text-[var(--fg-muted)]"
+                    >
+                      暂无远程同步源，可点击「新增同步源」配置 GitHub / Gist 词表地址。
+                    </Well>
+                  ) : (
+                    <div className="space-y-2.5">
+                      {syncSources.map((src, idx) => (
+                        <Well key={idx} padding="sm" className="space-y-2.5">
+                          <div className="flex items-center gap-2">
+                            <Switch
+                              checked={src.enabled}
+                              onCheckedChange={checked =>
+                                setSyncSources(prev => prev.map((it, i) => (i === idx ? { ...it, enabled: checked } : it)))
+                              }
+                            />
+                            <Input
+                              value={src.url}
+                              onChange={e =>
                                 setSyncSources(prev =>
-                                  prev.map((it, i) => {
-                                    if (i !== idx) return it
-                                    const nextTables = checked
-                                      ? it.tables.filter(x => x !== tb.id)
-                                      : [...it.tables, tb.id]
-                                    return { ...it, tables: nextTables }
-                                  }),
+                                  prev.map((it, i) => (i === idx ? { ...it, url: e.target.value } : it)),
                                 )
                               }
-                              className={cn(
-                                'h-6 px-2 rounded-[6px] text-[11px] border transition-colors cursor-pointer',
-                                checked
-                                  ? 'bg-[var(--accent-soft)] border-[color-mix(in_srgb,var(--accent-primary)_40%,transparent)] text-[var(--accent-primary)] font-medium'
-                                  : 'bg-[var(--tile-bg)] border-transparent text-[var(--fg-muted)] hover:text-[var(--fg-primary)]',
-                              )}
+                              placeholder="https://raw.githubusercontent.com/..."
+                              className="flex-1 font-mono text-xs"
+                            />
+                            <Input
+                              type="number"
+                              min={1}
+                              value={src.interval_days}
+                              onChange={e =>
+                                setSyncSources(prev =>
+                                  prev.map((it, i) =>
+                                    i === idx ? { ...it, interval_days: Math.max(1, Number(e.target.value) || 1) } : it,
+                                  ),
+                                )
+                              }
+                              aria-label="同步间隔天数"
+                              className="w-20 text-xs tabular-nums"
+                            />
+                            <span className="text-[11px] text-[var(--fg-muted)] shrink-0">天</span>
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              aria-label="删除同步源"
+                              onClick={() => setSyncSources(prev => prev.filter((_, i) => i !== idx))}
                             >
-                              {tb.label}
-                            </button>
-                          )
-                        })}
-                      </div>
-                    </Well>
-                  ))}
+                              <Trash2 className="h-3.5 w-3.5 text-[var(--status-err)]" />
+                            </Button>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {SYNC_TABLE_LABELS.map(tb => {
+                              const checked = src.tables.includes(tb.id)
+                              return (
+                                <button
+                                  key={tb.id}
+                                  type="button"
+                                  onClick={() =>
+                                    setSyncSources(prev =>
+                                      prev.map((it, i) => {
+                                        if (i !== idx) return it
+                                        const nextTables = checked
+                                          ? it.tables.filter(x => x !== tb.id)
+                                          : [...it.tables, tb.id]
+                                        return { ...it, tables: nextTables }
+                                      }),
+                                    )
+                                  }
+                                  className={cn(
+                                    'h-6 px-2 rounded-[6px] text-[11px] border transition-colors cursor-pointer',
+                                    checked
+                                      ? 'bg-[var(--accent-soft)] border-[color-mix(in_srgb,var(--accent-primary)_40%,transparent)] text-[var(--accent-primary)] font-medium'
+                                      : 'bg-[var(--tile-bg)] border-transparent text-[var(--fg-muted)] hover:text-[var(--fg-primary)]',
+                                  )}
+                                >
+                                  {tb.label}
+                                </button>
+                              )
+                            })}
+                          </div>
+                        </Well>
+                      ))}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-          ) : (
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <p className="text-xs text-[var(--fg-muted)]">{activeTextMeta?.hint}</p>
-                {activeKey === 'CustomIdentifiers' && (
-                  <button
-                    type="button"
-                    onClick={() => setSyntaxHelpOpen(v => !v)}
-                    className="inline-flex items-center gap-1 text-xs text-[var(--accent-primary)] hover:underline cursor-pointer"
-                  >
-                    <HelpCircle className="h-3.5 w-3.5" />
-                    <span>{syntaxHelpOpen ? '收起语法说明' : '语法说明'}</span>
-                    {syntaxHelpOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
-                  </button>
-                )}
               </div>
+            ) : (
+              <div className="flex-1 min-h-0 flex flex-col gap-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap shrink-0">
+                  <p className="text-xs text-[var(--fg-muted)]">{activeTextMeta?.hint}</p>
+                  {activeKey === 'CustomIdentifiers' && (
+                    <button
+                      type="button"
+                      onClick={() => setSyntaxHelpOpen(v => !v)}
+                      className="inline-flex items-center gap-1 text-xs text-[var(--accent-primary)] hover:underline cursor-pointer"
+                    >
+                      <HelpCircle className="h-3.5 w-3.5" />
+                      <span>{syntaxHelpOpen ? '收起语法说明' : '语法说明'}</span>
+                      {syntaxHelpOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                    </button>
+                  )}
+                </div>
 
-              {activeKey === 'CustomIdentifiers' && syntaxHelpOpen && (
-                <Well padding="sm" className="text-[11.5px] text-[var(--fg-secondary)] space-y-1 font-mono leading-5">
-                  <div>
-                    <strong className="text-[var(--fg-primary)]">1. 屏蔽词：</strong>直接填写正则或关键字（如 <code>某广告前缀</code>）
-                  </div>
-                  <div>
-                    <strong className="text-[var(--fg-primary)]">2. 替换词：</strong><code>被替换正则 =&gt; 替换文本</code>
-                  </div>
-                  <div>
-                    <strong className="text-[var(--fg-primary)]">3. 集数偏移：</strong><code>前定位词 &lt;&gt; 后定位词 &gt;&gt; EP-12</code>
-                  </div>
-                  <div>
-                    <strong className="text-[var(--fg-primary)]">4. 指定锚点：</strong><code>{[ '{[tmdbid=12345;type=tv;s=2]}' ]}</code>
-                  </div>
-                </Well>
-              )}
+                {activeKey === 'CustomIdentifiers' && syntaxHelpOpen && (
+                  <Well padding="sm" className="shrink-0 text-[11.5px] text-[var(--fg-secondary)] space-y-1 font-mono leading-5">
+                    <div>
+                      <strong className="text-[var(--fg-primary)]">1. 屏蔽词：</strong>直接填写正则或关键字（如 <code>某广告前缀</code>）
+                    </div>
+                    <div>
+                      <strong className="text-[var(--fg-primary)]">2. 替换词：</strong><code>被替换正则 =&gt; 替换文本</code>
+                    </div>
+                    <div>
+                      <strong className="text-[var(--fg-primary)]">3. 集数偏移：</strong><code>前定位词 &lt;&gt; 后定位词 &gt;&gt; EP-12</code>
+                    </div>
+                    <div>
+                      <strong className="text-[var(--fg-primary)]">4. 指定锚点：</strong><code>{[ '{[tmdbid=12345;type=tv;s=2]}' ]}</code>
+                    </div>
+                  </Well>
+                )}
 
-              <Textarea
-                rows={11}
-                value={drafts[activeKey]}
-                onChange={e => setDrafts(prev => ({ ...prev, [activeKey]: e.target.value }))}
-                placeholder={activeTextMeta?.placeholder}
-                className="font-mono text-xs leading-5"
-              />
-            </div>
-          )}
+                <Textarea
+                  value={drafts[activeKey]}
+                  onChange={e => setDrafts(prev => ({ ...prev, [activeKey]: e.target.value }))}
+                  placeholder={activeTextMeta?.placeholder}
+                  className="flex-1 min-h-0 h-full resize-none font-mono text-xs leading-5"
+                />
+              </div>
+            )}
+          </div>
         </DialogBody>
         <DialogFooter className="justify-between">
           <div className="flex items-center gap-2 text-xs text-[var(--fg-muted)] tabular-nums">
@@ -1427,135 +1437,52 @@ function SystemHealthModal({
 }
 
 /**
- * 顶栏「捷径网格菜单」Popover（420px 宽 2 列无框 .mp-tile 网格）
+ * 顶栏「工具」下拉：带文字标签的触发按钮，收纳名称识别、自定义词表与原捷径中心的全部工具。
+ * 每项为「图标 + 中文名 + 一句话说明」；同一份清单也接入 ⌘K 搜索与移动端「更多」抽屉。
  */
-export function ShortcutMenuPopover({
-  onOpenModal,
+export function ShortcutToolsMenu({
+  onRunTool,
+  className,
 }: {
-  onOpenModal: (modal: ActiveShortcutModal) => void
+  onRunTool: (tool: ShortcutTool) => void
+  className?: string
 }) {
-  const [open, setOpen] = useState(false)
-  const navigate = useNavigate()
-  const openLogModal = useUIStore(s => s.openLogModal)
-
-  const tiles = [
-    {
-      id: 'recognize',
-      label: '名称识别',
-      desc: 'NeoLex v2 解析与重命名',
-      icon: ScanText,
-      action: () => onOpenModal('recognize'),
-    },
-    {
-      id: 'words',
-      label: '自定义词表',
-      desc: '6 大分区词表热加载',
-      icon: BookText,
-      action: () => onOpenModal('words'),
-    },
-    {
-      id: 'ruletest',
-      label: '规则测试',
-      desc: 'L1-L3 过滤与透明账单',
-      icon: FlaskConical,
-      action: () => onOpenModal('ruletest'),
-    },
-    {
-      id: 'nettest',
-      label: '网络测试',
-      desc: '连通性检测与延迟色标',
-      icon: Wifi,
-      action: () => onOpenModal('nettest'),
-    },
-    {
-      id: 'cache',
-      label: '缓存管理',
-      desc: '命中率统计与分区清理',
-      icon: Database,
-      action: () => onOpenModal('cache'),
-    },
-    {
-      id: 'logs',
-      label: '实时日志',
-      desc: '13 域流式日志弹窗',
-      icon: ScrollText,
-      action: () => openLogModal({ scope: 'all' }),
-    },
-    {
-      id: 'scheduler',
-      label: '定时服务',
-      desc: '后台任务立即触发',
-      icon: Clock,
-      action: () => onOpenModal('scheduler'),
-    },
-    {
-      id: 'health',
-      label: '系统健康',
-      desc: '运行时、风控与模块自检',
-      icon: Activity,
-      action: () => onOpenModal('health'),
-    },
-    {
-      id: 'cloud',
-      label: '云盘与 STRM',
-      desc: '115 / Neo-Warp 302',
-      icon: Cloud,
-      action: () => navigate('/cloud'),
-    },
-    {
-      id: 'setup',
-      label: '装机向导',
-      desc: '快速引导配置',
-      icon: Sparkles,
-      action: () => navigate('/setup'),
-    },
-  ]
-
   return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
         <button
           type="button"
-          title="捷径"
-          aria-label="打开捷径菜单"
-          className="h-[34px] w-[34px] rounded-[8px] flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+          aria-label="工具菜单"
+          className={cn(
+            'h-[34px] pl-2.5 pr-2 rounded-[8px] items-center gap-1.5 text-[13px] font-medium text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] data-[state=open]:bg-[var(--tile-hover-bg)] data-[state=open]:text-[var(--fg-primary)] transition-colors cursor-pointer',
+            className ?? 'inline-flex',
+          )}
         >
-          <LayoutGrid className="h-[18px] w-[18px]" />
+          <Wrench className="h-4 w-4" />
+          <span>工具</span>
+          <ChevronDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
         </button>
-      </PopoverTrigger>
-      <PopoverContent align="end" className="w-[min(432px,calc(100vw-24px))] p-3">
-        <div className="px-1 pb-2.5 flex items-center justify-between">
-          <span className="text-[13px] font-semibold text-[var(--fg-primary)]">快捷工具</span>
-          <span className="text-[11px] text-[var(--fg-muted)]">{tiles.length} 项</span>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-[min(320px,calc(100vw-24px))] p-1.5">
+        {SHORTCUT_TOOLS.map(tool => {
+          const Icon = tool.icon
+          return (
+            <DropdownMenuItem key={tool.id} onSelect={() => onRunTool(tool)} className="items-start gap-2.5 py-2">
+              <span className="mt-px h-7 w-7 rounded-[7px] bg-[var(--accent-soft)] text-[var(--accent-primary)] flex items-center justify-center shrink-0">
+                <Icon className="h-3.5 w-3.5" />
+              </span>
+              <span className="min-w-0">
+                <span className="block text-[13px] font-medium text-[var(--fg-primary)]">{tool.label}</span>
+                <span className="block mt-0.5 text-[11.5px] leading-4 text-[var(--fg-muted)]">{tool.desc}</span>
+              </span>
+            </DropdownMenuItem>
+          )
+        })}
+        <div className="mt-1 px-2.5 pt-2 pb-1 border-t border-[var(--border-subtle)] text-[11.5px] text-[var(--fg-muted)]">
+          按 ⌘K 输入工具名也可直达
         </div>
-        <div className="grid grid-cols-2 gap-2">
-          {tiles.map(tile => {
-            const Icon = tile.icon
-            return (
-              <button
-                key={tile.id}
-                type="button"
-                onClick={() => {
-                  setOpen(false)
-                  tile.action()
-                }}
-                className="mp-tile flex items-center gap-2.5 px-3 py-2.5 text-left cursor-pointer"
-              >
-                <span className="h-8 w-8 rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent-primary)] flex items-center justify-center shrink-0">
-                  <Icon className="h-4 w-4" />
-                </span>
-                <div className="min-w-0">
-                  <div className="text-[13px] font-medium text-[var(--fg-primary)] truncate leading-4">
-                    {tile.label}
-                  </div>
-                  <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] truncate leading-3.5">{tile.desc}</div>
-                </div>
-              </button>
-            )
-          })}
-        </div>
-      </PopoverContent>
-    </Popover>
+      </DropdownMenuContent>
+    </DropdownMenu>
   )
 }
 

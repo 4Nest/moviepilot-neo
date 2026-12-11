@@ -1,14 +1,16 @@
 import { useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
-import { Calendar, CalendarCheck2, CalendarClock, ChevronDown, ChevronUp, Film, Filter, RotateCcw } from 'lucide-react'
+import { Calendar, CalendarCheck2, CalendarClock, ChevronDown, Film, Filter, RotateCcw, X } from 'lucide-react'
 import {
   Button,
   EmptyState,
   HeaderTab,
   InfiniteScrollSentinel,
+  NumberInput,
   ProgressiveGrid,
   Skeleton,
+  Slider,
   cn,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
@@ -311,16 +313,17 @@ function FilterChip({
     <button
       type="button"
       onClick={onClick}
+      aria-pressed={active}
       className={cn(
-        'h-[26px] px-2.5 rounded-[6px] text-[12.5px] whitespace-nowrap shrink-0 inline-flex items-center gap-1 transition-colors cursor-pointer',
+        'h-[26px] px-2.5 rounded-[6px] border text-[12.5px] whitespace-nowrap shrink-0 inline-flex items-center gap-1 transition-colors duration-150 cursor-pointer',
         active
-          ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] font-semibold'
-          : 'bg-transparent text-[var(--fg-secondary)] hover:bg-[var(--tile-bg)] hover:text-[var(--fg-primary)] font-normal',
+          ? 'border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+          : 'border-[var(--border-hairline)] bg-transparent text-[var(--fg-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--tile-bg)] hover:text-[var(--fg-primary)] font-normal',
       )}
     >
       <span>{label}</span>
       {badge && (
-        <span className="h-[15px] px-1 rounded-[4px] bg-[var(--accent-primary)]/18 text-[var(--accent-primary)] text-[10px] font-semibold leading-none inline-flex items-center">
+        <span className="h-[16px] px-1 rounded-[4px] bg-[var(--accent-primary)]/18 text-[var(--accent-text)] text-[11px] font-semibold leading-none inline-flex items-center">
           {badge}
         </span>
       )}
@@ -357,6 +360,64 @@ function FilterRow({
   )
 }
 
+/** 筛选面板：行间距 5px；折叠容器自带顶部间距，收起时不留空白 */
+const FILTER_PANEL_CLASS = 'mp-anim-tab-in [&>*+*:not([data-filter-collapse])]:mt-[5px]'
+
+/** 高度过渡折叠容器：grid-rows 0fr↔1fr，内容始终挂载，避免展开/收起时页面跳动 */
+function FilterCollapse({ open, id, children }: { open: boolean; id?: string; children: React.ReactNode }) {
+  return (
+    <div
+      id={id}
+      data-filter-collapse=""
+      aria-hidden={!open}
+      inert={!open}
+      className={cn(
+        'grid transition-[grid-template-rows,opacity] duration-200 ease-linear motion-reduce:transition-none',
+        open ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0',
+      )}
+    >
+      <div className="min-h-0 overflow-hidden">
+        <div className="space-y-[5px] pt-[5px]">{children}</div>
+      </div>
+    </div>
+  )
+}
+
+type ActiveFilterPill = { key: string; label: string; onRemove: () => void }
+
+function optionLabel(options: Array<{ value: string | number; label: string }>, value: string | number): string {
+  return options.find(o => o.value === value)?.label ?? String(value)
+}
+
+/** 收起态的已激活筛选摘要：逐个 × 移除 */
+function ActiveFilterSummary({ pills }: { pills: ActiveFilterPill[] }) {
+  return (
+    <div className="flex items-start gap-2.5 min-h-[28px] flex-wrap sm:flex-nowrap">
+      <span className="w-[44px] shrink-0 text-[12px] font-medium text-[var(--fg-muted)] h-[30px] inline-flex items-center">
+        已选
+      </span>
+      <div className="flex-1 min-w-0 flex items-center gap-1 py-0.5 flex-wrap">
+        {pills.map(p => (
+          <span
+            key={p.key}
+            className="h-[26px] pl-2.5 pr-1 rounded-[6px] border border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[12.5px] font-medium whitespace-nowrap inline-flex items-center gap-1"
+          >
+            <span>{p.label}</span>
+            <button
+              type="button"
+              onClick={p.onRemove}
+              aria-label={`移除筛选：${p.label}`}
+              className="h-5 w-5 rounded-[4px] inline-flex items-center justify-center hover:bg-[var(--accent-primary)]/18 transition-colors duration-150 cursor-pointer"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </span>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 /**
  * 1:1 复刻旧版 MoviePilot-Neo `discover.vue` + 4 大源筛选视图：
  * TMDB（含流媒体平台/包含未上映/剔除短剧/最低评分数）、豆瓣 6 维、Bangumi 双模（索引+每日放送）、AniList 7 维 + 触底无限加载。
@@ -369,7 +430,7 @@ export default function DiscoverPage() {
   const [source, setSource] = useState<DiscoverSourceKey>(
     DISCOVER_SOURCE_TABS.some(t => t.value === initSource) ? initSource : 'tmdb',
   )
-  const [filtersExpanded, setFiltersExpanded] = useState<boolean>(true)
+  const [filtersExpanded, setFiltersExpanded] = useState<boolean>(false)
   const [excludeShortDrama, setExcludeShortDrama] = useState<boolean>(true)
 
   // TMDB 筛选状态
@@ -721,6 +782,85 @@ export default function DiscoverPage() {
     })
   }
 
+  // 折叠区内已激活的筛选（收起时以摘要胶囊展示，可逐个移除）
+  const collapsedPills: ActiveFilterPill[] = []
+  if (source === 'tmdb') {
+    if (genre) collapsedPills.push({ key: 'genre', label: `风格：${optionLabel(genreOptions, genre)}`, onRemove: () => setGenre('') })
+    if (tmdbType === 'tv' && withNetwork) {
+      collapsedPills.push({
+        key: 'network',
+        label: `平台：${optionLabel(TMDB_TV_NETWORK_OPTIONS, withNetwork)}`,
+        onRemove: () => setWithNetwork(''),
+      })
+    }
+    if (year) collapsedPills.push({ key: 'year', label: `年份：${optionLabel(TMDB_YEAR_OPTIONS, year)}`, onRemove: () => setYear('') })
+    if (language) {
+      collapsedPills.push({
+        key: 'language',
+        label: `语言：${optionLabel(TMDB_LANGUAGE_OPTIONS, language)}`,
+        onRemove: () => setLanguage(''),
+      })
+    }
+    if (minScore > 0) {
+      collapsedPills.push({ key: 'minScore', label: `评分 ≥ ${minScore.toFixed(1)}`, onRemove: () => setMinScore(0) })
+    }
+    if (minVoteCount > 0) {
+      collapsedPills.push({ key: 'minVoteCount', label: `${minVoteCount} 人起评`, onRemove: () => setMinVoteCount(0) })
+    }
+  } else if (source === 'douban') {
+    if (doubanGenre) collapsedPills.push({ key: 'genre', label: `风格：${doubanGenre}`, onRemove: () => setDoubanGenre('') })
+    if (doubanZone) collapsedPills.push({ key: 'zone', label: `地区：${doubanZone}`, onRemove: () => setDoubanZone('') })
+    if (doubanYear) collapsedPills.push({ key: 'year', label: `年代：${doubanYear}`, onRemove: () => setDoubanYear('') })
+  } else if (source === 'bangumi') {
+    if (bangumiMode === 'index' && bangumiYear) {
+      collapsedPills.push({ key: 'year', label: `年份：${bangumiYear}`, onRemove: () => setBangumiYear('') })
+    }
+  } else if (source === 'anilist') {
+    if (anilistGenre) {
+      collapsedPills.push({
+        key: 'genre',
+        label: `风格：${optionLabel(ANILIST_GENRE_OPTIONS, anilistGenre)}`,
+        onRemove: () => setAnilistGenre(''),
+      })
+    }
+    if (anilistSeason) {
+      collapsedPills.push({
+        key: 'season',
+        label: `季度：${optionLabel(ANILIST_SEASON_OPTIONS, anilistSeason)}`,
+        onRemove: () => setAnilistSeason(''),
+      })
+    }
+    if (anilistYear) collapsedPills.push({ key: 'year', label: `年份：${anilistYear}`, onRemove: () => setAnilistYear('') })
+    if (anilistStatus) {
+      collapsedPills.push({
+        key: 'status',
+        label: `状态：${optionLabel(ANILIST_STATUS_OPTIONS, anilistStatus)}`,
+        onRemove: () => setAnilistStatus(''),
+      })
+    }
+    if (anilistCountry) {
+      collapsedPills.push({
+        key: 'country',
+        label: `国家：${optionLabel(ANILIST_COUNTRY_OPTIONS, anilistCountry)}`,
+        onRemove: () => setAnilistCountry(''),
+      })
+    }
+  }
+  const collapsedCount = collapsedPills.length
+  const filterPanelId = `discover-filters-${source}`
+
+  /** 折叠区尾部：展开时为完整筛选行；收起时为已激活摘要，两者同步高度过渡 */
+  const renderCollapsible = (rows: React.ReactNode) => (
+    <>
+      <FilterCollapse open={filtersExpanded} id={filterPanelId}>
+        {rows}
+      </FilterCollapse>
+      <FilterCollapse open={!filtersExpanded && collapsedCount > 0}>
+        <ActiveFilterSummary pills={collapsedPills} />
+      </FilterCollapse>
+    </>
+  )
+
   const loadedPageCount = listQuery.data?.pages.length || 1
   const hasMore = Boolean(listQuery.hasNextPage)
 
@@ -732,10 +872,10 @@ export default function DiscoverPage() {
           aria-pressed={excludeShortDrama}
           onClick={() => setExcludeShortDrama(v => !v)}
           className={cn(
-            'h-[26px] px-2 rounded-[6px] inline-flex items-center gap-1 text-[12px] transition-colors cursor-pointer',
+            'h-[26px] px-2 rounded-[6px] border inline-flex items-center gap-1 text-[12px] transition-colors duration-150 cursor-pointer',
             excludeShortDrama
-              ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] font-semibold'
-              : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
+              ? 'border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+              : 'border-[var(--border-hairline)] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
           )}
         >
           <Filter className="h-3 w-3" />
@@ -746,11 +886,11 @@ export default function DiscoverPage() {
         <button
           type="button"
           onClick={resetFilters}
-          className="h-[26px] px-2 rounded-[6px] inline-flex items-center gap-1 text-[12px] bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+          className="h-[26px] px-2 rounded-[6px] border border-[var(--border-hairline)] inline-flex items-center gap-1 text-[12px] bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors duration-150 cursor-pointer"
         >
           <RotateCcw className="h-3 w-3" />
           <span>重置</span>
-          <span className="h-[16px] min-w-[16px] px-1 rounded-full bg-[var(--accent-soft)] text-[var(--accent-primary)] text-[10.5px] font-semibold tabular-nums inline-flex items-center justify-center">
+          <span className="h-[16px] min-w-[16px] px-1 rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-semibold tabular-nums inline-flex items-center justify-center">
             {activeFilterCount}
           </span>
         </button>
@@ -758,11 +898,24 @@ export default function DiscoverPage() {
       {canCollapse && (
         <button
           type="button"
+          aria-expanded={filtersExpanded}
+          aria-controls={filterPanelId}
           onClick={() => setFiltersExpanded(v => !v)}
-          className="h-[26px] px-2 rounded-[6px] inline-flex items-center gap-1 text-[12px] bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+          className={cn(
+            'h-[26px] px-2 rounded-[6px] border inline-flex items-center gap-1 text-[12px] transition-colors duration-150 cursor-pointer',
+            filtersExpanded || collapsedCount > 0
+              ? 'border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+              : 'border-[var(--border-hairline)] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
+          )}
         >
-          <span>{filtersExpanded ? '收起' : '筛选'}</span>
-          {filtersExpanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+          <Filter className="h-3 w-3" />
+          <span className="tabular-nums">{collapsedCount > 0 ? `筛选 (${collapsedCount})` : '筛选'}</span>
+          <ChevronDown
+            className={cn(
+              'h-3.5 w-3.5 transition-transform duration-200 ease-linear motion-reduce:transition-none',
+              filtersExpanded && 'rotate-180',
+            )}
+          />
         </button>
       )}
     </>
@@ -775,7 +928,7 @@ export default function DiscoverPage() {
 
       {/* 1. TMDB 多维筛选面板 */}
       {source === 'tmdb' && (
-        <div className="space-y-[5px]">
+        <div key="discover-tmdb" className={FILTER_PANEL_CLASS}>
           <FilterRow label="类型" trailing={renderToolbarTrailing(tmdbType === 'tv', true)}>
             <FilterChip active={tmdbType === 'movie'} label="电影" onClick={() => handleTmdbTypeChange('movie')} />
             <FilterChip active={tmdbType === 'tv'} label="电视剧" onClick={() => handleTmdbTypeChange('tv')} />
@@ -790,10 +943,10 @@ export default function DiscoverPage() {
                   aria-pressed={includeUpcoming}
                   onClick={() => setIncludeUpcoming(v => !v)}
                   className={cn(
-                    'h-[26px] px-2 rounded-[6px] inline-flex items-center gap-1 text-[12px] transition-colors cursor-pointer',
+                    'h-[26px] px-2 rounded-[6px] border inline-flex items-center gap-1 text-[12px] transition-colors duration-150 cursor-pointer',
                     includeUpcoming
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] font-semibold'
-                      : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
+                      ? 'border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+                      : 'border-[var(--border-hairline)] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
                   )}
                 >
                   {includeUpcoming ? <CalendarCheck2 className="h-3 w-3" /> : <CalendarClock className="h-3 w-3" />}
@@ -812,7 +965,7 @@ export default function DiscoverPage() {
             ))}
           </FilterRow>
 
-          {filtersExpanded && (
+          {renderCollapsible(
             <>
               <FilterRow label="风格">
                 {genreOptions.map(opt => (
@@ -851,48 +1004,45 @@ export default function DiscoverPage() {
               </FilterRow>
 
               <FilterRow label="评分">
-                <div className="flex items-center gap-x-5 gap-y-2 flex-wrap w-full">
-                  <div className="flex items-center gap-2 min-w-[210px] flex-1 max-w-[300px]">
+                <div className="flex items-center gap-x-6 gap-y-2.5 flex-wrap w-full">
+                  <div className="flex items-center gap-3 min-w-[220px] flex-1 max-w-[300px]">
                     <span className="text-[12px] text-[var(--fg-muted)] shrink-0">最低评分</span>
-                    <input
-                      type="range"
+                    <Slider
                       min={0}
                       max={9}
                       step={0.5}
                       value={minScore}
-                      onChange={e => setMinScore(Number(e.target.value))}
+                      onValueChange={setMinScore}
                       aria-label="最低评分"
-                      className="flex-1 accent-[var(--accent-primary)] h-1.5 cursor-pointer"
+                      formatTooltip={v => (v > 0 ? `≥ ${v.toFixed(1)}` : '不限')}
+                      className="flex-1"
                     />
                     <span className="text-[12px] font-mono tabular-nums text-[var(--fg-secondary)] w-11 text-right shrink-0">
                       {minScore > 0 ? `≥ ${minScore.toFixed(1)}` : '不限'}
                     </span>
                   </div>
-                  <div className="flex items-center gap-2 min-w-[260px] flex-1 max-w-[360px]">
+                  <div className="flex items-center gap-3 min-w-[280px] flex-1 max-w-[380px]">
                     <span className="text-[12px] text-[var(--fg-muted)] shrink-0">最低评分数</span>
-                    <input
-                      type="range"
+                    <Slider
                       min={0}
                       max={1000}
                       step={10}
                       value={Math.min(1000, Math.max(0, minVoteCount))}
-                      onChange={e => setMinVoteCount(Math.max(0, Number(e.target.value) || 0))}
+                      onValueChange={v => setMinVoteCount(Math.max(0, Math.trunc(v)))}
                       aria-label="最低评分数滑块"
-                      className="flex-1 accent-[var(--accent-primary)] h-1.5 cursor-pointer"
+                      formatTooltip={v => (v > 0 ? `${v} 人起` : '不限')}
+                      className="flex-1"
                     />
-                    <input
-                      type="number"
+                    <NumberInput
+                      size="sm"
                       min={0}
                       step={10}
                       value={minVoteCount}
-                      onChange={e => {
-                        const parsed = Number(e.target.value)
-                        setMinVoteCount(Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : 0)
-                      }}
+                      onValueChange={v => setMinVoteCount(Math.max(0, Math.trunc(v)))}
                       aria-label="最低评分数"
-                      className="h-[26px] w-[72px] rounded-[6px] bg-[var(--field-bg)] border border-[var(--border-subtle)] px-2 text-xs font-mono tabular-nums text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none shrink-0"
+                      className="w-[82px] shrink-0"
                     />
-                    <span className="text-[11.5px] text-[var(--fg-muted)] w-8 shrink-0">
+                    <span className="text-[12px] text-[var(--fg-muted)] w-8 shrink-0">
                       {minVoteCount === 0 ? '不限' : '人起'}
                     </span>
                   </div>
@@ -905,7 +1055,7 @@ export default function DiscoverPage() {
 
       {/* 2. 豆瓣 6 维筛选面板 */}
       {source === 'douban' && (
-        <div className="space-y-[5px]">
+        <div key="discover-douban" className={FILTER_PANEL_CLASS}>
           <FilterRow label="类型" trailing={renderToolbarTrailing(true, true)}>
             <FilterChip active={doubanType === 'movies'} label="电影" onClick={() => setDoubanType('movies')} />
             <FilterChip active={doubanType === 'tvs'} label="剧集" onClick={() => setDoubanType('tvs')} />
@@ -922,7 +1072,7 @@ export default function DiscoverPage() {
             ))}
           </FilterRow>
 
-          {filtersExpanded && (
+          {renderCollapsible(
             <>
               <FilterRow label="风格">
                 {DOUBAN_GENRE_OPTIONS.map(opt => (
@@ -963,7 +1113,7 @@ export default function DiscoverPage() {
 
       {/* 3. Bangumi 双模筛选面板（索引筛选 + 每日放送） */}
       {source === 'bangumi' && (
-        <div className="space-y-[5px]">
+        <div key="discover-bangumi" className={FILTER_PANEL_CLASS}>
           <FilterRow label="模式" trailing={renderToolbarTrailing(false, bangumiMode === 'index')}>
             <div className="mp-tab-groove inline-flex items-center gap-0.5 p-[2px]">
               <button
@@ -1032,7 +1182,7 @@ export default function DiscoverPage() {
                 ))}
               </FilterRow>
 
-              {filtersExpanded && (
+              {renderCollapsible(
                 <FilterRow label="年份">
                   {BANGUMI_YEAR_OPTIONS.map(opt => (
                     <FilterChip
@@ -1051,7 +1201,7 @@ export default function DiscoverPage() {
 
       {/* 4. AniList 7 维筛选面板 */}
       {source === 'anilist' && (
-        <div className="space-y-[5px]">
+        <div key="discover-anilist" className={FILTER_PANEL_CLASS}>
           <FilterRow label="排序" trailing={renderToolbarTrailing(false, true)}>
             {ANILIST_SORT_OPTIONS.map(opt => (
               <FilterChip
@@ -1074,7 +1224,7 @@ export default function DiscoverPage() {
             ))}
           </FilterRow>
 
-          {filtersExpanded && (
+          {renderCollapsible(
             <>
               <FilterRow label="风格">
                 {ANILIST_GENRE_OPTIONS.map(opt => (

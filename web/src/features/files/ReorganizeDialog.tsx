@@ -776,7 +776,7 @@ export function ReorganizeDialog({
         <DialogContent size="xl" className="max-w-5xl">
           <DialogHeader>
             <div className="flex items-center gap-2.5 min-w-0">
-              <span className="h-8 w-8 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-primary)] inline-flex items-center justify-center shrink-0">
+              <span className="h-8 w-8 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
                 <Wand2 className="h-4 w-4" />
               </span>
               <div className="min-w-0">
@@ -874,7 +874,7 @@ export function ReorganizeDialog({
                                 className={cn(
                                   'w-full px-2 py-1.5 rounded-md text-xs text-left truncate cursor-pointer transition-colors',
                                   targetPath === dir.value
-                                    ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] font-medium'
+                                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
                                     : 'text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)]',
                                 )}
                                 title={dir.label}
@@ -949,7 +949,7 @@ export function ReorganizeDialog({
                         <div className="flex items-center justify-between mb-1.5">
                           <Label className="mb-0">剧集组</Label>
                           {episodeGroupsQ.isFetching && (
-                            <span className="text-[10.5px] text-[var(--fg-muted)]">加载中...</span>
+                            <span className="text-[11px] text-[var(--fg-muted)]">加载中...</span>
                           )}
                         </div>
                         {episodeGroupOptions.length > 1 ? (
@@ -1070,12 +1070,12 @@ export function ReorganizeDialog({
                   <div className="flex items-center gap-2 text-xs font-semibold text-[var(--fg-primary)]">
                     {dryRunList ? (
                       <>
-                        <Sparkles className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                        <Sparkles className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                         <span>全部文件预览（{dryRunStats?.total ?? 0}）</span>
                       </>
                     ) : (
                       <>
-                        <Eye className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                        <Eye className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                         <span>实时重命名预览</span>
                         {livePreview.loading ? (
                           <span className="inline-flex items-center gap-1 text-[11px] font-normal text-[var(--fg-muted)]">
@@ -1165,7 +1165,7 @@ export function ReorganizeDialog({
                             ) : (
                               <div className="pl-5 space-y-0.5 font-mono">
                                 {dstParts.dir && (
-                                  <div className="text-[10.5px] text-[var(--fg-muted)] truncate" title={dstParts.dir}>
+                                  <div className="text-[11px] text-[var(--fg-muted)] truncate" title={dstParts.dir}>
                                     {dstParts.dir}
                                   </div>
                                 )}
@@ -1216,12 +1216,12 @@ export function ReorganizeDialog({
                               <span className="text-[var(--fg-primary)] font-medium">{displayCategory}</span>
                             )}
                             {livePreview.parsed?.season_episode && (
-                              <Badge tone="accent" className="font-mono text-[10.5px] py-0">
+                              <Badge tone="accent" className="font-mono text-[11px] py-0">
                                 {livePreview.parsed.season_episode}
                               </Badge>
                             )}
                             {displayTmdbId && (
-                              <span className="font-mono text-[10.5px] text-[var(--fg-muted)]">
+                              <span className="font-mono text-[11px] text-[var(--fg-muted)]">
                                 TMDB #{displayTmdbId}
                               </span>
                             )}
@@ -1232,7 +1232,7 @@ export function ReorganizeDialog({
                               {techBadges.map(tag => (
                                 <span
                                   key={tag}
-                                  className="px-1.5 py-[1px] rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)]/60 text-[10px] font-mono text-[var(--fg-muted)]"
+                                  className="px-1.5 py-[1px] rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)]/60 text-[11px] font-mono text-[var(--fg-muted)]"
                                 >
                                   {tag}
                                 </span>
@@ -1255,9 +1255,9 @@ export function ReorganizeDialog({
                             <FileVideo className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)]" />
                             源文件
                           </span>
-                          <span className="inline-flex items-center gap-1 font-mono text-[10.5px]">
+                          <span className="inline-flex items-center gap-1 font-mono text-[11px]">
                             {(firstItem?.storage || 'local') === 'u115' ? (
-                              <Cloud className="h-3 w-3 text-[var(--accent-primary)]" />
+                              <Cloud className="h-3 w-3 text-[var(--accent-text)]" />
                             ) : (
                               <HardDrive className="h-3 w-3" />
                             )}
@@ -1285,7 +1285,7 @@ export function ReorganizeDialog({
                       {/* 中段：紧凑流向与策略分隔带 */}
                       <div className="px-3.5 py-2 bg-[var(--surface-recessed)]/55 flex items-center justify-between gap-2 text-[11px]">
                         <div className="flex flex-wrap items-center gap-1.5 min-w-0 text-[var(--fg-muted)]">
-                          <ArrowDown className="h-3.5 w-3.5 text-[var(--accent-primary)] shrink-0" />
+                          <ArrowDown className="h-3.5 w-3.5 text-[var(--accent-text)] shrink-0" />
                           <span className="text-[var(--fg-primary)] font-medium truncate">
                             {targetStorageDisplay}
                           </span>
@@ -1298,7 +1298,7 @@ export function ReorganizeDialog({
                             </>
                           )}
                         </div>
-                        <span className="text-[10.5px] text-[var(--fg-muted)] shrink-0">
+                        <span className="text-[11px] text-[var(--fg-muted)] shrink-0">
                           {[
                             libraryTypeFolder ? '类型目录' : null,
                             libraryCategoryFolder ? '二级分类' : null,
@@ -1312,7 +1312,7 @@ export function ReorganizeDialog({
                       <div className="px-3.5 py-3 space-y-2.5">
                         <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--fg-secondary)]">
                           <span className="inline-flex items-center gap-1.5 font-medium">
-                            <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]/85" />
+                            <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]/85" />
                             目标路径
                           </span>
                         </div>
@@ -1338,7 +1338,7 @@ export function ReorganizeDialog({
                                       className={cn(
                                         'truncate max-w-[240px]',
                                         seg.isRoot
-                                          ? 'text-[var(--accent-primary)] font-medium'
+                                          ? 'text-[var(--accent-text)] font-medium'
                                           : seg.isAuto
                                             ? 'text-[var(--fg-muted)] italic'
                                             : 'text-[var(--fg-secondary)]',
@@ -1382,7 +1382,7 @@ export function ReorganizeDialog({
                           {livePreview.parsed.apply_words.map((w, idx) => (
                             <span
                               key={`${w}-${idx}`}
-                              className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-primary)] font-mono text-[10.5px]"
+                              className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono text-[11px]"
                             >
                               {w}
                             </span>
@@ -1403,7 +1403,7 @@ export function ReorganizeDialog({
                               key={`${it.path}-${idx}`}
                               className="rounded-md bg-[var(--bg-surface)]/75 border border-[var(--border-hairline)] px-2.5 py-1.5 flex items-center gap-2 text-[11px] font-mono text-[var(--fg-secondary)]"
                             >
-                              <span className="text-[10px] text-[var(--fg-muted)] tabular-nums w-4 shrink-0">
+                              <span className="text-[11px] text-[var(--fg-muted)] tabular-nums w-4 shrink-0">
                                 {idx + 1}.
                               </span>
                               <span className="truncate" title={it.path}>

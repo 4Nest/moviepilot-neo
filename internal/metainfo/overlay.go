@@ -176,15 +176,21 @@ func MergeCustomWords(cfg OverlayConfig) []string {
 	seen := make(map[string]struct{}, len(cfg.CustomIdentifiers)+len(synced))
 	out := make([]string, 0, len(cfg.CustomIdentifiers)+len(synced))
 	add := func(line string) {
-		trimmed := strings.TrimSpace(line)
+		cleaned := strings.TrimRight(line, "\r\n")
+		trimmed := strings.TrimSpace(cleaned)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			return
 		}
-		if _, ok := seen[trimmed]; ok {
+		// 含 `=>` 替换词时保留行尾有意留下的空格（例如 `Soul Land S02 => Soul Land II `），避免替换后与 E183 粘连
+		kept := trimmed
+		if strings.Contains(cleaned, "=>") {
+			kept = strings.TrimLeft(cleaned, " \t")
+		}
+		if _, ok := seen[kept]; ok {
 			return
 		}
-		seen[trimmed] = struct{}{}
-		out = append(out, trimmed)
+		seen[kept] = struct{}{}
+		out = append(out, kept)
 	}
 	expandedGlobal := false
 	for _, w := range cfg.CustomIdentifiers {
@@ -250,11 +256,16 @@ func compileOverlayBundle(words []string, epRules []EpisodeFormatRule) *compiled
 	litToID := make(map[string]int)
 
 	for _, raw := range words {
-		trimmed := strings.TrimSpace(raw)
+		cleaned := strings.TrimRight(raw, "\r\n")
+		trimmed := strings.TrimSpace(cleaned)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.EqualFold(trimmed, "@global") {
 			continue
 		}
-		r := compileSingleWordRule(trimmed)
+		ruleLine := trimmed
+		if strings.Contains(cleaned, "=>") {
+			ruleLine = strings.TrimLeft(cleaned, " \t")
+		}
+		r := compileSingleWordRule(ruleLine)
 		idx := len(b.rules)
 		b.rules = append(b.rules, r)
 		if r.errMsg != "" {
@@ -309,24 +320,41 @@ func compileOverlayBundle(words []string, epRules []EpisodeFormatRule) *compiled
 func compileSingleWordRule(raw string) compiledWordRule {
 	rule := compiledWordRule{raw: raw}
 
-	// 检查复合规则：替换 && 偏移（兼容无空格/多空格分隔符以及单侧 <> 定位）
+	// 检查复合规则：替换 && 偏移（兼容无空格/多空格分隔符以及单侧 <> 定位，同时保留 `" => "` 右侧有意留白）
 	if strings.Contains(raw, "&&") && strings.Contains(raw, "=>") && strings.Contains(raw, "<>") && strings.Contains(raw, ">>") {
-		parts := strings.SplitN(raw, "&&", 2)
-		repIdx := strings.Index(parts[0], "=>")
-		offIdx := strings.LastIndex(parts[1], ">>")
-		if repIdx >= 0 && offIdx >= 0 {
-			locStr := parts[1][:offIdx]
+		var leftPart, rightPart string
+		if andIdx := strings.Index(raw, " && "); andIdx >= 0 {
+			leftPart = raw[:andIdx]
+			rightPart = raw[andIdx+4:]
+		} else {
+			parts := strings.SplitN(raw, "&&", 2)
+			leftPart = parts[0]
+			rightPart = parts[1]
+		}
+		offIdx := strings.LastIndex(rightPart, ">>")
+		if offIdx >= 0 {
+			locStr := rightPart[:offIdx]
 			locIdx := strings.Index(locStr, "<>")
 			if locIdx >= 0 {
-				rule.kind = wordRuleReplaceAndOffset
-				rule.patternText = strings.TrimSpace(parts[0][:repIdx])
-				rule.replaceText = strings.TrimSpace(parts[0][repIdx+2:])
-				rule.frontText = strings.TrimSpace(locStr[:locIdx])
-				rule.backText = strings.TrimSpace(locStr[locIdx+2:])
-				rule.offsetExpr = strings.TrimSpace(parts[1][offIdx+2:])
-				compileReplacePart(&rule)
-				compileOffsetPart(&rule)
-				return rule
+				var patText, repText string
+				if repIdx := strings.Index(leftPart, " => "); repIdx >= 0 {
+					patText = strings.TrimLeft(leftPart[:repIdx], " \t")
+					repText = leftPart[repIdx+4:]
+				} else if repIdx := strings.Index(leftPart, "=>"); repIdx >= 0 {
+					patText = strings.TrimSpace(leftPart[:repIdx])
+					repText = strings.TrimSpace(leftPart[repIdx+2:])
+				}
+				if patText != "" {
+					rule.kind = wordRuleReplaceAndOffset
+					rule.patternText = patText
+					rule.replaceText = repText
+					rule.frontText = strings.TrimSpace(locStr[:locIdx])
+					rule.backText = strings.TrimSpace(locStr[locIdx+2:])
+					rule.offsetExpr = strings.TrimSpace(rightPart[offIdx+2:])
+					compileReplacePart(&rule)
+					compileOffsetPart(&rule)
+					return rule
+				}
 			}
 		}
 	}
@@ -348,7 +376,14 @@ func compileSingleWordRule(raw string) compiledWordRule {
 		}
 	}
 
-	// 检查替换词：原词 => 新词（兼容无空格两侧空格，允许右值为空串实现删除）
+	// 检查替换词：原词 => 新词（标准 `" => "` 切分完整保留右值刻意书写的尾随/前导空格，对齐原版 MoviePilot；兼容无空格紧凑 `=>`）
+	if idx := strings.Index(raw, " => "); idx >= 0 {
+		rule.kind = wordRuleReplace
+		rule.patternText = strings.TrimLeft(raw[:idx], " \t")
+		rule.replaceText = raw[idx+4:]
+		compileReplacePart(&rule)
+		return rule
+	}
 	if idx := strings.Index(raw, "=>"); idx >= 0 {
 		rule.kind = wordRuleReplace
 		rule.patternText = strings.TrimSpace(raw[:idx])

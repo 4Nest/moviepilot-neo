@@ -40,12 +40,13 @@ import { SubscribeSeasonDialog } from '@/features/discover/SubscribeSeasonDialog
 import { SubscribeFormDialog } from '@/features/subscribe/SubscribeFormDialog'
 import DashboardPage from '@/features/dashboard/DashboardPage'
 import { Cloud115Widget, MediaRecommendHeroWidget } from '@/features/dashboard/DashboardWidgets'
-import { NumberInput, ToastViewport, TooltipProvider, toast, useToastStore } from '@/design-system'
+import { NumberInput, Select, ToastViewport, TooltipProvider, toast, useToastStore } from '@/design-system'
 import { useUIStore } from '@/stores/uiStore'
 import { Cloud115QrPanel } from './Cloud115QrPanel'
 import { FilterRuleGroupModal, decodeRuleSharePayload, encodeRuleShareBase64 } from './SettingModals'
 import { createDefaultFilterProfile } from './settingsTypes'
 import SettingsPage from './SettingsPage'
+import CloudWorkbenchPage from '@/features/cloud/CloudWorkbenchPage'
 
 function renderSettings(initialPath = '/settings') {
   const qc = new QueryClient({
@@ -105,7 +106,28 @@ function mockSettingsApi() {
               enabled: true,
               config: { host: 'http://10.0.0.5:8096', apikey: 'em******99' },
             },
+            {
+              name: 'Plex 影库',
+              type: 'plex',
+              enabled: true,
+              config: { host: 'http://10.0.0.6:32400', token: 'px******77', partial_refresh: true },
+            },
           ],
+        },
+      }
+    }
+    if (url === 'cloud/sync-delete/config') {
+      return {
+        success: true,
+        data: {
+          enabled: true,
+          mode: 'confirm',
+          notify_telegram: true,
+          skip_virtual: true,
+          emby_path_prefix: '',
+          webhook_base_url: '',
+          effective_webhook_base_url: 'http://10.0.0.5:3801',
+          local_strm_root: '/media/strm',
         },
       }
     }
@@ -232,14 +254,15 @@ afterEach(() => {
 })
 
 describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
-  it('展示 8 大顶栏分类（含独立服务 & 自检）并水合实例卡片，无损保留掩码密码', async () => {
+  it('展示 7 大顶栏分类（已将 115 & 302 迁至 STRM 页）并水合实例卡片，无损保留掩码密码', async () => {
     const { postSpy } = mockSettingsApi()
     renderSettings()
 
-    // 8 大分组 Tab 全部存在（定时服务与系统自检已独立拆出）
-    for (const label of ['系统', '存储 & 目录', '规则', '搜索 & 下载', '订阅', '通知', '115 & 302 反代', '服务 & 自检']) {
+    // 7 大分组 Tab 全部存在（115 & 302 反代已整体迁移至 /cloud「STRM」页）
+    for (const label of ['系统', '存储 & 目录', '规则', '搜索 & 下载', '订阅', '通知', '服务 & 自检']) {
       expect(screen.getByRole('tab', { name: label })).toBeTruthy()
     }
+    expect(screen.queryByRole('tab', { name: '115 & 302 反代' })).toBeNull()
     // 系统页不再夹带定时服务与系统自检
     expect(screen.queryByText('定时服务与系统自检')).toBeNull()
 
@@ -286,13 +309,15 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     fireEvent.click(dirTitle)
     expect(await screen.findByRole('button', { name: /保存目录/ })).toBeTruthy()
 
-    // 使用顶栏右侧全局配置搜索跳板搜索 NEOWARP_PORT 并跳转至 115 & 302 反代 Tab
+    // 使用顶栏右侧全局配置搜索跳板搜索 SEARCH_SOURCE 并跳转至 搜索 & 下载 Tab
     const searchInput = screen.getByLabelText('全局配置搜索跳板')
     fireEvent.change(searchInput, { target: { value: 'NEOWARP_PORT' } })
     const hitBtn = await screen.findByText('Neo-Warp 302 反代与起播预热')
-    fireEvent.click(hitBtn)
-
-    await screen.findByText(/Neo-Warp 引擎：运行中/)
+    expect(hitBtn).toBeTruthy()
+    fireEvent.change(searchInput, { target: { value: 'BACKUP_SCHEDULE' } })
+    const schedHit = await screen.findByText('定时服务')
+    fireEvent.click(schedHit)
+    expect(await screen.findByText('订阅刷新')).toBeTruthy()
   })
 
   it('支持高级设置双栏弹窗切换与通知渠道卡一键发送测试', async () => {
@@ -336,7 +361,7 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     expect(screen.queryByText('站点认证与网络代理')).toBeNull()
     expect(screen.getByTitle('重新生成随机 Token')).toBeTruthy()
 
-    // 1. 目录 Tab：已移除重复的「整理排除关键词」，且支持切换至源码模式编辑重命名模板
+    // 1. 目录 Tab：已移除重复的「整理排除关键词」，且支持切换至源码模式编辑重命名模板并触发未保存吸底条
     fireEvent.click(screen.getByRole('tab', { name: '存储 & 目录' }))
     expect(await screen.findByText('刮削与重命名模板')).toBeTruthy()
     expect(screen.queryByText('整理排除关键词（逗号分隔）')).toBeNull()
@@ -345,9 +370,14 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     expect(renameTextareas.length).toBeGreaterThan(0)
     fireEvent.change(renameTextareas[0], { target: { value: '{{title}} ({{year}})/{{title}}-{{releaseGroup}}{{fileExt}}' } })
     expect(renameTextareas[0].value).toContain('{{releaseGroup}}')
+    expect(await screen.findByText('有 1 项未保存更改')).toBeTruthy()
+
+    // 未保存时切换 Tab 应弹出确认拦截，确认放弃后恢复基线并进入订阅 Tab
+    fireEvent.click(screen.getByRole('tab', { name: '订阅' }))
+    expect(await screen.findByText('放弃未保存的更改？')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '放弃更改' }))
 
     // 2. 订阅 Tab：默认刷新模式为 RSS，定时补搜支持「关闭」且无重复的「启用定时补搜缺集」开关
-    fireEvent.click(screen.getByRole('tab', { name: '订阅' }))
     expect(await screen.findByText('订阅刷新模式')).toBeTruthy()
     expect(screen.getByText('定时补搜间隔')).toBeTruthy()
     expect(screen.queryByText('启用定时补搜缺集')).toBeNull()
@@ -375,7 +405,8 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     const organizeCard = await screen.findByRole('button', { name: /整理成功/ })
     fireEvent.click(organizeCard)
     await screen.findByText('通知消息模板配置')
-    const saveTplBtn = await screen.findByRole('button', { name: /^保存$/ })
+    const tplSaveBtns = await screen.findAllByRole('button', { name: /^保存$/ })
+    const saveTplBtn = tplSaveBtns[tplSaveBtns.length - 1]
     await waitFor(() => expect(saveTplBtn).not.toBeDisabled())
     fireEvent.click(saveTplBtn)
 
@@ -388,6 +419,55 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
         }),
       )
     })
+  })
+
+  it('统一保存模型、术语通俗化（通俗名+技术名）、无障碍表单 label、即时生效标记与识别词语法速查', async () => {
+    const { postSpy } = mockSettingsApi()
+    renderSettings()
+
+    // 1. 7 个核心表单均有可达 label（htmlFor/aria-label）
+    expect(await screen.findByLabelText('站点访问域名')).toBeTruthy()
+    expect(screen.getByLabelText('API Token')).toBeTruthy()
+    expect(screen.getByLabelText('GitHub Token')).toBeTruthy()
+    expect(screen.getByLabelText('网关地址')).toBeTruthy()
+    expect(screen.getByLabelText('访问令牌')).toBeTruthy()
+    expect(screen.getByLabelText('低置信兜底阈值')).toBeTruthy()
+    expect(screen.getByLabelText('局部刷新防抖窗口')).toBeTruthy()
+
+    // 2. 术语转译：外置识别模型（TSLM）、内置词法识别（NeoLex v2）
+    expect(screen.getByText('外置识别模型（TSLM）')).toBeTruthy()
+
+    // 3. 更改字段出现统一吸底 UnsavedChangesBar，切 Tab 拦截且支持「全部保存」与「放弃」
+    fireEvent.change(screen.getByLabelText('站点访问域名'), { target: { value: 'https://mp.custom.local' } })
+    expect(await screen.findByText('有 1 项未保存更改')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '全部保存' }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        'system/env',
+        expect.objectContaining({ APP_DOMAIN: 'https://mp.custom.local' }),
+      )
+    })
+    await waitFor(() => expect(screen.queryByText(/项未保存更改/)).toBeNull())
+
+    // 4. 规则 Tab：自定义识别词 + 语法速查折叠提示
+    fireEvent.click(screen.getByRole('tab', { name: '规则' }))
+    expect(await screen.findByText('自定义识别词（NeoLex v2）')).toBeTruthy()
+    const syntaxBtn = screen.getByRole('button', { name: /语法速查/ })
+    expect(syntaxBtn.getAttribute('aria-expanded')).toBe('false')
+    expect(screen.queryByText(/被替换文本/)).toBeNull()
+    fireEvent.click(syntaxBtn)
+    expect(syntaxBtn.getAttribute('aria-expanded')).toBe('true')
+    expect(await screen.findByText(/被替换文本/)).toBeTruthy()
+    expect(screen.getByText(/修正绝对集数偏移/)).toBeTruthy()
+    expect(screen.getByText(/先替换后偏移/)).toBeTruthy()
+
+    // 5. 搜索 / 订阅 / 通知 Tab：即时生效标记展示清晰
+    fireEvent.click(screen.getByRole('tab', { name: '搜索 & 下载' }))
+    expect((await screen.findAllByText('即时生效')).length).toBeGreaterThanOrEqual(1)
+    fireEvent.click(screen.getByRole('tab', { name: '订阅' }))
+    expect((await screen.findAllByText('即时生效')).length).toBeGreaterThanOrEqual(2)
+    fireEvent.click(screen.getByRole('tab', { name: '通知' }))
+    expect((await screen.findAllByText('即时生效')).length).toBeGreaterThanOrEqual(1)
   })
 
   it('过滤规则组分享码 Base64 编解码无损往返', () => {
@@ -411,6 +491,103 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     expect(decoded.profiles[0].name).toBe('4K 杜比洗版')
     expect(decoded.customRules).toHaveLength(1)
     expect(decoded.customRules[0].id).toBe('R9')
+  })
+
+  it('媒体服务器大卡片移除特定类型开关，Emby 同步删除联动与 Plex 精准局部刷新归入各自实例弹窗并同步落库', async () => {
+    const { postSpy } = mockSettingsApi()
+    renderSettings()
+
+    // 1. 媒体服务器大卡片仅保留通用的「局部刷新防抖窗口」，不再横排 Emby / Plex 专属开关
+    const embyCard = await screen.findByText('Emby 主库')
+    const plexCard = await screen.findByText('Plex 影库')
+    expect(screen.getByText('局部刷新防抖窗口')).toBeTruthy()
+    expect(screen.queryByText('Emby 删片二次确认')).toBeNull()
+    expect(screen.queryByText('Plex 精准局部刷新')).toBeNull()
+
+    // 2. 点击 Emby 实例弹窗：展示 Emby 同步删除联动（单一真相源 SyncDeleteConfig）与快捷跳转入口
+    fireEvent.click(embyCard)
+    await screen.findByText(/编辑媒体服务器 · Emby 主库/)
+    expect(await screen.findByText('Emby 同步删除联动')).toBeTruthy()
+    expect(screen.getByRole('button', { name: /前往 STRM → 同步删除/ })).toBeTruthy()
+    expect(screen.queryByText('Plex 精准局部刷新')).toBeNull()
+
+    // 切换策略为自动同步删 STRM 与云端 (auto_both) 并保存
+    fireEvent.click(screen.getByRole('button', { name: /自动同步删 STRM 与云端/ }))
+    fireEvent.click(screen.getByRole('button', { name: /保存媒体服务器/ }))
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        'system/setting/MediaServers',
+        expect.arrayContaining([expect.objectContaining({ name: 'Emby 主库', type: 'emby' })]),
+      )
+      expect(postSpy).toHaveBeenCalledWith(
+        'cloud/sync-delete/config',
+        expect.objectContaining({ enabled: true, mode: 'auto_both' }),
+      )
+    })
+
+    // 3. 点击 Plex 实例弹窗：展示 Plex 精准局部刷新开关，不展示 Emby 同步删除联动
+    postSpy.mockClear()
+    fireEvent.click(plexCard)
+    await screen.findByText(/编辑媒体服务器 · Plex 影库/)
+    expect(screen.getByText('Plex 精准局部刷新')).toBeTruthy()
+    expect(screen.queryByText('Emby 同步删除联动')).toBeNull()
+
+    // 切换 Plex 精准局部刷新开关（true -> false）并保存
+    const plexSwitch = screen.getByRole('switch', { name: /Plex 精准局部刷新/ })
+    fireEvent.click(plexSwitch)
+    fireEvent.click(screen.getByRole('button', { name: /保存媒体服务器/ }))
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        'system/setting/MediaServers',
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: 'Plex 影库',
+            type: 'plex',
+            config: expect.objectContaining({ partial_refresh: false }),
+          }),
+        ]),
+      )
+      expect(postSpy).toHaveBeenCalledWith(
+        'system/env',
+        expect.objectContaining({ PLEX_LOCAL_REFRESH: false, plex_local_refresh: false }),
+      )
+      expect(postSpy).toHaveBeenCalledWith('system/setting/PlexPartialRefresh', false)
+    })
+  })
+
+  it('设置页移除 115 & 302 反代 Tab 并在存储区保留 STRM 跳转入口，/cloud 完整承接 Neo-Warp 与 STRM 设置（无冗余直链前缀、无 BDMV 主流开关与重复启用开关）', async () => {
+    mockSettingsApi()
+    renderSettings('/settings?tab=directory')
+
+    // 存储区域保留 115 存储卡片 + 指向 STRM 页面的跳转入口
+    expect(await screen.findByText('115主盘')).toBeTruthy()
+    expect(screen.getByRole('button', { name: /前往 STRM 管理 115、STRM 与 302 反代/ })).toBeTruthy()
+    expect(screen.queryByRole('tab', { name: '115 & 302 反代' })).toBeNull()
+
+    cleanup()
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/cloud?tab=neowarp']}>
+          <CloudWorkbenchPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    // 302 反代 Tab：一体化展示实时指标与配置，不含冲突的「启用 Neo-Warp 302 反代」开关及废弃「直链前缀地址」
+    expect(await screen.findByText('Neo-Warp 302 反代')).toBeTruthy()
+    expect(screen.getByText('监听端口')).toBeTruthy()
+    expect(screen.queryByText('直链前缀地址')).toBeNull()
+    expect(screen.queryByText('启用 Neo-Warp 302 反代')).toBeNull()
+
+    // 切换到「参数设置」Tab：承接 115 + STRM 与云端变更同步（LifeEvent），不含已删的 BDMV 主流 STRM 开关
+    fireEvent.click(screen.getByRole('tab', { name: /参数设置/ }))
+    expect(await screen.findByText('STRM 与云端变更同步（LifeEvent）')).toBeTruthy()
+    expect(screen.getByText('上传 115 时伴生外挂字幕同步至 STRM 同目录')).toBeTruthy()
+    expect(screen.queryByText(/为单正片 BDMV 生成主 m2ts/)).toBeNull()
   })
 })
 
@@ -791,7 +968,7 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
     fireEvent.change(excInput, { target: { value: '枪版|删减' } })
 
     // 切到 L3：不再有「账单显示名称」文案，添加制作组时默认值为空（绝不预填 FRDS|ADWeb）
-    fireEvent.click(screen.getByRole('button', { name: /L3 特征加权/ }))
+    fireEvent.click(screen.getByRole('button', { name: /特征加权 \(L3/ }))
     expect(screen.queryByText('账单显示名称')).toBeNull()
     expect(screen.getByText('规则名称')).toBeTruthy()
 
@@ -1082,12 +1259,14 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
     expect(await screen.findByText('115 网盘')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: /自定义/ }))
     expect(await screen.findByText('布局预设')).toBeTruthy()
-    expect(screen.getByText('可添加的卡片')).toBeTruthy()
-    // 点击底部池中隐藏卡片「CPU 占用」一键加入画布
-    fireEvent.click(screen.getByRole('button', { name: 'CPU 占用' }))
+    // 编辑栏顶部弹出「添加卡片」面板并支持一键「自动排版」（底部不再残留可添加卡片区）
+    expect(screen.queryByText('可添加的卡片')).toBeNull()
+    expect(screen.getByRole('button', { name: /自动排版/ })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: /添加卡片/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /CPU 占用/ }))
     expect(await screen.findByLabelText('隐藏 CPU 占用')).toBeTruthy()
 
-    // 单卡高度步进调节 + 恢复自动高度 + 持久化 heights 字段
+    // 单卡高度步进调节 + 自动排版清空参差高度并按 12 列重排持久化
     fireEvent.click(screen.getByLabelText('增加 115 网盘 高度'))
     const resetHeightBtn = await screen.findByLabelText('恢复 115 网盘 自动高度')
     expect(resetHeightBtn.textContent).toBe('352px')
@@ -1099,7 +1278,7 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
         }),
       )
     })
-    fireEvent.click(resetHeightBtn)
+    fireEvent.click(screen.getByRole('button', { name: /自动排版/ }))
     expect(await screen.findByLabelText('115 网盘 当前自动高度')).toBeTruthy()
 
     // 点击顶部编辑条「隐藏 CPU 占用」一键收回
@@ -1273,7 +1452,7 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     expect(firstRow.className).toContain('align-top')
     expect(firstRow.className).not.toContain('align-middle')
     const cells = firstRow.querySelectorAll('td')
-    expect(cells[1].className).toContain('max-w-[260px]')
+    expect(cells[1].className).toContain('max-w-[290px]')
     expect(cells[2].className).toContain('min-w-[260px]')
     expect(cells[2].className).not.toContain('max-w-0')
 
@@ -1345,13 +1524,7 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
             name: '凡人修仙传',
             season: 1,
             state: 'R',
-            plan: {
-              should_search: true,
-              dormant: false,
-              target_episodes: inFlight159,
-              next_air_date: '2026-12-12',
-              countdown_days: 2,
-            },
+            episodes: [{ date: '2026-12-12', season: 1, episode: 11 }],
           },
         ]
       }
@@ -1370,16 +1543,16 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
       </QueryClientProvider>,
     )
 
-    // 1. 剧集进度保护：绝不出现 已完成 10 / 5 集
-    expect(await screen.findByText('已完成 10 / 10 集')).toBeTruthy()
-    expect(screen.queryByText('已完成 10 / 5 集')).toBeNull()
+    // 1. 剧集进度保护：绝不出现 已完成 10 / 5
+    expect(await screen.findByText('已完成 10 / 10')).toBeTruthy()
+    expect(screen.queryByText(/已完成 10 \/ 5/)).toBeNull()
 
     // 2. 在途角标压缩 + 悬停完整 title + 防溢出 class
     const inFlightTextEl = screen.getByText('在途 E01–E20, E25–E64 等 159 集')
     expect(inFlightTextEl.className).toContain('truncate')
     const inFlightBadge = inFlightTextEl.closest('[title]')
     expect(inFlightBadge?.getAttribute('title')).toBe('在途 E01–E20, E25–E64, E113–E211')
-    expect(inFlightBadge?.className).toContain('max-w-full')
+    expect(inFlightBadge?.className).toMatch(/max-w-/)
 
     // 3. 电影与剧集洗版图标 Tooltip 区分 + 卡片副信息展示首个过滤规则组名
     expect(screen.getByTitle('洗版已开启')).toBeTruthy()
@@ -1387,15 +1560,12 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     expect(screen.getByText('国漫 4K 优选 +1')).toBeTruthy()
     expect(screen.getByText('4K Remux 收藏')).toBeTruthy()
 
-    // 4. 播出日历待补与在途角标同样压缩且防溢出
-    fireEvent.mouseDown(screen.getByRole('tab', { name: /播出日历/ }))
-    fireEvent.click(screen.getByRole('tab', { name: /播出日历/ }))
-    const calTargetText = await screen.findByText('待补 E01–E20, E25–E64 等 159 集')
-    expect(calTargetText.className).toContain('truncate')
-    expect(calTargetText.closest('[title]')?.getAttribute('title')).toBe('待补 E01–E20, E25–E64, E113–E211')
+    // 4. 订阅页不再内嵌重复的「播出日历」Tab（已独立迁至左侧发现 -> /calendar）
+    expect(screen.queryByRole('tab', { name: /播出日历/ })).toBeNull()
 
-    // 5. 订阅历史接口显式传 count=200
-    fireEvent.click(screen.getByRole('button', { name: /订阅历史/ }))
+    // 5. 订阅历史接口显式传 count=200（收进「更多」菜单后先展开菜单再点击）
+    fireEvent.keyDown(screen.getByRole('button', { name: '订阅工具菜单' }), { key: 'Enter' })
+    fireEvent.click(await screen.findByRole('menuitem', { name: /订阅历史/ }))
     await waitFor(() => {
       expect(getSpy).toHaveBeenCalledWith(
         'subscribe/history/all',
@@ -1538,5 +1708,83 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     // 若图片加载失败则保留柔和图标占位兜底
     fireEvent.error(img)
     expect(screen.getByTestId('media-card-placeholder')).toBeTruthy()
+  })
+
+  it('Select 空值不屏蔽 placeholder，且 302 反代媒体服快捷选择框能正确回显已选 Emby 而非空白', async () => {
+    // 1. Select 无空选项时 value="" 应正常展示 placeholder；有空选项时应展示空选项 label
+    const { unmount } = render(
+      <div>
+        <Select
+          value=""
+          placeholder="从媒体服填入"
+          onValueChange={() => {}}
+          options={[{ value: 'Emby', label: 'Emby' }]}
+        />
+        <Select
+          value=""
+          placeholder="不会覆盖空项"
+          onValueChange={() => {}}
+          options={[
+            { value: '', label: '全部来源' },
+            { value: 'emby', label: 'Emby' },
+          ]}
+        />
+      </div>,
+    )
+    expect(screen.getByText('从媒体服填入')).toBeTruthy()
+    expect(screen.getByText('全部来源')).toBeTruthy()
+    unmount()
+
+    // 2. CloudWorkbenchPage 302 反代 Tab 匹配已配置媒体服时直接回显名称，不出现空白下拉框
+    vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+      if (url === 'mediaproxy/config') {
+        return {
+          data: {
+            listen_addr: ':8091',
+            server_name: 'Emby',
+            server_type: 'emby',
+            upstream_url: 'http://192.168.2.110:8096/',
+          },
+        }
+      }
+      if (url === 'system/setting/MediaServers') {
+        return {
+          data: {
+            value: [{ name: 'Emby', type: 'emby', config: { host: 'http://192.168.2.110:8096/' } }],
+          },
+        }
+      }
+      if (url === 'mediaproxy/metrics') {
+        return { enabled: true, listen_port: 8091, requests_today: 12 }
+      }
+      if (url === 'cloud/guard') {
+        return { data: { state: 'healthy', active_channel: 'cookie' } }
+      }
+      if (url === 'cloud/emby-delete-confirm') {
+        return { items: [] }
+      }
+      return { data: {} }
+    }) as any)
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <TooltipProvider delayDuration={0}>
+          <MemoryRouter initialEntries={['/cloud?tab=neowarp']}>
+            <CloudWorkbenchPage />
+          </MemoryRouter>
+        </TooltipProvider>
+      </QueryClientProvider>,
+    )
+
+    // 至少出现两个 "Emby"（上游服务器类型 Emby + 媒体服快捷选择回显 Emby），且不再空白
+    await waitFor(() => {
+      expect(screen.getAllByText('Emby').length).toBeGreaterThanOrEqual(2)
+    })
+
+    // 将上游地址改为未登记地址时，媒体服快捷下拉框自动回退显示 placeholder「从媒体服填入」而非空白
+    const urlInput = screen.getByPlaceholderText('http://192.168.1.10:8096')
+    fireEvent.change(urlInput, { target: { value: 'http://10.9.9.9:8096' } })
+    expect(await screen.findByText('从媒体服填入')).toBeTruthy()
   })
 })

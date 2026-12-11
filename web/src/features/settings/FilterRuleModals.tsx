@@ -32,6 +32,7 @@ import {
   Switch,
   cn,
   toast,
+  useUnsavedGuard,
 } from '@/design-system'
 import {
   CODEC_OPTIONS,
@@ -48,7 +49,7 @@ import {
   type L3WeightRule,
   type StructuredFilterProfile,
 } from './settingsTypes'
-import { SettingSwitchTile } from './SettingCards'
+import { FieldHelpTip, SettingSwitchTile } from './SettingCards'
 
 type ChipItem = string | { value: string; label: string }
 
@@ -86,7 +87,7 @@ function MultiChipToggle({
               active
                 ? tone === 'danger'
                   ? 'bg-[var(--status-err-soft)] text-[var(--status-err)] border-[var(--status-err)]/35'
-                  : 'bg-[var(--accent-soft)] text-[var(--accent-primary)] border-[var(--tile-selected-border)]'
+                  : 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--tile-selected-border)]'
                 : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] border-transparent hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
             )}
           >
@@ -152,6 +153,7 @@ export function FilterRuleGroupModal({
   onSave: (next: StructuredFilterProfile) => void
 }) {
   const [draft, setDraft] = useState<StructuredFilterProfile | null>(null)
+  const [baselineJson, setBaselineJson] = useState<string>('')
   const [layerTab, setLayerTab] = useState<'l1' | 'l2' | 'l3'>('l1')
   const [expandedTierIdx, setExpandedTierIdx] = useState<number>(0)
 
@@ -170,12 +172,16 @@ export function FilterRuleGroupModal({
       }))
       cloned.l3_weights = Array.isArray(cloned.l3_weights) ? cloned.l3_weights : []
       setDraft(cloned)
+      setBaselineJson(JSON.stringify(cloned))
       setLayerTab('l1')
       setExpandedTierIdx(0)
     }
   }, [open, initial])
 
-  if (!draft) return null
+  const isDirty = Boolean(open && draft && baselineJson && JSON.stringify(draft) !== baselineJson)
+  const { confirmLeave, guardDialog } = useUnsavedGuard(isDirty)
+
+  if (!draft) return guardDialog
 
   const updateL1 = <K extends keyof StructuredFilterProfile['l1']>(k: K, v: StructuredFilterProfile['l1'][K]) =>
     setDraft(prev => (prev ? { ...prev, l1: { ...prev.l1, [k]: v } } : prev))
@@ -390,13 +396,14 @@ export function FilterRuleGroupModal({
   }))
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <>
+    <Dialog open={open} onOpenChange={next => (next ? onOpenChange(true) : confirmLeave(() => onOpenChange(false)))}>
       <DialogContent size="lg">
         <DialogHeader className="pr-10">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
               <DialogTitle>{isNew ? '新建过滤规则组' : `编辑规则组 · ${initial?.name}`}</DialogTitle>
-              <DialogDescription>硬门槛淘汰 → 品质分档洗版 → 特征加权择优</DialogDescription>
+              <DialogDescription>三层过滤机制（L1-L3）：硬门槛淘汰 → 品质分档洗版 → 特征加权择优</DialogDescription>
             </div>
 
             {/* 场景预设收敛为单按钮下拉，减少主画布视觉噪音 */}
@@ -428,8 +435,9 @@ export function FilterRuleGroupModal({
           {/* 基本信息行：名称 + 适用媒体 + 洗版分差 */}
           <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_144px_144px] gap-3">
             <div>
-              <Label>规则组名称</Label>
+              <Label htmlFor="filter-profile-name">规则组名称</Label>
               <Input
+                id="filter-profile-name"
                 value={draft.name}
                 onChange={e => setDraft(prev => (prev ? { ...prev, name: e.target.value } : prev))}
                 placeholder="如：4K 收藏 / 番剧追更"
@@ -448,8 +456,19 @@ export function FilterRuleGroupModal({
               />
             </div>
             <div>
-              <Label>同档洗版分差</Label>
+              <div className="flex items-center gap-1 mb-1.5">
+                <Label htmlFor="filter-upgrade-delta" className="mb-0">
+                  同档洗版分差
+                </Label>
+                <FieldHelpTip
+                  label="同档洗版分差"
+                  summary="同一画质档位内，新种子加权分至少超过已入库旧版多少分才触发自动升级替换。"
+                  recommended="25 分（避免微小差异频繁洗版）"
+                />
+              </div>
               <NumberInput
+                id="filter-upgrade-delta"
+                aria-label="同档洗版分差"
                 min={1}
                 unit="分"
                 value={draft.upgrade_min_delta ?? 25}
@@ -462,9 +481,9 @@ export function FilterRuleGroupModal({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="mp-tab-groove inline-flex items-center gap-0.5">
               {[
-                { id: 'l1' as const, label: 'L1 硬门槛' },
-                { id: 'l2' as const, label: `L2 品质分档 (${draft.l2_tiers.length})` },
-                { id: 'l3' as const, label: `L3 特征加权 (${draft.l3_weights.length})` },
+                { id: 'l1' as const, label: '硬门槛 (L1)' },
+                { id: 'l2' as const, label: `品质分档 (L2 · ${draft.l2_tiers.length})` },
+                { id: 'l3' as const, label: `特征加权 (L3 · ${draft.l3_weights.length})` },
               ].map(t => (
                 <button
                   key={t.id}
@@ -563,8 +582,10 @@ export function FilterRuleGroupModal({
                 {/* 数值与体积红线 */}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
-                    <Label>最小做种人数（0 不限）</Label>
+                    <Label htmlFor="filter-l1-min-seeders">最小做种人数（0 不限）</Label>
                     <NumberInput
+                      id="filter-l1-min-seeders"
+                      aria-label="最小做种人数"
                       min={0}
                       unit="人"
                       value={draft.l1.min_seeders ?? 0}
@@ -572,8 +593,10 @@ export function FilterRuleGroupModal({
                     />
                   </div>
                   <div>
-                    <Label>单集最小体积</Label>
+                    <Label htmlFor="filter-l1-min-size">单集最小体积</Label>
                     <NumberInput
+                      id="filter-l1-min-size"
+                      aria-label="单集最小体积"
                       step={0.5}
                       min={0}
                       unit="GB"
@@ -582,8 +605,10 @@ export function FilterRuleGroupModal({
                     />
                   </div>
                   <div>
-                    <Label>单集最大体积（0 不限）</Label>
+                    <Label htmlFor="filter-l1-max-size">单集最大体积（0 不限）</Label>
                     <NumberInput
+                      id="filter-l1-max-size"
+                      aria-label="单集最大体积"
                       step={0.5}
                       min={0}
                       unit="GB"
@@ -596,8 +621,9 @@ export function FilterRuleGroupModal({
                 {/* 关键词与正则门槛（原生承接自定义规则能力） */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <Label>必须包含（制作组 / 关键词 / 正则）</Label>
+                    <Label htmlFor="filter-l1-include">必须包含（制作组 / 关键词 / 正则）</Label>
                     <Input
+                      id="filter-l1-include"
                       value={l1IncludeText}
                       onChange={e =>
                         updateL1('include_patterns', e.target.value ? e.target.value.split('\n') : [])
@@ -607,8 +633,9 @@ export function FilterRuleGroupModal({
                     />
                   </div>
                   <div>
-                    <Label>命中即排除（关键词 / 正则）</Label>
+                    <Label htmlFor="filter-l1-exclude">命中即排除（关键词 / 正则）</Label>
                     <Input
+                      id="filter-l1-exclude"
                       value={l1ExcludeText}
                       onChange={e =>
                         updateL1('exclude_patterns', e.target.value ? e.target.value.split('\n') : [])
@@ -626,7 +653,7 @@ export function FilterRuleGroupModal({
                     {legacyIncludeIds.map(id => (
                       <span
                         key={`inc-${id}`}
-                        className="inline-flex items-center gap-1 h-5.5 px-2 rounded bg-[var(--accent-soft)] text-[var(--accent-primary)]"
+                        className="inline-flex items-center gap-1 h-5.5 px-2 rounded bg-[var(--accent-soft)] text-[var(--accent-text)]"
                       >
                         必含 {ruleNameMap.get(id) || id}
                         <button
@@ -689,7 +716,7 @@ export function FilterRuleGroupModal({
 
                 {draft.l2_tiers.length === 0 ? (
                   <div className="mp-well p-8 text-center text-xs text-[var(--fg-muted)] space-y-2.5">
-                    <div>当前未设置品质分档，通过 L1 的种子将统一按 L3 分数排序。</div>
+                    <div>当前未设置品质分档，通过硬门槛（L1）的种子将统一按特征加权（L3）分数排序。</div>
                     <Button size="xs" variant="secondary" onClick={() => addTier(L2_TIER_QUICK_PRESETS[0].tier)}>
                       <Plus className="h-3 w-3" /> 添加第一个档位
                     </Button>
@@ -764,8 +791,9 @@ export function FilterRuleGroupModal({
                             <div className="px-3.5 pb-3.5 pt-2.5 border-t border-[var(--mp-hairline)] space-y-3">
                               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                                 <div>
-                                  <Label className="text-[11px]">档位名称</Label>
+                                  <Label htmlFor={`filter-tier-${idx}-name`} className="text-[11px]">档位名称</Label>
                                   <Input
+                                    id={`filter-tier-${idx}-name`}
                                     value={tier.name}
                                     onChange={e => updateTier(idx, { name: e.target.value })}
                                     placeholder="如：4K 蓝光收藏"
@@ -773,8 +801,9 @@ export function FilterRuleGroupModal({
                                   />
                                 </div>
                                 <div>
-                                  <Label className="text-[11px]">限定制作组 / 关键词（可选）</Label>
+                                  <Label htmlFor={`filter-tier-${idx}-regex`} className="text-[11px]">限定制作组 / 关键词（可选）</Label>
                                   <Input
+                                    id={`filter-tier-${idx}-regex`}
                                     value={tier.match_regex || ''}
                                     onChange={e => updateTier(idx, { match_regex: e.target.value })}
                                     placeholder="多个用 | 分隔，留空不限"
@@ -949,6 +978,7 @@ export function FilterRuleGroupModal({
                             )
                           ) : detected.kind === 'team' ? (
                             <Input
+                              aria-label={`加权项 ${idx + 1} 制作组`}
                               value={detected.value}
                               onChange={e => setWeightByKind(idx, 'team', e.target.value)}
                               placeholder="输入制作组，多组用 | 分隔"
@@ -956,6 +986,7 @@ export function FilterRuleGroupModal({
                             />
                           ) : (
                             <Input
+                              aria-label={`加权项 ${idx + 1} 关键词或正则`}
                               value={detected.value}
                               onChange={e => setWeightByKind(idx, 'regex', e.target.value)}
                               placeholder="关键词或正则，如 简繁|ASS"
@@ -965,6 +996,7 @@ export function FilterRuleGroupModal({
 
                           {/* 3. 规则名称 */}
                           <Input
+                            aria-label={`加权项 ${idx + 1} 名称`}
                             value={w.label}
                             onChange={e => updateWeight(idx, { label: e.target.value })}
                             placeholder="名称"
@@ -1006,7 +1038,7 @@ export function FilterRuleGroupModal({
         </DialogBody>
 
         <DialogFooter>
-          <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
+          <Button variant="ghost" size="sm" onClick={() => confirmLeave(() => onOpenChange(false))}>
             取消
           </Button>
           <Button variant="primary" size="sm" loading={saving} onClick={handleSubmit}>
@@ -1015,6 +1047,8 @@ export function FilterRuleGroupModal({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+    {guardDialog}
+    </>
   )
 }
 
@@ -1038,7 +1072,7 @@ export function CustomRuleModal({
       <DialogContent size="sm">
         <DialogHeader>
           <DialogTitle>自定义规则已整合</DialogTitle>
-          <DialogDescription>包含/排除正则、制作组与体积门槛现已直接内置于 L1-L3 过滤规则组中。</DialogDescription>
+          <DialogDescription>包含/排除正则、制作组与体积门槛现已直接内置于三层过滤规则组（L1-L3）中。</DialogDescription>
         </DialogHeader>
         <DialogFooter>
           <Button variant="primary" size="sm" onClick={() => onOpenChange(false)}>
