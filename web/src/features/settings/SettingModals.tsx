@@ -159,10 +159,12 @@ export function DownloaderModal({
     onSave({
       ...draft,
       name: draft.name.trim(),
+      bt_save_path: (draft.bt_save_path || '').trim(),
       path_mapping: parsedMapping,
       config: {
         ...draft.config,
         host: (draft.config?.host || '').trim(),
+        apikey: (draft.config?.apikey || '').trim(),
       },
     })
   }
@@ -212,6 +214,16 @@ export function DownloaderModal({
               <Label>密码</Label>
               <SecretInput value={draft.config?.password || ''} onChange={v => updateCfg('password', v)} />
             </div>
+            {String(draft.type || 'qbittorrent') === 'qbittorrent' && (
+              <div className="sm:col-span-2">
+                <Label>API Key（qBittorrent 5.x 原生令牌，填写后优先于账密）</Label>
+                <SecretInput
+                  value={draft.config?.apikey || ''}
+                  onChange={v => updateCfg('apikey', v)}
+                  placeholder="留空则使用上方用户名与密码"
+                />
+              </div>
+            )}
             <div className="sm:col-span-2">
               <Label>路径映射（容器路径:本地路径，每行一条）</Label>
               <Textarea
@@ -236,6 +248,11 @@ export function DownloaderModal({
               onCheckedChange={v => setDraft(prev => (prev ? { ...prev, default: v } : prev))}
             />
             <SettingSwitchTile
+              label="设为公开 BT 默认下载器"
+              checked={Boolean(draft.bt_default)}
+              onCheckedChange={v => setDraft(prev => (prev ? { ...prev, bt_default: v } : prev))}
+            />
+            <SettingSwitchTile
               label="自动分类管理"
               checked={draft.config?.category !== false}
               onCheckedChange={v => updateCfg('category', v)}
@@ -246,6 +263,18 @@ export function DownloaderModal({
               onCheckedChange={v => updateCfg('sequential', v)}
             />
           </div>
+
+          {Boolean(draft.bt_default) && (
+            <div>
+              <Label>BT 默认保存路径（可选）</Label>
+              <Input
+                value={draft.bt_save_path || ''}
+                onChange={e => setDraft(prev => (prev ? { ...prev, bt_save_path: e.target.value } : prev))}
+                placeholder="/media/Raw/AnimeBT"
+                className="font-mono text-xs"
+              />
+            </div>
+          )}
         </DialogBody>
         <DialogFooter>
           <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>

@@ -321,7 +321,11 @@ export function DownloaderCard({
   const meta = DOWNLOADER_TYPE_META[typeKey] || DOWNLOADER_TYPE_META.custom
   const enabled = downloader.enabled !== false
   const host = typeof downloader.config?.host === 'string' ? downloader.config.host.trim() : ''
-  const hasSecret = isMaskedSecret(downloader.config?.password) || Boolean(downloader.config?.password)
+  const hasSecret =
+    isMaskedSecret(downloader.config?.password) ||
+    Boolean(downloader.config?.password) ||
+    isMaskedSecret(downloader.config?.apikey) ||
+    Boolean(downloader.config?.apikey)
 
   return (
     <InstanceCardShell onClick={onEdit} disabledVisual={!enabled} dragProps={dragProps}>

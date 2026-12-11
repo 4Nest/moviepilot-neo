@@ -1164,36 +1164,60 @@ func (d *DB) DeleteCloudFileCache(ctx context.Context, storageSlug, remoteFileID
 	return err
 }
 
-func (d *DB) GetCloudFileCacheByID(ctx context.Context, storageSlug, remoteFileID string) (*CloudFileCacheRecord, error) {
+const cloudFileCacheCols = `id, storage_slug, remote_file_id, parent_cid, pick_code, cloud_path, sha1, file_size, is_dir, updated_at`
+
+func scanCloudFileCache(row interface{ Scan(...any) error }) (*CloudFileCacheRecord, error) {
 	var r CloudFileCacheRecord
-	err := d.QueryRow(ctx,
-		`SELECT id, storage_slug, remote_file_id, parent_cid, pick_code, cloud_path, sha1, file_size, is_dir, updated_at
-		 FROM cloud_file_cache WHERE storage_slug = ? AND remote_file_id = ? LIMIT 1`,
+	var storageSlug, remoteFileID, parentCID, pickCode, cloudPath, sha1 sql.NullString
+	var fileSize sql.NullInt64
+	var isDir sql.NullBool
+	var updatedAt sql.NullTime
+	if err := row.Scan(&r.ID, &storageSlug, &remoteFileID, &parentCID, &pickCode, &cloudPath, &sha1, &fileSize, &isDir, &updatedAt); err != nil {
+		return nil, err
+	}
+	r.StorageSlug = storageSlug.String
+	r.RemoteFileID = remoteFileID.String
+	r.ParentCID = parentCID.String
+	r.PickCode = pickCode.String
+	r.CloudPath = cloudPath.String
+	r.SHA1 = sha1.String
+	if fileSize.Valid {
+		r.FileSize = fileSize.Int64
+	}
+	if isDir.Valid {
+		r.IsDir = isDir.Bool
+	}
+	if updatedAt.Valid {
+		r.UpdatedAt = updatedAt.Time
+	}
+	return &r, nil
+}
+
+func (d *DB) GetCloudFileCacheByID(ctx context.Context, storageSlug, remoteFileID string) (*CloudFileCacheRecord, error) {
+	r, err := scanCloudFileCache(d.QueryRow(ctx,
+		`SELECT `+cloudFileCacheCols+` FROM cloud_file_cache WHERE storage_slug = ? AND remote_file_id = ? LIMIT 1`,
 		storageSlug, remoteFileID,
-	).Scan(&r.ID, &r.StorageSlug, &r.RemoteFileID, &r.ParentCID, &r.PickCode, &r.CloudPath, &r.SHA1, &r.FileSize, &r.IsDir, &r.UpdatedAt)
+	))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	return &r, err
+	return r, err
 }
 
 func (d *DB) GetCloudFileCacheByPath(ctx context.Context, storageSlug, cloudPath string) (*CloudFileCacheRecord, error) {
-	var r CloudFileCacheRecord
-	err := d.QueryRow(ctx,
-		`SELECT id, storage_slug, remote_file_id, parent_cid, pick_code, cloud_path, sha1, file_size, is_dir, updated_at
-		 FROM cloud_file_cache WHERE storage_slug = ? AND cloud_path = ? LIMIT 1`,
+	r, err := scanCloudFileCache(d.QueryRow(ctx,
+		`SELECT `+cloudFileCacheCols+` FROM cloud_file_cache WHERE storage_slug = ? AND cloud_path = ? LIMIT 1`,
 		storageSlug, cloudPath,
-	).Scan(&r.ID, &r.StorageSlug, &r.RemoteFileID, &r.ParentCID, &r.PickCode, &r.CloudPath, &r.SHA1, &r.FileSize, &r.IsDir, &r.UpdatedAt)
+	))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	return &r, err
+	return r, err
 }
 
 func (d *DB) ListCloudFileCacheChildren(ctx context.Context, storageSlug, parentCID string) ([]CloudFileCacheRecord, error) {
 	rows, err := d.Query(ctx,
-		`SELECT id, storage_slug, remote_file_id, parent_cid, pick_code, cloud_path, sha1, file_size, is_dir, updated_at
-		 FROM cloud_file_cache WHERE storage_slug = ? AND parent_cid = ? ORDER BY is_dir DESC, cloud_path ASC`,
+		`SELECT `+cloudFileCacheCols+` FROM cloud_file_cache WHERE storage_slug = ? AND parent_cid = ? ORDER BY is_dir DESC, cloud_path ASC`,
 		storageSlug, parentCID,
 	)
 	if err != nil {
@@ -1202,11 +1226,11 @@ func (d *DB) ListCloudFileCacheChildren(ctx context.Context, storageSlug, parent
 	defer rows.Close()
 	out := make([]CloudFileCacheRecord, 0)
 	for rows.Next() {
-		var r CloudFileCacheRecord
-		if err := rows.Scan(&r.ID, &r.StorageSlug, &r.RemoteFileID, &r.ParentCID, &r.PickCode, &r.CloudPath, &r.SHA1, &r.FileSize, &r.IsDir, &r.UpdatedAt); err != nil {
+		r, err := scanCloudFileCache(rows)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, r)
+		out = append(out, *r)
 	}
 	return out, rows.Err()
 }
@@ -1226,21 +1250,50 @@ func (d *DB) UpsertOfflineTaskTrack(ctx context.Context, rec OfflineTaskTrackRec
 	return err
 }
 
-func (d *DB) GetOfflineTaskTrack(ctx context.Context, storageSlug, infoHash string) (*OfflineTaskTrackRecord, error) {
+const offlineTaskTrackCols = `id, storage_slug, info_hash, name, wp_path_id, target_cid, status, percent, transfer_state, retries, last_error, updated_at`
+
+func scanOfflineTaskTrack(row interface{ Scan(...any) error }) (*OfflineTaskTrackRecord, error) {
 	var r OfflineTaskTrackRecord
-	err := d.QueryRow(ctx,
-		`SELECT id, storage_slug, info_hash, name, wp_path_id, target_cid, status, percent, transfer_state, retries, last_error, updated_at
-		 FROM offline_task_track WHERE storage_slug = ? AND info_hash = ? LIMIT 1`,
+	var storageSlug, infoHash, name, wpPathID, targetCID, status, transferState, lastError sql.NullString
+	var percent sql.NullFloat64
+	var retries sql.NullInt64
+	var updatedAt sql.NullTime
+	if err := row.Scan(&r.ID, &storageSlug, &infoHash, &name, &wpPathID, &targetCID, &status, &percent, &transferState, &retries, &lastError, &updatedAt); err != nil {
+		return nil, err
+	}
+	r.StorageSlug = storageSlug.String
+	r.InfoHash = infoHash.String
+	r.Name = name.String
+	r.WPPathID = wpPathID.String
+	r.TargetCID = targetCID.String
+	r.Status = status.String
+	if percent.Valid {
+		r.Percent = percent.Float64
+	}
+	r.TransferState = transferState.String
+	if retries.Valid {
+		r.Retries = int(retries.Int64)
+	}
+	r.LastError = lastError.String
+	if updatedAt.Valid {
+		r.UpdatedAt = updatedAt.Time
+	}
+	return &r, nil
+}
+
+func (d *DB) GetOfflineTaskTrack(ctx context.Context, storageSlug, infoHash string) (*OfflineTaskTrackRecord, error) {
+	r, err := scanOfflineTaskTrack(d.QueryRow(ctx,
+		`SELECT `+offlineTaskTrackCols+` FROM offline_task_track WHERE storage_slug = ? AND info_hash = ? LIMIT 1`,
 		storageSlug, strings.ToLower(infoHash),
-	).Scan(&r.ID, &r.StorageSlug, &r.InfoHash, &r.Name, &r.WPPathID, &r.TargetCID, &r.Status, &r.Percent, &r.TransferState, &r.Retries, &r.LastError, &r.UpdatedAt)
+	))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	return &r, err
+	return r, err
 }
 
 func (d *DB) ListOfflineTaskTracks(ctx context.Context, storageSlug string) ([]OfflineTaskTrackRecord, error) {
-	q := `SELECT id, storage_slug, info_hash, name, wp_path_id, target_cid, status, percent, transfer_state, retries, last_error, updated_at FROM offline_task_track`
+	q := `SELECT ` + offlineTaskTrackCols + ` FROM offline_task_track`
 	args := []any{}
 	if storageSlug != "" {
 		q += ` WHERE storage_slug = ?`
@@ -1254,11 +1307,11 @@ func (d *DB) ListOfflineTaskTracks(ctx context.Context, storageSlug string) ([]O
 	defer rows.Close()
 	out := make([]OfflineTaskTrackRecord, 0)
 	for rows.Next() {
-		var r OfflineTaskTrackRecord
-		if err := rows.Scan(&r.ID, &r.StorageSlug, &r.InfoHash, &r.Name, &r.WPPathID, &r.TargetCID, &r.Status, &r.Percent, &r.TransferState, &r.Retries, &r.LastError, &r.UpdatedAt); err != nil {
+		r, err := scanOfflineTaskTrack(rows)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, r)
+		out = append(out, *r)
 	}
 	return out, rows.Err()
 }
@@ -1290,20 +1343,42 @@ func (d *DB) CreateEmbyDeleteConfirm(ctx context.Context, rec *EmbyDeleteConfirm
 	return rec.ID, nil
 }
 
-func (d *DB) GetEmbyDeleteConfirmByID(ctx context.Context, id int64) (*EmbyDeleteConfirmRecord, error) {
+const embyDeleteConfirmCols = `id, server_name, item_id, item_name, item_path, cloud_path, strm_path, event_raw, status, tg_msg_id, created_at`
+
+func scanEmbyDeleteConfirm(row interface{ Scan(...any) error }) (*EmbyDeleteConfirmRecord, error) {
 	var r EmbyDeleteConfirmRecord
-	err := d.QueryRow(ctx,
-		`SELECT id, server_name, item_id, item_name, item_path, cloud_path, strm_path, event_raw, status, tg_msg_id, created_at
-		 FROM emby_delete_confirm WHERE id = ? LIMIT 1`, id,
-	).Scan(&r.ID, &r.ServerName, &r.ItemID, &r.ItemName, &r.ItemPath, &r.CloudPath, &r.StrmPath, &r.EventRaw, &r.Status, &r.TGMsgID, &r.CreatedAt)
+	var serverName, itemID, itemName, itemPath, cloudPath, strmPath, eventRaw, status, tgMsgID sql.NullString
+	var createdAt sql.NullTime
+	if err := row.Scan(&r.ID, &serverName, &itemID, &itemName, &itemPath, &cloudPath, &strmPath, &eventRaw, &status, &tgMsgID, &createdAt); err != nil {
+		return nil, err
+	}
+	r.ServerName = serverName.String
+	r.ItemID = itemID.String
+	r.ItemName = itemName.String
+	r.ItemPath = itemPath.String
+	r.CloudPath = cloudPath.String
+	r.StrmPath = strmPath.String
+	r.EventRaw = eventRaw.String
+	r.Status = status.String
+	r.TGMsgID = tgMsgID.String
+	if createdAt.Valid {
+		r.CreatedAt = createdAt.Time
+	}
+	return &r, nil
+}
+
+func (d *DB) GetEmbyDeleteConfirmByID(ctx context.Context, id int64) (*EmbyDeleteConfirmRecord, error) {
+	r, err := scanEmbyDeleteConfirm(d.QueryRow(ctx,
+		`SELECT `+embyDeleteConfirmCols+` FROM emby_delete_confirm WHERE id = ? LIMIT 1`, id,
+	))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	return &r, err
+	return r, err
 }
 
 func (d *DB) ListEmbyDeleteConfirms(ctx context.Context, status string) ([]EmbyDeleteConfirmRecord, error) {
-	q := `SELECT id, server_name, item_id, item_name, item_path, cloud_path, strm_path, event_raw, status, tg_msg_id, created_at FROM emby_delete_confirm`
+	q := `SELECT ` + embyDeleteConfirmCols + ` FROM emby_delete_confirm`
 	args := []any{}
 	if status != "" && status != "all" {
 		q += ` WHERE status = ?`
@@ -1317,11 +1392,11 @@ func (d *DB) ListEmbyDeleteConfirms(ctx context.Context, status string) ([]EmbyD
 	defer rows.Close()
 	out := make([]EmbyDeleteConfirmRecord, 0)
 	for rows.Next() {
-		var r EmbyDeleteConfirmRecord
-		if err := rows.Scan(&r.ID, &r.ServerName, &r.ItemID, &r.ItemName, &r.ItemPath, &r.CloudPath, &r.StrmPath, &r.EventRaw, &r.Status, &r.TGMsgID, &r.CreatedAt); err != nil {
+		r, err := scanEmbyDeleteConfirm(rows)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, r)
+		out = append(out, *r)
 	}
 	return out, rows.Err()
 }

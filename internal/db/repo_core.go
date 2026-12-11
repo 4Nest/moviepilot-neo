@@ -584,30 +584,43 @@ func (d *DB) GetMonthlyTransferStats(ctx context.Context) (MonthlyTransferStats,
 	return stats, nil
 }
 
-// CountMediaServerItems 按媒体类型汇总 mediaserveritem 缓存条目数（回退统计）。
+// CountMediaServerItems 按媒体类型汇总 mediaserveritem 去重后的唯一媒体条目数（PG17 + SQLite 双兼容）。
+// 当多台媒体服务器（如 Emby + Plex）同步相同影片时，按规范化类型与唯一媒体标识（优先 tmdbid，其次 title）去重计数，避免翻倍。
 func (d *DB) CountMediaServerItems(ctx context.Context) (movies, tvs int, err error) {
-	rows, err := d.Query(ctx, `SELECT item_type, COUNT(*) FROM mediaserveritem GROUP BY item_type`)
+	rows, err := d.Query(ctx, `
+		SELECT norm_type, COUNT(DISTINCT media_key)
+		FROM (
+			SELECT
+				CASE
+					WHEN LOWER(TRIM(COALESCE(item_type, ''))) IN ('电影', 'movie', 'films', 'film') THEN 'movie'
+					WHEN LOWER(TRIM(COALESCE(item_type, ''))) IN ('电视剧', 'tv', 'series', 'show', 'anime', '动漫') THEN 'tv'
+					ELSE ''
+				END AS norm_type,
+				CASE
+					WHEN COALESCE(CAST(tmdbid AS INTEGER), 0) > 0 THEN 'tmdb:' || CAST(CAST(tmdbid AS INTEGER) AS TEXT)
+					WHEN TRIM(COALESCE(title, '')) <> '' THEN 'title:' || LOWER(TRIM(title))
+					ELSE 'row:' || CAST(id AS TEXT)
+				END AS media_key
+			FROM mediaserveritem
+		) sub
+		WHERE norm_type <> ''
+		GROUP BY norm_type
+	`)
 	if err != nil {
 		return 0, 0, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var itemType sql.NullString
+		var normType string
 		var cnt int
-		if err := rows.Scan(&itemType, &cnt); err != nil {
+		if err := rows.Scan(&normType, &cnt); err != nil {
 			return 0, 0, err
 		}
-		switch domain.NormalizeMediaType(itemType.String) {
-		case domain.MediaTypeMovie:
+		switch normType {
+		case "movie":
 			movies += cnt
-		case domain.MediaTypeTV:
+		case "tv":
 			tvs += cnt
-		default:
-			if strings.EqualFold(itemType.String, "movie") {
-				movies += cnt
-			} else if strings.EqualFold(itemType.String, "series") || strings.EqualFold(itemType.String, "tv") {
-				tvs += cnt
-			}
 		}
 	}
 	return movies, tvs, rows.Err()

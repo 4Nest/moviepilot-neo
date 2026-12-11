@@ -513,6 +513,88 @@ func TestDownloaderDispatcherPreFetchTorrentAndHistoryPersistence(t *testing.T) 
 	}
 }
 
+func TestDownloaderDispatcherRespectsDefaultAndBTDefaultRouting(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "dl_routing.db")
+	database, err := db.Open(ctx, db.Config{Type: "sqlite", SQLitePath: dbPath})
+	if err != nil {
+		t.Fatalf("打开测试 DB 失败: %v", err)
+	}
+	defer database.Close()
+
+	// 写入 1 个私有 PT 站（观众）和 1 个公开 BT 站（蜜柑）
+	_, err = database.Exec(ctx, `
+		INSERT INTO site (id, name, domain, url, public, is_active, downloader)
+		VALUES (3, '观众', 'audiences.me', 'https://audiences.me', 0, 1, ''),
+		       (9, '蜜柑', 'mikanani.me', 'https://mikanani.me', 1, 1, '')`)
+	if err != nil {
+		t.Fatalf("写入测试站点失败: %v", err)
+	}
+
+	mgr := downloader.NewMultiManager(nil)
+	btDrv := &captureDownloaderDriver{name: "BT"}
+	mainDrv := &captureDownloaderDriver{name: "Main"}
+	// 故意先注册字母序排前的 BT (default=false, bt_default=true)，再注册 Main (default=true)
+	mgr.RegisterDriver(downloader.InstanceConfig{
+		Name:       "BT",
+		Type:       downloader.TypeQBittorrent,
+		Default:    false,
+		BTDefault:  true,
+		BTSavePath: "/media/Raw/AnimeBT",
+		Enabled:    true,
+	}, btDrv)
+	mgr.RegisterDriver(downloader.InstanceConfig{
+		Name:    "Main",
+		Type:    downloader.TypeQBittorrent,
+		Default: true,
+		Enabled: true,
+	}, mainDrv)
+
+	adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database)
+	sub := &SubscribeRecord{
+		ID:       528,
+		Name:     "灵境行者",
+		Year:     "2026",
+		Type:     domain.MediaTypeTV,
+		TMDBID:   280001,
+		Season:   1,
+		Username: "admin",
+	}
+
+	// 1. 私有 PT 站《观众》未指定下载器 -> 必须投递到 default=true 的 Main（绝不误投到字母序首个 BT）
+	h1, err := adapter.DispatchDownload(ctx, sub, domain.TorrentInfo{
+		SiteID:     3,
+		SiteName:   "观众",
+		SiteDomain: "audiences.me",
+		Title:      "LingJing.S01E01.2160p",
+		Enclosure:  "magnet:?xt=urn:btih:1111111111111111111111111111111111111111",
+	}, "default")
+	if err != nil || h1 == "" {
+		t.Fatalf("PT 订阅投递失败: hash=%q err=%v", h1, err)
+	}
+	if len(mainDrv.opts) != 1 || len(btDrv.opts) != 0 {
+		t.Fatalf("私有 PT 站必须投递到 Main，实际 Main=%d BT=%d", len(mainDrv.opts), len(btDrv.opts))
+	}
+	if mainDrv.opts[0].SavePath != "" {
+		t.Fatalf("私有 PT 站不应套用 BT 保存路径，实际=%q", mainDrv.opts[0].SavePath)
+	}
+
+	// 2. 公开 BT 站《蜜柑》未指定下载器 -> 必须投递到 bt_default=true 的 BT 且自动使用 bt_save_path
+	h2, err := adapter.DispatchDownload(ctx, sub, domain.TorrentInfo{
+		SiteID:     9,
+		SiteName:   "蜜柑",
+		SiteDomain: "mikanani.me",
+		Title:      "[ANi] Demo - 01 [1080P]",
+		Enclosure:  "magnet:?xt=urn:btih:2222222222222222222222222222222222222222",
+	}, "default")
+	if err != nil || h2 == "" {
+		t.Fatalf("公开 BT 订阅投递失败: hash=%q err=%v", h2, err)
+	}
+	if len(btDrv.opts) != 1 || btDrv.opts[0].SavePath != "/media/Raw/AnimeBT" {
+		t.Fatalf("公开 BT 站必须投递到 BT 且保存路径为 /media/Raw/AnimeBT，实际=%+v", btDrv.opts)
+	}
+}
+
 func TestSubscribeSearchEnrichesEnglishTitleFromMediaChain(t *testing.T) {
 	ctx := context.Background()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

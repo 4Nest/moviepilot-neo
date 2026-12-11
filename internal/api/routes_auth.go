@@ -79,10 +79,9 @@ func (s *Server) handleLoginAccessToken(w http.ResponseWriter, r *http.Request) 
 	level := s.deps.Auth.CurrentAuthLevel(ctx)
 
 	showWizard := false
-	if s.deps.DB != nil && s.deps.Config != nil {
-		wizardDone, found, _ := s.deps.DB.GetConfig(ctx, "SetupWizardState")
-		advMode := s.deps.Config.GetBool(ctx, "ADVANCED_MODE", false)
-		showWizard = (!found || wizardDone == nil || wizardDone == false) && !advMode
+	if s.deps.DB != nil || s.deps.Config != nil {
+		completed, _ := s.isSetupWizardCompleted(ctx)
+		showWizard = !completed
 	}
 
 	pwdVer := auth.ComputePasswordFingerprint(s.deps.Config.Bootstrap.SecretKey, user.HashedPassword)

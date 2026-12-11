@@ -490,6 +490,33 @@ func (r *DBSubscribeRepository) RecordDownloadFailure(ctx context.Context, rec D
 	})
 }
 
+func parseDownloadFailureTime(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+	} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	// 兼容存量 Python 写入的无时区本地时间格式（如 "2026-12-05 19:12:29" / "2026-12-05T19:12:29"）
+	for _, layout := range []string{
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04:05",
+	} {
+		if t, err := time.ParseInLocation(layout, s, time.Local); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
 func (r *DBSubscribeRepository) IsDownloadBlacklisted(ctx context.Context, fingerprint string, now time.Time) (bool, error) {
 	fp := strings.ToLower(strings.TrimSpace(fingerprint))
 	if fp == "" {
@@ -506,11 +533,11 @@ func (r *DBSubscribeRepository) IsDownloadBlacklisted(ctx context.Context, finge
 	if !nextRetry.Valid || strings.TrimSpace(nextRetry.String) == "" {
 		return false, nil
 	}
-	until, perr := time.Parse(time.RFC3339, strings.TrimSpace(nextRetry.String))
-	if perr != nil {
+	until, ok := parseDownloadFailureTime(nextRetry.String)
+	if !ok {
 		return false, nil
 	}
-	return now.UTC().Before(until), nil
+	return now.UTC().Before(until.UTC()), nil
 }
 
 // HasDownloadOrTransferHashForOtherTMDB 检查指定 info_hash 是否已被另一个不同 TMDBID 的作品下载或入库占用，避免跨代翻拍冲突。

@@ -199,7 +199,7 @@ func TestScripterXOneClickSetupAndSyncDeleteAutoModes(t *testing.T) {
 	// 2a. 先发一条 item_isvirtual=True 的虚拟条目删除事件 -> 必须忽略，文件不动
 	escRel := strings.ReplaceAll(rel, " ", "%20")
 	virtReq := httptest.NewRequest(http.MethodGet,
-		"/api/v1/webhook?source=Emby-Test&Event=media_del&mp_sync_del=1&item_type=Movie&item_name=Fast%20&%20Furious&item_path=/media/strm/"+escRel+"&item_isvirtual=True",
+		"/api/v1/webhook?token=wiring_test_global_token_0001&source=Emby-Test&Event=media_del&mp_sync_del=1&item_type=Movie&item_name=Fast%20&%20Furious&item_path=/media/strm/"+escRel+"&item_isvirtual=True",
 		nil,
 	)
 	virtRec := httptest.NewRecorder()
@@ -213,7 +213,7 @@ func TestScripterXOneClickSetupAndSyncDeleteAutoModes(t *testing.T) {
 
 	// 2b. 再发真实删片回调（含裸 '&' 与 '+' 且 item_isvirtual=False） -> auto_strm 自动删 .strm、保 .ass、写 executed 审计记录
 	realReq := httptest.NewRequest(http.MethodGet,
-		"/api/v1/webhook?source=Emby-Test&Event=media_del&mp_sync_del=1&item_type=Movie&item_name=Fast%20&%20Furious%20HDR10+&item_path=/media/strm/"+escRel+"&item_isvirtual=False&year=2024",
+		"/api/v1/webhook?token=wiring_test_global_token_0001&source=Emby-Test&Event=media_del&mp_sync_del=1&item_type=Movie&item_name=Fast%20&%20Furious%20HDR10+&item_path=/media/strm/"+escRel+"&item_isvirtual=False&year=2024",
 		nil,
 	)
 	realRec := httptest.NewRecorder()

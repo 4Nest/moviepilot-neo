@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"io"
 	"math"
@@ -87,6 +88,21 @@ func (s *Server) registerCloudWarpNotifyRoutes() {
 	s.mux.HandleFunc("GET /api/v1/webhook/{$}", s.handleWebhook)
 	s.mux.HandleFunc("POST /api/v1/webhook/{$}", s.handleWebhook)
 	s.mux.HandleFunc("POST /api/v1/webhook/telegram", s.handleTelegramWebhook)
+
+	// 接线图片代理 / 外链校验私网白名单（兼容 systemconfig 与 app.env 中的 IMAGE_PROXY_ALLOWED_PRIVATE_RANGES）
+	if s.deps.Config != nil {
+		notify.SetAllowedPrivateRangesResolver(func(ctx context.Context) []string {
+			if val, ok := s.deps.Config.GetRuntimeEnv(ctx, "IMAGE_PROXY_ALLOWED_PRIVATE_RANGES"); ok && val != nil {
+				return notify.ExtractAllowedPrivateRangeTokens(val)
+			}
+			if s.deps.Config.Bootstrap != nil {
+				if raw := strings.TrimSpace(s.deps.Config.Bootstrap.RawLegacyEnv["IMAGE_PROXY_ALLOWED_PRIVATE_RANGES"]); raw != "" {
+					return notify.ExtractAllowedPrivateRangeTokens(raw)
+				}
+			}
+			return nil
+		})
+	}
 }
 
 // ==================== /api/v1/cloud/* ====================
@@ -1077,11 +1093,65 @@ func (s *Server) handlePreviewNotificationTemplate(w http.ResponseWriter, r *htt
 
 // ==================== /api/v1/webhook (Emby 删片确认 + TG Webhook) ====================
 
+func extractWebhookTokens(r *http.Request) []string {
+	var out []string
+	for _, raw := range []string{
+		r.URL.Query().Get("token"),
+		r.URL.Query().Get("apikey"),
+		r.Header.Get("X-API-Key"),
+		extractBearerToken(r),
+	} {
+		if tok := strings.TrimSpace(raw); tok != "" {
+			out = append(out, tok)
+		}
+	}
+	return out
+}
+
+func (s *Server) configuredAPIToken(ctx context.Context) string {
+	if s.deps.Config != nil && s.deps.Config.Bootstrap != nil {
+		if tok := strings.TrimSpace(s.deps.Config.Bootstrap.APIToken); tok != "" {
+			return tok
+		}
+	}
+	if s.deps.DB != nil {
+		if raw, ok, err := s.deps.DB.GetConfig(ctx, config.EnvConfigKeyPrefix+"API_TOKEN"); err == nil && ok {
+			if tok, ok2 := raw.(string); ok2 && strings.TrimSpace(tok) != "" {
+				return strings.TrimSpace(tok)
+			}
+		}
+	}
+	return ""
+}
+
+func (s *Server) verifyWebhookAPIToken(ctx context.Context, tok string) bool {
+	trimmed := strings.TrimSpace(tok)
+	if trimmed == "" || strings.HasPrefix(trimmed, "mpm_") {
+		return false
+	}
+	if s.deps.Auth != nil {
+		return s.deps.Auth.VerifyAPIToken(trimmed)
+	}
+	expected := s.configuredAPIToken(ctx)
+	if expected == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(trimmed), []byte(expected)) == 1
+}
+
 func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	// 校验可选 Webhook Token（若配置了 API_TOKEN 且请求带了 token 查询参数）
-	if tok := strings.TrimSpace(r.URL.Query().Get("token")); tok != "" && !s.deps.Auth.VerifyAPIToken(tok) {
-		writeDetailError(w, http.StatusUnauthorized, "Webhook token 校验不通过")
+	tokens := extractWebhookTokens(r)
+	hasAPIToken := s.configuredAPIToken(ctx) != "" || (s.deps.Config == nil && s.deps.Auth != nil)
+	if len(tokens) > 0 {
+		for _, tok := range tokens {
+			if !s.verifyWebhookAPIToken(ctx, tok) {
+				writeDetailError(w, http.StatusUnauthorized, "Webhook token 校验不通过")
+				return
+			}
+		}
+	} else if hasAPIToken {
+		writeDetailError(w, http.StatusUnauthorized, "Webhook 缺少有效鉴权 token")
 		return
 	}
 	ev, err := mediaserver.ParseHTTPWebhook(r)
@@ -1100,7 +1170,32 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTelegramWebhook(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	tgCli := s.telegramClient()
+	secretHeader := r.Header.Get("X-Telegram-Bot-Api-Secret-Token")
+	if tgCli != nil && tgCli.HasWebhookSecret() {
+		if !tgCli.VerifyWebhookSecret(secretHeader) {
+			writeDetailError(w, http.StatusUnauthorized, "Telegram Webhook Secret 校验不通过")
+			return
+		}
+	} else {
+		if s.configuredAPIToken(ctx) == "" && !(s.deps.Config == nil && s.deps.Auth != nil) {
+			writeDetailError(w, http.StatusUnauthorized, "Telegram Webhook 未配置鉴权密钥")
+			return
+		}
+		tokens := extractWebhookTokens(r)
+		if len(tokens) == 0 {
+			writeDetailError(w, http.StatusUnauthorized, "Telegram Webhook 缺少有效鉴权 token")
+			return
+		}
+		for _, tok := range tokens {
+			if !s.verifyWebhookAPIToken(ctx, tok) {
+				writeDetailError(w, http.StatusUnauthorized, "Telegram Webhook token 校验不通过")
+				return
+			}
+		}
+	}
+
 	if tgCli == nil || s.deps.TelegramHandler == nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: true})
 		return
@@ -1110,8 +1205,7 @@ func (s *Server) handleTelegramWebhook(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, "读取 Telegram Webhook 请求体失败")
 		return
 	}
-	secretHeader := r.Header.Get("X-Telegram-Bot-Api-Secret-Token")
-	if err := tgCli.HandleWebhookUpdate(r.Context(), body, secretHeader, *s.deps.TelegramHandler); err != nil {
+	if err := tgCli.HandleVerifiedWebhookUpdate(ctx, body, *s.deps.TelegramHandler); err != nil {
 		writeDetailError(w, http.StatusBadRequest, err.Error())
 		return
 	}

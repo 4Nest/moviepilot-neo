@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -16,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,12 +46,48 @@ const (
 	DiagRequirementNotMet  AuthDiagCode = "requirement_not_met"
 )
 
+// FlexStringMap 兼容存量 PG17/Python 写入的数值型、布尔型与字符串参数（反序列化自动转为 string 并忽略 null）。
+type FlexStringMap map[string]string
+
+// UnmarshalJSON 将 JSON 对象中的 string、number（保留整数/原始字面量避免科学计数法）、bool 转为 string，忽略 null。
+func (m *FlexStringMap) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*m = nil
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var raw map[string]any
+	if err := dec.Decode(&raw); err != nil {
+		return err
+	}
+	out := make(FlexStringMap, len(raw))
+	for k, v := range raw {
+		if v == nil {
+			continue
+		}
+		switch tv := v.(type) {
+		case string:
+			out[k] = tv
+		case json.Number:
+			out[k] = tv.String()
+		case bool:
+			out[k] = strconv.FormatBool(tv)
+		default:
+			return fmt.Errorf("认证参数 %q 不支持非标量类型 %T", k, v)
+		}
+	}
+	*m = out
+	return nil
+}
+
 // UserSiteAuthParams 兼容存量 GET/POST /api/v1/site/auth 及 SystemConfigKey.UserSiteAuthParams。
 type UserSiteAuthParams struct {
-	Site         string            `json:"site"`
-	Params       map[string]string `json:"params"`
-	BackupSite   string            `json:"backup_site,omitempty"`
-	BackupParams map[string]string `json:"backup_params,omitempty"`
+	Site         string        `json:"site"`
+	Params       FlexStringMap `json:"params"`
+	BackupSite   string        `json:"backup_site,omitempty"`
+	BackupParams FlexStringMap `json:"backup_params,omitempty"`
 }
 
 // SiteAuthReceipt 记录由本机 SECRET_KEY 签名的离线宽限凭证，防止站点临时 5xx/维护导致伪掉认证。

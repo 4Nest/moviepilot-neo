@@ -1,6 +1,7 @@
-import React, { Suspense, lazy } from 'react'
+import React, { Suspense, lazy, useEffect, useState } from 'react'
 import { Navigate, createBrowserRouter } from 'react-router-dom'
 import { Skeleton } from '@/design-system'
+import LoginPage from '@/features/auth/LoginPage'
 import { AppShell } from './AppShell'
 import { RouteErrorElement } from './RouteErrorBoundary'
 
@@ -22,13 +23,21 @@ const SettingsPage = lazy(() => import('@/features/settings/SettingsPage'))
 const PluginsPage = lazy(() => import('@/features/plugins/PluginsPage'))
 const PluginDetailPage = lazy(() => import('@/features/plugins/PluginDetailPage'))
 const LogsPage = lazy(() => import('@/features/logs/LogsPage'))
-const LoginPage = lazy(() => import('@/features/auth/LoginPage'))
 const ProfilePage = lazy(() => import('@/features/profile/ProfilePage'))
 const SetupWizardPage = lazy(() => import('@/features/setup/SetupWizardPage'))
 
-function PageFallback() {
+/**
+ * 路由分包加载兜底：延迟 180ms 再淡入骨架屏，避免局域网快速刷新/切页时闪现空白灰块。
+ */
+function PageFallback({ fullScreen = false }: { fullScreen?: boolean }) {
+  const [visible, setVisible] = useState(false)
+  useEffect(() => {
+    const timer = window.setTimeout(() => setVisible(true), 180)
+    return () => window.clearTimeout(timer)
+  }, [])
+  if (!visible) return null
   return (
-    <div className="space-y-4">
+    <div className={fullScreen ? 'min-h-screen bg-[var(--bg-canvas)] p-6 space-y-4 animate-in fade-in duration-150' : 'space-y-4 animate-in fade-in duration-150'}>
       <Skeleton className="h-9 w-56" />
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <Skeleton className="h-36 w-full" />
@@ -39,8 +48,8 @@ function PageFallback() {
   )
 }
 
-function withSuspense(node: React.ReactNode) {
-  return <Suspense fallback={<PageFallback />}>{node}</Suspense>
+function withSuspense(node: React.ReactNode, fullScreen = false) {
+  return <Suspense fallback={<PageFallback fullScreen={fullScreen} />}>{node}</Suspense>
 }
 
 // 存量旧路由与别名兼容重定向，防止 TG 卡片与旧书签 404
@@ -59,12 +68,12 @@ export const LEGACY_REDIRECTS: Array<{ from: string; to: string }> = [
 export const routes = [
   {
     path: '/login',
-    element: withSuspense(<LoginPage />),
+    element: <LoginPage />,
     errorElement: <RouteErrorElement fullScreen />,
   },
   {
     path: '/setup',
-    element: withSuspense(<SetupWizardPage />),
+    element: withSuspense(<SetupWizardPage />, true),
     errorElement: <RouteErrorElement fullScreen />,
   },
   {

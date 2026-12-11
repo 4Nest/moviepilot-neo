@@ -301,24 +301,43 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 	if d.mgr == nil {
 		return "", fmt.Errorf("MultiManager 未初始化")
 	}
-	dlName := ""
+	// 先从数据库回补站点 Cookie/UA、站点专属下载器及公开 BT 属性（支持 ForceApproveCandidate 等脱敏决策卡场景）
+	if d.db != nil && (tor.SiteID > 0 || strings.TrimSpace(tor.SiteDomain) != "" || strings.TrimSpace(tor.SiteName) != "") {
+		if sites, serr := d.db.ListSites(ctx); serr == nil {
+			for _, st := range sites {
+				if (tor.SiteID > 0 && st.ID == tor.SiteID) ||
+					(tor.SiteDomain != "" && strings.EqualFold(strings.TrimSpace(st.Domain), strings.TrimSpace(tor.SiteDomain))) ||
+					(tor.SiteName != "" && strings.EqualFold(strings.TrimSpace(st.Name), strings.TrimSpace(tor.SiteName))) {
+					if strings.TrimSpace(tor.SiteCookie) == "" && strings.TrimSpace(st.Cookie) != "" {
+						tor.SiteCookie = st.Cookie
+					}
+					if strings.TrimSpace(tor.SiteUA) == "" && strings.TrimSpace(st.UA) != "" {
+						tor.SiteUA = st.UA
+					}
+					if strings.TrimSpace(tor.SiteDownloader) == "" && strings.TrimSpace(st.Downloader) != "" {
+						tor.SiteDownloader = strings.TrimSpace(st.Downloader)
+					}
+					if st.Public != 0 {
+						tor.SitePublic = true
+					}
+					break
+				}
+			}
+		}
+	}
+
+	explicitDL := ""
 	savePath := ""
 	if sub != nil {
-		dlName = strings.TrimSpace(sub.Downloader)
+		explicitDL = strings.TrimSpace(sub.Downloader)
 		savePath = strings.TrimSpace(sub.SavePath)
 	}
-	if dlName == "" {
-		if names := d.mgr.ListNames(); len(names) > 0 {
-			dlName = names[0]
-		}
+	// 严格按优先级路由：显式指定 > 站点绑定下载器 > 公开 BT 站 bt_default (+bt_save_path) > 系统 default=true 默认下载器
+	dlName, btSavePath := d.mgr.ResolveTarget(explicitDL, tor.SiteDownloader, tor.SitePublic)
+	if savePath == "" && btSavePath != "" {
+		savePath = btSavePath
 	}
 	drv, err := d.mgr.Get(dlName)
-	if err != nil {
-		if names := d.mgr.ListNames(); len(names) > 0 {
-			dlName = names[0]
-			drv, err = d.mgr.Get(dlName)
-		}
-	}
 	if err != nil {
 		return "", err
 	}
@@ -337,24 +356,6 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 		Tags:     mergedTags,
 	}
 	enc := strings.TrimSpace(tor.Enclosure)
-	// 从数据库回补站点 Cookie/UA（支持 ForceApproveCandidate 等脱敏决策卡场景）
-	if strings.TrimSpace(tor.SiteCookie) == "" && d.db != nil && (strings.TrimSpace(tor.SiteDomain) != "" || strings.TrimSpace(tor.SiteName) != "") {
-		if sites, serr := d.db.ListSites(ctx); serr == nil {
-			for _, st := range sites {
-				if (tor.SiteDomain != "" && strings.EqualFold(strings.TrimSpace(st.Domain), strings.TrimSpace(tor.SiteDomain))) ||
-					(tor.SiteName != "" && strings.EqualFold(strings.TrimSpace(st.Name), strings.TrimSpace(tor.SiteName))) {
-					if strings.TrimSpace(st.Cookie) != "" {
-						tor.SiteCookie = st.Cookie
-						opts.Cookie = st.Cookie
-					}
-					if strings.TrimSpace(tor.SiteUA) == "" && strings.TrimSpace(st.UA) != "" {
-						tor.SiteUA = st.UA
-					}
-					break
-				}
-			}
-		}
-	}
 	var prefetchErr error
 	if strings.HasPrefix(strings.ToLower(enc), "magnet:") {
 		opts.Magnet = enc

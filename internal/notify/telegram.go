@@ -987,19 +987,31 @@ func (t *TelegramClient) AnswerCallbackQuery(ctx context.Context, callbackQueryI
 	return err
 }
 
+// HasWebhookSecret 返回当前 Telegram 客户端是否已配置非空 Webhook Secret。
+func (t *TelegramClient) HasWebhookSecret() bool {
+	return t != nil && t.webhookSecret != ""
+}
+
 // VerifyWebhookSecret 使用常时间比较校验 Webhook 请求头 X-Telegram-Bot-Api-Secret-Token。
+// 安全铁律：当 webhookSecret 未配置（为空）时一律返回 false，禁止无条件放行。
 func (t *TelegramClient) VerifyWebhookSecret(gotSecret string) bool {
-	if t.webhookSecret == "" {
-		return true
+	if t == nil || t.webhookSecret == "" {
+		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(t.webhookSecret), []byte(strings.TrimSpace(gotSecret))) == 1
 }
 
-// HandleWebhookUpdate 解析并分发单条 Telegram Webhook Update JSON 载荷。
+// HandleWebhookUpdate 校验 Secret 后解析并分发单条 Telegram Webhook Update JSON 载荷。
 func (t *TelegramClient) HandleWebhookUpdate(ctx context.Context, rawBody []byte, secretHeader string, handler TelegramInteractionHandler) error {
 	if !t.VerifyWebhookSecret(secretHeader) {
 		return errors.New("Telegram Webhook Secret 校验失败")
 	}
+	return t.HandleVerifiedWebhookUpdate(ctx, rawBody, handler)
+}
+
+// HandleVerifiedWebhookUpdate 在调用方已完成外部鉴权（Webhook Secret 或 API_TOKEN）后，
+// 解析并分发单条 Telegram Webhook Update JSON 载荷。
+func (t *TelegramClient) HandleVerifiedWebhookUpdate(ctx context.Context, rawBody []byte, handler TelegramInteractionHandler) error {
 	var upd TelegramUpdate
 	if err := json.Unmarshal(rawBody, &upd); err != nil {
 		return fmt.Errorf("解析 Telegram Update 失败: %w", err)

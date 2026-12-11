@@ -4636,6 +4636,119 @@ func normalizeRSSMatchText(s string) string {
 	return b.String()
 }
 
+var (
+	reMovieRejectSeriesTitle = regexp.MustCompile(`(?i)(?:\bS\d{1,2}E\d{1,4}\b|\bS\d{1,2}\b|\bSeason[\s._-]*\d{1,2}\b|\bEP\d{1,4}\b|全\s*\d+\s*[集话期]|第\s*(?:\d+|[一二三四五六七八九十百]+)\s*[季集话期]|更新至\s*(?:第\s*)?\d+\s*[集话期])`)
+	reRSSShortCJKRightSuffix = regexp.MustCompile(`(?i)^(?:s\d{1,2}\b|e\d{1,4}\b|ep\d{1,4}\b|(?:19|20)\d{2}\b|第\s*\d)`)
+)
+
+func isRSSWordRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+		(r >= 0x4E00 && r <= 0x9FFF) ||
+		(r >= 0x3040 && r <= 0x30FF) ||
+		(r >= 0xAC00 && r <= 0xD7AF)
+}
+
+func isRSSASCIIOnly(s string) bool {
+	for _, r := range s {
+		if r > 0x7F {
+			return false
+		}
+	}
+	return true
+}
+
+func isShortRSSKeyword(normKW string) bool {
+	if isRSSASCIIOnly(normKW) {
+		return len(normKW) <= 4
+	}
+	return len([]rune(normKW)) <= 3
+}
+
+func matchRSSTitleWithBoundary(title, kw string) bool {
+	lowTitle := strings.ToLower(strings.TrimSpace(title))
+	lowKW := strings.ToLower(strings.TrimSpace(kw))
+	if lowTitle == "" || lowKW == "" {
+		return false
+	}
+	// 纯 ASCII 短片名（如 Her / Up / Dune）：按词边界严格匹配，支持空格/点/横线等常见分隔符
+	if isRSSASCIIOnly(lowKW) {
+		parts := strings.FieldsFunc(lowKW, func(r rune) bool {
+			return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+		})
+		if len(parts) == 0 {
+			return false
+		}
+		quoted := make([]string, len(parts))
+		for i, p := range parts {
+			quoted[i] = regexp.QuoteMeta(p)
+		}
+		pat := `(?i)(?:^|[^a-z0-9])` + strings.Join(quoted, `[\s._-]+`) + `(?:$|[^a-z0-9])`
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			return false
+		}
+		return re.MatchString(lowTitle)
+	}
+	// 含 CJK 字符的短片名（如 试探 / 信号 / 庆余年）：要求命中处左右均为分隔符（右侧放行紧邻季集或 4 位年份，如 信号S02E01 / 试探2025）
+	offset := 0
+	for offset <= len(lowTitle)-len(lowKW) {
+		idx := strings.Index(lowTitle[offset:], lowKW)
+		if idx < 0 {
+			break
+		}
+		start := offset + idx
+		end := start + len(lowKW)
+
+		leftOK := start == 0
+		if !leftOK {
+			before := lowTitle[:start]
+			var prevRune rune
+			for _, r := range before {
+				prevRune = r
+			}
+			leftOK = !isRSSWordRune(prevRune)
+		}
+		rightOK := end == len(lowTitle)
+		if !rightOK {
+			after := lowTitle[end:]
+			var nextRune rune
+			for _, r := range after {
+				nextRune = r
+				break
+			}
+			if !isRSSWordRune(nextRune) || reRSSShortCJKRightSuffix.MatchString(after) {
+				rightOK = true
+			}
+		}
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
+	return false
+}
+
+func rssItemIsSeriesForMovie(item indexer.SearchResultItem) bool {
+	if item.Parsed != nil {
+		if item.Parsed.Type == domain.MediaTypeTV {
+			return true
+		}
+		if (item.Parsed.BeginSeason != nil && *item.Parsed.BeginSeason > 0) ||
+			(item.Parsed.EndSeason != nil && *item.Parsed.EndSeason > 0) ||
+			item.Parsed.TotalSeason > 0 {
+			return true
+		}
+		if len(item.Parsed.EpisodeList) > 0 ||
+			item.Parsed.BeginEpisode != nil ||
+			item.Parsed.EndEpisode != nil ||
+			item.Parsed.TotalEpisode > 0 ||
+			strings.TrimSpace(item.Parsed.SeasonEpisode) != "" {
+			return true
+		}
+	}
+	return reMovieRejectSeriesTitle.MatchString(item.Torrent.Title)
+}
+
 func rssItemMatchesSubscribe(sub *SubscribeRecord, item indexer.SearchResultItem) bool {
 	if sub == nil {
 		return false
@@ -4661,7 +4774,12 @@ func rssItemMatchesSubscribe(sub *SubscribeRecord, item indexer.SearchResultItem
 			return false
 		}
 	}
-	// 2. 剧集季号优先校验（含 S00 特别篇双向隔离：即使 IMDb/TMDB 相同，也不能串季）
+	// 2. 电影订阅强拦截明确属于剧集/短剧的种子；剧集订阅强拦截跨季/S00 串季
+	if sub.Type == domain.MediaTypeMovie {
+		if rssItemIsSeriesForMovie(item) {
+			return false
+		}
+	}
 	if item.Parsed != nil && sub.Type == domain.MediaTypeTV {
 		if okSeason, _ := checkSeasonOnly(sub, item.Torrent, item.Parsed); !okSeason {
 			return false
@@ -4674,12 +4792,12 @@ func rssItemMatchesSubscribe(sub *SubscribeRecord, item indexer.SearchResultItem
 	if item.Parsed != nil && sub.TMDBID > 0 && item.Parsed.ExplicitTMDBID != nil && *item.Parsed.ExplicitTMDBID > 0 {
 		return *item.Parsed.ExplicitTMDBID == sub.TMDBID
 	}
-	// 4. 归一化标题 / 副标题 / 解析片名匹配
-	rawHay := strings.ToLower(item.Torrent.Title + " " + item.Torrent.Description)
-	normHay := normalizeRSSMatchText(rawHay)
+	// 4. 仅基于种子标题与解析片名匹配（严禁把 Description 剧情简介拼入做裸子串匹配，防止短片名在简介中撞词误下单）
+	rawTitle := strings.ToLower(item.Torrent.Title)
+	normTitle := normalizeRSSMatchText(rawTitle)
 	var parsedNames []string
 	if item.Parsed != nil {
-		for _, cand := range []string{item.Parsed.Title, item.Parsed.CNName, item.Parsed.ENName, item.Parsed.SubtitleCNName} {
+		for _, cand := range []string{item.Parsed.Title, item.Parsed.CNName, item.Parsed.ENName, item.Parsed.JPName, item.Parsed.SubtitleCNName} {
 			if n := normalizeRSSMatchText(cand); len([]rune(n)) >= 2 {
 				parsedNames = append(parsedNames, n)
 			}
@@ -4690,14 +4808,22 @@ func rssItemMatchesSubscribe(sub *SubscribeRecord, item indexer.SearchResultItem
 		if kw == "" {
 			return false
 		}
-		if strings.Contains(rawHay, strings.ToLower(kw)) {
-			return true
-		}
 		nk := normalizeRSSMatchText(kw)
 		if len([]rune(nk)) < 2 {
 			return false
 		}
-		if strings.Contains(normHay, nk) {
+		if isShortRSSKeyword(nk) {
+			for _, pn := range parsedNames {
+				if pn == nk {
+					return true
+				}
+			}
+			return matchRSSTitleWithBoundary(item.Torrent.Title, kw)
+		}
+		if strings.Contains(rawTitle, strings.ToLower(kw)) {
+			return true
+		}
+		if strings.Contains(normTitle, nk) {
 			return true
 		}
 		for _, pn := range parsedNames {

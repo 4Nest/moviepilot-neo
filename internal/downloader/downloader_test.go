@@ -553,3 +553,141 @@ func TestRTorrentXMLRPCEncodeDecodeAndDriver(t *testing.T) {
 		t.Fatalf("期望 rTorrent d.erase 收到大写 Hash，实际=%s", lastEraseHash)
 	}
 }
+
+func TestQBittorrentClientAPIKeyAuth(t *testing.T) {
+	ctx := context.Background()
+	var loginCalls int
+	var gotAuthHeaders []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/auth/login":
+			loginCalls++
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("Fails."))
+		case "/api/v2/app/version":
+			auth := r.Header.Get("Authorization")
+			gotAuthHeaders = append(gotAuthHeaders, auth)
+			if auth != "Bearer test-qb5-apikey-32chars" {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte("Forbidden"))
+				return
+			}
+			_, _ = w.Write([]byte("v5.2.0"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. 正确 API Key：通过 Authorization: Bearer 认证且绝不调用 /api/v2/auth/login
+	okClient, err := NewQBittorrentClient(InstanceConfig{
+		Name:   "BT",
+		Type:   TypeQBittorrent,
+		Host:   srv.URL,
+		APIKey: "test-qb5-apikey-32chars",
+	}, srv.Client())
+	if err != nil {
+		t.Fatalf("创建 qB APIKey 客户端失败: %v", err)
+	}
+	ver, err := okClient.Ping(ctx)
+	if err != nil || ver != "v5.2.0" {
+		t.Fatalf("qB APIKey Ping 失败: ver=%q err=%v", ver, err)
+	}
+	if loginCalls != 0 {
+		t.Fatalf("API Key 模式不应调用 /api/v2/auth/login，实际=%d", loginCalls)
+	}
+
+	// 2. 错误 API Key：直接返回 403 且绝不回退调 /api/v2/auth/login（防止触发 IP 封禁）
+	badClient, err := NewQBittorrentClient(InstanceConfig{
+		Name:   "BT-Bad",
+		Type:   TypeQBittorrent,
+		Host:   srv.URL,
+		APIKey: "wrong-key",
+	}, srv.Client())
+	if err != nil {
+		t.Fatalf("创建 qB Bad APIKey 客户端失败: %v", err)
+	}
+	_, err = badClient.Ping(ctx)
+	if err == nil {
+		t.Fatal("错误 API Key 应返回 403 错误")
+	}
+	var dErr *DriverError
+	if !errors.As(err, &dErr) || dErr.StatusCode != http.StatusForbidden {
+		t.Fatalf("期望返回 403 DriverError，实际=%v", err)
+	}
+	if loginCalls != 0 {
+		t.Fatalf("API Key 403 时严禁回退调用 /api/v2/auth/login，实际=%d", loginCalls)
+	}
+	if len(gotAuthHeaders) != 2 {
+		t.Fatalf("API Key 403 不应无效重试，期望总请求 2 次，实际=%d", len(gotAuthHeaders))
+	}
+}
+
+func TestMultiManagerResolveTargetDefaultAndBT(t *testing.T) {
+	mgr := NewMultiManager(nil)
+	// 故意让 BT（字典序排前）不是 default，Main（字典序排后）才是 default
+	mgr.RegisterDriver(InstanceConfig{
+		Name:       "BT",
+		Type:       TypeQBittorrent,
+		Default:    false,
+		BTDefault:  true,
+		BTSavePath: "/media/Raw/AnimeBT",
+		Enabled:    true,
+	}, nil)
+	mgr.RegisterDriver(InstanceConfig{
+		Name:    "Main",
+		Type:    TypeQBittorrent,
+		Default: true,
+		Enabled: true,
+	}, nil)
+
+	if def := mgr.DefaultName(); def != "Main" {
+		t.Fatalf("DefaultName 应返回 Main（而非字典序首个 BT），实际=%q", def)
+	}
+
+	// 1. 私有 PT 站无显式下载器 -> 必须走 default=true 的 Main，且不附带 btSavePath
+	dl, btPath := mgr.ResolveTarget("", "", false)
+	if dl != "Main" || btPath != "" {
+		t.Fatalf("私有站默认路由错误: dl=%q btPath=%q", dl, btPath)
+	}
+
+	// 2. 公开 BT 站无显式下载器 -> 必须走 bt_default=true 的 BT 并带 bt_save_path
+	dl, btPath = mgr.ResolveTarget("", "", true)
+	if dl != "BT" || btPath != "/media/Raw/AnimeBT" {
+		t.Fatalf("公开 BT 站路由错误: dl=%q btPath=%q", dl, btPath)
+	}
+
+	// 3. 站点绑定下载器优先于公开 BT 默认与系统默认
+	dl, btPath = mgr.ResolveTarget("", "Main", true)
+	if dl != "Main" || btPath != "" {
+		t.Fatalf("站点绑定下载器优先级错误: dl=%q btPath=%q", dl, btPath)
+	}
+
+	// 4. 显式指定下载器最高优先级；若显式指定已失效则安全回退
+	dl, btPath = mgr.ResolveTarget("BT", "Main", false)
+	if dl != "BT" || btPath != "" {
+		t.Fatalf("显式指定下载器优先级错误: dl=%q btPath=%q", dl, btPath)
+	}
+	dl, btPath = mgr.ResolveTarget("RemovedDL", "", false)
+	if dl != "Main" || btPath != "" {
+		t.Fatalf("失效下载器应回退到默认 Main: dl=%q btPath=%q", dl, btPath)
+	}
+
+	// 5. 热重载取消 Main 的 default 后重新切换默认
+	mgr.RegisterDriver(InstanceConfig{
+		Name:      "Main",
+		Type:      TypeQBittorrent,
+		Default:   false,
+		Enabled:   true,
+	}, nil)
+	mgr.RegisterDriver(InstanceConfig{
+		Name:    "Seed",
+		Type:    TypeQBittorrent,
+		Default: true,
+		Enabled: true,
+	}, nil)
+	if def := mgr.DefaultName(); def != "Seed" {
+		t.Fatalf("热重载更新默认实例后应返回 Seed，实际=%q", def)
+	}
+}

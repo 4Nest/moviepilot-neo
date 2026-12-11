@@ -205,8 +205,14 @@ SUPERUSER_PASSWORD=FullAdmin@2026!
 	}
 	plexRes.Body.Close()
 
-	// 7. 验证 Emby Webhook 删片二次确认（含 GET 未编码 +/& 路径）入队与 Web 拒绝审批
-	whRes, err := http.Get(ts.URL + "/api/v1/webhook?event=library.deleted&server_name=Emby&item_id=item99&item_name=Disney+&item_path=/strm/Disney+/Fast%20&%20Furious.strm")
+	// 7. 验证 Emby Webhook 删片二次确认（含未鉴权 401 防护及带 token 的 GET 未编码 +/& 路径）入队与 Web 拒绝审批
+	unauthWhRes, err := http.Get(ts.URL + "/api/v1/webhook?event=library.deleted&server_name=Emby&item_id=item99")
+	if err != nil || unauthWhRes.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("未传 API_TOKEN 调用 Emby Webhook 必须返回 401，实际 resp=%v err=%v", unauthWhRes, err)
+	}
+	unauthWhRes.Body.Close()
+
+	whRes, err := http.Get(ts.URL + "/api/v1/webhook?token=full_assembly_global_token_0001&event=library.deleted&server_name=Emby&item_id=item99&item_name=Disney+&item_path=/strm/Disney+/Fast%20&%20Furious.strm")
 	if err != nil || whRes.StatusCode != http.StatusOK {
 		t.Fatalf("Emby GET Webhook 失败: resp=%v err=%v", whRes, err)
 	}
@@ -309,7 +315,7 @@ SUPERUSER_PASSWORD=FullAdmin@2026!
 		t.Fatalf("App.TGHandler 未初始化")
 	}
 	// 再入队一条删片确认，经由 TG OnCallback emby_del:<id>:reject 执行拒绝
-	whRes2, err := http.Get(ts.URL + "/api/v1/webhook?event=library.deleted&server_name=Emby&item_id=item100&item_name=TestMovie&item_path=/strm/TestMovie.strm")
+	whRes2, err := http.Get(ts.URL + "/api/v1/webhook?token=full_assembly_global_token_0001&event=library.deleted&server_name=Emby&item_id=item100&item_name=TestMovie&item_path=/strm/TestMovie.strm")
 	if err != nil || whRes2.StatusCode != http.StatusOK {
 		t.Fatalf("第二条 Emby Webhook 失败: %v %v", whRes2, err)
 	}

@@ -7,16 +7,19 @@ export interface DownloaderConf {
   type: DownloaderType | string
   default?: boolean
   bt_default?: boolean
+  bt_save_path?: string
   enabled?: boolean
   path_mapping?: Array<[string, string]> | string
   config: {
     host?: string
     username?: string
     password?: string
+    apikey?: string
     category?: boolean
     sequential?: boolean
     force_resume?: boolean
     first_last_piece?: boolean
+    incomplete_files_ext?: boolean
     path_mapping?: Array<[string, string]> | string
     [key: string]: any
   }

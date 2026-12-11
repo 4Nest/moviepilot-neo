@@ -70,7 +70,10 @@ type InstanceConfig struct {
 	Path                string        `json:"path,omitempty"` // 如 /transmission/rpc 或 /RPC2
 	Username            string        `json:"username,omitempty"`
 	Password            string        `json:"-"` // 严禁序列化输出
+	APIKey              string        `json:"-"` // qBittorrent 5.x 原生 API Key（Bearer 认证），严禁序列化输出
 	Default             bool          `json:"default,omitempty"`
+	BTDefault           bool          `json:"bt_default,omitempty"`
+	BTSavePath          string        `json:"bt_save_path,omitempty"`
 	Enabled             bool          `json:"enabled,omitempty"`
 	Category            string        `json:"category,omitempty"`
 	SavePath            string        `json:"save_path,omitempty"`
@@ -341,9 +344,102 @@ func (m *MultiManager) RegisterDriver(cfg InstanceConfig, driver Downloader) {
 		cfg:    cfg,
 		driver: driver,
 	}
-	if cfg.Default || m.defaultName == "" {
+	if cfg.Default {
 		m.defaultName = name
+	} else if m.defaultName == "" || m.defaultName == name {
+		m.defaultName = m.pickDefaultNameLocked()
 	}
+}
+
+func (m *MultiManager) pickDefaultNameLocked() string {
+	names := make([]string, 0, len(m.instances))
+	for k := range m.instances {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, k := range names {
+		if m.instances[k].cfg.Default {
+			return k
+		}
+	}
+	if len(names) > 0 {
+		return names[0]
+	}
+	return ""
+}
+
+// DefaultName 返回当前生效的默认下载器名称（优先 default=true 实例，否则字典序首个）。
+func (m *MultiManager) DefaultName() string {
+	if m == nil {
+		return ""
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.defaultName != "" {
+		if _, ok := m.instances[m.defaultName]; ok {
+			return m.defaultName
+		}
+	}
+	return m.pickDefaultNameLocked()
+}
+
+// BTDefaultConfig 返回已注册且标记 bt_default=true 的 BT 默认下载器配置副本。
+func (m *MultiManager) BTDefaultConfig() (InstanceConfig, bool) {
+	if m == nil {
+		return InstanceConfig{}, false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	names := make([]string, 0, len(m.instances))
+	for k := range m.instances {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	for _, k := range names {
+		if inst := m.instances[k]; inst != nil && inst.cfg.BTDefault {
+			return inst.cfg, true
+		}
+	}
+	return InstanceConfig{}, false
+}
+
+// ResolveTarget 按优先级解析目标下载器与 BT 默认保存路径：
+// 显式指定 > 站点绑定下载器 > 公开(BT)站点回退 bt_default 实例（附带 bt_save_path） > 系统 default=true 默认实例 > 字典序首个实例。
+func (m *MultiManager) ResolveTarget(explicitName, siteDownloader string, sitePublic bool) (dlName string, btSavePath string) {
+	if m == nil {
+		return "", ""
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if n := strings.TrimSpace(explicitName); n != "" {
+		if _, ok := m.instances[n]; ok {
+			return n, ""
+		}
+	}
+	if n := strings.TrimSpace(siteDownloader); n != "" {
+		if _, ok := m.instances[n]; ok {
+			return n, ""
+		}
+	}
+	if sitePublic {
+		names := make([]string, 0, len(m.instances))
+		for k := range m.instances {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		for _, k := range names {
+			if inst := m.instances[k]; inst != nil && inst.cfg.BTDefault {
+				return inst.cfg.Name, strings.TrimSpace(inst.cfg.BTSavePath)
+			}
+		}
+	}
+	if m.defaultName != "" {
+		if _, ok := m.instances[m.defaultName]; ok {
+			return m.defaultName, ""
+		}
+	}
+	return m.pickDefaultNameLocked(), ""
 }
 
 // Unregister 移除指定下载器实例。

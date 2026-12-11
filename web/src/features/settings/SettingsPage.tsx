@@ -1161,6 +1161,9 @@ export default function SettingsPage() {
     if (next.default) {
       nextList = nextList.map(d => ({ ...d, default: false }))
     }
+    if (next.bt_default) {
+      nextList = nextList.map(d => ({ ...d, bt_default: false }))
+    }
     if (dlModal.index >= 0) {
       nextList[dlModal.index] = next
     } else {
