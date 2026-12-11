@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0C0D10" />
+    <link rel="icon" type="image/png" href="/icons/logo.png" />
+    <link rel="apple-touch-icon" href="/icons/icon-192.png" />
+    <title>MoviePilot Neo</title>
+    <script>
+      ;(function () {
+        try {
+          var saved = localStorage.getItem('mp-neo-theme')
+          var theme = saved === 'light' || saved === 'dark' ? saved : 'dark'
+          document.documentElement.classList.remove('light', 'dark')
+          document.documentElement.classList.add(theme)
+          document.documentElement.dataset.theme = theme
+          var meta = document.querySelector('meta[name="theme-color"]')
+          if (meta) meta.setAttribute('content', theme === 'dark' ? '#0C0D10' : '#F8F9FB')
+        } catch (e) {}
+      })()
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

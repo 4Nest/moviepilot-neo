@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "bundle_version": "1.0.3",
+  "upstream_auth_version": "2.4.10",
+  "upstream_indexer_version": "2.4.8",
+  "generated_at": "2026-12-09T19:41:54Z",
+  "counts": {
+    "auth_sites": 42,
+    "total_sites": 196,
+    "public_sites": 7,
+    "private_sites": 189,
+    "templates": 4
+  },
+  "files": {
+    "sites.bundle.json": {
+      "size": 99813,
+      "sha256": "8b073874222be7aa3ca6fad7301cf02896394f790e5a17a6f2e79bb5f09a18b0"
+    },
+    "sites.bundle.enc": {
+      "size": 10640,
+      "sha256": "7d7cbbd005b02443fb800cf76198b781c9afb8f0e7977f1dbd78326804924185"
+    }
+  }
+}

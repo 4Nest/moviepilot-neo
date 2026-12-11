@@ -1,0 +1,40 @@
+####### 配置说明 #######
+# 1. 该配置文件用于配置电影和电视剧的分类策略，配置后程序会按照配置的分类策略名称进行分类，配置文件采用 YAML 格式，需要严格符合语法规则
+# 2. 配置文件中的一级分类名称：`movie`、`tv` 为固定名称不可修改，二级名称同时也是目录名称，会按先后顺序匹配，匹配后程序会按这个名称建立二级目录
+# 3. 支持的分类条件：
+#   `original_language` 语种
+#   `production_countries` 国家或地区（电影）、`origin_country` 国家或地区（电视剧）
+#   `genre_ids` 内容类型（16=动画, 99=纪录片, 10402=音乐, 10764/10767=综艺）
+#   `release_year` 发行年份，支持单年份 YYYY 或范围 YYYY-YYYY
+#   themoviedb 详情 API 返回的其它一级字段
+# 4. 配置多项条件时需要同时满足，一个条件需要匹配多个值时使用 `,` 分隔
+# 5. `!` 前缀表示排除该值
+
+movie:
+  动画电影:
+    genre_ids: '16'
+  华语电影:
+    original_language: 'zh,cn,bo,za'
+  现场:
+    genre_ids: '10402'
+  外语电影:
+
+tv:
+  国漫:
+    genre_ids: '16'
+    origin_country: 'CN,TW,HK'
+  日番:
+    genre_ids: '16'
+    origin_country: 'JP'
+  欧美漫:
+    genre_ids: '16'
+    origin_country: 'US,FR,GB,DE,ES,IT,NL,PT,RU,UK'
+  纪录片:
+    genre_ids: '99'
+  综艺:
+    genre_ids: '10764,10767'
+  国产剧:
+    origin_country: 'CN,TW,HK'
+  日韩剧:
+    origin_country: 'JP,KP,KR,TH,IN,SG'
+  欧美剧:

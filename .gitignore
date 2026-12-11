@@ -1,0 +1,53 @@
+# 编译产物与二进制
+/bin/
+bin/
+/dist/
+/mp-neo
+mp-neo
+/mp-corpus
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.html
+
+# 严禁提交任何私密凭据、真实数据库、运行期配置与日志
+.env
+.env.*
+app.env
+*.env
+*.db
+*.db-wal
+*.db-shm
+*.db.pre_neo_go.*.bak
+*.sqlite
+*.sqlite3
+*.bak
+*.key
+*.pem
+cookies*.txt
+*cookies*.json
+secrets.*
+config/
+logs/
+*.log
+data/
+tmp/
+/tmp/
+
+# 前端依赖与构建缓存（web/dist 仅保留占位或 CI 产物，不提交 node_modules）
+web/dist/
+web/node_modules/
+web/.vite/
+plugins/*/ui/node_modules/
+plugins/*/ui/dist/
+plugins/*/bin/
+
+# 编辑器与系统文件
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo

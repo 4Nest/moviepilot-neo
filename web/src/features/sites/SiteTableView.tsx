@@ -1,0 +1,324 @@
+import { useMemo, useState } from 'react'
+import {
+  Activity,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  Edit3,
+  ExternalLink,
+  Filter,
+  Gauge,
+  Globe,
+  RefreshCw,
+  Rss,
+  Trash2,
+} from 'lucide-react'
+import { Badge, Button, Checkbox, cn, formatBytes } from '@/design-system'
+import type { SiteItem, SiteStatisticItem, SiteUserDataItem } from '@/lib/api/types'
+import {
+  SiteFavicon,
+  formatRatio,
+  formatSiteLatency,
+  getConnectionStatus,
+} from './siteHelpers'
+
+type SortKey = 'pri' | 'name' | 'latency' | 'upload' | 'download' | 'ratio' | 'seeding'
+
+export interface SiteTableViewProps {
+  sites: SiteItem[]
+  statMap: Map<string, SiteStatisticItem>
+  userDataMap: Map<string, SiteUserDataItem>
+  selectedIds: Set<number>
+  testingId: number | null
+  syncingId: number | null
+  onToggleSelect: (id: number) => void
+  onToggleSelectAll: () => void
+  onOpenResource: (site: SiteItem) => void
+  onTest: (site: SiteItem) => void
+  onSync: (site: SiteItem) => void
+  onEdit: (site: SiteItem) => void
+  onDelete: (site: SiteItem) => void
+}
+
+/**
+ * 站点紧凑表格视图：专为 25+ 站点一屏巡检健康态、延迟、上传/下载/分享率/做种与批量测活设计。
+ */
+export function SiteTableView({
+  sites,
+  statMap,
+  userDataMap,
+  selectedIds,
+  testingId,
+  syncingId,
+  onToggleSelect,
+  onToggleSelectAll,
+  onOpenResource,
+  onTest,
+  onSync,
+  onEdit,
+  onDelete,
+}: SiteTableViewProps) {
+  const [sortKey, setSortKey] = useState<SortKey>('pri')
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
+
+  const toggleSort = (key: SortKey) => {
+    if (sortKey === key) {
+      setSortDir(d => (d === 'asc' ? 'desc' : 'asc'))
+    } else {
+      setSortKey(key)
+      setSortDir(key === 'pri' || key === 'name' || key === 'latency' ? 'asc' : 'desc')
+    }
+  }
+
+  const sortedSites = useMemo(() => {
+    const dir = sortDir === 'asc' ? 1 : -1
+    return [...sites].sort((a, b) => {
+      const sa = statMap.get(a.domain)
+      const sb = statMap.get(b.domain)
+      const ua = userDataMap.get(a.domain)
+      const ub = userDataMap.get(b.domain)
+      switch (sortKey) {
+        case 'pri':
+          return ((a.pri ?? 999) - (b.pri ?? 999)) * dir
+        case 'name':
+          return (a.name || '').localeCompare(b.name || '', 'zh-CN') * dir
+        case 'latency':
+          return ((sa?.seconds ?? 9999) - (sb?.seconds ?? 9999)) * dir
+        case 'upload':
+          return ((ua?.upload ?? -1) - (ub?.upload ?? -1)) * dir
+        case 'download':
+          return ((ua?.download ?? -1) - (ub?.download ?? -1)) * dir
+        case 'ratio':
+          return ((ua?.ratio ?? -1) - (ub?.ratio ?? -1)) * dir
+        case 'seeding':
+          return ((ua?.seeding ?? -1) - (ub?.seeding ?? -1)) * dir
+      }
+    })
+  }, [sites, statMap, userDataMap, sortKey, sortDir])
+
+  const allSelected = sites.length > 0 && sites.every(s => selectedIds.has(s.id))
+
+  const renderSortHeader = (key: SortKey, label: string, alignRight = false) => {
+    const active = sortKey === key
+    return (
+      <button
+        type="button"
+        onClick={() => toggleSort(key)}
+        className={cn(
+          'inline-flex items-center gap-1 text-[11.5px] font-medium transition-colors cursor-pointer select-none',
+          alignRight && 'ml-auto',
+          active ? 'text-[var(--fg-primary)]' : 'text-[var(--fg-muted)] hover:text-[var(--fg-primary)]',
+        )}
+      >
+        <span>{label}</span>
+        {active ? (
+          sortDir === 'asc' ? (
+            <ArrowUp className="h-3 w-3 text-[var(--accent-primary)]" />
+          ) : (
+            <ArrowDown className="h-3 w-3 text-[var(--accent-primary)]" />
+          )
+        ) : (
+          <ArrowUpDown className="h-3 w-3 opacity-45" />
+        )}
+      </button>
+    )
+  }
+
+  return (
+    <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] [box-shadow:var(--card-shadow)] overflow-hidden">
+      <div className="overflow-x-auto">
+        <table className="w-full text-left border-collapse">
+          <thead>
+            <tr className="border-b border-[var(--mp-hairline)] bg-[var(--surface-recessed)]/55">
+              <th className="w-9 pl-3.5 pr-1 py-2.5">
+                <Checkbox checked={allSelected} onCheckedChange={() => onToggleSelectAll()} aria-label="全选站点" />
+              </th>
+              <th className="w-12 px-2 py-2.5">{renderSortHeader('pri', '#')}</th>
+              <th className="px-3 py-2.5 min-w-[200px]">{renderSortHeader('name', '站点')}</th>
+              <th className="px-3 py-2.5 w-[112px]">{renderSortHeader('latency', '状态 / 延迟')}</th>
+              <th className="px-3 py-2.5 w-[104px] text-right">{renderSortHeader('upload', '上传', true)}</th>
+              <th className="px-3 py-2.5 w-[104px] text-right">{renderSortHeader('download', '下载', true)}</th>
+              <th className="px-3 py-2.5 w-[82px] text-right">{renderSortHeader('ratio', '分享率', true)}</th>
+              <th className="px-3 py-2.5 w-[88px] text-right">{renderSortHeader('seeding', '做种', true)}</th>
+              <th className="px-3 py-2.5 w-[88px] text-[11.5px] font-medium text-[var(--fg-muted)]">特性</th>
+              <th className="pl-2 pr-3.5 py-2.5 w-[136px] text-right text-[11.5px] font-medium text-[var(--fg-muted)]">
+                操作
+              </th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-[var(--mp-hairline)] text-xs">
+            {sortedSites.map(site => {
+              const stat = statMap.get(site.domain)
+              const ud = userDataMap.get(site.domain)
+              const conn = getConnectionStatus(stat)
+              const dotCls =
+                conn === 'connected'
+                  ? 'bg-[var(--status-ok)]'
+                  : conn === 'slow'
+                    ? 'bg-[var(--status-warn)]'
+                    : conn === 'failed'
+                      ? 'bg-[var(--status-err)]'
+                      : 'bg-[var(--fg-muted)]/45'
+              const isPublic = Boolean(site.public)
+              const selected = selectedIds.has(site.id)
+              const displayHost = (site.domain || site.url || '').replace(/^https?:\/\//i, '').replace(/\/$/, '')
+
+              return (
+                <tr
+                  key={site.id}
+                  onClick={() => onOpenResource(site)}
+                  className={cn(
+                    'group cursor-pointer transition-colors hover:bg-[var(--tile-hover-bg)]/60',
+                    site.is_active === false && 'opacity-55',
+                    selected && 'bg-[var(--accent-soft)]/35',
+                  )}
+                >
+                  <td className="pl-3.5 pr-1 py-2" onClick={e => e.stopPropagation()}>
+                    <Checkbox
+                      checked={selected}
+                      onCheckedChange={() => onToggleSelect(site.id)}
+                      aria-label={`选择 ${site.name}`}
+                    />
+                  </td>
+                  <td className="px-2 py-2 font-mono text-[11px] text-[var(--fg-muted)] tabular-nums">
+                    {site.pri ?? '—'}
+                  </td>
+                  <td className="px-3 py-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <SiteFavicon site={site} size="sm" />
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-semibold text-[var(--fg-primary)] truncate">{site.name}</span>
+                          {isPublic && (
+                            <Badge tone="ok" className="text-[10px] px-1 py-0">
+                              BT
+                            </Badge>
+                          )}
+                          {site.is_active === false && (
+                            <Badge tone="neutral" className="text-[10px] px-1 py-0">
+                              停用
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="text-[11px] font-mono text-[var(--fg-muted)] truncate max-w-[220px] mp-privacy">
+                          {displayHost}
+                        </div>
+                      </div>
+                    </div>
+                  </td>
+                  <td className="px-3 py-2">
+                    <div className="inline-flex items-center gap-1.5 font-mono text-[11px] tabular-nums">
+                      <span className={cn('h-2 w-2 rounded-full shrink-0', dotCls)} />
+                      {stat?.circuit_open ? (
+                        <span
+                          className="text-[var(--status-err)] font-sans font-medium"
+                          title={stat.last_error || undefined}
+                        >
+                          已熔断
+                        </span>
+                      ) : conn === 'failed' ? (
+                        <span className="text-[var(--status-err)] font-sans">失败</span>
+                      ) : (
+                        <span
+                          className={
+                            conn === 'slow' ? 'text-[var(--status-warn)]' : 'text-[var(--fg-secondary)]'
+                          }
+                        >
+                          {formatSiteLatency(stat?.seconds) || (conn === 'connected' ? '正常' : '未知')}
+                        </span>
+                      )}
+                    </div>
+                  </td>
+                  <td className="px-3 py-2 text-right font-mono tabular-nums text-[var(--fg-primary)] mp-privacy">
+                    {isPublic || !ud ? '—' : formatBytes(ud.upload || 0)}
+                  </td>
+                  <td className="px-3 py-2 text-right font-mono tabular-nums text-[var(--fg-secondary)] mp-privacy">
+                    {isPublic || !ud ? '—' : formatBytes(ud.download || 0)}
+                  </td>
+                  <td className="px-3 py-2 text-right font-mono tabular-nums text-[var(--fg-primary)] mp-privacy">
+                    {isPublic ? '—' : formatRatio(ud?.ratio)}
+                  </td>
+                  <td
+                    className="px-3 py-2 text-right font-mono tabular-nums text-[var(--fg-secondary)] mp-privacy"
+                    title={ud?.seeding_size ? `保种体积 ${formatBytes(ud.seeding_size)}` : undefined}
+                  >
+                    {isPublic || !ud ? '—' : ud.seeding}
+                  </td>
+                  <td className="px-3 py-2">
+                    <div className="flex items-center gap-1.5 text-[var(--fg-muted)]">
+                      {Boolean(site.proxy) && (
+                        <span title="代理">
+                          <Globe className="h-3.5 w-3.5" />
+                        </span>
+                      )}
+                      {Number(site.limit_interval) > 0 && (
+                        <span title="限流">
+                          <Gauge className="h-3.5 w-3.5" />
+                        </span>
+                      )}
+                      {Boolean(site.filter) && (
+                        <span title="过滤">
+                          <Filter className="h-3.5 w-3.5" />
+                        </span>
+                      )}
+                      {Boolean(site.rss) && (
+                        <span title="RSS">
+                          <Rss className="h-3.5 w-3.5" />
+                        </span>
+                      )}
+                    </div>
+                  </td>
+                  <td className="pl-2 pr-3.5 py-2" onClick={e => e.stopPropagation()}>
+                    <div className="flex items-center justify-end gap-0.5">
+                      <Button
+                        size="icon-xs"
+                        variant="ghost"
+                        loading={testingId === site.id}
+                        onClick={() => onTest(site)}
+                        title="测活"
+                      >
+                        <Activity className="h-3.5 w-3.5" />
+                      </Button>
+                      {!isPublic && (
+                        <Button
+                          size="icon-xs"
+                          variant="ghost"
+                          loading={syncingId === site.id}
+                          onClick={() => onSync(site)}
+                          title="同步数据"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                        </Button>
+                      )}
+                      <Button size="icon-xs" variant="ghost" onClick={() => onEdit(site)} title="编辑">
+                        <Edit3 className="h-3.5 w-3.5" />
+                      </Button>
+                      <a
+                        href={site.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        title="打开站点"
+                        className="h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] transition-colors"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                      <Button
+                        size="icon-xs"
+                        variant="ghost"
+                        onClick={() => onDelete(site)}
+                        title="删除"
+                        className="hover:text-[var(--status-err)] hover:bg-[var(--status-err-soft)]"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  )
+}

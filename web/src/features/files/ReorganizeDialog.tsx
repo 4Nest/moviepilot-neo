@@ -1,0 +1,1471 @@
+import { useEffect, useMemo, useState } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  ArrowDown,
+  CheckCircle2,
+  ChevronRight,
+  Cloud,
+  Copy,
+  Eye,
+  FileVideo,
+  Film,
+  Folder,
+  FolderOpen,
+  HardDrive,
+  Loader2,
+  Sparkles,
+  Tag,
+  Tv,
+  Wand2,
+  X,
+  XCircle,
+} from 'lucide-react'
+import {
+  Badge,
+  Button,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Input,
+  Label,
+  Select,
+  Switch,
+  cn,
+  toast,
+} from '@/design-system'
+import { api } from '@/lib/api/client'
+import type { EpisodeGroup, MediaItem, ParsedMetaInfo } from '@/lib/api/types'
+import {
+  MEDIA_SOURCE_OPTIONS,
+  MediaIdField,
+  getMediaIdLabel,
+  type MediaDataSource,
+} from '@/features/search/MediaIdSelector'
+import { StoragePathPickerDialog } from './StoragePathPickerDialog'
+
+export interface ReorganizeSourceItem {
+  storage?: string
+  path: string
+  fileid?: string
+  name?: string
+  type?: 'dir' | 'file'
+}
+
+export interface ReorganizeHistorySeed {
+  logid: number
+  src?: string
+  src_storage?: string
+  dest_storage?: string
+  dest?: string
+  mode?: string
+  type?: string
+  tmdbid?: number
+  seasons?: string
+  episodes?: string
+  title?: string
+}
+
+export interface ReorganizeDialogProps {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  items?: ReorganizeSourceItem[]
+  historyItems?: ReorganizeHistorySeed[]
+  defaultStorage?: string
+  defaultTargetPath?: string
+  defaultTmdbId?: string
+  defaultMediaType?: string
+  onSuccess?: () => void
+}
+
+interface StorageOption {
+  type: string
+  name: string
+}
+
+interface DirectoryCandidate {
+  value: string
+  label: string
+  storage?: string
+  transferType?: string
+  scraping?: boolean
+}
+
+interface PreviewItem {
+  source?: string
+  src?: string
+  target?: string
+  target_path?: string
+  success?: boolean
+  message?: string
+}
+
+interface TransferNamePreviewResp {
+  success?: boolean
+  message?: string
+  data?: {
+    filename?: string
+    name?: string
+    category?: string
+    parsed?: ParsedMetaInfo
+    media?: MediaItem
+  }
+}
+
+interface ApiWriteResult {
+  success?: boolean
+  message?: string
+  data?: {
+    items?: PreviewItem[]
+    [key: string]: unknown
+  }
+}
+
+const TRANSFER_TYPE_OPTIONS = [
+  { value: '', label: '自动（按目录规则）' },
+  { value: 'move', label: '移动' },
+  { value: 'copy', label: '复制' },
+  { value: 'softlink', label: '软链接' },
+  { value: 'link', label: '硬链接' },
+  { value: 'rclone_copy', label: 'Rclone 复制' },
+  { value: 'rclone_move', label: 'Rclone 移动' },
+  { value: 'strm', label: '生成 STRM' },
+]
+
+function normalizeTransferType(raw?: string): string {
+  const s = (raw || '').trim().toLowerCase()
+  switch (s) {
+    case '':
+    case 'auto':
+      return ''
+    case 'move':
+    case '移动':
+      return 'move'
+    case 'copy':
+    case '复制':
+      return 'copy'
+    case 'link':
+    case 'hardlink':
+    case '硬链接':
+      return 'link'
+    case 'softlink':
+    case 'symlink':
+    case '软链接':
+      return 'softlink'
+    case 'rclone_copy':
+      return 'rclone_copy'
+    case 'rclone_move':
+      return 'rclone_move'
+    case 'strm':
+      return 'strm'
+    default:
+      return ''
+  }
+}
+
+function getTransferTypeLabel(val: string): string {
+  return TRANSFER_TYPE_OPTIONS.find(o => o.value === val)?.label || '自动'
+}
+
+function unwrapSettingValue(res: unknown): unknown {
+  let payload: unknown = res
+  if (payload && typeof payload === 'object' && 'data' in payload) {
+    const d = (payload as Record<string, unknown>).data
+    payload = d && typeof d === 'object' && 'value' in d ? (d as Record<string, unknown>).value : d
+  } else if (payload && typeof payload === 'object' && 'value' in payload) {
+    payload = (payload as Record<string, unknown>).value
+  }
+  if (typeof payload === 'string') {
+    try {
+      payload = JSON.parse(payload)
+    } catch {
+      return null
+    }
+  }
+  return payload
+}
+
+function extractTargetDirectoryCandidates(res: unknown): DirectoryCandidate[] {
+  const payload = unwrapSettingValue(res)
+  if (!Array.isArray(payload)) return []
+  const byPath = new Map<string, DirectoryCandidate>()
+  for (const raw of payload) {
+    if (!raw || typeof raw !== 'object') continue
+    const rec = raw as Record<string, unknown>
+    const libPath = typeof rec.library_path === 'string' ? rec.library_path.trim() : ''
+    const dlPath = typeof rec.download_path === 'string' ? rec.download_path.trim() : ''
+    const name = typeof rec.name === 'string' ? rec.name.trim() : ''
+    const storage =
+      typeof rec.library_storage === 'string' && rec.library_storage.trim()
+        ? rec.library_storage.trim()
+        : typeof rec.storage === 'string'
+          ? rec.storage.trim()
+          : undefined
+    const transferType = typeof rec.transfer_type === 'string' ? rec.transfer_type.trim() : undefined
+    const scraping = typeof rec.scraping === 'boolean' ? rec.scraping : undefined
+
+    if (libPath && !byPath.has(libPath)) {
+      byPath.set(libPath, {
+        value: libPath,
+        label: name ? `${name} · 媒体库 (${libPath})` : libPath,
+        storage,
+        transferType,
+        scraping,
+      })
+    }
+    if (dlPath && !byPath.has(dlPath)) {
+      byPath.set(dlPath, {
+        value: dlPath,
+        label: name ? `${name} · 下载 (${dlPath})` : dlPath,
+        storage: typeof rec.storage === 'string' ? rec.storage.trim() : storage,
+        transferType,
+        scraping,
+      })
+    }
+  }
+  return Array.from(byPath.values())
+}
+
+function normalizeMediaTypeValue(raw?: string): '' | '电影' | '电视剧' {
+  const s = (raw || '').trim().toLowerCase()
+  if (s === '电影' || s === 'movie' || s === 'film') return '电影'
+  if (s === '电视剧' || s === 'tv' || s === 'series') return '电视剧'
+  return ''
+}
+
+function parseFirstSeasonNumber(raw?: string): string {
+  if (!raw) return ''
+  const m = raw.match(/\d+/)
+  return m ? String(Number(m[0])) : ''
+}
+
+function parseEpisodesInput(raw: string): number[] {
+  const s = raw.trim()
+  if (!s) return []
+  const set = new Set<number>()
+  for (const seg of s.split(/[,，\s]+/)) {
+    const p = seg.trim()
+    if (!p) continue
+    const range = p.match(/^E?(\d+)\s*[-~]\s*E?(\d+)$/i)
+    if (range) {
+      const start = Math.min(Number(range[1]), Number(range[2]))
+      const end = Math.max(Number(range[1]), Number(range[2]))
+      if (end - start <= 500) {
+        for (let i = start; i <= end; i++) {
+          if (i > 0) set.add(i)
+        }
+      }
+      continue
+    }
+    const single = p.match(/\d+/)
+    if (single) {
+      const n = Number(single[0])
+      if (n > 0) set.add(n)
+    }
+  }
+  return Array.from(set).sort((a, b) => a - b)
+}
+
+function extractBaseName(path?: string): string {
+  if (!path) return ''
+  const norm = path.replace(/\\/g, '/').replace(/\/+$/, '')
+  const idx = norm.lastIndexOf('/')
+  return idx >= 0 ? norm.slice(idx + 1) : norm
+}
+
+function splitPathDisplay(raw?: string): { dir: string; segments: string[]; name: string } {
+  const norm = (raw || '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  if (!norm) return { dir: '', segments: [], name: '' }
+  const idx = norm.lastIndexOf('/')
+  if (idx < 0) return { dir: '', segments: [], name: norm }
+  const dir = norm.slice(0, idx)
+  const name = norm.slice(idx + 1)
+  const segments = dir.split('/').filter(Boolean)
+  return { dir, segments, name }
+}
+
+function resolvePosterThumb(raw?: string): string {
+  const p = (raw || '').trim()
+  if (!p) return ''
+  if (p.startsWith('http://') || p.startsWith('https://') || p.startsWith('/api/')) return p
+  if (p.startsWith('/')) return `https://image.tmdb.org/t/p/w185${p}`
+  return ''
+}
+
+function formatStorageDisplayName(slug?: string): string {
+  const k = (slug || '').trim().toLowerCase()
+  if (!k) return '自动存储'
+  if (k === 'local') return '本地存储'
+  if (k === 'u115' || k === '115') return '115 网盘'
+  if (k === 'alipan') return '阿里云盘'
+  if (k === 'openlist') return 'OpenList'
+  if (k === 'alist') return 'Alist'
+  if (k === 'rclone') return 'Rclone'
+  if (k === 'smb') return 'SMB'
+  return slug || '自动存储'
+}
+
+/**
+ * 通用全功能手动整理与重新整理弹窗（文件管理 & 整理历史共用）：
+ * - 左侧配置：目标存储、目标目录（支持真实本地/115 目录树选择与配置目录联想）、整理方式、
+ *   媒体类型、4 大数据源 + MediaIdSelector 搜索 ID、剧集组自动加载与选择、季号/集数/偏移/格式、
+ *   Part/最小体积、按类型/二级分类/刮削/从历史读取开关；
+ * - 右侧分栏：分层式实时重命名预览（媒体身份头 + 源文件路径 → 整理策略流 → 目标目录层级链 + 独立高亮规范文件名），
+ *   并支持全量干跑预览与一键复制。
+ */
+export function ReorganizeDialog({
+  open,
+  onOpenChange,
+  items = [],
+  historyItems = [],
+  defaultStorage = 'u115',
+  defaultTargetPath = '',
+  defaultTmdbId = '',
+  defaultMediaType = '',
+  onSuccess,
+}: ReorganizeDialogProps) {
+  const queryClient = useQueryClient()
+  const isFromHistory = historyItems.length > 0
+
+  const effectiveItems = useMemo<ReorganizeSourceItem[]>(() => {
+    if (items.length > 0) return items
+    return historyItems
+      .filter(h => Boolean(h.src))
+      .map(h => ({
+        storage: h.src_storage || 'local',
+        path: h.src || '',
+        name: extractBaseName(h.src) || h.title || `记录 #${h.logid}`,
+        type: 'file' as const,
+      }))
+  }, [items, historyItems])
+
+  const firstItem = effectiveItems[0]
+  const firstHistory = historyItems[0]
+
+  // 表单字段
+  const [targetStorage, setTargetStorage] = useState('')
+  const [targetPath, setTargetPath] = useState('')
+  const [pathPickerOpen, setPathPickerOpen] = useState(false)
+  const [dirSuggestOpen, setDirSuggestOpen] = useState(false)
+  const [transferType, setTransferType] = useState('move')
+  const [nonRapidStrategy, setNonRapidStrategy] = useState<'' | 'direct' | 'delay_then_upload' | 'rapid_only'>('')
+  const [mediaType, setMediaType] = useState<'' | '电影' | '电视剧'>('')
+  const [mediaSource, setMediaSource] = useState<MediaDataSource>('themoviedb')
+  const [mediaId, setMediaId] = useState('')
+  const [episodeGroup, setEpisodeGroup] = useState('')
+  const [season, setSeason] = useState('')
+  const [episodeDetail, setEpisodeDetail] = useState('')
+  const [episodeOffset, setEpisodeOffset] = useState('')
+  const [episodeFormat, setEpisodeFormat] = useState('')
+  const [part, setPart] = useState('')
+  const [minFileSize, setMinFileSize] = useState('0')
+  const [libraryTypeFolder, setLibraryTypeFolder] = useState(true)
+  const [libraryCategoryFolder, setLibraryCategoryFolder] = useState(true)
+  const [scrapeEnabled, setScrapeEnabled] = useState(true)
+  const [fromHistory, setFromHistory] = useState(false)
+  const [dryRunOnlyFailed, setDryRunOnlyFailed] = useState(false)
+  const [posterBroken, setPosterBroken] = useState(false)
+
+  // 实时重命名预览（transfer/name）与完整干跑预览（transfer/manual dry_run）
+  const [livePreview, setLivePreview] = useState<{
+    loading: boolean
+    name: string
+    category?: string
+    parsed?: ParsedMetaInfo
+    media?: MediaItem
+    error?: string
+  }>({ loading: false, name: '' })
+  const [dryRunList, setDryRunList] = useState<PreviewItem[] | null>(null)
+
+  // 打开时按入参自动水合（兼容历史单条/批量自动预填 & 文件管理入口）
+  useEffect(() => {
+    if (!open) return
+    setPathPickerOpen(false)
+    setDirSuggestOpen(false)
+    setDryRunList(null)
+    setDryRunOnlyFailed(false)
+    setPosterBroken(false)
+    setNonRapidStrategy('')
+
+    if (isFromHistory && firstHistory) {
+      setTargetStorage((firstHistory.dest_storage || '').trim().toLowerCase())
+      setTargetPath(defaultTargetPath || '')
+      setTransferType(normalizeTransferType(firstHistory.mode))
+      setMediaType(normalizeMediaTypeValue(firstHistory.type || defaultMediaType))
+      setMediaSource('themoviedb')
+      setMediaId(
+        firstHistory.tmdbid && firstHistory.tmdbid > 0
+          ? String(firstHistory.tmdbid)
+          : defaultTmdbId || '',
+      )
+      setEpisodeGroup('')
+      setSeason(parseFirstSeasonNumber(firstHistory.seasons))
+      setEpisodeDetail(firstHistory.episodes?.replace(/^E/i, '') || '')
+      setEpisodeOffset('')
+      setEpisodeFormat('')
+      setPart('')
+      setMinFileSize('0')
+      setLibraryTypeFolder(true)
+      setLibraryCategoryFolder(true)
+      setScrapeEnabled(true)
+      setFromHistory(true)
+    } else {
+      setTargetStorage(defaultStorage)
+      setTargetPath(defaultTargetPath)
+      setTransferType('move')
+      setMediaType(normalizeMediaTypeValue(defaultMediaType))
+      setMediaSource('themoviedb')
+      setMediaId(defaultTmdbId || '')
+      setEpisodeGroup('')
+      setSeason('')
+      setEpisodeDetail('')
+      setEpisodeOffset('')
+      setEpisodeFormat('')
+      setPart('')
+      setMinFileSize('0')
+      setLibraryTypeFolder(true)
+      setLibraryCategoryFolder(true)
+      setScrapeEnabled(true)
+      setFromHistory(false)
+    }
+  }, [open, isFromHistory, firstHistory, defaultStorage, defaultTargetPath, defaultTmdbId, defaultMediaType])
+
+  // 加载存储列表
+  const storagesQ = useQuery({
+    queryKey: ['system', 'public', 'Storages'],
+    queryFn: async () => {
+      try {
+        const res = await api.get<{ data?: { value?: StorageOption[] } }>('system/setting/public/Storages')
+        return Array.isArray(res?.data?.value) ? res.data.value : []
+      } catch {
+        return []
+      }
+    },
+    enabled: open,
+    staleTime: 60_000,
+  })
+
+  // 加载 Directories 候选（与 FilesPage 共享原始缓存，按组件需要各自提取，避免 queryKey 形状冲突）
+  const directoriesQ = useQuery({
+    queryKey: ['system', 'setting', 'Directories'],
+    queryFn: async () => {
+      try {
+        return await api.get('system/setting/Directories')
+      } catch {
+        return null
+      }
+    },
+    enabled: open,
+    staleTime: 60_000,
+  })
+
+  const storageSelectOptions = useMemo(() => {
+    const byType = new Map<string, string>([
+      ['', '自动（按目录规则）'],
+      ['local', '本地存储'],
+      ['u115', '115 网盘'],
+    ])
+    for (const s of storagesQ.data || []) {
+      const k = (s.type || '').toLowerCase()
+      const customName = (s.name || '').trim()
+      if (!k) continue
+      if (byType.has(k)) {
+        if (customName && k !== 'local') byType.set(k, customName)
+      } else {
+        byType.set(k, customName || s.type)
+      }
+    }
+    if (targetStorage && !byType.has(targetStorage)) {
+      byType.set(targetStorage, formatStorageDisplayName(targetStorage))
+    }
+    return Array.from(byType.entries()).map(([value, label]) => ({ value, label }))
+  }, [storagesQ.data, targetStorage])
+
+  const directories = useMemo(() => extractTargetDirectoryCandidates(directoriesQ.data), [directoriesQ.data])
+  const isBatchOrDirMode = effectiveItems.length > 1 || firstItem?.type === 'dir'
+
+  const filteredDirs = useMemo(() => {
+    const q = targetPath.trim().toLowerCase()
+    const st = targetStorage.trim().toLowerCase()
+    const byStorage = st ? directories.filter(d => !d.storage || d.storage.toLowerCase() === st) : directories
+    if (!q) return byStorage
+    return byStorage.filter(d => d.value.toLowerCase().includes(q) || d.label.toLowerCase().includes(q))
+  }, [directories, targetPath, targetStorage])
+
+  // 当选择 TMDB 且非电影时自动加载剧集组
+  const validTmdbIdNum = useMemo(() => {
+    if (mediaSource !== 'themoviedb') return 0
+    const n = Number(mediaId.trim())
+    return Number.isInteger(n) && n > 0 ? n : 0
+  }, [mediaSource, mediaId])
+
+  const episodeGroupsQ = useQuery({
+    queryKey: ['media', 'groups', validTmdbIdNum],
+    queryFn: async () => {
+      try {
+        const res = await api.get<EpisodeGroup[] | { data?: EpisodeGroup[] }>(`media/groups/${validTmdbIdNum}`)
+        return Array.isArray(res) ? res : Array.isArray(res?.data) ? res.data : []
+      } catch {
+        return []
+      }
+    },
+    enabled: open && validTmdbIdNum > 0 && mediaType !== '电影',
+    staleTime: 60_000,
+  })
+
+  const episodeGroupOptions = useMemo(() => {
+    const list = episodeGroupsQ.data || []
+    return [
+      { value: '', label: '默认播出季' },
+      ...list.map(g => ({
+        value: g.id,
+        label: `${g.name}（${g.group_count}季 / ${g.episode_count}集）`,
+      })),
+    ]
+  }, [episodeGroupsQ.data])
+
+  // 右侧实时重命名预览（防抖 320ms 调 GET transfer/name，同步透传季/集/Part 与分类开关）
+  const sampleFileName = useMemo(() => {
+    if (!firstItem) return ''
+    return firstItem.path || firstItem.name || ''
+  }, [firstItem])
+
+  const previewFirstEpisode = useMemo(() => {
+    const list = parseEpisodesInput(episodeDetail)
+    return list.length > 0 ? String(list[0]) : ''
+  }, [episodeDetail])
+
+  useEffect(() => {
+    if (!open || !sampleFileName) {
+      setLivePreview({ loading: false, name: '' })
+      return
+    }
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      setLivePreview(prev => ({ ...prev, loading: true, error: undefined }))
+      api
+        .get<TransferNamePreviewResp>('transfer/name', {
+          filename: sampleFileName,
+          filetype: mediaType || undefined,
+          tmdbid: validTmdbIdNum > 0 ? validTmdbIdNum : undefined,
+          season: season.trim() || undefined,
+          episode: previewFirstEpisode || undefined,
+          part: part.trim() || undefined,
+          library_type_folder: libraryTypeFolder,
+          library_category_folder: libraryCategoryFolder,
+        })
+        .then(res => {
+          if (cancelled) return
+          if (res && res.success === false) {
+            setLivePreview({ loading: false, name: '', error: res.message || '预览失败' })
+            return
+          }
+          setPosterBroken(false)
+          setLivePreview({
+            loading: false,
+            name: res?.data?.name || '',
+            category: res?.data?.category,
+            parsed: res?.data?.parsed,
+            media: res?.data?.media,
+          })
+        })
+        .catch(() => {
+          if (!cancelled) setLivePreview({ loading: false, name: '' })
+        })
+    }, 320)
+
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [
+    open,
+    sampleFileName,
+    mediaType,
+    validTmdbIdNum,
+    season,
+    previewFirstEpisode,
+    part,
+    libraryTypeFolder,
+    libraryCategoryFolder,
+  ])
+
+  const applyDirectoryPreset = (dir: DirectoryCandidate) => {
+    setTargetPath(dir.value)
+    if (dir.storage) setTargetStorage(dir.storage.toLowerCase())
+    if (dir.transferType) setTransferType(normalizeTransferType(dir.transferType))
+    if (typeof dir.scraping === 'boolean') setScrapeEnabled(dir.scraping)
+    setDirSuggestOpen(false)
+  }
+
+  const transferMut = useMutation({
+    mutationFn: async (preview: boolean) => {
+      const normalizedItems = effectiveItems.map(it => ({
+        storage: it.storage || 'local',
+        path: it.path,
+        fileid: it.fileid || '',
+        name: it.name || extractBaseName(it.path),
+      }))
+      const first = normalizedItems[0]
+      const cleanDestRoot = targetPath.trim()
+      const parsedEpisodes = parseEpisodesInput(episodeDetail)
+      const parsedMinSize = Number(minFileSize)
+      const parsedSeason = season.trim() !== '' ? Number(season) : undefined
+      const tmdbVal = mediaSource === 'themoviedb' && validTmdbIdNum > 0 ? validTmdbIdNum : undefined
+      const normalizedTransferType = normalizeTransferType(transferType) || undefined
+
+      // 严格不传 target_path（只传 dest_root），确保后端保留自动模板重命名并兼容全量契约
+      const payload: Record<string, unknown> = {
+        path: first?.path,
+        src: first?.path,
+        src_storage: first?.storage || 'local',
+        fileitems: normalizedItems,
+        target_storage: targetStorage || undefined,
+        dest_root: cleanDestRoot || undefined,
+        transfer_type: normalizedTransferType,
+        type_name: mediaType || undefined,
+        media_source: mediaId.trim() ? mediaSource : undefined,
+        media_id: mediaId.trim() || undefined,
+        tmdbid: tmdbVal,
+        episode_group: episodeGroup || undefined,
+        season: parsedSeason !== undefined && Number.isFinite(parsedSeason) ? parsedSeason : undefined,
+        episodes: parsedEpisodes.length > 0 ? parsedEpisodes : undefined,
+        episode_detail: episodeDetail.trim() || undefined,
+        episode_offset: episodeOffset.trim() || undefined,
+        episode_format: episodeFormat.trim() || undefined,
+        episode_part: part.trim() || undefined,
+        min_filesize: Number.isFinite(parsedMinSize) && parsedMinSize > 0 ? parsedMinSize : 0,
+        library_type_folder: libraryTypeFolder,
+        library_category_folder: libraryCategoryFolder,
+        non_rapid_strategy: nonRapidStrategy || undefined,
+        scrape: scrapeEnabled,
+        from_history: fromHistory,
+        reorganize: isFromHistory,
+        preview,
+        dry_run: preview,
+      }
+      if (isFromHistory) {
+        const ids = historyItems.map(h => h.logid).filter(id => typeof id === 'number' && id > 0)
+        if (ids.length === 1) {
+          payload.logid = ids[0]
+        }
+        if (ids.length > 0) {
+          payload.logids = ids
+        }
+      }
+      return api.post<ApiWriteResult>('transfer/manual', payload)
+    },
+    onSuccess: (res, preview) => {
+      if (res && res.success === false) {
+        toast.error(res.message || (preview ? '生成重命名预览失败' : '整理执行失败'))
+        return
+      }
+      if (preview) {
+        const list = Array.isArray(res?.data?.items)
+          ? res.data.items
+          : res?.data
+            ? [res.data as unknown as PreviewItem]
+            : []
+        setDryRunList(list)
+        setDryRunOnlyFailed(false)
+        toast.info(`已生成 ${list.length} 项重命名预览`)
+      } else {
+        toast.success(res?.message || '已提交整理任务')
+        setDryRunList(null)
+        void queryClient.invalidateQueries({ queryKey: ['transfer', 'queue'] })
+        void queryClient.invalidateQueries({ queryKey: ['history', 'transfer'] })
+        onSuccess?.()
+        onOpenChange(false)
+      }
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '整理执行失败'),
+  })
+
+  const fullLiveTargetPreview = useMemo(() => {
+    if (!livePreview.name) return ''
+    const root = targetPath.trim().replace(/\/+$/, '')
+    return root ? `${root}/${livePreview.name.replace(/^\/+/, '')}` : livePreview.name
+  }, [livePreview.name, targetPath])
+
+  const sourceParts = useMemo(() => splitPathDisplay(sampleFileName), [sampleFileName])
+  const targetParts = useMemo(() => splitPathDisplay(fullLiveTargetPreview), [fullLiveTargetPreview])
+
+  const targetDirCrumbs = useMemo(() => {
+    const cleanRoot = targetPath.trim().replace(/\/+$/, '')
+    const relParts = splitPathDisplay(livePreview.name).segments
+    const crumbs: Array<{ label: string; isRoot?: boolean; isAuto?: boolean }> = []
+    if (cleanRoot) {
+      crumbs.push({ label: cleanRoot, isRoot: true })
+    } else if (relParts.length > 0) {
+      crumbs.push({ label: '自动根目录', isAuto: true })
+    }
+    for (const seg of relParts) {
+      crumbs.push({ label: seg })
+    }
+    return crumbs
+  }, [targetPath, livePreview.name])
+
+  const displayTitle = livePreview.media?.title || firstHistory?.title || livePreview.parsed?.title || ''
+  const displayYear = livePreview.media?.year || livePreview.parsed?.year || ''
+  const displayCategory = livePreview.category || livePreview.media?.category || ''
+  const displayMediaType = livePreview.media?.type || mediaType || livePreview.parsed?.type || ''
+  const displayTmdbId = livePreview.media?.tmdb_id || (validTmdbIdNum > 0 ? validTmdbIdNum : undefined)
+  const posterUrl = !posterBroken ? resolvePosterThumb(livePreview.media?.poster_path) : ''
+  const isMovieDisplay = normalizeMediaTypeValue(displayMediaType) === '电影'
+
+  const techBadges = useMemo(() => {
+    const p = livePreview.parsed
+    if (!p) return []
+    const list: string[] = []
+    const push = (v?: string) => {
+      const s = (v || '').trim()
+      if (s && !list.includes(s)) list.push(s)
+    }
+    push(p.resource_pix)
+    push(p.resource_type)
+    push(p.video_encode)
+    push(p.audio_encode)
+    push(p.resource_team)
+    return list
+  }, [livePreview.parsed])
+
+  const dryRunStats = useMemo(() => {
+    if (!dryRunList) return null
+    let ok = 0
+    let fail = 0
+    for (const item of dryRunList) {
+      if (item.success === false) fail += 1
+      else ok += 1
+    }
+    return { total: dryRunList.length, ok, fail }
+  }, [dryRunList])
+
+  const visibleDryRunList = useMemo(() => {
+    if (!dryRunList) return []
+    return dryRunOnlyFailed ? dryRunList.filter(i => i.success === false) : dryRunList
+  }, [dryRunList, dryRunOnlyFailed])
+
+  const targetStorageDisplay = useMemo(() => {
+    if (!targetStorage) return '自动存储'
+    return storageSelectOptions.find(o => o.value === targetStorage)?.label || formatStorageDisplayName(targetStorage)
+  }, [targetStorage, storageSelectOptions])
+
+  const srcStorageDisplay = formatStorageDisplayName(firstItem?.storage || 'local')
+
+  const subtitleText =
+    effectiveItems.length > 1
+      ? `${isFromHistory ? '重新整理 · ' : ''}已选 ${effectiveItems.length} 个项目`
+      : `${isFromHistory ? '重新整理 · ' : ''}${firstItem?.path || firstHistory?.title || '—'}`
+
+  const handleCopyPreview = async () => {
+    if (!fullLiveTargetPreview) return
+    try {
+      await navigator.clipboard.writeText(fullLiveTargetPreview)
+      toast.success('已复制目标路径')
+    } catch {
+      toast.info('当前环境不支持自动复制')
+    }
+  }
+
+  return (
+    <>
+      <Dialog open={open} onOpenChange={next => (!transferMut.isPending ? onOpenChange(next) : undefined)}>
+        <DialogContent size="xl" className="max-w-5xl">
+          <DialogHeader>
+            <div className="flex items-center gap-2.5 min-w-0">
+              <span className="h-8 w-8 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-primary)] inline-flex items-center justify-center shrink-0">
+                <Wand2 className="h-4 w-4" />
+              </span>
+              <div className="min-w-0">
+                <DialogTitle>手动整理</DialogTitle>
+                <DialogDescription className="font-mono truncate">{subtitleText}</DialogDescription>
+              </div>
+            </div>
+          </DialogHeader>
+
+          <DialogBody className="p-0">
+            <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-[var(--border-subtle)]">
+              {/* ==================== 左栏：整理参数表单 ==================== */}
+              <div className="lg:col-span-7 p-5 space-y-4">
+                {/* 存储 / 整理方式 / 目标目录 */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <Label>目标存储</Label>
+                    <Select
+                      value={targetStorage}
+                      onValueChange={v => {
+                        setTargetStorage(v)
+                        // 切换到 115 等云存储时，若原方式是本地专属硬/软链接则平滑切回移动，避免非法组合
+                        if (v === 'u115' && (transferType === 'link' || transferType === 'softlink')) {
+                          setTransferType('move')
+                        }
+                      }}
+                      options={storageSelectOptions}
+                    />
+                  </div>
+                  <div>
+                    <Label>整理方式</Label>
+                    <Select
+                      value={transferType}
+                      onValueChange={setTransferType}
+                      options={TRANSFER_TYPE_OPTIONS}
+                    />
+                  </div>
+
+                  {targetStorage === 'u115' && (firstItem?.storage || 'local') !== 'u115' && (
+                    <div className="sm:col-span-2">
+                      <Label>115 秒传未命中方案</Label>
+                      <Select
+                        value={nonRapidStrategy}
+                        onValueChange={v =>
+                          setNonRapidStrategy(v as '' | 'direct' | 'delay_then_upload' | 'rapid_only')
+                        }
+                        options={[
+                          { value: '', label: '跟随全局策略（设置 → 115 与云盘）' },
+                          { value: 'direct', label: '未命中立即上传（带实时进度条）' },
+                          { value: 'delay_then_upload', label: '延迟等待并轮询秒传，超时再上传' },
+                          { value: 'rapid_only', label: '仅允许秒传（未命中跳过，不占上行）' },
+                        ]}
+                      />
+                    </div>
+                  )}
+
+                  <div className="sm:col-span-2 relative">
+                    <Label>目标目录</Label>
+                    <div className="flex items-center gap-1.5">
+                      <div className="relative flex-1 min-w-0">
+                        <Input
+                          value={targetPath}
+                          onFocus={() => {
+                            if (filteredDirs.length > 0) setDirSuggestOpen(true)
+                          }}
+                          onBlur={() => window.setTimeout(() => setDirSuggestOpen(false), 150)}
+                          onChange={e => {
+                            setTargetPath(e.target.value)
+                            if (filteredDirs.length > 0) setDirSuggestOpen(true)
+                          }}
+                          placeholder="留空按系统目录规则自动匹配，如 /media"
+                          className="font-mono text-xs pr-7"
+                        />
+                        {targetPath && (
+                          <button
+                            type="button"
+                            aria-label="清空目标目录"
+                            title="清空目标目录"
+                            onClick={() => setTargetPath('')}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                        {dirSuggestOpen && filteredDirs.length > 0 && (
+                          <div className="absolute left-0 right-0 top-full mt-1 z-30 rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] p-1 max-h-44 overflow-y-auto">
+                            {filteredDirs.map(dir => (
+                              <button
+                                key={dir.value}
+                                type="button"
+                                onMouseDown={e => {
+                                  e.preventDefault()
+                                  applyDirectoryPreset(dir)
+                                }}
+                                className={cn(
+                                  'w-full px-2 py-1.5 rounded-md text-xs text-left truncate cursor-pointer transition-colors',
+                                  targetPath === dir.value
+                                    ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] font-medium'
+                                    : 'text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)]',
+                                )}
+                                title={dir.label}
+                              >
+                                {dir.label}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="secondary"
+                        title="浏览并选择目标路径"
+                        aria-label="浏览并选择目标路径"
+                        className="h-8.5 w-8.5 shrink-0"
+                        onClick={() => setPathPickerOpen(true)}
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 媒体识别绑定：类型 + 4 源 + MediaIdSelector + 剧集组（细分割线统一节奏，避免孤立套盒） */}
+                <div className="pt-4 border-t border-[var(--mp-hairline)] space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <Label>媒体类型</Label>
+                      <Select
+                        value={mediaType}
+                        onValueChange={v => setMediaType(v as '' | '电影' | '电视剧')}
+                        options={[
+                          { value: '', label: '自动识别' },
+                          { value: '电影', label: '电影' },
+                          { value: '电视剧', label: '电视剧 / 番剧' },
+                        ]}
+                      />
+                    </div>
+                    <div>
+                      <Label>识别数据源</Label>
+                      <Select
+                        value={mediaSource}
+                        onValueChange={v => {
+                          setMediaSource(v as MediaDataSource)
+                          setMediaId('')
+                          setEpisodeGroup('')
+                        }}
+                        options={MEDIA_SOURCE_OPTIONS}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <Label>{getMediaIdLabel(mediaSource)}</Label>
+                      <MediaIdField
+                        source={mediaSource}
+                        value={mediaId}
+                        onChange={setMediaId}
+                        initialSearchKeyword={firstHistory?.title || livePreview.parsed?.title || ''}
+                        onSelectMedia={item => {
+                          const resolved = normalizeMediaTypeValue(item.type)
+                          if (resolved) setMediaType(resolved)
+                        }}
+                      />
+                    </div>
+
+                    {mediaType !== '电影' && (
+                      <div>
+                        <div className="flex items-center justify-between mb-1.5">
+                          <Label className="mb-0">剧集组</Label>
+                          {episodeGroupsQ.isFetching && (
+                            <span className="text-[10.5px] text-[var(--fg-muted)]">加载中...</span>
+                          )}
+                        </div>
+                        {episodeGroupOptions.length > 1 ? (
+                          <Select
+                            value={episodeGroup}
+                            onValueChange={setEpisodeGroup}
+                            options={episodeGroupOptions}
+                          />
+                        ) : (
+                          <Input
+                            value={episodeGroup}
+                            onChange={e => setEpisodeGroup(e.target.value)}
+                            placeholder={
+                              validTmdbIdNum > 0 && !episodeGroupsQ.isFetching
+                                ? '该剧暂无额外剧集组（使用默认播出季）'
+                                : '输入 TMDB ID 自动加载剧集组'
+                            }
+                            className="text-xs"
+                          />
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* 季号 / 指定集数 / 偏移 / 格式 / Part / 最小体积 */}
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                  {mediaType !== '电影' && (
+                    <>
+                      <div>
+                        <Label>季号</Label>
+                        <Input
+                          type="number"
+                          min={0}
+                          max={100}
+                          value={season}
+                          onChange={e => setSeason(e.target.value)}
+                          placeholder="自动"
+                          className="font-mono text-xs"
+                        />
+                      </div>
+                      <div>
+                        <Label>指定集数</Label>
+                        <Input
+                          value={episodeDetail}
+                          onChange={e => setEpisodeDetail(e.target.value)}
+                          placeholder="如 1-12 或 1,3,5"
+                          className="font-mono text-xs"
+                        />
+                      </div>
+                      <div>
+                        <Label>集数偏移</Label>
+                        <Input
+                          value={episodeOffset}
+                          onChange={e => setEpisodeOffset(e.target.value)}
+                          placeholder="如 EP-12 / EP+1"
+                          className="font-mono text-xs"
+                        />
+                      </div>
+                      <div>
+                        <Label>集数格式</Label>
+                        <Input
+                          value={episodeFormat}
+                          onChange={e => setEpisodeFormat(e.target.value)}
+                          placeholder="如 [{ep}]"
+                          className="font-mono text-xs"
+                        />
+                      </div>
+                    </>
+                  )}
+                  <div>
+                    <Label>Part</Label>
+                    <Input
+                      value={part}
+                      onChange={e => setPart(e.target.value)}
+                      placeholder="如 CD1 / Part1"
+                      className="font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <Label>最小文件体积 (MB)</Label>
+                    <Input
+                      type="number"
+                      min={0}
+                      value={minFileSize}
+                      onChange={e => setMinFileSize(e.target.value)}
+                      placeholder="0 表示不限制"
+                      className="font-mono text-xs"
+                    />
+                  </div>
+                </div>
+
+                {/* 开关配置组 */}
+                <div className="mp-well px-3.5 py-2.5 grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2.5">
+                  <label className="flex items-center justify-between gap-2 text-xs text-[var(--fg-secondary)] cursor-pointer">
+                    <span>按类型分类目录</span>
+                    <Switch checked={libraryTypeFolder} onCheckedChange={setLibraryTypeFolder} />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 text-xs text-[var(--fg-secondary)] cursor-pointer">
+                    <span>按二级分类目录</span>
+                    <Switch checked={libraryCategoryFolder} onCheckedChange={setLibraryCategoryFolder} />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 text-xs text-[var(--fg-secondary)] cursor-pointer">
+                    <span>整理后自动刮削</span>
+                    <Switch checked={scrapeEnabled} onCheckedChange={setScrapeEnabled} />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 text-xs text-[var(--fg-secondary)] cursor-pointer">
+                    <span>从历史记录读取</span>
+                    <Switch checked={fromHistory} onCheckedChange={setFromHistory} />
+                  </label>
+                </div>
+              </div>
+
+              {/* ==================== 右栏：实时重命名预览面板 ==================== */}
+              <div className="lg:col-span-5 p-5 bg-[var(--surface-recessed)]/45 flex flex-col gap-4 min-w-0">
+                {/* 顶部栏 */}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[var(--fg-primary)]">
+                    {dryRunList ? (
+                      <>
+                        <Sparkles className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                        <span>全部文件预览（{dryRunStats?.total ?? 0}）</span>
+                      </>
+                    ) : (
+                      <>
+                        <Eye className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                        <span>实时重命名预览</span>
+                        {livePreview.loading ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-normal text-[var(--fg-muted)]">
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                            解析中
+                          </span>
+                        ) : fullLiveTargetPreview ? (
+                          <span
+                            className="h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]/85"
+                            title="预览已就绪"
+                            aria-label="预览已就绪"
+                          />
+                        ) : null}
+                      </>
+                    )}
+                  </div>
+                  {dryRunList ? (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      className="h-6 px-2 text-[11px]"
+                      onClick={() => setDryRunList(null)}
+                    >
+                      返回实时预览
+                    </Button>
+                  ) : fullLiveTargetPreview ? (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      className="h-6 px-2 text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                      onClick={() => void handleCopyPreview()}
+                    >
+                      <Copy className="h-3 w-3" />
+                      复制路径
+                    </Button>
+                  ) : null}
+                </div>
+
+                {/* 批量/目录全量干跑结果视图（直接替换主区，绝不上下重复展示两遍） */}
+                {dryRunList ? (
+                  <div className="flex-1 flex flex-col min-h-[260px] space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="text-[11.5px] text-[var(--fg-muted)] tabular-nums">
+                        成功 {dryRunStats?.ok ?? 0} 项
+                        {(dryRunStats?.fail ?? 0) > 0 ? ` · 失败 ${dryRunStats?.fail} 项` : ''}
+                      </span>
+                      {(dryRunStats?.fail ?? 0) > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setDryRunOnlyFailed(prev => !prev)}
+                          className={cn(
+                            'px-2 py-0.5 rounded text-[11px] cursor-pointer transition-colors',
+                            dryRunOnlyFailed
+                              ? 'bg-[var(--status-err-soft)] text-[var(--status-err)] font-medium'
+                              : 'text-[var(--fg-muted)] hover:text-[var(--fg-primary)]',
+                          )}
+                        >
+                          {dryRunOnlyFailed ? '显示全部' : '仅看失败'}
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex-1 max-h-[420px] overflow-y-auto space-y-1.5 pr-0.5">
+                      {visibleDryRunList.map((p, i) => {
+                        const dstParts = splitPathDisplay(p.target || p.target_path || '')
+                        const srcName = extractBaseName(p.source || p.src || '')
+                        return (
+                          <div
+                            key={i}
+                            className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] px-3 py-2 text-[11.5px] space-y-1"
+                          >
+                            <div className="flex items-center gap-1.5 text-[var(--fg-muted)]">
+                              {p.success === false ? (
+                                <XCircle className="h-3.5 w-3.5 text-[var(--status-err)] shrink-0" />
+                              ) : (
+                                <CheckCircle2 className="h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0" />
+                              )}
+                              <span className="font-mono truncate" title={p.source || p.src || ''}>
+                                {srcName || p.source || p.src || '—'}
+                              </span>
+                            </div>
+                            {p.success === false ? (
+                              <div className="text-[11px] text-[var(--status-err)] pl-5">
+                                {p.message || '识别或目标路径生成失败'}
+                              </div>
+                            ) : (
+                              <div className="pl-5 space-y-0.5 font-mono">
+                                {dstParts.dir && (
+                                  <div className="text-[10.5px] text-[var(--fg-muted)] truncate" title={dstParts.dir}>
+                                    {dstParts.dir}
+                                  </div>
+                                )}
+                                <div className="text-[var(--fg-primary)] font-medium break-words [overflow-wrap:anywhere]">
+                                  {dstParts.name || p.target || p.target_path || '待确认'}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    {/* 区块 1：紧凑媒体身份卡 */}
+                    {(displayTitle || livePreview.parsed) && (
+                      <div className="flex items-start gap-3">
+                        {posterUrl ? (
+                          <img
+                            src={posterUrl}
+                            alt={displayTitle || '媒体海报'}
+                            referrerPolicy="no-referrer"
+                            onError={() => setPosterBroken(true)}
+                            className="w-10 h-[56px] rounded-md object-cover shrink-0 bg-[var(--bg-surface)] ring-1 ring-[var(--border-hairline)]"
+                          />
+                        ) : (
+                          <div className="w-10 h-10 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[var(--fg-secondary)] flex items-center justify-center shrink-0">
+                            {isMovieDisplay ? <Film className="h-4 w-4" /> : <Tv className="h-4 w-4" />}
+                          </div>
+                        )}
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="flex items-baseline gap-1.5 flex-wrap">
+                            <span className="text-[14px] font-semibold text-[var(--fg-primary)] leading-snug">
+                              {displayTitle || '待识别媒体'}
+                            </span>
+                            {displayYear && (
+                              <span className="text-xs font-mono text-[var(--fg-muted)]">({displayYear})</span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[var(--fg-secondary)]">
+                            {displayMediaType && <span>{displayMediaType}</span>}
+                            {displayMediaType && displayCategory && (
+                              <span className="text-[var(--fg-muted)]/50">·</span>
+                            )}
+                            {displayCategory && (
+                              <span className="text-[var(--fg-primary)] font-medium">{displayCategory}</span>
+                            )}
+                            {livePreview.parsed?.season_episode && (
+                              <Badge tone="accent" className="font-mono text-[10.5px] py-0">
+                                {livePreview.parsed.season_episode}
+                              </Badge>
+                            )}
+                            {displayTmdbId && (
+                              <span className="font-mono text-[10.5px] text-[var(--fg-muted)]">
+                                TMDB #{displayTmdbId}
+                              </span>
+                            )}
+                          </div>
+
+                          {techBadges.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                              {techBadges.map(tag => (
+                                <span
+                                  key={tag}
+                                  className="px-1.5 py-[1px] rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)]/60 text-[10px] font-mono text-[var(--fg-muted)]"
+                                >
+                                  {tag}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* 区块 2：一体化「源文件 → 整理流向 → 目标路径」单容器对比卡 */}
+                    <div
+                      data-testid="reorganize-path-card"
+                      className="rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] overflow-hidden divide-y divide-[var(--border-hairline)] text-xs"
+                    >
+                      {/* 上段：源文件 */}
+                      <div className="px-3.5 py-3 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--fg-muted)]">
+                          <span className="inline-flex items-center gap-1.5 font-medium">
+                            <FileVideo className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)]" />
+                            源文件
+                          </span>
+                          <span className="inline-flex items-center gap-1 font-mono text-[10.5px]">
+                            {(firstItem?.storage || 'local') === 'u115' ? (
+                              <Cloud className="h-3 w-3 text-[var(--accent-primary)]" />
+                            ) : (
+                              <HardDrive className="h-3 w-3" />
+                            )}
+                            {srcStorageDisplay}
+                          </span>
+                        </div>
+                        <div className="space-y-0.5">
+                          {sourceParts.dir && (
+                            <div
+                              className="text-[11px] font-mono text-[var(--fg-muted)] truncate"
+                              title={sourceParts.dir}
+                            >
+                              {sourceParts.dir}
+                            </div>
+                          )}
+                          <div
+                            className="text-[12px] font-mono text-[var(--fg-secondary)] leading-relaxed break-words [overflow-wrap:anywhere]"
+                            title={sampleFileName}
+                          >
+                            {sourceParts.name || sampleFileName || '未选中文件'}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* 中段：紧凑流向与策略分隔带 */}
+                      <div className="px-3.5 py-2 bg-[var(--surface-recessed)]/55 flex items-center justify-between gap-2 text-[11px]">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0 text-[var(--fg-muted)]">
+                          <ArrowDown className="h-3.5 w-3.5 text-[var(--accent-primary)] shrink-0" />
+                          <span className="text-[var(--fg-primary)] font-medium truncate">
+                            {targetStorageDisplay}
+                          </span>
+                          <span className="text-[var(--fg-muted)]/50">·</span>
+                          <span>{getTransferTypeLabel(transferType)}</span>
+                          {scrapeEnabled && (
+                            <>
+                              <span className="text-[var(--fg-muted)]/50">·</span>
+                              <span>刮削</span>
+                            </>
+                          )}
+                        </div>
+                        <span className="text-[10.5px] text-[var(--fg-muted)] shrink-0">
+                          {[
+                            libraryTypeFolder ? '类型目录' : null,
+                            libraryCategoryFolder ? '二级分类' : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' + ') || '扁平存放'}
+                        </span>
+                      </div>
+
+                      {/* 下段：目标路径（无绿竖条、中性层级链 + 高对比规范文件名） */}
+                      <div className="px-3.5 py-3 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--fg-secondary)]">
+                          <span className="inline-flex items-center gap-1.5 font-medium">
+                            <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]/85" />
+                            目标路径
+                          </span>
+                        </div>
+
+                        {livePreview.error ? (
+                          <div className="rounded-lg bg-[var(--status-err-soft)] px-3 py-2 text-[11.5px] text-[var(--status-err)]">
+                            {livePreview.error}
+                          </div>
+                        ) : fullLiveTargetPreview ? (
+                          <div className="space-y-2.5">
+                            {/* 极简透明目录层级链 */}
+                            {targetDirCrumbs.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-y-1 gap-x-1 text-[11px] font-mono leading-relaxed">
+                                {targetDirCrumbs.map((seg, idx) => (
+                                  <span
+                                    key={`${seg.label}-${idx}`}
+                                    className="inline-flex items-center gap-1 max-w-full"
+                                  >
+                                    {idx > 0 && (
+                                      <ChevronRight className="h-3 w-3 text-[var(--fg-muted)]/45 shrink-0" />
+                                    )}
+                                    <span
+                                      className={cn(
+                                        'truncate max-w-[240px]',
+                                        seg.isRoot
+                                          ? 'text-[var(--accent-primary)] font-medium'
+                                          : seg.isAuto
+                                            ? 'text-[var(--fg-muted)] italic'
+                                            : 'text-[var(--fg-secondary)]',
+                                      )}
+                                      title={seg.label}
+                                    >
+                                      {seg.label}
+                                    </span>
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+
+                            {/* 规范文件名（柔和凹槽 + 高对比主文字色） */}
+                            <div
+                              data-testid="reorganize-target-filename"
+                              className="rounded-lg bg-[var(--surface-recessed)]/75 border border-[var(--border-hairline)]/80 px-3 py-2 text-[12.5px] font-mono font-medium text-[var(--fg-primary)] leading-[1.6] break-words [overflow-wrap:anywhere]"
+                              title={targetParts.name || fullLiveTargetPreview}
+                            >
+                              {targetParts.name || fullLiveTargetPreview}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="rounded-lg bg-[var(--surface-recessed)]/50 px-3 py-2.5 text-[11.5px] text-[var(--fg-muted)]">
+                            {livePreview.loading
+                              ? '正在通过 NeoLex 引擎解析重命名路径...'
+                              : '调整左侧参数可实时预览整理后的路径与文件名'}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* 命中识别词 */}
+                    {Array.isArray(livePreview.parsed?.apply_words) && livePreview.parsed.apply_words.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="inline-flex items-center gap-1 text-[11px] text-[var(--fg-muted)]">
+                          <Tag className="h-3 w-3" />
+                          命中自定义识别词（{livePreview.parsed.apply_words.length}）
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {livePreview.parsed.apply_words.map((w, idx) => (
+                            <span
+                              key={`${w}-${idx}`}
+                              className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent-primary)] font-mono text-[10.5px]"
+                            >
+                              {w}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* 批量文件队列清单 */}
+                    {effectiveItems.length > 1 && (
+                      <div className="pt-3 border-t border-[var(--mp-hairline)] flex-1 flex flex-col space-y-2 min-h-[120px]">
+                        <div className="text-[11.5px] font-medium text-[var(--fg-secondary)]">
+                          待整理项目列表（共 {effectiveItems.length} 项）
+                        </div>
+                        <div className="max-h-48 overflow-y-auto space-y-1 pr-0.5">
+                          {effectiveItems.map((it, idx) => (
+                            <div
+                              key={`${it.path}-${idx}`}
+                              className="rounded-md bg-[var(--bg-surface)]/75 border border-[var(--border-hairline)] px-2.5 py-1.5 flex items-center gap-2 text-[11px] font-mono text-[var(--fg-secondary)]"
+                            >
+                              <span className="text-[10px] text-[var(--fg-muted)] tabular-nums w-4 shrink-0">
+                                {idx + 1}.
+                              </span>
+                              <span className="truncate" title={it.path}>
+                                {it.name || extractBaseName(it.path)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+          </DialogBody>
+
+          <DialogFooter>
+            <Button variant="ghost" size="sm" disabled={transferMut.isPending} onClick={() => onOpenChange(false)}>
+              取消
+            </Button>
+            {isBatchOrDirMode && (
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={transferMut.isPending && transferMut.variables === true}
+                disabled={effectiveItems.length === 0 || transferMut.isPending}
+                onClick={() => transferMut.mutate(true)}
+              >
+                预览全部文件
+              </Button>
+            )}
+            <Button
+              variant="primary"
+              size="sm"
+              loading={transferMut.isPending && transferMut.variables === false}
+              disabled={effectiveItems.length === 0 || transferMut.isPending}
+              onClick={() => transferMut.mutate(false)}
+            >
+              执行整理
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* 目标目录实时树形选择器（本地存储 / 115 网盘通用） */}
+      <StoragePathPickerDialog
+        open={pathPickerOpen}
+        onOpenChange={setPathPickerOpen}
+        storage={targetStorage}
+        initialPath={targetPath || '/'}
+        storageOptions={storageSelectOptions}
+        presets={directories.map(d => ({ value: d.value, label: d.label, storage: d.storage }))}
+        onSelect={({ storage: pickedStorage, path: pickedPath }) => {
+          setTargetPath(pickedPath)
+          if (pickedStorage) {
+            setTargetStorage(pickedStorage)
+            if (pickedStorage === 'u115' && (transferType === 'link' || transferType === 'softlink')) {
+              setTransferType('move')
+            }
+          }
+        }}
+      />
+    </>
+  )
+}

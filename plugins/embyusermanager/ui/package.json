@@ -1,0 +1,9 @@
+{
+  "name": "embyusermanager-ui",
+  "private": true,
+  "version": "2.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "node ../../../web/node_modules/vite/bin/vite.js build --config ./vite.config.ts"
+  }
+}

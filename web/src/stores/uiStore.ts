@@ -1,0 +1,373 @@
+import { create } from 'zustand'
+import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware'
+
+const safeLocalStorage: StateStorage = {
+  getItem: name => {
+    try {
+      if (typeof window !== 'undefined' && typeof window.localStorage?.getItem === 'function') {
+        return window.localStorage.getItem(name)
+      }
+    } catch {
+      // ignore
+    }
+    return null
+  },
+  setItem: (name, value) => {
+    try {
+      if (typeof window !== 'undefined' && typeof window.localStorage?.setItem === 'function') {
+        window.localStorage.setItem(name, value)
+      }
+    } catch {
+      // ignore
+    }
+  },
+  removeItem: name => {
+    try {
+      if (typeof window !== 'undefined' && typeof window.localStorage?.removeItem === 'function') {
+        window.localStorage.removeItem(name)
+      }
+    } catch {
+      // ignore
+    }
+  },
+}
+
+export type ThemeMode = 'dark' | 'light'
+export type ThemePreference = 'dark' | 'light' | 'system'
+export type NavLayoutMode = 'vertical' | 'collapsed' | 'horizontal'
+export type DensityMode = 'default' | 'compact'
+export type ContentWidthMode = 'standard' | 'wide' | 'full'
+
+// 1:1 复刻旧版 ThemeCustomizer 的 12 色强调色预设
+export const DEFAULT_DARK_ACCENT = '#8B7CF6'
+export const DEFAULT_LIGHT_ACCENT = '#6E5DCF'
+
+export const ACCENT_PRESETS: Array<{ hex: string; name: string }> = [
+  { hex: '#8B7CF6', name: '鸢尾紫（默认）' },
+  { hex: '#3F51B5', name: '靛蓝' },
+  { hex: '#1976D2', name: '钴蓝' },
+  { hex: '#00BCD4', name: '青蓝' },
+  { hex: '#009688', name: '松石绿' },
+  { hex: '#3FB984', name: '翡翠绿' },
+  { hex: '#E5A93B', name: '琥珀金' },
+  { hex: '#FF9800', name: '落日橙' },
+  { hex: '#F46868', name: '珊瑚红' },
+  { hex: '#E91E63', name: '洋红' },
+  { hex: '#58A6FF', name: '天穹蓝' },
+  { hex: '#607D8B', name: '蓝灰' },
+]
+
+export type BentoWidgetId =
+  | 'storage'
+  | 'cloud115'
+  | 'mediaStatistic'
+  | 'mediaRecommend'
+  | 'recentImports'
+  | 'speed'
+  | 'scheduler'
+  | 'neowarp'
+  | 'weeklyOverview'
+  | 'cpu'
+  | 'memory'
+  | 'network'
+  | 'library'
+  | 'playing'
+  | 'latest'
+  | 'quickActions'
+  | 'systemInfo'
+  | 'downloader'
+  | 'recent'
+  | 'pending_actions'
+
+export interface BentoWidgetPref {
+  id: BentoWidgetId
+  label: string
+  visible: boolean
+}
+
+// 默认开启高频核心卡（含 115 网盘与 Neo-Warp 直链反代，每行严密对齐 12 列网格），其余卡片在编辑模式一键加入
+export const DEFAULT_BENTO_WIDGETS: BentoWidgetPref[] = [
+  { id: 'storage', label: '存储空间', visible: true },
+  { id: 'mediaStatistic', label: '媒体统计', visible: true },
+  { id: 'mediaRecommend', label: '推荐媒体', visible: true },
+  { id: 'recentImports', label: '近期入库', visible: true },
+  { id: 'cloud115', label: '115 网盘', visible: true },
+  { id: 'neowarp', label: '302 直链反代', visible: true },
+  { id: 'speed', label: '实时速率', visible: true },
+  { id: 'scheduler', label: '后台任务', visible: true },
+  { id: 'library', label: '媒体库', visible: true },
+  { id: 'latest', label: '最近入库海报', visible: true },
+  { id: 'playing', label: '继续观看', visible: false },
+  { id: 'weeklyOverview', label: '近 7 天入库', visible: false },
+  { id: 'cpu', label: 'CPU 占用', visible: false },
+  { id: 'memory', label: '内存占用', visible: false },
+  { id: 'network', label: '网络流量', visible: false },
+  { id: 'quickActions', label: '快捷工具', visible: false },
+  { id: 'systemInfo', label: '系统信息', visible: false },
+]
+
+export interface LogModalState {
+  open: boolean
+  scope: string
+  traceId?: string
+  search?: string
+}
+
+interface UIState {
+  theme: ThemeMode
+  themePreference: ThemePreference
+  accentColor: string
+  navLayout: NavLayoutMode
+  density: DensityMode
+  contentWidth: ContentWidthMode
+  sidebarCollapsed: boolean
+  privacyMode: boolean
+  customizerOpen: boolean
+  mobileMoreOpen: boolean
+  logModal: LogModalState
+  bentoWidgets: BentoWidgetPref[]
+
+  setTheme: (theme: ThemeMode) => void
+  setThemePreference: (pref: ThemePreference) => void
+  toggleTheme: () => void
+  setAccentColor: (hex: string) => void
+  setNavLayout: (layout: NavLayoutMode) => void
+  setDensity: (density: DensityMode) => void
+  setContentWidth: (width: ContentWidthMode) => void
+  toggleSidebar: () => void
+  setSidebarCollapsed: (v: boolean) => void
+  setPrivacyMode: (v: boolean) => void
+  togglePrivacyMode: () => void
+  setCustomizerOpen: (v: boolean) => void
+  setMobileMoreOpen: (v: boolean) => void
+  resetAppearance: () => void
+  openLogModal: (opts?: Partial<Omit<LogModalState, 'open'>>) => void
+  closeLogModal: () => void
+  toggleBentoWidget: (id: BentoWidgetId) => void
+  setBentoWidgetsVisible: (visibleIds: BentoWidgetId[]) => void
+  moveBentoWidget: (id: BentoWidgetId, dir: 'up' | 'down') => void
+  resetBentoWidgets: () => void
+}
+
+function resolveSystemTheme(): ThemeMode {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return 'dark'
+  return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
+}
+
+function hexLuminance(hex: string): number {
+  const clean = hex.replace('#', '')
+  if (clean.length !== 6) return 0.3
+  const r = parseInt(clean.slice(0, 2), 16) / 255
+  const g = parseInt(clean.slice(2, 4), 16) / 255
+  const b = parseInt(clean.slice(4, 6), 16) / 255
+  return 0.299 * r + 0.587 * g + 0.114 * b
+}
+
+export function applyAccentToDocument(hex: string, resolvedTheme: ThemeMode) {
+  if (typeof document === 'undefined') return
+  const root = document.documentElement
+  const effectiveHex =
+    hex.toUpperCase() === DEFAULT_DARK_ACCENT.toUpperCase() && resolvedTheme === 'light'
+      ? DEFAULT_LIGHT_ACCENT
+      : hex
+  root.style.setProperty('--accent-primary', effectiveHex)
+  root.style.setProperty('--accent-fg', hexLuminance(effectiveHex) > 0.68 ? '#181A22' : '#FFFFFF')
+}
+
+export function applyThemeToDocument(theme: ThemeMode, accentColor?: string) {
+  if (typeof document === 'undefined') return
+  const root = document.documentElement
+  root.classList.remove('dark', 'light')
+  root.classList.add(theme)
+  root.dataset.theme = theme
+  const meta = document.querySelector('meta[name="theme-color"]')
+  if (meta) {
+    meta.setAttribute('content', theme === 'dark' ? '#0d0e11' : '#eceef4')
+  }
+  if (accentColor) {
+    applyAccentToDocument(accentColor, theme)
+  }
+  try {
+    localStorage.setItem('mp-neo-theme', theme)
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function applyDensityToDocument(density: DensityMode) {
+  if (typeof document === 'undefined') return
+  document.documentElement.dataset.density = density
+}
+
+export function applyContentWidthToDocument(contentWidth: ContentWidthMode) {
+  if (typeof document === 'undefined') return
+  document.documentElement.dataset.contentWidth = contentWidth
+}
+
+export function applyPrivacyModeToDocument(enabled: boolean) {
+  if (typeof document === 'undefined') return
+  if (enabled) {
+    document.documentElement.dataset.privacy = 'true'
+  } else {
+    delete document.documentElement.dataset.privacy
+  }
+}
+
+export const useUIStore = create<UIState>()(
+  persist(
+    (set, get) => ({
+      theme: 'dark',
+      themePreference: 'dark',
+      accentColor: DEFAULT_DARK_ACCENT,
+      navLayout: 'vertical',
+      density: 'default',
+      contentWidth: 'standard',
+      sidebarCollapsed: false,
+      privacyMode: false,
+      customizerOpen: false,
+      mobileMoreOpen: false,
+      logModal: { open: false, scope: 'all' },
+      bentoWidgets: DEFAULT_BENTO_WIDGETS,
+
+      setTheme: theme => {
+        applyThemeToDocument(theme, get().accentColor)
+        set({ theme, themePreference: theme })
+      },
+      setThemePreference: pref => {
+        const resolved = pref === 'system' ? resolveSystemTheme() : pref
+        applyThemeToDocument(resolved, get().accentColor)
+        set({ themePreference: pref, theme: resolved })
+      },
+      toggleTheme: () => {
+        const next: ThemeMode = get().theme === 'dark' ? 'light' : 'dark'
+        applyThemeToDocument(next, get().accentColor)
+        set({ theme: next, themePreference: next })
+      },
+      setAccentColor: hex => {
+        const normalized = /^#[0-9a-fA-F]{6}$/.test(hex) ? hex.toUpperCase() : DEFAULT_DARK_ACCENT
+        applyAccentToDocument(normalized, get().theme)
+        set({ accentColor: normalized })
+      },
+      setNavLayout: navLayout => {
+        set({
+          navLayout,
+          sidebarCollapsed: navLayout === 'collapsed',
+        })
+      },
+      setDensity: density => {
+        applyDensityToDocument(density)
+        set({ density })
+      },
+      setContentWidth: contentWidth => {
+        applyContentWidthToDocument(contentWidth)
+        set({ contentWidth })
+      },
+      toggleSidebar: () =>
+        set(s => {
+          const nextCollapsed = !s.sidebarCollapsed
+          return {
+            sidebarCollapsed: nextCollapsed,
+            navLayout: s.navLayout === 'horizontal' ? 'horizontal' : nextCollapsed ? 'collapsed' : 'vertical',
+          }
+        }),
+      setSidebarCollapsed: sidebarCollapsed =>
+        set(s => ({
+          sidebarCollapsed,
+          navLayout: s.navLayout === 'horizontal' ? 'horizontal' : sidebarCollapsed ? 'collapsed' : 'vertical',
+        })),
+      setPrivacyMode: privacyMode => {
+        applyPrivacyModeToDocument(privacyMode)
+        set({ privacyMode })
+      },
+      togglePrivacyMode: () => {
+        const next = !get().privacyMode
+        applyPrivacyModeToDocument(next)
+        set({ privacyMode: next })
+      },
+      setCustomizerOpen: customizerOpen => set({ customizerOpen }),
+      setMobileMoreOpen: mobileMoreOpen => set({ mobileMoreOpen }),
+      resetAppearance: () => {
+        applyThemeToDocument('dark', DEFAULT_DARK_ACCENT)
+        applyContentWidthToDocument('standard')
+        set({
+          theme: 'dark',
+          themePreference: 'dark',
+          accentColor: DEFAULT_DARK_ACCENT,
+          navLayout: 'vertical',
+          sidebarCollapsed: false,
+          contentWidth: 'standard',
+        })
+      },
+
+      openLogModal: opts =>
+        set({
+          logModal: {
+            open: true,
+            scope: opts?.scope || 'all',
+            traceId: opts?.traceId,
+            search: opts?.search,
+          },
+        }),
+      closeLogModal: () => set(s => ({ logModal: { ...s.logModal, open: false } })),
+
+      toggleBentoWidget: id =>
+        set(s => ({
+          bentoWidgets: s.bentoWidgets.map(w => (w.id === id ? { ...w, visible: !w.visible } : w)),
+        })),
+      setBentoWidgetsVisible: visibleIds =>
+        set(s => {
+          const vis = new Set(visibleIds)
+          return {
+            bentoWidgets: s.bentoWidgets.map(w => ({ ...w, visible: vis.has(w.id) })),
+          }
+        }),
+      moveBentoWidget: (id, dir) =>
+        set(s => {
+          const idx = s.bentoWidgets.findIndex(w => w.id === id)
+          if (idx < 0) return s
+          const target = dir === 'up' ? idx - 1 : idx + 1
+          if (target < 0 || target >= s.bentoWidgets.length) return s
+          const next = [...s.bentoWidgets]
+          ;[next[idx], next[target]] = [next[target], next[idx]]
+          return { bentoWidgets: next }
+        }),
+      resetBentoWidgets: () => set({ bentoWidgets: DEFAULT_BENTO_WIDGETS }),
+    }),
+    {
+      name: 'mp-neo-ui',
+      storage: createJSONStorage(() => safeLocalStorage),
+      partialize: state => ({
+        theme: state.theme,
+        themePreference: state.themePreference,
+        accentColor: state.accentColor,
+        navLayout: state.navLayout,
+        density: state.density,
+        contentWidth: state.contentWidth,
+        sidebarCollapsed: state.sidebarCollapsed,
+        privacyMode: state.privacyMode,
+        bentoWidgets: state.bentoWidgets,
+      }),
+      onRehydrateStorage: () => state => {
+        if (state) {
+          const resolved = state.themePreference === 'system' ? resolveSystemTheme() : state.theme || 'dark'
+          applyThemeToDocument(resolved, state.accentColor || DEFAULT_DARK_ACCENT)
+          applyDensityToDocument(state.density || 'default')
+          applyContentWidthToDocument(state.contentWidth || 'standard')
+          applyPrivacyModeToDocument(Boolean(state.privacyMode))
+          // 合并新增默认仪表盘组件，避免旧版 localStorage 丢失新卡片
+          if (Array.isArray(state.bentoWidgets)) {
+            const existing = new Set(state.bentoWidgets.map(w => w.id))
+            const validIds = new Set(DEFAULT_BENTO_WIDGETS.map(w => w.id))
+            const cleaned = state.bentoWidgets.filter(w => validIds.has(w.id))
+            for (const def of DEFAULT_BENTO_WIDGETS) {
+              if (!existing.has(def.id)) cleaned.push(def)
+            }
+            if (cleaned.length !== state.bentoWidgets.length) {
+              state.bentoWidgets = cleaned
+            }
+          }
+        }
+      },
+    },
+  ),
+)

@@ -1,0 +1,268 @@
+import React from 'react'
+import * as DialogPrimitive from '@radix-ui/react-dialog'
+import * as DropdownMenuPrimitive from '@radix-ui/react-dropdown-menu'
+import * as PopoverPrimitive from '@radix-ui/react-popover'
+import * as TooltipPrimitive from '@radix-ui/react-tooltip'
+import { X } from 'lucide-react'
+import { Button } from './Primitives'
+import { cn } from '../cn'
+
+export const Dialog = DialogPrimitive.Root
+export const DialogTrigger = DialogPrimitive.Trigger
+export const DialogClose = DialogPrimitive.Close
+
+export function DialogContent({
+  className,
+  children,
+  size = 'md',
+  hideClose = false,
+  ...props
+}: React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & {
+  size?: 'sm' | 'md' | 'lg' | 'xl' | 'full'
+  hideClose?: boolean
+}) {
+  return (
+    <DialogPrimitive.Portal>
+      {/* 严格零 backdrop-filter / blur，纯冷静墨黑半透明遮罩 */}
+      <DialogPrimitive.Overlay className="fixed inset-0 z-[var(--z-modal)] bg-[var(--overlay-scrim)] mp-anim-fade-in" />
+      <DialogPrimitive.Content
+        className={cn(
+          'fixed left-1/2 top-1/2 z-[var(--z-modal)] -translate-x-1/2 -translate-y-1/2 w-[calc(100vw-24px)] max-h-[88vh] flex flex-col rounded-[14px] bg-[var(--bg-surface)] border border-[var(--border-strong)] [box-shadow:var(--overlay-shadow)] text-[var(--fg-primary)] focus:outline-none mp-anim-dialog-in',
+          {
+            'max-w-md': size === 'sm',
+            'max-w-xl': size === 'md',
+            'max-w-3xl': size === 'lg',
+            'max-w-5xl': size === 'xl',
+            'max-w-[92vw] h-[86vh]': size === 'full',
+          },
+          className,
+        )}
+        {...props}
+      >
+        {children}
+        {!hideClose && (
+          <DialogPrimitive.Close
+            aria-label="关闭"
+            className="absolute right-3.5 top-3.5 rounded-lg p-1.5 text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+          >
+            <X className="h-4 w-4" />
+          </DialogPrimitive.Close>
+        )}
+      </DialogPrimitive.Content>
+    </DialogPrimitive.Portal>
+  )
+}
+
+export function DialogHeader({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return <div className={cn('px-5 py-4 border-b border-[var(--border-subtle)] pr-11 shrink-0', className)} {...props} />
+}
+
+export function DialogTitle({ className, ...props }: React.ComponentPropsWithoutRef<typeof DialogPrimitive.Title>) {
+  return <DialogPrimitive.Title className={cn('text-[16px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)]', className)} {...props} />
+}
+
+export function DialogDescription({ className, ...props }: React.ComponentPropsWithoutRef<typeof DialogPrimitive.Description>) {
+  return <DialogPrimitive.Description className={cn('mt-0.5 text-xs text-[var(--fg-muted)]', className)} {...props} />
+}
+
+export function DialogBody({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return <div className={cn('px-5 py-4 overflow-y-auto flex-1', className)} {...props} />
+}
+
+export function DialogFooter({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) {
+  return (
+    <div
+      className={cn('px-5 py-3.5 border-t border-[var(--border-subtle)] flex items-center justify-end gap-2 shrink-0', className)}
+      {...props}
+    />
+  )
+}
+
+export function Drawer({
+  open,
+  onOpenChange,
+  title,
+  description,
+  side = 'right',
+  children,
+}: {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  title: string
+  description?: string
+  side?: 'right' | 'bottom'
+  children: React.ReactNode
+}) {
+  return (
+    <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
+      <DialogPrimitive.Portal>
+        <DialogPrimitive.Overlay className="fixed inset-0 z-[var(--z-drawer)] bg-[var(--overlay-scrim)] mp-anim-fade-in" />
+        <DialogPrimitive.Content
+          className={cn(
+            'fixed z-[var(--z-drawer)] bg-[var(--bg-surface)] border-[var(--border-strong)] [box-shadow:var(--overlay-shadow)] flex flex-col focus:outline-none',
+            side === 'right'
+              ? 'right-0 top-0 bottom-0 w-[min(460px,92vw)] border-l mp-anim-drawer-right'
+              : 'left-0 right-0 bottom-0 max-h-[82vh] rounded-t-2xl border-t pb-[env(safe-area-inset-bottom)] mp-anim-drawer-bottom',
+          )}
+        >
+          <div className="px-5 py-4 border-b border-[var(--border-subtle)] flex items-start justify-between gap-3 shrink-0">
+            <div>
+              <DialogPrimitive.Title className="text-[16px] font-semibold text-[var(--fg-primary)]">{title}</DialogPrimitive.Title>
+              {description && (
+                <DialogPrimitive.Description className="mt-0.5 text-xs text-[var(--fg-muted)]">{description}</DialogPrimitive.Description>
+              )}
+            </div>
+            <DialogPrimitive.Close
+              aria-label="关闭"
+              className="rounded-lg p-1.5 text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </DialogPrimitive.Close>
+          </div>
+          <div className="p-5 overflow-y-auto flex-1">{children}</div>
+        </DialogPrimitive.Content>
+      </DialogPrimitive.Portal>
+    </DialogPrimitive.Root>
+  )
+}
+
+export const DropdownMenu = DropdownMenuPrimitive.Root
+export const DropdownMenuTrigger = DropdownMenuPrimitive.Trigger
+
+export function DropdownMenuContent({
+  className,
+  sideOffset = 6,
+  ...props
+}: React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Content>) {
+  return (
+    <DropdownMenuPrimitive.Portal>
+      <DropdownMenuPrimitive.Content
+        sideOffset={sideOffset}
+        className={cn(
+          'z-[var(--z-popover)] min-w-44 overflow-hidden rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] p-1 text-[var(--fg-primary)]',
+          className,
+        )}
+        {...props}
+      />
+    </DropdownMenuPrimitive.Portal>
+  )
+}
+
+export function DropdownMenuItem({
+  className,
+  danger,
+  ...props
+}: React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Item> & { danger?: boolean }) {
+  return (
+    <DropdownMenuPrimitive.Item
+      className={cn(
+        'flex items-center gap-2 rounded-[7px] px-2.5 py-[6px] text-[12.5px] leading-4 outline-none transition-colors cursor-pointer select-none [&>svg]:h-3.5 [&>svg]:w-3.5 [&>svg]:shrink-0',
+        danger
+          ? 'text-[var(--status-err)] hover:bg-[var(--status-err-soft)] focus:bg-[var(--status-err-soft)]'
+          : 'text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] focus:bg-[var(--tile-hover-bg)] [&>svg]:text-[var(--fg-muted)] hover:[&>svg]:text-[var(--fg-primary)]',
+        className,
+      )}
+      {...props}
+    />
+  )
+}
+
+export function DropdownMenuSeparator({ className }: { className?: string }) {
+  return <DropdownMenuPrimitive.Separator className={cn('my-1 h-px bg-[var(--border-subtle)]', className)} />
+}
+
+export const Popover = PopoverPrimitive.Root
+export const PopoverTrigger = PopoverPrimitive.Trigger
+
+export function PopoverContent({
+  className,
+  sideOffset = 6,
+  ...props
+}: React.ComponentPropsWithoutRef<typeof PopoverPrimitive.Content>) {
+  return (
+    <PopoverPrimitive.Portal>
+      <PopoverPrimitive.Content
+        sideOffset={sideOffset}
+        className={cn(
+          'z-[var(--z-popover)] rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] p-3 text-[var(--fg-primary)] outline-none',
+          className,
+        )}
+        {...props}
+      />
+    </PopoverPrimitive.Portal>
+  )
+}
+
+export const TooltipProvider = TooltipPrimitive.Provider
+export const Tooltip = TooltipPrimitive.Root
+export const TooltipTrigger = TooltipPrimitive.Trigger
+
+export function TooltipContent({
+  className,
+  sideOffset = 6,
+  ...props
+}: React.ComponentPropsWithoutRef<typeof TooltipPrimitive.Content>) {
+  return (
+    <TooltipPrimitive.Portal>
+      <TooltipPrimitive.Content
+        sideOffset={sideOffset}
+        className={cn(
+          'z-[var(--z-popover)] rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] px-2.5 py-1 text-xs text-[var(--fg-primary)]',
+          className,
+        )}
+        {...props}
+      />
+    </TooltipPrimitive.Portal>
+  )
+}
+
+export interface ConfirmDialogProps {
+  open: boolean
+  onOpenChange: (open: boolean) => void
+  title: string
+  description?: React.ReactNode
+  confirmText?: string
+  cancelText?: string
+  tone?: 'danger' | 'primary'
+  loading?: boolean
+  onConfirm: () => void | Promise<void>
+}
+
+/**
+ * 统一二次确认弹窗原语：替代原生 window.confirm 与业务层手写重复确认弹窗。
+ */
+export function ConfirmDialog({
+  open,
+  onOpenChange,
+  title,
+  description,
+  confirmText = '确认',
+  cancelText = '取消',
+  tone = 'danger',
+  loading = false,
+  onConfirm,
+}: ConfirmDialogProps) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent size="sm">
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          {description && <DialogDescription>{description}</DialogDescription>}
+        </DialogHeader>
+        <DialogFooter>
+          <Button variant="ghost" size="sm" disabled={loading} onClick={() => onOpenChange(false)}>
+            {cancelText}
+          </Button>
+          <Button
+            variant={tone === 'danger' ? 'danger' : 'primary'}
+            size="sm"
+            loading={loading}
+            onClick={() => void onConfirm()}
+          >
+            {confirmText}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  )
+}

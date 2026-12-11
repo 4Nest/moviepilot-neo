@@ -1,0 +1,642 @@
+package chain
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/4Nest/moviepilot-neo-go/internal/db"
+	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
+	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
+)
+
+// MetadataAggregatorAdapter 将 L2 metadata.Aggregator 适配为 L3 chain.MetadataGateway。
+type MetadataAggregatorAdapter struct {
+	agg  *metadata.Aggregator
+	tmdb *metadata.TMDBClient
+}
+
+// NewMetadataAggregatorAdapter 创建元数据聚合器适配器。
+func NewMetadataAggregatorAdapter(agg *metadata.Aggregator, tmdb *metadata.TMDBClient) *MetadataAggregatorAdapter {
+	return &MetadataAggregatorAdapter{agg: agg, tmdb: tmdb}
+}
+
+func (a *MetadataAggregatorAdapter) SearchMedia(ctx context.Context, keyword string, mtype domain.MediaType, page int) ([]domain.MediaInfo, error) {
+	if a.tmdb != nil && a.tmdb.IsConfigured() {
+		items, err := a.tmdb.Search(ctx, keyword, mtype, "", page)
+		if (err != nil || len(items) == 0) && page <= 1 {
+			for _, alt := range buildMediaSearchFallbacks(keyword) {
+				if altItems, altErr := a.tmdb.Search(ctx, alt, mtype, "", page); altErr == nil && len(altItems) > 0 {
+					items, err = altItems, nil
+					break
+				}
+			}
+		}
+		if err == nil && len(items) > 0 {
+			out := make([]domain.MediaInfo, 0, len(items))
+			for _, it := range items {
+				out = append(out, it.ToMediaInfo())
+			}
+			if page <= 1 && len(out) > 1 {
+				rankMediaSearchItems(keyword, out)
+			}
+			return out, nil
+		}
+	}
+	if a.agg == nil {
+		return nil, nil
+	}
+	res, err := a.agg.Scrape(ctx, metadata.ScrapeQuery{Title: keyword, MediaType: mtype})
+	if err != nil || res == nil || res.Media == nil {
+		return nil, err
+	}
+	return []domain.MediaInfo{*res.Media}, nil
+}
+
+func (a *MetadataAggregatorAdapter) RecognizeMedia(ctx context.Context, parsed *domain.ParsedMedia) (*domain.MediaInfo, error) {
+	if a.agg == nil || parsed == nil {
+		return nil, nil
+	}
+	q := metadata.ScrapeQuery{
+		Title:          firstNonEmptyStr(parsed.Title, parsed.CNName, parsed.ENName),
+		CNName:         parsed.CNName,
+		ENName:         parsed.ENName,
+		SubtitleCNName: parsed.SubtitleCNName,
+		OriginalTitle:  parsed.OriginalName,
+		Year:           parsed.Year,
+		MediaType:      parsed.Type,
+		EpisodeGroup:   parsed.EpisodeGroup,
+		RecognizeMode:  true,
+	}
+	if parsed.BeginSeason != nil {
+		q.Season = *parsed.BeginSeason
+	}
+	if parsed.ExplicitTMDBID != nil {
+		q.TMDBID = *parsed.ExplicitTMDBID
+	}
+	if parsed.ExplicitDoubanID != "" {
+		q.DoubanID = parsed.ExplicitDoubanID
+	}
+	if parsed.ExplicitBangumiID != nil {
+		q.BangumiID = *parsed.ExplicitBangumiID
+	}
+	if parsed.ExplicitAnilistID != nil {
+		q.AniListID = *parsed.ExplicitAnilistID
+	}
+	res, err := a.agg.Scrape(ctx, q)
+	if err != nil || res == nil {
+		return nil, err
+	}
+	return res.Media, nil
+}
+
+func (a *MetadataAggregatorAdapter) GetMediaDetail(ctx context.Context, source string, mediaID string, mtype domain.MediaType) (*domain.MediaInfo, error) {
+	if a.agg == nil {
+		return nil, nil
+	}
+	q := metadata.ScrapeQuery{MediaType: mtype, IncludeCalendar: true}
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case metadata.SourceTMDB, "themoviedb", "tmdb_id":
+		q.TMDBID, _ = strconv.Atoi(mediaID)
+	case metadata.SourceDouban:
+		q.DoubanID = mediaID
+	case metadata.SourceTVDB:
+		q.TVDBID = mediaID
+	case metadata.SourceBangumi:
+		q.BangumiID, _ = strconv.Atoi(mediaID)
+	case metadata.SourceAniList:
+		q.AniListID, _ = strconv.Atoi(mediaID)
+	}
+	res, err := a.agg.Scrape(ctx, q)
+	if err != nil || res == nil {
+		return nil, err
+	}
+	return res.Media, nil
+}
+
+func (a *MetadataAggregatorAdapter) GetEpisodeAirDates(ctx context.Context, tmdbID int, bangumiID int, season int, episodeGroup string) ([]EpisodeAirDate, error) {
+	if a.agg == nil {
+		return nil, nil
+	}
+	res, err := a.agg.Scrape(ctx, metadata.ScrapeQuery{
+		MediaType:       domain.MediaTypeTV,
+		TMDBID:          tmdbID,
+		BangumiID:       bangumiID,
+		Season:          season,
+		EpisodeGroup:    episodeGroup,
+		IncludeCalendar: true,
+	})
+	if err != nil || res == nil {
+		return nil, err
+	}
+	out := make([]EpisodeAirDate, 0, len(res.Calendar))
+	for _, ep := range res.Calendar {
+		out = append(out, EpisodeAirDate{
+			SeasonNumber:  ep.Season,
+			EpisodeNumber: ep.Episode,
+			Name:          ep.Name,
+			AirDate:       ep.AirDate,
+		})
+	}
+	return out, nil
+}
+
+func (a *MetadataAggregatorAdapter) GetEpisodeGroups(ctx context.Context, tmdbID int) ([]EpisodeGroupSummary, error) {
+	if a.tmdb == nil || tmdbID <= 0 {
+		return nil, nil
+	}
+	detail, err := a.tmdb.GetDetail(ctx, domain.MediaTypeTV, tmdbID, 0, "")
+	if err != nil || detail == nil {
+		return nil, err
+	}
+	out := make([]EpisodeGroupSummary, 0, len(detail.EpisodeGroups))
+	for _, g := range detail.EpisodeGroups {
+		out = append(out, EpisodeGroupSummary{
+			ID:           g.ID,
+			Name:         g.Name,
+			Type:         g.Type,
+			EpisodeCount: g.EpisodeCount,
+			GroupCount:   g.GroupCount,
+		})
+	}
+	return out, nil
+}
+
+func (a *MetadataAggregatorAdapter) Discover(ctx context.Context, provider string, category string, params map[string]string) ([]domain.MediaInfo, error) {
+	if a.agg == nil {
+		return nil, nil
+	}
+	req := metadata.DiscoverRequest{
+		Category: category,
+	}
+	if strings.TrimSpace(provider) != "" {
+		req.Sources = []string{strings.ToLower(strings.TrimSpace(provider))}
+	}
+	if p := params["page"]; p != "" {
+		req.Page, _ = strconv.Atoi(p)
+	}
+	if mt := params["media_type"]; mt != "" {
+		req.MediaType = domain.NormalizeMediaType(mt)
+	}
+	items, err := a.agg.Discover(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]domain.MediaInfo, 0, len(items))
+	for _, it := range items {
+		out = append(out, it.ToMediaInfo())
+	}
+	return out, nil
+}
+
+// DownloaderDispatcherAdapter 将 L2 downloader.MultiManager 适配为 L3 chain.SubscribeDownloadDispatcher，
+// 支持带站点 Cookie/UA 预拉取私有 PT .torrent 字节并自动落盘 downloadhistory 供下载管理与整理回消。
+type DownloaderDispatcherAdapter struct {
+	mgr        *downloader.MultiManager
+	db         *db.DB
+	httpClient *http.Client
+	logger     *slog.Logger
+}
+
+// NewDownloaderDispatcherAdapter 创建下载器多实例分发适配器。
+func NewDownloaderDispatcherAdapter(mgr *downloader.MultiManager) *DownloaderDispatcherAdapter {
+	return &DownloaderDispatcherAdapter{mgr: mgr}
+}
+
+// WithLogger 注入下载推送日志记录器。
+func (d *DownloaderDispatcherAdapter) WithLogger(l *slog.Logger) *DownloaderDispatcherAdapter {
+	d.logger = l
+	return d
+}
+
+// WithHistoryDB 绑定数据库实例，使订阅自动下单成功后自动写入 downloadhistory 表。
+func (d *DownloaderDispatcherAdapter) WithHistoryDB(database *db.DB) *DownloaderDispatcherAdapter {
+	d.db = database
+	return d
+}
+
+// WithHTTPClient 自定义用于预拉取 .torrent 的 HTTP 客户端（便于代理注入或单测）。
+func (d *DownloaderDispatcherAdapter) WithHTTPClient(cli *http.Client) *DownloaderDispatcherAdapter {
+	d.httpClient = cli
+	return d
+}
+
+func (d *DownloaderDispatcherAdapter) fetchTorrentForSubscribe(ctx context.Context, tor domain.TorrentInfo) ([]byte, string, error) {
+	uri := strings.TrimSpace(tor.Enclosure)
+	if uri == "" {
+		return nil, "", errors.New("种子下载链接为空")
+	}
+	var magnetRedirect string
+	cli := d.httpClient
+	if cli == nil {
+		cli = &http.Client{
+			Timeout: 20 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if strings.HasPrefix(strings.ToLower(req.URL.String()), "magnet:") {
+					magnetRedirect = req.URL.String()
+					return http.ErrUseLastResponse
+				}
+				if len(via) >= 6 {
+					return errors.New("下载种子重定向次数过多")
+				}
+				return nil
+			},
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	ua := strings.TrimSpace(tor.SiteUA)
+	if ua == "" {
+		ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	}
+	req.Header.Set("User-Agent", ua)
+	if cookie := strings.TrimSpace(tor.SiteCookie); cookie != "" {
+		req.Header.Set("Cookie", cookie)
+	}
+	if ref := strings.TrimSpace(tor.PageURL); ref != "" {
+		req.Header.Set("Referer", ref)
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		if magnetRedirect != "" {
+			return nil, magnetRedirect, nil
+		}
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if loc := strings.TrimSpace(resp.Header.Get("Location")); strings.HasPrefix(strings.ToLower(loc), "magnet:") {
+		return nil, loc, nil
+	}
+	if magnetRedirect != "" {
+		return nil, magnetRedirect, nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, "", fmt.Errorf("抓取种子返回 HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+	if err != nil {
+		return nil, "", err
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != 'd' {
+		return nil, "", errors.New("抓取结果非有效 .torrent（可能站点未登录或被风控拦截）")
+	}
+	return data, "", nil
+}
+
+func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub *SubscribeRecord, tor domain.TorrentInfo, versionID string) (string, error) {
+	if d.mgr == nil {
+		return "", fmt.Errorf("MultiManager 未初始化")
+	}
+	dlName := ""
+	savePath := ""
+	if sub != nil {
+		dlName = strings.TrimSpace(sub.Downloader)
+		savePath = strings.TrimSpace(sub.SavePath)
+	}
+	if dlName == "" {
+		if names := d.mgr.ListNames(); len(names) > 0 {
+			dlName = names[0]
+		}
+	}
+	drv, err := d.mgr.Get(dlName)
+	if err != nil {
+		if names := d.mgr.ListNames(); len(names) > 0 {
+			dlName = names[0]
+			drv, err = d.mgr.Get(dlName)
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	var extraTags []string
+	if versionID != "" && versionID != "default" {
+		extraTags = append(extraTags, "ver:"+versionID)
+	}
+	mergedTags := d.mgr.MergeTorrentTags(extraTags)
+	if len(mergedTags) == 0 && len(d.mgr.RequiredTags()) == 0 {
+		// 兼容未通过 app 装配 TORRENT_TAG 的独立单测上下文
+		mergedTags = append([]string{downloader.DefaultTorrentTag}, extraTags...)
+	}
+	opts := downloader.AddOptions{
+		SavePath: savePath,
+		Cookie:   tor.SiteCookie,
+		Tags:     mergedTags,
+	}
+	enc := strings.TrimSpace(tor.Enclosure)
+	// 从数据库回补站点 Cookie/UA（支持 ForceApproveCandidate 等脱敏决策卡场景）
+	if strings.TrimSpace(tor.SiteCookie) == "" && d.db != nil && (strings.TrimSpace(tor.SiteDomain) != "" || strings.TrimSpace(tor.SiteName) != "") {
+		if sites, serr := d.db.ListSites(ctx); serr == nil {
+			for _, st := range sites {
+				if (tor.SiteDomain != "" && strings.EqualFold(strings.TrimSpace(st.Domain), strings.TrimSpace(tor.SiteDomain))) ||
+					(tor.SiteName != "" && strings.EqualFold(strings.TrimSpace(st.Name), strings.TrimSpace(tor.SiteName))) {
+					if strings.TrimSpace(st.Cookie) != "" {
+						tor.SiteCookie = st.Cookie
+						opts.Cookie = st.Cookie
+					}
+					if strings.TrimSpace(tor.SiteUA) == "" && strings.TrimSpace(st.UA) != "" {
+						tor.SiteUA = st.UA
+					}
+					break
+				}
+			}
+		}
+	}
+	var prefetchErr error
+	if strings.HasPrefix(strings.ToLower(enc), "magnet:") {
+		opts.Magnet = enc
+	} else if strings.HasPrefix(strings.ToLower(enc), "http://") || strings.HasPrefix(strings.ToLower(enc), "https://") {
+		tBytes, magnetRedir, ferr := d.fetchTorrentForSubscribe(ctx, tor)
+		if ferr != nil {
+			prefetchErr = ferr
+			if d.logger != nil {
+				var subID int64
+				if sub != nil {
+					subID = sub.ID
+				}
+				d.logger.WarnContext(ctx, "预拉取种子文件失败", "sub_id", subID, "site", tor.SiteName, "title", tor.Title, "error", ferr.Error())
+			}
+			// 私有站（带 Cookie）拉取到 HTML/鉴权失败时直接报错，防止把假 HTML 推给下载器；无 Cookie 公开直链允许回退交由下载器直拉
+			if strings.TrimSpace(tor.SiteCookie) != "" {
+				return "", ferr
+			}
+			opts.URL = enc
+		} else if magnetRedir != "" {
+			opts.Magnet = magnetRedir
+		} else if len(tBytes) > 0 {
+			opts.TorrentBytes = tBytes
+			fname := strings.TrimSpace(tor.Title)
+			if fname == "" {
+				fname = "subscribe.torrent"
+			}
+			if !strings.HasSuffix(strings.ToLower(fname), ".torrent") {
+				fname += ".torrent"
+			}
+			opts.FileName = fname
+		} else {
+			opts.URL = enc
+		}
+	} else {
+		opts.URL = enc
+	}
+	preHash, _ := downloader.ExtractInfoHash(opts.TorrentBytes, firstNonEmptyStr(opts.Magnet, opts.URL))
+	preHash = strings.ToLower(strings.TrimSpace(firstNonEmptyStr(preHash, tor.InfoHash)))
+	if d.db != nil && sub != nil && sub.TMDBID > 0 && preHash != "" {
+		if conflict, conflictTMDB, cerr := hasDownloadHashConflictForOtherTMDB(ctx, d.db, preHash, sub.TMDBID); cerr == nil && conflict {
+			if d.logger != nil {
+				d.logger.WarnContext(ctx, "预拉取种子命中跨作品 info_hash 冲突，拒绝推入下载器",
+					"sub_id", sub.ID,
+					"tmdb_id", sub.TMDBID,
+					"conflict_tmdb_id", conflictTMDB,
+					"hash", preHash,
+					"title", tor.Title,
+				)
+			}
+			return "", fmt.Errorf("info_hash %s 已归属另一作品 (tmdb-%d)，拒绝跨作品复下", preHash, conflictTMDB)
+		}
+	}
+	res, err := drv.AddTorrent(ctx, opts)
+	if err != nil {
+		if d.logger != nil {
+			var subID int64
+			if sub != nil {
+				subID = sub.ID
+			}
+			d.logger.WarnContext(ctx, "推送种子到下载器失败", "sub_id", subID, "downloader", dlName, "site", tor.SiteName, "title", tor.Title, "error", err.Error())
+		}
+		return "", err
+	}
+	dlHash := strings.ToLower(strings.TrimSpace(firstNonEmptyStr(res.Hash, preHash)))
+	if dlHash == "" && prefetchErr != nil {
+		return "", prefetchErr
+	}
+	if res != nil && res.AlreadyExists && dlHash != "" && len(opts.Tags) > 0 {
+		_ = drv.SetTorrentTags(ctx, []string{dlHash}, opts.Tags, true)
+	}
+	if d.logger != nil {
+		var subID int64
+		if sub != nil {
+			subID = sub.ID
+		}
+		d.logger.InfoContext(ctx, "已推送订阅种子到下载器",
+			"sub_id", subID,
+			"downloader", dlName,
+			"site", tor.SiteName,
+			"title", tor.Title,
+			"hash", dlHash,
+			"save_path", savePath,
+			"uploaded_torrent_bytes", len(opts.TorrentBytes),
+		)
+	}
+
+	// 写入存量 downloadhistory，确保下载管理海报展示与下载完成整理精准关联 tmdbid
+	if d.db != nil && sub != nil {
+		seasonsStr := ""
+		if sub.Type == domain.MediaTypeTV && sub.Season > 0 {
+			seasonsStr = fmt.Sprintf("S%02d", sub.Season)
+		}
+		histPath := savePath
+		if histPath == "" {
+			histPath = "/"
+		}
+		img := strings.TrimSpace(sub.Backdrop)
+		if img == "" {
+			img = strings.TrimSpace(sub.Poster)
+		}
+		_, _ = d.db.InsertDownloadHistory(ctx, &db.DownloadHistoryRow{
+			Path:               histPath,
+			Type:               string(sub.Type),
+			Title:              sub.Name,
+			Year:               sub.Year,
+			TMDBID:             sub.TMDBID,
+			Seasons:            seasonsStr,
+			Image:              img,
+			Poster:             strings.TrimSpace(sub.Poster),
+			Downloader:         dlName,
+			DownloadHash:       dlHash,
+			TorrentName:        firstNonEmptyStr(tor.Title, res.Name),
+			TorrentDescription: tor.Description,
+			TorrentSite:        tor.SiteName,
+			Username:           sub.Username,
+			Channel:            "Subscribe",
+		})
+	}
+	return dlHash, nil
+}
+
+func (d *DownloaderDispatcherAdapter) CancelDownload(ctx context.Context, downloaderName, downloadHash string, deleteFiles bool) error {
+	if d.mgr == nil || strings.TrimSpace(downloadHash) == "" {
+		return nil
+	}
+	drv, err := d.mgr.Get(downloaderName)
+	if err != nil {
+		return err
+	}
+	_, err = drv.RemoveTorrents(ctx, []string{downloadHash}, deleteFiles)
+	return err
+}
+
+func (d *DownloaderDispatcherAdapter) ListActiveDownloads(ctx context.Context) ([]StalledDownloadItem, error) {
+	if d.mgr == nil {
+		return nil, nil
+	}
+	var out []StalledDownloadItem
+	for _, name := range d.mgr.ListNames() {
+		items, err := d.mgr.ListTorrents(ctx, name, downloader.ListFilter{
+			Tags: d.mgr.RequiredTags(),
+		})
+		if err != nil {
+			continue
+		}
+		for _, it := range items {
+			if it.IsCompleted {
+				continue
+			}
+			var addedAt time.Time
+			if it.AddedOn > 0 {
+				addedAt = time.Unix(it.AddedOn, 0).UTC()
+			}
+			out = append(out, StalledDownloadItem{
+				Downloader:   name,
+				DownloadHash: strings.ToLower(strings.TrimSpace(it.Hash)),
+				Title:        it.Name,
+				Progress:     it.Progress / 100.0,
+				AddedAt:      addedAt,
+				State:        it.State,
+			})
+		}
+	}
+	return out, nil
+}
+
+func toIntAny(v any) int {
+	switch x := v.(type) {
+	case int:
+		return x
+	case int64:
+		return int(x)
+	case float64:
+		return int(x)
+	case string:
+		i, _ := strconv.Atoi(x)
+		return i
+	}
+	return 0
+}
+
+func buildMediaSearchFallbacks(keyword string) []string {
+	kw := strings.TrimSpace(keyword)
+	if kw == "" {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{strings.ToLower(kw): true}
+	add := func(cand string) {
+		cand = strings.TrimSpace(cand)
+		if len([]rune(cand)) < 2 {
+			return
+		}
+		low := strings.ToLower(cand)
+		if !seen[low] {
+			seen[low] = true
+			out = append(out, cand)
+		}
+	}
+
+	// 1. 逗号/冒号/竖线/ampersand 等复合长副标题优先截断主标题重试
+	for _, sep := range []string{"，", ",", "&", "＆", "：", ":", " / ", "/"} {
+		if idx := strings.Index(kw, sep); idx > 0 {
+			add(kw[:idx])
+		}
+	}
+
+	// 2. 混合拉丁字母 + CJK（如 "Biong Biong 地球娱乐室"）拆出纯 CJK 主段与 ASCII 前缀
+	var asciiBuf, cjkBuf strings.Builder
+	for _, r := range kw {
+		if unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r) {
+			cjkBuf.WriteRune(r)
+		} else if r <= unicode.MaxASCII {
+			asciiBuf.WriteRune(r)
+		}
+	}
+	cjkPart := strings.TrimSpace(cjkBuf.String())
+	asciiPart := strings.TrimSpace(asciiBuf.String())
+	if cjkPart != "" && asciiPart != "" {
+		add(cjkPart)
+		// 对 CJK 部分进一步按空格拆分首个高辨识词组（如 "物语系列"）
+		if fields := strings.Fields(kw); len(fields) > 1 {
+			for _, f := range fields {
+				for _, r := range f {
+					if unicode.Is(unicode.Han, r) {
+						add(f)
+						break
+					}
+				}
+			}
+		}
+		add(asciiPart)
+	}
+	return out
+}
+
+func normalizeMediaTitleForRank(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func rankMediaSearchItems(keyword string, items []domain.MediaInfo) {
+	normKW := normalizeMediaTitleForRank(keyword)
+	if normKW == "" || len(items) < 2 {
+		return
+	}
+	scoreItem := func(it domain.MediaInfo) float64 {
+		bestTitleScore := 0.0
+		for _, rawTitle := range []string{it.Title, it.OriginalTitle, it.EnTitle} {
+			nt := normalizeMediaTitleForRank(rawTitle)
+			if nt == "" {
+				continue
+			}
+			switch {
+			case nt == normKW:
+				if bestTitleScore < 1000 {
+					bestTitleScore = 1000
+				}
+			case strings.HasPrefix(nt, normKW):
+				if bestTitleScore < 200 {
+					bestTitleScore = 200
+				}
+			case strings.Contains(nt, normKW):
+				if bestTitleScore < 80 {
+					bestTitleScore = 80
+				}
+			}
+		}
+		vc := it.VoteCount
+		if vc < 0 {
+			vc = 0
+		}
+		pop := math.Log10(float64(vc)+1.0)*50.0 + it.VoteAverage*5.0
+		return bestTitleScore + pop
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		return scoreItem(items[i]) > scoreItem(items[j])
+	})
+}

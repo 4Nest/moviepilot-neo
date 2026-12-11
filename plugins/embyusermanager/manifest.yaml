@@ -1,0 +1,39 @@
+id: EmbyUserManager
+storage_namespace: EmbyUserManager
+name: Emby用户管理
+version: 2.0.0
+description: 多实例 Emby 用户与 Policy CRUD、复制模板建号、改名全表级联迁移、登录准入黑白名单与 Telegram 三按钮订阅审批闭环。
+author: 4Nest
+author_url: https://github.com/4Nest
+icon: emby.png
+label: Emby,用户管理,订阅审批
+order: 10
+auth_level: 1
+binary: embyusermanager
+permissions:
+  - kv:read
+  - kv:write
+  - config:read
+  - config:write
+  - mediaserver:read
+  - mediaserver:write
+  - user:read
+  - user:write
+  - subscribe:read
+  - subscribe:write
+  - notify:send
+  - event:emit
+hooks:
+  - auth.intercept
+  - subscribe.intercept
+  - message.action
+sidebar_nav:
+  - nav_key: main
+    title: 用户管理
+    icon: users
+    section: system
+    permission: admin
+    order: 10
+ui:
+  mode: hybrid
+  esm_entry: ui/dist/index.mjs

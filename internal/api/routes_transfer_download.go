@@ -1,0 +1,3404 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/4Nest/moviepilot-neo-go/internal/chain"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
+	"github.com/4Nest/moviepilot-neo-go/internal/db"
+	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
+	"github.com/4Nest/moviepilot-neo-go/internal/logging"
+	"github.com/4Nest/moviepilot-neo-go/internal/mediaserver"
+	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
+	"github.com/4Nest/moviepilot-neo-go/internal/metainfo"
+	"github.com/4Nest/moviepilot-neo-go/internal/scheduler"
+)
+
+func (s *Server) registerTransferAndDownloadRoutes() {
+	// /api/v1/download/*
+	s.mux.HandleFunc("GET /api/v1/download", s.RequireAdmin(s.handleListDownloads))
+	s.mux.HandleFunc("GET /api/v1/download/{$}", s.RequireAdmin(s.handleListDownloads))
+	s.mux.HandleFunc("POST /api/v1/download", s.RequireAdmin(s.handleAddDownload))
+	s.mux.HandleFunc("POST /api/v1/download/{$}", s.RequireAdmin(s.handleAddDownload))
+	s.mux.HandleFunc("POST /api/v1/download/add", s.RequireAdmin(s.handleAddDownload))
+	s.mux.HandleFunc("GET /api/v1/download/clients", s.RequireAdmin(s.handleDownloadClients))
+	s.mux.HandleFunc("GET /api/v1/download/test", s.RequireAdmin(s.handleTestDownloadClient))
+	s.mux.HandleFunc("GET /api/v1/download/start/{hash}", s.RequireAdmin(s.handleStartDownload))
+	s.mux.HandleFunc("GET /api/v1/download/stop/{hash}", s.RequireAdmin(s.handleStopDownload))
+	s.mux.HandleFunc("DELETE /api/v1/download/{hash}", s.RequireAdmin(s.handleDeleteDownload))
+
+	// /api/v1/transfer/*
+	s.mux.HandleFunc("POST /api/v1/transfer/manual", s.RequireAdmin(s.handleManualTransfer))
+	s.mux.HandleFunc("GET /api/v1/transfer/queue", s.RequireAdmin(s.handleTransferQueue))
+	s.mux.HandleFunc("POST /api/v1/transfer/queue/force-upload", s.RequireAdmin(s.handleTransferQueueForceUpload))
+	s.mux.HandleFunc("POST /api/v1/transfer/queue/cancel", s.RequireAdmin(s.handleTransferQueueCancel))
+	s.mux.HandleFunc("POST /api/v1/transfer/now", s.RequireAdmin(s.handleTransferNow))
+	s.mux.HandleFunc("GET /api/v1/transfer/name", s.RequireUser(s.handleTransferNamePreview))
+
+	// /api/v1/cloud115/upload-policy（115 秒传与上传策略配置）
+	s.mux.HandleFunc("GET /api/v1/cloud115/upload-policy", s.RequireAdmin(s.handleGetCloud115UploadPolicy))
+	s.mux.HandleFunc("PUT /api/v1/cloud115/upload-policy", s.RequireAdmin(s.handleSaveCloud115UploadPolicy))
+	s.mux.HandleFunc("POST /api/v1/cloud115/upload-policy", s.RequireAdmin(s.handleSaveCloud115UploadPolicy))
+
+	// /api/v1/history/*
+	s.mux.HandleFunc("GET /api/v1/history/transfer", s.RequireAdmin(s.handleHistoryTransferList))
+	s.mux.HandleFunc("DELETE /api/v1/history/transfer", s.RequireAdmin(s.handleHistoryTransferDelete))
+	s.mux.HandleFunc("DELETE /api/v1/history/empty/transfer", s.RequireAdmin(s.handleHistoryTransferEmpty))
+	s.mux.HandleFunc("GET /api/v1/history/download", s.RequireAdmin(s.handleHistoryDownloadList))
+	s.mux.HandleFunc("DELETE /api/v1/history/download", s.RequireAdmin(s.handleHistoryDownloadDelete))
+
+	// /api/v1/storage/*
+	s.mux.HandleFunc("POST /api/v1/storage/list", s.RequireAdmin(s.handleStorageList))
+	s.mux.HandleFunc("POST /api/v1/storage/mkdir", s.RequireAdmin(s.handleStorageMkdir))
+	s.mux.HandleFunc("POST /api/v1/storage/delete", s.RequireAdmin(s.handleStorageDelete))
+	s.mux.HandleFunc("POST /api/v1/storage/rename", s.RequireAdmin(s.handleStorageRename))
+	s.mux.HandleFunc("GET /api/v1/storage/usage/{name}", s.RequireAdmin(s.handleStorageUsage))
+
+	// /api/v1/mediaserver/*
+	s.mux.HandleFunc("GET /api/v1/mediaserver/exists", s.RequireUser(s.handleMediaServerExists))
+	s.mux.HandleFunc("GET /api/v1/mediaserver/play/{itemid}", s.RequireUser(s.handleMediaServerPlayURL))
+	s.mux.HandleFunc("GET /api/v1/mediaserver/latest", s.RequireUser(s.handleMediaServerLatest))
+	s.mux.HandleFunc("GET /api/v1/mediaserver/playing", s.RequireUser(s.handleMediaServerPlaying))
+	s.mux.HandleFunc("GET /api/v1/mediaserver/library", s.RequireUser(s.handleMediaServerLibrary))
+	s.mux.HandleFunc("GET /api/v1/mediaserver/image/{item_id}", s.RequireResourceUser(s.handleMediaServerImageProxy))
+	s.mux.HandleFunc("POST /api/v1/mediaserver/refresh", s.RequireAdmin(s.handleMediaServerRefresh))
+}
+
+// ==================== /api/v1/download/* ====================
+
+type downloadMediaOverlay struct {
+	TMDBID        int
+	Type          string
+	Title         string
+	Year          string
+	Season        string
+	Episode       string
+	SeasonEpisode string
+	Poster        string
+	Backdrop      string
+	SiteName      string
+}
+
+func (s *Server) resolveDownloadMediaOverlay(ctx context.Context, hash, torrentName string, histMap map[string]db.DownloadHistoryRow) *downloadMediaOverlay {
+	normHash := strings.ToLower(strings.TrimSpace(hash))
+
+	// 1. 优先复用 downloadhistory 真实记录（1:1 对齐老 Neo _attach_download_history）
+	if h, ok := histMap[normHash]; ok {
+		poster := strings.TrimSpace(h.Poster)
+		backdrop := strings.TrimSpace(h.Image)
+		if poster == "" && backdrop != "" {
+			poster = backdrop
+		}
+		// 存量历史记录若缺海报且有 TMDBID，自动刮削补齐一次并回写数据库（加缓存防 5s 轮询刷接口）
+		if poster == "" && h.TMDBID > 0 && s.deps.Metadata != nil {
+			cacheKey := fmt.Sprintf("dl_poster:%s:%d", h.Type, h.TMDBID)
+			if s.deps.Cache != nil {
+				if cached, hit := s.deps.Cache.Get(cacheKey); hit {
+					if pair, ok := cached.([2]string); ok {
+						poster = pair[0]
+						backdrop = pair[1]
+					}
+				}
+			}
+			if poster == "" {
+				qCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+				res, err := s.deps.Metadata.Scrape(qCtx, metadata.ScrapeQuery{
+					TMDBID:    h.TMDBID,
+					MediaType: domain.NormalizeMediaType(h.Type),
+				})
+				cancel()
+				if err == nil && res != nil && res.Media != nil {
+					poster = strings.TrimSpace(res.Media.PosterPath)
+					backdrop = strings.TrimSpace(res.Media.BackdropPath)
+					if backdrop == "" {
+						backdrop = poster
+					}
+					if s.deps.Cache != nil {
+						s.deps.Cache.Set(cacheKey, [2]string{poster, backdrop}, 30*time.Minute)
+					}
+					if poster != "" && s.deps.DB != nil && h.ID > 0 {
+						_ = s.deps.DB.UpdateDownloadHistoryImages(ctx, h.ID, backdrop, poster)
+					}
+				} else if s.deps.Cache != nil {
+					s.deps.Cache.Set(cacheKey, [2]string{"", ""}, 5*time.Minute)
+				}
+			}
+		}
+		se := strings.TrimSpace(strings.TrimSpace(h.Seasons) + " " + strings.TrimSpace(h.Episodes))
+		return &downloadMediaOverlay{
+			TMDBID:        h.TMDBID,
+			Type:          h.Type,
+			Title:         h.Title,
+			Year:          h.Year,
+			Season:        h.Seasons,
+			Episode:       h.Episodes,
+			SeasonEpisode: se,
+			Poster:        poster,
+			Backdrop:      backdrop,
+			SiteName:      h.TorrentSite,
+		}
+	}
+
+	// 2. 不在 downloadhistory（如用户手动加入下载器的外部任务）：按 hash 缓存 30 分钟即时识别媒体与海报
+	cacheKey := "dl_recog:" + normHash
+	if normHash != "" && s.deps.Cache != nil {
+		if cached, hit := s.deps.Cache.Get(cacheKey); hit {
+			if ov, ok := cached.(*downloadMediaOverlay); ok {
+				return ov
+			}
+		}
+	}
+	if strings.TrimSpace(torrentName) == "" {
+		return nil
+	}
+	var parsed *domain.ParsedMedia
+	var media *domain.MediaInfo
+	if s.deps.MediaChain != nil {
+		qCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		parsed, media, _ = s.deps.MediaChain.Recognize(qCtx, torrentName, "", nil, false)
+		cancel()
+	} else if s.deps.Recognizer != nil {
+		parsed, _ = s.deps.Recognizer.Parse(ctx, torrentName, "", nil, false)
+	}
+	var ov *downloadMediaOverlay
+	if media != nil && strings.TrimSpace(media.Title) != "" {
+		seasonStr := ""
+		epStr := ""
+		if parsed != nil {
+			if parsed.BeginSeason != nil && *parsed.BeginSeason > 0 {
+				seasonStr = fmt.Sprintf("S%02d", *parsed.BeginSeason)
+			}
+			if parsed.BeginEpisode != nil && *parsed.BeginEpisode > 0 {
+				if parsed.EndEpisode != nil && *parsed.EndEpisode > *parsed.BeginEpisode {
+					epStr = fmt.Sprintf("E%02d-E%02d", *parsed.BeginEpisode, *parsed.EndEpisode)
+				} else {
+					epStr = fmt.Sprintf("E%02d", *parsed.BeginEpisode)
+				}
+			}
+		}
+		ov = &downloadMediaOverlay{
+			TMDBID:        media.TMDBID,
+			Type:          string(media.Type),
+			Title:         media.Title,
+			Year:          media.Year,
+			Season:        seasonStr,
+			Episode:       epStr,
+			SeasonEpisode: strings.TrimSpace(seasonStr + " " + epStr),
+			Poster:        strings.TrimSpace(media.PosterPath),
+			Backdrop:      strings.TrimSpace(media.BackdropPath),
+		}
+	} else if parsed != nil && strings.TrimSpace(parsed.Title) != "" {
+		seasonStr := ""
+		epStr := ""
+		if parsed.BeginSeason != nil && *parsed.BeginSeason > 0 {
+			seasonStr = fmt.Sprintf("S%02d", *parsed.BeginSeason)
+		}
+		if parsed.BeginEpisode != nil && *parsed.BeginEpisode > 0 {
+			epStr = fmt.Sprintf("E%02d", *parsed.BeginEpisode)
+		}
+		ov = &downloadMediaOverlay{
+			Type:          string(parsed.Type),
+			Title:         parsed.Title,
+			Year:          parsed.Year,
+			Season:        seasonStr,
+			Episode:       epStr,
+			SeasonEpisode: strings.TrimSpace(seasonStr + " " + epStr),
+		}
+	}
+	if normHash != "" && s.deps.Cache != nil {
+		ttl := 30 * time.Minute
+		if ov == nil {
+			ttl = 5 * time.Minute
+		}
+		s.deps.Cache.Set(cacheKey, ov, ttl)
+	}
+	return ov
+}
+
+func (s *Server) handleListDownloads(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Downloader == nil {
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	statusQuery := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
+	includeAllTags := parseBoolParam(r.URL.Query().Get("include_all_tags"))
+	names := s.deps.Downloader.ListNames()
+	if name != "" {
+		names = []string{name}
+	}
+	type dlEntry struct {
+		dlName string
+		item   downloader.TorrentItem
+	}
+	entries := make([]dlEntry, 0)
+	hashes := make([]string, 0)
+	for _, n := range names {
+		// 对齐老 Neo GET /api/v1/download/（DownloadChain.downloading）：
+		// 默认仅返回带 TORRENT_TAG 的未完成任务（不混入其他系统如 nesutomediasys 的外部任务）；
+		// 显式传 ?include_all_tags=true 可查看下载器全部任务，?status=all|seeding|completed|paused 可筛选状态。
+		var listFilter downloader.ListFilter
+		if !includeAllTags {
+			listFilter.Tags = s.deps.Downloader.RequiredTags()
+		}
+		if statusQuery != "" && statusQuery != "all" && statusQuery != "downloading" {
+			listFilter.Status = statusQuery
+		}
+		items, err := s.deps.Downloader.ListTorrents(r.Context(), n, listFilter)
+		if err != nil {
+			continue
+		}
+		for _, t := range items {
+			if statusQuery == "" || statusQuery == "downloading" {
+				stLower := strings.ToLower(strings.TrimSpace(t.State))
+				if t.IsCompleted || t.Progress >= 100 || stLower == "seeding" || stLower == "completed" {
+					continue
+				}
+			}
+			entries = append(entries, dlEntry{dlName: n, item: t})
+			if strings.TrimSpace(t.Hash) != "" {
+				hashes = append(hashes, t.Hash)
+			}
+		}
+	}
+
+	histMap := make(map[string]db.DownloadHistoryRow)
+	if s.deps.DB != nil && len(hashes) > 0 {
+		if m, err := s.deps.DB.GetDownloadHistoryByHashes(r.Context(), hashes); err == nil && m != nil {
+			histMap = m
+		}
+	}
+
+	out := make([]map[string]any, 0, len(entries))
+	for _, e := range entries {
+		t := e.item
+		leftTime := ""
+		if t.Progress < 100 && t.DownloadSpeed > 0 && t.Size > 0 {
+			remBytes := float64(t.Size) * (100.0 - t.Progress) / 100.0
+			if remBytes > 0 {
+				etaSec := int64(remBytes / float64(t.DownloadSpeed))
+				leftTime = formatETASeconds(etaSec)
+			}
+		}
+		row := map[string]any{
+			"downloader":   e.dlName,
+			"hash":         t.Hash,
+			"title":        t.Name,
+			"name":         t.Name,
+			"size":         t.Size,
+			"progress":     t.Progress,
+			"state":        t.State,
+			"dlspeed":      t.DownloadSpeed,
+			"upspeed":      t.UploadSpeed,
+			"left_time":    leftTime,
+			"tags":         t.Tags,
+			"category":     t.Category,
+			"save_path":    t.SavePath,
+			"content_path": t.ContentPath,
+			"ratio":        t.Ratio,
+		}
+		if ov := s.resolveDownloadMediaOverlay(r.Context(), t.Hash, t.Name, histMap); ov != nil {
+			mediaMap := map[string]any{
+				"tmdbid":    ov.TMDBID,
+				"type":      ov.Type,
+				"title":     ov.Title,
+				"year":      ov.Year,
+				"season":    ov.Season,
+				"episode":   ov.Episode,
+				"poster":    ov.Poster,
+				"image":     ov.Poster,
+				"backdrop":  ov.Backdrop,
+				"site_name": ov.SiteName,
+			}
+			row["media"] = mediaMap
+			if ov.Year != "" {
+				row["year"] = ov.Year
+			}
+			if ov.SeasonEpisode != "" {
+				row["season_episode"] = ov.SeasonEpisode
+			}
+			if ov.SiteName != "" {
+				row["site_name"] = ov.SiteName
+			}
+			if ov.Poster != "" {
+				row["poster"] = ov.Poster
+				row["image"] = ov.Poster
+			}
+		}
+		out = append(out, row)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleDownloadClients(w http.ResponseWriter, _ *http.Request) {
+	if s.deps.Downloader == nil {
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+	names := s.deps.Downloader.ListNames()
+	out := make([]map[string]any, 0, len(names))
+	for _, n := range names {
+		if drv, err := s.deps.Downloader.Get(n); err == nil && drv != nil {
+			out = append(out, map[string]any{"name": n, "type": drv.Type()})
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func formatETASeconds(sec int64) string {
+	if sec <= 0 {
+		return ""
+	}
+	if sec >= 86400*7 {
+		return "∞"
+	}
+	d := sec / 86400
+	h := (sec % 86400) / 3600
+	m := (sec % 3600) / 60
+	s := sec % 60
+	if d > 0 {
+		return fmt.Sprintf("%dd %dh", d, h)
+	}
+	if h > 0 {
+		return fmt.Sprintf("%dh %dm", h, m)
+	}
+	if m > 0 {
+		return fmt.Sprintf("%dm %ds", m, s)
+	}
+	return fmt.Sprintf("%ds", s)
+}
+
+// handleTestDownloadClient 真实检测指定下载器实例连通性与认证状态（彻底替代假测活）。
+func (s *Server) handleTestDownloadClient(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Downloader == nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "下载器管理器未初始化"})
+		return
+	}
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if name == "" {
+		names := s.deps.Downloader.ListNames()
+		if len(names) > 0 {
+			name = names[0]
+		}
+	}
+	if name == "" {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "未配置可用下载器"})
+		return
+	}
+	drv, err := s.deps.Downloader.Get(name)
+	if err != nil || drv == nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "未找到下载器实例: " + name})
+		return
+	}
+	testCtx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	ver, err := drv.Ping(testCtx)
+	if err != nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "连接下载器失败: " + err.Error()})
+		return
+	}
+	msg := name + " 连接与认证正常"
+	if strings.TrimSpace(ver) != "" {
+		msg += " (" + strings.TrimSpace(ver) + ")"
+	}
+	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: msg, Data: map[string]any{"version": ver}})
+}
+
+func decodeTorrentBase64Payload(raw string) ([]byte, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, nil
+	}
+	if idx := strings.Index(s, ";base64,"); idx > 0 && strings.HasPrefix(strings.ToLower(s), "data:") {
+		s = s[idx+8:]
+	}
+	s = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == ' ' || r == '\t' {
+			return -1
+		}
+		return r
+	}, s)
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
+		return b, nil
+	}
+	if b, err := base64.RawStdEncoding.DecodeString(s); err == nil {
+		return b, nil
+	}
+	if b, err := base64.URLEncoding.DecodeString(s); err == nil {
+		return b, nil
+	}
+	return nil, errors.New("torrent_content Base64 解码失败")
+}
+
+func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Downloader == nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "下载器未初始化"})
+		return
+	}
+	type torrentInPayload struct {
+		Title          string   `json:"title"`
+		Description    string   `json:"description"`
+		Enclosure      string   `json:"enclosure"`
+		PageURL        string   `json:"page_url"`
+		Site           any      `json:"site"`
+		SiteName       string   `json:"site_name"`
+		SiteCookie     string   `json:"site_cookie"`
+		SiteUA         string   `json:"site_ua"`
+		SiteProxy      bool     `json:"site_proxy"`
+		Size           float64  `json:"size"`
+		Seeders        int      `json:"seeders"`
+		VolumeFactor   string   `json:"volume_factor"`
+		HitAndRun      bool     `json:"hit_and_run"`
+		Labels         []string `json:"labels"`
+		PubDate        string   `json:"pubdate"`
+		FreeDate       string   `json:"freedate"`
+		TorrentContent string   `json:"torrent_content"`
+	}
+	type mediaInPayload struct {
+		Title        string `json:"title"`
+		Year         string `json:"year"`
+		Type         string `json:"type"`
+		TMDBID       int    `json:"tmdbid"`
+		TMDBIDAlt    int    `json:"tmdb_id"`
+		Season       *int   `json:"season"`
+		Seasons      string `json:"seasons"`
+		Episodes     string `json:"episodes"`
+		PosterPath   string `json:"poster_path"`
+		BackdropPath string `json:"backdrop_path"`
+		Poster       string `json:"poster"`
+		Image        string `json:"image"`
+	}
+	var req struct {
+		Downloader     string            `json:"downloader"`
+		Enclosure      string            `json:"enclosure"`
+		URL            string            `json:"url"`
+		Magnet         string            `json:"magnet"`
+		TorrentContent string            `json:"torrent_content"`
+		FileName       string            `json:"filename"`
+		SavePath       string            `json:"save_path"`
+		Category       string            `json:"category"`
+		Tags           []string          `json:"tags"`
+		Labels         string            `json:"labels"`
+		TName          string            `json:"tname"`
+		Title          string            `json:"title"`
+		Username       string            `json:"username"`
+		TorrentIn      *torrentInPayload `json:"torrent_in"`
+		MediaIn        *mediaInPayload   `json:"media_in"`
+	}
+
+	var uploadedTorrentBytes []byte
+	var uploadedFileName string
+
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(32 << 20); err != nil {
+			writeDetailError(w, http.StatusBadRequest, "解析上传表单失败")
+			return
+		}
+		req.Downloader = strings.TrimSpace(r.FormValue("downloader"))
+		req.Enclosure = strings.TrimSpace(r.FormValue("enclosure"))
+		req.URL = strings.TrimSpace(r.FormValue("url"))
+		req.Magnet = strings.TrimSpace(r.FormValue("magnet"))
+		req.TorrentContent = strings.TrimSpace(r.FormValue("torrent_content"))
+		req.FileName = strings.TrimSpace(r.FormValue("filename"))
+		req.SavePath = strings.TrimSpace(r.FormValue("save_path"))
+		req.Category = strings.TrimSpace(r.FormValue("category"))
+		req.Labels = strings.TrimSpace(r.FormValue("labels"))
+		req.TName = strings.TrimSpace(r.FormValue("tname"))
+		req.Title = strings.TrimSpace(r.FormValue("title"))
+		req.Username = strings.TrimSpace(r.FormValue("username"))
+		if rawTags := strings.TrimSpace(r.FormValue("tags")); rawTags != "" {
+			if err := json.Unmarshal([]byte(rawTags), &req.Tags); err != nil {
+				for _, p := range strings.Split(rawTags, ",") {
+					if tp := strings.TrimSpace(p); tp != "" {
+						req.Tags = append(req.Tags, tp)
+					}
+				}
+			}
+		}
+		if rawTIn := strings.TrimSpace(r.FormValue("torrent_in")); rawTIn != "" {
+			var tin torrentInPayload
+			if json.Unmarshal([]byte(rawTIn), &tin) == nil {
+				req.TorrentIn = &tin
+			}
+		}
+		if rawMIn := strings.TrimSpace(r.FormValue("media_in")); rawMIn != "" {
+			var min mediaInPayload
+			if json.Unmarshal([]byte(rawMIn), &min) == nil {
+				req.MediaIn = &min
+			}
+		}
+		for _, field := range []string{"file", "torrent", "torrents"} {
+			f, hdr, ferr := r.FormFile(field)
+			if ferr == nil && f != nil {
+				data, rerr := io.ReadAll(io.LimitReader(f, 16<<20))
+				_ = f.Close()
+				if rerr != nil {
+					writeDetailError(w, http.StatusBadRequest, "读取上传种子文件失败")
+					return
+				}
+				uploadedTorrentBytes = data
+				if hdr != nil && strings.TrimSpace(hdr.Filename) != "" {
+					uploadedFileName = strings.TrimSpace(hdr.Filename)
+				}
+				break
+			}
+		}
+	} else {
+		if err := decodeJSONBody(r, &req); err != nil {
+			writeDetailError(w, http.StatusBadRequest, "下载参数无效")
+			return
+		}
+	}
+
+	// 支持 JSON torrent_content（或 torrent_in.torrent_content）Base64 编码上传 .torrent
+	if len(uploadedTorrentBytes) == 0 {
+		rawB64 := strings.TrimSpace(req.TorrentContent)
+		if rawB64 == "" && req.TorrentIn != nil {
+			rawB64 = strings.TrimSpace(req.TorrentIn.TorrentContent)
+		}
+		if rawB64 != "" {
+			decoded, derr := decodeTorrentBase64Payload(rawB64)
+			if derr != nil || len(decoded) == 0 {
+				writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "torrent_content 解码失败，请提供有效的 Base64 .torrent 内容"})
+				return
+			}
+			uploadedTorrentBytes = decoded
+		}
+	}
+
+	if len(uploadedTorrentBytes) > 0 {
+		trimmed := bytes.TrimSpace(uploadedTorrentBytes)
+		if len(trimmed) == 0 || trimmed[0] != 'd' {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "上传的内容不是有效的 .torrent 文件"})
+			return
+		}
+	}
+
+	// 1. 统一解包种子链接（兼容旧版嵌套 torrent_in、扁平字段与直接上传 .torrent 字节）
+	uri := strings.TrimSpace(req.Enclosure)
+	if uri == "" {
+		uri = strings.TrimSpace(req.URL)
+	}
+	if uri == "" {
+		uri = strings.TrimSpace(req.Magnet)
+	}
+	if uri == "" && req.TorrentIn != nil {
+		uri = strings.TrimSpace(req.TorrentIn.Enclosure)
+	}
+	if uri == "" && len(uploadedTorrentBytes) == 0 {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "缺少种子链接、磁力链接或 .torrent 文件"})
+		return
+	}
+
+	// 2. 匹配站点信息（供站点专属下载器回退、PT Cookie/UA 预拉 .torrent 字节与下载历史记录）
+	var siteIDRaw any
+	var siteNameHint string
+	if req.TorrentIn != nil {
+		siteIDRaw = req.TorrentIn.Site
+		siteNameHint = req.TorrentIn.SiteName
+	}
+	siteRow := s.matchSiteForDownload(r.Context(), uri, siteIDRaw, siteNameHint)
+
+	// 3. 解析目标下载器：显式指定 > 站点绑定下载器 > 系统首个可用下载器
+	dlName := strings.TrimSpace(req.Downloader)
+	if dlName == "" && siteRow != nil && strings.TrimSpace(siteRow.Downloader) != "" {
+		dlName = strings.TrimSpace(siteRow.Downloader)
+	}
+	if dlName == "" {
+		names := s.deps.Downloader.ListNames()
+		if len(names) > 0 {
+			dlName = names[0]
+		}
+	}
+	drv, err := s.deps.Downloader.Get(dlName)
+	if err != nil || drv == nil {
+		// 站点指定的下载器若已删改，兜底到首个可用实例
+		names := s.deps.Downloader.ListNames()
+		if len(names) > 0 {
+			dlName = names[0]
+			drv, err = s.deps.Downloader.Get(dlName)
+		}
+	}
+	if err != nil || drv == nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "未找到可用下载器实例"})
+		return
+	}
+
+	tags := append([]string(nil), req.Tags...)
+	if strings.TrimSpace(req.Labels) != "" {
+		for _, part := range strings.Split(req.Labels, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				tags = append(tags, p)
+			}
+		}
+	}
+	// 自动合并系统 TORRENT_TAG（默认 MOVIEPILOT），确保手动添加的任务也能被自动整理与下载管理正确识别
+	tags = s.deps.Downloader.MergeTorrentTags(tags)
+	opts := downloader.AddOptions{
+		SavePath: strings.TrimSpace(req.SavePath),
+		Category: strings.TrimSpace(req.Category),
+		Tags:     tags,
+	}
+
+	// 4. 优先使用直接上传/Base64 解码的 .torrent 字节，否则按 magnet / HTTP(S) 预拉处理
+	if len(uploadedTorrentBytes) > 0 {
+		opts.TorrentBytes = uploadedTorrentBytes
+		fileName := strings.TrimSpace(uploadedFileName)
+		if fileName == "" {
+			fileName = strings.TrimSpace(req.FileName)
+		}
+		if fileName == "" {
+			fileName = strings.TrimSpace(req.TName)
+		}
+		if fileName == "" {
+			fileName = strings.TrimSpace(req.Title)
+		}
+		if fileName == "" && req.TorrentIn != nil {
+			fileName = strings.TrimSpace(req.TorrentIn.Title)
+		}
+		if fileName == "" {
+			fileName = "upload.torrent"
+		}
+		if !strings.HasSuffix(strings.ToLower(fileName), ".torrent") {
+			fileName += ".torrent"
+		}
+		opts.FileName = fileName
+		if strings.TrimSpace(req.TName) == "" {
+			req.TName = strings.TrimSuffix(filepath.Base(fileName), filepath.Ext(fileName))
+		}
+	} else if strings.HasPrefix(strings.ToLower(uri), "magnet:") {
+		opts.Magnet = uri
+	} else {
+		cookie := ""
+		ua := ""
+		referer := ""
+		useProxy := false
+		siteName := ""
+		if siteRow != nil {
+			cookie = siteRow.Cookie
+			ua = siteRow.UA
+			referer = siteRow.URL
+			useProxy = siteRow.Proxy > 0
+			siteName = siteRow.Name
+		}
+		if req.TorrentIn != nil {
+			if cookie == "" && strings.TrimSpace(req.TorrentIn.SiteCookie) != "" {
+				cookie = strings.TrimSpace(req.TorrentIn.SiteCookie)
+			}
+			if ua == "" && strings.TrimSpace(req.TorrentIn.SiteUA) != "" {
+				ua = strings.TrimSpace(req.TorrentIn.SiteUA)
+			}
+			if referer == "" && strings.TrimSpace(req.TorrentIn.PageURL) != "" {
+				referer = strings.TrimSpace(req.TorrentIn.PageURL)
+			}
+			if !useProxy && req.TorrentIn.SiteProxy {
+				useProxy = true
+			}
+			if siteName == "" {
+				siteName = strings.TrimSpace(req.TorrentIn.SiteName)
+			}
+		}
+		torrentBytes, magnetRedirect, fetchErr := s.fetchTorrentBytes(r.Context(), uri, cookie, ua, referer, useProxy, siteName)
+		if fetchErr != nil {
+			// 无站点 Cookie 的公开直链若后端抓取受限，允许回退由下载器直拉；私有 PT 站必须返回真实错误
+			if strings.TrimSpace(cookie) != "" || errors.Is(fetchErr, errTorrentNotBencodeHTML) {
+				if s.deps.Logs != nil {
+					logTitle := strings.TrimSpace(req.TName)
+					if logTitle == "" && req.TorrentIn != nil {
+						logTitle = strings.TrimSpace(req.TorrentIn.Title)
+					}
+					s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载前预拉取种子失败",
+						"downloader", dlName, "site", siteName, "title", logTitle, "reason", "fetch_torrent_failed", "error", fetchErr.Error())
+				}
+				writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: fetchErr.Error()})
+				return
+			}
+			opts.URL = uri
+		} else if magnetRedirect != "" {
+			opts.Magnet = magnetRedirect
+		} else if len(torrentBytes) > 0 {
+			opts.TorrentBytes = torrentBytes
+			fileName := strings.TrimSpace(req.TName)
+			if fileName == "" && req.TorrentIn != nil {
+				fileName = strings.TrimSpace(req.TorrentIn.Title)
+			}
+			if fileName == "" {
+				fileName = "moviepilot.torrent"
+			}
+			if !strings.HasSuffix(strings.ToLower(fileName), ".torrent") {
+				fileName += ".torrent"
+			}
+			opts.FileName = fileName
+		} else {
+			opts.URL = uri
+		}
+	}
+
+	startAt := time.Now()
+	res, err := drv.AddTorrent(r.Context(), opts)
+	if err != nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+		return
+	}
+	if res != nil && res.AlreadyExists && strings.TrimSpace(res.Hash) != "" && len(opts.Tags) > 0 {
+		_ = drv.SetTorrentTags(r.Context(), []string{strings.TrimSpace(res.Hash)}, opts.Tags, true)
+	}
+
+	// 5. 推送成功后写入存量 downloadhistory 表，确保「下载历史」与后续整理联动闭环
+	if s.deps.DB != nil {
+		torrentName := strings.TrimSpace(req.TName)
+		torrentDesc := ""
+		torrentSite := ""
+		if req.TorrentIn != nil {
+			if torrentName == "" {
+				torrentName = strings.TrimSpace(req.TorrentIn.Title)
+			}
+			torrentDesc = strings.TrimSpace(req.TorrentIn.Description)
+			torrentSite = strings.TrimSpace(req.TorrentIn.SiteName)
+		}
+		if torrentSite == "" && siteRow != nil {
+			torrentSite = siteRow.Name
+		}
+		if torrentName == "" {
+			torrentName = strings.TrimSpace(req.Title)
+		}
+		if torrentName == "" && res != nil {
+			torrentName = strings.TrimSpace(res.Name)
+		}
+		mediaTitle := torrentName
+		mediaYear := ""
+		mediaType := "未知"
+		tmdbID := 0
+		seasons := ""
+		episodes := ""
+		posterURL := ""
+		backdropURL := ""
+		if req.MediaIn != nil {
+			if strings.TrimSpace(req.MediaIn.Title) != "" {
+				mediaTitle = strings.TrimSpace(req.MediaIn.Title)
+			}
+			mediaYear = strings.TrimSpace(req.MediaIn.Year)
+			if strings.TrimSpace(req.MediaIn.Type) != "" {
+				mediaType = string(domain.NormalizeMediaType(req.MediaIn.Type))
+			}
+			tmdbID = req.MediaIn.TMDBID
+			if tmdbID <= 0 {
+				tmdbID = req.MediaIn.TMDBIDAlt
+			}
+			seasons = strings.TrimSpace(req.MediaIn.Seasons)
+			if seasons == "" && req.MediaIn.Season != nil && *req.MediaIn.Season > 0 {
+				seasons = fmt.Sprintf("S%02d", *req.MediaIn.Season)
+			}
+			episodes = strings.TrimSpace(req.MediaIn.Episodes)
+			posterURL = strings.TrimSpace(req.MediaIn.PosterPath)
+			if posterURL == "" {
+				posterURL = strings.TrimSpace(req.MediaIn.Poster)
+			}
+			backdropURL = strings.TrimSpace(req.MediaIn.BackdropPath)
+			if backdropURL == "" {
+				backdropURL = strings.TrimSpace(req.MediaIn.Image)
+			}
+			if backdropURL == "" {
+				backdropURL = posterURL
+			}
+		}
+		if posterURL == "" && tmdbID > 0 && s.deps.Metadata != nil {
+			qCtx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+			if mRes, merr := s.deps.Metadata.Scrape(qCtx, metadata.ScrapeQuery{
+				TMDBID:    tmdbID,
+				MediaType: domain.NormalizeMediaType(mediaType),
+			}); merr == nil && mRes != nil && mRes.Media != nil {
+				posterURL = strings.TrimSpace(mRes.Media.PosterPath)
+				if backdropURL == "" {
+					backdropURL = strings.TrimSpace(mRes.Media.BackdropPath)
+				}
+			}
+			cancel()
+		}
+		if backdropURL == "" {
+			backdropURL = posterURL
+		}
+		username := strings.TrimSpace(req.Username)
+		if username == "" {
+			if p, ok := PrincipalFromContext(r.Context()); ok && p != nil && p.User != nil {
+				username = p.User.Name
+			}
+		}
+		hash := ""
+		if res != nil {
+			hash = strings.TrimSpace(res.Hash)
+		}
+		savePath := strings.TrimSpace(req.SavePath)
+		if savePath == "" {
+			savePath = "/"
+		}
+		_, _ = s.deps.DB.InsertDownloadHistory(r.Context(), &db.DownloadHistoryRow{
+			Path:               savePath,
+			Type:               mediaType,
+			Title:              mediaTitle,
+			Year:               mediaYear,
+			TMDBID:             tmdbID,
+			Seasons:            seasons,
+			Episodes:           episodes,
+			Image:              backdropURL,
+			Poster:             posterURL,
+			Downloader:         dlName,
+			DownloadHash:       hash,
+			TorrentName:        torrentName,
+			TorrentDescription: torrentDesc,
+			TorrentSite:        torrentSite,
+			Username:           username,
+			Channel:            "Web",
+		})
+		if s.deps.Bus != nil {
+			titleYear := mediaTitle
+			if mediaYear != "" && !strings.Contains(titleYear, mediaYear) {
+				titleYear = fmt.Sprintf("%s (%s)", mediaTitle, mediaYear)
+			}
+			seasonEp := strings.TrimSpace(seasons + episodes)
+			sizeText := ""
+			pageURL := ""
+			seeders := 0
+			volFactor := ""
+			hrText := ""
+			labelsText := ""
+			pubDate := ""
+			freeDate := ""
+			if req.TorrentIn != nil {
+				pageURL = strings.TrimSpace(req.TorrentIn.PageURL)
+				seeders = req.TorrentIn.Seeders
+				volFactor = strings.TrimSpace(req.TorrentIn.VolumeFactor)
+				if req.TorrentIn.HitAndRun {
+					hrText = "是"
+				}
+				labelsText = strings.Join(req.TorrentIn.Labels, ", ")
+				pubDate = strings.TrimSpace(req.TorrentIn.PubDate)
+				freeDate = strings.TrimSpace(req.TorrentIn.FreeDate)
+				if req.TorrentIn.Size > 0 {
+					const gb = 1024.0 * 1024.0 * 1024.0
+					const mb = 1024.0 * 1024.0
+					if req.TorrentIn.Size >= gb {
+						sizeText = fmt.Sprintf("%.2f GB", req.TorrentIn.Size/gb)
+					} else {
+						sizeText = fmt.Sprintf("%.1f MB", req.TorrentIn.Size/mb)
+					}
+				}
+			}
+			resTerm := ""
+			if s.deps.Recognizer != nil && torrentName != "" {
+				if parsed, perr := s.deps.Recognizer.Parse(r.Context(), torrentName, "", nil, true); perr == nil && parsed != nil {
+					var parts []string
+					for _, p := range []string{parsed.ResourcePix, parsed.ResourceType, parsed.VideoEncode, parsed.AudioEncode} {
+						if t := strings.TrimSpace(p); t != "" {
+							parts = append(parts, t)
+						}
+					}
+					resTerm = strings.Join(parts, " ")
+				}
+			}
+			s.deps.Bus.Publish(r.Context(), domain.EventDownloadAdded, map[string]any{
+				"title_year":        titleYear,
+				"season_fmt":        seasons,
+				"season_episode":    seasonEp,
+				"download_episodes": episodes,
+				"site_name":         torrentSite,
+				"resource_term":     resTerm,
+				"size":              sizeText,
+				"torrent_title":     torrentName,
+				"page_url":          pageURL,
+				"description":       torrentDesc,
+				"seeders":           seeders,
+				"volume_factor":     volFactor,
+				"hit_and_run":       hrText,
+				"labels":            labelsText,
+				"pubdate":           pubDate,
+				"freedate":          freeDate,
+				"image":             backdropURL,
+				"username":          username,
+			})
+		}
+	}
+
+	if s.deps.Logs != nil {
+		logSite := ""
+		if req.TorrentIn != nil && strings.TrimSpace(req.TorrentIn.SiteName) != "" {
+			logSite = req.TorrentIn.SiteName
+		} else if siteRow != nil {
+			logSite = siteRow.Name
+		}
+		logTitle := strings.TrimSpace(req.TName)
+		if logTitle == "" {
+			logTitle = strings.TrimSpace(req.Title)
+		}
+		if logTitle == "" && res != nil {
+			logTitle = strings.TrimSpace(res.Name)
+		}
+		s.deps.Logs.Logger(domain.ScopeDownload).InfoContext(r.Context(), fmt.Sprintf("已推送下载任务至 %s", dlName),
+			"downloader", dlName,
+			"site", logSite,
+			"title", logTitle,
+			"hash", res.Hash,
+			"save_path", req.SavePath,
+			"category", opts.Category,
+			"tags", strings.Join(opts.Tags, ","),
+			"span_ms", time.Since(startAt).Milliseconds(),
+		)
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: "已推送下载任务到 " + dlName,
+		Data: map[string]any{
+			"downloader": dlName,
+			"hash":       res.Hash,
+			"name":       res.Name,
+		},
+	})
+}
+
+var errTorrentNotBencodeHTML = errors.New("站点返回登录/拦截页而非种子文件，请检查站点 Cookie 或认证状态")
+
+func (s *Server) matchSiteForDownload(ctx context.Context, uri string, siteIDRaw any, siteNameHint string) *db.SiteRow {
+	if s.deps.DB == nil {
+		return nil
+	}
+	sites, err := s.deps.DB.ListSites(ctx)
+	if err != nil || len(sites) == 0 {
+		return nil
+	}
+	var wantID int64
+	switch v := siteIDRaw.(type) {
+	case float64:
+		wantID = int64(v)
+	case int:
+		wantID = int64(v)
+	case int64:
+		wantID = v
+	case string:
+		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+			wantID = n
+		}
+	}
+	wantName := strings.TrimSpace(siteNameHint)
+	parsedURI, _ := url.Parse(strings.TrimSpace(uri))
+	host := ""
+	if parsedURI != nil {
+		host = strings.ToLower(strings.TrimPrefix(parsedURI.Hostname(), "www."))
+	}
+	for i := range sites {
+		st := sites[i]
+		if wantID > 0 && st.ID == wantID {
+			cp := st
+			return &cp
+		}
+		if wantName != "" && strings.EqualFold(st.Name, wantName) {
+			cp := st
+			return &cp
+		}
+		if host != "" {
+			dom := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(st.Domain), "www."))
+			if dom != "" && (host == dom || strings.HasSuffix(host, "."+dom)) {
+				cp := st
+				return &cp
+			}
+			if u, err := url.Parse(strings.TrimSpace(st.URL)); err == nil && u.Hostname() != "" {
+				sHost := strings.ToLower(strings.TrimPrefix(u.Hostname(), "www."))
+				if host == sHost || strings.HasSuffix(host, "."+sHost) {
+					cp := st
+					return &cp
+				}
+			}
+		}
+	}
+	return nil
+}
+
+var errMagnetRedirect = errors.New("magnet redirect")
+
+func (s *Server) fetchTorrentBytes(ctx context.Context, uri, cookie, ua, referer string, useProxy bool, siteName string) ([]byte, string, error) {
+	var capturedMagnet string
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if useProxy && s.deps.DB != nil {
+		for _, k := range []string{"Env:PROXY_HOST", "PROXY_HOST"} {
+			if raw, ok, _ := s.deps.DB.GetConfig(ctx, k); ok {
+				if ps, ok := raw.(string); ok && strings.TrimSpace(ps) != "" {
+					if pu, perr := url.Parse(strings.TrimSpace(ps)); perr == nil {
+						transport.Proxy = http.ProxyURL(pu)
+					}
+					break
+				}
+			}
+		}
+	}
+	httpCli := &http.Client{
+		Timeout:   25 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if strings.HasPrefix(strings.ToLower(req.URL.Scheme), "magnet") {
+				capturedMagnet = req.URL.String()
+				return errMagnetRedirect
+			}
+			if len(via) >= 6 {
+				return errors.New("种子重定向次数过多")
+			}
+			// 跨跳保持同域 Cookie
+			if cookie != "" && len(via) > 0 && strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+				req.Header.Set("Cookie", cookie)
+			}
+			return nil
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
+	if err != nil {
+		return nil, "", fmt.Errorf("种子地址无效: %w", err)
+	}
+	if strings.TrimSpace(ua) == "" {
+		ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	}
+	req.Header.Set("User-Agent", ua)
+	if strings.TrimSpace(cookie) != "" {
+		req.Header.Set("Cookie", cookie)
+	}
+	if strings.TrimSpace(referer) != "" {
+		req.Header.Set("Referer", referer)
+	}
+	resp, err := httpCli.Do(req)
+	if err != nil {
+		if capturedMagnet != "" {
+			return nil, capturedMagnet, nil
+		}
+		return nil, "", fmt.Errorf("下载种子文件失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	label := siteName
+	if label == "" {
+		label = "站点"
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, "", fmt.Errorf("%s 返回 HTTP %d，无法获取种子文件", label, resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	if err != nil {
+		return nil, "", fmt.Errorf("读取种子内容失败: %w", err)
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil, "", fmt.Errorf("%s 返回空种子文件", label)
+	}
+	lowerPrefix := strings.ToLower(string(trimmed[:min(64, len(trimmed))]))
+	if strings.HasPrefix(lowerPrefix, "magnet:") {
+		return nil, string(trimmed), nil
+	}
+	if strings.HasPrefix(lowerPrefix, "<!doctype") || strings.HasPrefix(lowerPrefix, "<html") || strings.HasPrefix(lowerPrefix, "<?xml") {
+		return nil, "", fmt.Errorf("%w (%s)", errTorrentNotBencodeHTML, label)
+	}
+	if trimmed[0] != 'd' {
+		return nil, "", fmt.Errorf("%s 返回内容不是有效的 .torrent 文件", label)
+	}
+	return data, "", nil
+}
+
+func (s *Server) handleStartDownload(w http.ResponseWriter, r *http.Request) {
+	s.controlDownload(w, r, "start")
+}
+
+func (s *Server) handleStopDownload(w http.ResponseWriter, r *http.Request) {
+	s.controlDownload(w, r, "stop")
+}
+
+func (s *Server) handleDeleteDownload(w http.ResponseWriter, r *http.Request) {
+	s.controlDownload(w, r, "delete")
+}
+
+func (s *Server) controlDownload(w http.ResponseWriter, r *http.Request, action string) {
+	if s.deps.Downloader == nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "下载器未初始化"})
+		return
+	}
+	hash := strings.TrimSpace(r.PathValue("hash"))
+	dlName := strings.TrimSpace(r.URL.Query().Get("name"))
+	names := s.deps.Downloader.ListNames()
+	if dlName != "" {
+		names = []string{dlName}
+	}
+	deleteFiles := r.URL.Query().Get("delete_files") == "true" || r.URL.Query().Get("delete_files") == "1"
+	for _, n := range names {
+		drv, err := s.deps.Downloader.Get(n)
+		if err != nil || drv == nil {
+			continue
+		}
+		switch action {
+		case "start":
+			err = drv.StartTorrents(r.Context(), []string{hash})
+		case "stop":
+			err = drv.StopTorrents(r.Context(), []string{hash})
+		case "delete":
+			_, err = drv.RemoveTorrents(r.Context(), []string{hash}, deleteFiles)
+			if err == nil && s.deps.SubscribeChain != nil && hash != "" {
+				s.deps.SubscribeChain.ReleaseLeasesByHash(hash)
+			}
+		}
+		if err == nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: true})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "未找到或操作任务失败"})
+}
+
+// ==================== /api/v1/transfer/* ====================
+
+func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	type manualFileItem struct {
+		Storage    string `json:"storage"`
+		Path       string `json:"path"`
+		FileID     string `json:"fileid"`
+		Name       string `json:"name"`
+		SearchRoot string `json:"-"`
+	}
+	var req struct {
+		Path                  string           `json:"path"`
+		Src                   string           `json:"src"`
+		SrcStorage            string           `json:"src_storage"`
+		FileItems             []manualFileItem `json:"fileitems"`
+		TargetPath            string           `json:"target_path"`
+		TargetStorage         string           `json:"target_storage"`
+		DestRoot              string           `json:"dest_root"`
+		TransferType          string           `json:"transfer_type"`
+		EpisodeOffset         string           `json:"episode_offset"`
+		MediaType             string           `json:"type_name"`
+		TMDBID                int              `json:"tmdbid"`
+		DoubanID              string           `json:"doubanid"`
+		BangumiID             int              `json:"bangumiid"`
+		SubscribeID           int64            `json:"subscribe_id"`
+		Season                int              `json:"season"`
+		Episodes              []int            `json:"episodes"`
+		Part                  string           `json:"part"`
+		DownloadHash          string           `json:"download_hash"`
+		LibraryTypeFolder     *bool            `json:"library_type_folder"`
+		LibraryCategoryFolder *bool            `json:"library_category_folder"`
+		NonRapidStrategy      string           `json:"non_rapid_strategy"`
+		OverwriteMode         string           `json:"overwrite_mode"`
+		LogID                 int64            `json:"logid"`
+		LogIDs                []int64          `json:"logids"`
+		Reorganize            bool             `json:"reorganize"`
+		DryRun                bool             `json:"dry_run"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeDetailError(w, http.StatusBadRequest, "手动整理参数无效")
+		return
+	}
+
+	// 兼容单文件 path/src 与多选批量 fileitems
+	items := make([]manualFileItem, 0, max(1, len(req.FileItems)))
+	if len(req.FileItems) > 0 {
+		for _, it := range req.FileItems {
+			if strings.TrimSpace(it.Path) != "" {
+				if strings.TrimSpace(it.Storage) == "" {
+					it.Storage = strings.TrimSpace(req.SrcStorage)
+				}
+				items = append(items, it)
+			}
+		}
+	}
+	if len(items) == 0 {
+		srcPath := strings.TrimSpace(req.Path)
+		if srcPath == "" {
+			srcPath = strings.TrimSpace(req.Src)
+		}
+		if srcPath != "" {
+			items = append(items, manualFileItem{Storage: strings.TrimSpace(req.SrcStorage), Path: srcPath})
+		}
+	}
+	if len(items) == 0 {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "缺少源文件路径"})
+		return
+	}
+
+	// 若用户选中本地 BDMV 原盘（根目录 / BDMV / STREAM / 00001.m2ts 任一层），统一归位为整盘根目录并去重；
+	// 普通本地目录则复用共享的原盘/除杂护栏递归展开正片视频或子盘目录。
+	hintType := domain.NormalizeMediaType(req.MediaType)
+	expanded := make([]manualFileItem, 0, len(items))
+	seenBlurayRoots := make(map[string]bool)
+	dirExpanded := false
+	for _, it := range items {
+		stName := strings.ToLower(strings.TrimSpace(it.Storage))
+		if stName == "" || stName == "local" {
+			if bdRoot, ok := chain.ResolveBlurayRootDir(it.Path); ok {
+				cleanRoot := filepath.Clean(bdRoot)
+				if !seenBlurayRoots[cleanRoot] {
+					seenBlurayRoots[cleanRoot] = true
+					expanded = append(expanded, manualFileItem{
+						Storage:    it.Storage,
+						Path:       cleanRoot,
+						Name:       filepath.Base(cleanRoot),
+						SearchRoot: filepath.Dir(cleanRoot),
+					})
+				}
+				continue
+			}
+			if info, statErr := os.Stat(it.Path); statErr == nil && info.IsDir() {
+				dirExpanded = true
+				foundPaths := chain.CollectLocalVideoFilesForMedia(it.Path, hintType)
+				for _, p := range foundPaths {
+					cleanP := filepath.Clean(p)
+					if chain.IsLocalBlurayDir(cleanP) {
+						if seenBlurayRoots[cleanP] {
+							continue
+						}
+						seenBlurayRoots[cleanP] = true
+					}
+					expanded = append(expanded, manualFileItem{
+						Storage:    it.Storage,
+						Path:       cleanP,
+						Name:       filepath.Base(cleanP),
+						SearchRoot: it.Path,
+					})
+				}
+				continue
+			}
+			it.SearchRoot = filepath.Dir(it.Path)
+		}
+		expanded = append(expanded, it)
+	}
+	items = expanded
+	if len(items) == 0 && dirExpanded {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "目录内未发现可整理的正片视频文件"})
+		return
+	}
+
+	blurayTotal := 0
+	for _, it := range items {
+		stName := strings.ToLower(strings.TrimSpace(it.Storage))
+		if (stName == "" || stName == "local") && chain.IsLocalBlurayDir(it.Path) {
+			blurayTotal++
+		}
+	}
+
+	destStorage := strings.ToLower(strings.TrimSpace(req.TargetStorage))
+	if destStorage == "" {
+		destStorage = "local"
+	}
+	destRoot := strings.TrimSpace(req.DestRoot)
+	explicitRelTarget := strings.TrimSpace(req.TargetPath)
+	// 若前端把绝对目标根目录传在 target_path（例如 "/media" 或与 dest_root 相同），视为 destRoot 而非相对文件名，保留 RenderRenamePath 自动重命名
+	if strings.HasPrefix(explicitRelTarget, "/") {
+		if destRoot == "" {
+			destRoot = explicitRelTarget
+		}
+		explicitRelTarget = ""
+	} else if explicitRelTarget != "" && explicitRelTarget == destRoot {
+		explicitRelTarget = ""
+	}
+	if destRoot == "" && destStorage == "local" {
+		destRoot = s.resolveDefaultLocalLibraryRoot(ctx)
+	}
+
+	resolveRelPath := func(srcPath string) (string, *domain.ParsedMedia, *domain.MediaInfo, bool) {
+		isBlurayDir := chain.IsLocalBlurayDir(srcPath)
+		dirChain := extractDirChain(srcPath)
+		baseName := filepath.Base(srcPath)
+		var parsed *domain.ParsedMedia
+		var media *domain.MediaInfo
+
+		// 1. 优先通过 MediaChain 完整识别（L1 词法 + L2 TMDB 中文元数据 + 二级分类）；
+		//    若调用方显式指定了 tmdbid/doubanid/bangumiid，则精准刮削对应词条。
+		if req.TMDBID > 0 || strings.TrimSpace(req.DoubanID) != "" || req.BangumiID > 0 {
+			if s.deps.Recognizer != nil {
+				parsed, _ = s.deps.Recognizer.Parse(ctx, baseName, "", dirChain, !isBlurayDir)
+			}
+			if s.deps.Metadata != nil {
+				hintType := domain.NormalizeMediaType(req.MediaType)
+				if hintType == domain.MediaTypeUnknown && parsed != nil {
+					hintType = parsed.Type
+				}
+				qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				res, err := s.deps.Metadata.Scrape(qCtx, metadata.ScrapeQuery{
+					TMDBID:        req.TMDBID,
+					DoubanID:      strings.TrimSpace(req.DoubanID),
+					BangumiID:     req.BangumiID,
+					MediaType:     hintType,
+					RecognizeMode: true,
+				})
+				cancel()
+				if err == nil && res != nil && res.Media != nil {
+					media = res.Media
+					if media.Category == "" && s.deps.CategoryMatcher != nil {
+						media.Category = s.deps.CategoryMatcher.MatchMediaInfo(media)
+					}
+				}
+			}
+		} else if s.deps.MediaChain != nil {
+			qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			parsed, media, _ = s.deps.MediaChain.Recognize(qCtx, baseName, "", dirChain, !isBlurayDir)
+			cancel()
+		} else if s.deps.Recognizer != nil {
+			parsed, _ = s.deps.Recognizer.Parse(ctx, baseName, "", dirChain, !isBlurayDir)
+		}
+
+		if parsed != nil && req.Season > 0 && parsed.BeginSeason == nil {
+			sn := req.Season
+			parsed.BeginSeason = &sn
+		}
+		if parsed != nil && len(req.Episodes) > 0 && len(parsed.EpisodeList) == 0 {
+			parsed.EpisodeList = append([]int(nil), req.Episodes...)
+			firstEp := req.Episodes[0]
+			parsed.BeginEpisode = &firstEp
+		}
+		if parsed != nil && strings.TrimSpace(req.Part) != "" {
+			parsed.Part = strings.TrimSpace(req.Part)
+		}
+		mType := domain.NormalizeMediaType(req.MediaType)
+		if mType == domain.MediaTypeUnknown && media != nil && media.Type != domain.MediaTypeUnknown {
+			mType = media.Type
+		}
+		if mType == domain.MediaTypeUnknown && parsed != nil {
+			mType = parsed.Type
+		}
+		if mType == domain.MediaTypeUnknown {
+			mType = domain.MediaTypeMovie
+		}
+		if media == nil {
+			title := baseName
+			year := ""
+			tmdbID := req.TMDBID
+			if parsed != nil {
+				if strings.TrimSpace(parsed.Title) != "" {
+					title = strings.TrimSpace(parsed.Title)
+				}
+				year = strings.TrimSpace(parsed.Year)
+				if tmdbID <= 0 && parsed.ExplicitTMDBID != nil {
+					tmdbID = *parsed.ExplicitTMDBID
+				}
+			}
+			media = &domain.MediaInfo{
+				Title:  title,
+				Year:   year,
+				Type:   mType,
+				TMDBID: tmdbID,
+			}
+		} else {
+			if media.Type == "" || media.Type == domain.MediaTypeUnknown {
+				media.Type = mType
+			}
+			if strings.TrimSpace(media.Title) == "" && parsed != nil {
+				media.Title = strings.TrimSpace(parsed.Title)
+			}
+			if strings.TrimSpace(media.Year) == "" && parsed != nil {
+				media.Year = strings.TrimSpace(parsed.Year)
+			}
+		}
+		if req.Season > 0 {
+			sn := req.Season
+			media.Season = &sn
+		}
+		if media.Category == "" && s.deps.CategoryMatcher != nil {
+			media.Category = strings.TrimSpace(s.deps.CategoryMatcher.MatchMediaInfo(media))
+		}
+
+		rawTarget := ""
+		if len(items) == 1 && explicitRelTarget != "" {
+			rawTarget = explicitRelTarget
+		}
+		if rawTarget == "" && parsed != nil {
+			ext := metainfo.ExtractSafeMediaExt(srcPath)
+			if ext == "" {
+				ext = ".mkv"
+			}
+			tpl := s.loadConfiguredRenameFormat(ctx, mType)
+			ctxMap := metainfo.BuildRenameContext(parsed, media, ext)
+			rendered, rerr := metainfo.RenderRenamePath(tpl, ctxMap, "")
+			if rerr != nil || strings.TrimSpace(rendered) == "" {
+				fallbackTpl := metainfo.MovieLibraryFormat
+				if mType == domain.MediaTypeTV {
+					fallbackTpl = metainfo.TVLibraryFormat
+				}
+				if fallbackTpl != tpl {
+					rendered, rerr = metainfo.RenderRenamePath(fallbackTpl, ctxMap, "")
+				}
+			}
+			if rerr == nil && strings.TrimSpace(rendered) != "" {
+				useTypeDir, useCatDir := s.resolveDirectoryFolderFlags(ctx, destRoot, req.LibraryTypeFolder, req.LibraryCategoryFolder)
+				rawTarget = applyFolderPrefixes(rendered, mType, media.Category, useTypeDir, useCatDir)
+			}
+		}
+		if rawTarget == "" {
+			rawTarget = baseName
+		}
+		if isBlurayDir && !(len(items) == 1 && explicitRelTarget != "") {
+			if renderedRel, rerr := domain.NewMediaRelPath(rawTarget); rerr == nil {
+				partHint := strings.TrimSpace(req.Part)
+				if partHint == "" && parsed != nil {
+					partHint = strings.TrimSpace(parsed.Part)
+				}
+				if bdRel, berr := chain.BuildBlurayTargetRelPath(renderedRel, mType, partHint, blurayTotal, srcPath); berr == nil {
+					rawTarget = bdRel.String()
+				}
+			}
+		}
+		return rawTarget, parsed, media, isBlurayDir
+	}
+
+	if req.DryRun {
+		previewItems := make([]map[string]any, 0, len(items))
+		usedPreviewTargets := make(map[string]int, len(items))
+		for _, it := range items {
+			rawTarget, parsed, _, isBlurayDir := resolveRelPath(it.Path)
+			if isBlurayDir {
+				rawTarget = dedupManualBlurayRelPath(rawTarget, usedPreviewTargets)
+			}
+			fullTarget := rawTarget
+			if destRoot != "" {
+				fullTarget = strings.TrimRight(destRoot, "/") + "/" + strings.TrimLeft(rawTarget, "/")
+			}
+			previewItems = append(previewItems, map[string]any{
+				"src":            it.Path,
+				"source":         it.Path,
+				"target_path":    rawTarget,
+				"target":         fullTarget,
+				"target_storage": destStorage,
+				"dest_root":      destRoot,
+				"is_bluray_dir":  isBlurayDir,
+				"parsed":         parsed,
+			})
+		}
+		writeJSON(w, http.StatusOK, APIResponse{
+			Success: true,
+			Data:    map[string]any{"items": previewItems},
+		})
+		return
+	}
+
+	if s.deps.TransferChain == nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "整理链未初始化"})
+		return
+	}
+
+	// 注入统一 trace_id，便于在「实时日志 -> 整理入库 / 链路」中串联整次手动整理流程
+	ctx, traceID := logging.EnsureTraceID(ctx)
+	manualStart := time.Now()
+	var transferLog = s.transferLogger()
+	if transferLog != nil {
+		actionLabel := "手动整理"
+		if req.Reorganize || req.LogID > 0 || len(req.LogIDs) > 0 {
+			actionLabel = "重新整理"
+		}
+		transferLog.InfoContext(ctx, fmt.Sprintf("收到%s任务（共 %d 项，目标存储 %s）", actionLabel, len(items), destStorage),
+			"count", len(items),
+			"target_storage", destStorage,
+			"dest_root", destRoot,
+			"transfer_type", req.TransferType,
+			"reorganize", req.Reorganize || req.LogID > 0 || len(req.LogIDs) > 0,
+		)
+	}
+
+	// 汇总待替换的旧整理历史 ID（单条 logid 与批量 logids 均兼容）
+	oldLogIDs := make([]int64, 0, len(req.LogIDs)+1)
+	seenOldLog := make(map[int64]bool)
+	if req.LogID > 0 {
+		seenOldLog[req.LogID] = true
+		oldLogIDs = append(oldLogIDs, req.LogID)
+	}
+	for _, lid := range req.LogIDs {
+		if lid > 0 && !seenOldLog[lid] {
+			seenOldLog[lid] = true
+			oldLogIDs = append(oldLogIDs, lid)
+		}
+	}
+
+	overwriteMode := strings.ToLower(strings.TrimSpace(req.OverwriteMode))
+	if overwriteMode == "" && req.Reorganize {
+		overwriteMode = "always"
+	}
+	if overwriteMode == "" {
+		overwriteMode = s.resolveDirectoryOverwriteMode(ctx, destRoot)
+	}
+	usedManualCompanions := make(map[string]bool, len(items)*2)
+	usedManualBlurayTargets := make(map[string]int, len(items))
+	outcomes := make([]*chain.TransferOutcome, 0, len(items))
+	newTransferIDs := make(map[int64]bool, len(items))
+	var failedMsgs []string
+	for _, it := range items {
+		srcStorage := strings.ToLower(strings.TrimSpace(it.Storage))
+		if srcStorage == "" {
+			srcStorage = "local"
+		}
+		rawTarget, parsed, media, isBlurayDir := resolveRelPath(it.Path)
+		if isBlurayDir {
+			rawTarget = dedupManualBlurayRelPath(rawTarget, usedManualBlurayTargets)
+		}
+		relPath, err := domain.NewMediaRelPath(rawTarget)
+		if err != nil {
+			failedMsgs = append(failedMsgs, filepath.Base(it.Path)+": "+err.Error())
+			if transferLog != nil {
+				transferLog.ErrorContext(ctx, fmt.Sprintf("手动整理路径校验失败：%s（%s）", filepath.Base(it.Path), err.Error()),
+					"src", it.Path, "raw_target", rawTarget, "error", err.Error())
+			}
+			continue
+		}
+		rawMode := strings.ToLower(strings.TrimSpace(req.TransferType))
+		var mode chain.TransferMode
+		if destStorage == "u115" || destStorage == "115" {
+			if srcStorage == "u115" || srcStorage == "115" {
+				mode = chain.TransferModeCloud115Move
+			} else {
+				mode = chain.TransferModeLocalUpload115
+			}
+		} else {
+			switch rawMode {
+			case "move":
+				mode = chain.TransferModeLocalMove
+			case "softlink", "symlink":
+				mode = chain.TransferModeLocalSoftlink
+			case "link", "hardlink":
+				mode = chain.TransferModeLocalLink
+			case "upload_115":
+				mode = chain.TransferModeLocalUpload115
+			case "cloud_rename_move":
+				mode = chain.TransferModeCloud115Move
+			default:
+				mode = chain.TransferModeLocalCopy
+			}
+		}
+		season := req.Season
+		if season <= 0 && parsed != nil && parsed.BeginSeason != nil {
+			season = *parsed.BeginSeason
+		}
+		episodes := append([]int(nil), req.Episodes...)
+		if len(episodes) == 0 && parsed != nil {
+			if len(parsed.EpisodeList) > 0 {
+				episodes = append([]int(nil), parsed.EpisodeList...)
+			} else if parsed.BeginEpisode != nil {
+				start := *parsed.BeginEpisode
+				end := start
+				if parsed.EndEpisode != nil && *parsed.EndEpisode >= start {
+					end = *parsed.EndEpisode
+				}
+				for ep := start; ep <= end; ep++ {
+					episodes = append(episodes, ep)
+				}
+			}
+		}
+		var strategyOverride domain.NonRapidStrategy
+		if strings.TrimSpace(req.NonRapidStrategy) != "" {
+			strategyOverride = domain.NormalizeNonRapidStrategy(req.NonRapidStrategy)
+		}
+		var companions []chain.CompanionFile
+		var fileSize int64
+		if srcStorage == "local" {
+			if isBlurayDir {
+				fileSize = chain.CalcBlurayDirSize(it.Path)
+			} else {
+				companions = chain.CollectLocalCompanionFiles(it.Path, it.SearchRoot, relPath.Base(), usedManualCompanions)
+				if fi, serr := os.Stat(it.Path); serr == nil && !fi.IsDir() {
+					fileSize = fi.Size()
+				}
+			}
+		}
+		asyncUpload := !isBlurayDir && (mode == chain.TransferModeLocalUpload115 || mode == chain.TransferModeLocalRapid115)
+		outcome, err := s.deps.TransferChain.Execute(ctx, chain.TransferTask{
+			Mode:                     mode,
+			OverwriteMode:            overwriteMode,
+			CompanionFiles:           companions,
+			SrcStorage:               srcStorage,
+			SrcPath:                  it.Path,
+			SrcRemoteFileID:          strings.TrimSpace(it.FileID),
+			DestStorage:              destStorage,
+			DestRoot:                 destRoot,
+			StorageSlug:              "u115",
+			MediaRelPath:             relPath,
+			Parsed:                   parsed,
+			Media:                    media,
+			SubscribeID:              req.SubscribeID,
+			Season:                   season,
+			Episodes:                 episodes,
+			FileSize:                 fileSize,
+			DownloadHash:             strings.ToLower(strings.TrimSpace(req.DownloadHash)),
+			NonRapidStrategyOverride: strategyOverride,
+			AsyncUpload:              asyncUpload,
+			ReplaceLogIDs:            oldLogIDs,
+		})
+		if outcome != nil && outcome.TransferID > 0 {
+			newTransferIDs[outcome.TransferID] = true
+		}
+		if err != nil {
+			failedMsgs = append(failedMsgs, filepath.Base(it.Path)+": "+err.Error())
+			continue
+		}
+		outcomes = append(outcomes, outcome)
+	}
+
+	// 重新整理收尾：若前端传入了原历史 logid/logids，显式清理旧记录（与底层按 src 去重双保险）
+	if len(oldLogIDs) > 0 && s.deps.DB != nil && len(newTransferIDs) > 0 {
+		for _, oldID := range oldLogIDs {
+			if !newTransferIDs[oldID] {
+				_ = s.deps.DB.DeleteTransferHistory(ctx, oldID)
+			}
+		}
+	}
+
+	rapidCount := 0
+	queuedWaitingCount := 0
+	queuedUploadCount := 0
+	for _, oc := range outcomes {
+		if oc == nil {
+			continue
+		}
+		if oc.Rapid {
+			rapidCount++
+		}
+		if oc.Queued {
+			if oc.QueueState == "waiting_rapid" {
+				queuedWaitingCount++
+			} else {
+				queuedUploadCount++
+			}
+		}
+	}
+
+	if transferLog != nil {
+		if len(outcomes) == 0 {
+			transferLog.ErrorContext(ctx, fmt.Sprintf("手动整理全部失败（共 %d 项）：%s", len(items), strings.Join(failedMsgs, "; ")),
+				"total", len(items), "failed", len(failedMsgs), "span_ms", time.Since(manualStart).Milliseconds())
+		} else if len(failedMsgs) > 0 {
+			transferLog.WarnContext(ctx, fmt.Sprintf("手动整理部分完成：成功 %d / 失败 %d", len(outcomes), len(failedMsgs)),
+				"total", len(items), "succeeded", len(outcomes), "failed", len(failedMsgs), "span_ms", time.Since(manualStart).Milliseconds())
+		} else if queuedWaitingCount > 0 || queuedUploadCount > 0 {
+			transferLog.InfoContext(ctx, fmt.Sprintf("手动整理已受理：秒传 %d，延迟等待秒传 %d，后台上传 %d", rapidCount, queuedWaitingCount, queuedUploadCount),
+				"total", len(items), "rapid", rapidCount, "waiting_rapid", queuedWaitingCount, "uploading", queuedUploadCount, "span_ms", time.Since(manualStart).Milliseconds())
+		} else {
+			transferLog.InfoContext(ctx, fmt.Sprintf("手动整理任务完成（共 %d 项全部成功，其中 115 秒传 %d 项）", len(outcomes), rapidCount),
+				"total", len(items), "succeeded", len(outcomes), "rapid", rapidCount, "span_ms", time.Since(manualStart).Milliseconds())
+		}
+	}
+
+	if len(outcomes) == 0 {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: strings.Join(failedMsgs, "; "), Data: map[string]any{"trace_id": traceID}})
+		return
+	}
+	msg := "整理执行完成"
+	switch {
+	case len(failedMsgs) > 0:
+		msg = fmt.Sprintf("已完成 %d/%d 项（失败：%s）", len(outcomes), len(items), strings.Join(failedMsgs, "; "))
+	case len(outcomes) == 1 && outcomes[0].Queued && outcomes[0].QueueState == "waiting_rapid":
+		msg = "未命中 115 秒传，已进入延迟秒传等待队列"
+	case len(outcomes) == 1 && outcomes[0].Queued:
+		msg = "未命中 115 秒传，已转入后台分片上传（可在进度条查看实时速度）"
+	case len(outcomes) == 1 && outcomes[0].Rapid:
+		msg = "115 秒传完成"
+	case queuedWaitingCount > 0 || queuedUploadCount > 0:
+		msg = fmt.Sprintf("已受理 %d 项（115 秒传 %d，延迟秒传 %d，后台上传 %d）", len(outcomes), rapidCount, queuedWaitingCount, queuedUploadCount)
+	case rapidCount == len(outcomes) && rapidCount > 0:
+		msg = fmt.Sprintf("全部 %d 项 115 秒传完成", rapidCount)
+	}
+	var data any = outcomes
+	if len(items) == 1 {
+		data = outcomes[0]
+	}
+	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: msg, Data: data})
+}
+
+func (s *Server) handleTransferQueue(w http.ResponseWriter, _ *http.Request) {
+	if s.deps.TransferChain == nil {
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+	tasks := s.deps.TransferChain.ActiveTasks()
+	if tasks == nil {
+		tasks = []chain.ActiveTransferTask{}
+	}
+	writeJSON(w, http.StatusOK, tasks)
+}
+
+func (s *Server) handleTransferQueueForceUpload(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Key string `json:"key"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil || strings.TrimSpace(body.Key) == "" {
+		writeDetailError(w, http.StatusBadRequest, "缺少任务标识 key")
+		return
+	}
+	if s.deps.TransferChain == nil || !s.deps.TransferChain.ForceUploadNow(strings.TrimSpace(body.Key)) {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "任务不存在或已进入上传阶段"})
+		return
+	}
+	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已触发立即上传至 115"})
+}
+
+func (s *Server) handleTransferQueueCancel(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Key string `json:"key"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil || strings.TrimSpace(body.Key) == "" {
+		writeDetailError(w, http.StatusBadRequest, "缺少任务标识 key")
+		return
+	}
+	if s.deps.TransferChain == nil || !s.deps.TransferChain.CancelTask(strings.TrimSpace(body.Key)) {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "任务已结束或无法取消"})
+		return
+	}
+	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已发送取消指令（已传分片保留续传）"})
+}
+
+// Cloud115UploadPolicyConfigKey 是 systemconfig 中持久化 115 秒传与上传策略的键名。
+const Cloud115UploadPolicyConfigKey = "Cloud115UploadPolicy"
+
+// LoadCloud115UploadPolicy 从数据库加载 115 秒传与上传策略（未配置时返回安全默认值）。
+func LoadCloud115UploadPolicy(ctx context.Context, database *db.DB) domain.Cloud115UploadPolicy {
+	pol := domain.DefaultCloud115UploadPolicy()
+	if database == nil {
+		return pol
+	}
+	raw, ok, err := database.GetConfig(ctx, Cloud115UploadPolicyConfigKey)
+	if err != nil || !ok || raw == nil {
+		return pol
+	}
+	b, merr := json.Marshal(raw)
+	if merr != nil {
+		return pol
+	}
+	if err := json.Unmarshal(b, &pol); err != nil {
+		return domain.DefaultCloud115UploadPolicy()
+	}
+	return pol.Normalized()
+}
+
+func (s *Server) handleGetCloud115UploadPolicy(w http.ResponseWriter, r *http.Request) {
+	pol := LoadCloud115UploadPolicy(r.Context(), s.deps.DB)
+	if s.deps.TransferChain != nil {
+		pol = s.deps.TransferChain.UploadPolicy()
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Data:    pol,
+	})
+}
+
+func (s *Server) handleSaveCloud115UploadPolicy(w http.ResponseWriter, r *http.Request) {
+	pol := LoadCloud115UploadPolicy(r.Context(), s.deps.DB)
+	if err := decodeJSONBody(r, &pol); err != nil {
+		writeDetailError(w, http.StatusBadRequest, "115 上传策略参数格式无效")
+		return
+	}
+	pol = pol.Normalized()
+	if s.deps.DB != nil {
+		if err := s.deps.DB.SetConfig(r.Context(), Cloud115UploadPolicyConfigKey, pol); err != nil {
+			writeDetailError(w, http.StatusInternalServerError, "保存 115 上传策略失败")
+			return
+		}
+	}
+	if s.deps.TransferChain != nil {
+		s.deps.TransferChain.SetUploadPolicy(pol)
+	}
+	if transferLog := s.transferLogger(); transferLog != nil {
+		transferLog.InfoContext(r.Context(), fmt.Sprintf("已更新 115 秒传与上传策略（非秒传方案：%s，并发：%d）", pol.NonRapidStrategy, pol.MaxUploadTasks),
+			"non_rapid_strategy", string(pol.NonRapidStrategy),
+			"delay_upload_seconds", pol.DelayUploadSeconds,
+			"instant_check_interval", pol.InstantCheckInterval,
+			"instant_check_count", pol.InstantCheckCount,
+			"small_file_threshold_mb", pol.SmallFileThresholdMB,
+			"pre_upload_local_strm", pol.PreUploadLocalStrm,
+			"max_upload_tasks", pol.MaxUploadTasks,
+		)
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: "115 秒传与上传策略已保存并生效",
+		Data:    pol,
+	})
+}
+
+func (s *Server) handleTransferNow(w http.ResponseWriter, _ *http.Request) {
+	if s.deps.Scheduler != nil {
+		_ = s.deps.Scheduler.TriggerAsync(scheduler.JobTransfer)
+	}
+	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已触发立即整理"})
+}
+
+func (s *Server) loadConfiguredRenameFormat(ctx context.Context, mType domain.MediaType) string {
+	key := "MOVIE_RENAME_FORMAT"
+	if mType == domain.MediaTypeTV {
+		key = "TV_RENAME_FORMAT"
+	}
+	if s.deps.DB != nil {
+		for _, dbKey := range []string{"Env:" + key, key} {
+			if v, ok, _ := s.deps.DB.GetConfig(ctx, dbKey); ok {
+				if str, isStr := v.(string); isStr && strings.TrimSpace(str) != "" {
+					return strings.TrimSpace(str)
+				}
+			}
+		}
+	}
+	if s.deps.Config != nil {
+		if str := strings.TrimSpace(s.deps.Config.GetString(ctx, key, "")); str != "" {
+			return str
+		}
+	}
+	if mType == domain.MediaTypeTV {
+		return metainfo.TVLibraryFormat
+	}
+	return metainfo.MovieLibraryFormat
+}
+
+func (s *Server) resolveDirectoryFolderFlags(ctx context.Context, destRoot string, reqType, reqCat *bool) (useTypeFolder bool, useCategoryFolder bool) {
+	useTypeFolder = false
+	useCategoryFolder = true
+	if s.deps.DB != nil {
+		if raw, ok, _ := s.deps.DB.GetConfig(ctx, "Directories"); ok {
+			if arr, ok := raw.([]any); ok {
+				normDest := strings.TrimRight(strings.TrimSpace(destRoot), "/")
+				var matched map[string]any
+				var firstFallback map[string]any
+				for _, item := range arr {
+					m, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					if firstFallback == nil {
+						firstFallback = m
+					}
+					lp := strings.TrimRight(strings.TrimSpace(fmt.Sprint(m["library_path"])), "/")
+					if lp == "<nil>" {
+						lp = ""
+					}
+					if normDest != "" && lp == normDest {
+						matched = m
+						break
+					}
+				}
+				if matched == nil && normDest == "" {
+					matched = firstFallback
+				}
+				if matched != nil {
+					if v, exists := matched["library_type_folder"]; exists {
+						if b, isB := v.(bool); isB {
+							useTypeFolder = b
+						}
+					}
+					if v, exists := matched["library_category_folder"]; exists {
+						if b, isB := v.(bool); isB {
+							useCategoryFolder = b
+						}
+					}
+				}
+			}
+		}
+	}
+	if reqType != nil {
+		useTypeFolder = *reqType
+	}
+	if reqCat != nil {
+		useCategoryFolder = *reqCat
+	}
+	return useTypeFolder, useCategoryFolder
+}
+
+func (s *Server) resolveDirectoryOverwriteMode(ctx context.Context, destRoot string) string {
+	if s.deps.DB == nil {
+		return ""
+	}
+	raw, ok, err := s.deps.DB.GetConfig(ctx, "Directories")
+	if err != nil || !ok || raw == nil {
+		return ""
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		return ""
+	}
+	normDest := strings.TrimRight(strings.TrimSpace(destRoot), "/")
+	firstMode := ""
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		ov := strings.ToLower(strings.TrimSpace(fmt.Sprint(m["overwrite_mode"])))
+		if ov == "<nil>" {
+			ov = ""
+		}
+		if firstMode == "" && ov != "" {
+			firstMode = ov
+		}
+		lp := strings.TrimRight(strings.TrimSpace(fmt.Sprint(m["library_path"])), "/")
+		if normDest != "" && lp != "" && lp == normDest && ov != "" {
+			return ov
+		}
+	}
+	return firstMode
+}
+
+func applyFolderPrefixes(rendered string, mType domain.MediaType, category string, useTypeFolder, useCategoryFolder bool) string {
+	var prefixes []string
+	if useTypeFolder {
+		if mType == domain.MediaTypeTV {
+			prefixes = append(prefixes, "电视剧")
+		} else {
+			prefixes = append(prefixes, "电影")
+		}
+	}
+	if useCategoryFolder && strings.TrimSpace(category) != "" {
+		prefixes = append(prefixes, strings.TrimSpace(category))
+	}
+	if len(prefixes) == 0 {
+		return rendered
+	}
+	return strings.Join(prefixes, "/") + "/" + strings.TrimLeft(rendered, "/")
+}
+
+func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	filename := strings.TrimSpace(r.URL.Query().Get("filename"))
+	subtitle := strings.TrimSpace(r.URL.Query().Get("subtitle"))
+	customFmt := strings.TrimSpace(r.URL.Query().Get("format"))
+	fileType := strings.TrimSpace(r.URL.Query().Get("filetype"))
+	tmdbID := parseIntQuery(r, "tmdbid", 0)
+	var reqTypeDir, reqCatDir *bool
+	if raw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("library_type_folder"))); raw == "true" || raw == "1" {
+		b := true
+		reqTypeDir = &b
+	} else if raw == "false" || raw == "0" {
+		b := false
+		reqTypeDir = &b
+	}
+	if raw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("library_category_folder"))); raw == "true" || raw == "1" {
+		b := true
+		reqCatDir = &b
+	} else if raw == "false" || raw == "0" {
+		b := false
+		reqCatDir = &b
+	}
+
+	var parsed *domain.ParsedMedia
+	var media *domain.MediaInfo
+	isBlurayPreview := false
+	blurayRootForPreview := ""
+	parseTarget := filename
+	if filename != "" {
+		if bdRoot, ok := chain.ResolveBlurayRootDir(filename); ok {
+			isBlurayPreview = true
+			blurayRootForPreview = bdRoot
+			parseTarget = bdRoot
+		} else {
+			upperSlash := strings.ToUpper(strings.ReplaceAll(filename, `\`, "/"))
+			if strings.Contains(upperSlash, "/BDMV/") || strings.HasSuffix(upperSlash, "/BDMV") {
+				isBlurayPreview = true
+				idx := strings.Index(upperSlash, "/BDMV")
+				if idx > 0 {
+					blurayRootForPreview = strings.TrimRight(filename[:idx], `/\`)
+					if blurayRootForPreview != "" {
+						parseTarget = blurayRootForPreview
+					}
+				}
+			}
+		}
+		isFile := !isBlurayPreview && (metainfo.ExtractSafeMediaExt(parseTarget) != "" || strings.Contains(parseTarget, "/"))
+		dirChain := extractDirChain(parseTarget)
+		baseInput := parseTarget
+		if strings.Contains(parseTarget, "/") {
+			baseInput = filepath.Base(parseTarget)
+		}
+		if tmdbID > 0 {
+			if s.deps.Recognizer != nil {
+				parsed, _ = s.deps.Recognizer.Parse(ctx, baseInput, subtitle, dirChain, isFile)
+			}
+			if s.deps.Metadata != nil {
+				hintType := domain.NormalizeMediaType(fileType)
+				if hintType == domain.MediaTypeUnknown && parsed != nil {
+					hintType = parsed.Type
+				}
+				qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				res, err := s.deps.Metadata.Scrape(qCtx, metadata.ScrapeQuery{
+					TMDBID:        tmdbID,
+					MediaType:     hintType,
+					RecognizeMode: true,
+				})
+				cancel()
+				if err == nil && res != nil && res.Media != nil {
+					media = res.Media
+					if media.Category == "" && s.deps.CategoryMatcher != nil {
+						media.Category = s.deps.CategoryMatcher.MatchMediaInfo(media)
+					}
+				}
+			}
+		} else if s.deps.MediaChain != nil {
+			qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			parsed, media, _ = s.deps.MediaChain.Recognize(qCtx, baseInput, subtitle, dirChain, isFile)
+			cancel()
+		} else if s.deps.Recognizer != nil {
+			parsed, _ = s.deps.Recognizer.Parse(ctx, baseInput, subtitle, dirChain, isFile)
+		}
+	}
+
+	rendered := ""
+	category := ""
+	var renderErr string
+	if parsed != nil {
+		// 支持前端手动整理实时预览覆写季号、指定集数与 Part，仅作用于当前请求副本
+		previewParsed := *parsed
+		if rawSeason := strings.TrimSpace(r.URL.Query().Get("season")); rawSeason != "" {
+			if sn, err := strconv.Atoi(rawSeason); err == nil && sn >= 0 && sn <= 100 {
+				previewParsed.BeginSeason = &sn
+			}
+		}
+		if rawEp := strings.TrimSpace(r.URL.Query().Get("episode")); rawEp != "" {
+			trimmedEp := strings.TrimPrefix(strings.TrimPrefix(rawEp, "E"), "e")
+			if ep, err := strconv.Atoi(trimmedEp); err == nil && ep > 0 {
+				previewParsed.BeginEpisode = &ep
+				previewParsed.EndEpisode = nil
+			}
+		}
+		if rawPart := strings.TrimSpace(r.URL.Query().Get("part")); rawPart != "" {
+			previewParsed.Part = rawPart
+		}
+		if se := metainfo.FormatSeasonEpisode(&previewParsed); se != "" {
+			previewParsed.SeasonEpisode = se
+		}
+		parsed = &previewParsed
+
+		ext := metainfo.ExtractSafeMediaExt(filename)
+		if ext == "" {
+			ext = ".mkv"
+		}
+		mType := parsed.Type
+		if media != nil && media.Type != "" && media.Type != domain.MediaTypeUnknown {
+			mType = media.Type
+		}
+		if fileType != "" {
+			mType = domain.NormalizeMediaType(fileType)
+		}
+		if mType == "" || mType == domain.MediaTypeUnknown {
+			mType = domain.MediaTypeMovie
+		}
+		if media == nil {
+			media = &domain.MediaInfo{
+				Title: parsed.Title,
+				Year:  parsed.Year,
+				Type:  mType,
+			}
+		} else if media.Category == "" && s.deps.CategoryMatcher != nil {
+			media.Category = strings.TrimSpace(s.deps.CategoryMatcher.MatchMediaInfo(media))
+		}
+		category = strings.TrimSpace(media.Category)
+
+		tpl := customFmt
+		if tpl == "" {
+			tpl = s.loadConfiguredRenameFormat(ctx, mType)
+		}
+		ctxMap := metainfo.BuildRenameContext(parsed, media, ext)
+		if out, err := metainfo.RenderRenamePath(tpl, ctxMap, ""); err != nil {
+			renderErr = err.Error()
+		} else {
+			useTypeDir, useCatDir := s.resolveDirectoryFolderFlags(ctx, "", reqTypeDir, reqCatDir)
+			rendered = applyFolderPrefixes(out, mType, category, useTypeDir, useCatDir)
+			if isBlurayPreview {
+				if renderedRel, rerr := domain.NewMediaRelPath(rendered); rerr == nil {
+					if bdRel, berr := chain.BuildBlurayTargetRelPath(renderedRel, mType, parsed.Part, 1, blurayRootForPreview); berr == nil {
+						rendered = bdRel.String()
+					}
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: renderErr == "",
+		Message: renderErr,
+		Data: map[string]any{
+			"filename":      filename,
+			"name":          rendered,
+			"category":      category,
+			"is_bluray_dir": isBlurayPreview,
+			"parsed":        parsed,
+			"media":         media,
+		},
+	})
+}
+
+func dedupManualBlurayRelPath(rawTarget string, used map[string]int) string {
+	key := strings.ToLower(strings.TrimSpace(rawTarget))
+	if used[key] == 0 {
+		used[key] = 1
+		return rawTarget
+	}
+	for n := 2; n < 1000; n++ {
+		cand := fmt.Sprintf("%s/Disc %d", strings.TrimRight(rawTarget, "/"), n)
+		ck := strings.ToLower(cand)
+		if used[ck] == 0 {
+			used[ck] = 1
+			return cand
+		}
+	}
+	return rawTarget
+}
+
+func (s *Server) resolveDefaultLocalLibraryRoot(ctx context.Context) string {
+	if s.deps.DB == nil {
+		return ""
+	}
+	raw, ok, err := s.deps.DB.GetConfig(ctx, "Directories")
+	if err != nil || !ok || raw == nil {
+		return ""
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		return ""
+	}
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		lp := strings.TrimSpace(fmt.Sprint(m["library_path"]))
+		if lp == "" || lp == "<nil>" {
+			continue
+		}
+		st := strings.ToLower(strings.TrimSpace(fmt.Sprint(m["library_storage"])))
+		if st == "" || st == "<nil>" || st == "local" {
+			return lp
+		}
+	}
+	return ""
+}
+
+// ==================== /api/v1/history/* ====================
+
+func (s *Server) handleHistoryTransferList(w http.ResponseWriter, r *http.Request) {
+	title := strings.TrimSpace(r.URL.Query().Get("title"))
+	page := parseIntQuery(r, "page", 1)
+	count := parseIntQuery(r, "count", 30)
+	var statusFilter *bool
+	if raw := strings.TrimSpace(r.URL.Query().Get("status")); raw != "" {
+		b := raw == "true" || raw == "1"
+		statusFilter = &b
+	}
+	list, total, err := s.deps.DB.ListTransferHistory(r.Context(), title, statusFilter, page, count)
+	if err != nil {
+		writeDetailError(w, http.StatusInternalServerError, "查询整理历史失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Data: map[string]any{
+			"list":  list,
+			"total": total,
+		},
+	})
+}
+
+func parseBoolParam(raw string) bool {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	return low == "true" || low == "1" || low == "yes"
+}
+
+func (s *Server) safeDeleteLocalTransferPath(rawPath string) (deleted bool, warn string) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return false, ""
+	}
+	if hasDotDotSegment(trimmed) {
+		return false, "拒绝删除含路径穿越的路径: " + trimmed
+	}
+	clean := filepath.Clean(trimmed)
+	if !filepath.IsAbs(clean) || clean == "/" || clean == "." {
+		return false, "拒绝删除非法或根目录路径: " + trimmed
+	}
+	if s.isBlockedSensitivePath(clean) {
+		return false, "拒绝删除系统敏感路径: " + clean
+	}
+	// 防止误删一级顶层目录（例如 /tmp, /Users, /media, /downloads）
+	slashParts := strings.Split(strings.Trim(filepath.ToSlash(clean), "/"), "/")
+	if len(slashParts) < 2 {
+		return false, "拒绝删除顶层目录: " + clean
+	}
+	// 防止误删已配置的下载/媒体库根目录本身（只允许删除根目录下的子文件或子原盘目录）
+	if s.deps.DB != nil {
+		if raw, ok, _ := s.deps.DB.GetConfig(context.Background(), "Directories"); ok {
+			if arr, ok := raw.([]any); ok {
+				for _, item := range arr {
+					m, ok := item.(map[string]any)
+					if !ok {
+						continue
+					}
+					for _, k := range []string{"library_path", "download_path", "path"} {
+						p := strings.TrimSpace(fmt.Sprint(m[k]))
+						if p == "" || p == "<nil>" {
+							continue
+						}
+						if filepath.Clean(p) == clean {
+							return false, "拒绝删除已配置的存储根目录: " + clean
+						}
+					}
+				}
+			}
+		}
+	}
+	info, err := os.Lstat(clean)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, ""
+		}
+		return false, "检查路径失败: " + err.Error()
+	}
+	if info.IsDir() {
+		if err := os.RemoveAll(clean); err != nil {
+			return false, "删除目录失败: " + err.Error()
+		}
+		return true, ""
+	}
+	if err := os.Remove(clean); err != nil {
+		return false, "删除文件失败: " + err.Error()
+	}
+	return true, ""
+}
+
+func extractFileIDFromJSON(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(trimmed), &m) != nil {
+		return ""
+	}
+	for _, k := range []string{"fileid", "file_id", "remote_file_id"} {
+		if v := strings.TrimSpace(flexAnyToStr(m[k])); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := parseInt64Query(r, "id", 0)
+	deleteSrc := parseBoolParam(r.URL.Query().Get("deletesrc")) || parseBoolParam(r.URL.Query().Get("delete_src"))
+	deleteDest := parseBoolParam(r.URL.Query().Get("deletedest")) || parseBoolParam(r.URL.Query().Get("delete_dest"))
+
+	if r.Body != nil {
+		var body struct {
+			ID         int64 `json:"id"`
+			DeleteSrc  any   `json:"deletesrc"`
+			DeleteDest any   `json:"deletedest"`
+		}
+		if decodeJSONBody(r, &body) == nil {
+			if id <= 0 && body.ID > 0 {
+				id = body.ID
+			}
+			if !deleteSrc && body.DeleteSrc != nil {
+				if b, ok := coerceFlexBool(body.DeleteSrc); ok && b {
+					deleteSrc = true
+				}
+			}
+			if !deleteDest && body.DeleteDest != nil {
+				if b, ok := coerceFlexBool(body.DeleteDest); ok && b {
+					deleteDest = true
+				}
+			}
+		}
+	}
+	if id <= 0 {
+		writeDetailError(w, http.StatusBadRequest, "缺少整理历史 ID")
+		return
+	}
+
+	var (
+		srcDeleted  bool
+		destDeleted bool
+		warnings    []string
+	)
+
+	// 删除数据库记录前先查出源/目标路径及关联 115 云端 / STRM 信息，按需安全删除物理与云端文件
+	if (deleteSrc || deleteDest) && s.deps.DB != nil {
+		var src, srcStorage, srcFileItem, dest, destStorage, destFileItem string
+		var remoteFileID, cloudPath, strmPath string
+		rowErr := s.deps.DB.QueryRow(ctx, `
+			SELECT COALESCE(t.src,''), COALESCE(t.src_storage,'local'), COALESCE(t.src_fileitem,''),
+			       COALESCE(t.dest,''), COALESCE(t.dest_storage,'local'), COALESCE(t.dest_fileitem,''),
+			       COALESCE(s.remote_file_id,''), COALESCE(s.cloud_path,''), COALESCE(s.strm_path,'')
+			FROM transferhistory t
+			LEFT JOIN strm_record s ON s.transfer_id = t.id
+			WHERE t.id = ? LIMIT 1`, id).Scan(
+			&src, &srcStorage, &srcFileItem, &dest, &destStorage, &destFileItem,
+			&remoteFileID, &cloudPath, &strmPath,
+		)
+		if rowErr != nil && !errors.Is(rowErr, sql.ErrNoRows) {
+			warnings = append(warnings, "查询整理记录路径失败: "+rowErr.Error())
+		} else if rowErr == nil {
+			srcStor := strings.ToLower(strings.TrimSpace(srcStorage))
+			destStor := strings.ToLower(strings.TrimSpace(destStorage))
+
+			if deleteSrc && strings.TrimSpace(src) != "" {
+				if srcStor == "u115" || srcStor == "115" {
+					if s.deps.Cloud115 != nil {
+						fid := extractFileIDFromJSON(srcFileItem)
+						if fid == "" {
+							if cached, cerr := s.deps.DB.GetCloudFileCacheByPath(ctx, "u115", src); cerr == nil && cached != nil {
+								fid = cached.RemoteFileID
+							}
+						}
+						if err := s.deps.Cloud115.Delete(ctx, cloud115.FileItem{FileID: fid, Path: src}); err != nil {
+							warnings = append(warnings, "删除 115 源文件失败: "+err.Error())
+						} else {
+							srcDeleted = true
+						}
+					} else {
+						warnings = append(warnings, "115 客户端未初始化，未删除云端源文件")
+					}
+				} else {
+					ok, warn := s.safeDeleteLocalTransferPath(src)
+					srcDeleted = ok
+					if warn != "" {
+						warnings = append(warnings, warn)
+					}
+				}
+			}
+
+			if deleteDest {
+				if destStor == "u115" || destStor == "115" || cloudPath != "" {
+					if s.deps.Cloud115 != nil {
+						fid := strings.TrimSpace(remoteFileID)
+						if fid == "" {
+							fid = extractFileIDFromJSON(destFileItem)
+						}
+						targetCloudPath := strings.TrimSpace(cloudPath)
+						if targetCloudPath == "" {
+							targetCloudPath = strings.TrimSpace(dest)
+						}
+						if fid == "" && targetCloudPath != "" {
+							if cached, cerr := s.deps.DB.GetCloudFileCacheByPath(ctx, "u115", targetCloudPath); cerr == nil && cached != nil {
+								fid = cached.RemoteFileID
+							}
+						}
+						if fid != "" || targetCloudPath != "" {
+							if err := s.deps.Cloud115.Delete(ctx, cloud115.FileItem{FileID: fid, Path: targetCloudPath}); err != nil {
+								warnings = append(warnings, "删除 115 目标文件失败: "+err.Error())
+							} else {
+								destDeleted = true
+							}
+						}
+					} else {
+						warnings = append(warnings, "115 客户端未初始化，未删除云端目标文件")
+					}
+					if strings.TrimSpace(strmPath) != "" {
+						if ok, warn := s.safeDeleteLocalTransferPath(strmPath); ok {
+							destDeleted = true
+						} else if warn != "" {
+							warnings = append(warnings, warn)
+						}
+					}
+				} else if strings.TrimSpace(dest) != "" {
+					ok, warn := s.safeDeleteLocalTransferPath(dest)
+					destDeleted = ok
+					if warn != "" {
+						warnings = append(warnings, warn)
+					}
+				}
+			}
+		}
+	}
+
+	if err := s.deps.DB.DeleteTransferHistory(ctx, id); err != nil {
+		writeDetailError(w, http.StatusInternalServerError, "删除整理历史失败")
+		return
+	}
+	if transferLog := s.transferLogger(); transferLog != nil {
+		transferLog.InfoContext(ctx, fmt.Sprintf("已删除整理历史记录 #%d", id),
+			"transfer_id", id,
+			"delete_src", deleteSrc,
+			"delete_dest", deleteDest,
+			"src_deleted", srcDeleted,
+			"dest_deleted", destDeleted,
+			"warnings", warnings,
+		)
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: "整理历史已删除",
+		Data: map[string]any{
+			"id":           id,
+			"src_deleted":  srcDeleted,
+			"dest_deleted": destDeleted,
+			"warnings":     warnings,
+		},
+	})
+}
+
+func (s *Server) handleHistoryTransferEmpty(w http.ResponseWriter, r *http.Request) {
+	deleted, err := s.deps.DB.ClearTransferHistory(r.Context())
+	if err != nil {
+		writeDetailError(w, http.StatusInternalServerError, "清空整理历史失败")
+		return
+	}
+	if transferLog := s.transferLogger(); transferLog != nil {
+		transferLog.InfoContext(r.Context(), fmt.Sprintf("已清空全部整理历史记录（共 %d 条）", deleted), "deleted", deleted)
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: "已清空全部整理历史记录",
+		Data: map[string]any{
+			"deleted": deleted,
+		},
+	})
+}
+
+func (s *Server) transferLogger() interface {
+	InfoContext(ctx context.Context, msg string, args ...any)
+	WarnContext(ctx context.Context, msg string, args ...any)
+	ErrorContext(ctx context.Context, msg string, args ...any)
+} {
+	if s.deps.Logs == nil {
+		return nil
+	}
+	return s.deps.Logs.Logger(domain.ScopeTransfer)
+}
+
+func (s *Server) handleHistoryDownloadList(w http.ResponseWriter, r *http.Request) {
+	page := parseIntQuery(r, "page", 1)
+	count := parseIntQuery(r, "count", 30)
+	list, err := s.deps.DB.ListDownloadHistory(r.Context(), page, count)
+	if err != nil {
+		writeDetailError(w, http.StatusInternalServerError, "查询下载历史失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleHistoryDownloadDelete(w http.ResponseWriter, r *http.Request) {
+	id := parseInt64Query(r, "id", 0)
+	if id <= 0 {
+		writeDetailError(w, http.StatusBadRequest, "缺少下载历史 ID")
+		return
+	}
+	if err := s.deps.DB.DeleteDownloadHistory(r.Context(), id); err != nil {
+		writeDetailError(w, http.StatusInternalServerError, "删除下载历史失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, APIResponse{Success: true})
+}
+
+// ==================== /api/v1/storage/* ====================
+
+func cleanCloudDisplayPath(p string) string {
+	s := strings.TrimSpace(p)
+	if s == "" || s == "/" || s == "0" {
+		return "/"
+	}
+	if !strings.HasPrefix(s, "/") {
+		s = "/" + s
+	}
+	s = strings.TrimRight(s, "/")
+	if s == "" {
+		return "/"
+	}
+	return s
+}
+
+func (s *Server) lookupCloud115CachedNode(ctx context.Context, rawPath string) *db.CloudFileCacheRecord {
+	if s.deps.DB == nil {
+		return nil
+	}
+	clean := cleanCloudDisplayPath(rawPath)
+	for _, candidate := range []string{clean, clean + "/"} {
+		if cached, err := s.deps.DB.GetCloudFileCacheByPath(ctx, "u115", candidate); err == nil && cached != nil && cached.RemoteFileID != "" {
+			return cached
+		}
+	}
+	return nil
+}
+
+func (s *Server) handleStorageList(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Storage string `json:"storage"`
+		Path    string `json:"path"`
+		FileID  string `json:"fileid"`
+	}
+	_ = decodeJSONBody(r, &req)
+	storage := strings.ToLower(strings.TrimSpace(req.Storage))
+	if storage == "" {
+		storage = "local"
+	}
+
+	if storage == "u115" || storage == "115" {
+		ctx := r.Context()
+		displayPath := cleanCloudDisplayPath(req.Path)
+		cid := strings.TrimSpace(req.FileID)
+		if cid != "" {
+			if _, err := strconv.ParseInt(cid, 10, 64); err != nil {
+				cid = ""
+			}
+		}
+		if cid == "" {
+			rawTrim := strings.TrimSpace(req.Path)
+			if rawTrim == "" || rawTrim == "/" || rawTrim == "0" {
+				cid = "0"
+			} else if _, err := strconv.ParseInt(rawTrim, 10, 64); err == nil {
+				cid = rawTrim
+			} else if cached := s.lookupCloud115CachedNode(ctx, displayPath); cached != nil {
+				cid = cached.RemoteFileID
+			} else if s.deps.Cloud115 != nil && s.deps.Cloud115.HasOpenAPIChannel() {
+				pCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				item, gErr := s.deps.Cloud115.GetItem(pCtx, displayPath)
+				cancel()
+				if gErr == nil && item != nil && strings.TrimSpace(item.FileID) != "" {
+					cid = strings.TrimSpace(item.FileID)
+				}
+			}
+		}
+
+		// 115 OpenAPI 已授权时，直接实时拉取目录列表并回写本地 cloud_file_cache 缓存
+		if s.deps.Cloud115 != nil && s.deps.Cloud115.HasOpenAPIChannel() && cid != "" {
+			listCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			remoteItems, err := s.deps.Cloud115.ListDirLimited(listCtx, domain.QoSP0Realtime, cid, displayPath, 2000)
+			cancel()
+			if err == nil {
+				items := make([]map[string]any, 0, len(remoteItems))
+				now := time.Now()
+				for _, it := range remoteItems {
+					kind := "file"
+					if it.IsDir {
+						kind = "dir"
+					}
+					itemPath := cleanCloudDisplayPath(it.Path)
+					name := strings.TrimSpace(it.Name)
+					if name == "" {
+						name = filepath.Base(itemPath)
+					}
+					ext := strings.TrimPrefix(strings.TrimSpace(it.Extension), ".")
+					if !it.IsDir && ext == "" {
+						ext = strings.TrimPrefix(filepath.Ext(name), ".")
+					}
+					if s.deps.DB != nil && strings.TrimSpace(it.FileID) != "" {
+						_ = s.deps.DB.UpsertCloudFileCache(ctx, db.CloudFileCacheRecord{
+							StorageSlug:  "u115",
+							RemoteFileID: strings.TrimSpace(it.FileID),
+							ParentCID:    cid,
+							PickCode:     strings.TrimSpace(it.PickCode),
+							CloudPath:    itemPath,
+							SHA1:         strings.TrimSpace(it.SHA1),
+							FileSize:     it.Size,
+							IsDir:        it.IsDir,
+							UpdatedAt:    now,
+						})
+					}
+					items = append(items, map[string]any{
+						"storage":     "u115",
+						"type":        kind,
+						"path":        itemPath,
+						"name":        name,
+						"basename":    name,
+						"extension":   ext,
+						"fileid":      it.FileID,
+						"pickcode":    it.PickCode,
+						"size":        it.Size,
+						"modify_time": it.ModifyTime,
+					})
+				}
+				writeJSON(w, http.StatusOK, items)
+				return
+			}
+			if s.deps.Logs != nil {
+				s.deps.Logs.Logger(domain.ScopeCloud115).WarnContext(ctx, "实时读取 115 目录失败，尝试回退本地缓存",
+					"path", displayPath, "cid", cid, "error", err.Error())
+			}
+			// 远端异常时，若本地缓存有数据则降级返回缓存，否则返回可读错误
+			if s.deps.DB != nil {
+				if nodes, cErr := s.deps.DB.ListCloudFileCacheChildren(ctx, "u115", cid); cErr == nil && len(nodes) > 0 {
+					items := make([]map[string]any, 0, len(nodes))
+					for _, n := range nodes {
+						kind := "file"
+						if n.IsDir {
+							kind = "dir"
+						}
+						itemPath := cleanCloudDisplayPath(n.CloudPath)
+						name := filepath.Base(itemPath)
+						items = append(items, map[string]any{
+							"storage":     "u115",
+							"type":        kind,
+							"path":        itemPath,
+							"name":        name,
+							"basename":    name,
+							"extension":   strings.TrimPrefix(filepath.Ext(name), "."),
+							"fileid":      n.RemoteFileID,
+							"pickcode":    n.PickCode,
+							"size":        n.FileSize,
+							"modify_time": n.UpdatedAt.Unix(),
+						})
+					}
+					writeJSON(w, http.StatusOK, items)
+					return
+				}
+			}
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "读取 115 网盘目录失败: " + err.Error(), Data: []any{}})
+			return
+		}
+
+		// 未配置 OpenAPI 或离线测试模式：回退读取本地 cloud_file_cache 缓存
+		parent := cid
+		if parent == "" {
+			parent = displayPath
+		}
+		if s.deps.DB == nil {
+			writeJSON(w, http.StatusOK, []any{})
+			return
+		}
+		nodes, err := s.deps.DB.ListCloudFileCacheChildren(ctx, "u115", parent)
+		if err != nil {
+			writeJSON(w, http.StatusOK, []any{})
+			return
+		}
+		items := make([]map[string]any, 0, len(nodes))
+		for _, n := range nodes {
+			kind := "file"
+			if n.IsDir {
+				kind = "dir"
+			}
+			itemPath := cleanCloudDisplayPath(n.CloudPath)
+			name := filepath.Base(itemPath)
+			items = append(items, map[string]any{
+				"storage":     "u115",
+				"type":        kind,
+				"path":        itemPath,
+				"name":        name,
+				"basename":    name,
+				"extension":   strings.TrimPrefix(filepath.Ext(name), "."),
+				"fileid":      n.RemoteFileID,
+				"pickcode":    n.PickCode,
+				"size":        n.FileSize,
+				"modify_time": n.UpdatedAt.Unix(),
+			})
+		}
+		writeJSON(w, http.StatusOK, items)
+		return
+	}
+
+	target, status, msg := s.validateSafeLocalStoragePath(req.Path, true, false)
+	if status != 0 {
+		writeDetailError(w, status, msg)
+		return
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+	out := make([]map[string]any, 0, len(entries))
+	for _, e := range entries {
+		info, _ := e.Info()
+		kind := "file"
+		if e.IsDir() {
+			kind = "dir"
+		}
+		var sz int64
+		var mtime int64
+		if info != nil {
+			sz = info.Size()
+			mtime = info.ModTime().Unix()
+		}
+		out = append(out, map[string]any{
+			"storage":     "local",
+			"type":        kind,
+			"name":        e.Name(),
+			"path":        filepath.Join(target, e.Name()),
+			"basename":    e.Name(),
+			"extension":   strings.TrimPrefix(filepath.Ext(e.Name()), "."),
+			"size":        sz,
+			"modify_time": mtime,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) validateSafeLocalStoragePath(rawPath string, allowRootList bool, mustExist bool) (string, int, string) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		if allowRootList {
+			return "/", 0, ""
+		}
+		return "", http.StatusBadRequest, "缺少有效路径"
+	}
+	if strings.ContainsRune(trimmed, '\x00') {
+		return "", http.StatusBadRequest, "非法路径"
+	}
+	// 必须在 filepath.Clean/Join 之前检测 .. 路径段，阻断任意路径穿越逃逸
+	if hasDotDotSegment(trimmed) {
+		return "", http.StatusForbidden, "非法路径：禁止路径穿越"
+	}
+	clean := filepath.Clean(trimmed)
+	if !filepath.IsAbs(clean) {
+		return "", http.StatusBadRequest, "仅支持绝对路径"
+	}
+	if clean == "/" {
+		if allowRootList {
+			return "/", 0, ""
+		}
+		return "", http.StatusBadRequest, "禁止对根目录执行写删改操作"
+	}
+	if s.isBlockedSensitivePath(clean) {
+		return "", http.StatusForbidden, "禁止访问或操作敏感路径"
+	}
+	if mustExist {
+		if _, lerr := os.Lstat(clean); lerr != nil {
+			if os.IsNotExist(lerr) {
+				return "", http.StatusNotFound, "路径不存在"
+			}
+			return "", http.StatusForbidden, "无法访问目标路径"
+		}
+	}
+	if realTarget, err := evalNearestExistingSymlinks(clean); err == nil {
+		if realTarget != "/" && s.isBlockedSensitivePath(realTarget) {
+			return "", http.StatusForbidden, "禁止通过符号链接操作敏感路径"
+		}
+	}
+	return clean, 0, ""
+}
+
+func evalNearestExistingSymlinks(clean string) (string, error) {
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return resolved, nil
+	}
+	cur := clean
+	var suffix []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		suffix = append([]string{filepath.Base(cur)}, suffix...)
+		if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil {
+			parts := append([]string{resolvedParent}, suffix...)
+			return filepath.Join(parts...), nil
+		}
+		cur = parent
+	}
+	return clean, nil
+}
+
+func isValidSingleEntryName(name string) bool {
+	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '\x00') {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleStorageMkdir(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Storage string `json:"storage"`
+		Path    string `json:"path"`
+		Name    string `json:"name"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeDetailError(w, http.StatusBadRequest, "参数无效")
+		return
+	}
+	storage := strings.ToLower(strings.TrimSpace(req.Storage))
+	rawPath := strings.TrimSpace(req.Path)
+	rawName := strings.TrimSpace(req.Name)
+	if hasDotDotSegment(rawPath) || hasDotDotSegment(rawName) {
+		writeDetailError(w, http.StatusForbidden, "非法路径：禁止路径穿越")
+		return
+	}
+	target := rawPath
+	if rawName != "" {
+		if !isValidSingleEntryName(rawName) {
+			writeDetailError(w, http.StatusForbidden, "非法目录名")
+			return
+		}
+		target = filepath.Join(rawPath, rawName)
+	}
+	if storage == "u115" || storage == "115" {
+		if target == "" {
+			writeDetailError(w, http.StatusBadRequest, "非法目录路径")
+			return
+		}
+		if s.deps.Cloud115 == nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "115 客户端未初始化"})
+			return
+		}
+		if _, err := s.deps.Cloud115.EnsureFolder(r.Context(), target); err != nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "115 目录创建成功"})
+		return
+	}
+	safeTarget, status, msg := s.validateSafeLocalStoragePath(target, false, false)
+	if status != 0 {
+		writeDetailError(w, status, msg)
+		return
+	}
+	if err := os.MkdirAll(safeTarget, 0o755); err != nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, APIResponse{Success: true})
+}
+
+func (s *Server) handleStorageDelete(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Storage string `json:"storage"`
+		Path    string `json:"path"`
+		FileID  string `json:"fileid"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeDetailError(w, http.StatusBadRequest, "参数无效")
+		return
+	}
+	storage := strings.ToLower(strings.TrimSpace(req.Storage))
+	if storage == "u115" || storage == "115" {
+		if s.deps.Cloud115 == nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "115 客户端未初始化"})
+			return
+		}
+		if err := s.deps.Cloud115.Delete(r.Context(), cloud115.FileItem{FileID: strings.TrimSpace(req.FileID), Path: strings.TrimSpace(req.Path)}); err != nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "115 云端条目已删除"})
+		return
+	}
+	safeTarget, status, msg := s.validateSafeLocalStoragePath(req.Path, false, false)
+	if status != 0 {
+		writeDetailError(w, status, msg)
+		return
+	}
+	if err := os.RemoveAll(safeTarget); err != nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, APIResponse{Success: true})
+}
+
+func (s *Server) handleStorageRename(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Storage string `json:"storage"`
+		Path    string `json:"path"`
+		FileID  string `json:"fileid"`
+		NewName string `json:"new_name"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil || strings.TrimSpace(req.NewName) == "" || (strings.TrimSpace(req.Path) == "" && strings.TrimSpace(req.FileID) == "") {
+		writeDetailError(w, http.StatusBadRequest, "重命名参数无效")
+		return
+	}
+	newName := strings.TrimSpace(req.NewName)
+	if !isValidSingleEntryName(newName) {
+		writeDetailError(w, http.StatusForbidden, "非法目标名称")
+		return
+	}
+	storage := strings.ToLower(strings.TrimSpace(req.Storage))
+	if storage == "u115" || storage == "115" {
+		if s.deps.Cloud115 == nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "115 客户端未初始化"})
+			return
+		}
+		fid := strings.TrimSpace(req.FileID)
+		if fid == "" {
+			if cached := s.lookupCloud115CachedNode(r.Context(), req.Path); cached != nil {
+				fid = cached.RemoteFileID
+			}
+		}
+		if fid == "" && s.deps.Cloud115.HasOpenAPIChannel() && strings.TrimSpace(req.Path) != "" {
+			if item, gErr := s.deps.Cloud115.GetItem(r.Context(), cleanCloudDisplayPath(req.Path)); gErr == nil && item != nil {
+				fid = strings.TrimSpace(item.FileID)
+			}
+		}
+		if fid == "" {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "缺少 115 云端文件 ID，请先刷新目录后重试"})
+			return
+		}
+		if err := s.deps.Cloud115.Rename(r.Context(), fid, newName); err != nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "115 云端条目重命名成功"})
+		return
+	}
+	safeSrc, status, msg := s.validateSafeLocalStoragePath(req.Path, false, true)
+	if status != 0 {
+		writeDetailError(w, status, msg)
+		return
+	}
+	dst := filepath.Join(filepath.Dir(safeSrc), newName)
+	if s.isBlockedSensitivePath(dst) {
+		writeDetailError(w, http.StatusForbidden, "禁止重命名为敏感路径")
+		return
+	}
+	if err := os.Rename(safeSrc, dst); err != nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, APIResponse{Success: true})
+}
+
+func (s *Server) handleStorageUsage(w http.ResponseWriter, r *http.Request) {
+	name := strings.ToLower(strings.TrimSpace(r.PathValue("name")))
+	if name == "u115" || name == "115" {
+		if s.deps.Cloud115 != nil {
+			hasOpenAPI := s.deps.Cloud115.HasOpenAPIChannel()
+			hasCookie := s.deps.Cloud115.HasCookieChannel()
+			activeCh := s.deps.Cloud115.ActiveChannelLabel()
+			if hasOpenAPI {
+				uCtx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+				info, err := s.deps.Cloud115.AccountInfo(uCtx)
+				cancel()
+				if err == nil && info != nil {
+					writeJSON(w, http.StatusOK, map[string]any{
+						"configured":     true,
+						"total":          info.Total,
+						"available":      info.Available,
+						"used":           info.Used,
+						"total_format":   info.TotalFormat,
+						"used_format":    info.UsedFormat,
+						"remain_format":  info.RemainFormat,
+						"user_id":        info.UserID,
+						"user_name":      info.UserName,
+						"avatar":         info.Avatar,
+						"vip_level":      info.VIPLevel,
+						"vip_expire":     info.VIPExpire,
+						"active_channel": activeCh,
+						"has_openapi":    hasOpenAPI,
+						"has_cookie":     hasCookie,
+					})
+					return
+				}
+			}
+			if hasCookie {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"configured":     true,
+					"total":          0,
+					"available":      0,
+					"used":           0,
+					"active_channel": activeCh,
+					"has_openapi":    false,
+					"has_cookie":     true,
+				})
+				return
+			}
+		}
+		// 严禁把宿主机本地根磁盘容量伪装成 115 云盘容量
+		writeJSON(w, http.StatusOK, map[string]any{"total": 0, "available": 0, "used": 0, "configured": false})
+		return
+	}
+	total, used := diskUsageBytes("/")
+	avail := uint64(0)
+	if total >= used {
+		avail = total - used
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"total": total, "available": avail, "used": used, "configured": true})
+}
+
+func (s *Server) resolveMediaServerPlayURL(server, itemID string) (playURL string, serverType string) {
+	if s.deps.MediaServer == nil || strings.TrimSpace(itemID) == "" {
+		return "", ""
+	}
+	cli, cerr := s.deps.MediaServer.GetClient(server)
+	if cerr != nil || cli == nil {
+		for _, candidate := range s.deps.MediaServer.ListNames() {
+			c, err2 := s.deps.MediaServer.GetClient(candidate)
+			if err2 != nil || c == nil {
+				continue
+			}
+			if server == "" || strings.EqualFold(c.Config().Type, server) {
+				cli = c
+				break
+			}
+			if cli == nil {
+				cli = c
+			}
+		}
+	}
+	if cli != nil {
+		serverType = cli.Config().Type
+		if ej, ok := cli.(*mediaserver.EmbyJellyfinClient); ok {
+			playURL = ej.BuildPlayURL(itemID)
+		}
+	}
+	return playURL, serverType
+}
+
+func (s *Server) handleMediaServerPlayURL(w http.ResponseWriter, r *http.Request) {
+	itemID := strings.TrimSpace(r.PathValue("itemid"))
+	server := strings.TrimSpace(r.URL.Query().Get("server"))
+	if itemID == "" {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "缺少媒体条目 ID"})
+		return
+	}
+	playURL, serverType := s.resolveMediaServerPlayURL(server, itemID)
+	if playURL == "" {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "未找到可用的媒体服务器播放地址"})
+		return
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Data: map[string]any{
+			"url":         playURL,
+			"play_url":    playURL,
+			"server_type": serverType,
+		},
+	})
+}
+
+// ==================== /api/v1/mediaserver/* ====================
+
+func (s *Server) handleMediaServerExists(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	tmdbID := parseIntQuery(r, "tmdbid", 0)
+	title := strings.TrimSpace(r.URL.Query().Get("title"))
+	year := strings.TrimSpace(r.URL.Query().Get("year"))
+	mtype := domain.NormalizeMediaType(r.URL.Query().Get("mtype"))
+	if mtype == domain.MediaTypeUnknown {
+		mtype = domain.NormalizeMediaType(r.URL.Query().Get("type"))
+	}
+	var itemTypeFilter string
+	switch mtype {
+	case domain.MediaTypeMovie:
+		itemTypeFilter = "Movie"
+	case domain.MediaTypeTV:
+		itemTypeFilter = "Series"
+	}
+
+	var server, itemID, itemPath string
+	var err error
+	if tmdbID > 0 {
+		if itemTypeFilter != "" {
+			err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE tmdbid = ? AND LOWER(COALESCE(item_type,'')) = LOWER(?) LIMIT 1`, tmdbID, itemTypeFilter).Scan(&server, &itemID, &itemPath)
+		}
+		if itemID == "" {
+			err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE tmdbid = ? LIMIT 1`, tmdbID).Scan(&server, &itemID, &itemPath)
+		}
+	} else if title != "" {
+		if year != "" {
+			err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE title = ? AND year = ? LIMIT 1`, title, year).Scan(&server, &itemID, &itemPath)
+		}
+		if itemID == "" {
+			err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE title = ? LIMIT 1`, title).Scan(&server, &itemID, &itemPath)
+		}
+	}
+	if err != nil || itemID == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"item": nil})
+		return
+	}
+	playURL, serverType := s.resolveMediaServerPlayURL(server, itemID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"item": map[string]any{
+			"id":          itemID,
+			"server":      server,
+			"server_type": serverType,
+			"path":        itemPath,
+			"play_url":    playURL,
+			"link":        playURL,
+		},
+	})
+}
+
+func (s *Server) handleMediaServerLatest(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.deps.DB.Query(r.Context(),
+		`SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(item_type,''), COALESCE(title,''), COALESCE(year,''), COALESCE(tmdbid,0)
+		 FROM mediaserveritem ORDER BY id DESC LIMIT 20`)
+	if err != nil {
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+	defer rows.Close()
+	out := make([]map[string]any, 0)
+	for rows.Next() {
+		var srv, id, tp, title, year string
+		var tmdbid int
+		if rows.Scan(&srv, &id, &tp, &title, &year, &tmdbid) == nil {
+			item := map[string]any{
+				"server": srv, "id": id, "type": tp, "title": title, "year": year, "tmdbid": tmdbid,
+			}
+			if id != "" {
+				imgURL := "/api/v1/mediaserver/image/" + url.PathEscape(id) + "?type=Primary&maxWidth=360"
+				if srv != "" {
+					imgURL += "&server=" + url.QueryEscape(srv)
+				}
+				item["image"] = imgURL
+				item["poster"] = imgURL
+				if s.deps.MediaServer != nil && srv != "" {
+					if cli, cerr := s.deps.MediaServer.GetClient(srv); cerr == nil && cli != nil {
+						item["server_type"] = cli.Config().Type
+						switch c := cli.(type) {
+						case *mediaserver.EmbyJellyfinClient:
+							if link := c.BuildPlayURL(id); link != "" {
+								item["link"] = link
+							}
+						case *mediaserver.PlexClient:
+							if link := c.BuildPlayURL(r.Context(), id); link != "" {
+								item["link"] = link
+							}
+						}
+					}
+				}
+			}
+			out = append(out, item)
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleMediaServerPlaying(w http.ResponseWriter, r *http.Request) {
+	if s.deps.MediaServer == nil {
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+	server := strings.TrimSpace(r.URL.Query().Get("server"))
+	names := []string{}
+	if server != "" {
+		names = append(names, server)
+	} else {
+		names = s.deps.MediaServer.ListNames()
+	}
+	out := make([]map[string]any, 0)
+	for _, n := range names {
+		cli, err := s.deps.MediaServer.GetClient(n)
+		if err != nil || cli == nil {
+			continue
+		}
+		ej, ok := cli.(*mediaserver.EmbyJellyfinClient)
+		if !ok {
+			continue
+		}
+		items, err := ej.GetPlayingItems(r.Context(), 12)
+		if err != nil {
+			continue
+		}
+		for _, it := range items {
+			imgID := it.ImageID
+			if imgID == "" {
+				imgID = it.ID
+			}
+			posterURL := "/api/v1/mediaserver/image/" + url.PathEscape(imgID) + "?type=Primary&maxWidth=360&server=" + url.QueryEscape(n)
+			backdropURL := "/api/v1/mediaserver/image/" + url.PathEscape(imgID) + "?type=Backdrop&maxWidth=640&server=" + url.QueryEscape(n)
+			out = append(out, map[string]any{
+				"server":         n,
+				"id":             it.ID,
+				"type":           it.Type,
+				"title":          it.Title,
+				"name":           it.Title,
+				"subtitle":       it.Subtitle,
+				"year":           it.Year,
+				"tmdbid":         it.TMDBID,
+				"season":         it.Season,
+				"episode":        it.Episode,
+				"user_name":      it.UserName,
+				"percent":        it.Percent,
+				"progress":       it.Percent,
+				"image":          posterURL,
+				"poster":         posterURL,
+				"backdrop_image": backdropURL,
+				"link":           it.PlayURL,
+				"is_live_play":   it.IsLivePlay,
+			})
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleMediaServerLibrary(w http.ResponseWriter, r *http.Request) {
+	if s.deps.MediaServer == nil {
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+	server := strings.TrimSpace(r.URL.Query().Get("server"))
+	names := []string{}
+	if server != "" {
+		names = append(names, server)
+	} else if raw, ok, _ := s.deps.DB.GetConfig(r.Context(), "MediaServers"); ok {
+		if arr, ok := raw.([]any); ok {
+			for _, it := range arr {
+				if m, ok := it.(map[string]any); ok {
+					if n, ok := m["name"].(string); ok && n != "" {
+						names = append(names, n)
+					}
+				}
+			}
+		}
+	}
+	// 从已同步的 mediaserveritem 聚合各媒体库条目数量，用于仪表盘媒体库右上角角标
+	countsByServerLib := make(map[string]int)
+	if s.deps.DB != nil {
+		if cntRows, cerr := s.deps.DB.Query(r.Context(),
+			`SELECT COALESCE(server,''), COALESCE(library,''), COUNT(*) FROM mediaserveritem GROUP BY server, library`); cerr == nil {
+			defer cntRows.Close()
+			for cntRows.Next() {
+				var srvName, libKey string
+				var cnt int
+				if cntRows.Scan(&srvName, &libKey, &cnt) == nil && libKey != "" {
+					countsByServerLib[srvName+"\x00"+libKey] = cnt
+				}
+			}
+		}
+	}
+
+	out := make([]map[string]any, 0)
+	for _, n := range names {
+		cli, err := s.deps.MediaServer.GetClient(n)
+		if err != nil || cli == nil {
+			continue
+		}
+		libs, err := cli.GetLibraries(r.Context())
+		if err != nil {
+			continue
+		}
+		for _, lib := range libs {
+			item := map[string]any{
+				"server":      n,
+				"server_type": lib.ServerType,
+				"id":          lib.ID,
+				"name":        lib.Name,
+				"type":        lib.Type,
+				"path":        lib.Paths,
+			}
+			if lib.ServerID != "" {
+				item["server_id"] = lib.ServerID
+			}
+			if lib.Link != "" {
+				item["link"] = lib.Link
+			}
+			itemCount := lib.ItemCount
+			if itemCount <= 0 {
+				if cnt, ok := countsByServerLib[n+"\x00"+lib.ID]; ok {
+					itemCount = cnt
+				} else if cnt, ok := countsByServerLib[n+"\x00"+lib.Name]; ok {
+					itemCount = cnt
+				}
+			}
+			if itemCount > 0 {
+				item["item_count"] = itemCount
+			}
+			if lib.ID != "" {
+				item["image"] = "/api/v1/mediaserver/image/" + url.PathEscape(lib.ID) + "?type=Primary&maxWidth=480&server=" + url.QueryEscape(n)
+			}
+			out = append(out, item)
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleMediaServerImageProxy(w http.ResponseWriter, r *http.Request) {
+	if s.deps.MediaServer == nil {
+		http.NotFound(w, r)
+		return
+	}
+	itemID := strings.TrimSpace(r.PathValue("item_id"))
+	if itemID == "" || len(itemID) > 64 {
+		http.NotFound(w, r)
+		return
+	}
+	for _, ch := range itemID {
+		if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') {
+			http.NotFound(w, r)
+			return
+		}
+	}
+	imgType := strings.TrimSpace(r.URL.Query().Get("type"))
+	switch imgType {
+	case "Primary", "Backdrop", "Thumb", "Banner", "Logo":
+	default:
+		imgType = "Primary"
+	}
+	maxWidth := parseIntQuery(r, "maxWidth", 400)
+	if maxWidth < 80 || maxWidth > 1920 {
+		maxWidth = 400
+	}
+
+	serverName := strings.TrimSpace(r.URL.Query().Get("server"))
+	cli, err := s.deps.MediaServer.GetClient(serverName)
+	if err != nil || cli == nil {
+		// 存量 mediaserveritem.server 常存 "emby"/"jellyfin" 类型名而非实例名，按类型或首个实例兜底
+		for _, candidate := range s.deps.MediaServer.ListNames() {
+			c, cerr := s.deps.MediaServer.GetClient(candidate)
+			if cerr != nil || c == nil {
+				continue
+			}
+			if serverName == "" || strings.EqualFold(c.Config().Type, serverName) {
+				cli = c
+				break
+			}
+			if cli == nil {
+				cli = c
+			}
+		}
+	}
+	if cli == nil {
+		http.NotFound(w, r)
+		return
+	}
+	cfg := cli.Config()
+	baseURL := strings.TrimRight(strings.TrimSpace(cfg.Host), "/")
+	if baseURL == "" || strings.EqualFold(cfg.Type, "plex") {
+		http.NotFound(w, r)
+		return
+	}
+	upstream := baseURL + "/emby/Items/" + itemID + "/Images/" + imgType + "?maxWidth=" + strconv.Itoa(maxWidth) + "&quality=88"
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, upstream, nil)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	if cfg.APIKey != "" {
+		req.Header.Set("X-Emby-Token", cfg.APIKey)
+	}
+	httpCli := &http.Client{Timeout: 8 * time.Second}
+	resp, err := httpCli.Do(req)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		http.NotFound(w, r)
+		return
+	}
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "image/jpeg"
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, 8<<20))
+}
+
+func (s *Server) handleMediaServerRefresh(w http.ResponseWriter, r *http.Request) {
+	if s.deps.MediaServer == nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "媒体服管理器未初始化"})
+		return
+	}
+	var req struct {
+		Server string `json:"server"`
+		Path   string `json:"path"`
+		Type   string `json:"type"`
+	}
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeDetailError(w, http.StatusBadRequest, "刷新参数无效")
+		return
+	}
+	if err := s.deps.MediaServer.ScheduleRefresh(r.Context(), req.Server, req.Path, domain.NormalizeMediaType(req.Type)); err != nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已加入媒体服防抖局部刷新队列"})
+}
+
+// unused strconv guard
+var _ = strconv.Itoa

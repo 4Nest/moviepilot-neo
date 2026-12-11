@@ -1,0 +1,1130 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  EyeOff,
+  GripVertical,
+  LayoutGrid,
+  Minus,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  SlidersHorizontal,
+} from 'lucide-react'
+import {
+  Badge,
+  Button,
+  EmptyState,
+  PageHeader,
+  Surface,
+  cn,
+  toast,
+} from '@/design-system'
+import type { ActiveShortcutModal } from '@/app/ShortcutModals'
+import { api } from '@/lib/api/client'
+import { normalizeNeoWarpMetrics, type RawNeoWarpMetrics } from '@/lib/formatMetrics'
+import type {
+  Cloud115AccountInfo,
+  CloudGuardStatus,
+  DownloaderInfo,
+  MediaItem,
+  MediaStatistic,
+  StorageStat,
+  TransferHistoryItem,
+} from '@/lib/api/types'
+import { type BentoWidgetId, DEFAULT_BENTO_WIDGETS, useUIStore } from '@/stores/uiStore'
+import {
+  Cloud115Widget,
+  CpuWidget,
+  DASHBOARD_RECOMMEND_SOURCES,
+  type DashboardMemoryPayload,
+  type DashboardScheduleItem,
+  type DashboardSystemPayload,
+  MediaRecommendHeroWidget,
+  MediaServerLatestWidget,
+  MediaServerLibraryWidget,
+  type MediaServerLatestItem,
+  type MediaServerLibraryItem,
+  type MediaServerPlayingItem,
+  MediaStatisticWidget,
+  MemoryWidget,
+  NeoWarpWidget,
+  NetworkWidget,
+  PlayingWidget,
+  QuickActionsWidget,
+  RecentImportsWidget,
+  SchedulerWidget,
+  SpeedWidget,
+  StorageWidget,
+  SystemInfoWidget,
+  WeeklyOverviewWidget,
+} from './DashboardWidgets'
+
+const RECOMMEND_SOURCE_KEY = 'mp-neo-dashboard-recommend-source'
+const GRID_LAYOUT_STORAGE_KEY = 'mp-neo-dashboard-grid-layout'
+
+type WidgetColSpan = 4 | 6 | 8 | 12
+
+const MIN_WIDGET_HEIGHT = 144
+const MAX_WIDGET_HEIGHT = 768
+const WIDGET_HEIGHT_STEP = 16
+
+function clampWidgetHeight(px: number, snap = true): number {
+  const clamped = Math.max(MIN_WIDGET_HEIGHT, Math.min(MAX_WIDGET_HEIGHT, Math.round(px)))
+  if (!snap) return clamped
+  return Math.round(clamped / WIDGET_HEIGHT_STEP) * WIDGET_HEIGHT_STEP
+}
+
+function isValidHeight(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= MIN_WIDGET_HEIGHT && v <= MAX_WIDGET_HEIGHT
+}
+
+interface PersistedGridLayout {
+  order?: BentoWidgetId[]
+  spans?: Partial<Record<BentoWidgetId, WidgetColSpan>>
+  heights?: Partial<Record<BentoWidgetId, number>>
+  hidden?: BentoWidgetId[]
+}
+
+const DEFAULT_WIDGET_SPANS: Partial<Record<BentoWidgetId, WidgetColSpan>> = {
+  storage: 4,
+  mediaStatistic: 8,
+  mediaRecommend: 8,
+  recentImports: 4,
+  cloud115: 4,
+  neowarp: 8,
+  speed: 4,
+  scheduler: 8,
+  library: 12,
+  latest: 12,
+  playing: 12,
+  weeklyOverview: 4,
+  cpu: 4,
+  memory: 4,
+  network: 4,
+  quickActions: 4,
+  systemInfo: 4,
+}
+
+const LAYOUT_PRESETS: Array<{
+  id: string
+  label: string
+  visible: BentoWidgetId[]
+  spans: Partial<Record<BentoWidgetId, WidgetColSpan>>
+}> = [
+  {
+    id: 'default',
+    label: '默认均衡',
+    visible: [
+      'storage',
+      'mediaStatistic',
+      'mediaRecommend',
+      'recentImports',
+      'cloud115',
+      'neowarp',
+      'speed',
+      'scheduler',
+      'library',
+      'latest',
+    ],
+    spans: DEFAULT_WIDGET_SPANS,
+  },
+  {
+    id: 'cloud_media',
+    label: '云盘影音',
+    visible: [
+      'cloud115',
+      'neowarp',
+      'mediaRecommend',
+      'recentImports',
+      'library',
+      'latest',
+      'playing',
+      'storage',
+      'mediaStatistic',
+    ],
+    spans: {
+      ...DEFAULT_WIDGET_SPANS,
+      cloud115: 4,
+      neowarp: 8,
+      mediaRecommend: 8,
+      recentImports: 4,
+      storage: 4,
+      mediaStatistic: 8,
+    },
+  },
+  {
+    id: 'ops',
+    label: '运维监控',
+    visible: [
+      'storage',
+      'cloud115',
+      'systemInfo',
+      'cpu',
+      'memory',
+      'network',
+      'speed',
+      'scheduler',
+      'neowarp',
+      'weeklyOverview',
+      'quickActions',
+    ],
+    spans: {
+      ...DEFAULT_WIDGET_SPANS,
+      storage: 4,
+      cloud115: 4,
+      systemInfo: 4,
+      cpu: 4,
+      memory: 4,
+      network: 4,
+      speed: 4,
+      scheduler: 8,
+      neowarp: 12,
+      weeklyOverview: 8,
+      quickActions: 4,
+    },
+  },
+]
+
+const COL_SPAN_OPTIONS: Array<{ value: WidgetColSpan; label: string }> = [
+  { value: 4, label: '1/3' },
+  { value: 6, label: '1/2' },
+  { value: 8, label: '2/3' },
+  { value: 12, label: '满宽' },
+]
+
+function getColSpanClass(span: WidgetColSpan): string {
+  if (span === 4) return 'lg:col-span-4'
+  if (span === 6) return 'lg:col-span-6'
+  if (span === 8) return 'lg:col-span-8'
+  return 'lg:col-span-12'
+}
+
+function isValidSpan(v: unknown): v is WidgetColSpan {
+  return v === 4 || v === 6 || v === 8 || v === 12
+}
+
+function loadLocalGridLayout(): PersistedGridLayout | null {
+  try {
+    if (typeof window === 'undefined' || typeof window.localStorage?.getItem !== 'function') return null
+    const raw = window.localStorage.getItem(GRID_LAYOUT_STORAGE_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as PersistedGridLayout
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function saveLocalGridLayout(layout: PersistedGridLayout) {
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.setItem === 'function') {
+      window.localStorage.setItem(GRID_LAYOUT_STORAGE_KEY, JSON.stringify(layout))
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function unwrapArray<T>(res: unknown): T[] {
+  if (Array.isArray(res)) return res as T[]
+  if (res && typeof res === 'object') {
+    const obj = res as Record<string, unknown>
+    if (Array.isArray(obj.data)) return obj.data as T[]
+    if (Array.isArray(obj.items)) return obj.items as T[]
+    if (Array.isArray(obj.list)) return obj.list as T[]
+  }
+  return []
+}
+
+/**
+ * 一体化所见即所得仪表板：
+ * 支持实时拖拽换位、单卡宽度调节（1/3 · 1/2 · 2/3 · 满宽）、一键显隐/恢复卡片与 3 套快捷预设，
+ * 并自动持久化至 /user/config/DashboardGridLayout（本地 localStorage 兜底）。
+ */
+export default function DashboardPage() {
+  const queryClient = useQueryClient()
+  const [editLayout, setEditLayout] = useState(false)
+  const [runningJobId, setRunningJobId] = useState<string | null>(null)
+  const [draggingId, setDraggingId] = useState<BentoWidgetId | null>(null)
+  const [dragOverId, setDragOverId] = useState<BentoWidgetId | null>(null)
+  const [resizingState, setResizingState] = useState<{ id: BentoWidgetId; height: number } | null>(null)
+  const lastLiveSwapRef = useRef<number>(0)
+  const cardBodyRefs = useRef<Partial<Record<BentoWidgetId, HTMLDivElement | null>>>({})
+
+  const [recommendSource, setRecommendSource] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem(RECOMMEND_SOURCE_KEY)
+      if (saved && DASHBOARD_RECOMMEND_SOURCES.some(s => s.id === saved)) return saved
+    } catch {
+      // ignore
+    }
+    return DASHBOARD_RECOMMEND_SOURCES[0].id
+  })
+
+  const [cpuHistory, setCpuHistory] = useState<number[]>([0, 0])
+  const [memHistory, setMemHistory] = useState<number[]>([0, 0])
+  const [netUpHistory, setNetUpHistory] = useState<number[]>([0, 0])
+  const [netDownHistory, setNetDownHistory] = useState<number[]>([0, 0])
+
+  const bentoWidgets = useUIStore(s => s.bentoWidgets)
+  const toggleBentoWidget = useUIStore(s => s.toggleBentoWidget)
+  const setBentoWidgetsVisible = useUIStore(s => s.setBentoWidgetsVisible)
+  const resetBentoWidgets = useUIStore(s => s.resetBentoWidgets)
+  const openLogModal = useUIStore(s => s.openLogModal)
+
+  // 自定义排序与跨宽状态（本地优先初始化，后台同步 /user/config/DashboardGridLayout）
+  const [layoutOrder, setLayoutOrder] = useState<BentoWidgetId[]>(() => {
+    const saved = loadLocalGridLayout()
+    const baseIds = bentoWidgets.map(w => w.id)
+    if (saved?.order && Array.isArray(saved.order) && saved.order.length > 0) {
+      const valid = saved.order.filter(id => baseIds.includes(id))
+      for (const id of baseIds) {
+        if (!valid.includes(id)) valid.push(id)
+      }
+      return valid
+    }
+    return baseIds
+  })
+
+  const [layoutSpans, setLayoutSpans] = useState<Partial<Record<BentoWidgetId, WidgetColSpan>>>(() => {
+    const saved = loadLocalGridLayout()
+    const merged: Partial<Record<BentoWidgetId, WidgetColSpan>> = { ...DEFAULT_WIDGET_SPANS }
+    if (saved?.spans && typeof saved.spans === 'object') {
+      for (const [k, v] of Object.entries(saved.spans)) {
+        if (isValidSpan(v)) merged[k as BentoWidgetId] = v
+      }
+    }
+    return merged
+  })
+
+  const [layoutHeights, setLayoutHeights] = useState<Partial<Record<BentoWidgetId, number>>>(() => {
+    const saved = loadLocalGridLayout()
+    const out: Partial<Record<BentoWidgetId, number>> = {}
+    if (saved?.heights && typeof saved.heights === 'object') {
+      for (const [k, v] of Object.entries(saved.heights)) {
+        if (isValidHeight(v)) out[k as BentoWidgetId] = clampWidgetHeight(v)
+      }
+    }
+    return out
+  })
+
+  const saveTimerRef = useRef<number | null>(null)
+  const persistLayout = useCallback(
+    (
+      nextOrder: BentoWidgetId[],
+      nextSpans: Partial<Record<BentoWidgetId, WidgetColSpan>>,
+      nextHeights?: Partial<Record<BentoWidgetId, number>>,
+      nextHidden?: BentoWidgetId[],
+    ) => {
+      const hidden =
+        nextHidden ??
+        useUIStore
+          .getState()
+          .bentoWidgets.filter(w => !w.visible)
+          .map(w => w.id)
+      const payload: PersistedGridLayout = {
+        order: nextOrder,
+        spans: nextSpans,
+        heights: nextHeights,
+        hidden,
+      }
+      saveLocalGridLayout(payload)
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = window.setTimeout(() => {
+        void api.post('user/config/DashboardGridLayout', payload).catch(() => {
+          // 远端持久化失败时本地仍保留
+        })
+      }, 350)
+    },
+    [],
+  )
+
+  useEffect(() => {
+    let cancelled = false
+    void api
+      .get<{ data?: { value?: PersistedGridLayout } }>('user/config/DashboardGridLayout')
+      .then(res => {
+        if (cancelled) return
+        const remote = res?.data?.value
+        if (!remote || typeof remote !== 'object') return
+        const baseIds = DEFAULT_BENTO_WIDGETS.map(w => w.id)
+        if (Array.isArray(remote.order) && remote.order.length > 0) {
+          const valid = remote.order.filter(id => baseIds.includes(id))
+          for (const id of baseIds) {
+            if (!valid.includes(id)) valid.push(id)
+          }
+          setLayoutOrder(valid)
+        }
+        if (remote.spans && typeof remote.spans === 'object') {
+          const nextSpans: Partial<Record<BentoWidgetId, WidgetColSpan>> = { ...DEFAULT_WIDGET_SPANS }
+          for (const [k, v] of Object.entries(remote.spans)) {
+            if (isValidSpan(v)) nextSpans[k as BentoWidgetId] = v
+          }
+          setLayoutSpans(nextSpans)
+        }
+        if (remote.heights && typeof remote.heights === 'object') {
+          const nextHeights: Partial<Record<BentoWidgetId, number>> = {}
+          for (const [k, v] of Object.entries(remote.heights)) {
+            if (isValidHeight(v)) nextHeights[k as BentoWidgetId] = clampWidgetHeight(v)
+          }
+          setLayoutHeights(nextHeights)
+        }
+        if (Array.isArray(remote.hidden)) {
+          const hiddenSet = new Set(remote.hidden)
+          const current = useUIStore.getState().bentoWidgets
+          for (const w of current) {
+            const shouldVisible = !hiddenSet.has(w.id)
+            if (w.visible !== shouldVisible) {
+              useUIStore.getState().toggleBentoWidget(w.id)
+            }
+          }
+        }
+        saveLocalGridLayout(remote)
+      })
+      .catch(() => {
+        // 远端无配置时保持本地兜底
+      })
+    return () => {
+      cancelled = true
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current)
+    }
+  }, [])
+
+  const widgetMap = useMemo(() => new Map(bentoWidgets.map(w => [w.id, w])), [bentoWidgets])
+
+  const orderedWidgets = useMemo(() => {
+    const out = layoutOrder.map(id => widgetMap.get(id)).filter((w): w is (typeof bentoWidgets)[number] => Boolean(w))
+    for (const w of bentoWidgets) {
+      if (!out.some(x => x.id === w.id)) out.push(w)
+    }
+    return out
+  }, [layoutOrder, widgetMap, bentoWidgets])
+
+  const visibleWidgets = useMemo(() => orderedWidgets.filter(w => w.visible), [orderedWidgets])
+  const hiddenWidgets = useMemo(() => orderedWidgets.filter(w => !w.visible), [orderedWidgets])
+  const visibleSet = useMemo(() => new Set(visibleWidgets.map(w => w.id)), [visibleWidgets])
+
+  const reorderWidgets = (sourceId: BentoWidgetId, targetId: BentoWidgetId) => {
+    if (sourceId === targetId) return
+    const next = [...orderedWidgets.map(w => w.id)]
+    const fromIdx = next.indexOf(sourceId)
+    const toIdx = next.indexOf(targetId)
+    if (fromIdx < 0 || toIdx < 0) return
+    const [moved] = next.splice(fromIdx, 1)
+    next.splice(toIdx, 0, moved)
+    setLayoutOrder(next)
+    persistLayout(next, layoutSpans, layoutHeights)
+  }
+
+  /** 仅在当前可见卡片间精确前移/后移 1 格，绝不会被中间隐藏卡片吃掉步数 */
+  const moveVisibleWidget = (id: BentoWidgetId, delta: -1 | 1) => {
+    const visIds = visibleWidgets.map(w => w.id)
+    const curVisIdx = visIds.indexOf(id)
+    const targetVisIdx = curVisIdx + delta
+    if (curVisIdx < 0 || targetVisIdx < 0 || targetVisIdx >= visIds.length) return
+    const targetId = visIds[targetVisIdx]
+    const allIds = [...orderedWidgets.map(w => w.id)]
+    const fromAll = allIds.indexOf(id)
+    const toAll = allIds.indexOf(targetId)
+    if (fromAll < 0 || toAll < 0) return
+    ;[allIds[fromAll], allIds[toAll]] = [allIds[toAll], allIds[fromAll]]
+    setLayoutOrder(allIds)
+    persistLayout(allIds, layoutSpans, layoutHeights)
+  }
+
+  const updateWidgetSpan = (id: BentoWidgetId, span: WidgetColSpan) => {
+    const nextSpans = { ...layoutSpans, [id]: span }
+    setLayoutSpans(nextSpans)
+    persistLayout(
+      orderedWidgets.map(w => w.id),
+      nextSpans,
+      layoutHeights,
+    )
+  }
+
+  const updateWidgetHeight = useCallback(
+    (id: BentoWidgetId, heightPx: number | null) => {
+      const next = { ...layoutHeights }
+      if (heightPx === null) {
+        delete next[id]
+      } else {
+        next[id] = clampWidgetHeight(heightPx)
+      }
+      setLayoutHeights(next)
+      persistLayout(
+        orderedWidgets.map(w => w.id),
+        layoutSpans,
+        next,
+      )
+    },
+    [layoutHeights, layoutSpans, orderedWidgets, persistLayout],
+  )
+
+  const stepWidgetHeight = (id: BentoWidgetId, delta: number) => {
+    const currentExplicit = layoutHeights[id]
+    const measured = cardBodyRefs.current[id]?.getBoundingClientRect().height
+    const base = currentExplicit ?? (measured && measured > 80 ? clampWidgetHeight(measured) : 320)
+    updateWidgetHeight(id, clampWidgetHeight(base + delta))
+  }
+
+  const startHeightResize = (id: BentoWidgetId, e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    e.stopPropagation()
+    const startY = e.clientY
+    const measured = cardBodyRefs.current[id]?.getBoundingClientRect().height
+    const initialH = layoutHeights[id] ?? (measured && measured > 80 ? Math.round(measured) : 320)
+    let latestH = clampWidgetHeight(initialH, false)
+    setResizingState({ id, height: latestH })
+
+    const onMove = (ev: PointerEvent) => {
+      latestH = clampWidgetHeight(initialH + (ev.clientY - startY), false)
+      setResizingState({ id, height: latestH })
+    }
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+      const snapped = clampWidgetHeight(latestH, true)
+      setResizingState(null)
+      updateWidgetHeight(id, snapped)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+  }
+
+  const handleToggleVisible = (id: BentoWidgetId, moveToEndWhenShowing = false) => {
+    const wasVisible = visibleSet.has(id)
+    toggleBentoWidget(id)
+    let nextOrder = orderedWidgets.map(w => w.id)
+    if (!wasVisible && moveToEndWhenShowing) {
+      // 新添加的卡片放到可见列表末尾，立即可见
+      const otherVis = nextOrder.filter(x => x !== id && visibleSet.has(x))
+      const otherHidden = nextOrder.filter(x => x !== id && !visibleSet.has(x))
+      nextOrder = [...otherVis, id, ...otherHidden]
+      setLayoutOrder(nextOrder)
+    }
+    const hidden = useUIStore
+      .getState()
+      .bentoWidgets.filter(w => !w.visible)
+      .map(w => w.id)
+    persistLayout(nextOrder, layoutSpans, layoutHeights, hidden)
+  }
+
+  const applyPreset = (presetId: string) => {
+    const preset = LAYOUT_PRESETS.find(p => p.id === presetId)
+    if (!preset) return
+    const allIds = DEFAULT_BENTO_WIDGETS.map(w => w.id)
+    const nextOrder: BentoWidgetId[] = [
+      ...preset.visible,
+      ...allIds.filter(id => !preset.visible.includes(id)),
+    ]
+    const nextSpans: Partial<Record<BentoWidgetId, WidgetColSpan>> = {
+      ...DEFAULT_WIDGET_SPANS,
+      ...preset.spans,
+    }
+    const nextHidden = allIds.filter(id => !preset.visible.includes(id))
+    setBentoWidgetsVisible(preset.visible)
+    setLayoutOrder(nextOrder)
+    setLayoutSpans(nextSpans)
+    setLayoutHeights({})
+    persistLayout(nextOrder, nextSpans, {}, nextHidden)
+    toast.success(`已套用「${preset.label}」布局`)
+  }
+
+  const handleResetAllLayout = () => {
+    resetBentoWidgets()
+    const defaultOrder = DEFAULT_BENTO_WIDGETS.map(w => w.id)
+    const defaultSpans = { ...DEFAULT_WIDGET_SPANS }
+    const defaultHidden = DEFAULT_BENTO_WIDGETS.filter(w => !w.visible).map(w => w.id)
+    setLayoutOrder(defaultOrder)
+    setLayoutSpans(defaultSpans)
+    setLayoutHeights({})
+    persistLayout(defaultOrder, defaultSpans, {}, defaultHidden)
+    toast.success('已恢复默认仪表板布局')
+  }
+
+  const storageQ = useQuery({
+    queryKey: ['dashboard', 'storage'],
+    queryFn: () => api.get<StorageStat>('dashboard/storage'),
+    enabled: visibleSet.has('storage'),
+  })
+
+  const cloud115UsageQ = useQuery({
+    queryKey: ['storage', 'usage', 'u115'],
+    queryFn: () => api.get<Cloud115AccountInfo>('storage/usage/u115'),
+    enabled: visibleSet.has('storage') || visibleSet.has('cloud115'),
+    retry: false,
+    staleTime: 60_000,
+  })
+
+  const cloudGuardQ = useQuery({
+    queryKey: ['cloud', 'guard'],
+    queryFn: async () => {
+      const res: any = await api.get('cloud/guard').catch(() => null)
+      return (res?.data || res || null) as (CloudGuardStatus & { tripped?: boolean; reason?: string; cooldown_end?: string }) | null
+    },
+    enabled: visibleSet.has('cloud115'),
+    refetchInterval: 30_000,
+    retry: false,
+  })
+
+  const statQ = useQuery({
+    queryKey: ['dashboard', 'statistic'],
+    queryFn: () => api.get<MediaStatistic>('dashboard/statistic'),
+    enabled: visibleSet.has('mediaStatistic'),
+  })
+
+  const recommendQ = useQuery({
+    queryKey: ['dashboard', 'recommend', recommendSource],
+    queryFn: async () => unwrapArray<MediaItem>(await api.get(recommendSource)),
+    enabled: visibleSet.has('mediaRecommend'),
+    placeholderData: keepPreviousData,
+    staleTime: 5 * 60_000,
+    retry: false,
+  })
+
+  const recentImportsQ = useQuery({
+    queryKey: ['history', 'transfer', 'dashboard'],
+    queryFn: async () => {
+      const res = await api.get<{ data?: { list?: TransferHistoryItem[] }; list?: TransferHistoryItem[] }>(
+        'history/transfer',
+        { page: 1, count: 5 },
+      )
+      return res?.data?.list || res?.list || (Array.isArray(res) ? res : [])
+    },
+    enabled: visibleSet.has('recentImports'),
+  })
+
+  const dlQ = useQuery({
+    queryKey: ['dashboard', 'downloader'],
+    queryFn: () => api.get<DownloaderInfo>('dashboard/downloader'),
+    enabled: visibleSet.has('speed'),
+    refetchInterval: 5000,
+  })
+
+  const scheduleQ = useQuery({
+    queryKey: ['dashboard', 'schedule'],
+    queryFn: async () => unwrapArray<DashboardScheduleItem>(await api.get('dashboard/schedule')),
+    enabled: visibleSet.has('scheduler'),
+    refetchInterval: 15000,
+  })
+
+  const warpQ = useQuery({
+    queryKey: ['mediaproxy', 'metrics'],
+    queryFn: async () => normalizeNeoWarpMetrics(await api.get<RawNeoWarpMetrics>('mediaproxy/metrics')),
+    enabled: visibleSet.has('neowarp'),
+    refetchInterval: 15000,
+  })
+
+  const libraryQ = useQuery({
+    queryKey: ['mediaserver', 'library'],
+    queryFn: async () => unwrapArray<MediaServerLibraryItem>(await api.get('mediaserver/library')),
+    enabled: visibleSet.has('library'),
+    retry: false,
+  })
+
+  const latestQ = useQuery({
+    queryKey: ['mediaserver', 'latest'],
+    queryFn: async () => unwrapArray<MediaServerLatestItem>(await api.get('mediaserver/latest')),
+    enabled: visibleSet.has('latest'),
+    retry: false,
+  })
+
+  const playingQ = useQuery({
+    queryKey: ['mediaserver', 'playing'],
+    queryFn: async () => unwrapArray<MediaServerPlayingItem>(await api.get('mediaserver/playing')),
+    enabled: visibleSet.has('playing'),
+    refetchInterval: 20000,
+    retry: false,
+  })
+
+  const weeklyQ = useQuery({
+    queryKey: ['dashboard', 'transfer', 7],
+    queryFn: async () => {
+      const res = await api.get<number[]>('dashboard/transfer', { days: 7 })
+      return Array.isArray(res) ? res : []
+    },
+    enabled: visibleSet.has('weeklyOverview'),
+  })
+
+  const cpuQ = useQuery({
+    queryKey: ['dashboard', 'cpu'],
+    queryFn: () => api.get<number>('dashboard/cpu'),
+    enabled: visibleSet.has('cpu'),
+    refetchInterval: 4000,
+  })
+
+  const memoryQ = useQuery({
+    queryKey: ['dashboard', 'memory'],
+    queryFn: () => api.get<DashboardMemoryPayload>('dashboard/memory'),
+    enabled: visibleSet.has('memory'),
+    refetchInterval: 4000,
+  })
+
+  const networkQ = useQuery({
+    queryKey: ['dashboard', 'network'],
+    queryFn: () => api.get<number[]>('dashboard/network'),
+    enabled: visibleSet.has('network'),
+    refetchInterval: 4000,
+  })
+
+  const systemQ = useQuery({
+    queryKey: ['dashboard', 'system'],
+    queryFn: () => api.get<DashboardSystemPayload>('dashboard/system'),
+    enabled: visibleSet.has('systemInfo'),
+  })
+
+  useEffect(() => {
+    if (typeof cpuQ.data === 'number' && Number.isFinite(cpuQ.data)) {
+      setCpuHistory(prev => [...prev.slice(-29), cpuQ.data!])
+    }
+  }, [cpuQ.data, cpuQ.dataUpdatedAt])
+
+  useEffect(() => {
+    if (memoryQ.data) {
+      const val =
+        typeof memoryQ.data.memory_usage === 'number' && memoryQ.data.memory_usage > 0
+          ? memoryQ.data.memory_usage
+          : memoryQ.data.process_sys && memoryQ.data.process_memory
+            ? (memoryQ.data.process_memory / memoryQ.data.process_sys) * 100
+            : 0
+      setMemHistory(prev => [...prev.slice(-29), val])
+    }
+  }, [memoryQ.data, memoryQ.dataUpdatedAt])
+
+  useEffect(() => {
+    if (Array.isArray(networkQ.data) && networkQ.data.length >= 2) {
+      setNetUpHistory(prev => [...prev.slice(-29), Number(networkQ.data![0]) || 0])
+      setNetDownHistory(prev => [...prev.slice(-29), Number(networkQ.data![1]) || 0])
+    }
+  }, [networkQ.data, networkQ.dataUpdatedAt])
+
+  const triggerJobMut = useMutation({
+    mutationFn: (jobid: string) => {
+      setRunningJobId(jobid)
+      return api.get<{ success?: boolean; message?: string }>('system/runscheduler', { jobid })
+    },
+    onSuccess: res => {
+      if (res?.success === false) toast.warning(res.message || '触发任务失败')
+      else toast.success(res?.message || '后台任务已触发')
+      void queryClient.invalidateQueries({ queryKey: ['dashboard', 'schedule'] })
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '触发任务失败'),
+    onSettled: () => setRunningJobId(null),
+  })
+
+  const handleChangeRecommendSource = (next: string) => {
+    setRecommendSource(next)
+    try {
+      localStorage.setItem(RECOMMEND_SOURCE_KEY, next)
+    } catch {
+      // ignore
+    }
+  }
+
+  const openGlobalShortcut = (modal: ActiveShortcutModal) => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('mp:open-shortcut', { detail: modal }))
+    }
+  }
+
+  const refreshAll = () => {
+    void queryClient.invalidateQueries({ queryKey: ['dashboard'] })
+    void queryClient.invalidateQueries({ queryKey: ['mediaproxy'] })
+    void queryClient.invalidateQueries({ queryKey: ['mediaserver'] })
+    void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
+    void queryClient.invalidateQueries({ queryKey: ['history', 'transfer', 'dashboard'] })
+    void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u115'] })
+  }
+
+  const renderWidgetContent = (id: BentoWidgetId, hasCustomHeight: boolean): React.ReactNode => {
+    switch (id) {
+      case 'storage':
+        return (
+          <StorageWidget
+            storage={storageQ.data}
+            cloud115={cloud115UsageQ.data}
+            hideCloud115Summary={visibleSet.has('cloud115')}
+            loading={storageQ.isLoading}
+          />
+        )
+      case 'cloud115':
+        return (
+          <Cloud115Widget
+            account={cloud115UsageQ.data}
+            guard={cloudGuardQ.data}
+            loading={cloud115UsageQ.isLoading && !cloudGuardQ.data}
+          />
+        )
+      case 'mediaStatistic':
+        return <MediaStatisticWidget stat={statQ.data} loading={statQ.isLoading} />
+      case 'mediaRecommend':
+        return (
+          <MediaRecommendHeroWidget
+            items={recommendQ.data || []}
+            loading={recommendQ.isLoading}
+            fetching={recommendQ.isFetching && !recommendQ.isLoading}
+            error={recommendQ.isError}
+            hasCustomHeight={hasCustomHeight}
+            sourcePath={recommendSource}
+            onChangeSource={handleChangeRecommendSource}
+            onRetry={() => void recommendQ.refetch()}
+          />
+        )
+      case 'recentImports':
+        return <RecentImportsWidget items={recentImportsQ.data || []} loading={recentImportsQ.isLoading} />
+      case 'speed':
+        return <SpeedWidget dl={dlQ.data} loading={dlQ.isLoading} />
+      case 'scheduler':
+        return (
+          <SchedulerWidget
+            jobs={scheduleQ.data || []}
+            loading={scheduleQ.isLoading}
+            runningJobId={runningJobId}
+            hasCustomHeight={hasCustomHeight}
+            onTrigger={jobId => triggerJobMut.mutate(jobId)}
+          />
+        )
+      case 'neowarp':
+        return <NeoWarpWidget warp={warpQ.data} loading={warpQ.isLoading} />
+      case 'library':
+        return <MediaServerLibraryWidget items={libraryQ.data || []} loading={libraryQ.isLoading} />
+      case 'latest':
+        return <MediaServerLatestWidget items={latestQ.data || []} loading={latestQ.isLoading} />
+      case 'playing':
+        return <PlayingWidget items={playingQ.data || []} />
+      case 'weeklyOverview':
+        return <WeeklyOverviewWidget counts={weeklyQ.data || []} loading={weeklyQ.isLoading} />
+      case 'cpu':
+        return <CpuWidget history={cpuHistory} />
+      case 'memory':
+        return <MemoryWidget history={memHistory} latest={memoryQ.data} />
+      case 'network':
+        return <NetworkWidget upHistory={netUpHistory} downHistory={netDownHistory} />
+      case 'quickActions':
+        return (
+          <QuickActionsWidget
+            onOpenLogs={() => openLogModal({ scope: 'all' })}
+            onOpenShortcut={openGlobalShortcut}
+          />
+        )
+      case 'systemInfo':
+        return <SystemInfoWidget sys={systemQ.data} loading={systemQ.isLoading} />
+      default:
+        return null
+    }
+  }
+
+  return (
+    <div className="space-y-4">
+      <PageHeader
+        title="仪表板"
+        actions={
+          <>
+            <Button variant="ghost" size="sm" onClick={refreshAll} aria-label="刷新仪表板">
+              <RefreshCw className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">刷新</span>
+            </Button>
+            <Button
+              variant={editLayout ? 'primary' : 'secondary'}
+              size="sm"
+              onClick={() => setEditLayout(v => !v)}
+            >
+              {editLayout ? <Check className="h-3.5 w-3.5" /> : <LayoutGrid className="h-3.5 w-3.5" />}
+              <span>{editLayout ? '完成编辑' : '自定义'}</span>
+            </Button>
+          </>
+        }
+      />
+
+      {/* 一体化所见即所得编辑工具条 */}
+      {editLayout && (
+        <div className="mp-card px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 border-[var(--tile-selected-border)]">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span className="text-xs font-medium text-[var(--fg-secondary)]">布局预设</span>
+            <div className="mp-tab-groove inline-flex items-center gap-0.5 p-[2px]">
+              {LAYOUT_PRESETS.map(p => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => applyPreset(p.id)}
+                  className="h-6 px-2.5 rounded-[5px] text-[11.5px] font-medium text-[var(--fg-secondary)] hover:bg-[var(--mp-tab-active-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+            <Badge tone="neutral">
+              已启用 {visibleWidgets.length} / {orderedWidgets.length}
+            </Badge>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Button size="xs" variant="ghost" onClick={handleResetAllLayout}>
+              <RotateCcw className="h-3 w-3" /> 恢复默认
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {visibleWidgets.length === 0 ? (
+        <Surface>
+          <EmptyState
+            icon={<SlidersHorizontal className="h-6 w-6" />}
+            title="仪表板卡片已全部隐藏"
+            action={
+              <Button variant="secondary" size="sm" onClick={handleResetAllLayout}>
+                恢复默认卡片
+              </Button>
+            }
+          />
+        </Surface>
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+          {visibleWidgets.map((w, visIdx) => {
+            const span = layoutSpans[w.id] ?? DEFAULT_WIDGET_SPANS[w.id] ?? 4
+            const activeResizeH = resizingState?.id === w.id ? resizingState.height : undefined
+            const explicitHeight = activeResizeH ?? layoutHeights[w.id]
+            const hasCustomHeight = typeof explicitHeight === 'number' && explicitHeight > 0
+            const isDragging = draggingId === w.id
+            const isDragOver = dragOverId === w.id && draggingId !== null && draggingId !== w.id
+            const isResizingThis = resizingState?.id === w.id
+            return (
+              <div
+                key={w.id}
+                draggable={editLayout && !resizingState}
+                onDragStart={e => {
+                  if (!editLayout || resizingState) return
+                  setDraggingId(w.id)
+                  e.dataTransfer.effectAllowed = 'move'
+                  e.dataTransfer.setData('text/plain', w.id)
+                }}
+                onDragOver={e => {
+                  if (!editLayout || !draggingId || draggingId === w.id) return
+                  e.preventDefault()
+                  e.dataTransfer.dropEffect = 'move'
+                  if (dragOverId !== w.id) setDragOverId(w.id)
+                  const now = Date.now()
+                  if (now - lastLiveSwapRef.current > 140) {
+                    lastLiveSwapRef.current = now
+                    reorderWidgets(draggingId, w.id)
+                  }
+                }}
+                onDragLeave={() => {
+                  if (dragOverId === w.id) setDragOverId(null)
+                }}
+                onDrop={e => {
+                  if (!editLayout) return
+                  e.preventDefault()
+                  const srcId = (e.dataTransfer.getData('text/plain') as BentoWidgetId) || draggingId
+                  if (srcId) reorderWidgets(srcId, w.id)
+                  setDraggingId(null)
+                  setDragOverId(null)
+                }}
+                onDragEnd={() => {
+                  setDraggingId(null)
+                  setDragOverId(null)
+                }}
+                className={cn(
+                  'relative flex flex-col min-w-0 transition-all duration-150',
+                  getColSpanClass(span),
+                  hasCustomHeight && 'self-start',
+                  editLayout &&
+                    'rounded-[14px] p-1.5 bg-[var(--surface-recessed)] border border-dashed border-[var(--border-strong)] cursor-grab active:cursor-grabbing',
+                  isDragging && 'opacity-45 scale-[0.985]',
+                  isDragOver && 'border-solid border-[var(--accent-primary)] ring-2 ring-[var(--accent-primary)]/35',
+                  isResizingThis && 'border-solid border-[var(--accent-primary)] ring-2 ring-[var(--accent-primary)]/35 transition-none',
+                )}
+              >
+                {/* 编辑态卡片专属顶部控制栏（不遮挡卡片主体内容） */}
+                {editLayout && (
+                  <div className="mb-1.5 px-2 h-8 rounded-[9px] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] flex items-center justify-between gap-2 shrink-0 select-none">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <GripVertical className="h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0" />
+                      <span className="text-[12px] font-semibold text-[var(--fg-primary)] truncate">{w.label}</span>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      {/* 4 档宽度快捷切换 */}
+                      <div className="hidden sm:inline-flex items-center gap-0.5 rounded-[6px] bg-[var(--mp-tab-groove-bg)] p-[2px]">
+                        {COL_SPAN_OPTIONS.map(opt => (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={e => {
+                              e.stopPropagation()
+                              updateWidgetSpan(w.id, opt.value)
+                            }}
+                            className={cn(
+                              'h-5 px-1.5 rounded-[4px] text-[10.5px] font-mono tabular-nums cursor-pointer transition-colors',
+                              span === opt.value
+                                ? 'bg-[var(--accent-primary)] text-[var(--accent-fg)] font-semibold'
+                                : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
+                            )}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      {/* 可见顺序微调 */}
+                      <button
+                        type="button"
+                        disabled={visIdx === 0}
+                        onClick={e => {
+                          e.stopPropagation()
+                          moveVisibleWidget(w.id, -1)
+                        }}
+                        aria-label={`前移 ${w.label}`}
+                        title="前移"
+                        className="h-6 w-6 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] disabled:opacity-30 cursor-pointer"
+                      >
+                        <ArrowLeft className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={visIdx === visibleWidgets.length - 1}
+                        onClick={e => {
+                          e.stopPropagation()
+                          moveVisibleWidget(w.id, 1)
+                        }}
+                        aria-label={`后移 ${w.label}`}
+                        title="后移"
+                        className="h-6 w-6 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] disabled:opacity-30 cursor-pointer"
+                      >
+                        <ArrowRight className="h-3.5 w-3.5" />
+                      </button>
+
+                      {/* 一键隐藏 */}
+                      <button
+                        type="button"
+                        onClick={e => {
+                          e.stopPropagation()
+                          handleToggleVisible(w.id)
+                        }}
+                        aria-label={`隐藏 ${w.label}`}
+                        title="隐藏此卡片"
+                        className="h-6 w-6 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--status-err-soft)] hover:text-[var(--status-err)] cursor-pointer transition-colors"
+                      >
+                        <EyeOff className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div
+                  ref={el => {
+                    cardBodyRefs.current[w.id] = el
+                  }}
+                  style={hasCustomHeight ? { height: `${explicitHeight}px` } : undefined}
+                  className={cn(
+                    'flex-1 min-h-0 flex flex-col relative',
+                    editLayout && 'pointer-events-none select-none opacity-92',
+                  )}
+                >
+                  {renderWidgetContent(w.id, hasCustomHeight)}
+                  {isResizingThis && (
+                    <span className="absolute right-2.5 bottom-2.5 z-20 px-2 py-0.5 rounded-full bg-[var(--accent-primary)] text-[var(--accent-fg)] font-mono text-[11px] font-semibold tabular-nums shadow">
+                      {explicitHeight}px
+                    </span>
+                  )}
+                </div>
+
+                {/* 编辑态底部高度调节条：按住上下拖拉自由调高 + ±32px 快捷步进 + 一键恢复自动 */}
+                {editLayout && (
+                  <div
+                    onPointerDown={e => startHeightResize(w.id, e)}
+                    onDoubleClick={e => {
+                      e.stopPropagation()
+                      updateWidgetHeight(w.id, null)
+                    }}
+                    title="按住上下拖拽调节高度，双击恢复自动"
+                    className="group/resize mt-1.5 h-6 px-2 rounded-[7px] hover:bg-[var(--tile-hover-bg)] flex items-center justify-between gap-2 cursor-ns-resize select-none touch-none transition-colors"
+                  >
+                    <span className="text-[10.5px] text-[var(--fg-muted)] shrink-0">高度</span>
+                    <span
+                      aria-hidden="true"
+                      className="h-[3px] w-10 rounded-full bg-[var(--border-strong)] group-hover/resize:bg-[var(--accent-primary)] group-hover/resize:w-14 transition-all"
+                    />
+                    <div
+                      className="inline-flex items-center gap-0.5 shrink-0"
+                      onPointerDown={e => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        onClick={e => {
+                          e.stopPropagation()
+                          stepWidgetHeight(w.id, -32)
+                        }}
+                        aria-label={`降低 ${w.label} 高度`}
+                        title="降低高度 (-32px)"
+                        className="h-5 w-5 rounded-[4px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] cursor-pointer"
+                      >
+                        <Minus className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={e => {
+                          e.stopPropagation()
+                          if (hasCustomHeight) updateWidgetHeight(w.id, null)
+                        }}
+                        aria-label={hasCustomHeight ? `恢复 ${w.label} 自动高度` : `${w.label} 当前自动高度`}
+                        title={hasCustomHeight ? '点击恢复自动高度' : '当前自动高度'}
+                        className={cn(
+                          'h-5 min-w-[44px] px-1.5 rounded-[4px] font-mono text-[10.5px] tabular-nums transition-colors',
+                          hasCustomHeight
+                            ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] hover:bg-[var(--accent-primary)] hover:text-[var(--accent-fg)] cursor-pointer font-semibold'
+                            : 'text-[var(--fg-muted)] cursor-default',
+                        )}
+                      >
+                        {hasCustomHeight ? `${explicitHeight}px` : '自动'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={e => {
+                          e.stopPropagation()
+                          stepWidgetHeight(w.id, 32)
+                        }}
+                        aria-label={`增加 ${w.label} 高度`}
+                        title="增加高度 (+32px)"
+                        className="h-5 w-5 rounded-[4px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] cursor-pointer"
+                      >
+                        <Plus className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      )}
+
+      {/* 编辑态：底部未启用卡片池，一键点击加入画布 */}
+      {editLayout && hiddenWidgets.length > 0 && (
+        <div className="mp-card p-4 space-y-3 border-dashed border-[var(--border-strong)]">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[13px] font-semibold text-[var(--fg-primary)]">可添加的卡片</span>
+            <span className="text-[11.5px] text-[var(--fg-muted)]">点击加入仪表板</span>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {hiddenWidgets.map(w => (
+              <button
+                key={w.id}
+                type="button"
+                onClick={() => handleToggleVisible(w.id, true)}
+                className="mp-tile h-9 px-3 rounded-[9px] inline-flex items-center gap-2 text-xs font-medium text-[var(--fg-primary)] hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)] cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                <span>{w.label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
