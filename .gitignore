@@ -1,6 +1,5 @@
 # 编译产物与二进制
 /bin/
-bin/
 /dist/
 /mp-neo
 /mp-corpus
@@ -29,11 +28,11 @@ app.env
 cookies*.txt
 *cookies*.json
 secrets.*
-config/
-logs/
+/config/
+/logs/
 *.log
-data/
-tmp/
+/data/
+/tmp/
 /tmp/
 
 # 前端依赖与构建缓存（web/dist 仅保留占位或 CI 产物，不提交 node_modules）
