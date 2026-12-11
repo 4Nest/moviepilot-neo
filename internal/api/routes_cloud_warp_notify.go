@@ -816,6 +816,7 @@ func DefaultMediaProxyConfig() mediaproxy.Config {
 		DisableTranscodeForStrm: true,
 		PrewarmOnDetail:         true,
 		PrewarmOnProgress:       true,
+		ModifyBaseHtmlPlayer:    true,
 	}
 }
 
