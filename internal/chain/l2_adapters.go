@@ -82,6 +82,9 @@ func (a *MetadataAggregatorAdapter) RecognizeMedia(ctx context.Context, parsed *
 	if parsed.BeginSeason != nil {
 		q.Season = *parsed.BeginSeason
 	}
+	if parsed.BeginEpisode != nil && *parsed.BeginEpisode > 0 {
+		q.Episode = *parsed.BeginEpisode
+	}
 	if parsed.ExplicitTMDBID != nil {
 		q.TMDBID = *parsed.ExplicitTMDBID
 	}

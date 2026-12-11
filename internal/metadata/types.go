@@ -59,6 +59,7 @@ type DiscoverItem struct {
 	Title         string           `json:"title"`
 	OriginalTitle string           `json:"original_title,omitempty"`
 	EnTitle       string           `json:"en_title,omitempty"`
+	AltTitles     []string         `json:"alt_titles,omitempty"`
 	Year          string           `json:"year,omitempty"`
 	TMDBID        int              `json:"tmdb_id,omitempty"`
 	IMDBID        string           `json:"imdb_id,omitempty"`
@@ -144,6 +145,7 @@ type ScrapeQuery struct {
 	Year            string           `json:"year,omitempty"`
 	MediaType       domain.MediaType `json:"media_type,omitempty"`
 	Season          int              `json:"season,omitempty"`
+	Episode         int              `json:"episode,omitempty"`
 	TMDBID          int              `json:"tmdb_id,omitempty"`
 	IMDBID          string           `json:"imdb_id,omitempty"`
 	TVDBID          string           `json:"tvdb_id,omitempty"`

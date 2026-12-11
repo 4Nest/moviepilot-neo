@@ -122,6 +122,9 @@ func (s *Server) handleMediaRecognize(w http.ResponseWriter, r *http.Request) {
 			if parsed.BeginSeason != nil {
 				q.Season = *parsed.BeginSeason
 			}
+			if parsed.BeginEpisode != nil && *parsed.BeginEpisode > 0 {
+				q.Episode = *parsed.BeginEpisode
+			}
 			if parsed.ExplicitTMDBID != nil && *parsed.ExplicitTMDBID > 0 {
 				q.TMDBID = *parsed.ExplicitTMDBID
 			}
