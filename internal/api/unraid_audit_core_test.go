@@ -533,3 +533,53 @@ func TestUnraidAudit_WorkflowTrimAndCookieSanitization(t *testing.T) {
 		t.Fatalf("运行后 run_count 应持久化更新为 1，实际=%d", afterRun.RunCount)
 	}
 }
+
+func TestWorkflowAsyncRunAndPartialPutProtection(t *testing.T) {
+	ctx := context.Background()
+	var counter atomic.Int32
+	srv, database, _, _, _, cleanup := newUnraidAuditAPIServer(t, &counter)
+	defer cleanup()
+
+	row, err := database.CreateWorkflow(ctx, &db.WorkflowRow{
+		Name:        "异步与部分保存保护",
+		TriggerType: "manual",
+		State:       "W",
+		Actions:     []any{map[string]any{"id": "n1", "type": "AuditCounterAction", "name": "计数"}},
+		Flows:       []any{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	tok := loginAdminJWT(t, ts.URL)
+
+	// 1. 部分 PUT（仅更新 description，未传 actions/flows）不应清空存量 actions
+	putResp, _ := doAdminJSONReq(t, ts.URL, tok, http.MethodPut, "/api/v1/workflow/1", map[string]any{
+		"description": "保留画布仅改描述",
+	})
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("部分 PUT 失败: %d", putResp.StatusCode)
+	}
+	afterPut, _ := database.GetWorkflowByID(ctx, row.ID)
+	if len(afterPut.Actions) != 1 || afterPut.Name != "异步与部分保存保护" || afterPut.Description != "保留画布仅改描述" {
+		t.Fatalf("部分 PUT 不应清空 actions/name，实际=%+v", afterPut)
+	}
+
+	// 2. async=true 立即返回，且后台异步完成 RunCount=1
+	runResp, rawAsync := doAdminJSONReq(t, ts.URL, tok, http.MethodPost, "/api/v1/workflow/1/run?async=true", nil)
+	if runResp.StatusCode != http.StatusOK || !strings.Contains(string(rawAsync), `"success":true`) {
+		t.Fatalf("async run 返回异常: status=%d body=%s", runResp.StatusCode, string(rawAsync))
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, _ := database.GetWorkflowByID(ctx, row.ID)
+		if cur != nil && cur.RunCount == 1 && cur.State == "S" {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	finalRow, _ := database.GetWorkflowByID(ctx, row.ID)
+	t.Fatalf("async 工作流超时未完成落库: %+v", finalRow)
+}

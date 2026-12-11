@@ -743,9 +743,21 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 		}
 	}
 
+	// 预查询目标下载器现存任务 Hash 集合，避免已存在种子反复拉取 .torrent 与触发 409 Conflict
+	existingHashes := make(map[string]struct{})
+	if existing, lerr := req.Deps.Download.ListTorrents(ctx, nil, downloader); lerr == nil {
+		for _, t := range existing {
+			if h := strings.ToLower(strings.TrimSpace(t.DownloadID)); h != "" {
+				existingHashes[h] = struct{}{}
+			}
+		}
+	}
+
 	var added []DownloadTask
-	started := false
-	hasError := false
+	dlAttemptErrors := 0
+	var lastDownloadErr error
+	queryErrors := 0
+	skippedExisting := 0
 	cappedSkipped := 0
 
 	for idx, tc := range ac.Torrents {
@@ -763,6 +775,15 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 		if req.State != nil && req.State.CheckCache(req.Action.ID, cacheKey) {
 			continue
 		}
+		if rawHash := strings.ToLower(strings.TrimSpace(tc.TorrentInfo.InfoHash)); rawHash != "" {
+			if _, exists := existingHashes[rawHash]; exists {
+				skippedExisting++
+				if req.State != nil {
+					req.State.SaveCache(req.Action.ID, cacheKey)
+				}
+				continue
+			}
+		}
 
 		// 补全 MetaInfo 与 MediaInfo
 		if tc.MetaInfo == nil && req.Deps.Recognizer != nil {
@@ -776,14 +797,13 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 			}
 		}
 		if tc.MediaInfo == nil {
-			hasError = true
 			continue
 		}
 
 		if onlyLack && req.Deps.Media != nil {
 			exist, err := req.Deps.Media.MediaExists(ctx, tc.MediaInfo)
 			if err != nil || (exist != nil && exist.QueryFailed) {
-				hasError = true
+				queryErrors++
 				continue
 			}
 			if exist != nil && exist.Exists {
@@ -796,7 +816,6 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 			}
 		}
 
-		started = true
 		did, err := req.Deps.Download.DownloadSingle(ctx, DownloadAddRequest{
 			Torrent:    tc,
 			Downloader: downloader,
@@ -812,8 +831,14 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 					Context: ac,
 				}
 			}
+			dlAttemptErrors++
+			if err != nil {
+				lastDownloadErr = err
+			}
 			continue
 		}
+		normHash := strings.ToLower(strings.TrimSpace(did))
+		existingHashes[normHash] = struct{}{}
 		task := DownloadTask{
 			DownloadID: did,
 			Downloader: downloader,
@@ -827,13 +852,19 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 
 	if len(added) > 0 {
 		ac.Downloads = append(ac.Downloads, added...)
-	} else if started {
-		hasError = true
 	}
 
+	hasError := len(added) == 0 && (dlAttemptErrors > 0 || queryErrors > 0)
 	msg := fmt.Sprintf("已添加 %d 个下载任务", len(added))
-	if cappedSkipped > 0 {
+	if skippedExisting > 0 && cappedSkipped > 0 {
+		msg = fmt.Sprintf("已添加 %d 个下载任务（跳过已有 %d，触发上限 %d 跳过剩余 %d）", len(added), skippedExisting, maxDownloads, cappedSkipped)
+	} else if cappedSkipped > 0 {
 		msg = fmt.Sprintf("已添加 %d 个下载任务（触发单次上限 %d，跳过剩余 %d 个）", len(added), maxDownloads, cappedSkipped)
+	} else if skippedExisting > 0 {
+		msg = fmt.Sprintf("已添加 %d 个下载任务（已跳过 %d 个下载器已有任务）", len(added), skippedExisting)
+	}
+	if hasError && lastDownloadErr != nil {
+		msg = fmt.Sprintf("已添加 0 个下载任务：%v", lastDownloadErr)
 	}
 	return ActionResult{
 		Success: !hasError,

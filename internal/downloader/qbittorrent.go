@@ -570,6 +570,15 @@ func (q *QBittorrentClient) AddTorrent(ctx context.Context, opts AddOptions) (*A
 	q.mu.Lock()
 	resp, err := q.requestUnlocked(ctx, http.MethodPost, "/api/v2/torrents/add", nil, mw.FormDataContentType(), bodyBuf.Bytes())
 	if err != nil {
+		// qBittorrent 5.x 对已存在于队列中的种子可能直接返回 HTTP 409 Conflict
+		var dErr *DriverError
+		if errors.As(err, &dErr) && dErr.StatusCode == http.StatusConflict && expectedHash != "" && q.torrentExistsUnlocked(ctx, expectedHash) {
+			q.mu.Unlock()
+			return &AddResult{
+				Hash:          NormalizeHash(expectedHash),
+				AlreadyExists: true,
+			}, nil
+		}
 		q.mu.Unlock()
 		return nil, err
 	}

@@ -691,3 +691,50 @@ func TestMultiManagerResolveTargetDefaultAndBT(t *testing.T) {
 		t.Fatalf("热重载更新默认实例后应返回 Seed，实际=%q", def)
 	}
 }
+
+func TestQBittorrent5_409ConflictAlreadyExists(t *testing.T) {
+	ctx := context.Background()
+	torrentBytes, expectedHash := buildSampleTorrent(t, "ExistingAnime")
+	var existsInQB atomic.Bool
+	existsInQB.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/torrents/add":
+			w.WriteHeader(http.StatusConflict)
+		case "/api/v2/torrents/info":
+			if existsInQB.Load() && strings.EqualFold(r.URL.Query().Get("hashes"), expectedHash) {
+				_ = json.NewEncoder(w).Encode([]map[string]any{{"hash": expectedHash, "name": "ExistingAnime"}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]any{})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	drv, err := NewQBittorrentClient(InstanceConfig{
+		Name:    "Main",
+		Type:    TypeQBittorrent,
+		Host:    srv.URL,
+		Enabled: true,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. qB5 对已存在种子返回 409 Conflict -> 查询到存在 -> 视作 AlreadyExists=true 无报错
+	res, err := drv.AddTorrent(ctx, AddOptions{TorrentBytes: torrentBytes, FileName: "ex.torrent"})
+	if err != nil || res == nil || !res.AlreadyExists || !strings.EqualFold(res.Hash, expectedHash) {
+		t.Fatalf("qB5 409 已存在种子应返回 AlreadyExists=true，实际 res=%+v err=%v", res, err)
+	}
+
+	// 2. 若 qB 中并不存在该 hash 却返回 409 -> 必须保留 409 错误
+	existsInQB.Store(false)
+	_, errFail := drv.AddTorrent(ctx, AddOptions{TorrentBytes: torrentBytes, FileName: "ex.torrent"})
+	var dErr *DriverError
+	if !errors.As(errFail, &dErr) || dErr.StatusCode != http.StatusConflict {
+		t.Fatalf("非已存在引起的 409 应继续返回 HTTP 409 错误，实际=%v", errFail)
+	}
+}

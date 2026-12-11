@@ -442,15 +442,26 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 		if sub != nil {
 			subID = sub.ID
 		}
-		d.logger.InfoContext(ctx, "已推送订阅种子到下载器",
-			"sub_id", subID,
-			"downloader", dlName,
-			"site", tor.SiteName,
-			"title", tor.Title,
-			"hash", dlHash,
-			"save_path", savePath,
-			"uploaded_torrent_bytes", len(opts.TorrentBytes),
-		)
+		if res != nil && res.AlreadyExists {
+			d.logger.DebugContext(ctx, "种子已存在于下载器（跳过重复推送）",
+				"sub_id", subID,
+				"downloader", dlName,
+				"site", tor.SiteName,
+				"title", tor.Title,
+				"hash", dlHash,
+				"save_path", savePath,
+			)
+		} else {
+			d.logger.InfoContext(ctx, "已推送订阅种子到下载器",
+				"sub_id", subID,
+				"downloader", dlName,
+				"site", tor.SiteName,
+				"title", tor.Title,
+				"hash", dlHash,
+				"save_path", savePath,
+				"uploaded_torrent_bytes", len(opts.TorrentBytes),
+			)
+		}
 	}
 
 	// 写入存量 downloadhistory，确保下载管理海报展示与下载完成整理精准关联 tmdbid
