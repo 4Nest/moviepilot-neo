@@ -109,6 +109,7 @@ func runBench(args []string) {
 	corpusDir := fs.String("corpus-dir", "testdata/corpus", "语料目录")
 	topN := fs.Int("top", 25, "显示前 N 个误差聚类")
 	failGate := fs.Bool("fail-on-gate", false, "未达强制验收门禁时返回非零退出码")
+	minThroughput := fs.Float64("min-throughput", 80000, "纯词法单核吞吐门禁（条/秒）")
 	groupSeed := fs.Bool("group-seed", false, "按原始种子 ID 聚类误差（快速定位全量唯一根因）")
 	cpuProf := fs.String("cpuprofile", "", "将 CPU 性能剖析写入指定文件路径")
 	_ = fs.Parse(args)
@@ -167,8 +168,8 @@ func runBench(args []string) {
 		edgeTotal, edgeBadYears, edgeElapsed.Round(time.Millisecond))
 
 	fmt.Printf("\n=== 综合性能与验收门禁 ===\n")
-	fmt.Printf("总样本量: %d 条 | 总耗时: %v | 纯词法单核吞吐: %.0f 条/秒 (门禁 >= 80,000 条/秒)\n",
-		throughputSamples, totalElapsed.Round(time.Millisecond), throughput)
+	fmt.Printf("总样本量: %d 条 | 总耗时: %v | 纯词法单核吞吐: %.0f 条/秒 (门禁 >= %.0f 条/秒)\n",
+		throughputSamples, totalElapsed.Round(time.Millisecond), throughput, *minThroughput)
 	fmt.Printf("挂载 100 条自定义正则词表平均耗时: %.2f µs/条 (门禁 < 100 µs/条)\n", hundredWordsUS)
 	fmt.Printf("bt_pt_10k 断言: %d/%d (%.4f%%) | 记录: %d/%d (%.2f%%)\n",
 		btStats.AssertionPassed, btStats.Assertions, pct(btStats.AssertionPassed, btStats.Assertions),
@@ -184,7 +185,7 @@ func runBench(args []string) {
 		archRate >= 99.98 &&
 		badYears == 0 &&
 		edgeBadYears == 0 &&
-		throughput >= 80000 &&
+		throughput >= *minThroughput &&
 		hundredWordsUS < 100
 
 	if gateOK {

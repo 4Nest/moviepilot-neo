@@ -64,7 +64,7 @@ jobs:
           CGO_ENABLED=1 go test -race -p 4 -count=1 ./...
 
       - name: Run NeoLex Corpus Benchmark Gate
-        run: CGO_ENABLED=0 go run ./cmd/mp-corpus bench --fail-on-gate
+        run: CGO_ENABLED=0 go run ./cmd/mp-corpus bench --fail-on-gate --min-throughput 45000
 
   build:
     needs: quality
