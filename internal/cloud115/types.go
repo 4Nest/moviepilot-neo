@@ -95,10 +95,11 @@ type Config struct {
 	StorageSlug string `json:"storage_slug"`
 
 	// BaseURLs 可在单元测试中替换为 httptest.Server URL
-	OpenAPIBaseURL  string `json:"openapi_base_url,omitempty"`
-	PassportBaseURL string `json:"passport_base_url,omitempty"`
-	QRCodeBaseURL   string `json:"qrcode_base_url,omitempty"`
-	WebAPIBaseURL   string `json:"webapi_base_url,omitempty"`
+	OpenAPIBaseURL       string `json:"openapi_base_url,omitempty"`
+	ChromeDownURLBaseURL string `json:"chrome_downurl_base_url,omitempty"`
+	PassportBaseURL      string `json:"passport_base_url,omitempty"`
+	QRCodeBaseURL        string `json:"qrcode_base_url,omitempty"`
+	WebAPIBaseURL        string `json:"webapi_base_url,omitempty"`
 	OfflineBaseURL  string `json:"offline_base_url,omitempty"`
 	OAuthServerURL  string `json:"oauth_server_url,omitempty"`
 
@@ -135,6 +136,9 @@ func (c *Config) applyDefaults() {
 	}
 	if c.OpenAPIBaseURL == "" {
 		c.OpenAPIBaseURL = DefaultOpenAPIBaseURL
+	}
+	if c.ChromeDownURLBaseURL == "" {
+		c.ChromeDownURLBaseURL = c.OpenAPIBaseURL
 	}
 	if c.PassportBaseURL == "" {
 		c.PassportBaseURL = DefaultPassportBaseURL

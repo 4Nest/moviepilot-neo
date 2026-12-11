@@ -970,6 +970,12 @@ func (d *DB) UpdateWorkflowStateOnly(ctx context.Context, id int64, state string
 	return err
 }
 
+// UpdateWorkflowProgress 仅更新工作流运行状态与当前节点名称，避免运行中反复改写巨型 execution_state。
+func (d *DB) UpdateWorkflowProgress(ctx context.Context, id int64, state, curAction string) error {
+	_, err := d.Exec(ctx, `UPDATE workflow SET state = ?, current_action = ? WHERE id = ?`, state, curAction, id)
+	return err
+}
+
 func (d *DB) DeleteWorkflow(ctx context.Context, id int64) error {
 	_, err := d.Exec(ctx, `DELETE FROM workflow WHERE id = ?`, id)
 	return err

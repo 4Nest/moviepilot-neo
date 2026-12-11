@@ -88,6 +88,11 @@ type Client struct {
 	linkCache map[string]cachedDirectLink
 	linkSF    singleflight.Group
 
+	refreshSF         singleflight.Group
+	refreshDeadToken  string
+	refreshDeadErr    string
+	refreshCooldownTo time.Time
+
 	usageMu       sync.RWMutex
 	usageCache    *StorageUsage
 	accountCache  *AccountInfo
@@ -231,8 +236,18 @@ func (c *Client) UpdateOpenAPI(cred OpenAPICredential) {
 		cred.AppID = DefaultOpenAPIAppID
 	}
 	c.openAPI = cred
+	c.resetRefreshStateLocked(cred.RefreshToken)
 	c.credMu.Unlock()
 	c.invalidateAccountCache()
+}
+
+func (c *Client) resetRefreshStateLocked(nextRefresh string) {
+	rt := strings.TrimSpace(nextRefresh)
+	if rt != "" && rt != c.refreshDeadToken {
+		c.refreshDeadToken = ""
+		c.refreshDeadErr = ""
+	}
+	c.refreshCooldownTo = time.Time{}
 }
 
 // SyncCredentials 原子热同步多端 Cookie 池与 OpenAPI 凭证（用于启动加载与保存存储热重载）。
@@ -258,6 +273,7 @@ func (c *Client) SyncCredentials(cookies []CookieCredential, openAPI *OpenAPICre
 			next.AppID = DefaultOpenAPIAppID
 		}
 		c.openAPI = next
+		c.resetRefreshStateLocked(next.RefreshToken)
 	}
 	c.credMu.Unlock()
 	c.invalidateAccountCache()
@@ -776,6 +792,7 @@ func (c *Client) exchangePKCEToken(ctx context.Context, sess *PKCEAuthSession) e
 		c.openAPI.ExpiresIn = 7200
 	}
 	c.openAPI.RefreshTime = time.Now().Unix()
+	c.resetRefreshStateLocked(c.openAPI.RefreshToken)
 	delete(c.pkceQRs, sess.UID)
 	if c.pkceSession != nil && c.pkceSession.UID == sess.UID {
 		c.pkceSession = nil
@@ -793,14 +810,27 @@ func (c *Client) exchangePKCEToken(ctx context.Context, sess *PKCEAuthSession) e
 func (c *Client) ensureOpenAPIToken(ctx context.Context, forceRefresh bool) (string, error) {
 	c.credMu.Lock()
 	cred := c.openAPI
-	now := time.Now().Unix()
-	needRefresh := forceRefresh || (cred.ExpiresIn > 0 && cred.RefreshTime+cred.ExpiresIn <= now+30)
+	now := time.Now()
+	nowUnix := now.Unix()
+	needRefresh := forceRefresh || (cred.ExpiresIn > 0 && cred.RefreshTime+cred.ExpiresIn <= nowUnix+30)
 	if !needRefresh && cred.AccessToken != "" {
 		tok := cred.AccessToken
 		c.credMu.Unlock()
 		return tok, nil
 	}
-	refreshToken := cred.RefreshToken
+	refreshToken := strings.TrimSpace(cred.RefreshToken)
+	if refreshToken != "" && c.refreshDeadToken == refreshToken {
+		msg := c.refreshDeadErr
+		c.credMu.Unlock()
+		if msg == "" {
+			msg = "refresh_token 已失效，请停止重试并重新授权"
+		}
+		return "", errors.New(msg)
+	}
+	if !c.refreshCooldownTo.IsZero() && now.Before(c.refreshCooldownTo) {
+		c.credMu.Unlock()
+		return "", fmt.Errorf("115 OpenAPI 刷新退避冷却中（剩余 %ds），暂不重复请求", int(time.Until(c.refreshCooldownTo).Seconds())+1)
+	}
 	c.credMu.Unlock()
 
 	if refreshToken == "" {
@@ -810,57 +840,95 @@ func (c *Client) ensureOpenAPIToken(ctx context.Context, forceRefresh bool) (str
 		return "", ErrNotAuthenticated
 	}
 
-	form := url.Values{}
-	form.Set("refresh_token", refreshToken)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.cfg.PassportBaseURL, "/")+"/open/refreshToken", strings.NewReader(form.Encode()))
+	// 使用 singleflight 折叠高并发刷新请求，避免同秒多次请求触发 40140117「刷新过于频繁」
+	val, err, _ := c.refreshSF.Do("refresh:"+refreshToken, func() (any, error) {
+		c.credMu.Lock()
+		curCred := c.openAPI
+		curNow := time.Now()
+		if !forceRefresh && curCred.AccessToken != "" && !(curCred.ExpiresIn > 0 && curCred.RefreshTime+curCred.ExpiresIn <= curNow.Unix()+30) {
+			tok := curCred.AccessToken
+			c.credMu.Unlock()
+			return tok, nil
+		}
+		curRT := strings.TrimSpace(curCred.RefreshToken)
+		if curRT != "" && c.refreshDeadToken == curRT {
+			msg := c.refreshDeadErr
+			c.credMu.Unlock()
+			if msg == "" {
+				msg = "refresh_token 已失效，请停止重试并重新授权"
+			}
+			return "", errors.New(msg)
+		}
+		c.credMu.Unlock()
+
+		form := url.Values{}
+		form.Set("refresh_token", refreshToken)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(c.cfg.PassportBaseURL, "/")+"/open/refreshToken", strings.NewReader(form.Encode()))
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("User-Agent", DefaultOpenAPIUA)
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+
+		var parsed struct {
+			Code    flexInt64       `json:"code"`
+			Message string          `json:"message"`
+			Data    json.RawMessage `json:"data"`
+		}
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&parsed); err != nil {
+			return "", err
+		}
+		var tok struct {
+			AccessToken  string    `json:"access_token"`
+			RefreshToken string    `json:"refresh_token"`
+			ExpiresIn    flexInt64 `json:"expires_in"`
+		}
+		if err := unmarshalObjectOrEmpty(parsed.Data, &tok); err != nil {
+			return "", fmt.Errorf("115 刷新令牌数据解析失败: %w", err)
+		}
+		if parsed.Code != 0 || strings.TrimSpace(tok.AccessToken) == "" {
+			errMsg := fmt.Sprintf("115 刷新令牌失败: code=%d msg=%s", parsed.Code, parsed.Message)
+			c.credMu.Lock()
+			switch parsed.Code {
+			case 40140119, 40140120, 40140137:
+				c.refreshDeadToken = refreshToken
+				c.refreshDeadErr = errMsg + "，请重新扫码授权 115 Open"
+				errMsg = c.refreshDeadErr
+			case 40140117:
+				c.refreshCooldownTo = time.Now().Add(30 * time.Second)
+			}
+			c.credMu.Unlock()
+			return "", errors.New(errMsg)
+		}
+
+		c.credMu.Lock()
+		c.openAPI.AccessToken = strings.TrimSpace(tok.AccessToken)
+		if strings.TrimSpace(tok.RefreshToken) != "" {
+			c.openAPI.RefreshToken = strings.TrimSpace(tok.RefreshToken)
+		}
+		if tok.ExpiresIn > 0 {
+			c.openAPI.ExpiresIn = int64(tok.ExpiresIn)
+		}
+		c.openAPI.RefreshTime = time.Now().Unix()
+		c.resetRefreshStateLocked(c.openAPI.RefreshToken)
+		updated := c.openAPI
+		onUpdate := c.cfg.OnOpenAPITokenUpdate
+		c.credMu.Unlock()
+		if onUpdate != nil {
+			onUpdate(updated)
+		}
+		return updated.AccessToken, nil
+	})
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("User-Agent", DefaultOpenAPIUA)
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	var parsed struct {
-		Code    flexInt64       `json:"code"`
-		Message string          `json:"message"`
-		Data    json.RawMessage `json:"data"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&parsed); err != nil {
-		return "", err
-	}
-	var tok struct {
-		AccessToken  string    `json:"access_token"`
-		RefreshToken string    `json:"refresh_token"`
-		ExpiresIn    flexInt64 `json:"expires_in"`
-	}
-	if err := unmarshalObjectOrEmpty(parsed.Data, &tok); err != nil {
-		return "", fmt.Errorf("115 刷新令牌数据解析失败: %w", err)
-	}
-	if parsed.Code != 0 || strings.TrimSpace(tok.AccessToken) == "" {
-		return "", fmt.Errorf("115 刷新令牌失败: code=%d msg=%s", parsed.Code, parsed.Message)
-	}
-
-	c.credMu.Lock()
-	c.openAPI.AccessToken = strings.TrimSpace(tok.AccessToken)
-	if strings.TrimSpace(tok.RefreshToken) != "" {
-		c.openAPI.RefreshToken = strings.TrimSpace(tok.RefreshToken)
-	}
-	if tok.ExpiresIn > 0 {
-		c.openAPI.ExpiresIn = int64(tok.ExpiresIn)
-	}
-	c.openAPI.RefreshTime = time.Now().Unix()
-	updated := c.openAPI
-	onUpdate := c.cfg.OnOpenAPITokenUpdate
-	c.credMu.Unlock()
-	if onUpdate != nil {
-		onUpdate(updated)
-	}
-	return updated.AccessToken, nil
+	return val.(string), nil
 }
 
 // ============================
@@ -1331,6 +1399,7 @@ func (c *Client) resolveDirectLinkUncached(ctx context.Context, req domain.Cloud
 
 	var (
 		lastErr       error
+		channelErrs   []string
 		failedChannel string
 		skippedCoolCh string
 	)
@@ -1368,6 +1437,7 @@ func (c *Client) resolveDirectLinkUncached(ctx context.Context, req domain.Cloud
 				failedChannel = "cookie_" + string(ck.App)
 			}
 			lastErr = err
+			channelErrs = append(channelErrs, err.Error())
 		case "openapi":
 			if !c.HasOpenAPIChannel() || c.qos.IsChannelCooling("openapi") {
 				if idx == 0 && c.HasOpenAPIChannel() && c.qos.IsChannelCooling("openapi") {
@@ -1398,20 +1468,137 @@ func (c *Client) resolveDirectLinkUncached(ctx context.Context, req domain.Cloud
 				failedChannel = "openapi"
 			}
 			lastErr = err
+			channelErrs = append(channelErrs, err.Error())
 		}
 	}
 	if lastErr != nil {
+		joined := strings.Join(channelErrs, " | ")
 		if logger != nil {
 			logger.WarnContext(ctx, "115 直链双通道解析失败",
-				"storage", c.cfg.StorageSlug, "pick_code", req.PickCode, "reason", "resolve_failed", "error", lastErr.Error())
+				"storage", c.cfg.StorageSlug, "pick_code", req.PickCode, "reason", "resolve_failed", "error", joined)
 		}
-		return nil, lastErr
+		return nil, errors.New(joined)
 	}
 	if logger != nil {
 		logger.WarnContext(ctx, "115 直链解析无可用认证通道",
 			"storage", c.cfg.StorageSlug, "pick_code", req.PickCode, "reason", "no_available_channel")
 	}
 	return nil, ErrChannelUnavailable
+}
+
+func (c *Client) tripCookieDownURLGuard(ctx context.Context, ck *CookieCredential, reason string) {
+	c.qos.CoolChannel("cookie:"+ck.ID, c.cfg.GuardCooldown)
+	if !c.HasOpenAPIChannel() || c.qos.IsChannelCooling("openapi") {
+		c.qos.TripGuard(ctx, reason, c.cfg.GuardCooldown)
+	}
+}
+
+func (c *Client) resolveViaCookieChrome(ctx context.Context, ck *CookieCredential, ua string, req domain.CloudLinkRequest) (*domain.CloudDirectLink, bool, error) {
+	baseURL := strings.TrimRight(c.cfg.ChromeDownURLBaseURL, "/")
+	if baseURL == "" {
+		baseURL = strings.TrimRight(c.cfg.OpenAPIBaseURL, "/")
+	}
+	if baseURL == "" {
+		return nil, false, errors.New("proapi base url 未配置")
+	}
+
+	plainReq, err := json.Marshal(struct {
+		PickCode string `json:"pickcode"`
+	}{PickCode: req.PickCode})
+	if err != nil {
+		return nil, false, err
+	}
+	form := url.Values{}
+	form.Set("data", EncryptChromeDownURLPayload(plainReq))
+
+	u := fmt.Sprintf("%s/app/chrome/downurl?t=%d", baseURL, time.Now().Unix())
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, u, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, false, err
+	}
+	httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	// 透传客户端真实 User-Agent，使 115 签发亲和该播放器的 CDN 直链
+	httpReq.Header.Set("User-Agent", ua)
+	httpReq.Header.Set("Cookie", ck.Cookie)
+
+	resp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		return nil, false, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusTooManyRequests {
+		c.tripCookieDownURLGuard(ctx, ck, "Cookie 通道触发 429 限流")
+		return nil, true, fmt.Errorf("cookie 通道(%s)触发 429 限流", ck.App)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, false, fmt.Errorf("cookie proapi(%s) HTTP %d", ck.App, resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return nil, false, err
+	}
+	var envelope struct {
+		State   any    `json:"state"`
+		Msg     string `json:"msg"`
+		Message string `json:"message"`
+		Errno   any    `json:"errno"`
+		Data    string `json:"data"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return nil, false, err
+	}
+	errMsg := strings.TrimSpace(envelope.Msg)
+	if errMsg == "" {
+		errMsg = strings.TrimSpace(envelope.Message)
+	}
+	if strings.Contains(errMsg, "已达到当前访问上限") {
+		c.tripCookieDownURLGuard(ctx, ck, "Cookie 通道访问上限风控")
+		return nil, true, errors.New("cookie 通道触发访问上限")
+	}
+	stateOK := false
+	switch sv := envelope.State.(type) {
+	case bool:
+		stateOK = sv
+	case float64:
+		stateOK = sv == 1
+	}
+	if !stateOK || strings.TrimSpace(envelope.Data) == "" {
+		return nil, false, fmt.Errorf("cookie proapi(%s)未返回有效直链: %s", ck.App, errMsg)
+	}
+	decrypted, err := DecryptChromeDownURLPayload(envelope.Data)
+	if err != nil {
+		return nil, false, fmt.Errorf("cookie proapi(%s)解密直链失败: %w", ck.App, err)
+	}
+	var fileMap map[string]struct {
+		FileName string `json:"file_name"`
+		FileSize any    `json:"file_size"`
+		PickCode string `json:"pick_code"`
+		URL      struct {
+			URL string `json:"url"`
+		} `json:"url"`
+	}
+	if err := json.Unmarshal(decrypted, &fileMap); err != nil {
+		return nil, false, err
+	}
+	for _, item := range fileMap {
+		if strings.TrimSpace(item.URL.URL) == "" {
+			continue
+		}
+		now := time.Now()
+		return &domain.CloudDirectLink{
+			URL:        item.URL.URL,
+			Headers:    map[string]string{"User-Agent": ua},
+			FileSize:   parseAnyInt64(item.FileSize),
+			FileName:   item.FileName,
+			ExpiresAt:  ExtractURLExpiry(item.URL.URL, now, DefaultLinkFallbackTTL),
+			Channel:    "cookie_" + string(ck.App),
+			PickCode:   req.PickCode,
+			ResolvedAt: now,
+		}, false, nil
+	}
+	return nil, false, fmt.Errorf("cookie proapi(%s)解密结果缺少可用 URL", ck.App)
 }
 
 func (c *Client) resolveViaCookie(ctx context.Context, ck *CookieCredential, req domain.CloudLinkRequest) (*domain.CloudDirectLink, error) {
@@ -1426,73 +1613,81 @@ func (c *Client) resolveViaCookie(ctx context.Context, ck *CookieCredential, req
 		ua = DefaultOpenAPIUA
 	}
 
-	u := fmt.Sprintf("%s/files/download?pickcode=%s", strings.TrimRight(c.cfg.WebAPIBaseURL, "/"), url.QueryEscape(req.PickCode))
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	// 透传客户端真实 User-Agent，使 115 签发亲和该播放器的 CDN 直链
-	httpReq.Header.Set("User-Agent", ua)
-	httpReq.Header.Set("Cookie", ck.Cookie)
-
-	resp, err := c.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusTooManyRequests {
-		c.qos.CoolChannel("cookie:"+ck.ID, c.cfg.GuardCooldown)
-		if !c.HasOpenAPIChannel() || c.qos.IsChannelCooling("openapi") {
-			c.qos.TripGuard(ctx, "Cookie 通道触发 429 限流", c.cfg.GuardCooldown)
+	// 优先走 proapi /app/chrome/downurl（突破 webapi /files/download 50028 大文件大小限制）
+	if link, guardTripped, chromeErr := c.resolveViaCookieChrome(ctx, ck, ua, req); chromeErr == nil && link != nil {
+		return link, nil
+	} else if guardTripped {
+		return nil, chromeErr
+	} else {
+		// 若 proapi 返回非风控错误或未配置，则回退尝试 webapi /files/download（兼容 Mock 测试与特殊通道）
+		u := fmt.Sprintf("%s/files/download?pickcode=%s", strings.TrimRight(c.cfg.WebAPIBaseURL, "/"), url.QueryEscape(req.PickCode))
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			if chromeErr != nil {
+				return nil, chromeErr
+			}
+			return nil, err
 		}
-		return nil, fmt.Errorf("cookie 通道(%s)触发 429 限流", ck.App)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("cookie 通道(%s)获取直链 HTTP %d", ck.App, resp.StatusCode)
-	}
+		// 透传客户端真实 User-Agent，使 115 签发亲和该播放器的 CDN 直链
+		httpReq.Header.Set("User-Agent", ua)
+		httpReq.Header.Set("Cookie", ck.Cookie)
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if err != nil {
-		return nil, err
-	}
-	var parsed struct {
-		State    bool   `json:"state"`
-		Msg      string `json:"msg"`
-		Message  string `json:"message"`
-		FileURL  string `json:"file_url"`
-		FileName string `json:"file_name"`
-		FileSize any    `json:"file_size"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, err
-	}
-	errMsg := parsed.Msg
-	if errMsg == "" {
-		errMsg = parsed.Message
-	}
-	if strings.Contains(errMsg, "已达到当前访问上限") {
-		c.qos.CoolChannel("cookie:"+ck.ID, c.cfg.GuardCooldown)
-		if !c.HasOpenAPIChannel() || c.qos.IsChannelCooling("openapi") {
-			c.qos.TripGuard(ctx, "Cookie 通道访问上限风控", c.cfg.GuardCooldown)
+		resp, err := c.httpClient.Do(httpReq)
+		if err != nil {
+			if chromeErr != nil {
+				return nil, fmt.Errorf("%v; webapi: %w", chromeErr, err)
+			}
+			return nil, err
 		}
-		return nil, errors.New("cookie 通道触发访问上限")
-	}
-	if !parsed.State || parsed.FileURL == "" {
-		return nil, fmt.Errorf("cookie 通道(%s)未返回有效直链: %s", ck.App, errMsg)
-	}
+		defer resp.Body.Close()
 
-	now := time.Now()
-	return &domain.CloudDirectLink{
-		URL:        parsed.FileURL,
-		Headers:    map[string]string{"User-Agent": ua},
-		FileSize:   parseAnyInt64(parsed.FileSize),
-		FileName:   parsed.FileName,
-		ExpiresAt:  ExtractURLExpiry(parsed.FileURL, now, DefaultLinkFallbackTTL),
-		Channel:    "cookie_" + string(ck.App),
-		PickCode:   req.PickCode,
-		ResolvedAt: now,
-	}, nil
+		if resp.StatusCode == http.StatusTooManyRequests {
+			c.tripCookieDownURLGuard(ctx, ck, "Cookie 通道触发 429 限流")
+			return nil, fmt.Errorf("cookie 通道(%s)触发 429 限流", ck.App)
+		}
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("cookie 通道(%s)获取直链 HTTP %d", ck.App, resp.StatusCode)
+		}
+
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		if err != nil {
+			return nil, err
+		}
+		var parsed struct {
+			State    bool   `json:"state"`
+			Msg      string `json:"msg"`
+			Message  string `json:"message"`
+			FileURL  string `json:"file_url"`
+			FileName string `json:"file_name"`
+			FileSize any    `json:"file_size"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return nil, err
+		}
+		errMsg := parsed.Msg
+		if errMsg == "" {
+			errMsg = parsed.Message
+		}
+		if strings.Contains(errMsg, "已达到当前访问上限") {
+			c.tripCookieDownURLGuard(ctx, ck, "Cookie 通道访问上限风控")
+			return nil, errors.New("cookie 通道触发访问上限")
+		}
+		if !parsed.State || parsed.FileURL == "" {
+			return nil, fmt.Errorf("cookie 通道(%s)未返回有效直链: %s", ck.App, errMsg)
+		}
+
+		now := time.Now()
+		return &domain.CloudDirectLink{
+			URL:        parsed.FileURL,
+			Headers:    map[string]string{"User-Agent": ua},
+			FileSize:   parseAnyInt64(parsed.FileSize),
+			FileName:   parsed.FileName,
+			ExpiresAt:  ExtractURLExpiry(parsed.FileURL, now, DefaultLinkFallbackTTL),
+			Channel:    "cookie_" + string(ck.App),
+			PickCode:   req.PickCode,
+			ResolvedAt: now,
+		}, nil
+	}
 }
 
 func (c *Client) resolveViaOpenAPI(ctx context.Context, req domain.CloudLinkRequest) (*domain.CloudDirectLink, error) {

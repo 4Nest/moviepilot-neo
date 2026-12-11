@@ -300,7 +300,35 @@ func ExecuteAndPersistWorkflow(
 		}
 	}
 
-	res := engine.Execute(ctx, wf, fromBegin, nil)
+	var (
+		stepMu   sync.Mutex
+		lastNode string
+	)
+	onStart := func() {
+		if database != nil && row.ID > 0 {
+			_ = database.UpdateWorkflowProgress(context.Background(), row.ID, "R", "准备执行...")
+		}
+	}
+	stepCB := func(act workflow.Action, _ *workflow.ActionContext, _ *workflow.ExecutionState, _ bool) {
+		if database == nil || row.ID <= 0 {
+			return
+		}
+		label := strings.TrimSpace(act.Name)
+		if label == "" {
+			label = act.ID
+		}
+		stepMu.Lock()
+		changed := label != "" && label != lastNode
+		if changed {
+			lastNode = label
+		}
+		stepMu.Unlock()
+		if changed {
+			_ = database.UpdateWorkflowProgress(context.Background(), row.ID, "R", label)
+		}
+	}
+
+	res := engine.ExecuteWithHooks(ctx, wf, fromBegin, onStart, stepCB)
 	if errors.Is(res.Err, workflow.ErrWorkflowAlreadyRunning) {
 		return res, res.Err
 	}
@@ -683,6 +711,26 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	incoming.ID = id
+	if cur, cerr := s.deps.DB.GetWorkflowByID(r.Context(), id); cerr == nil && cur != nil {
+		if strings.TrimSpace(incoming.Name) == "" {
+			incoming.Name = cur.Name
+		}
+		if strings.TrimSpace(incoming.TriggerType) == "" {
+			incoming.TriggerType = cur.TriggerType
+		}
+		if incoming.Actions == nil {
+			incoming.Actions = cur.Actions
+		}
+		if incoming.Flows == nil {
+			incoming.Flows = cur.Flows
+		}
+		if incoming.EventConditions == nil {
+			incoming.EventConditions = cur.EventConditions
+		}
+		if incoming.ExecutionConfig == nil {
+			incoming.ExecutionConfig = cur.ExecutionConfig
+		}
+	}
 	// 严格保护：保存画布仅更新定义列，绝不覆盖数据库既有 execution_state / run_count / last_time！
 	if err := s.deps.DB.UpdateWorkflowCanvas(r.Context(), &incoming); err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "保存工作流画布失败")
@@ -761,6 +809,20 @@ func (s *Server) handleRunWorkflow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fromBegin := r.URL.Query().Get("from_begin") != "false"
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("async")), "true") {
+		if s.deps.WorkflowEngine.Locker != nil && s.deps.WorkflowEngine.Locker.IsRunning(row.ID) {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "工作流正在执行中"})
+			return
+		}
+		rowCopy := *row
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+			defer cancel()
+			_, _ = ExecuteAndPersistWorkflow(bgCtx, s.deps.DB, s.deps.WorkflowEngine, &rowCopy, fromBegin, "", nil)
+		}()
+		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "工作流已开始执行"})
+		return
+	}
 	res, execErr := ExecuteAndPersistWorkflow(ctx, s.deps.DB, s.deps.WorkflowEngine, row, fromBegin, "", nil)
 	if execErr != nil && !errors.Is(execErr, workflow.ErrWorkflowAlreadyRunning) {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: execErr.Error()})

@@ -236,6 +236,7 @@ type ExecuteOptions struct {
 	Registry     *Registry
 	Deps         *ActionDeps
 	Locker       *RunLocker
+	OnStart      func()
 	StepCallback StepCallback
 	CancelToken  *CancelToken
 	FromBegin    bool // true 表示忽略旧 execution_state 从头执行，false 表示断点恢复
@@ -273,6 +274,11 @@ func NewEngine(registry *Registry, deps *ActionDeps) *Engine {
 
 // Execute 执行指定工作流（自动加 workflow_id 互斥锁，支持断点恢复与外部取消）。
 func (e *Engine) Execute(ctx context.Context, wf *Workflow, fromBegin bool, cb StepCallback) ExecuteResult {
+	return e.ExecuteWithHooks(ctx, wf, fromBegin, nil, cb)
+}
+
+// ExecuteWithHooks 执行指定工作流并在获取运行锁后回调 onStart 以便调用方持久化运行态 'R'。
+func (e *Engine) ExecuteWithHooks(ctx context.Context, wf *Workflow, fromBegin bool, onStart func(), cb StepCallback) ExecuteResult {
 	token := NewCancelToken(ctx)
 	if wf != nil && wf.ID > 0 {
 		e.mu.Lock()
@@ -290,6 +296,7 @@ func (e *Engine) Execute(ctx context.Context, wf *Workflow, fromBegin bool, cb S
 		Registry:     e.Registry,
 		Deps:         e.Deps,
 		Locker:       e.Locker,
+		OnStart:      onStart,
 		StepCallback: cb,
 		CancelToken:  token,
 		FromBegin:    fromBegin,
@@ -341,6 +348,9 @@ func ExecuteWorkflow(ctx context.Context, wf *Workflow, opts ExecuteOptions) Exe
 			}
 		}
 		defer opts.Locker.Release(wf.ID)
+	}
+	if opts.OnStart != nil {
+		opts.OnStart()
 	}
 
 	exec := newDAGExecutor(wf, opts)

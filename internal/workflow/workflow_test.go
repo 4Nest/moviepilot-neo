@@ -1043,3 +1043,96 @@ func TestFetchTorrentsActionWithSearchGateway(t *testing.T) {
 		t.Fatalf("装配 SearchGateway 后搜索结果异常: ok=%v calls=%d torrents=%+v", resOK.Success, gw.titleCalls, resOK.Context.Torrents)
 	}
 }
+
+type mockAddDLSearchGW struct {
+	items []TorrentContext
+}
+
+func (m *mockAddDLSearchGW) SearchByTitle(context.Context, string, []int64) ([]TorrentContext, error) {
+	return m.items, nil
+}
+func (m *mockAddDLSearchGW) SearchByMedia(context.Context, domain.MediaInfo, []int64) ([]TorrentContext, error) {
+	return nil, nil
+}
+
+type mockAddDLGateway struct {
+	existing []DownloadTask
+	calls    []string
+	failOn   string
+}
+
+func (m *mockAddDLGateway) DownloadSingle(_ context.Context, req DownloadAddRequest) (string, error) {
+	m.calls = append(m.calls, req.Torrent.TorrentInfo.Title)
+	if m.failOn != "" && strings.Contains(req.Torrent.TorrentInfo.Title, m.failOn) {
+		return "", errors.New("模拟下载器连接拒绝")
+	}
+	return "newhash123", nil
+}
+
+func (m *mockAddDLGateway) ListTorrents(context.Context, []string, string) ([]DownloadTask, error) {
+	return m.existing, nil
+}
+
+func TestAddDownloadActionSkipsExistingAndTreatsAllSkippedAsSuccess(t *testing.T) {
+	reg := NewRegistry()
+
+	// 场景 1：待添加种子全部已存在于下载器中（qB 已有 hash），应直接跳过、写入 cache 且返回 Success=true
+	dlSkip := &mockAddDLGateway{
+		existing: []DownloadTask{{DownloadID: "DeadBeef001", Downloader: "Main"}},
+	}
+	searchSkip := &mockAddDLSearchGW{
+		items: []TorrentContext{
+			{
+				TorrentInfo: &domain.TorrentInfo{SiteID: 1, Title: "Show S01E01", InfoHash: "deadbeef001"},
+				MediaInfo:   &domain.MediaInfo{Title: "Show", Type: domain.MediaTypeTV},
+			},
+		},
+	}
+	wfSkip := &Workflow{
+		ID:   502,
+		Name: "全跳过不误报失败",
+		Actions: []Action{
+			{ID: "fetch", Type: "FetchTorrentsAction", Name: "搜索", Data: map[string]any{"search_type": "keyword", "name": "Show"}},
+			{ID: "dl", Type: "AddDownloadAction", Name: "添加下载", Data: map[string]any{"downloader": "Main"}},
+		},
+		Flows: []ActionFlow{
+			{ID: "f1", Source: "fetch", Target: "dl"},
+		},
+	}
+	resSkip := ExecuteWorkflow(context.Background(), wfSkip, ExecuteOptions{Registry: reg, Deps: &ActionDeps{Search: searchSkip, Download: dlSkip}, FromBegin: true})
+	if !resSkip.Success {
+		t.Fatalf("下载器已存在的种子跳过后应成功，不应报 0 个下载任务失败: %+v", resSkip)
+	}
+	if len(dlSkip.calls) != 0 {
+		t.Fatalf("已知 InfoHash 存在于下载器时应提前跳过且不调用 DownloadSingle，实际=%d", len(dlSkip.calls))
+	}
+	if resSkip.ExecutionState == nil || len(resSkip.ExecutionState.ActionCache["dl"]) != 1 {
+		t.Fatalf("跳过已有任务后应写入 action_cache 避免下次重复处理，实际=%+v", resSkip.ExecutionState)
+	}
+
+	// 场景 2：无任何已添加且下载器返回真实报错，应返回 Success=false 并携带真实错因
+	dlErr := &mockAddDLGateway{failOn: "Broken"}
+	searchErr := &mockAddDLSearchGW{
+		items: []TorrentContext{
+			{
+				TorrentInfo: &domain.TorrentInfo{SiteID: 1, Title: "Broken Release"},
+				MediaInfo:   &domain.MediaInfo{Title: "Broken", Type: domain.MediaTypeTV},
+			},
+		},
+	}
+	wfErr := &Workflow{
+		ID:   503,
+		Name: "真错误需告警",
+		Actions: []Action{
+			{ID: "fetch", Type: "FetchTorrentsAction", Name: "搜索", Data: map[string]any{"search_type": "keyword", "name": "Broken"}},
+			{ID: "dl", Type: "AddDownloadAction", Name: "添加下载", Data: map[string]any{"downloader": "Main"}},
+		},
+		Flows: []ActionFlow{
+			{ID: "f1", Source: "fetch", Target: "dl"},
+		},
+	}
+	resErr := ExecuteWorkflow(context.Background(), wfErr, ExecuteOptions{Registry: reg, Deps: &ActionDeps{Search: searchErr, Download: dlErr}, FromBegin: true})
+	if resErr.Success || !strings.Contains(resErr.ErrMsg, "模拟下载器连接拒绝") {
+		t.Fatalf("真实错误应失败并携带原因，实际: %+v", resErr)
+	}
+}

@@ -14,6 +14,7 @@ const SAMPLE_WORKFLOWS: WorkflowItem[] = [
     run_count: 3,
     actions: [
       { id: 'n1', type: 'FetchRssAction', name: '抓RSS', position: { x: 80, y: 120 }, data: {} },
+      { id: 'n_note', type: 'NoteAction', name: '画布备注块', position: { x: 80, y: 260 }, data: { content: 'note' } },
     ],
     flows: [],
   },
@@ -161,6 +162,20 @@ describe('WorkflowsPage 交互、防呆与无障碍整改', () => {
     fireEvent.click(await screen.findByRole('button', { name: '放弃更改' }))
     await waitFor(() => {
       expect(screen.queryByRole('button', { name: /保存画布/ })).toBeNull()
+    })
+  })
+
+  it('列表步骤链条过滤 NoteAction 且立即执行携带 async=true 防同步超时', async () => {
+    renderPage()
+    await screen.findByText('新番追更')
+
+    // 画布纯备注节点不应出现在列表卡片执行链条胶囊内
+    expect(screen.queryByText('画布备注块')).toBeNull()
+    expect(screen.getByText('抓RSS')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: '立即执行：新番追更' }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('workflow/11/run?async=true')
     })
   })
 })

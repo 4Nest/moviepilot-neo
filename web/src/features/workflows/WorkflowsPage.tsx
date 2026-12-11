@@ -94,6 +94,7 @@ import {
   buildStyledWorkflowEdge,
   findWorkflowActionCatalog,
   getWorkflowActionCategory,
+  normalizeWorkflowActionType,
   orderWorkflowActionsForPreview,
   reactFlowToBackend,
   readNodeRuntimePolicy,
@@ -257,7 +258,9 @@ interface PreviewStep {
 }
 
 function computeActionStepPreview(wf: WorkflowItem): { steps: PreviewStep[]; total: number; flowCount: number } {
-  const ordered = orderWorkflowActionsForPreview(wf.actions, wf.flows)
+  const ordered = orderWorkflowActionsForPreview(wf.actions, wf.flows).filter(
+    act => normalizeWorkflowActionType(act.type) !== 'NoteAction',
+  )
   const flowCount = Array.isArray(wf.flows) ? wf.flows.length : 0
   const total = ordered.length
   if (total === 0) {
@@ -1312,7 +1315,7 @@ export default function WorkflowsPage() {
 
   const runActionMut = useMutation({
     mutationFn: ({ id, op }: { id: string | number; op: 'run' | 'start' | 'pause' | 'reset' }) =>
-      api.post(`workflow/${id}/${op}`),
+      api.post(`workflow/${id}/${op}${op === 'run' ? '?async=true' : ''}`),
     onSuccess: (_, vars) => {
       const msgMap = { run: '已触发立即执行', start: '已启用工作流', pause: '已暂停工作流', reset: '已重置状态' }
       toast.success(msgMap[vars.op])
