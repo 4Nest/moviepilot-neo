@@ -1,0 +1,2184 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { Link, useNavigate } from 'react-router-dom'
+import {
+  Activity,
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpRight,
+  BookText,
+  CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Cloud,
+  Cpu,
+  Database,
+  Download,
+  Film,
+  FlaskConical,
+  FolderOpen,
+  ListVideo,
+  HardDrive,
+  ImageOff,
+  Loader2,
+  MemoryStick,
+  Network,
+  Play,
+  RefreshCw,
+  ScanText,
+  ScrollText,
+  Server,
+  ShieldCheck,
+  Sparkles,
+  Tv,
+  Upload,
+  Users,
+  Wifi,
+  XCircle,
+  Zap,
+} from 'lucide-react'
+import type { ActiveShortcutModal } from '@/app/ShortcutModals'
+import {
+  Badge,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+  ProgressiveGrid,
+  Skeleton,
+  StatusDot,
+  cn,
+  formatBytes,
+  formatDuration,
+  formatRelativeTime,
+  formatSpeed,
+  formatTimeMs,
+  toast,
+} from '@/design-system'
+import { formatCloudChannelLabel, formatGenreName, formatMediaTypeLabel } from '@/lib/displayLabels'
+import { formatPercentSafe, type NormalizedNeoWarpMetrics } from '@/lib/formatMetrics'
+import { resolveMediaImageUrl } from '@/lib/mediaImage'
+import type {
+  Cloud115AccountInfo,
+  CloudGuardStatus,
+  DownloaderInfo,
+  MediaItem,
+  MediaStatistic,
+  StorageStat,
+  TransferHistoryItem,
+} from '@/lib/api/types'
+import { buildMediaDetailHref } from '@/features/discover/MediaCard'
+
+export interface MediaServerLatestItem {
+  id?: string | number
+  server?: string
+  type?: string
+  title?: string
+  name?: string
+  subtitle?: string
+  year?: string | number
+  tmdbid?: number
+  tmdb_id?: number
+  image?: string
+  poster_path?: string
+  poster?: string
+  vote_average?: number
+  season?: number | string
+  episode?: number | string
+  link?: string
+}
+
+export interface MediaServerPlayingItem extends MediaServerLatestItem {
+  backdrop_image?: string
+  backdrop_path?: string
+  user_name?: string
+  user?: string
+  percent?: number
+  progress?: number
+}
+
+export interface MediaServerLibraryItem {
+  id?: string | number
+  server?: string
+  name?: string
+  title?: string
+  type?: string
+  image?: string
+  image_list?: string[]
+  item_count?: number
+  path?: string | string[]
+  link?: string
+}
+
+export interface DashboardScheduleItem {
+  id: string
+  name: string
+  provider?: string
+  status?: string
+  next_run?: string
+}
+
+export interface DashboardSystemPayload {
+  version?: string
+  go_version?: string
+  os?: string
+  arch?: string
+  hostname?: string
+  cpu_count?: number
+  goroutines?: number
+  uptime_seconds?: number
+  memory_alloc?: number
+}
+
+export interface DashboardMemoryPayload {
+  process_memory?: number
+  process_sys?: number
+  memory_usage?: number
+  memory_available?: number
+  memory_total?: number
+}
+
+function normalizeServerMediaType(raw?: unknown): '电影' | '剧集' | '其他' {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (s === 'movie' || s === 'movies' || raw === '电影') return '电影'
+  if (s === 'tv' || s === 'series' || s === 'tvshows' || s === 'episode' || raw === '电视剧') return '剧集'
+  return '其他'
+}
+
+function getSafeExternalLink(raw?: unknown): string {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  if (/^https?:\/\//i.test(trimmed)) return trimmed
+  return ''
+}
+
+function resolveServerItemDetailRoute(item: MediaServerLatestItem): string {
+  const tmdb = item.tmdbid || item.tmdb_id
+  const mediaType = normalizeServerMediaType(item.type) === '剧集' ? '电视剧' : '电影'
+  if (tmdb && Number(tmdb) > 0) {
+    return `/media/${encodeURIComponent(`tmdb:${tmdb}`)}?type=${encodeURIComponent(mediaType)}`
+  }
+  const title = typeof item.title === 'string' && item.title.trim() ? item.title.trim() : typeof item.name === 'string' ? item.name.trim() : ''
+  return `/resource?keyword=${encodeURIComponent(title)}&area=title`
+}
+
+/** 统一 Dashboard 卡片外壳（对齐旧版 head 14px 16px 8px / body 4px 16px 14px） */
+export function DashboardCard({
+  title,
+  append,
+  className,
+  bodyClassName,
+  children,
+}: {
+  title: string
+  append?: React.ReactNode
+  className?: string
+  bodyClassName?: string
+  children: React.ReactNode
+}) {
+  return (
+    <section className={cn('mp-card flex flex-col overflow-hidden', className)}>
+      <header className="px-4 pt-[14px] pb-[8px] flex items-center justify-between gap-2 shrink-0">
+        <h2 className="text-[13.5px] font-semibold leading-[1.35] text-[var(--fg-primary)] truncate">{title}</h2>
+        {append && <div className="flex items-center gap-1.5 shrink-0">{append}</div>}
+      </header>
+      <div className={cn('px-4 pt-[4px] pb-[14px] flex-1 min-h-0 flex flex-col overflow-y-auto', bodyClassName)}>{children}</div>
+    </section>
+  )
+}
+
+/* ==================== 1. 存储空间 (storage) ==================== */
+export function StorageWidget({
+  storage,
+  cloud115,
+  hideCloud115Summary = false,
+  loading,
+}: {
+  storage?: StorageStat
+  cloud115?: { total?: number; available?: number } | null
+  hideCloud115Summary?: boolean
+  loading: boolean
+}) {
+  const localTotal = storage?.total_storage || 0
+  const localUsed = storage?.used_storage || 0
+  const localPct = localTotal > 0 ? Math.min(100, Math.max(0, (localUsed / localTotal) * 100)) : 0
+
+  const cTotal = storage?.cloud115_total || cloud115?.total || 0
+  const cUsed =
+    storage?.cloud115_used !== undefined
+      ? storage.cloud115_used
+      : cTotal > 0 && typeof cloud115?.available === 'number'
+        ? Math.max(0, cTotal - cloud115.available)
+        : 0
+  const cPct = cTotal > 0 ? Math.min(100, Math.max(0, (cUsed / cTotal) * 100)) : 0
+
+  return (
+    <DashboardCard
+      title="存储空间"
+      className="h-full min-h-[148px]"
+      append={
+        <Link
+          to="/files"
+          className="text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] inline-flex items-center gap-0.5 transition-colors"
+        >
+          文件 <ArrowUpRight className="h-3 w-3" />
+        </Link>
+      }
+    >
+      {loading ? (
+        <div className="space-y-3 my-auto">
+          <Skeleton className="h-7 w-32" />
+          <Skeleton className="h-4 w-48" />
+          <Skeleton className="h-2 w-full" />
+        </div>
+      ) : (
+        <div className="flex-1 flex flex-col justify-between gap-3">
+          <div>
+            <div className="flex items-baseline justify-between gap-2">
+              <div className="text-[22px] font-semibold tracking-[-0.02em] tabular-nums text-[var(--fg-primary)] leading-tight">
+                {formatBytes(localTotal)}
+              </div>
+              <span className="text-[12px] font-medium tabular-nums text-[var(--fg-muted)]">
+                剩余 {formatBytes(Math.max(0, localTotal - localUsed))}
+              </span>
+            </div>
+            <div className="mt-1 flex items-center justify-between text-[12.5px] text-[var(--fg-secondary)] tabular-nums">
+              <span>已使用 {formatBytes(localUsed)}</span>
+              <span className="font-mono font-medium">{localPct.toFixed(1)}%</span>
+            </div>
+            <div className="mt-2 h-[6px] w-full rounded-full bg-[var(--tile-hover-bg)] overflow-hidden">
+              <div
+                className={cn(
+                  'h-full rounded-full transition-all duration-300',
+                  localPct > 90
+                    ? 'bg-[var(--status-err)]'
+                    : localPct > 80
+                      ? 'bg-[var(--status-warn)]'
+                      : 'bg-[var(--accent-primary)]',
+                )}
+                style={{ width: `${localPct}%` }}
+              />
+            </div>
+          </div>
+
+          {!hideCloud115Summary && cTotal > 0 && (
+            <div className="pt-2.5 border-t border-[var(--mp-hairline)] space-y-1.5">
+              <div className="flex items-center justify-between text-[12px] tabular-nums">
+                <span className="inline-flex items-center gap-1.5 text-[var(--fg-secondary)] font-medium">
+                  <Cloud className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                  115 云盘
+                </span>
+                <span className="text-[var(--fg-muted)] font-mono">
+                  {formatBytes(cUsed)} / {formatBytes(cTotal)}
+                </span>
+              </div>
+              <div className="h-[5px] w-full rounded-full bg-[var(--tile-hover-bg)] overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-[var(--status-ok)] transition-all duration-300"
+                  style={{ width: `${cPct}%` }}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </DashboardCard>
+  )
+}
+
+/* ==================== 1.5 115 网盘专属概览卡 (cloud115) ==================== */
+export function Cloud115Widget({
+  account,
+  guard,
+  loading,
+}: {
+  account?: Cloud115AccountInfo | null
+  guard?: (Partial<CloudGuardStatus> & { tripped?: boolean; reason?: string; cooldown_end?: string }) | null
+  loading: boolean
+}) {
+  const [avatarErr, setAvatarErr] = useState(false)
+  const effectiveAccount = account?.configured ? account : guard?.account || account
+  const configured = Boolean(
+    effectiveAccount?.configured ||
+      effectiveAccount?.user_name ||
+      effectiveAccount?.user_id ||
+      (effectiveAccount?.total || 0) > 0,
+  )
+
+  const total = effectiveAccount?.total || 0
+  const used =
+    effectiveAccount?.used !== undefined
+      ? effectiveAccount.used
+      : total > 0 && typeof effectiveAccount?.available === 'number'
+        ? Math.max(0, total - effectiveAccount.available)
+        : 0
+  const available =
+    typeof effectiveAccount?.available === 'number'
+      ? effectiveAccount.available
+      : Math.max(0, total - used)
+  const pct = total > 0 ? Math.min(100, Math.max(0, (used / total) * 100)) : 0
+
+  const guardState = guard?.tripped ? 'cooldown' : guard?.state || (configured ? 'healthy' : 'idle')
+  const guardDotStatus =
+    guardState === 'healthy' ? 'ok' : guardState === 'cooldown' ? 'err' : guardState === 'degraded' ? 'warn' : 'idle'
+  const guardLabel =
+    guardState === 'healthy' ? '正常' : guardState === 'cooldown' ? '429 冷却' : guardState === 'degraded' ? '降级' : '未连接'
+
+  const expireText =
+    effectiveAccount?.vip_expire && effectiveAccount.vip_expire > 0
+      ? new Date(effectiveAccount.vip_expire * 1000).toLocaleDateString('zh-CN')
+      : ''
+
+  const channelLabel =
+    effectiveAccount?.has_openapi && effectiveAccount?.has_cookie
+      ? '双通道'
+      : effectiveAccount?.has_openapi
+        ? 'OpenAPI'
+        : effectiveAccount?.has_cookie
+          ? 'Cookie'
+          : guard?.active_channel
+            ? formatCloudChannelLabel(guard.active_channel)
+            : ''
+
+  return (
+    <DashboardCard
+      title="115 网盘"
+      className="h-full min-h-[168px]"
+      append={
+        <div className="flex items-center gap-2.5">
+          <StatusDot status={guardDotStatus} pulse={guardState === 'cooldown'} label={guardLabel} />
+          <Link
+            to="/cloud"
+            className="text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] inline-flex items-center gap-0.5 transition-colors"
+          >
+            工作台 <ArrowUpRight className="h-3 w-3" />
+          </Link>
+        </div>
+      }
+    >
+      {loading ? (
+        <div className="space-y-3 my-auto">
+          <Skeleton className="h-10 w-full" />
+          <Skeleton className="h-5 w-40" />
+          <Skeleton className="h-2 w-full" />
+        </div>
+      ) : !configured ? (
+        <div className="flex-1 flex flex-col items-center justify-center gap-2 py-4 text-center">
+          <span className="h-9 w-9 rounded-xl bg-[var(--status-info-soft)] text-[var(--status-info)] flex items-center justify-center">
+            <Cloud className="h-4 w-4" />
+          </span>
+          <div className="text-xs font-medium text-[var(--fg-secondary)]">尚未连接 115 网盘</div>
+          <Link
+            to="/settings?tab=directory"
+            className="text-[11.5px] font-medium text-[var(--accent-primary)] hover:underline"
+          >
+            前往存储实例扫码授权
+          </Link>
+        </div>
+      ) : (
+        <div className="flex-1 flex flex-col justify-between gap-3">
+          {/* 账号摘要（敏感信息包裹 mp-privacy / mp-privacy-media） */}
+          <div className="flex items-center justify-between gap-2.5 min-w-0">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="h-9 w-9 rounded-full overflow-hidden border border-[var(--border-subtle)] bg-[var(--status-info-soft)] text-[var(--status-info)] flex items-center justify-center shrink-0">
+                {effectiveAccount?.avatar && !avatarErr ? (
+                  <img
+                    src={effectiveAccount.avatar}
+                    alt={effectiveAccount.user_name || '115'}
+                    referrerPolicy="no-referrer"
+                    onError={() => setAvatarErr(true)}
+                    className="h-full w-full object-cover mp-privacy-media"
+                  />
+                ) : (
+                  <Cloud className="h-4 w-4" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-[13px] font-semibold text-[var(--fg-primary)] truncate mp-privacy">
+                    {effectiveAccount?.user_name || '115 账号'}
+                  </span>
+                  {effectiveAccount?.vip_level && <Badge tone="info">{effectiveAccount.vip_level}</Badge>}
+                </div>
+                <div className="mt-0.5 text-[11px] font-mono text-[var(--fg-muted)] truncate tabular-nums">
+                  {effectiveAccount?.user_id && <span className="mp-privacy">UID {effectiveAccount.user_id}</span>}
+                  {effectiveAccount?.user_id && expireText ? ' · ' : ''}
+                  {expireText && <span className="mp-privacy">至 {expireText}</span>}
+                  {!effectiveAccount?.user_id && !expireText && '已授权连接'}
+                </div>
+              </div>
+            </div>
+            {channelLabel && (
+              <Badge tone="neutral" className="shrink-0">
+                {channelLabel}
+              </Badge>
+            )}
+          </div>
+
+          {/* 空间容量进度 */}
+          {total > 0 && (
+            <div className="space-y-1.5">
+              <div className="flex items-baseline justify-between gap-2 tabular-nums">
+                <div className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-tight">
+                  {effectiveAccount?.total_format || formatBytes(total)}
+                </div>
+                <span className="text-[11.5px] font-mono text-[var(--fg-muted)]">
+                  剩余 {effectiveAccount?.remain_format || formatBytes(available)}
+                </span>
+              </div>
+              <div className="h-[6px] w-full rounded-full bg-[var(--tile-hover-bg)] overflow-hidden">
+                <div
+                  className={cn(
+                    'h-full rounded-full transition-all duration-300',
+                    pct > 90
+                      ? 'bg-[var(--status-err)]'
+                      : pct > 75
+                        ? 'bg-[var(--status-warn)]'
+                        : 'bg-[var(--status-ok)]',
+                  )}
+                  style={{ width: `${pct}%` }}
+                />
+              </div>
+              <div className="flex items-center justify-between text-[11.5px] text-[var(--fg-secondary)] tabular-nums">
+                <span>已用 {effectiveAccount?.used_format || formatBytes(used)}</span>
+                <span className="font-mono font-medium">{pct.toFixed(1)}%</span>
+              </div>
+            </div>
+          )}
+
+          {/* CloudGuard 队列与冷却提示 */}
+          <div className="pt-2 border-t border-[var(--mp-hairline)] flex items-center justify-between gap-2 text-[11px] text-[var(--fg-muted)] font-mono tabular-nums">
+            {guardState === 'cooldown' ? (
+              <span className="inline-flex items-center gap-1 text-[var(--status-err)] font-sans truncate">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">{guard?.reason || '429 风控冷却保护中'}</span>
+              </span>
+            ) : (
+              <>
+                <span>P0 直链 {guard?.p0_queue ?? 0}</span>
+                <span>P1 整理 {guard?.p1_queue ?? 0}</span>
+                <span>P2 巡检 {guard?.p2_queue ?? 0}</span>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+    </DashboardCard>
+  )
+}
+
+/* ==================== 2. 媒体统计 (mediaStatistic) ==================== */
+export function MediaStatisticWidget({ stat, loading }: { stat?: MediaStatistic; loading: boolean }) {
+  const cells = [
+    {
+      label: '电影',
+      value: stat?.movie_count ?? 0,
+      monthDelta: stat?.movie_count_month,
+      icon: Film,
+      iconBox: 'bg-[var(--accent-soft)] text-[var(--accent-primary)]',
+    },
+    {
+      label: '剧集',
+      value: stat?.tv_count ?? 0,
+      monthDelta: stat?.tv_count_month,
+      icon: Tv,
+      iconBox: 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]',
+    },
+    {
+      label: '集数',
+      value: stat?.episode_count ?? null,
+      monthDelta: stat?.episode_count_month,
+      icon: ListVideo,
+      iconBox: 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
+    },
+    {
+      label: '用户',
+      value: stat?.user_count ?? 0,
+      monthDelta: undefined,
+      icon: Users,
+      iconBox: 'bg-[var(--status-info-soft)] text-[var(--status-info)]',
+    },
+  ]
+
+  return (
+    <DashboardCard title="媒体统计" className="h-full min-h-[148px]">
+      {loading ? (
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 my-auto">
+          {Array.from({ length: 4 }).map((_, i) => (
+            <Skeleton key={i} className="h-16 w-full" />
+          ))}
+        </div>
+      ) : (
+        <div className="my-auto grid grid-cols-2 md:grid-cols-4 gap-2.5 md:gap-0 md:divide-x md:divide-[var(--mp-hairline)]">
+          {cells.map((cell, idx) => {
+            const Icon = cell.icon
+            return (
+              <div
+                key={cell.label}
+                className={cn(
+                  'flex items-center gap-3 rounded-[10px] md:rounded-none bg-[var(--surface-recessed)] md:bg-transparent p-3 md:py-2',
+                  idx === 0 ? 'md:pr-4 md:pl-0' : idx === cells.length - 1 ? 'md:pl-4 md:pr-0' : 'md:px-4',
+                )}
+              >
+                <span className={cn('h-9 w-9 rounded-[9px] flex items-center justify-center shrink-0', cell.iconBox)}>
+                  <Icon className="h-[18px] w-[18px]" />
+                </span>
+                <div className="min-w-0">
+                  <div className="text-[12px] text-[var(--fg-muted)] leading-4">{cell.label}</div>
+                  <div className="mt-0.5 text-[22px] font-semibold tracking-[-0.02em] tabular-nums text-[var(--fg-primary)] leading-7">
+                    {cell.value === null ? '—' : cell.value.toLocaleString()}
+                  </div>
+                  <div className="text-[11.5px] tabular-nums leading-4 min-h-[16px]">
+                    {typeof cell.monthDelta === 'number' && cell.monthDelta > 0 ? (
+                      <span className="text-[var(--status-ok)]">+{cell.monthDelta} 本月</span>
+                    ) : (
+                      <span className="text-[var(--fg-muted)]">&nbsp;</span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </DashboardCard>
+  )
+}
+
+/* ==================== 3. 2:1 宽银幕轮播 Hero (mediaRecommend) ==================== */
+export const DASHBOARD_RECOMMEND_SOURCES = [
+  { id: 'recommend/tmdb_trending', label: '热门趋势', fallbackSource: 'tmdb' as const },
+  { id: 'recommend/tmdb_movies', label: 'TMDB 电影', fallbackSource: 'tmdb' as const },
+  { id: 'recommend/tmdb_tvs', label: 'TMDB 剧集', fallbackSource: 'tmdb' as const },
+  { id: 'recommend/douban_movie_hot', label: '豆瓣热门电影', fallbackSource: 'douban' as const },
+  { id: 'recommend/douban_tv_hot', label: '豆瓣热门剧集', fallbackSource: 'douban' as const },
+] as const
+
+export function MediaRecommendHeroWidget({
+  items,
+  loading,
+  fetching = false,
+  error = false,
+  hasCustomHeight = false,
+  sourcePath,
+  onChangeSource,
+  onRetry,
+}: {
+  items: MediaItem[]
+  loading: boolean
+  fetching?: boolean
+  error?: boolean
+  hasCustomHeight?: boolean
+  sourcePath: string
+  onChangeSource: (path: string) => void
+  onRetry?: () => void
+}) {
+  const navigate = useNavigate()
+  const slides = useMemo(() => {
+    const valid = items.filter(it => Boolean(it.title && (it.backdrop_path || it.poster_path)))
+    const withBackdrop = valid.filter(it => Boolean(it.backdrop_path))
+    const posterOnly = valid.filter(it => !it.backdrop_path)
+    return [...withBackdrop, ...posterOnly].slice(0, 5)
+  }, [items])
+
+  const [activeIndex, setActiveIndex] = useState(0)
+  const [paused, setPaused] = useState(false)
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [imgStage, setImgStage] = useState<Record<string, 'backdrop' | 'poster' | 'failed'>>({})
+  const touchStartX = useRef<number | null>(null)
+
+  const slideSignature = useMemo(
+    () => slides.map(s => `${s.tmdb_id || s.douban_id || s.title || ''}`).join('|'),
+    [slides],
+  )
+
+  useEffect(() => {
+    setActiveIndex(0)
+  }, [sourcePath, slideSignature])
+
+  const safeIndex = slides.length > 0 ? activeIndex % slides.length : 0
+
+  useEffect(() => {
+    if (paused || menuOpen || slides.length < 2) return
+    const timer = window.setInterval(() => {
+      setActiveIndex(prev => (prev + 1) % slides.length)
+    }, 8000)
+    return () => window.clearInterval(timer)
+  }, [paused, menuOpen, slides.length])
+
+  const active = slides[safeIndex]
+  const currentSource =
+    DASHBOARD_RECOMMEND_SOURCES.find(s => s.id === sourcePath) || DASHBOARD_RECOMMEND_SOURCES[0]
+
+  const goDetail = () => {
+    if (!active) return
+    navigate(buildMediaDetailHref(active, currentSource.fallbackSource))
+  }
+
+  const getSlideKey = (item: MediaItem, idx: number) =>
+    `${sourcePath}-${item.tmdb_id || item.douban_id || item.bangumi_id || item.title || idx}-${idx}`
+
+  const resolveSlideImg = (item: MediaItem, key: string): string => {
+    const stage = imgStage[key] || (item.backdrop_path ? 'backdrop' : 'poster')
+    if (stage === 'failed') return ''
+    if (stage === 'backdrop' && item.backdrop_path) {
+      return resolveMediaImageUrl(item.backdrop_path, 'original') || ''
+    }
+    if (item.poster_path) {
+      return resolveMediaImageUrl(item.poster_path, 'w780') || ''
+    }
+    return ''
+  }
+
+  const handleSlideImgError = (item: MediaItem, key: string) => {
+    setImgStage(prev => {
+      const cur = prev[key] || (item.backdrop_path ? 'backdrop' : 'poster')
+      if (cur === 'backdrop' && item.poster_path) {
+        return { ...prev, [key]: 'poster' }
+      }
+      return { ...prev, [key]: 'failed' }
+    })
+  }
+
+  return (
+    <section
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
+      onTouchStart={e => {
+        touchStartX.current = e.changedTouches[0]?.clientX ?? null
+      }}
+      onTouchEnd={e => {
+        if (touchStartX.current === null || slides.length < 2) return
+        const dx = (e.changedTouches[0]?.clientX ?? touchStartX.current) - touchStartX.current
+        touchStartX.current = null
+        if (Math.abs(dx) < 44) return
+        setActiveIndex(prev => (dx > 0 ? (prev - 1 + slides.length) % slides.length : (prev + 1) % slides.length))
+      }}
+      className={cn(
+        'group/hero mp-card w-full min-w-0 relative overflow-hidden h-full bg-[#10121a] isolate',
+        hasCustomHeight ? 'min-h-[160px]' : 'min-h-[300px] sm:min-h-[340px] lg:min-h-[372px]',
+      )}
+    >
+      {/* 顶部悬浮栏：常驻柔和可见，避免打开 Radix 下拉菜单时失去 hover 导致消失 */}
+      <div className="absolute top-3.5 inset-x-4 z-[4] flex items-center justify-between gap-3">
+        <span className="inline-flex items-center gap-1.5 h-[30px] px-3 rounded-full bg-[#0b101b]/72 backdrop-blur-md border border-white/10 text-[#f8fafc] text-[12px] font-semibold">
+          <Sparkles className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+          <span>推荐媒体</span>
+        </span>
+
+        <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              onClick={e => e.stopPropagation()}
+              className="ml-auto h-[30px] px-3 rounded-full bg-[#0b101b]/72 hover:bg-[#0b101b]/90 backdrop-blur-md border border-white/10 text-[#f8fafc] text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+            >
+              {fetching && <Loader2 className="h-3 w-3 animate-spin text-[var(--accent-primary)]" />}
+              <span>{currentSource.label}</span>
+              <ChevronDown className="h-3.5 w-3.5 opacity-80" />
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            {DASHBOARD_RECOMMEND_SOURCES.map(src => (
+              <DropdownMenuItem key={src.id} onSelect={() => onChangeSource(src.id)}>
+                {src.label}
+              </DropdownMenuItem>
+            ))}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
+
+      {loading && slides.length === 0 ? (
+        <Skeleton className="w-full h-full min-h-[160px] rounded-none" />
+      ) : slides.length === 0 ? (
+        <div className="w-full h-full min-h-[160px] flex flex-col items-center justify-center gap-2.5 text-xs text-[var(--fg-muted)] px-4">
+          <ImageOff className="h-8 w-8 opacity-60" />
+          <span>{error ? '推荐媒体加载失败' : '暂无推荐媒体'}</span>
+          {onRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="mt-0.5 h-7 px-3 rounded-full bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-primary)] inline-flex items-center gap-1.5 text-xs cursor-pointer transition-colors"
+            >
+              <RefreshCw className="h-3 w-3" /> 重新加载
+            </button>
+          )}
+        </div>
+      ) : (
+        <>
+          {/* 叠层预挂载全部幻灯片背景，丝滑交叉淡入淡出，彻底消除切图闪黑 */}
+          {slides.map((item, idx) => {
+            const slideKey = getSlideKey(item, idx)
+            const isCurrent = idx === safeIndex
+            const imgUrl = resolveSlideImg(item, slideKey)
+            const isPosterFallback = (imgStage[slideKey] || (item.backdrop_path ? 'backdrop' : 'poster')) === 'poster'
+            return (
+              <div
+                key={slideKey}
+                onClick={isCurrent ? goDetail : undefined}
+                aria-hidden={!isCurrent}
+                className={cn(
+                  'absolute inset-0 transition-opacity duration-500 ease-out',
+                  isCurrent ? 'opacity-100 z-[0] cursor-pointer' : 'opacity-0 z-[0] pointer-events-none',
+                )}
+              >
+                {imgUrl ? (
+                  <img
+                    src={imgUrl}
+                    alt={item.title || ''}
+                    loading={idx === 0 ? 'eager' : 'lazy'}
+                    onError={() => handleSlideImgError(item, slideKey)}
+                    className={cn(
+                      'w-full h-full object-cover',
+                      isPosterFallback ? 'object-center' : 'object-top',
+                    )}
+                  />
+                ) : (
+                  <div className="w-full h-full bg-gradient-to-br from-[#1d2030] via-[#131622] to-[#0c0e16]" />
+                )}
+              </div>
+            )
+          })}
+
+          {/* 双层暗角遮罩 */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 z-[1]"
+            style={{
+              background:
+                'linear-gradient(180deg, rgba(6,10,18,0.28) 0%, rgba(6,10,18,0.06) 36%, rgba(6,10,18,0.86) 100%), linear-gradient(90deg, rgba(6,10,18,0.62) 0%, rgba(6,10,18,0.22) 48%, transparent 72%)',
+            }}
+          />
+
+          {/* 左下标题 + 元信息 + 2 行简介 */}
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={goDetail}
+            onKeyDown={e => e.key === 'Enter' && goDetail()}
+            className="absolute left-4 sm:left-[21px] bottom-11 sm:bottom-[52px] z-[2] max-w-[calc(100%-32px)] sm:max-w-[min(560px,66%)] cursor-pointer outline-none"
+          >
+            <h3 className="text-[20px] sm:text-[clamp(21px,2vw,26px)] font-semibold tracking-[-0.02em] leading-[1.2] text-white [text-shadow:0_2px_16px_rgba(0,0,0,0.82)] line-clamp-1">
+              {active?.title}
+            </h3>
+            <div className="mt-1.5 text-[12px] font-medium text-white/82 tabular-nums">
+              {[
+                active?.year,
+                active?.type ? formatMediaTypeLabel(active.type) : '',
+                ...(active?.genres?.slice(0, 3).map(formatGenreName) || []),
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </div>
+            {active?.overview && (
+              <p className="mt-2 text-[12.5px] sm:text-[13px] leading-[1.52] text-white/78 line-clamp-2">
+                {active.overview}
+              </p>
+            )}
+          </div>
+
+          {/* 右下查看详情胶囊 */}
+          <button
+            type="button"
+            onClick={e => {
+              e.stopPropagation()
+              goDetail()
+            }}
+            className="hidden sm:inline-flex items-center justify-center gap-1 absolute right-[21px] bottom-[52px] z-[3] h-8 px-3.5 rounded-full bg-white/16 hover:bg-white/26 backdrop-blur-md border border-white/12 text-[#f8fafc] text-[12.5px] font-medium transition-colors cursor-pointer"
+          >
+            <span>查看详情</span>
+            <ChevronRight className="h-3.5 w-3.5" />
+          </button>
+
+          {/* 底部 5 条宽热区指示条 + 左右 32px 圆形翻页箭 */}
+          {slides.length > 1 && (
+            <>
+              <button
+                type="button"
+                aria-label="上一条推荐"
+                onClick={e => {
+                  e.stopPropagation()
+                  setActiveIndex(prev => (prev - 1 + slides.length) % slides.length)
+                }}
+                className="hidden sm:inline-flex items-center justify-center absolute left-[18px] bottom-[12px] z-[3] h-8 w-8 rounded-full bg-[#0b101b]/70 hover:bg-[#0b101b]/92 border border-white/10 text-white md:opacity-0 md:group-hover/hero:opacity-100 transition-opacity cursor-pointer"
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+
+              <div className="absolute bottom-[10px] sm:bottom-[16px] inset-x-[16%] sm:inset-x-[25%] z-[3] flex items-center justify-center gap-1.5 sm:gap-2">
+                {slides.map((_, idx) => {
+                  const isActive = idx === safeIndex
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      aria-label={`切换到第 ${idx + 1} 条推荐`}
+                      onClick={e => {
+                        e.stopPropagation()
+                        setActiveIndex(idx)
+                      }}
+                      className="group/dot py-2 px-0.5 flex items-center justify-center cursor-pointer"
+                    >
+                      <span
+                        className={cn(
+                          'block h-[3px] rounded-full transition-all duration-200',
+                          isActive
+                            ? 'w-[30px] sm:w-[50px] bg-[var(--accent-primary)]'
+                            : 'w-[18px] sm:w-[30px] bg-white/32 group-hover/dot:bg-white/65',
+                        )}
+                      />
+                    </button>
+                  )
+                })}
+              </div>
+
+              <button
+                type="button"
+                aria-label="下一条推荐"
+                onClick={e => {
+                  e.stopPropagation()
+                  setActiveIndex(prev => (prev + 1) % slides.length)
+                }}
+                className="hidden sm:inline-flex items-center justify-center absolute right-[18px] bottom-[12px] z-[3] h-8 w-8 rounded-full bg-[#0b101b]/70 hover:bg-[#0b101b]/92 border border-white/10 text-white md:opacity-0 md:group-hover/hero:opacity-100 transition-opacity cursor-pointer"
+              >
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            </>
+          )}
+        </>
+      )}
+    </section>
+  )
+}
+
+/* ==================== 4. 近期入库 (recentImports) ==================== */
+export function RecentImportsWidget({ items, loading }: { items: TransferHistoryItem[]; loading: boolean }) {
+  return (
+    <DashboardCard
+      title="近期入库"
+      className="h-full min-h-0"
+      append={
+        <Link
+          to="/history"
+          className="text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] inline-flex items-center gap-0.5 transition-colors"
+        >
+          查看全部 <ArrowUpRight className="h-3 w-3" />
+        </Link>
+      }
+    >
+      {loading ? (
+        <div className="space-y-2.5">
+          {Array.from({ length: 5 }).map((_, i) => (
+            <Skeleton key={i} className="h-14 w-full" />
+          ))}
+        </div>
+      ) : items.length === 0 ? (
+        <div className="flex-1 flex flex-col items-center justify-center gap-2 text-xs text-[var(--fg-muted)] py-10">
+          <Film className="h-7 w-7 opacity-55" />
+          <span>暂无近期入库记录</span>
+        </div>
+      ) : (
+        <div className="divide-y divide-[var(--mp-hairline)]">
+          {items.slice(0, 5).map(item => {
+            const epText =
+              item.type === '电影' || (item.episodes || '').toUpperCase() === 'E00' ? '' : item.episodes
+            const metaText = [
+              item.type ? formatMediaTypeLabel(item.type) : '',
+              item.seasons,
+              epText,
+              item.cloud_uploaded ? '115' : undefined,
+            ]
+              .filter(Boolean)
+              .join(' · ')
+            return (
+              <div
+                key={item.id}
+                className="grid grid-cols-[42px_minmax(0,1fr)_auto] items-center gap-3 min-h-[64px] py-[7px]"
+              >
+                <div className="w-[42px] h-[58px] rounded-[8px] overflow-hidden bg-[var(--surface-recessed)] flex items-center justify-center shrink-0">
+                  {item.image ? (
+                    <img
+                      src={item.image}
+                      alt={item.title || ''}
+                      loading="lazy"
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <Film className="h-4 w-4 text-[var(--fg-muted)]" />
+                  )}
+                </div>
+
+                <div className="min-w-0">
+                  <div className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate leading-[1.35]">
+                    {item.title || '未命名条目'}
+                    {item.year ? <span className="font-normal text-[var(--fg-muted)]"> ({item.year})</span> : null}
+                  </div>
+                  <div className="mt-1 text-[12px] text-[var(--fg-muted)] truncate tabular-nums">
+                    {metaText || (item.dest ? <span className="mp-privacy">{item.dest}</span> : '—')}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 text-[12px] text-[var(--fg-muted)] tabular-nums shrink-0">
+                  <span className="hidden sm:inline">{formatRelativeTime(item.date)}</span>
+                  {item.status === false ? (
+                    <XCircle className="h-4 w-4 text-[var(--status-err)]" />
+                  ) : (
+                    <CheckCircle2 className="h-4 w-4 text-[var(--status-ok)]" />
+                  )}
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </DashboardCard>
+  )
+}
+
+/* ==================== 5. 实时速率 (speed) ==================== */
+export function SpeedWidget({ dl, loading }: { dl?: DownloaderInfo; loading: boolean }) {
+  return (
+    <DashboardCard
+      title="实时速率"
+      className="h-full min-h-0"
+      append={
+        <Link
+          to="/downloads"
+          className="text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] inline-flex items-center gap-0.5 transition-colors"
+        >
+          下载 <ArrowUpRight className="h-3 w-3" />
+        </Link>
+      }
+    >
+      {loading ? (
+        <div className="space-y-3">
+          <Skeleton className="h-12 w-full" />
+          <Skeleton className="h-12 w-full" />
+          <Skeleton className="h-20 w-full" />
+        </div>
+      ) : (
+        <div className="flex-1 flex flex-col justify-between gap-4">
+          {/* 上半部：上/下载实时速率 21px 大数 */}
+          <div className="space-y-3 pt-1">
+            <div className="grid grid-cols-[34px_1fr_auto] items-center gap-3">
+              <span className="h-[34px] w-[34px] rounded-[9px] bg-[var(--status-info-soft)] text-[var(--status-info)] flex items-center justify-center">
+                <Upload className="h-4 w-4" />
+              </span>
+              <span className="text-[21px] font-semibold font-mono tracking-[-0.02em] tabular-nums text-[var(--fg-primary)] truncate">
+                {formatSpeed(dl?.upload_speed)}
+              </span>
+              <span className="text-xs text-[var(--fg-muted)]">上传</span>
+            </div>
+
+            <div className="grid grid-cols-[34px_1fr_auto] items-center gap-3">
+              <span className="h-[34px] w-[34px] rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent-primary)] flex items-center justify-center">
+                <Download className="h-4 w-4" />
+              </span>
+              <span className="text-[21px] font-semibold font-mono tracking-[-0.02em] tabular-nums text-[var(--fg-primary)] truncate">
+                {formatSpeed(dl?.download_speed)}
+              </span>
+              <span className="text-xs text-[var(--fg-muted)]">下载</span>
+            </div>
+          </div>
+
+          {/* 发丝线分隔 + 下半部 3 行累计统计 */}
+          <div className="pt-3.5 border-t border-[var(--mp-hairline)] space-y-2.5">
+            {[
+              { label: '总上传', value: formatBytes(dl?.upload_size), icon: ArrowUp, color: 'text-[var(--status-info)]' },
+              { label: '总下载', value: formatBytes(dl?.download_size), icon: ArrowDown, color: 'text-[var(--accent-primary)]' },
+              { label: '剩余空间', value: formatBytes(dl?.free_space), icon: HardDrive, color: 'text-[var(--status-ok)]' },
+            ].map(row => {
+              const Icon = row.icon
+              return (
+                <div key={row.label} className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="h-7 w-7 rounded-[7px] bg-[var(--tile-bg)] flex items-center justify-center shrink-0">
+                      <Icon className={cn('h-3.5 w-3.5', row.color)} />
+                    </span>
+                    <span className="text-[12.5px] text-[var(--fg-secondary)]">{row.label}</span>
+                  </div>
+                  <span className="text-[13.5px] font-semibold font-mono tabular-nums text-[var(--fg-primary)]">
+                    {row.value}
+                  </span>
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      )}
+    </DashboardCard>
+  )
+}
+
+/* ==================== 6. 后台任务 (scheduler) ==================== */
+export function SchedulerWidget({
+  jobs,
+  loading,
+  runningJobId,
+  hasCustomHeight = false,
+  onTrigger,
+}: {
+  jobs: DashboardScheduleItem[]
+  loading: boolean
+  runningJobId?: string | null
+  hasCustomHeight?: boolean
+  onTrigger: (jobId: string) => void
+}) {
+  const sorted = useMemo(() => {
+    return [...jobs].sort((a, b) => {
+      const aRun = String(a.status || '').toLowerCase() === 'running' ? 0 : 1
+      const bRun = String(b.status || '').toLowerCase() === 'running' ? 0 : 1
+      return aRun - bRun
+    })
+  }, [jobs])
+
+  return (
+    <DashboardCard
+      title="后台任务"
+      className={cn('h-full', hasCustomHeight ? 'min-h-0' : 'min-h-[300px] max-h-[380px]')}
+      append={<Badge tone="neutral">{jobs.length} 项</Badge>}
+      bodyClassName="overflow-y-auto"
+    >
+      {loading ? (
+        <div className="space-y-2">
+          {Array.from({ length: 5 }).map((_, i) => (
+            <Skeleton key={i} className="h-12 w-full" />
+          ))}
+        </div>
+      ) : sorted.length === 0 ? (
+        <div className="flex-1 flex flex-col items-center justify-center gap-2 text-xs text-[var(--fg-muted)]">
+          <Clock className="h-7 w-7 opacity-55" />
+          <span>暂无后台调度任务</span>
+        </div>
+      ) : (
+        <div className="divide-y divide-[var(--mp-hairline)]">
+          {sorted.map(job => {
+            const isRunning =
+              String(job.status || '').toLowerCase() === 'running' || job.status === '正在运行' || runningJobId === job.id
+            return (
+              <div key={job.id} className="py-2.5 first:pt-1 last:pb-1 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <span
+                    className={cn(
+                      'h-[34px] w-[34px] rounded-[8px] flex items-center justify-center shrink-0',
+                      isRunning
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)]'
+                        : 'bg-[var(--tile-bg)] text-[var(--fg-muted)]',
+                    )}
+                  >
+                    {isRunning ? <Loader2 className="h-4 w-4 animate-spin" /> : <Clock className="h-4 w-4" />}
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-semibold text-[var(--fg-primary)] truncate">{job.name}</div>
+                    <div className="mt-0.5 text-[11.5px] text-[var(--fg-muted)] truncate tabular-nums">
+                      {[job.provider, job.next_run].filter(Boolean).join(' · ') || job.id}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {isRunning ? (
+                    <span className="inline-flex items-center gap-1.5 h-6 px-2 rounded-full bg-[var(--accent-soft)] text-[var(--accent-primary)] text-[11.5px] font-medium">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      <span>运行中</span>
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 h-6 px-2 rounded-full bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11.5px]">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[var(--fg-muted)]" />
+                      <span>等待</span>
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onTrigger(job.id)}
+                    title={`立即执行 ${job.name}`}
+                    className="h-7 w-7 rounded-[7px] bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] inline-flex items-center justify-center transition-colors cursor-pointer"
+                  >
+                    <Play className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </DashboardCard>
+  )
+}
+
+/* ==================== 7. 302 直链反代 (neowarp) ==================== */
+export function NeoWarpWidget({
+  warp,
+  loading,
+}: {
+  warp?: NormalizedNeoWarpMetrics | null
+  loading: boolean
+}) {
+  return (
+    <DashboardCard
+      title="302 直链反代"
+      className="h-full min-h-[168px]"
+      append={
+        <div className="flex items-center gap-3">
+          <StatusDot
+            status={warp?.enabled ? 'ok' : 'idle'}
+            pulse={Boolean(warp?.enabled)}
+            label={warp?.enabled ? `:${warp.listen_port || 8097}` : '未启用'}
+            className="mp-privacy"
+          />
+          <Link
+            to="/cloud"
+            className="text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] inline-flex items-center gap-0.5 transition-colors"
+          >
+            云盘 <ArrowUpRight className="h-3 w-3" />
+          </Link>
+        </div>
+      }
+    >
+      {loading ? (
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          {Array.from({ length: 4 }).map((_, i) => (
+            <Skeleton key={i} className="h-16 w-full" />
+          ))}
+        </div>
+      ) : (
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 md:gap-0 md:divide-x md:divide-[var(--mp-hairline)]">
+          {[
+            {
+              label: '302 命中率',
+              value: formatPercentSafe(warp?.redirect_hit_rate),
+              sub: `${warp?.requests_today ?? 0} 次起播`,
+              tone: 'text-[var(--fg-primary)]',
+              icon: Zap,
+              iconBg: 'bg-[var(--accent-soft)] text-[var(--accent-primary)]',
+            },
+            {
+              label: '预热命中',
+              value: formatPercentSafe(warp?.preheat_hit_rate),
+              sub: '详情 / 播放预热',
+              tone: 'text-[var(--status-ok)]',
+              icon: Activity,
+              iconBg: 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]',
+            },
+            {
+              label: '平均响应',
+              value: warp && warp.avg_latency_ms !== null ? formatTimeMs(warp.avg_latency_ms) : '—',
+              sub: `拦截探针 ${warp?.ffprobe_blocked_today ?? 0}`,
+              tone: 'text-[var(--accent-primary)]',
+              icon: Clock,
+              iconBg: 'bg-[var(--status-info-soft)] text-[var(--status-info)]',
+            },
+            {
+              label: 'MediaInfo 缓存',
+              value: (warp?.mediainfo_cached ?? 0).toLocaleString(),
+              sub: `待补全 ${warp?.mediainfo_pending ?? 0}`,
+              tone: 'text-[var(--fg-primary)]',
+              icon: Cloud,
+              iconBg: 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
+            },
+          ].map((cell, idx) => {
+            const Icon = cell.icon
+            return (
+              <div
+                key={cell.label}
+                className={cn(
+                  'flex items-center gap-3 rounded-[10px] md:rounded-none bg-[var(--surface-recessed)] md:bg-transparent p-3 md:py-1.5',
+                  idx === 0 ? 'md:pr-4 md:pl-0' : idx === 3 ? 'md:pl-4 md:pr-0' : 'md:px-4',
+                )}
+              >
+                <span className={cn('h-9 w-9 rounded-[9px] flex items-center justify-center shrink-0', cell.iconBg)}>
+                  <Icon className="h-[18px] w-[18px]" />
+                </span>
+                <div className="min-w-0">
+                  <div className="text-[12px] text-[var(--fg-muted)]">{cell.label}</div>
+                  <div className={cn('mt-0.5 text-[20px] font-semibold tabular-nums leading-6', cell.tone)}>
+                    {cell.value}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] tabular-nums truncate">{cell.sub}</div>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </DashboardCard>
+  )
+}
+
+/* ==================== 8. Emby 媒体库 (library) ==================== */
+function formatLibraryCount(count: number): string {
+  if (count >= 10000) return `${(count / 10000).toFixed(1).replace(/\.0$/, '')}万`
+  return String(count)
+}
+
+function LibraryCoverTile({ item }: { item: MediaServerLibraryItem }) {
+  const [failedUrls, setFailedUrls] = useState<Record<string, boolean>>({})
+  const label = item.name || item.title || '媒体库'
+  const isTV = normalizeServerMediaType(item.type) === '剧集'
+
+  const validCollage = useMemo(() => {
+    const raw = Array.isArray(item.image_list) && item.image_list.length > 0 ? item.image_list : item.image ? [item.image] : []
+    return raw.filter((u): u is string => Boolean(u && !failedUrls[u])).slice(0, 4)
+  }, [item.image_list, item.image, failedUrls])
+
+  const markFailed = (url: string) => {
+    setFailedUrls(prev => (prev[url] ? prev : { ...prev, [url]: true }))
+  }
+
+  const showCountCorner = typeof item.item_count === 'number' && item.item_count >= 0
+
+  const cardBody = (
+    <div className="group mp-tile relative aspect-[3/2] w-full overflow-hidden hover:-translate-y-0.5 transition-all duration-200">
+      {/* 4 图拼贴布局（不足 4 张自适应 1/2/3 列），无图展示优雅图标底 */}
+      {validCollage.length > 1 ? (
+        <div
+          className={cn(
+            'w-full h-full grid gap-[2px] bg-[#0b0d14]',
+            validCollage.length === 2
+              ? 'grid-cols-2'
+              : validCollage.length === 3
+                ? 'grid-cols-3'
+                : 'grid-cols-4',
+          )}
+        >
+          {validCollage.map((url, idx) => (
+            <div key={`${url}-${idx}`} className="relative w-full h-full overflow-hidden bg-[var(--surface-recessed)]">
+              <img
+                src={url}
+                alt={`${label} ${idx + 1}`}
+                loading="lazy"
+                onError={() => markFailed(url)}
+                className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
+              />
+            </div>
+          ))}
+        </div>
+      ) : validCollage.length === 1 ? (
+        <img
+          src={validCollage[0]}
+          alt={label}
+          loading="lazy"
+          onError={() => markFailed(validCollage[0])}
+          className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.035]"
+        />
+      ) : (
+        <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-[#1d2029] via-[#15171e] to-[#0f1116]">
+          <span className="h-11 w-11 rounded-xl bg-[var(--accent-soft)] text-[var(--accent-primary)] flex items-center justify-center">
+            {isTV ? <Tv className="h-5 w-5" /> : <FolderOpen className="h-5 w-5" />}
+          </span>
+        </div>
+      )}
+
+      {/* 柔和暗角层 */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0"
+        style={{
+          background:
+            'linear-gradient(180deg, rgba(2,6,23,0) 0%, rgba(2,6,23,0.06) 54%, rgba(2,6,23,0.45) 100%)',
+        }}
+      />
+
+      {/* 右上角 45° 斜角数量折角（1:1 复刻老版 LibraryCard.vue） */}
+      {showCountCorner && (
+        <div
+          aria-label={`数量 ${item.item_count}`}
+          className="pointer-events-none absolute top-0 right-0 h-[52px] w-[52px] overflow-hidden"
+        >
+          <span
+            className="absolute inset-0 bg-[#080d16]/85"
+            style={{ clipPath: 'polygon(100% 0, 100% 100%, 0 0)' }}
+          />
+          <span
+            className="absolute inset-0 bg-[var(--accent-primary)]/80"
+            style={{ clipPath: 'polygon(100% 0, 100% 100%, 0 0)' }}
+          />
+          <span className="absolute top-[10px] right-[3px] z-[1] text-[10px] font-extrabold leading-none text-white tabular-nums rotate-45 origin-center whitespace-nowrap">
+            {formatLibraryCount(item.item_count!)}
+          </span>
+        </div>
+      )}
+
+      {/* 底部半透明渐变栏 */}
+      <div className="absolute inset-x-0 bottom-0 h-[30px] px-3 flex items-center justify-between gap-2 bg-[rgba(6,10,17,0.64)] border-t border-white/12">
+        <span className="text-[12px] font-bold text-white truncate [text-shadow:0_1px_4px_rgba(0,0,0,0.5)]">
+          {label}
+        </span>
+        {item.server && (
+          <span className="text-[10.5px] font-medium text-white/75 truncate shrink-0 mp-privacy">{item.server}</span>
+        )}
+      </div>
+    </div>
+  )
+
+  const externalLink = getSafeExternalLink(item.link)
+  if (externalLink) {
+    return (
+      <a href={externalLink} target="_blank" rel="noopener noreferrer" className="block" title={`打开媒体库：${label}`}>
+        {cardBody}
+      </a>
+    )
+  }
+  return (
+    <button
+      type="button"
+      onClick={() => toast.info(`「${label}」暂无媒体服务器外链，请在设定中配置访问地址`)}
+      className="block w-full text-left cursor-pointer"
+      title={`${label}（未配置媒体服务器外链地址）`}
+    >
+      {cardBody}
+    </button>
+  )
+}
+
+export function MediaServerLibraryWidget({
+  items,
+  loading,
+  className,
+}: {
+  items: MediaServerLibraryItem[]
+  loading: boolean
+  className?: string
+}) {
+  return (
+    <DashboardCard
+      title="媒体库"
+      className={cn('lg:col-span-12', className)}
+      append={
+        items.length > 0 ? (
+          <Badge tone="neutral">{items.length} 个库</Badge>
+        ) : (
+          <Link to="/settings?tab=system" className="text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)]">
+            配置媒体服务器
+          </Link>
+        )
+      }
+    >
+      {loading ? (
+        <ProgressiveGrid minItemWidth={210} gap={14}>
+          {Array.from({ length: 4 }).map((_, i) => (
+            <Skeleton key={i} className="aspect-[3/2] w-full rounded-[10px]" />
+          ))}
+        </ProgressiveGrid>
+      ) : items.length === 0 ? (
+        <div className="py-8 flex flex-col items-center justify-center gap-2 text-center">
+          <span className="h-10 w-10 rounded-xl bg-[var(--tile-bg)] text-[var(--fg-muted)] flex items-center justify-center">
+            <FolderOpen className="h-5 w-5" />
+          </span>
+          <div className="text-xs font-medium text-[var(--fg-secondary)]">暂无已连接的媒体库</div>
+          <Link to="/settings?tab=system" className="text-[11.5px] text-[var(--accent-primary)] hover:underline">
+            前往设定添加 Emby / Jellyfin / Plex
+          </Link>
+        </div>
+      ) : (
+        <ProgressiveGrid minItemWidth={210} gap={14}>
+          {items.map((lib, idx) => (
+            <LibraryCoverTile key={`${lib.server || 'srv'}-${lib.id || lib.name || idx}`} item={lib} />
+          ))}
+        </ProgressiveGrid>
+      )}
+    </DashboardCard>
+  )
+}
+
+/* ==================== 9. Emby 最近入库海报墙 (latest) ==================== */
+function ServerPosterCard({ item }: { item: MediaServerLatestItem }) {
+  const [imgFailed, setImgFailed] = useState(false)
+  const posterUrl = !imgFailed ? item.poster_path || item.poster || item.image || '' : ''
+  const title = item.title || item.name || '未命名'
+  const mtype = normalizeServerMediaType(item.type)
+  const dotColor = mtype === '电影' ? 'bg-[#60a5fa]' : mtype === '剧集' ? 'bg-[#818cf8]' : 'bg-[#c084fc]'
+  const subText = item.subtitle || [item.year, item.server].filter(Boolean).join(' · ')
+  const externalLink = getSafeExternalLink(item.link)
+  const tileClass =
+    'group mp-tile relative w-[140px] sm:w-[152px] shrink-0 snap-start block aspect-[2/3] overflow-hidden hover:-translate-y-0.5 transition-all duration-200'
+
+  const content = (
+    <>
+      {posterUrl ? (
+        <img
+          src={posterUrl}
+          alt={title}
+          loading="lazy"
+          onError={() => setImgFailed(true)}
+          className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.035]"
+        />
+      ) : (
+        <div className="w-full h-full flex flex-col items-center justify-center p-3 text-center bg-gradient-to-br from-[#1d2029] via-[#15171e] to-[#0f1116]">
+          {mtype === '剧集' ? (
+            <Tv className="h-6 w-6 text-[var(--accent-primary)]/75 mb-1.5" />
+          ) : (
+            <Film className="h-6 w-6 text-[var(--status-info)]/75 mb-1.5" />
+          )}
+          <span className="text-xs font-medium text-white/80 line-clamp-2">{title}</span>
+        </div>
+      )}
+
+      {/* 左上类型微圆点胶囊 */}
+      <span className="pointer-events-none absolute top-[7px] left-[7px] h-[20px] px-[6px] rounded-[6px] bg-[rgba(12,15,24,0.88)] border border-white/12 inline-flex items-center gap-1 text-[10.5px] font-semibold text-white/95">
+        <span className={cn('h-[5px] w-[5px] rounded-full', dotColor)} />
+        <span>{mtype === '其他' ? '影视' : mtype}</span>
+      </span>
+
+      {/* 底部渐暗与 2 行标题 */}
+      <div
+        className="absolute inset-x-0 bottom-0 pt-12 pb-2.5 px-2.5"
+        style={{
+          background: 'linear-gradient(180deg, rgba(10,13,21,0) 0%, rgba(10,13,21,0.72) 55%, rgba(10,13,21,0.95) 100%)',
+        }}
+      >
+        {subText && <div className="text-[11px] text-white/65 truncate tabular-nums">{subText}</div>}
+        <div className="mt-0.5 text-[13.5px] font-bold text-white leading-[1.3] line-clamp-2 group-hover:text-[var(--accent-hover)] transition-colors">
+          {title}
+        </div>
+      </div>
+    </>
+  )
+
+  if (externalLink) {
+    return (
+      <a href={externalLink} target="_blank" rel="noopener noreferrer" className={tileClass} title={`前往媒体服务器观看：${title}`}>
+        {content}
+      </a>
+    )
+  }
+
+  return (
+    <Link to={resolveServerItemDetailRoute(item)} className={tileClass}>
+      {content}
+    </Link>
+  )
+}
+
+export function MediaServerLatestWidget({
+  items,
+  loading,
+  className,
+}: {
+  items: MediaServerLatestItem[]
+  loading: boolean
+  className?: string
+}) {
+  const scrollerRef = useRef<HTMLDivElement | null>(null)
+  const [selectedServer, setSelectedServer] = useState<string>('__all__')
+
+  const serverGroups = useMemo(() => {
+    const map = new Map<string, MediaServerLatestItem[]>()
+    for (const item of items) {
+      const srv = (typeof item.server === 'string' && item.server.trim() ? item.server.trim() : '默认服务器')
+      const arr = map.get(srv) || []
+      arr.push(item)
+      map.set(srv, arr)
+    }
+    return Array.from(map.entries()).map(([server, list]) => ({ server, items: list }))
+  }, [items])
+
+  const multiServer = serverGroups.length > 1
+  const activeGroups =
+    selectedServer === '__all__' ? serverGroups : serverGroups.filter(g => g.server === selectedServer)
+
+  const scroll = (dir: 'left' | 'right') => {
+    scrollerRef.current?.scrollBy({ left: dir === 'left' ? -520 : 520, behavior: 'smooth' })
+  }
+
+  return (
+    <DashboardCard
+      title="最近入库海报"
+      className={cn('lg:col-span-12', className)}
+      append={
+        <div className="flex items-center gap-2">
+          {multiServer && (
+            <div className="mp-tab-groove inline-flex items-center gap-0.5 p-[2px]">
+              <button
+                type="button"
+                onClick={() => setSelectedServer('__all__')}
+                className={cn(
+                  'h-[22px] px-2 rounded-[5px] text-[11px] cursor-pointer transition-all',
+                  selectedServer === '__all__'
+                    ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold'
+                    : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
+                )}
+              >
+                全部
+              </button>
+              {serverGroups.map(g => (
+                <button
+                  key={g.server}
+                  type="button"
+                  onClick={() => setSelectedServer(g.server)}
+                  className={cn(
+                    'h-[22px] px-2 rounded-[5px] text-[11px] cursor-pointer transition-all',
+                    selectedServer === g.server
+                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold'
+                      : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
+                  )}
+                >
+                  {g.server}
+                </button>
+              ))}
+            </div>
+          )}
+          {!multiServer && items.length > 0 && (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => scroll('left')}
+                aria-label="向左滚动最近入库"
+                className="hidden sm:inline-flex h-7 w-7 rounded-[7px] items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer"
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => scroll('right')}
+                aria-label="向右滚动最近入库"
+                className="hidden sm:inline-flex h-7 w-7 rounded-[7px] items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer"
+              >
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+        </div>
+      }
+    >
+      {loading ? (
+        <div className="flex gap-3.5 overflow-hidden">
+          {Array.from({ length: 8 }).map((_, i) => (
+            <Skeleton key={i} className="w-[144px] aspect-[2/3] shrink-0 rounded-[10px]" />
+          ))}
+        </div>
+      ) : items.length === 0 ? (
+        <div className="py-8 text-center text-xs text-[var(--fg-muted)]">暂无媒体服务器近期入库海报</div>
+      ) : multiServer && selectedServer === '__all__' ? (
+        <div className="space-y-4">
+          {activeGroups.map(group => (
+            <div key={group.server} className="space-y-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[var(--fg-secondary)]">
+                <Server className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                <span>{group.server}</span>
+                <Badge tone="neutral">{group.items.length}</Badge>
+              </div>
+              <div className="flex gap-3.5 overflow-x-auto mp-no-scrollbar snap-x pb-0.5">
+                {group.items.map((item, idx) => (
+                  <ServerPosterCard key={`${group.server}-${item.id || item.tmdbid || idx}`} item={item} />
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div ref={scrollerRef} className="flex gap-3.5 overflow-x-auto mp-no-scrollbar snap-x pb-0.5">
+          {(activeGroups[0]?.items || items).map((item, idx) => (
+            <ServerPosterCard key={`${item.server || 'srv'}-${item.id || item.tmdbid || idx}`} item={item} />
+          ))}
+        </div>
+      )}
+    </DashboardCard>
+  )
+}
+
+/* ==================== 10. 继续观看 (playing) ==================== */
+export function PlayingWidget({ items }: { items: MediaServerPlayingItem[] }) {
+  return (
+    <DashboardCard
+      title="继续观看"
+      className="lg:col-span-12"
+      append={items.length > 0 ? <Badge tone="ok">{items.length} 项</Badge> : undefined}
+    >
+      {items.length === 0 ? (
+        <div className="py-8 text-center text-xs text-[var(--fg-muted)]">当前无正在播放或继续观看的媒体</div>
+      ) : (
+        <ProgressiveGrid minItemWidth={240} gap={14}>
+          {items.slice(0, 8).map((item, idx) => {
+            const bg = item.backdrop_image || item.backdrop_path || item.image || item.poster_path || ''
+            const rawPct = typeof item.percent === 'number' ? item.percent : typeof item.progress === 'number' ? item.progress : 0
+            const pct = Math.max(0, Math.min(100, Number.isFinite(rawPct) ? rawPct : 0))
+            const title = item.title || item.name || '继续观看'
+            const externalLink = getSafeExternalLink(item.link)
+            const cardClass =
+              'group mp-tile relative h-[174px] rounded-[11px] overflow-hidden bg-[#12141b] hover:-translate-y-0.5 transition-all duration-200 block'
+            const inner = (
+              <>
+                {bg && (
+                  <img
+                    src={bg}
+                    alt={title}
+                    loading="lazy"
+                    className="w-full h-full object-cover brightness-90 transition-transform duration-300 group-hover:scale-105"
+                  />
+                )}
+                <div
+                  className="absolute inset-0"
+                  style={{
+                    background:
+                      'linear-gradient(180deg, rgba(8,10,16,0.16) 0%, rgba(8,10,16,0.48) 52%, rgba(8,10,16,0.92) 100%)',
+                  }}
+                />
+                {/* 右上进度药丸 */}
+                <span className="absolute top-2.5 right-2.5 h-[26px] min-w-[52px] px-2 rounded-full bg-black/65 border border-white/16 text-white text-[11.5px] font-mono font-semibold tabular-nums inline-flex items-center justify-center">
+                  {pct > 0 ? `${Math.round(pct)}%` : '未看'}
+                </span>
+                {/* 右下 40px 白色圆形播放键 */}
+                <span className="absolute right-3.5 bottom-6 h-10 w-10 rounded-full bg-white/90 group-hover:bg-white group-hover:scale-105 text-[#11131a] inline-flex items-center justify-center shadow-lg transition-all">
+                  <Play className="h-4 w-4 fill-current ml-0.5" />
+                </span>
+                {/* 左下标题 + 底部 5px 绿白渐变进度条 */}
+                <div className="absolute inset-x-4 bottom-4 pr-12">
+                  <div className="text-[16px] font-bold text-white truncate">{title}</div>
+                  {item.subtitle && <div className="mt-0.5 text-xs text-white/75 truncate">{item.subtitle}</div>}
+                </div>
+                <div className="absolute inset-x-4 bottom-2 h-[5px] rounded-full bg-white/20 overflow-hidden">
+                  <div
+                    className="h-full rounded-full"
+                    style={{
+                      width: `${pct}%`,
+                      background: 'linear-gradient(90deg, #34d399 0%, #d1fae5 100%)',
+                    }}
+                  />
+                </div>
+              </>
+            )
+            if (externalLink) {
+              return (
+                <a
+                  key={`${item.server || 'srv'}-${item.id || idx}`}
+                  href={externalLink}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title={`在媒体服务器继续播放：${title}`}
+                  className={cardClass}
+                >
+                  {inner}
+                </a>
+              )
+            }
+            return (
+              <Link
+                key={`${item.server || 'srv'}-${item.id || idx}`}
+                to={resolveServerItemDetailRoute(item)}
+                className={cardClass}
+              >
+                {inner}
+              </Link>
+            )
+          })}
+        </ProgressiveGrid>
+      )}
+    </DashboardCard>
+  )
+}
+
+/* ==================== 11. 近 7 天入库柱状图 (weeklyOverview) ==================== */
+export function WeeklyOverviewWidget({
+  counts,
+  loading,
+  className,
+}: {
+  counts: number[]
+  loading: boolean
+  className?: string
+}) {
+  const safe = counts.length === 7 ? counts : Array.from({ length: 7 }, (_, i) => counts[i] ?? 0)
+  const total = safe.reduce((a, b) => a + b, 0)
+  const rawMax = Math.max(...safe, 1)
+  const niceMax = rawMax <= 4 ? 4 : Math.ceil(rawMax / 2) * 2
+  const midTick = Math.round(niceMax / 2)
+
+  const dayLabels = useMemo(() => {
+    const today = new Date()
+    return Array.from({ length: 7 }, (_, idx) => {
+      const d = new Date(today)
+      d.setDate(today.getDate() - (6 - idx))
+      return `${d.getMonth() + 1}/${d.getDate()}`
+    })
+  }, [])
+
+  return (
+    <DashboardCard
+      title="近 7 天入库"
+      className={cn('lg:col-span-4 min-h-[256px]', className)}
+      append={
+        <div className="flex items-center gap-2">
+          <span className="text-[18px] font-semibold tabular-nums text-[var(--fg-primary)]">{total}</span>
+          <Link to="/history" className="text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)]">
+            详情
+          </Link>
+        </div>
+      }
+    >
+      {loading ? (
+        <Skeleton className="h-44 w-full my-auto" />
+      ) : (
+        <div className="flex-1 flex flex-col justify-end pt-3">
+          <div className="flex items-stretch gap-2">
+            {/* 左 Y 轴刻度 */}
+            <div className="w-7 pb-2 flex flex-col justify-between text-right text-[10px] font-mono tabular-nums text-[var(--fg-muted)] select-none shrink-0">
+              <span>{niceMax}</span>
+              <span>{midTick}</span>
+              <span>0</span>
+            </div>
+
+            {/* 柱体区 + 水平虚线网格 */}
+            <div className="relative flex-1 h-[156px]">
+              <div className="pointer-events-none absolute inset-x-0 top-0 bottom-2 flex flex-col justify-between">
+                <div className="border-t border-dashed border-[var(--mp-hairline)]" />
+                <div className="border-t border-dashed border-[var(--mp-hairline)]" />
+                <div className="border-t border-[var(--mp-hairline)]" />
+              </div>
+              <div className="relative z-[1] h-full grid grid-cols-7 items-end gap-2 pb-2">
+                {safe.map((val, idx) => {
+                  const heightPct = val > 0 ? Math.max(8, Math.round((val / niceMax) * 100)) : 3
+                  return (
+                    <div
+                      key={idx}
+                      title={`${dayLabels[idx]}：入库 ${val} 项`}
+                      className="group h-full flex flex-col items-center justify-end gap-1"
+                    >
+                      <span className="text-[10.5px] font-mono tabular-nums text-[var(--fg-muted)] group-hover:text-[var(--fg-primary)] transition-colors">
+                        {val > 0 ? val : ''}
+                      </span>
+                      <div
+                        className={cn(
+                          'w-[62%] max-w-[26px] rounded-t-[8px] transition-all duration-300',
+                          val > 0
+                            ? 'bg-[var(--accent-primary)] group-hover:brightness-110'
+                            : 'bg-[var(--tile-hover-bg)]',
+                        )}
+                        style={{ height: `${heightPct}%` }}
+                      />
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          </div>
+
+          <div className="pt-2 pl-9 grid grid-cols-7 text-center text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
+            {dayLabels.map(d => (
+              <span key={d}>{d}</span>
+            ))}
+          </div>
+        </div>
+      )}
+    </DashboardCard>
+  )
+}
+
+/* ==================== 12~14. 交互式 SVG 平滑面积折线图 (cpu / memory / network) ==================== */
+interface AreaSeriesDef {
+  label: string
+  points: number[]
+  stroke: string
+  fillOpacity: number
+}
+
+function InteractiveSvgAreaChart({
+  series,
+  maxY,
+  formatY,
+}: {
+  series: AreaSeriesDef[]
+  maxY: number
+  formatY: (val: number) => string
+}) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null)
+  const containerRef = useRef<HTMLDivElement | null>(null)
+
+  const width = 320
+  const height = 132
+  const padTop = 10
+  const padBottom = 8
+  const padRight = 6
+  const plotW = width - padRight
+  const plotH = height - padTop - padBottom
+  const effectiveMax = Math.max(maxY, 1)
+
+  const normalizedSeries = useMemo(
+    () =>
+      series.map(s => {
+        const arr = s.points.length >= 2 ? s.points : [s.points[0] ?? 0, s.points[0] ?? 0]
+        const stepX = plotW / Math.max(arr.length - 1, 1)
+        const coords = arr.map((raw, i) => {
+          const val = Number.isFinite(raw) ? Math.max(0, raw) : 0
+          const clamped = Math.min(effectiveMax, val)
+          const x = i * stepX
+          const y = padTop + plotH - (clamped / effectiveMax) * plotH
+          return { x, y, val }
+        })
+        let line = `M ${coords[0].x.toFixed(1)} ${coords[0].y.toFixed(1)}`
+        for (let i = 1; i < coords.length; i++) {
+          const p0 = coords[i - 1]
+          const p1 = coords[i]
+          const cx = ((p0.x + p1.x) / 2).toFixed(1)
+          line += ` C ${cx} ${p0.y.toFixed(1)}, ${cx} ${p1.y.toFixed(1)}, ${p1.x.toFixed(1)} ${p1.y.toFixed(1)}`
+        }
+        const area = `${line} L ${coords[coords.length - 1].x.toFixed(1)} ${height - padBottom} L 0 ${height - padBottom} Z`
+        return { ...s, coords, line, area }
+      }),
+    [series, plotW, plotH, effectiveMax],
+  )
+
+  const pointCount = normalizedSeries[0]?.coords.length ?? 0
+
+  const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    const el = containerRef.current
+    if (!el || pointCount < 2) return
+    const rect = el.getBoundingClientRect()
+    const relX = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(rect.width, 1)))
+    const idx = Math.round(relX * (pointCount - 1))
+    setHoverIdx(Math.max(0, Math.min(pointCount - 1, idx)))
+  }
+
+  const activePointX = hoverIdx !== null && normalizedSeries[0]?.coords[hoverIdx] ? normalizedSeries[0].coords[hoverIdx].x : null
+  const tooltipLeftPct = activePointX !== null ? (activePointX / width) * 100 : 50
+
+  return (
+    <div className="flex items-stretch gap-2 select-none">
+      {/* 左侧 Y 轴 3 档刻度 */}
+      <div className="w-11 py-1 flex flex-col justify-between text-right text-[10px] font-mono tabular-nums text-[var(--fg-muted)] shrink-0 leading-none">
+        <span className="truncate">{formatY(effectiveMax)}</span>
+        <span className="truncate">{formatY(effectiveMax / 2)}</span>
+        <span className="truncate">{formatY(0)}</span>
+      </div>
+
+      {/* 图表交互区 */}
+      <div
+        ref={containerRef}
+        onMouseMove={handleMouseMove}
+        onMouseLeave={() => setHoverIdx(null)}
+        className="relative flex-1 min-w-0 h-[132px] cursor-crosshair"
+      >
+        <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" className="w-full h-full overflow-visible">
+          {/* 虚线水平参考网格 */}
+          {[0, 0.5, 1].map(ratio => {
+            const y = padTop + plotH * ratio
+            return (
+              <line
+                key={ratio}
+                x1={0}
+                x2={plotW}
+                y1={y}
+                y2={y}
+                stroke="var(--mp-hairline)"
+                strokeDasharray={ratio === 1 ? undefined : '4 4'}
+                strokeWidth={1}
+              />
+            )
+          })}
+
+          {normalizedSeries.map((s, idx) => (
+            <g key={idx}>
+              <path d={s.area} fill={s.stroke} fillOpacity={s.fillOpacity} />
+              <path d={s.line} fill="none" stroke={s.stroke} strokeWidth={2.4} strokeLinecap="round" />
+            </g>
+          ))}
+
+          {/* Hover 竖向虚线指示线 */}
+          {activePointX !== null && (
+            <line
+              x1={activePointX}
+              x2={activePointX}
+              y1={padTop}
+              y2={height - padBottom}
+              stroke="var(--fg-muted)"
+              strokeDasharray="3 3"
+              strokeWidth={1}
+            />
+          )}
+        </svg>
+
+        {/* 末端高亮圆点 & Hover 高亮节点（用 HTML 圆点避免 SVG preserveAspectRatio="none" 压扁圆） */}
+        {normalizedSeries.map((s, idx) => {
+          const targetIdx = hoverIdx !== null ? hoverIdx : s.coords.length - 1
+          const pt = s.coords[targetIdx]
+          if (!pt) return null
+          const leftPct = (pt.x / width) * 100
+          const topPct = (pt.y / height) * 100
+          return (
+            <span
+              key={idx}
+              style={{
+                left: `${leftPct}%`,
+                top: `${topPct}%`,
+                borderColor: s.stroke,
+              }}
+              className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 h-2.5 w-2.5 rounded-full bg-[var(--bg-surface)] border-[2.5px] shadow-sm"
+            />
+          )
+        })}
+
+        {/* Hover Tooltip */}
+        {hoverIdx !== null && (
+          <div
+            style={{
+              left: `${Math.min(Math.max(tooltipLeftPct, 16), 84)}%`,
+            }}
+            className="pointer-events-none absolute top-1 -translate-x-1/2 z-10 rounded-[7px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] px-2 py-1 text-[10.5px] font-mono tabular-nums whitespace-nowrap space-y-0.5"
+          >
+            {normalizedSeries.map((s, idx) => {
+              const pt = s.coords[hoverIdx]
+              if (!pt) return null
+              return (
+                <div key={idx} className="flex items-center gap-1.5 text-[var(--fg-primary)]">
+                  <span className="h-1.5 w-1.5 rounded-full shrink-0" style={{ backgroundColor: s.stroke }} />
+                  <span className="text-[var(--fg-muted)]">{s.label}</span>
+                  <span className="font-semibold">{formatY(pt.val)}</span>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function getWindowAverage(samples: number[], count: number): string {
+  const slice = samples.slice(-count)
+  if (slice.length === 0) return '0.0'
+  return (slice.reduce((a, b) => a + b, 0) / slice.length).toFixed(1)
+}
+
+export function CpuWidget({ history, className }: { history: number[]; className?: string }) {
+  const latest = history[history.length - 1] ?? 0
+  const peak = Math.max(latest, ...history, 0)
+  // 动态 Y 轴量程（低负载时不贴底，对齐老版 AnalyticsCpu.vue）
+  const dynamicMax = Math.min(100, Math.max(10, Math.ceil(peak / 10) * 10))
+  const averages = [
+    { label: '1m', value: getWindowAverage(history, 3) },
+    { label: '5m', value: getWindowAverage(history, 10) },
+    { label: '15m', value: getWindowAverage(history, 30) },
+  ]
+
+  return (
+    <DashboardCard
+      title="CPU 占用"
+      className={cn('lg:col-span-4 min-h-[256px]', className)}
+      append={
+        <span className="text-[20px] font-semibold font-mono tabular-nums text-[var(--fg-primary)]">
+          {latest.toFixed(1)}%
+        </span>
+      }
+    >
+      <div className="flex-1 flex flex-col justify-between gap-3">
+        <InteractiveSvgAreaChart
+          maxY={dynamicMax}
+          formatY={v => `${Math.round(v)}%`}
+          series={[{ label: 'CPU', points: history, stroke: 'var(--status-ok)', fillOpacity: 0.24 }]}
+        />
+        <div className="pt-2.5 border-t border-[var(--mp-hairline)] flex items-center justify-between gap-2 text-[11.5px] text-[var(--fg-secondary)] tabular-nums flex-wrap">
+          <span className="inline-flex items-center gap-1 text-[var(--fg-muted)]">
+            <Cpu className="h-3.5 w-3.5 text-[var(--status-ok)]" />
+            <span>均值</span>
+          </span>
+          <div className="flex items-center gap-3 font-mono">
+            {averages.map(avg => (
+              <span key={avg.label} className="inline-flex items-baseline gap-1">
+                <strong className="font-semibold text-[var(--fg-primary)]">{avg.value}%</strong>
+                <span className="text-[10.5px] text-[var(--fg-muted)]">{avg.label}</span>
+              </span>
+            ))}
+          </div>
+        </div>
+      </div>
+    </DashboardCard>
+  )
+}
+
+export function MemoryWidget({
+  history,
+  latest,
+  className,
+}: {
+  history: number[]
+  latest?: DashboardMemoryPayload
+  className?: string
+}) {
+  const pct = latest?.memory_usage ?? history[history.length - 1] ?? 0
+  const peak = Math.max(pct, ...history, 0)
+  const dynamicMax = Math.min(100, Math.max(20, Math.ceil(peak / 10) * 10))
+
+  return (
+    <DashboardCard
+      title="内存占用"
+      className={cn('lg:col-span-4 min-h-[256px]', className)}
+      append={
+        <span className="text-[20px] font-semibold font-mono tabular-nums text-[var(--fg-primary)]">
+          {pct > 0 ? `${pct.toFixed(1)}%` : formatBytes(latest?.process_memory)}
+        </span>
+      }
+    >
+      <div className="flex-1 flex flex-col justify-between gap-3">
+        <InteractiveSvgAreaChart
+          maxY={dynamicMax}
+          formatY={v => `${Math.round(v)}%`}
+          series={[{ label: '内存', points: history, stroke: 'var(--accent-primary)', fillOpacity: 0.24 }]}
+        />
+        <div className="pt-2.5 border-t border-[var(--mp-hairline)] flex items-center justify-between gap-2 text-[11.5px] text-[var(--fg-secondary)] tabular-nums">
+          <span className="inline-flex items-center gap-1">
+            <span className="h-2 w-2 rounded-full bg-[var(--accent-primary)]" />
+            进程 {formatBytes(latest?.process_memory)}
+          </span>
+          <span className="inline-flex items-center gap-1">
+            <MemoryStick className="h-3 w-3 text-[var(--status-info)]" />
+            保留 {formatBytes(latest?.process_sys)}
+          </span>
+        </div>
+      </div>
+    </DashboardCard>
+  )
+}
+
+function niceNetworkMax(peak: number): number {
+  const safe = Math.max(peak, 1024)
+  const unit = Math.pow(1024, Math.floor(Math.log(safe) / Math.log(1024)))
+  const scaled = safe / unit
+  const niceScaled = scaled <= 1 ? 1 : scaled <= 2 ? 2 : scaled <= 5 ? 5 : Math.ceil(scaled / 5) * 5
+  return niceScaled * unit
+}
+
+export function NetworkWidget({
+  upHistory,
+  downHistory,
+  className,
+}: {
+  upHistory: number[]
+  downHistory: number[]
+  className?: string
+}) {
+  const upNow = upHistory[upHistory.length - 1] ?? 0
+  const downNow = downHistory[downHistory.length - 1] ?? 0
+  const peak = Math.max(1024, ...upHistory, ...downHistory)
+  const dynamicMax = niceNetworkMax(peak)
+
+  return (
+    <DashboardCard
+      title="网络流量"
+      className={cn('lg:col-span-4 min-h-[256px]', className)}
+      append={
+        <span className="text-[16px] font-semibold font-mono tabular-nums text-[var(--fg-primary)]">
+          {formatSpeed(downNow)}
+        </span>
+      }
+    >
+      <div className="flex-1 flex flex-col justify-between gap-3">
+        <InteractiveSvgAreaChart
+          maxY={dynamicMax}
+          formatY={v => (v <= 0 ? '0' : formatSpeed(v).replace('/s', ''))}
+          series={[
+            { label: '上行', points: upHistory, stroke: 'var(--status-warn)', fillOpacity: 0.2 },
+            { label: '下行', points: downHistory, stroke: 'var(--status-info)', fillOpacity: 0.16 },
+          ]}
+        />
+        <div className="pt-2.5 border-t border-[var(--mp-hairline)] flex items-center justify-between gap-2 text-[11.5px] text-[var(--fg-secondary)] tabular-nums font-mono">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2 w-2 rounded-full bg-[var(--status-warn)]" />
+            上行 {formatSpeed(upNow)}
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <Network className="h-3 w-3 text-[var(--status-info)]" />
+            下行 {formatSpeed(downNow)}
+          </span>
+        </div>
+      </div>
+    </DashboardCard>
+  )
+}
+
+/* ==================== 15. 快捷工具 (quickActions) ==================== */
+export function QuickActionsWidget({
+  onOpenLogs,
+  onOpenShortcut,
+  className,
+}: {
+  onOpenLogs: () => void
+  onOpenShortcut?: (modal: ActiveShortcutModal) => void
+  className?: string
+}) {
+  const dispatchShortcut = (modal: ActiveShortcutModal) => {
+    if (onOpenShortcut) {
+      onOpenShortcut(modal)
+      return
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('mp:open-shortcut', { detail: modal }))
+    }
+  }
+
+  const tiles = [
+    { label: '名称识别', icon: ScanText, action: () => dispatchShortcut('recognize') },
+    { label: '自定义词表', icon: BookText, action: () => dispatchShortcut('words') },
+    { label: '规则测试', icon: FlaskConical, action: () => dispatchShortcut('ruletest') },
+    { label: '网络测试', icon: Wifi, action: () => dispatchShortcut('nettest') },
+    { label: '缓存管理', icon: Database, action: () => dispatchShortcut('cache') },
+    { label: '实时日志', icon: ScrollText, action: onOpenLogs },
+    { label: '模块自检', icon: ShieldCheck, action: () => dispatchShortcut('health:modules') },
+    { label: '定时服务', icon: Clock, action: () => dispatchShortcut('scheduler') },
+  ]
+
+  return (
+    <DashboardCard title="快捷工具" className={cn('lg:col-span-4', className)}>
+      <div className="grid grid-cols-2 gap-2">
+        {tiles.map(t => {
+          const Icon = t.icon
+          return (
+            <button
+              key={t.label}
+              type="button"
+              onClick={t.action}
+              className="mp-tile h-[38px] px-3 rounded-[8px] flex items-center gap-2 text-[13px] font-medium text-[var(--fg-primary)] cursor-pointer"
+            >
+              <Icon className="h-4 w-4 text-[var(--accent-primary)] shrink-0" />
+              <span className="truncate">{t.label}</span>
+            </button>
+          )
+        })}
+      </div>
+    </DashboardCard>
+  )
+}
+
+/* ==================== 16. 系统信息 (systemInfo) ==================== */
+export function SystemInfoWidget({ sys, loading }: { sys?: DashboardSystemPayload; loading: boolean }) {
+  return (
+    <DashboardCard title="系统信息" className="lg:col-span-4">
+      {loading ? (
+        <Skeleton className="h-28 w-full" />
+      ) : (
+        <div className="flex-1 flex flex-col justify-between gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-0 sm:divide-x sm:divide-[var(--mp-hairline)]">
+            <div className="sm:pr-3 min-w-0">
+              <div className="text-[11.5px] text-[var(--fg-muted)]">主机名</div>
+              <div className="mt-1 text-[13px] font-semibold text-[var(--fg-primary)] truncate mp-privacy">
+                {sys?.hostname || '—'}
+              </div>
+            </div>
+            <div className="sm:px-3 min-w-0">
+              <div className="text-[11.5px] text-[var(--fg-muted)]">操作系统</div>
+              <div className="mt-1 text-[13px] font-semibold font-mono text-[var(--fg-primary)] truncate">
+                {[sys?.os, sys?.arch].filter(Boolean).join('/') || '—'}
+              </div>
+            </div>
+            <div className="sm:pl-3 min-w-0">
+              <div className="text-[11.5px] text-[var(--fg-muted)]">运行时间</div>
+              <div className="mt-1 text-[13px] font-semibold font-mono tabular-nums text-[var(--fg-primary)] truncate">
+                {formatDuration(sys?.uptime_seconds)}
+              </div>
+            </div>
+          </div>
+
+          <div className="pt-2.5 border-t border-[var(--mp-hairline)] flex items-center justify-between gap-2 text-xs">
+            <span className="inline-flex items-center gap-1.5 text-[var(--fg-muted)]">
+              <Server className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+              <span>版本</span>
+              <span className="font-mono font-semibold text-[var(--fg-primary)]">{sys?.version || 'Neo-Go'}</span>
+            </span>
+            <span className="font-mono text-[11px] text-[var(--fg-muted)]">{sys?.go_version || ''}</span>
+          </div>
+        </div>
+      )}
+    </DashboardCard>
+  )
+}

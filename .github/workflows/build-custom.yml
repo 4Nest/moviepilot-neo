@@ -1,7 +1,6 @@
 name: Build moviepilot-neo Image
 
 on:
-  # beta 分支构建开发镜像；v* 标签构建正式版本；手动运行可选择发布 latest
   push:
     branches:
       - beta
@@ -14,20 +13,11 @@ on:
         required: true
         default: false
         type: boolean
-      notify_telegram:
-        description: '发布 latest 时同步发送 Telegram 频道通知'
-        required: false
-        default: true
-        type: boolean
 
 permissions:
   contents: read
   packages: write
 
-env:
-  FRONTEND_REPO: 4Nest/moviepilot-neo-frontend
-
-# 同一 ref 串行构建，避免并发推送造成标签乱序；正式镜像通过版本标签发布
 concurrency:
   group: ghcr-build-${{ github.ref }}
   cancel-in-progress: false
@@ -35,97 +25,70 @@ concurrency:
 jobs:
   quality:
     runs-on: ubuntu-latest
-    name: Tests and Static Checks
-    timeout-minutes: 20
+    name: Go & Web Quality Gates
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v5
-      - name: Validate release notes
-        run: |
-          app_version=$(python -c 'import runpy; print(runpy.run_path("version.py")["APP_VERSION"])')
-          test -s ".github/release-notes/${app_version}.md"
-      - name: Set up Python
-        uses: actions/setup-python@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
         with:
-          python-version: '3.12'
-          cache: pip
-      - name: Install dependencies
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          go-version: '1.27.5'
+          cache-dependency-path: |
+            go.sum
+            pkg/pluginsdk/go.sum
+
+      - name: Set up Node & pnpm
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build Web & Official Plugin UIs
         run: |
-          python -m pip install --upgrade pip setuptools wheel
-          gh release download "v0.2.9+neo.10" -R 4Nest/MoviePilot-Rust -p "*cp311*manylinux_2_17_x86_64*.whl" -D /tmp/wheels --clobber
-          pip install --no-index --find-links /tmp/wheels moviepilot-rust==0.2.9+neo.10
-          pip install -r requirements-dev.in
-      - name: Run tests
-        run: python -m pytest tests -q
-      - name: Run high-confidence static checks
-        run: pylint app/ --score=no
+          corepack enable
+          corepack prepare pnpm@10.28.2 --activate
+          cd web
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm vitest run src/plugin-runtime/pluginSecurityMount.test.tsx src/features/plugins/pluginsManagement.test.tsx tests/pluginRuntime.test.tsx
+          pnpm build
+          cd ../plugins/embyusermanager/ui && npm run build
+          cd ../../seedcleaner/ui && npm run build
+
+      - name: Run SDK & Go Tests (-race)
+        run: |
+          (cd pkg/pluginsdk && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -race -count=1 ./...)
+          CGO_ENABLED=0 go vet ./...
+          CGO_ENABLED=0 go test -race -p 4 -count=1 ./...
+
+      - name: Run NeoLex Corpus Benchmark Gate
+        run: CGO_ENABLED=0 go run ./cmd/mp-corpus bench --fail-on-gate
 
   build:
     needs: quality
     runs-on: ubuntu-latest
-    name: Build and Push GHCR Image
+    name: Build and Push Multi-Arch Image
     timeout-minutes: 45
     permissions:
-      contents: write
+      contents: read
       packages: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      # 与官方 build.yml 一致：稀疏检出 Wiki 的 plugin.md，生成默认插件市场配置
-      - name: Checkout Wiki Plugin Market
-        uses: actions/checkout@v4
-        with:
-          repository: jxxghp/MoviePilot-Wiki
-          ref: main
-          path: .build/moviepilot-wiki
-          sparse-checkout: plugin.md
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-
-      - name: Generate Plugin Market Default
-        run: |
-          python3 -m scripts.generate_plugin_market_default \
-            --wiki-file .build/moviepilot-wiki/plugin.md \
-            --config-file app/core/config.py
-
-
-      - name: Resolve immutable frontend asset
-        id: frontend
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          frontend_version=$(sed -n "s/^FRONTEND_VERSION\s*=\s*'\([^']*\)'/\1/p" version.py)
-          frontend_sha=$(gh api "repos/${FRONTEND_REPO}/commits/beta" --jq '.sha')
-          frontend_asset="dist-${frontend_sha}.zip"
-          frontend_asset_url="https://github.com/${FRONTEND_REPO}/releases/download/${frontend_version}/${frontend_asset}"
-          for attempt in $(seq 1 60); do
-            if curl -fsSIL "$frontend_asset_url" >/dev/null || gh api "repos/${FRONTEND_REPO}/releases/tags/${frontend_version}" --jq '.assets[].name' | grep -Fxq "$frontend_asset"; then
-              echo "sha=$frontend_sha" >> "$GITHUB_OUTPUT"
-              echo "asset=$frontend_asset" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            echo "Waiting for frontend asset ${frontend_asset} (${attempt}/60)"
-            sleep 10
-          done
-          echo "Frontend asset was not published: ${frontend_asset_url}" >&2
-          exit 1
-
-      - name: Resolve build identity
+      - name: Resolve Build Identity
         id: identity
         run: |
-          app_version=$(python3 -c 'import runpy; print(runpy.run_path("version.py")["APP_VERSION"])')
-          echo "version=$app_version" >> "$GITHUB_OUTPUT"
-          echo "built_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
-          if [[ "${GITHUB_REF}" == refs/tags/* || "${{ inputs.publish_latest }}" == "true" ]]; then
-            channel="release"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            version="${GITHUB_REF#refs/tags/}"
           else
-            channel="beta"
+            version="v2.0.0-go"
           fi
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-      # 同步构建 linux/amd64 与 linux/arm64 双架构纯净 Manifest（无 provenance/sbom 证明包装）
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "built_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Set Up QEMU
         uses: docker/setup-qemu-action@v3
 
@@ -171,24 +134,16 @@ jobs:
           tags: |
             type=raw,value=beta,enable=${{ github.ref == 'refs/heads/beta' }}
             type=ref,event=tag
-            type=raw,value=${{ steps.identity.outputs.version }},enable=${{ inputs.publish_latest == true }}
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') || inputs.publish_latest == true }}
 
-      # 关闭 provenance/sbom 证明索引包装，确保输出纯净双架构 Manifest（无 unknown/unknown attestation），
-      # 让飞牛 OS (fnOS)、群晖、ARM 设备及国内 Docker Hub 镜像源能准确比对 Digest 检测更新。
       - name: Build and Push Image
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: docker/Dockerfile
-          # 每个镜像绑定一个精确前端 commit 的不可变 Release 资产。
+          file: Dockerfile
           build-args: |
-            FRONTEND_REPO=${{ env.FRONTEND_REPO }}
-            FRONTEND_DIST_ASSET=${{ steps.frontend.outputs.asset }}
-            FRONTEND_DIST_TAG=${{ steps.frontend.outputs.sha }}
-            BACKEND_BUILD_SHA=${{ github.sha }}
-            FRONTEND_BUILD_SHA=${{ steps.frontend.outputs.sha }}
-            BUILD_CHANNEL=${{ steps.identity.outputs.channel }}
+            VERSION=${{ steps.identity.outputs.version }}
+            BUILD_SHA=${{ steps.identity.outputs.short_sha }}
             BUILD_TIME=${{ steps.identity.outputs.built_at }}
           platforms: |
             linux/amd64
@@ -202,100 +157,7 @@ jobs:
             org.opencontainers.image.version=${{ steps.identity.outputs.version }}
             org.opencontainers.image.created=${{ steps.identity.outputs.built_at }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.description=MoviePilot personal fork (moviepilot-neo), based on upstream v2
+            org.opencontainers.image.description=MoviePilot-Neo-Go single binary media automation engine
             org.opencontainers.image.licenses=GPL-3.0-only
-          cache-from: type=gha,scope=moviepilot-neo-docker
-          cache-to: type=gha,scope=moviepilot-neo-docker,mode=max
-
-      - name: Update release notes
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_latest == true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          app_version=$(python3 -c 'import runpy; print(runpy.run_path("version.py")["APP_VERSION"])')
-          notes_file=".github/release-notes/${app_version}.md"
-          if [[ "${{ inputs.publish_latest }}" == "true" ]]; then
-            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${app_version}" >/dev/null 2>&1; then
-              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${app_version}" \
-                -f sha="$GITHUB_SHA" -F force=true >/dev/null
-            else
-              gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
-                -f ref="refs/tags/${app_version}" -f sha="$GITHUB_SHA" >/dev/null
-            fi
-          fi
-          if gh release view "$app_version" >/dev/null 2>&1; then
-            gh release edit "$app_version" --target "$GITHUB_SHA" --title "$app_version" --latest --notes-file "$notes_file"
-          else
-            gh release create "$app_version" --target "$GITHUB_SHA" --title "$app_version" \
-              --latest --notes-file "$notes_file"
-          fi
-
-  notify:
-    needs: build
-    if: >-
-      github.repository == '4Nest/moviepilot-neo'
-      && (
-        startsWith(github.ref, 'refs/tags/v')
-        || (
-          inputs.publish_latest == true
-          && inputs.notify_telegram != false
-          && inputs.notify_telegram != 'false'
-        )
-      )
-    runs-on: ubuntu-latest
-    name: Notify Telegram Release Channel
-    environment: TELEGRAM_RELEASE_BOT_TOKEN
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-
-      - name: Prepare release announcement
-        run: |
-          app_version=$(python -c 'import runpy; print(runpy.run_path("version.py")["APP_VERSION"])')
-          python -m scripts.telegram_release prepare \
-            --version "$app_version" \
-            --repository "$GITHUB_REPOSITORY" \
-            --notes-file ".github/release-notes/${app_version}.md" \
-            --output "$RUNNER_TEMP/telegram-release.json" \
-            --rich-output "$RUNNER_TEMP/telegram-release-rich.json"
-
-      - name: Send release announcement
-        shell: bash
-        env:
-          TELEGRAM_RELEASE_BOT_TOKEN: ${{ secrets.TELEGRAM_RELEASE_BOT_TOKEN }}
-        run: |
-          if [[ -z "$TELEGRAM_RELEASE_BOT_TOKEN" ]]; then
-            echo '::error::正式版已发布，但缺少 TELEGRAM_RELEASE_BOT_TOKEN；请检查同名 Environment 中的 Secret 后重试此通知任务。'
-            exit 1
-          fi
-          # 优先通过 Bot API 10.1+ sendRichMessage 发送富文本公告；仅在服务端明确返回业务拒绝（ok=false）时降级经典 HTML，
-          # POST 超时或网络异常绝不盲目重试，避免频道重复公告。
-          curl --silent --show-error --connect-timeout 10 --max-time 30 \
-            --request POST --header 'Content-Type: application/json' \
-            --data-binary "@$RUNNER_TEMP/telegram-release-rich.json" \
-            --output "$RUNNER_TEMP/telegram-rich-response.json" \
-            "https://api.telegram.org/bot${TELEGRAM_RELEASE_BOT_TOKEN}/sendRichMessage"
-          if rich_summary=$(python -m scripts.telegram_release check --mode rich \
-            --response-file "$RUNNER_TEMP/telegram-rich-response.json"); then
-            printf '%s\n' "$rich_summary" | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          if ! python -m scripts.telegram_release should-fallback \
-            --response-file "$RUNNER_TEMP/telegram-rich-response.json"; then
-            exit 1
-          fi
-          curl --silent --show-error --connect-timeout 10 --max-time 30 \
-            --request POST --header 'Content-Type: application/json' \
-            --data-binary "@$RUNNER_TEMP/telegram-release.json" \
-            --output "$RUNNER_TEMP/telegram-response.json" \
-            "https://api.telegram.org/bot${TELEGRAM_RELEASE_BOT_TOKEN}/sendMessage"
-          python -m scripts.telegram_release check --mode legacy \
-            --response-file "$RUNNER_TEMP/telegram-response.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          cache-from: type=gha,scope=moviepilot-neo-go-docker
+          cache-to: type=gha,scope=moviepilot-neo-go-docker,mode=max

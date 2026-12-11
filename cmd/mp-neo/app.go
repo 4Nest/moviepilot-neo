@@ -1,0 +1,2536 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/4Nest/moviepilot-neo-go/internal/api"
+	"github.com/4Nest/moviepilot-neo-go/internal/auth"
+	"github.com/4Nest/moviepilot-neo-go/internal/cache"
+	"github.com/4Nest/moviepilot-neo-go/internal/chain"
+	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
+	"github.com/4Nest/moviepilot-neo-go/internal/config"
+	"github.com/4Nest/moviepilot-neo-go/internal/db"
+	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
+	"github.com/4Nest/moviepilot-neo-go/internal/eventbus"
+	"github.com/4Nest/moviepilot-neo-go/internal/filter"
+	"github.com/4Nest/moviepilot-neo-go/internal/indexer"
+	"github.com/4Nest/moviepilot-neo-go/internal/keylock"
+	"github.com/4Nest/moviepilot-neo-go/internal/logging"
+	"github.com/4Nest/moviepilot-neo-go/internal/mcp"
+	"github.com/4Nest/moviepilot-neo-go/internal/mediaserver"
+	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
+	"github.com/4Nest/moviepilot-neo-go/internal/metainfo"
+	"github.com/4Nest/moviepilot-neo-go/internal/metainfo/extmodel"
+	"github.com/4Nest/moviepilot-neo-go/internal/notify"
+	"github.com/4Nest/moviepilot-neo-go/internal/pluginhost"
+	"github.com/4Nest/moviepilot-neo-go/internal/scheduler"
+	"github.com/4Nest/moviepilot-neo-go/internal/strm"
+	"github.com/4Nest/moviepilot-neo-go/internal/workflow"
+)
+
+const (
+	// 原版公开只读元数据 API Key 兜底（当 systemconfig 与环境未显式配置时自动启用）
+	defaultTMDBAPIKey   = "db55323b8d3e4154498498a75642b381"
+	defaultTVDBV4APIKey = "ed2aa66b-7899-4677-92a7-67bc9ce3d93a"
+)
+
+// App 持有 MoviePilot-Neo-Go 单二进制全部 L1~L4 运行期实例与优雅停机资源。
+type App struct {
+	Bootstrap      *config.BootstrapConfig
+	Config         *config.Manager
+	DB             *db.DB
+	Logs           *logging.Manager
+	Cache          cache.Store
+	Bus            *eventbus.Bus
+	Auth           *auth.Service
+	APIServer      *api.Server
+	Scheduler      *scheduler.Scheduler
+	Cloud115       *cloud115.Client
+	StrmWriter     *strm.Writer
+	PluginMgr      *pluginhost.Manager
+	Notifier       *notify.Dispatcher
+	TGHandler      *notify.TelegramInteractionHandler
+	Downloader     *downloader.MultiManager
+	MediaServer    *mediaserver.Manager
+	TMDBClient     *metadata.TMDBClient
+	MetaAggregator *metadata.Aggregator
+	TransferChain  *chain.TransferChain
+	SubscribeChain *chain.SubscribeChain
+	SubscribeRepo  *chain.DBSubscribeRepository
+	NeoWarpCtrl    *neoWarpController
+	SubUnbind      func()
+	EventUnsubs    []func()
+}
+
+// AppOptions 允许测试与后续扩展（如 Phase 2 NeoLex v2 / Filter 引擎）注入自定义依赖。
+type AppOptions struct {
+	ConfigDir     string
+	EchoStderr    bool
+	DisablePlugins bool
+	Recognizer    domain.MediaRecognizer
+	Filter        domain.TorrentFilter
+}
+
+// BuildApp 完成 Phase 1/3/4/5 全量底座与业务引擎装配（同时预留 L0 MediaRecognizer / TorrentFilter 挂点）。
+func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
+	// 1. 加载纯引导配置（只读解析 app.env，绝不改写原文件）
+	boot, err := config.LoadBootstrap(opts.ConfigDir)
+	if err != nil {
+		return nil, fmt.Errorf("加载启动配置失败: %w", err)
+	}
+	if err := os.MkdirAll(boot.ConfigDir, 0o755); err != nil {
+		return nil, fmt.Errorf("创建配置目录失败: %w", err)
+	}
+
+	// 2. 初始化 NeoLog v2（13 隔离板块 + JSONL + zstd 归档）
+	logMgr, err := logging.NewManager(logging.Config{
+		LogDir:       boot.LogDir,
+		DefaultLevel: "INFO",
+		EchoStderr:   opts.EchoStderr,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("初始化 NeoLog v2 失败: %w", err)
+	}
+	sysLog := logMgr.Logger(domain.ScopeSystem)
+
+	// 3. 初始化数据库读写分离双池（存量 user.db 自动 VACUUM INTO 快照留 3 份）
+	database, err := db.Open(ctx, db.Config{
+		Type:           boot.DBType,
+		SQLitePath:     boot.DBSQLitePath,
+		WALEnable:      boot.DBWALEnable,
+		PGHost:         boot.DBPGHost,
+		PGPort:         boot.DBPGPort,
+		PGDatabase:     boot.DBPGDatabase,
+		PGUsername:     boot.DBPGUsername,
+		PGPassword:     boot.DBPGPassword,
+		PGSSLMode:      boot.DBPGSSLMode,
+		PoolSize:       boot.DBPoolSize,
+		MaxOverflow:    boot.DBMaxOverflow,
+		PoolRecycleSec: boot.DBPoolRecycle,
+		AutoBackupKeep: 3,
+	})
+	if err != nil {
+		_ = logMgr.Close(context.Background())
+		return nil, fmt.Errorf("初始化数据库失败: %w", err)
+	}
+	if database.LastBackupPath != "" {
+		sysLog.InfoContext(ctx, "检测到存量 SQLite 数据库，已完成自动在线快照备份", "backup_path", database.LastBackupPath)
+	}
+
+	// 4. 首次启动只读吸收旧 app.env 业务配置进 systemconfig 并记录废弃项清理
+	cfgMgr := config.NewManager(boot, database)
+	if report, err := cfgMgr.AbsorbLegacyEnv(ctx); err != nil {
+		sysLog.WarnContext(ctx, "只读吸收旧 app.env 遇到警告", "error", err.Error())
+	} else {
+		if len(report.AbsorbedKeys) > 0 {
+			sysLog.InfoContext(ctx, "已完成旧 app.env 业务配置只读吸收至 systemconfig（原文件未修改）", "absorbed_count", len(report.AbsorbedKeys))
+		}
+		if len(report.IgnoredDeprecated) > 0 {
+			sysLog.InfoContext(ctx, "已自动忽略历史废弃配置项", "deprecated_keys", report.IgnoredDeprecated)
+		}
+	}
+
+	// 5. 初始化 L1 通用设施（Cache / EventBus / KeyLock）与 Phase 2 识别/过滤/二级分类引擎
+	lruCache := cache.NewShardedLRU(4096, 16)
+	bus := eventbus.New(512)
+	pathMutex := keylock.NewPathMutex()
+	subLock := keylock.NewSubscribeLock()
+
+	// 5a. 自动执行存量过滤规则无损迁移（CustomFilterRules/UserFilterRuleGroups -> StructuredFilterProfiles，二次幂等跳过）
+	if migReport, migErr := filter.MigrateFromStore(ctx, database); migErr != nil {
+		sysLog.WarnContext(ctx, "存量过滤规则迁移出现警告", "error", migErr.Error())
+	} else if migReport != nil && !migReport.AlreadyMigrated && migReport.MigratedCount > 0 {
+		sysLog.InfoContext(ctx, "已完成存量过滤规则组无损迁移", "migrated_count", migReport.MigratedCount)
+	}
+
+	lexEngine := metainfo.NewEngine(api.LoadNeoLexOptions(ctx, database))
+	extClient := extmodel.NewClient(api.LoadExtModelConfig(ctx, database))
+	var recognizer domain.MediaRecognizer = extmodel.NewHybridRecognizer(lexEngine, extClient)
+	if opts.Recognizer != nil {
+		recognizer = opts.Recognizer
+	}
+	filterEngine := filter.NewEngine(api.LoadStructuredFilterProfiles(ctx, database))
+	filterEngine.SetCustomRules(api.LoadCustomFilterRules(ctx, database))
+	var torrentFilter domain.TorrentFilter = filterEngine
+	if opts.Filter != nil {
+		torrentFilter = opts.Filter
+	}
+	catMatcher, catErr := metainfo.NewCategoryMatcherFromFile(filepath.Join(boot.ConfigDir, "category.yaml"), api.DefaultCategoryYAML)
+	if catErr != nil {
+		sysLog.WarnContext(ctx, "初始化二级分类 category.yaml 警告", "error", catErr.Error())
+	}
+	localProber := metainfo.NewLocalProber(metainfo.ProbeOptions{})
+
+	// 6. 初始化 L2 站点包、离线宽限站点认证（零阻塞启动）与健康哨兵
+	siteReg, err := indexer.NewBundleRegistry(boot.ConfigDir)
+	if err != nil {
+		sysLog.WarnContext(ctx, "加载站点资产包警告（将以空包继续）", "error", err.Error())
+	}
+	siteAuthMgr := indexer.NewSiteAuthManager(indexer.SiteAuthOptions{
+		Registry:  siteReg,
+		Store:     database,
+		Events:    bus,
+		SecretKey: boot.SecretKey,
+		SiteCookieLookup: func(lookupCtx context.Context, dom string) (string, string) {
+			rows, lerr := database.ListSites(lookupCtx)
+			if lerr != nil {
+				return "", ""
+			}
+			want := indexer.NormalizeDomain(dom)
+			for _, row := range rows {
+				if !row.IsActive {
+					continue
+				}
+				if indexer.NormalizeDomain(row.Domain) == want || indexer.NormalizeDomain(row.URL) == want {
+					if strings.TrimSpace(row.Cookie) != "" {
+						return row.Cookie, row.UA
+					}
+				}
+			}
+			return "", ""
+		},
+	})
+	// 零启动网络阻塞验签：命中 30 天 HMAC 宽限票据毫秒解锁 auth_level=2 并后台异步复验
+	if st := siteAuthMgr.Bootstrap(ctx); st.AuthLevel >= 2 {
+		sysLog.InfoContext(ctx, "站点认证启动验签通过", "auth_level", st.AuthLevel, "in_grace_mode", st.InGraceMode)
+	}
+	siteSentinel := indexer.NewSiteHealthSentinel(bus)
+	siteSentinel.SetLogger(logMgr.Logger(domain.ScopeSearch))
+	spiderReg := indexer.NewSpiderRegistry(nil, nil)
+	userDataEng := indexer.NewUserDataEngine(nil)
+	searchEng := indexer.NewSearchEngine(spiderReg, siteSentinel)
+	searchEng.SetLogger(logMgr.Logger(domain.ScopeSearch))
+
+	// 7. 初始化 L2 认证服务（接入 SiteAuthProvider；优先承接 Web 设置页保存过的 API_TOKEN）
+	if rawTok, ok, _ := database.GetConfig(ctx, config.EnvConfigKeyPrefix+"API_TOKEN"); ok {
+		if s, isStr := rawTok.(string); isStr && strings.TrimSpace(s) != "" {
+			boot.APIToken = strings.TrimSpace(s)
+		}
+	}
+	authSvc := auth.NewService(boot, database, logMgr, nil, siteAuthMgr)
+	if err := authSvc.EnsureDefaultAdmin(ctx); err != nil {
+		_ = database.Close()
+		_ = logMgr.Close(context.Background())
+		return nil, fmt.Errorf("初始化超级管理员失败: %w", err)
+	}
+
+	// 8. 初始化 L2 通知中心（1000 容量有界异步队列；必须使用独立长生命周期 ctx，避免启动 startupCtx 取消提前杀死异步发送 Worker）
+	notifier := notify.NewDispatcher(notify.QueueOptions{
+		Capacity: notify.DefaultQueueCapacity,
+		Logger:   logMgr.Logger(domain.ScopeNotification),
+	})
+	tgClient := loadNotifiersFromDB(ctx, database, notifier, sysLog)
+	notifier.Start(context.Background())
+	tplSandbox := notify.NewTemplateSandbox()
+
+	// 9. 初始化 L2 下载器、全源元数据聚合器（TMDB/Douban/Bangumi/AniList/TVDB）、媒体服务器管理器
+	dlMgr := downloader.NewMultiManager(nil)
+	dlMgr.SetLogger(logMgr.Logger(domain.ScopeDownload))
+	loadDownloadersFromDB(ctx, database, dlMgr, sysLog)
+	loadDownloaderTagPoliciesFromDB(ctx, database, cfgMgr, dlMgr, sysLog)
+
+	tmdbKey := strings.TrimSpace(cfgMgr.GetString(ctx, "TMDB_API_KEY", ""))
+	if tmdbKey == "" {
+		tmdbKey = defaultTMDBAPIKey
+	}
+	tvdbKey := strings.TrimSpace(cfgMgr.GetString(ctx, "TVDB_V4_API_KEY", ""))
+	if tvdbKey == "" {
+		tvdbKey = defaultTVDBV4APIKey
+	}
+	tmdbCli := metadata.NewTMDBClient(metadata.TMDBConfig{APIKeyOrToken: tmdbKey})
+	tvdbCli := metadata.NewTVDBClient(metadata.TVDBConfig{APIKey: tvdbKey})
+	doubanCli := metadata.NewDoubanClient(metadata.DoubanConfig{})
+	bangumiCli := metadata.NewBangumiClient(metadata.BangumiConfig{})
+	anilistCli := metadata.NewAniListClient(metadata.AniListConfig{})
+	metaAgg := metadata.NewAggregator(metadata.AggregatorConfig{
+		TMDB:    tmdbCli,
+		TVDB:    tvdbCli,
+		Douban:  doubanCli,
+		Bangumi: bangumiCli,
+		AniList: anilistCli,
+		Logger:  logMgr.Logger(domain.ScopeMetadata),
+	})
+
+	msMgr := mediaserver.NewManager(30*time.Second, bus)
+	msMgr.SetLogger(logMgr.Logger(domain.ScopeMediaServer))
+	loadMediaServersFromDB(ctx, database, msMgr, sysLog)
+
+	// 10. 初始化 L2 115 客户端、目录树同步、STRM 套件与 Emby 删片二次确认处理器
+	oauthServerURL := strings.TrimSpace(os.Getenv("U115_AUTH_SERVER"))
+	if oauthServerURL == "" {
+		if v, ok, _ := database.GetConfig(ctx, "U115_AUTH_SERVER"); ok {
+			if s, isStr := v.(string); isStr && strings.TrimSpace(s) != "" {
+				oauthServerURL = strings.TrimSpace(s)
+			}
+		}
+	}
+	cloud115Log := logMgr.Logger(domain.ScopeCloud115)
+	cloudClient := cloud115.NewClient(cloud115.Config{
+		StorageSlug:    "u115",
+		OAuthServerURL: oauthServerURL,
+		EventPublisher: bus,
+		Notifier:       notifier,
+		TreeStore:      api.NewDBCloudTreeStore(database),
+		OfflineStore:   api.NewDBOfflineTaskStore(database),
+		Logger:         cloud115Log,
+		OnOpenAPITokenUpdate: func(cred cloud115.OpenAPICredential) {
+			api.PersistCloud115OpenAPIToDB(database, cred)
+		},
+		OnCookieUpdate: func(app cloud115.CookieChannelApp, cookie string) {
+			api.PersistCloud115CookieToDB(database, app, cookie)
+		},
+	})
+	api.LoadCloud115CredentialsFromDB(ctx, database, cloudClient)
+	treeSync := cloud115.NewTreeSynchronizer(cloudClient, nil)
+	treeSync.SetLogger(cloud115Log)
+
+	defaultMediaRoot := filepath.Join(boot.ConfigDir, "media")
+	localRoot := resolveLocalLibraryRoot(ctx, database, defaultMediaRoot)
+	defaultStrmRoot := filepath.Join(boot.ConfigDir, "strm")
+	defaultRedirectBaseURL := buildDefaultRedirectBaseURL(boot.Host, boot.Port)
+	strmRtCfg := api.LoadStrmRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL)
+
+	projector := domain.PathProjector{
+		LocalRoot: localRoot,
+		CloudRoot: "/media",
+		StrmRoot:  strmRtCfg.StrmOutputDir,
+	}
+	strmWriter := strm.NewWriter(strm.WriterConfig{
+		Projector:       projector,
+		RedirectBaseURL: strmRtCfg.EffectiveRedirectURL,
+		URLTemplate:     strmRtCfg.StrmURLTemplate,
+		SigningSecret:   boot.ResourceSecretKey,
+		Store:           database,
+		Refresher:       msMgr,
+		Publisher:       bus,
+		Logger:          cloud115Log,
+	})
+	strmProber := strm.NewMediaInfoProber(database, cloudClient)
+	auditChecker := newCloudExistenceChecker(database, cloudClient, true)
+	healChecker := newCloudExistenceChecker(database, cloudClient, false)
+	strmAuditor := strm.NewAuditor(strmWriter, database, projector, strm.DefaultLibraryPartitions, auditChecker)
+	strmAuditor.SetLogger(cloud115Log)
+	strmGenerator := newStrmGenerator(strmWriter, database, cloudClient, cloud115Log)
+	shareMounter := strm.NewShareMounter(strmWriter, database)
+	playHealth := strm.NewPlayHealthMonitor(strmWriter, database, healChecker, 3)
+	playHealth.SetLogger(cloud115Log)
+	redirectHandler := strm.NewRedirectHandler(cloudClient, database, playHealth, boot.ResourceSecretKey)
+	redirectHandler.SetLogger(cloud115Log)
+
+	syncDelCfg := api.LoadSyncDeleteRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL)
+	webhookProc := &mediaserver.WebhookProcessor{
+		DeleteConfirmEnabled: syncDelCfg.Enabled,
+		ConfirmStore:         api.NewDBDeleteConfirmStore(database),
+		StrmStore:            database,
+		FindStrmsByPrefix:    database.ListStrmByPathPrefix,
+		Notifier:             notifier,
+		Publisher:            bus,
+		Logger:               logMgr.Logger(domain.ScopeMediaServer),
+		OnExecuteDelete: func(delCtx context.Context, rec *mediaserver.DeleteConfirmRecord, deleteCloud bool) error {
+			// 支持单条 .strm 以及整季/整剧/电影目录前缀批量同步删除
+			var targets []domain.StrmRecord
+			if rec.StrmPath != "" {
+				if list, err := database.ListStrmByPathPrefix(delCtx, rec.StrmPath); err == nil && len(list) > 0 {
+					targets = list
+				}
+			}
+			if len(targets) > 0 {
+				var firstErr error
+				seenCloud := make(map[string]bool)
+				for _, item := range targets {
+					if item.StrmPath != "" {
+						if err := strmWriter.SafeDeleteStrm(delCtx, item.StrmPath); err != nil {
+							_ = os.Remove(item.StrmPath)
+							_ = database.DeleteStrmByPath(delCtx, item.StrmPath)
+						}
+					}
+					if deleteCloud && item.CloudPath != "" && !seenCloud[item.CloudPath] {
+						seenCloud[item.CloudPath] = true
+						if cItem, err := cloudClient.GetItemStrict(delCtx, item.CloudPath); err == nil && cItem != nil {
+							if derr := cloudClient.Delete(delCtx, *cItem); derr != nil && firstErr == nil {
+								firstErr = derr
+							}
+						}
+					}
+				}
+				return firstErr
+			}
+			if rec.StrmPath != "" {
+				if err := strmWriter.SafeDeleteStrm(delCtx, rec.StrmPath); err != nil {
+					_ = os.Remove(rec.StrmPath)
+					_ = database.DeleteStrmByPath(delCtx, rec.StrmPath)
+				}
+			}
+			if deleteCloud && rec.CloudPath != "" {
+				if item, err := cloudClient.GetItemStrict(delCtx, rec.CloudPath); err == nil && item != nil {
+					return cloudClient.Delete(delCtx, *item)
+				}
+			}
+			return nil
+		},
+	}
+	webhookProc.SetSyncDeletePolicy(syncDelCfg.ToPolicy())
+
+	// 11. 初始化 Neo-Warp Emby/Jellyfin 302 反代控制器（若数据库或环境变量启用则自动拉起独立端口）
+	neoWarpCtrl := newNeoWarpController(boot.ResourceSecretKey, cloudClient, database, msMgr, logMgr)
+	autoStartNeoWarpIfConfigured(ctx, database, neoWarpCtrl, sysLog)
+
+	// 12. 初始化 L3 业务编排链（Site / Media / Search / Transfer / Subscribe）
+	siteRepo := chain.NewDBSiteRepository(database)
+	subRepo := chain.NewDBSubscribeRepository(database)
+	transferStore := chain.NewDBTransferHistoryStore(database)
+
+	siteChain := chain.NewSiteChain(siteReg, siteAuthMgr, siteSentinel, userDataEng, siteRepo)
+	siteChain.SetLogger(logMgr.Logger(domain.ScopeSearch))
+	metaAdapter := chain.NewMetadataAggregatorAdapter(metaAgg, tmdbCli)
+	dlAdapter := chain.NewDownloaderDispatcherAdapter(dlMgr).WithHistoryDB(database).WithLogger(logMgr.Logger(domain.ScopeDownload))
+	mediaChain := chain.NewMediaChain(recognizer, metaAdapter)
+	if catMatcher != nil {
+		mediaChain.SetCategorizer(catMatcher.MatchMediaInfo)
+	}
+	searchChain := chain.NewSearchChain(siteChain, searchEng, recognizer, torrentFilter)
+	searchChain.SetLogger(logMgr.Logger(domain.ScopeSearch))
+	uploadPol := api.LoadCloud115UploadPolicy(ctx, database)
+	transferChain := chain.NewTransferChain(chain.TransferChainDeps{
+		Projector:  projector,
+		PathMutex:  pathMutex,
+		LocalExec:  &localTransferExecutor{},
+		CloudExec:  &cloudExecAdapter{client: cloudClient},
+		StrmWriter: &strmWriterAdapter{writer: strmWriter},
+		StrmPathResolver: func(cloudPath string, rel domain.MediaRelPath, proj domain.PathProjector) string {
+			curCfg := api.LoadStrmRuntimeConfig(context.Background(), database, defaultStrmRoot, defaultRedirectBaseURL)
+			return api.ResolveStrmPathForCloud(cloudPath, rel, curCfg, proj)
+		},
+		StrmFollowSubtitles: func() bool {
+			return api.LoadStrmRuntimeConfig(context.Background(), database, defaultStrmRoot, defaultRedirectBaseURL).StrmFollowSubtitles
+		},
+		Prober:       &localProberAdapter{prober: localProber},
+		StrmStore:    database,
+		HistoryStore: transferStore,
+		Refresher:    msMgr,
+		Events:       bus,
+		Logger:       logMgr.Logger(domain.ScopeTransfer),
+		UploadPolicy: &uploadPol,
+	})
+	applyStrmRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL, localRoot, strmWriter, strmAuditor, treeSync, transferChain)
+
+	// 13. 初始化 Go 插件宿主（扫描 <CONFIG_DIR>/plugins，注入阶段 A/B 全量能力桥与 EventBus，挂载 auth.SetPluginHooks，超管自动豁免）
+	var pluginMgr *pluginhost.Manager
+	var pluginCaps pluginhost.Capabilities
+	if !opts.DisablePlugins {
+		pluginCaps = api.NewFullPluginCapabilities(api.PluginCapabilitiesDeps{
+			DB:                     database,
+			Logs:                   logMgr,
+			Bus:                    bus,
+			Downloader:             dlMgr,
+			MediaServer:            msMgr,
+			SubscribeChain:         nil,
+			SubscribeRepo:          subRepo,
+			Notifier:               notifier,
+			Cloud115:               cloudClient,
+			StrmWriter:             strmWriter,
+			Recognizer:             recognizer,
+			MediaChain:             mediaChain,
+			TMDB:                   tmdbCli,
+			DefaultMediaRoot:       defaultMediaRoot,
+			DefaultStrmRoot:        defaultStrmRoot,
+			DefaultRedirectBaseURL: defaultRedirectBaseURL,
+			StreamSignSecret:       boot.ResourceSecretKey,
+		})
+		pm, pmErr := pluginhost.NewManager(pluginhost.Config{
+			PluginsDir:         filepath.Join(boot.ConfigDir, "plugins"),
+			ConfigDir:          boot.ConfigDir,
+			CoreVersion:        config.AppVersion,
+			Superuser:          boot.Superuser,
+			ProxySignSecret:    []byte(boot.ResourceSecretKey),
+			EnableInternalCron: true,
+		}, pluginCaps)
+		if pmErr != nil {
+			sysLog.WarnContext(ctx, "初始化插件宿主警告", "error", pmErr.Error())
+		} else {
+			pluginMgr = pm
+			authSvc.SetPluginHooks(pluginMgr)
+			if err := pluginMgr.StartAll(ctx); err != nil {
+				sysLog.WarnContext(ctx, "启动外挂插件子进程存在警告", "error", err.Error())
+			}
+		}
+	}
+
+	// 14. 初始化 SubscribeChain（接通 EventBus 全通道入库自动回消，并回填插件宿主订阅能力）
+	var pluginHooks domain.PluginHookInvoker
+	if pluginMgr != nil {
+		pluginHooks = pluginMgr
+	}
+	subChain := chain.NewSubscribeChain(chain.SubscribeChainDeps{
+		Repo:        subRepo,
+		Dispatcher:  dlAdapter,
+		SearchChain: searchChain,
+		MediaChain:  mediaChain,
+		Recognizer:  recognizer,
+		Filter:      torrentFilter,
+		StrmStore:   database,
+		PluginHooks: pluginHooks,
+		Events:      bus,
+		SubLock:     subLock,
+		Logger:      logMgr.Logger(domain.ScopeSubscribe),
+		DefaultSiteIDs: func(c context.Context) []int64 {
+			if ids, _ := loadRssSiteIDsFromDB(c, database, siteChain); len(ids) > 0 {
+				return ids
+			}
+			return loadIndexerSiteIDsFromDB(c, database, siteChain)
+		},
+		CalendarEarlyDaysFunc: func(c context.Context) int {
+			if database == nil {
+				return 0
+			}
+			if raw, ok, err := database.GetConfig(c, "SubscribeCalendarEarlyDays"); err == nil && ok && raw != nil {
+				return parseFlexInt(raw)
+			}
+			return 0
+		},
+	})
+	api.BindPluginSubscribeChain(pluginCaps, subChain)
+	subUnbind := subChain.BindEvents(bus)
+
+	// 15. 初始化工作流 DAG 执行器、Simulate 沙盒与 11 项内置防重入调度器
+	wfReg := workflow.NewRegistry()
+	wfDeps := &workflow.ActionDeps{
+		ConfigStore:    database,
+		Recognizer:     recognizer,
+		TorrentFilter:  torrentFilter,
+		PluginGateway:  pluginMgr,
+		PluginActions:  api.NewWorkflowPluginActionAdapter(pluginMgr),
+		EventPublisher: bus,
+		Notifier:       notifier,
+		Logger:         logMgr.Logger(domain.ScopeWorkflow),
+		Superuser:      boot.Superuser,
+	}
+	wfEngine := workflow.NewEngine(wfReg, wfDeps)
+	wfSim := workflow.NewSimulator(wfReg, wfDeps)
+
+	sched := scheduler.New(scheduler.Options{
+		HistoryStore:   api.NewDBSchedulerHistoryStore(database),
+		KeepPerJob:     scheduler.DefaultHistoryKeepPerJob,
+		EventPublisher: bus,
+		Logger:         logMgr.Logger,
+	})
+	tfJobDeps := transferJobDeps{
+		DB:               database,
+		Config:           cfgMgr,
+		Downloader:       dlMgr,
+		MediaChain:       mediaChain,
+		Recognizer:       recognizer,
+		CategoryMatcher:  catMatcher,
+		TransferChain:    transferChain,
+		SubscribeChain:   subChain,
+		SubscribeRepo:    subRepo,
+		EventBus:         bus,
+		DefaultMediaRoot: defaultMediaRoot,
+		Logger:           logMgr.Logger(domain.ScopeTransfer),
+	}
+	registerBuiltinSchedulerJobs(sched, siteChain, subChain, subRepo, mediaChain, treeSync, strmWriter, strmAuditor, strmProber, cloudClient, transferChain, defaultMediaRoot, defaultStrmRoot, defaultRedirectBaseURL, cfgMgr, lruCache, bus, lexEngine, database, tfJobDeps, cloud115Log)
+	sched.Start()
+
+	// 16. 初始化 Telegram 统一交互回调分发器（#34/#35：删片三按钮 + EmbyUserManager 审批三按钮 + 入库链接）
+	tgHandler := api.NewTelegramInteractionHandler(logMgr, bus, webhookProc, cloudClient, pluginMgr)
+
+	// 17. 初始化 MCP 2.0 Streamable HTTP 网关（mpm_ SHA-256 个人令牌实时权限裁剪）
+	baseDeps := api.Dependencies{
+		Config:            cfgMgr,
+		DB:                database,
+		Logs:              logMgr,
+		Cache:             lruCache,
+		Bus:               bus,
+		Auth:              authSvc,
+		Recognizer:        recognizer,
+		Filter:            torrentFilter,
+		LexEngine:         lexEngine,
+		FilterEngine:      filterEngine,
+		ExtModelClient:    extClient,
+		CategoryMatcher:   catMatcher,
+		LocalProber:       localProber,
+		SiteRegistry:      siteReg,
+		SiteAuthMgr:       siteAuthMgr,
+		SiteSentinel:      siteSentinel,
+		SearchEngine:      searchEng,
+		Downloader:        dlMgr,
+		Metadata:          metaAgg,
+		Notifier:          notifier,
+		TemplateSandbox:   tplSandbox,
+		TelegramClient:    tgClient,
+		TelegramHandler:   tgHandler,
+		SiteChain:         siteChain,
+		MediaChain:        mediaChain,
+		SearchChain:       searchChain,
+		TransferChain:     transferChain,
+		SubscribeChain:    subChain,
+		SubscribeRepo:     subRepo,
+		WorkflowEngine:    wfEngine,
+		WorkflowSim:       wfSim,
+		Scheduler:         sched,
+		Cloud115:               cloudClient,
+		TreeSync:               treeSync,
+		StrmWriter:             strmWriter,
+		StrmAuditor:            strmAuditor,
+		StrmProber:             strmProber,
+		StrmGenerator:          strmGenerator,
+		PlayHealth:             playHealth,
+		ShareMounter:           shareMounter,
+		RedirectHandler:        redirectHandler,
+		DefaultStrmRoot:        defaultStrmRoot,
+		DefaultRedirectBaseURL: defaultRedirectBaseURL,
+		MediaProxyCtrl:         neoWarpCtrl,
+		MediaServer:       msMgr,
+		WebhookProc:       webhookProc,
+		PluginManager:     pluginMgr,
+		PluginHost:        pluginMgr,
+		SiteAuth:          siteAuthMgr,
+		DashboardProvider: api.NewDashboardProvider(dlMgr, sched),
+	}
+
+	mcpAuth := mcp.NewAuthenticator(mcp.AuthConfig{
+		APITokenProvider: func() string { return boot.APIToken },
+		Superuser:        boot.Superuser,
+		KeyStore:         api.NewDBMCPKeyStore(database, boot.Superuser),
+	})
+	baseDeps.MCPServer = mcp.NewServer(mcpAuth, api.NewMCPBackend(baseDeps))
+	if pluginMgr != nil {
+		pluginMgr.SetLifecycleListener(func(_, _ string) {
+			if baseDeps.MCPServer != nil {
+				baseDeps.MCPServer.NotifyToolsListChanged()
+			}
+		})
+	}
+
+	apiServer := api.NewServer(baseDeps)
+
+	// 18. 绑定业务事件自动推送（订阅新增/完成、整理完成/失败、下载开始）、115 LifeEvent 增量 STRM 同步与配置变更零重启热更新监听
+	var eventUnsubs []func()
+	eventUnsubs = append(eventUnsubs, bindNotificationEvents(bus, database, notifier, catMatcher))
+	eventUnsubs = append(eventUnsubs, bindCloudLifeEventToStrm(bus, database, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, cloud115Log))
+	eventUnsubs = append(eventUnsubs, bindConfigHotReload(
+		bus,
+		database,
+		cfgMgr,
+		dlMgr,
+		msMgr,
+		notifier,
+		filterEngine,
+		lexEngine,
+		tmdbCli,
+		tvdbCli,
+		transferChain,
+		strmWriter,
+		strmAuditor,
+		treeSync,
+		webhookProc,
+		apiServer,
+		defaultMediaRoot,
+		defaultStrmRoot,
+		defaultRedirectBaseURL,
+		sysLog,
+	))
+
+	return &App{
+		Bootstrap:      boot,
+		Config:         cfgMgr,
+		DB:             database,
+		Logs:           logMgr,
+		Cache:          lruCache,
+		Bus:            bus,
+		Auth:           authSvc,
+		APIServer:      apiServer,
+		Scheduler:      sched,
+		Cloud115:       cloudClient,
+		StrmWriter:     strmWriter,
+		PluginMgr:      pluginMgr,
+		Notifier:       notifier,
+		TGHandler:      tgHandler,
+		Downloader:     dlMgr,
+		MediaServer:    msMgr,
+		TMDBClient:     tmdbCli,
+		MetaAggregator: metaAgg,
+		TransferChain:  transferChain,
+		SubscribeChain: subChain,
+		SubscribeRepo:  subRepo,
+		NeoWarpCtrl:    neoWarpCtrl,
+		SubUnbind:      subUnbind,
+		EventUnsubs:    eventUnsubs,
+	}, nil
+}
+
+// ShutdownStepsFor 构造严格遵循计划第 12 章的 6 步确定性优雅停机计划。
+func (a *App) ShutdownStepsFor(httpServer *http.Server) ShutdownSteps {
+	return ShutdownSteps{
+		DrainHTTP: func(ctx context.Context) error {
+			var err1, err2 error
+			if httpServer != nil {
+				err1 = httpServer.Shutdown(ctx)
+			}
+			if a.NeoWarpCtrl != nil {
+				err2 = a.NeoWarpCtrl.Stop(ctx)
+			}
+			if err1 != nil {
+				return err1
+			}
+			return err2
+		},
+		StopScheduler: func(ctx context.Context) error {
+			if a.Scheduler != nil {
+				return a.Scheduler.Stop(ctx)
+			}
+			return nil
+		},
+		Save115Resume: func(ctx context.Context) error {
+			if a.TransferChain != nil {
+				a.TransferChain.Close()
+			}
+			if a.Cloud115 != nil {
+				resumes := a.Cloud115.SnapshotPendingResumes()
+				if len(resumes) > 0 && a.DB != nil {
+					_ = a.DB.SetConfig(ctx, "Cloud115PendingResumes", resumes)
+				}
+				a.Cloud115.Close()
+			}
+			return nil
+		},
+		ReapPlugins: func(ctx context.Context) error {
+			if a.PluginMgr != nil {
+				return a.PluginMgr.Shutdown(ctx)
+			}
+			return nil
+		},
+		DrainLogsAndBus: func(ctx context.Context) error {
+			for _, unsub := range a.EventUnsubs {
+				if unsub != nil {
+					unsub()
+				}
+			}
+			if a.SubUnbind != nil {
+				a.SubUnbind()
+			}
+			if a.MediaServer != nil {
+				_ = a.MediaServer.Close(ctx)
+			}
+			if a.Notifier != nil {
+				_ = a.Notifier.Close(ctx)
+			}
+			if a.Bus != nil {
+				a.Bus.Close()
+			}
+			if a.Logs != nil {
+				return a.Logs.Close(ctx)
+			}
+			return nil
+		},
+		TruncateAndClose: func(ctx context.Context) error {
+			if a.DB == nil {
+				return nil
+			}
+			if err := a.DB.WALTruncate(ctx); err != nil {
+				_ = a.DB.Close()
+				return err
+			}
+			return a.DB.Close()
+		},
+		OnStep: func(step int, name string, err error) {
+			if err != nil {
+				_, _ = fmt.Fprintf(os.Stderr, "[mp-neo] 停机步骤 %d (%s) 警告: %v\n", step, name, err)
+			}
+		},
+	}
+}
+
+func registerBuiltinSchedulerJobs(
+	sched *scheduler.Scheduler,
+	siteChain *chain.SiteChain,
+	subChain *chain.SubscribeChain,
+	subRepo *chain.DBSubscribeRepository,
+	mediaChain *chain.MediaChain,
+	treeSync *cloud115.TreeSynchronizer,
+	strmWriter *strm.Writer,
+	auditor *strm.Auditor,
+	strmProber *strm.MediaInfoProber,
+	cloudClient *cloud115.Client,
+	transferChain *chain.TransferChain,
+	defaultMediaRoot, defaultStrmRoot, defaultRedirectBaseURL string,
+	cfgMgr *config.Manager,
+	lruCache cache.Store,
+	bus *eventbus.Bus,
+	lexEngine *metainfo.Engine,
+	database *db.DB,
+	tfDeps transferJobDeps,
+	cloudLog *slog.Logger,
+) {
+	handlers := map[string]scheduler.JobFunc{
+		scheduler.JobCookieCloud: func(ctx context.Context, _ scheduler.ProgressReporter) error {
+			if siteChain == nil || cfgMgr == nil {
+				return nil
+			}
+			host := cfgMgr.GetString(ctx, "COOKIECLOUD_HOST", "")
+			uuid := cfgMgr.GetString(ctx, "COOKIECLOUD_KEY", "")
+			pwd := cfgMgr.GetString(ctx, "COOKIECLOUD_PASSWORD", "")
+			if host == "" || uuid == "" {
+				scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+					Changed: false,
+					Summary: "未配置 CookieCloud 参数，已跳过",
+				})
+				return nil
+			}
+			rep, err := siteChain.SyncCookieCloud(ctx, indexer.CookieCloudConfig{
+				ServerURL: host, UUID: uuid, Password: pwd,
+			})
+			if err != nil {
+				return err
+			}
+			updated := len(rep.UpdatedDomains)
+			cfPatched := len(rep.PatchedCFOnly)
+			skipped := len(rep.SkippedHealthy)
+			changed := updated > 0 || cfPatched > 0
+			summary := fmt.Sprintf("检查 %d 个站点均有效，无需覆盖", skipped)
+			if changed {
+				summary = fmt.Sprintf("更新 %d 个站点 Cookie，补齐 CF %d 个（跳过健康 %d 个）", updated, cfPatched, skipped)
+			}
+			scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+				Changed: changed,
+				Summary: summary,
+				Metrics: map[string]any{
+					"succeeded":  updated,
+					"cf_patched": cfPatched,
+					"skipped":    skipped,
+				},
+			})
+			return nil
+		},
+		scheduler.JobUserAuth: func(ctx context.Context, _ scheduler.ProgressReporter) error {
+			if siteChain == nil {
+				return nil
+			}
+			beforeLevel := siteChain.AuthStatus().AuthLevel
+			res, err := siteChain.ReverifyAuth(ctx)
+			if err != nil {
+				return err
+			}
+			changed := !res.Success || res.AuthLevel != beforeLevel
+			summary := fmt.Sprintf("站点认证状态正常（auth_level=%d）", res.AuthLevel)
+			if !res.Success {
+				summary = fmt.Sprintf("站点认证复验异常：%s", res.Message)
+			} else if res.AuthLevel != beforeLevel {
+				summary = fmt.Sprintf("站点认证级别更新：%d → %d", beforeLevel, res.AuthLevel)
+			}
+			scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+				Changed: changed,
+				Summary: summary,
+				Metrics: map[string]any{
+					"auth_level": res.AuthLevel,
+					"succeeded":  res.Success,
+				},
+			})
+			return nil
+		},
+		scheduler.JobSiteDataRefresh: func(ctx context.Context, _ scheduler.ProgressReporter) error {
+			if siteChain == nil {
+				return nil
+			}
+			res, err := siteChain.RefreshAllUserData(ctx, 4)
+			if err != nil {
+				return err
+			}
+			scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+				Changed: len(res) > 0,
+				Summary: fmt.Sprintf("已刷新 %d 个站点用户数据", len(res)),
+				Metrics: map[string]any{"count": len(res), "succeeded": len(res)},
+			})
+			return nil
+		},
+		scheduler.JobSubscribeRefresh: func(ctx context.Context, report scheduler.ProgressReporter) error {
+			if subChain == nil {
+				return nil
+			}
+			// 1. 巡检回收停滞 0 进度死种并拉黑换源
+			reaped, reapErr := subChain.ReapStalledDownloads(ctx)
+			// 2. 存在活跃订阅时抓取站点 RSS 并执行增量去重匹配推送
+			var (
+				activeSubs int
+				rssFetched int
+				dispatched int
+			)
+			rssDisabled := isSubscribeRSSDisabled(ctx, cfgMgr, database)
+			if siteChain != nil && subRepo != nil && !rssDisabled {
+				subs, err := subRepo.ListActiveSubscribes(ctx)
+				if err == nil {
+					activeSubs = len(subs)
+				}
+				if err == nil && len(subs) > 0 {
+					rssSiteIDs, explicitEmpty := loadRssSiteIDsFromDB(ctx, database, siteChain)
+					if !explicitEmpty || len(rssSiteIDs) > 0 {
+						if report != nil {
+							report(30, "正在抓取订阅站点 RSS 增量源", nil)
+						}
+						torrents, ferr := siteChain.FetchRSSFeeds(ctx, rssSiteIDs, 4)
+						if ferr == nil && len(torrents) > 0 {
+							rssFetched = len(torrents)
+							if report != nil {
+								report(70, fmt.Sprintf("正在匹配 %d 条 RSS 种子", len(torrents)), nil)
+							}
+							if matched, perr := subChain.ProcessRSSBatch(ctx, torrents); perr == nil {
+								dispatched = matched
+							}
+						}
+					}
+				}
+			}
+			changed := len(reaped) > 0 || dispatched > 0
+			summary := fmt.Sprintf("扫描 %d 个订阅 / %d 条 RSS，无新增命中", activeSubs, rssFetched)
+			if changed {
+				summary = fmt.Sprintf("RSS 推送 %d 个，回收死种 %d 个（抓源 %d 条）", dispatched, len(reaped), rssFetched)
+			}
+			scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+				Changed: changed,
+				Summary: summary,
+				Metrics: map[string]any{
+					"active_subs": activeSubs,
+					"rss_count":   rssFetched,
+					"selected":    dispatched,
+					"reaped":      len(reaped),
+				},
+			})
+			return reapErr
+		},
+		scheduler.JobSubscribeSearch: func(ctx context.Context, _ scheduler.ProgressReporter) error {
+			if subChain == nil || subRepo == nil {
+				return nil
+			}
+			// 检查是否已关闭定时补搜（SUBSCRIBE_SEARCH_INTERVAL == 0 / "off" 或 FilterSubscribeStrategy.subscribe_search_schedule == false）
+			if isSubscribeSearchDisabled(ctx, cfgMgr, database) {
+				scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+					Changed: false,
+					Summary: "已关闭订阅定时补搜，跳过本次执行",
+				})
+				return nil
+			}
+			subs, err := subRepo.ListActiveSubscribes(ctx)
+			if err != nil {
+				return err
+			}
+			var checked, selected, found int
+			for _, sub := range subs {
+				// 同时遍历 Running('R') 与完结洗版待机 Hold('H')，以 trigger="calendar" 激活播出日历防空刷与洗版待机
+				if sub.State == chain.SubscribeStateRunning || sub.State == chain.SubscribeStateHold {
+					checked++
+					if round, rerr := subChain.ExecuteSubscribeSearch(ctx, sub.ID, "calendar", nil); rerr == nil && round != nil {
+						found += round.TotalFound
+						selected += round.SelectedCount
+					}
+				}
+			}
+			summary := fmt.Sprintf("巡检 %d 个订阅，无新增推送", checked)
+			if selected > 0 {
+				summary = fmt.Sprintf("巡检 %d 个订阅，命中并推送 %d 个下载任务", checked, selected)
+			}
+			scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+				Changed: selected > 0,
+				Summary: summary,
+				Metrics: map[string]any{"checked": checked, "found": found, "selected": selected},
+			})
+			return nil
+		},
+		scheduler.JobNewSubscribeSearch: func(ctx context.Context, _ scheduler.ProgressReporter) error {
+			if subChain == nil || subRepo == nil {
+				return nil
+			}
+			subs, err := subRepo.ListActiveSubscribes(ctx)
+			if err != nil {
+				return err
+			}
+			var newCount, selected, found int
+			for _, sub := range subs {
+				if sub.State == chain.SubscribeStateNew {
+					newCount++
+					if round, rerr := subChain.ExecuteSubscribeSearch(ctx, sub.ID, "new_sub", nil); rerr == nil && round != nil {
+						found += round.TotalFound
+						selected += round.SelectedCount
+					}
+				}
+			}
+			summary := "无待首搜的新建订阅"
+			if newCount > 0 {
+				summary = fmt.Sprintf("首搜 %d 个新建订阅，命中 %d 条，推送 %d 个任务", newCount, found, selected)
+			}
+			scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+				Changed: newCount > 0,
+				Summary: summary,
+				Metrics: map[string]any{"count": newCount, "found": found, "selected": selected},
+			})
+			return nil
+		},
+		scheduler.JobSubscribeTMDB: func(ctx context.Context, report scheduler.ProgressReporter) error {
+			if subRepo == nil || mediaChain == nil {
+				return nil
+			}
+			subs, err := subRepo.ListActiveSubscribes(ctx)
+			if err != nil {
+				return err
+			}
+			synced := 0
+			for i, sub := range subs {
+				if sub.TMDBID > 0 {
+					epGroup := ""
+					if sub.EpisodeGroup != nil {
+						epGroup = *sub.EpisodeGroup
+					}
+					if _, derr := mediaChain.GetEpisodeAirDates(ctx, sub.TMDBID, sub.BangumiID, sub.Season, epGroup); derr == nil {
+						synced++
+					}
+				}
+				if report != nil && len(subs) > 0 {
+					report(float64(i+1)*100/float64(len(subs)), "同步订阅 TMDB 播出日历", nil)
+				}
+			}
+			scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+				Changed: synced > 0,
+				Summary: fmt.Sprintf("已同步 %d 个订阅的剧集播出日历", synced),
+				Metrics: map[string]any{"count": synced},
+			})
+			return nil
+		},
+		scheduler.JobWordsSync: func(ctx context.Context, report scheduler.ProgressReporter) error {
+			updatedSources, totalWords := 0, 0
+			if database != nil {
+				updatedSources, totalWords = syncRemoteWordsSources(ctx, database, report)
+			}
+			if lexEngine != nil && database != nil && updatedSources > 0 {
+				lexEngine.UpdateOptions(api.LoadNeoLexOptions(ctx, database))
+			}
+			if bus != nil && updatedSources > 0 {
+				bus.Publish(ctx, domain.EventType("words.sync"), map[string]any{
+					"key":    "WordsSyncSources",
+					"source": "scheduler.words_sync",
+				})
+			}
+			summary := "无启用远程词表需更新"
+			if updatedSources > 0 {
+				summary = fmt.Sprintf("已同步 %d 个远程词表（共 %d 条）", updatedSources, totalWords)
+			}
+			scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+				Changed: updatedSources > 0,
+				Summary: summary,
+				Metrics: map[string]any{"succeeded": updatedSources, "count": totalWords},
+			})
+			return nil
+		},
+		scheduler.JobTransfer: func(ctx context.Context, report scheduler.ProgressReporter) error {
+			return runTransferJob(ctx, tfDeps, report)
+		},
+		scheduler.JobStrmAuditAndLifeSync: func(ctx context.Context, _ scheduler.ProgressReporter) error {
+			localRoot := resolveLocalLibraryRoot(ctx, database, defaultMediaRoot)
+			applyStrmRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL, localRoot, strmWriter, auditor, treeSync, transferChain)
+
+			var syncChanges, healedCIDs, totalStrm, deadLinks, cleaned, miProbed, miFailed int
+			if treeSync != nil {
+				if res, serr := treeSync.SyncIncremental(ctx); serr == nil && res != nil {
+					syncChanges = len(res.Changes)
+					healedCIDs = len(res.HealedCID)
+				}
+			}
+			// P2 低优云端 MediaInfo 后台补全（受 CloudGuard 冷却保护，每轮最多探测 20 条 pending）
+			miProbed, miFailed = runPendingMediaInfoBackfill(ctx, database, strmProber, cloudClient, 20, cloudLog)
+			if auditor != nil {
+				if rep, aerr := auditor.Run(ctx, true); aerr == nil && rep != nil {
+					totalStrm = rep.TotalStrm
+					deadLinks = rep.TotalDead
+					cleaned = rep.TotalClean
+				}
+			}
+			changed := syncChanges > 0 || healedCIDs > 0 || deadLinks > 0 || cleaned > 0 || miProbed > 0
+			summary := fmt.Sprintf("云盘 0 变更，STRM 健康（共 %d 条）", totalStrm)
+			if changed {
+				summary = fmt.Sprintf("云盘变更 %d 项，补全 MediaInfo %d 条，STRM 死链 %d 条 / 清理 %d 条（共 %d 条）",
+					syncChanges, miProbed, deadLinks, cleaned, totalStrm)
+			}
+			scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+				Changed: changed,
+				Summary: summary,
+				Metrics: map[string]any{
+					"count":      syncChanges,
+					"healed":     healedCIDs,
+					"mi_probed":  miProbed,
+					"mi_failed":  miFailed,
+					"dead":       deadLinks,
+					"cleaned":    cleaned,
+					"total_strm": totalStrm,
+				},
+			})
+			return nil
+		},
+		scheduler.JobDataCleanup: func(ctx context.Context, _ scheduler.ProgressReporter) error {
+			if lruCache != nil {
+				lruCache.DeleteByPrefix("temp:")
+			}
+			scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+				Changed: false,
+				Summary: "已完成临时前缀缓存清理",
+			})
+			return nil
+		},
+	}
+	overrides := make(map[string]scheduler.BuiltinOverride)
+	if cfg, disabled, mins := resolveBuiltinIntervalSetting(context.Background(), cfgMgr, database, "SUBSCRIBE_RSS_INTERVAL", "subscribe_rss_schedule", "subscribe_rss_interval"); cfg {
+		if disabled {
+			overrides[scheduler.JobSubscribeRefresh] = scheduler.BuiltinOverride{Disabled: true}
+		} else if mins > 0 {
+			if trig, err := scheduler.NewIntervalTrigger(time.Duration(mins)*time.Minute, 0); err == nil {
+				overrides[scheduler.JobSubscribeRefresh] = scheduler.BuiltinOverride{Trigger: trig}
+			}
+		}
+	}
+	if cfg, disabled, mins := resolveBuiltinIntervalSetting(context.Background(), cfgMgr, database, "SUBSCRIBE_SEARCH_INTERVAL", "subscribe_search_schedule", "subscribe_search_interval"); cfg {
+		if disabled {
+			overrides[scheduler.JobSubscribeSearch] = scheduler.BuiltinOverride{Disabled: true}
+		} else if mins > 0 {
+			if trig, err := scheduler.NewIntervalTrigger(time.Duration(mins)*time.Minute, 0); err == nil {
+				overrides[scheduler.JobSubscribeSearch] = scheduler.BuiltinOverride{Trigger: trig}
+			}
+		}
+	}
+	_ = sched.RegisterBuiltins(handlers, overrides)
+}
+
+func parsePositiveSiteIDs(raw any) []int64 {
+	var ids []int64
+	switch arr := raw.(type) {
+	case []any:
+		for _, it := range arr {
+			switch v := it.(type) {
+			case float64:
+				if v > 0 {
+					ids = append(ids, int64(v))
+				}
+			case int:
+				if v > 0 {
+					ids = append(ids, int64(v))
+				}
+			case int64:
+				if v > 0 {
+					ids = append(ids, v)
+				}
+			case string:
+				if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n > 0 {
+					ids = append(ids, n)
+				}
+			}
+		}
+	case []int64:
+		for _, id := range arr {
+			if id > 0 {
+				ids = append(ids, id)
+			}
+		}
+	case string:
+		for _, part := range strings.Split(arr, ",") {
+			if n, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64); err == nil && n > 0 {
+				ids = append(ids, n)
+			}
+		}
+	}
+	return ids
+}
+
+func loadRssSiteIDsFromDB(ctx context.Context, database *db.DB, siteChain *chain.SiteChain) ([]int64, bool) {
+	if database == nil {
+		return nil, false
+	}
+	raw, ok, _ := database.GetConfig(ctx, "RssSites")
+	if !ok || raw == nil {
+		return nil, false
+	}
+	ids := parsePositiveSiteIDs(raw)
+	if len(ids) == 0 {
+		// 显式保存了空列表 []，应跳过 RSS 抓取而非回退扫描全部站点
+		return nil, true
+	}
+	if siteChain != nil {
+		if resolved, rerr := siteChain.ResolveActiveSites(ctx, ids); rerr == nil && len(resolved) > 0 {
+			return ids, true
+		}
+		return nil, true
+	}
+	return ids, true
+}
+
+func loadIndexerSiteIDsFromDB(ctx context.Context, database *db.DB, siteChain *chain.SiteChain) []int64 {
+	if database == nil {
+		return nil
+	}
+	raw, ok, _ := database.GetConfig(ctx, "IndexerSites")
+	if !ok || raw == nil {
+		return nil
+	}
+	ids := parsePositiveSiteIDs(raw)
+	if len(ids) == 0 {
+		return nil
+	}
+	if siteChain != nil {
+		if resolved, rerr := siteChain.ResolveActiveSites(ctx, ids); rerr == nil && len(resolved) > 0 {
+			return ids
+		}
+		return nil
+	}
+	return ids
+}
+
+func loadDownloadersFromDB(ctx context.Context, database *db.DB, mgr *downloader.MultiManager, sysLog interface{ WarnContext(context.Context, string, ...any) }) {
+	if database == nil || mgr == nil {
+		return
+	}
+	activeNames := make(map[string]struct{})
+	raw, ok, err := database.GetConfig(ctx, "Downloaders")
+	if err == nil && ok && raw != nil {
+		if arr, ok := raw.([]any); ok {
+			for _, it := range arr {
+				m, ok := it.(map[string]any)
+				if !ok {
+					continue
+				}
+				if enabled, ok := m["enabled"].(bool); ok && !enabled {
+					continue
+				}
+				name, _ := m["name"].(string)
+				name = strings.TrimSpace(name)
+				tp, _ := m["type"].(string)
+				cfgMap, _ := m["config"].(map[string]any)
+				if cfgMap == nil {
+					cfgMap = m
+				}
+				if name == "" || tp == "" {
+					continue
+				}
+				host := firstMapString(cfgMap, "host", "base_url")
+				if host == "" {
+					continue
+				}
+				user := firstMapString(cfgMap, "username", "user")
+				pwd := firstMapString(cfgMap, "password")
+				isDef, _ := m["default"].(bool)
+				savePath := firstMapString(cfgMap, "save_path")
+				category := firstMapString(cfgMap, "category")
+				mappings := parseDownloaderPathMappings(m["path_mapping"])
+				if len(mappings) == 0 {
+					mappings = parseDownloaderPathMappings(cfgMap["path_mapping"])
+				}
+				if len(mappings) == 0 {
+					mappings = parseDownloaderPathMappings(cfgMap["path_mappings"])
+				}
+				excludeTags := parseStringListAny(cfgMap["transfer_exclude_tags"])
+				if len(excludeTags) == 0 {
+					excludeTags = parseStringListAny(m["transfer_exclude_tags"])
+				}
+				if _, err := mgr.Register(downloader.InstanceConfig{
+					Name:                name,
+					Type:                tp,
+					Host:                host,
+					Username:            user,
+					Password:            pwd,
+					Default:             isDef,
+					Enabled:             true,
+					SavePath:            savePath,
+					Category:            category,
+					PathMappings:        mappings,
+					TransferExcludeTags: excludeTags,
+				}); err != nil {
+					if sysLog != nil {
+						sysLog.WarnContext(ctx, "注册下载器实例跳过", "name", name, "type", tp, "error", err.Error())
+					}
+					continue
+				}
+				activeNames[name] = struct{}{}
+			}
+		}
+	}
+	// 热重载安全清理：卸载已删除或已禁用的旧下载器实例
+	for _, oldName := range mgr.ListNames() {
+		if _, keep := activeNames[oldName]; !keep {
+			mgr.Unregister(oldName)
+		}
+	}
+}
+
+// loadDownloaderTagPoliciesFromDB 加载并同步 TORRENT_TAG（默认 MOVIEPILOT）与全局 TransferExcludeTags 至 MultiManager：
+// - 若系统设置或环境变量从未显式配置 TORRENT_TAG，默认启用 MOVIEPILOT 标签隔离（兼容大小写），防止混用下载器时误整理其他系统任务；
+// - 若用户显式将 TORRENT_TAG 置为空字符串 ""，则关闭标签隔离允许整理全部任务。
+func loadDownloaderTagPoliciesFromDB(
+	ctx context.Context,
+	database *db.DB,
+	_ *config.Manager,
+	mgr *downloader.MultiManager,
+	_ interface{ WarnContext(context.Context, string, ...any) },
+) {
+	if mgr == nil {
+		return
+	}
+	var (
+		tagConfigured bool
+		rawTorrentTag string
+	)
+	if database != nil {
+		for _, k := range []string{"Env:TORRENT_TAG", "TORRENT_TAG"} {
+			if val, ok, err := database.GetConfig(ctx, k); err == nil && ok {
+				tagConfigured = true
+				switch x := val.(type) {
+				case string:
+					rawTorrentTag = strings.TrimSpace(x)
+				case []any:
+					rawTorrentTag = strings.Join(parseStringListAny(x), ",")
+				default:
+					if val != nil {
+						rawTorrentTag = strings.TrimSpace(fmt.Sprint(val))
+					}
+				}
+				break
+			}
+		}
+	}
+	if !tagConfigured {
+		if envVal, envOK := os.LookupEnv("TORRENT_TAG"); envOK {
+			tagConfigured = true
+			rawTorrentTag = strings.TrimSpace(envVal)
+		}
+	}
+	if !tagConfigured {
+		mgr.SetRequiredTags([]string{downloader.DefaultTorrentTag})
+	} else {
+		mgr.SetRequiredTags(downloader.NormalizeTags([]string{rawTorrentTag}))
+	}
+
+	var globalExclude []string
+	if database != nil {
+		for _, k := range []string{"TransferExcludeTags", "Env:TRANSFER_EXCLUDE_TAGS", "TRANSFER_EXCLUDE_TAGS"} {
+			if val, ok, err := database.GetConfig(ctx, k); err == nil && ok && val != nil {
+				globalExclude = append(globalExclude, parseStringListAny(val)...)
+			}
+		}
+	}
+	if envEx := strings.TrimSpace(os.Getenv("TRANSFER_EXCLUDE_TAGS")); envEx != "" {
+		globalExclude = append(globalExclude, downloader.NormalizeTags([]string{envEx})...)
+	}
+	mgr.SetGlobalExcludeTags(globalExclude)
+}
+
+func loadMediaServersFromDB(ctx context.Context, database *db.DB, mgr *mediaserver.Manager, sysLog interface{ WarnContext(context.Context, string, ...any) }) {
+	if database == nil || mgr == nil {
+		return
+	}
+	activeNames := make(map[string]struct{})
+	raw, ok, err := database.GetConfig(ctx, "MediaServers")
+	if err == nil && ok && raw != nil {
+		if arr, ok := raw.([]any); ok {
+			for _, it := range arr {
+				m, ok := it.(map[string]any)
+				if !ok {
+					continue
+				}
+				if enabled, ok := m["enabled"].(bool); ok && !enabled {
+					continue
+				}
+				name, _ := m["name"].(string)
+				name = strings.TrimSpace(name)
+				tp, _ := m["type"].(string)
+				cfgMap, _ := m["config"].(map[string]any)
+				if cfgMap == nil {
+					cfgMap = m
+				}
+				if name == "" || tp == "" {
+					continue
+				}
+				host := firstMapString(cfgMap, "host", "base_url")
+				apiKey := firstMapString(cfgMap, "apikey", "api_key", "token")
+				if host == "" {
+					continue
+				}
+				if _, err := mgr.Register(mediaserver.ServerConfig{
+					Name:    name,
+					Type:    strings.ToLower(tp),
+					Host:    host,
+					APIKey:  apiKey,
+					Enabled: true,
+				}); err != nil {
+					if sysLog != nil {
+						sysLog.WarnContext(ctx, "注册媒体服务器实例跳过", "name", name, "type", tp, "error", err.Error())
+					}
+					continue
+				}
+				activeNames[name] = struct{}{}
+			}
+		}
+	}
+	// 热重载安全清理：卸载已删除或已禁用的旧媒体服务器实例
+	for _, oldName := range mgr.ListNames() {
+		if _, keep := activeNames[oldName]; !keep {
+			mgr.Unregister(oldName)
+		}
+	}
+}
+
+// resolveTelegramAPIURL 精确解析 Telegram 自定义 API 地址：
+// 当 TELEGRAM_API_URL 或 API_URL 显式存在于配置中（即使为空字符串 ""）时立即采用该值，
+// 绝不回退读取遗留隐藏的 api_url / api_base_url 脏键；仅当两者均不存在时才兼容回退。
+func resolveTelegramAPIURL(cfgMap map[string]any) string {
+	if cfgMap == nil {
+		return ""
+	}
+	for _, explicitKey := range []string{"TELEGRAM_API_URL", "API_URL"} {
+		if raw, exists := cfgMap[explicitKey]; exists {
+			if s, ok := raw.(string); ok {
+				return strings.TrimSpace(s)
+			}
+			if raw == nil {
+				return ""
+			}
+			return strings.TrimSpace(fmt.Sprint(raw))
+		}
+	}
+	return firstMapString(cfgMap, "api_url", "api_base_url")
+}
+
+// resolveProxyHostFromDB 从 systemconfig 读取全局 PROXY_HOST（兼容 Env:PROXY_HOST 与 PROXY_HOST）。
+func resolveProxyHostFromDB(ctx context.Context, database *db.DB) string {
+	if database == nil {
+		return ""
+	}
+	for _, k := range []string{"Env:PROXY_HOST", "PROXY_HOST"} {
+		if raw, ok, err := database.GetConfig(ctx, k); err == nil && ok && raw != nil {
+			if s, isStr := raw.(string); isStr && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
+		}
+	}
+	return ""
+}
+
+// buildTelegramHTTPClient 按 Telegram 接口地址构造 HTTP 客户端：
+// - 自定义反代（apiURL != ""）：默认直连不走代理，避免被环境代理劫持内网反代；
+// - 官方地址（apiURL == ""）：优先使用 DB 配置的 PROXY_HOST，否则兼容环境变量 http.ProxyFromEnvironment。
+func buildTelegramHTTPClient(ctx context.Context, database *db.DB, apiURL string) *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if strings.TrimSpace(apiURL) != "" {
+		tr.Proxy = nil
+		return &http.Client{
+			Timeout:   25 * time.Second,
+			Transport: tr,
+		}
+	}
+	proxyStr := resolveProxyHostFromDB(ctx, database)
+	if proxyStr != "" {
+		cand := proxyStr
+		if !strings.Contains(cand, "://") {
+			cand = "http://" + cand
+		}
+		if pu, err := url.Parse(cand); err == nil && pu.Host != "" {
+			tr.Proxy = http.ProxyURL(pu)
+			return &http.Client{
+				Timeout:   25 * time.Second,
+				Transport: tr,
+			}
+		}
+	}
+	tr.Proxy = http.ProxyFromEnvironment
+	return &http.Client{
+		Timeout:   25 * time.Second,
+		Transport: tr,
+	}
+}
+
+// loadGlobalDisabledSwitches 读取 NotificationSwitchs 中显式关闭的通知分类（缺省全部开启）。
+func loadGlobalDisabledSwitches(ctx context.Context, database *db.DB) map[string]bool {
+	disabled := make(map[string]bool)
+	if database == nil {
+		return disabled
+	}
+	raw, ok, err := database.GetConfig(ctx, "NotificationSwitchs")
+	if err != nil || !ok || raw == nil {
+		return disabled
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		return disabled
+	}
+	for _, it := range arr {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		tp := strings.TrimSpace(firstMapString(m, "type"))
+		if tp == "" {
+			continue
+		}
+		if enRaw, exists := m["enabled"]; exists {
+			if b, ok := parseFlexBool(enRaw); ok && !b {
+				disabled[tp] = true
+				continue
+			}
+		}
+		if actRaw, exists := m["action"]; exists {
+			act := strings.ToLower(strings.TrimSpace(fmt.Sprint(actRaw)))
+			if act == "" || act == "none" || act == "off" || act == "false" || act == "disabled" {
+				disabled[tp] = true
+			}
+		}
+	}
+	return disabled
+}
+
+// loadNotifiersFromDB 从 systemconfig("Notifications") 加载全部已启用通知渠道并原子替换至 Dispatcher，
+// 同时同步渠道 switchs、NotificationSwitchs 与官方直连代理，返回首个已启用 TelegramClient 供 /api/v1/webhook/telegram 使用。
+func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notify.Dispatcher, sysLog interface{ WarnContext(context.Context, string, ...any) }) *notify.TelegramClient {
+	if database == nil || dispatcher == nil {
+		return nil
+	}
+	var (
+		regs    []notify.ChannelRegistration
+		firstTG *notify.TelegramClient
+	)
+	raw, ok, err := database.GetConfig(ctx, "Notifications")
+	if err == nil && ok && raw != nil {
+		if arr, ok := raw.([]any); ok {
+			for _, it := range arr {
+				m, ok := it.(map[string]any)
+				if !ok {
+					continue
+				}
+				if enabledRaw, exists := m["enabled"]; exists {
+					if b, ok := parseFlexBool(enabledRaw); ok && !b {
+						continue
+					}
+				}
+				name := strings.TrimSpace(firstMapString(m, "name"))
+				tp := strings.ToLower(strings.TrimSpace(firstMapString(m, "type")))
+				switches := parseStringListAny(m["switchs"])
+				cfgMap, _ := m["config"].(map[string]any)
+				if cfgMap == nil {
+					cfgMap = m
+				}
+				switch tp {
+				case "telegram", "tg":
+					tok := firstMapString(cfgMap, "TELEGRAM_TOKEN", "token", "bot_token")
+					chatID := firstMapString(cfgMap, "TELEGRAM_CHAT_ID", "chat_id")
+					apiURL := resolveTelegramAPIURL(cfgMap)
+					webhookSecret := firstMapString(cfgMap, "TELEGRAM_WEBHOOK_SECRET", "webhook_secret")
+					rich := false
+					if rv, exists := cfgMap["TELEGRAM_RICH_MESSAGE"]; exists {
+						if b, ok := parseFlexBool(rv); ok {
+							rich = b
+						}
+					} else if rv, exists := cfgMap["rich_message"]; exists {
+						if b, ok := parseFlexBool(rv); ok {
+							rich = b
+						}
+					}
+					if tok == "" {
+						continue
+					}
+					chName := name
+					if chName == "" {
+						chName = "telegram"
+					}
+					cli := notify.NewTelegramClient(notify.TelegramConfig{
+						Name:               chName,
+						BotToken:           tok,
+						DefaultChatID:      chatID,
+						APIBaseURL:         apiURL,
+						WebhookSecret:      webhookSecret,
+						RichMessageEnabled: rich,
+						HTTPClient:         buildTelegramHTTPClient(ctx, database, apiURL),
+					})
+					regs = append(regs, notify.ChannelRegistration{
+						Driver:   cli,
+						Type:     "telegram",
+						Switches: switches,
+					})
+					if firstTG == nil {
+						firstTG = cli
+					}
+
+				case "wechat", "wecom":
+					corpID := firstMapString(cfgMap, "WECHAT_CORPID", "corpid", "corp_id")
+					appSecret := firstMapString(cfgMap, "WECHAT_APP_SECRET", "app_secret", "secret")
+					agentID := parseFlexInt(cfgMap["WECHAT_APP_ID"], cfgMap["agent_id"], cfgMap["agentid"])
+					proxyURL := firstMapString(cfgMap, "WECHAT_PROXY", "proxy_url", "proxy")
+					toUser := firstMapString(cfgMap, "WECHAT_ADMINS", "default_to_user", "to_user")
+					msgType := firstMapString(cfgMap, "WECHAT_MSG_TYPE", "msg_type")
+					if corpID == "" || appSecret == "" {
+						continue
+					}
+					chName := name
+					if chName == "" {
+						chName = "wechat"
+					}
+					regs = append(regs, notify.ChannelRegistration{
+						Driver: notify.NewWeComClient(notify.WeComConfig{
+							Name:          chName,
+							CorpID:        corpID,
+							AppSecret:     appSecret,
+							AgentID:       agentID,
+							ProxyURL:      proxyURL,
+							DefaultToUser: toUser,
+							MsgType:       msgType,
+						}),
+						Type:     "wechat",
+						Switches: switches,
+					})
+
+				case "apppush", "webhook", "bark", "gotify", "pushplus":
+					provider := strings.ToLower(strings.TrimSpace(firstMapString(cfgMap, "provider")))
+					if provider == "" {
+						if tp == "apppush" {
+							switch {
+							case firstMapString(cfgMap, "WEBHOOK_URL", "webhook_url") != "":
+								provider = notify.AppPushProviderWebhook
+							case firstMapString(cfgMap, "BARK_SERVER", "BARK_KEY", "bark_key") != "":
+								provider = notify.AppPushProviderBark
+							case firstMapString(cfgMap, "GOTIFY_URL", "GOTIFY_TOKEN") != "":
+								provider = notify.AppPushProviderGotify
+							case firstMapString(cfgMap, "PUSHPLUS_TOKEN") != "":
+								provider = notify.AppPushProviderPushPlus
+							default:
+								provider = notify.AppPushProviderWebhook
+							}
+						} else {
+							provider = tp
+						}
+					}
+					serverURL := firstMapString(cfgMap, "server_url", "url", "WEBHOOK_URL", "webhook_url", "BARK_SERVER", "GOTIFY_URL", "PUSHPLUS_URL")
+					tok := firstMapString(cfgMap, "token", "key", "api_key", "PUSH_RELAY_KEY", "BARK_KEY", "bark_key", "GOTIFY_TOKEN", "PUSHPLUS_TOKEN", "bearer_token")
+					if serverURL == "" && tok == "" {
+						continue
+					}
+					allowPrivate := false
+					if av, exists := cfgMap["allow_private_network"]; exists {
+						if b, ok := parseFlexBool(av); ok {
+							allowPrivate = b
+						}
+					} else if av, exists := cfgMap["allow_private"]; exists {
+						if b, ok := parseFlexBool(av); ok {
+							allowPrivate = b
+						}
+					}
+					chName := name
+					if chName == "" {
+						chName = tp
+					}
+					regs = append(regs, notify.ChannelRegistration{
+						Driver: notify.NewAppPushClient(notify.AppPushConfig{
+							Name:                chName,
+							Provider:            provider,
+							ServerURL:           serverURL,
+							TokenOrKey:          tok,
+							Group:               firstMapString(cfgMap, "group"),
+							Template:            firstMapString(cfgMap, "template"),
+							Priority:            parseFlexInt(cfgMap["priority"]),
+							AllowPrivateNetwork: allowPrivate,
+						}),
+						Type:     tp,
+						Switches: switches,
+					})
+				default:
+					if tp != "" && sysLog != nil {
+						sysLog.WarnContext(ctx, "忽略暂不支持的通知渠道类型", "name", name, "type", tp)
+					}
+				}
+			}
+		}
+	}
+	dispatcher.ReplaceAllWithMeta(regs, loadGlobalDisabledSwitches(ctx, database))
+	return firstTG
+}
+
+func loadTemplateForEvent(ctx context.Context, database *db.DB, templateType string) any {
+	if database != nil {
+		if raw, ok, err := database.GetConfig(ctx, "NotificationTemplates"); err == nil && ok && raw != nil {
+			if m, isMap := raw.(map[string]any); isMap {
+				repaired, _ := notify.RepairLegacyNotificationTemplates(m)
+				if val, exists := repaired[templateType]; exists && val != nil {
+					if s, isStr := val.(string); !isStr || strings.TrimSpace(s) != "" {
+						return val
+					}
+				}
+			}
+		}
+	}
+	return notify.DefaultNotificationTemplate(templateType)
+}
+
+func applyRenderedTemplateToMsg(ctx context.Context, database *db.DB, templateType string, tplVars map[string]any, msg *domain.NotificationMessage) {
+	if msg == nil {
+		return
+	}
+	rawTpl := loadTemplateForEvent(ctx, database, templateType)
+	if rawTpl == nil {
+		return
+	}
+	rendered, err := notify.RenderNotificationTemplate(rawTpl, tplVars)
+	if err != nil || rendered == nil {
+		return
+	}
+	if rendered.Title != "" {
+		msg.Title = rendered.Title
+	}
+	if rendered.Text != "" {
+		msg.Text = rendered.Text
+	}
+	if rendered.RichHTML != "" {
+		msg.RichHTML = rendered.RichHTML
+	}
+	if rendered.RichMarkdown != "" {
+		msg.RichMarkdown = rendered.RichMarkdown
+	}
+	if rendered.ParseMode != "" {
+		msg.ParseMode = rendered.ParseMode
+	}
+	if rendered.Image != "" {
+		msg.Image = rendered.Image
+	}
+	if rendered.Link != "" {
+		msg.Link = rendered.Link
+	}
+}
+
+func formatCompactSeasonEpisode(season int, episodes []int) string {
+	var sb strings.Builder
+	if season > 0 {
+		sb.WriteString(fmt.Sprintf("S%02d", season))
+	}
+	if len(episodes) == 1 && episodes[0] > 0 {
+		sb.WriteString(fmt.Sprintf("E%02d", episodes[0]))
+	} else if len(episodes) > 1 {
+		sb.WriteString(fmt.Sprintf("E%02d-E%02d", episodes[0], episodes[len(episodes)-1]))
+	}
+	return sb.String()
+}
+
+// bindNotificationEvents 订阅核心业务事件，读取 NotificationTemplates 渲染普通模板与 telegram_rich_html 并异步投递（绝不泄漏凭据）。
+func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify.Dispatcher, catMatcher *metainfo.CategoryMatcher) func() {
+	if bus == nil || notifier == nil {
+		return func() {}
+	}
+	enqueue := func(msg domain.NotificationMessage) {
+		if len(notifier.Channels()) == 0 {
+			return
+		}
+		_ = notifier.Enqueue(msg)
+	}
+
+	unsubs := []func(){
+		bus.Subscribe(domain.EventSubscribeAdded, func(ctx context.Context, ev domain.Event) {
+			sub := extractSubscribePayload(ev.Payload)
+			if sub == nil {
+				return
+			}
+			titleYear := formatSubTitle(sub)
+			seasonFmt := ""
+			if sub.Type == domain.MediaTypeTV && sub.Season > 0 {
+				seasonFmt = fmt.Sprintf("S%02d", sub.Season)
+			}
+			category := strings.TrimSpace(sub.MediaCategory)
+			if category == "" && catMatcher != nil {
+				category = strings.TrimSpace(catMatcher.MatchMediaInfo(&domain.MediaInfo{
+					Title:  sub.Name,
+					Year:   sub.Year,
+					Type:   sub.Type,
+					TMDBID: sub.TMDBID,
+				}))
+			}
+			fallbackTitle := fmt.Sprintf("📌 新增订阅：%s", titleYear)
+			var lines []string
+			lines = append(lines, fmt.Sprintf("类型：%s", sub.Type))
+			if category != "" {
+				lines = append(lines, fmt.Sprintf("分类：%s", category))
+			}
+			if seasonFmt != "" {
+				lines = append(lines, fmt.Sprintf("季号：%s", seasonFmt))
+			}
+			if sub.TotalEpisode > 0 {
+				lines = append(lines, fmt.Sprintf("总集数：%d 集（待播/缺集：%d）", sub.TotalEpisode, sub.LackEpisode))
+			}
+			if sub.BestVersion {
+				lines = append(lines, "洗版模式：已开启")
+			}
+			img := strings.TrimSpace(sub.Backdrop)
+			if img == "" {
+				img = strings.TrimSpace(sub.Poster)
+			}
+			msg := domain.NotificationMessage{
+				MType:    "订阅",
+				Title:    fallbackTitle,
+				Text:     strings.Join(lines, "\n"),
+				Image:    img,
+				Username: sub.Username,
+			}
+			tplVars := map[string]any{
+				"title":        sub.Name,
+				"year":         sub.Year,
+				"title_year":   titleYear,
+				"season":       sub.Season,
+				"season_fmt":   seasonFmt,
+				"type":         string(sub.Type),
+				"category":     category,
+				"vote_average": sub.Vote,
+				"username":     sub.Username,
+				"overview":     sub.Description,
+				"poster":       sub.Poster,
+				"backdrop":     sub.Backdrop,
+				"current_time": time.Now().Format("2006-01-02 15:04:05"),
+			}
+			applyRenderedTemplateToMsg(ctx, database, notify.TemplateTypeSubscribeAdded, tplVars, &msg)
+			enqueue(msg)
+		}),
+		bus.Subscribe(domain.EventSubscribeComplete, func(ctx context.Context, ev domain.Event) {
+			sub := extractSubscribePayload(ev.Payload)
+			if sub == nil {
+				return
+			}
+			titleYear := formatSubTitle(sub)
+			seasonFmt := ""
+			if sub.Type == domain.MediaTypeTV && sub.Season > 0 {
+				seasonFmt = fmt.Sprintf("S%02d", sub.Season)
+			}
+			fallbackTitle := fmt.Sprintf("✅ 订阅完成：%s", titleYear)
+			var lines []string
+			lines = append(lines, fmt.Sprintf("类型：%s", sub.Type))
+			if seasonFmt != "" {
+				lines = append(lines, fmt.Sprintf("季号：%s", seasonFmt))
+			}
+			if len(sub.CompletedEpisodes) > 0 {
+				lines = append(lines, fmt.Sprintf("已集齐：%d 集，已自动归档完成", len(sub.CompletedEpisodes)))
+			} else {
+				lines = append(lines, "状态：已入库并归档完成")
+			}
+			img := strings.TrimSpace(sub.Backdrop)
+			if img == "" {
+				img = strings.TrimSpace(sub.Poster)
+			}
+			msg := domain.NotificationMessage{
+				MType:    "订阅",
+				Title:    fallbackTitle,
+				Text:     strings.Join(lines, "\n"),
+				Image:    img,
+				Username: sub.Username,
+			}
+			tplVars := map[string]any{
+				"title":        sub.Name,
+				"year":         sub.Year,
+				"title_year":   titleYear,
+				"season":       sub.Season,
+				"season_fmt":   seasonFmt,
+				"type":         string(sub.Type),
+				"category":     sub.MediaCategory,
+				"vote_average": sub.Vote,
+				"username":     sub.Username,
+				"overview":     sub.Description,
+				"msgstr":       "订阅",
+				"poster":       sub.Poster,
+				"backdrop":     sub.Backdrop,
+				"current_time": time.Now().Format("2006-01-02 15:04:05"),
+			}
+			applyRenderedTemplateToMsg(ctx, database, notify.TemplateTypeSubscribeComplete, tplVars, &msg)
+			enqueue(msg)
+		}),
+		bus.Subscribe(domain.EventTransferComplete, func(ctx context.Context, ev domain.Event) {
+			p, ok := extractTransferCompletePayload(ev.Payload)
+			if !ok || p.Skipped {
+				return
+			}
+			name := strings.TrimSpace(p.Title)
+			if name == "" {
+				name = p.MediaRelPath.Base()
+			}
+			year := strings.TrimSpace(p.Year)
+			titleYear := name
+			if year != "" && !strings.Contains(name, "("+year+")") {
+				titleYear = fmt.Sprintf("%s (%s)", name, year)
+			}
+			category := strings.TrimSpace(p.Category)
+			if category == "" && catMatcher != nil {
+				category = strings.TrimSpace(catMatcher.MatchMediaInfo(&domain.MediaInfo{
+					Title:  name,
+					Year:   year,
+					Type:   p.MediaType,
+					TMDBID: p.TMDBID,
+				}))
+			}
+			resTerm := strings.TrimSpace(p.ResourceTerm)
+			sizeBytes := p.TotalSize
+			if sizeBytes <= 0 {
+				sizeBytes = p.FileSize
+			}
+			totalSizeText := formatHumanBytes(sizeBytes)
+			seCompact := formatCompactSeasonEpisode(p.Season, p.Episodes)
+			fallbackTitle := fmt.Sprintf("🎬 入库完成：%s", titleYear)
+			var lines []string
+			if se := formatSeasonEpisodesText(p.Season, p.Episodes); se != "" {
+				lines = append(lines, "季集："+se)
+			}
+			if category != "" {
+				lines = append(lines, "分类："+category)
+			}
+			if resTerm != "" {
+				lines = append(lines, "规格："+resTerm)
+			}
+			if totalSizeText != "-" {
+				lines = append(lines, "大小："+totalSizeText)
+			}
+			if p.CloudUploaded {
+				lines = append(lines, "目标存储：115 云端 + STRM")
+			} else {
+				lines = append(lines, "目标存储：本地媒体库")
+			}
+			if p.MediaRelPath != "" {
+				lines = append(lines, "入库路径："+p.MediaRelPath.String())
+			}
+			fileCount := len(p.Episodes)
+			if fileCount <= 0 {
+				fileCount = 1
+			}
+			img := strings.TrimSpace(p.Image)
+			msg := domain.NotificationMessage{
+				MType: "整理入库",
+				Title: fallbackTitle,
+				Text:  strings.Join(lines, "\n"),
+				Image: img,
+			}
+			var voteArg any = ""
+			if p.VoteAverage > 0 {
+				voteArg = p.VoteAverage
+			}
+			tplVars := map[string]any{
+				"title":          name,
+				"year":           year,
+				"title_year":     titleYear,
+				"season":         p.Season,
+				"season_episode": seCompact,
+				"type":           string(p.MediaType),
+				"category":       category,
+				"vote_average":   voteArg,
+				"resource_term":  resTerm,
+				"file_count":     fileCount,
+				"total_size":     totalSizeText,
+				"poster":         img,
+				"backdrop":       img,
+				"image":          img,
+				"err_msg":        "",
+				"current_time":   time.Now().Format("2006-01-02 15:04:05"),
+			}
+			applyRenderedTemplateToMsg(ctx, database, notify.TemplateTypeOrganizeSuccess, tplVars, &msg)
+			enqueue(msg)
+		}),
+		bus.Subscribe(domain.EventDownloadAdded, func(ctx context.Context, ev domain.Event) {
+			m, ok := ev.Payload.(map[string]any)
+			if !ok || m == nil {
+				return
+			}
+			titleYear := firstMapString(m, "title_year", "title", "torrent_title")
+			if titleYear == "" {
+				titleYear = "新下载任务"
+			}
+			msg := domain.NotificationMessage{
+				MType:    "资源下载",
+				Title:    titleYear + " 开始下载",
+				Text:     firstMapString(m, "description", "torrent_title"),
+				Image:    firstMapString(m, "image", "backdrop", "poster"),
+				Link:     firstMapString(m, "page_url", "link"),
+				Username: firstMapString(m, "username"),
+			}
+			tplVars := make(map[string]any, len(m)+2)
+			for k, v := range m {
+				tplVars[k] = v
+			}
+			if _, has := tplVars["title_year"]; !has {
+				tplVars["title_year"] = titleYear
+			}
+			if _, has := tplVars["current_time"]; !has {
+				tplVars["current_time"] = time.Now().Format("2006-01-02 15:04:05")
+			}
+			applyRenderedTemplateToMsg(ctx, database, notify.TemplateTypeDownloadAdded, tplVars, &msg)
+			enqueue(msg)
+		}),
+		bus.Subscribe(domain.EventTransferFailed, func(_ context.Context, ev domain.Event) {
+			p, ok := extractTransferFailedPayload(ev.Payload)
+			if !ok {
+				return
+			}
+			name := strings.TrimSpace(p.Title)
+			if name == "" && strings.TrimSpace(p.SrcPath) != "" {
+				name = filepath.Base(strings.TrimSpace(p.SrcPath))
+			}
+			if name == "" {
+				name = "未知媒体文件"
+			}
+			title := fmt.Sprintf("⚠️ 整理失败：%s", name)
+			var lines []string
+			if se := formatSeasonEpisodesText(p.Season, p.Episodes); se != "" {
+				lines = append(lines, "季集："+se)
+			}
+			reason := sanitizeNotificationReason(p.Reason)
+			if reason == "" {
+				reason = "执行整理时发生未知错误"
+			}
+			lines = append(lines, "原因："+reason)
+			enqueue(domain.NotificationMessage{
+				MType: "整理入库",
+				Title: title,
+				Text:  strings.Join(lines, "\n"),
+			})
+		}),
+	}
+
+	return func() {
+		for _, fn := range unsubs {
+			if fn != nil {
+				fn()
+			}
+		}
+	}
+}
+
+// bindConfigHotReload 监听 EventConfigUpdated 事件，对核心运行期管理器实现零重启热重载。
+func bindConfigHotReload(
+	bus *eventbus.Bus,
+	database *db.DB,
+	cfgMgr *config.Manager,
+	dlMgr *downloader.MultiManager,
+	msMgr *mediaserver.Manager,
+	notifier *notify.Dispatcher,
+	filterEngine *filter.Engine,
+	lexEngine *metainfo.Engine,
+	tmdbCli *metadata.TMDBClient,
+	tvdbCli *metadata.TVDBClient,
+	transferChain *chain.TransferChain,
+	strmWriter *strm.Writer,
+	strmAuditor *strm.Auditor,
+	treeSync *cloud115.TreeSynchronizer,
+	webhookProc *mediaserver.WebhookProcessor,
+	apiServer *api.Server,
+	defaultMediaRoot, defaultStrmRoot, defaultRedirectBaseURL string,
+	sysLog interface {
+		InfoContext(context.Context, string, ...any)
+		WarnContext(context.Context, string, ...any)
+	},
+) func() {
+	if bus == nil {
+		return func() {}
+	}
+	return bus.Subscribe(domain.EventConfigUpdated, func(ctx context.Context, ev domain.Event) {
+		keys := extractUpdatedConfigKeys(ev.Payload)
+		if len(keys) == 0 {
+			return
+		}
+		reloadLex := false
+		reloadNotifiers := false
+		for _, key := range keys {
+			switch key {
+			case "Downloaders":
+				loadDownloadersFromDB(ctx, database, dlMgr, sysLog)
+				loadDownloaderTagPoliciesFromDB(ctx, database, cfgMgr, dlMgr, sysLog)
+			case "TORRENT_TAG", "Env:TORRENT_TAG", "TransferExcludeTags", "TRANSFER_EXCLUDE_TAGS", "Env:TRANSFER_EXCLUDE_TAGS":
+				loadDownloaderTagPoliciesFromDB(ctx, database, cfgMgr, dlMgr, sysLog)
+			case "MediaServers":
+				loadMediaServersFromDB(ctx, database, msMgr, sysLog)
+			case "Notifications", "NotificationSwitchs", "PROXY_HOST", "Env:PROXY_HOST":
+				reloadNotifiers = true
+			case "StructuredFilterProfiles":
+				if filterEngine != nil && database != nil {
+					filterEngine.SetProfiles(api.LoadStructuredFilterProfiles(ctx, database))
+				}
+			case "CustomIdentifiers", "CustomReleaseGroups", "ContentVariantRules", "EpisodeFormatRules", "WordsSyncSources", "Customization", "CustomizationMarkers":
+				reloadLex = true
+			case "TMDB_API_KEY":
+				if tmdbCli != nil && cfgMgr != nil {
+					k := strings.TrimSpace(cfgMgr.GetString(ctx, "TMDB_API_KEY", ""))
+					if k == "" {
+						k = defaultTMDBAPIKey
+					}
+					tmdbCli.SetAPIKey(k)
+				}
+			case "TVDB_V4_API_KEY":
+				if tvdbCli != nil && cfgMgr != nil {
+					k := strings.TrimSpace(cfgMgr.GetString(ctx, "TVDB_V4_API_KEY", ""))
+					if k == "" {
+						k = defaultTVDBV4APIKey
+					}
+					tvdbCli.SetAPIKey(k)
+				}
+			case "Directories", "U115StrmConfig", "MP_PUBLIC_URL", "Env:MP_PUBLIC_URL", "PUBLIC_URL", "Env:PUBLIC_URL":
+				if database != nil {
+					localRoot := resolveLocalLibraryRoot(ctx, database, defaultMediaRoot)
+					applyStrmRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL, localRoot, strmWriter, strmAuditor, treeSync, transferChain)
+					if webhookProc != nil {
+						webhookProc.SetSyncDeletePolicy(api.LoadSyncDeleteRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL).ToPolicy())
+					}
+				}
+			case api.SyncDeleteConfigKey, "EmbyDeleteConfirmEnabled":
+				if database != nil && webhookProc != nil {
+					webhookProc.SetSyncDeletePolicy(api.LoadSyncDeleteRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL).ToPolicy())
+				}
+			}
+		}
+		if reloadNotifiers {
+			tgCli := loadNotifiersFromDB(ctx, database, notifier, sysLog)
+			if apiServer != nil {
+				apiServer.SetTelegramClient(tgCli)
+			}
+		}
+		if reloadLex && lexEngine != nil && database != nil {
+			lexEngine.UpdateOptions(api.LoadNeoLexOptions(ctx, database))
+		}
+	})
+}
+
+func extractUpdatedConfigKeys(payload any) []string {
+	m, ok := payload.(map[string]any)
+	if !ok || m == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(k string) {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			return
+		}
+		if _, dup := seen[k]; dup {
+			return
+		}
+		seen[k] = struct{}{}
+		out = append(out, k)
+	}
+	if s, ok := m["key"].(string); ok {
+		add(s)
+	}
+	switch ks := m["keys"].(type) {
+	case []string:
+		for _, k := range ks {
+			add(k)
+		}
+	case []any:
+		for _, item := range ks {
+			if s, ok := item.(string); ok {
+				add(s)
+			}
+		}
+	case map[string]string:
+		for k := range ks {
+			add(k)
+		}
+	case map[string]any:
+		for k := range ks {
+			add(k)
+		}
+	}
+	return out
+}
+
+func extractSubscribePayload(payload any) *chain.SubscribeRecord {
+	switch p := payload.(type) {
+	case *chain.SubscribeRecord:
+		return p
+	case chain.SubscribeRecord:
+		cp := p
+		return &cp
+	default:
+		return nil
+	}
+}
+
+func extractTransferCompletePayload(payload any) (chain.TransferCompleteEventPayload, bool) {
+	switch p := payload.(type) {
+	case chain.TransferCompleteEventPayload:
+		return p, true
+	case *chain.TransferCompleteEventPayload:
+		if p != nil {
+			return *p, true
+		}
+	}
+	return chain.TransferCompleteEventPayload{}, false
+}
+
+func extractTransferFailedPayload(payload any) (chain.TransferFailedEventPayload, bool) {
+	switch p := payload.(type) {
+	case chain.TransferFailedEventPayload:
+		return p, true
+	case *chain.TransferFailedEventPayload:
+		if p != nil {
+			return *p, true
+		}
+	}
+	return chain.TransferFailedEventPayload{}, false
+}
+
+func formatSubTitle(sub *chain.SubscribeRecord) string {
+	if sub == nil {
+		return ""
+	}
+	if strings.TrimSpace(sub.Year) != "" {
+		return fmt.Sprintf("%s (%s)", sub.Name, strings.TrimSpace(sub.Year))
+	}
+	return sub.Name
+}
+
+func formatSeasonEpisodesText(season int, episodes []int) string {
+	var parts []string
+	if season > 0 {
+		parts = append(parts, fmt.Sprintf("S%02d", season))
+	}
+	var epStrs []string
+	for _, ep := range episodes {
+		if ep > 0 {
+			epStrs = append(epStrs, fmt.Sprintf("E%02d", ep))
+		}
+	}
+	if len(epStrs) > 0 {
+		parts = append(parts, strings.Join(epStrs, ","))
+	}
+	return strings.Join(parts, " ")
+}
+
+var reNotifySecretKV = regexp.MustCompile(`(?i)\b(token|api_?key|passkey|cookie|password|secret|authorization)\s*([=:])\s*([^\s&;,]+)`)
+
+func sanitizeNotificationReason(reason string) string {
+	s := strings.TrimSpace(reason)
+	s = reNotifySecretKV.ReplaceAllString(s, "$1$2******")
+	if len(s) > 240 {
+		s = s[:240] + "..."
+	}
+	return s
+}
+
+func parseFlexBool(v any) (bool, bool) {
+	switch x := v.(type) {
+	case bool:
+		return x, true
+	case float64:
+		return x != 0, true
+	case int:
+		return x != 0, true
+	case int64:
+		return x != 0, true
+	case string:
+		switch strings.ToLower(strings.TrimSpace(x)) {
+		case "1", "true", "yes", "on":
+			return true, true
+		case "0", "false", "no", "off", "":
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func parseFlexInt(vals ...any) int {
+	for _, v := range vals {
+		switch x := v.(type) {
+		case int:
+			if x != 0 {
+				return x
+			}
+		case int64:
+			if x != 0 {
+				return int(x)
+			}
+		case float64:
+			if x != 0 {
+				return int(x)
+			}
+		case string:
+			if n, err := strconv.Atoi(strings.TrimSpace(x)); err == nil && n != 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func parseDownloaderPathMappings(raw any) []downloader.PathMapping {
+	if raw == nil {
+		return nil
+	}
+	var out []downloader.PathMapping
+	switch v := raw.(type) {
+	case []any:
+		for _, item := range v {
+			switch it := item.(type) {
+			case []any:
+				if len(it) >= 2 {
+					r, _ := it[0].(string)
+					l, _ := it[1].(string)
+					if strings.TrimSpace(r) != "" && strings.TrimSpace(l) != "" {
+						out = append(out, downloader.PathMapping{RemotePrefix: strings.TrimSpace(r), LocalPrefix: strings.TrimSpace(l)})
+					}
+				}
+			case map[string]any:
+				r := firstMapString(it, "remote_prefix", "remote", "from", "download_path")
+				l := firstMapString(it, "local_prefix", "local", "to", "local_path")
+				if r != "" && l != "" {
+					out = append(out, downloader.PathMapping{RemotePrefix: r, LocalPrefix: l})
+				}
+			case string:
+				if idx := strings.IndexByte(it, ':'); idx > 0 {
+					r := strings.TrimSpace(it[:idx])
+					l := strings.TrimSpace(it[idx+1:])
+					if r != "" && l != "" {
+						out = append(out, downloader.PathMapping{RemotePrefix: r, LocalPrefix: l})
+					}
+				}
+			}
+		}
+	case string:
+		for _, line := range strings.Split(v, "\n") {
+			line = strings.TrimSpace(line)
+			if idx := strings.IndexByte(line, ':'); idx > 0 {
+				r := strings.TrimSpace(line[:idx])
+				l := strings.TrimSpace(line[idx+1:])
+				if r != "" && l != "" {
+					out = append(out, downloader.PathMapping{RemotePrefix: r, LocalPrefix: l})
+				}
+			}
+		}
+	}
+	return out
+}
+
+func parseStringListAny(raw any) []string {
+	switch v := raw.(type) {
+	case []string:
+		return v
+	case []any:
+		var out []string
+		for _, item := range v {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	case string:
+		var out []string
+		for _, part := range strings.Split(v, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func autoStartNeoWarpIfConfigured(ctx context.Context, database *db.DB, ctrl *neoWarpController, sysLog interface{ WarnContext(context.Context, string, ...any) }) {
+	cfg := api.DefaultMediaProxyConfig()
+	if raw, ok, _ := database.GetConfig(ctx, "NeoWarpConfig"); ok && raw != nil {
+		if b, err := json.Marshal(raw); err == nil {
+			_ = json.Unmarshal(b, &cfg)
+		}
+	}
+	if envListen := strings.TrimSpace(os.Getenv("NEO_WARP_LISTEN")); envListen != "" {
+		cfg.ListenAddr = envListen
+	}
+	if !cfg.Enabled || strings.TrimSpace(cfg.ListenAddr) == "" || strings.TrimSpace(cfg.UpstreamURL) == "" {
+		return
+	}
+	if err := ctrl.Start(ctx, cfg); err != nil && sysLog != nil {
+		sysLog.WarnContext(ctx, "自动启动 Neo-Warp 302 反代失败", "error", err.Error())
+	}
+}
+
+// syncRemoteWordsSources 从 WordsSyncSources 中启用的远程 HTTP 词表拉取词条并持久化回 systemconfig，返回更新源数与词条总数。
+func syncRemoteWordsSources(ctx context.Context, database *db.DB, report scheduler.ProgressReporter) (int, int) {
+	if database == nil {
+		return 0, 0
+	}
+	raw, ok, err := database.GetConfig(ctx, "WordsSyncSources")
+	if err != nil || !ok || raw == nil {
+		return 0, 0
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return 0, 0
+	}
+	var sources []metainfo.WordsSyncSource
+	if err := json.Unmarshal(b, &sources); err != nil || len(sources) == 0 {
+		return 0, 0
+	}
+	cli := &http.Client{Timeout: 15 * time.Second}
+	updatedSources := 0
+	totalWords := 0
+	for i := range sources {
+		src := &sources[i]
+		u := strings.TrimSpace(src.URL)
+		if !src.Enabled || u == "" {
+			continue
+		}
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if rerr != nil {
+			continue
+		}
+		resp, derr := cli.Do(req)
+		if derr != nil {
+			continue
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		_ = resp.Body.Close()
+		if rerr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			continue
+		}
+		var words []string
+		for _, line := range strings.Split(string(body), "\n") {
+			ln := strings.TrimSpace(line)
+			if ln == "" || strings.HasPrefix(ln, "#") {
+				continue
+			}
+			words = append(words, ln)
+		}
+		src.Words = words
+		updatedSources++
+		totalWords += len(words)
+		if report != nil {
+			report(float64(i+1)*100/float64(len(sources)), "同步远程词表: "+src.Name, nil)
+		}
+	}
+	if updatedSources > 0 {
+		_ = database.SetConfig(ctx, "WordsSyncSources", sources)
+	}
+	return updatedSources, totalWords
+}
+
+func formatHumanBytes(b int64) string {
+	if b <= 0 {
+		return "-"
+	}
+	const gb = 1024.0 * 1024.0 * 1024.0
+	const mb = 1024.0 * 1024.0
+	const kb = 1024.0
+	f := float64(b)
+	switch {
+	case f >= gb:
+		return fmt.Sprintf("%.2f GB", f/gb)
+	case f >= mb:
+		return fmt.Sprintf("%.1f MB", f/mb)
+	default:
+		return fmt.Sprintf("%.0f KB", f/kb)
+	}
+}
+
+func parseFlexScheduleIntervalVal(raw any) (configured bool, disabled bool, minutes int) {
+	if raw == nil {
+		return false, false, 0
+	}
+	switch v := raw.(type) {
+	case int:
+		if v <= 0 {
+			return true, true, 0
+		}
+		return true, false, v
+	case int64:
+		if v <= 0 {
+			return true, true, 0
+		}
+		return true, false, int(v)
+	case float64:
+		if v <= 0 {
+			return true, true, 0
+		}
+		return true, false, int(v)
+	case string:
+		s := strings.ToLower(strings.TrimSpace(v))
+		if s == "" {
+			return false, false, 0
+		}
+		if s == "0" || s == "off" || s == "false" || s == "disabled" {
+			return true, true, 0
+		}
+		if n, err := strconv.Atoi(s); err == nil {
+			if n <= 0 {
+				return true, true, 0
+			}
+			return true, false, n
+		}
+	}
+	return false, false, 0
+}
+
+func resolveBuiltinIntervalSetting(
+	ctx context.Context,
+	cfgMgr *config.Manager,
+	database *db.DB,
+	envKey, strategyScheduleKey, strategyIntervalKey string,
+) (configured bool, disabled bool, minutes int) {
+	if cfgMgr != nil && envKey != "" {
+		if raw, ok := cfgMgr.GetRuntimeEnv(ctx, envKey); ok && raw != nil {
+			if cfg, dis, mins := parseFlexScheduleIntervalVal(raw); cfg {
+				configured = true
+				if dis {
+					return true, true, 0
+				}
+				minutes = mins
+			}
+		}
+	}
+	if !configured && database != nil && envKey != "" {
+		if raw, ok, err := database.GetConfig(ctx, "Env:"+envKey); err == nil && ok && raw != nil {
+			if cfg, dis, mins := parseFlexScheduleIntervalVal(raw); cfg {
+				configured = true
+				if dis {
+					return true, true, 0
+				}
+				minutes = mins
+			}
+		}
+	}
+	if database != nil {
+		if raw, ok, err := database.GetConfig(ctx, "FilterSubscribeStrategy"); err == nil && ok {
+			if m, isMap := raw.(map[string]any); isMap {
+				if strategyScheduleKey != "" {
+					if enabled, has := m[strategyScheduleKey]; has {
+						if b, isBool := enabled.(bool); isBool && !b {
+							return true, true, 0
+						}
+					}
+				}
+				if strategyIntervalKey != "" {
+					if iv, has := m[strategyIntervalKey]; has && iv != nil {
+						if cfg, dis, mins := parseFlexScheduleIntervalVal(iv); cfg {
+							if dis {
+								return true, true, 0
+							}
+							if !configured {
+								configured = true
+								minutes = mins
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return configured, false, minutes
+}
+
+// isSubscribeRSSDisabled 判断定时 RSS 巡检是否已被用户显式关闭。
+func isSubscribeRSSDisabled(ctx context.Context, cfgMgr *config.Manager, database *db.DB) bool {
+	_, disabled, _ := resolveBuiltinIntervalSetting(ctx, cfgMgr, database, "SUBSCRIBE_RSS_INTERVAL", "subscribe_rss_schedule", "subscribe_rss_interval")
+	return disabled
+}
+
+// isSubscribeSearchDisabled 判断定时补搜是否已被用户显式关闭（间隔为 0 / off 或开关置 false）。
+func isSubscribeSearchDisabled(ctx context.Context, cfgMgr *config.Manager, database *db.DB) bool {
+	_, disabled, _ := resolveBuiltinIntervalSetting(ctx, cfgMgr, database, "SUBSCRIBE_SEARCH_INTERVAL", "subscribe_search_schedule", "subscribe_search_interval")
+	return disabled
+}

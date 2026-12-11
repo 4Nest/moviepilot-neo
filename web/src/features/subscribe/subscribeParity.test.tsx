@@ -1,0 +1,473 @@
+import React from 'react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { MemoryRouter } from 'react-router-dom'
+import { toast } from '@/design-system'
+import { api } from '@/lib/api/client'
+import type { SiteItem, SubscribeItem } from '@/lib/api/types'
+import SubscribePage from './SubscribePage'
+import { SubscribeFormDialog } from './SubscribeFormDialog'
+import { SubscribeVersionsDialog } from './SubscribeVersionsDialog'
+import { SubscribeFilesDialog } from './SubscribeFilesDialog'
+
+function renderWithProviders(ui: React.ReactElement) {
+  const qc = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+      mutations: { retry: false },
+    },
+  })
+  return render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter>{ui}</MemoryRouter>
+    </QueryClientProvider>,
+  )
+}
+
+afterEach(() => {
+  cleanup()
+  vi.restoreAllMocks()
+})
+
+describe('老 Neo 订阅卡片点击行为 & 编辑弹窗布局对标回归测试', () => {
+  const mockSub: SubscribeItem = {
+    id: 201,
+    name: '葬送的芙莉莲',
+    year: '2023',
+    type: '电视剧',
+    tmdbid: 209867,
+    season: 1,
+    total_episode: 28,
+    completed_episodes: [1, 2],
+    lack_episode: 26,
+    state: 'R',
+    episode_groups_hint: [
+      { id: 'eg-bd', name: 'BD 完整季', group_count: 1, episode_count: 28 },
+      { id: 'eg-abs', name: '绝对集数', group_count: 1, episode_count: 28 },
+    ],
+    decision_summary: {
+      rounds: [
+        {
+          round_id: 'r1',
+          trigger: 'manual',
+          timestamp: '2026-04-30T10:00:00Z',
+          total_found: 2,
+          selected_count: 1,
+          rejected_l1_count: 1,
+          rejected_blacklist_count: 0,
+          covered_inflight_count: 0,
+          covered_existing_count: 0,
+          delta_insufficient_count: 0,
+          folded_by_season_pack_count: 0,
+          candidates: [],
+        },
+      ],
+    },
+  }
+
+  const manySites: SiteItem[] = Array.from({ length: 27 }, (_, idx) => ({
+    id: idx + 1,
+    name: `站点-${idx + 1}`,
+    domain: `site${idx + 1}.example.com`,
+    url: `https://site${idx + 1}.example.com`,
+    is_active: idx < 25,
+  }))
+
+  it('点击订阅卡片主体直接打开「编辑订阅」弹窗，点击底部「决策追踪卡 (N)」打开决策抽屉', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'subscribe/') return [mockSub]
+      if (path === 'subscribe/calendar') return []
+      if (path === 'site/') return manySites
+      if (path === 'system/setting/RssSites') return { success: true, data: { value: [1, 2, 3] } }
+      return []
+    })
+
+    renderWithProviders(<SubscribePage />)
+    const titleEl = await screen.findByText('葬送的芙莉莲')
+
+    // 点击卡片主体 → 直接弹出「编辑订阅」弹窗
+    fireEvent.click(titleEl)
+    expect(await screen.findByText('编辑订阅')).toBeInTheDocument()
+    // 绝不打开决策抽屉
+    expect(screen.queryByText(/决策记录 ·/)).not.toBeInTheDocument()
+
+    // 关闭编辑弹窗
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    await waitFor(() => {
+      expect(screen.queryByText('编辑订阅')).not.toBeInTheDocument()
+    })
+
+    // 点击底部「决策追踪卡 (1)」按钮 → 打开决策抽屉且不触发编辑弹窗
+    fireEvent.click(screen.getByRole('button', { name: '决策追踪卡 (1)' }))
+    expect(await screen.findByText('决策记录 · 葬送的芙莉莲')).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: '编辑订阅' })).not.toBeInTheDocument()
+  })
+
+  it('编辑弹窗：基本 Tab 无大横幅、订阅站点采用紧凑下拉并遵循 RssSites、目标存储默认留空不填死 115', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'site/') return manySites
+      if (path === 'system/setting/RssSites') return { success: true, data: { value: [1, 2, 3] } }
+      if (path === 'download/clients') return [{ name: 'qBittorrent', type: 'qbittorrent' }]
+      if (path === 'system/setting/Directories') {
+        return { success: true, data: { value: [{ name: '剧集', download_path: '/downloads/tv' }] } }
+      }
+      if (path === 'system/setting/StructuredFilterProfiles') return { success: true, data: { value: [] } }
+      return []
+    })
+    const putSpy = vi.spyOn(api, 'put').mockResolvedValue({ success: true })
+
+    renderWithProviders(<SubscribeFormDialog open onOpenChange={vi.fn()} subscribe={mockSub} />)
+
+    // 编辑模式基本 Tab 顶部绝不渲染紫色大块「检测到多剧集组」横幅
+    expect(screen.queryByText(/检测到多剧集组/)).not.toBeInTheDocument()
+
+    // 27 个站点绝不平铺在表单内；展示一行清爽提示遵循 RssSites（3 站）
+    expect(await screen.findByText('留空遵循系统订阅站点配置（已配 3 站）')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '站点-20' })).not.toBeInTheDocument()
+
+    // 点击紧凑多选下拉选择器展开浮层，优先列出 RssSites 的 3 站，且可展开其他站点并勾选
+    fireEvent.click(screen.getByRole('combobox', { name: '选择订阅站点' }))
+    expect(await screen.findByText('系统已配置订阅站点（3）')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '站点-1' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /站点-10/ })).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /显示其他站点（\+24）/ }))
+    expect(await screen.findByRole('button', { name: /站点-10/ })).toBeInTheDocument()
+
+    // 勾选站点-1 后行内显示可叉掉 Chip
+    fireEvent.click(screen.getByRole('button', { name: '站点-1' }))
+    fireEvent.click(screen.getByRole('button', { name: '完成' }))
+    expect(screen.getByRole('button', { name: '移除 站点-1' })).toBeInTheDocument()
+
+    // 切到「高级」Tab，可见「剧集组」标签与下拉框、以及「目标存储（默认留空自动匹配目录规则）」
+    fireEvent.click(screen.getByRole('tab', { name: /高级/ }))
+    expect(screen.getByText('剧集组', { selector: 'label' })).toBeInTheDocument()
+    expect(screen.getByText('默认播出季')).toBeInTheDocument()
+    expect(screen.getByText('留空自动匹配目录规则')).toBeInTheDocument()
+
+    // 保存提交时 target_storage 绝不强塞 'u115'，编辑态空串显式传 "" 以供后端清空掩码识别
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }))
+    await waitFor(() => {
+      expect(putSpy).toHaveBeenCalledTimes(1)
+    })
+    const [, payload] = putSpy.mock.calls[0] as [string, Record<string, unknown>]
+    expect(payload.sites).toEqual([1])
+    expect(payload.target_storage).toBe('')
+    expect(payload.keyword).toBe('')
+    expect(payload.save_path).toBe('')
+  })
+
+  it('编辑弹窗保存返回 { success: false } 时弹出 toast.error 且不关闭弹窗', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue([])
+    vi.spyOn(api, 'put').mockResolvedValue({ success: false, message: '订阅规则校验失败' })
+    const errSpy = vi.spyOn(toast, 'error')
+    const okSpy = vi.spyOn(toast, 'success')
+    const onOpenChange = vi.fn()
+
+    renderWithProviders(<SubscribeFormDialog open onOpenChange={onOpenChange} subscribe={mockSub} />)
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }))
+
+    await waitFor(() => {
+      expect(errSpy).toHaveBeenCalledWith('订阅规则校验失败')
+    })
+    expect(okSpy).not.toHaveBeenCalled()
+    expect(onOpenChange).not.toHaveBeenCalledWith(false)
+  })
+
+  it('SubscribePage 暂停订阅返回 { success: false } 时拦截假成功并弹 toast.error', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'subscribe/') return [mockSub]
+      if (path === 'subscribe/calendar') return []
+      return []
+    })
+    vi.spyOn(api, 'put').mockResolvedValue({ success: false, message: '无权修改该订阅状态' })
+    const errSpy = vi.spyOn(toast, 'error')
+    const okSpy = vi.spyOn(toast, 'success')
+
+    renderWithProviders(<SubscribePage />)
+    expect(await screen.findByText('葬送的芙莉莲')).toBeInTheDocument()
+    fireEvent.click(screen.getByTitle('暂停订阅'))
+
+    await waitFor(() => {
+      expect(errSpy).toHaveBeenCalledWith('无权修改该订阅状态')
+    })
+    expect(okSpy).not.toHaveBeenCalled()
+  })
+})
+
+describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件、强制重搜、默认规则、拖拽排序与零 window.confirm', () => {
+  const multiVersionSub: SubscribeItem = {
+    id: 301,
+    name: '葬送的芙莉莲',
+    year: '2023',
+    type: '电视剧',
+    tmdbid: 209867,
+    season: 1,
+    total_episode: 28,
+    completed_episodes: [1, 2],
+    lack_episode: 26,
+    state: 'R',
+    version_rules: [
+      {
+        version_id: 'v-1080',
+        name: '1080p 追番版',
+        enabled: true,
+        release_group: 'ANi',
+        filter_groups: ['1080p WEB-DL'],
+      },
+      {
+        version_id: 'v-4k',
+        name: '4K 洗版收藏',
+        enabled: true,
+        filter_groups: ['4K Remux'],
+      },
+    ],
+    version_progress: {
+      'v-1080': { completed_episodes: [1, 2], lack_episode: 26 },
+      'v-4k': { completed_episodes: [], lack_episode: 28 },
+    },
+  }
+
+  it('SubscribeVersionsDialog 可视化展示多版本卡片，支持独立启停、应用内确认删除（零 window.confirm）与跳决策追踪卡', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockImplementation(() => true)
+    const putSpy = vi.spyOn(api, 'put').mockResolvedValue({ success: true })
+    const onOpenDecision = vi.fn()
+
+    renderWithProviders(
+      <SubscribeVersionsDialog
+        open
+        onOpenChange={vi.fn()}
+        subscribe={multiVersionSub}
+        onEditVersion={vi.fn()}
+        onAddVersion={vi.fn()}
+        onOpenDecision={onOpenDecision}
+      />,
+    )
+
+    expect(await screen.findByText('1080p 追番版')).toBeInTheDocument()
+    expect(screen.getByText('4K 洗版收藏')).toBeInTheDocument()
+
+    // 独立启停第一个版本
+    fireEvent.click(screen.getByRole('button', { name: '停用 1080p 追番版' }))
+    await waitFor(() => {
+      expect(putSpy).toHaveBeenCalledWith(
+        'subscribe/',
+        expect.objectContaining({
+          id: 301,
+          version_rules: expect.arrayContaining([
+            expect.objectContaining({ version_id: 'v-1080', enabled: false }),
+          ]),
+        }),
+      )
+    })
+
+    // 删除第二个版本走应用内二次确认弹窗，不调用 window.confirm
+    const delBtns = screen.getAllByTitle('删除版本')
+    fireEvent.click(delBtns[1])
+    expect(await screen.findByText('确认删除版本')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '确认删除' }))
+    await waitFor(() => {
+      expect(putSpy).toHaveBeenCalledTimes(2)
+    })
+    expect(confirmSpy).not.toHaveBeenCalled()
+
+    // 点击底部「决策追踪卡」回调
+    fireEvent.click(screen.getByRole('button', { name: '决策追踪卡' }))
+    expect(onOpenDecision).toHaveBeenCalled()
+  })
+
+  it('SubscribeFilesDialog 调 GET subscribe/files/{id} 展示已入库/下载目录/缺集统计与逐集明细', async () => {
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'subscribe/files/301') {
+        return {
+          subscribe: multiVersionSub,
+          episodes: {
+            1: {
+              title: '冒险的终点',
+              library: [
+                { storage: 'local', server_type: 'emby', file_path: '/media/Frieren/S01E01.mkv' },
+                { storage: 'u115', server_type: 'jellyfin', file_path: '/115/Frieren/S01E01.mkv' },
+              ],
+              download: [{ storage: 'local', file_path: '/dl/Frieren.S01E01.mkv' }],
+            },
+            2: {
+              title: '不必是魔法也无妨',
+              library: [],
+              download: [],
+            },
+          },
+          summary: {
+            total_episodes: 2,
+            library_count: 1,
+            downloaded_count: 1,
+            missing_count: 1,
+            missing_episodes: [2],
+          },
+        }
+      }
+      return []
+    })
+
+    renderWithProviders(
+      <SubscribeFilesDialog open onOpenChange={vi.fn()} subscribe={multiVersionSub} />,
+    )
+
+    await waitFor(() => {
+      expect(getSpy).toHaveBeenCalledWith('subscribe/files/301')
+    })
+    expect((await screen.findAllByText(/冒险的终点/)).length).toBeGreaterThan(0)
+    expect(screen.getByText('/media/Frieren/S01E01.mkv')).toBeInTheDocument()
+    expect(screen.getByText('本地存储')).toBeInTheDocument()
+    expect(screen.getByText('115 网盘')).toBeInTheDocument()
+    expect(screen.getByText('Emby')).toBeInTheDocument()
+    expect(screen.getByText('Jellyfin')).toBeInTheDocument()
+    expect(screen.queryByText(/^local$/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/^u115$/)).not.toBeInTheDocument()
+    expect(screen.getAllByText(/缺集|缺失/).length).toBeGreaterThan(0)
+  })
+
+  it('SubscribeFormDialog 高级 Tab 提供可视化多版本卡片表单（替代裸 JSON）并保留折叠原始 JSON 高级排查', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue([])
+    const putSpy = vi.spyOn(api, 'put').mockResolvedValue({ success: true })
+
+    renderWithProviders(
+      <SubscribeFormDialog open onOpenChange={vi.fn()} subscribe={multiVersionSub} />,
+    )
+
+    fireEvent.click(screen.getByRole('tab', { name: /高级/ }))
+    // 可视化版本规则卡片默认直接展示，而非裸 JSON 文本框
+    expect(await screen.findByDisplayValue('1080p 追番版')).toBeInTheDocument()
+    expect(screen.queryByPlaceholderText(/"version_id":/)).not.toBeInTheDocument()
+
+    // 新增一个可视化版本规则卡片
+    fireEvent.click(screen.getByRole('button', { name: '新增版本' }))
+    expect(await screen.findByDisplayValue('版本 3')).toBeInTheDocument()
+
+    // 折叠原始 JSON 排查可按需展开
+    fireEvent.click(screen.getByRole('button', { name: /查看原始 JSON/ }))
+    expect(await screen.findByRole('button', { name: '从 JSON 同步到可视化卡片' })).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }))
+    await waitFor(() => {
+      expect(putSpy).toHaveBeenCalledWith(
+        'subscribe/',
+        expect.objectContaining({
+          id: 301,
+          version_rules: expect.arrayContaining([
+            expect.objectContaining({ name: '版本 3' }),
+          ]),
+        }),
+      )
+    })
+  })
+
+  it('SubscribePage 顶栏支持「默认订阅规则」配置保存与拖拽排序保存 user/config/SubscribeTvOrder，且卡片菜单支持强制重搜与零 window.confirm 删除', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockImplementation(() => true)
+    const sub2: SubscribeItem = {
+      id: 302,
+      name: '进击的巨人',
+      year: '2013',
+      type: '电视剧',
+      tmdbid: 1429,
+      season: 1,
+      total_episode: 25,
+      completed_episodes: [1],
+      lack_episode: 24,
+      state: 'R',
+    }
+
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'subscribe/') return [multiVersionSub, sub2]
+      if (path === 'subscribe/calendar') return []
+      if (path === 'user/config/SubscribeTvOrder') return { success: true, data: { value: [] } }
+      if (path === 'system/setting/DefaultTvSubscribeConfig') {
+        return { success: true, data: { value: { include: '简体', best_version: true } } }
+      }
+      return []
+    })
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true })
+    const deleteSpy = vi.spyOn(api, 'delete').mockResolvedValue({ success: true })
+
+    renderWithProviders(<SubscribePage />)
+    expect(await screen.findByText('葬送的芙莉莲')).toBeInTheDocument()
+    expect(screen.getByText('进击的巨人')).toBeInTheDocument()
+
+    // 1. 顶栏「默认订阅规则」打开模板配置弹窗并保存 DefaultTvSubscribeConfig
+    fireEvent.click(screen.getByRole('button', { name: /默认订阅规则/ }))
+    expect(await screen.findByText('默认电视剧订阅规则')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: /高级/ }))
+    expect(await screen.findByDisplayValue('简体')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '保存默认规则' }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        'system/setting/DefaultTvSubscribeConfig',
+        expect.objectContaining({ include: '简体', best_version: true }),
+      )
+    })
+
+    // 2. 开启拖拽排序模式，拖放后立即以老 Neo 兼容格式 [{ id }] 写回 SubscribeTvOrder
+    fireEvent.click(screen.getByRole('button', { name: /排序/ }))
+    const cards = document.querySelectorAll('[draggable="true"]')
+    expect(cards.length).toBe(2)
+    fireEvent.dragStart(cards[0])
+    fireEvent.dragOver(cards[1])
+    fireEvent.drop(cards[1])
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('user/config/SubscribeTvOrder', [{ id: 302 }, { id: 301 }])
+    })
+    fireEvent.click(screen.getAllByRole('button', { name: '完成排序' })[0])
+
+    // 3. 卡片三点菜单「强制重新搜索」调 POST subscribe/301/force-search
+    const menuTriggers = screen.getAllByRole('button', { name: '更多操作' })
+    fireEvent.keyDown(menuTriggers[1], { key: 'Enter' })
+    fireEvent.click(await screen.findByRole('menuitem', { name: /强制重新搜索/ }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('subscribe/301/force-search')
+    })
+
+    // 4. 点击卡片底部多版本徽标直达 SubscribeVersionsDialog
+    fireEvent.click(screen.getByRole('button', { name: '0 / 2' }))
+    expect(await screen.findByText('订阅多版本管理')).toBeInTheDocument()
+    fireEvent.keyDown(document.activeElement || document.body, { key: 'Escape' })
+    await waitFor(() => {
+      expect(screen.queryByText('订阅多版本管理')).not.toBeInTheDocument()
+    })
+
+    // 5. 取消订阅（经由编辑弹窗「取消订阅」）使用应用内二次确认弹窗，零 window.confirm
+    fireEvent.click(screen.getByText('葬送的芙莉莲'))
+    expect(await screen.findByText('编辑订阅')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '取消订阅' }))
+    expect(await screen.findByRole('heading', { name: '确认取消订阅' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '确认取消订阅' }))
+    await waitFor(() => {
+      expect(deleteSpy).toHaveBeenCalledWith('subscribe/301')
+    })
+    expect(confirmSpy).not.toHaveBeenCalled()
+  })
+
+  it('SubscribePage 与 SubscribeFormDialog 不再暴露单字母状态码与内部配置键名，且空态链接不非法嵌套 <button>', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue([])
+    renderWithProviders(<SubscribePage />)
+
+    // 空态下「前往发现页」为 <a> 元素，不嵌套 <button>
+    const discoverLink = await screen.findByRole('link', { name: '前往发现页' })
+    expect(discoverLink.querySelector('button')).toBeNull()
+
+    // 打开筛选弹窗：状态选项不暴露 (R)/(H)/(S)/(P)
+    fireEvent.click(screen.getByRole('button', { name: /筛选/ }))
+    expect(await screen.findByRole('button', { name: '运行中' })).toBeInTheDocument()
+    expect(screen.queryByText(/运行中 \(R\)/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/待机洗版 \(H\)/)).not.toBeInTheDocument()
+
+    // 开启排序模式：提示条不暴露 SubscribeTvOrder
+    fireEvent.click(screen.getByRole('button', { name: /^排序$/ }))
+    expect(screen.queryByText(/SubscribeTvOrder/)).not.toBeInTheDocument()
+
+    // 打开默认订阅规则弹窗：副标题不暴露 DefaultTvSubscribeConfig，开关描述不暴露 H 态
+    fireEvent.click(screen.getByRole('button', { name: /默认订阅规则/ }))
+    expect(await screen.findByText('默认电视剧订阅规则')).toBeInTheDocument()
+    expect(screen.queryByText(/DefaultTvSubscribeConfig/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/H 态/)).not.toBeInTheDocument()
+  })
+})

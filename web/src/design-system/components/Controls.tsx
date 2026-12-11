@@ -1,0 +1,475 @@
+import React from 'react'
+import * as SwitchPrimitive from '@radix-ui/react-switch'
+import * as CheckboxPrimitive from '@radix-ui/react-checkbox'
+import * as SelectPrimitive from '@radix-ui/react-select'
+import * as TabsPrimitive from '@radix-ui/react-tabs'
+import { Check, ChevronDown, ChevronUp, Minus, Plus } from 'lucide-react'
+import { cn } from '../cn'
+
+export function Switch({
+  className,
+  ...props
+}: React.ComponentPropsWithoutRef<typeof SwitchPrimitive.Root>) {
+  return (
+    <SwitchPrimitive.Root
+      className={cn(
+        'peer inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors duration-150 bg-[var(--mp-switch-off-bg)] data-[state=checked]:bg-[var(--accent-primary)] disabled:cursor-not-allowed disabled:opacity-50',
+        className,
+      )}
+      {...props}
+    >
+      <SwitchPrimitive.Thumb
+        className={cn(
+          'pointer-events-none block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform duration-150 translate-x-[3px] data-[state=checked]:translate-x-[19px]',
+        )}
+      />
+    </SwitchPrimitive.Root>
+  )
+}
+
+export function Checkbox({
+  className,
+  ...props
+}: React.ComponentPropsWithoutRef<typeof CheckboxPrimitive.Root>) {
+  return (
+    <CheckboxPrimitive.Root
+      className={cn(
+        'peer h-4 w-4 shrink-0 rounded-[5px] border border-[var(--border-strong)] bg-[var(--field-bg)] cursor-pointer transition-colors duration-150 data-[state=checked]:bg-[var(--accent-primary)] data-[state=checked]:border-[var(--accent-primary)] data-[state=checked]:text-white flex items-center justify-center disabled:opacity-50',
+        className,
+      )}
+      {...props}
+    >
+      <CheckboxPrimitive.Indicator className="flex items-center justify-center text-current">
+        <Check className="h-3 w-3 stroke-[2.5]" />
+      </CheckboxPrimitive.Indicator>
+    </CheckboxPrimitive.Root>
+  )
+}
+
+export interface SelectOption {
+  value: string
+  label: string
+  disabled?: boolean
+}
+
+export function Select({
+  value,
+  onValueChange,
+  options,
+  placeholder = '请选择',
+  size = 'md',
+  className,
+  disabled,
+}: {
+  value?: string
+  onValueChange: (val: string) => void
+  options: SelectOption[]
+  placeholder?: string
+  size?: 'sm' | 'md'
+  className?: string
+  disabled?: boolean
+}) {
+  // Radix Select 不允许空字符串作为 SelectItem.value，用哨兵值双向转换
+  const EMPTY_SENTINEL = '__MP_EMPTY__'
+  const safeValue = value === '' ? EMPTY_SENTINEL : value
+  return (
+    <SelectPrimitive.Root
+      value={safeValue}
+      onValueChange={v => onValueChange(v === EMPTY_SENTINEL ? '' : v)}
+      disabled={disabled}
+    >
+      <SelectPrimitive.Trigger
+        className={cn(
+          'flex w-full items-center justify-between gap-2 rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] px-2.5 text-[var(--fg-primary)] border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus:border-[var(--accent-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/30 transition-colors duration-150 disabled:opacity-50 cursor-pointer',
+          size === 'sm' ? 'h-8 text-xs' : 'h-8.5 text-[13px]',
+          className,
+        )}
+      >
+        <span className="truncate text-left">
+          <SelectPrimitive.Value placeholder={placeholder} />
+        </span>
+        <SelectPrimitive.Icon asChild>
+          <ChevronDown className="h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0" />
+        </SelectPrimitive.Icon>
+      </SelectPrimitive.Trigger>
+      <SelectPrimitive.Portal>
+        <SelectPrimitive.Content
+          position="popper"
+          sideOffset={6}
+          collisionPadding={8}
+          className="z-[var(--z-popover)] max-h-72 min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] text-[var(--fg-primary)]"
+        >
+          <SelectPrimitive.Viewport className="p-1">
+            {options.map(opt => {
+              const itemVal = opt.value === '' ? EMPTY_SENTINEL : opt.value
+              return (
+                <SelectPrimitive.Item
+                  key={itemVal}
+                  value={itemVal}
+                  disabled={opt.disabled}
+                  className="relative flex w-full cursor-pointer select-none items-center rounded-md py-1.5 pl-7 pr-2.5 text-[13px] outline-none transition-colors hover:bg-[var(--tile-hover-bg)] focus:bg-[var(--tile-hover-bg)] data-[disabled]:opacity-40"
+                >
+                  <span className="absolute left-2 flex h-3.5 w-3.5 items-center justify-center">
+                    <SelectPrimitive.ItemIndicator>
+                      <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                    </SelectPrimitive.ItemIndicator>
+                  </span>
+                  <SelectPrimitive.ItemText>{opt.label}</SelectPrimitive.ItemText>
+                </SelectPrimitive.Item>
+              )
+            })}
+          </SelectPrimitive.Viewport>
+        </SelectPrimitive.Content>
+      </SelectPrimitive.Portal>
+    </SelectPrimitive.Root>
+  )
+}
+
+export interface SegmentedOption<T extends string = string> {
+  value: T
+  label: string
+  icon?: React.ReactNode
+  badge?: number | string
+  disabled?: boolean
+}
+
+/**
+ * 统一凹槽分段切换控件（收编全站手写 `.mp-tab-groove`，提供 sm/md 固定档位与键盘左右方向键导航）。
+ */
+export function SegmentedControl<T extends string = string>({
+  options,
+  value,
+  onValueChange,
+  size = 'sm',
+  className,
+  ariaLabel,
+}: {
+  options: Array<SegmentedOption<T>>
+  value: T
+  onValueChange: (val: T) => void
+  size?: 'sm' | 'md'
+  className?: string
+  ariaLabel?: string
+}) {
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const enabled = options.filter(o => !o.disabled)
+    if (enabled.length <= 1) return
+    const curIdx = enabled.findIndex(o => o.value === value)
+    if (e.key === 'ArrowRight') {
+      e.preventDefault()
+      onValueChange(enabled[(curIdx + 1) % enabled.length].value)
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault()
+      onValueChange(enabled[(curIdx - 1 + enabled.length) % enabled.length].value)
+    }
+  }
+  return (
+    <div
+      role="radiogroup"
+      aria-label={ariaLabel}
+      onKeyDown={handleKeyDown}
+      className={cn(
+        'mp-tab-groove inline-flex items-center gap-0.5 max-w-full overflow-x-auto mp-no-scrollbar',
+        size === 'sm' ? 'p-[2px]' : 'p-[3px]',
+        className,
+      )}
+    >
+      {options.map(opt => {
+        const active = opt.value === value
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            role="radio"
+            aria-checked={active}
+            disabled={opt.disabled}
+            onClick={() => onValueChange(opt.value)}
+            className={cn(
+              'inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 rounded-[6px] border transition-all duration-150 cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
+              size === 'sm' ? 'h-[26px] px-2.5 text-[12px]' : 'h-[30px] px-3 text-[13px]',
+              active
+                ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
+                : 'bg-transparent text-[var(--fg-secondary)] font-medium border-transparent hover:text-[var(--fg-primary)]',
+              opt.disabled && 'opacity-45 pointer-events-none',
+            )}
+          >
+            {opt.icon && <span className="shrink-0 flex items-center [&>svg]:h-3.5 [&>svg]:w-3.5">{opt.icon}</span>}
+            <span>{opt.label}</span>
+            {opt.badge !== undefined && opt.badge !== '' && (
+              <span
+                className={cn(
+                  'px-1.5 h-[16px] rounded-[4px] text-[10.5px] font-medium tabular-nums inline-flex items-center justify-center',
+                  active ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)]' : 'bg-[var(--tile-bg)] text-[var(--fg-muted)]',
+                )}
+              >
+                {opt.badge}
+              </span>
+            )}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+export const Tabs = TabsPrimitive.Root
+
+export function TabsList({
+  className,
+  variant = 'underline',
+  ...props
+}: React.ComponentPropsWithoutRef<typeof TabsPrimitive.List> & { variant?: 'underline' | 'segmented' }) {
+  return (
+    <TabsPrimitive.List
+      className={cn(
+        variant === 'underline'
+          ? 'inline-flex items-center gap-1 border-b border-[var(--border-hairline)] overflow-x-auto max-w-full mp-no-scrollbar'
+          : 'mp-tab-groove inline-flex items-center gap-0.5 overflow-x-auto max-w-full mp-no-scrollbar',
+        className,
+      )}
+      {...props}
+    />
+  )
+}
+
+export function TabsTrigger({
+  className,
+  variant = 'underline',
+  ...props
+}: React.ComponentPropsWithoutRef<typeof TabsPrimitive.Trigger> & { variant?: 'underline' | 'segmented' }) {
+  return (
+    <TabsPrimitive.Trigger
+      className={cn(
+        'inline-flex items-center justify-center gap-1.5 whitespace-nowrap text-[13px] font-medium transition-all duration-150 cursor-pointer select-none',
+        variant === 'underline'
+          ? 'px-3 py-2 text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] border-b-2 border-transparent -mb-px data-[state=active]:text-[var(--fg-primary)] data-[state=active]:border-[var(--accent-primary)]'
+          : 'px-2.5 py-1.5 rounded-[7px] text-xs border border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] data-[state=active]:bg-[var(--mp-tab-active-bg)] data-[state=active]:text-[var(--fg-primary)] data-[state=active]:border-[var(--mp-tab-active-border)] data-[state=active]:[box-shadow:var(--mp-tab-active-shadow)]',
+        className,
+      )}
+      {...props}
+    />
+  )
+}
+
+export const TabsContent = TabsPrimitive.Content
+
+export interface NumberInputProps {
+  value: number | string | null | undefined
+  onValueChange: (val: number) => void
+  min?: number
+  max?: number
+  step?: number
+  unit?: string
+  placeholder?: string
+  size?: 'sm' | 'md'
+  /** 步进按钮形态：stacked（默认，右侧 24px 垂直微调栈，窄列不截断）/ stepper（左右对称 - +）/ none */
+  controls?: 'stacked' | 'stepper' | 'none'
+  /** 非聚焦态为正数前置 + 号（适合加扣分场景） */
+  showSign?: boolean
+  disabled?: boolean
+  className?: string
+  inputClassName?: string
+  title?: string
+  'aria-label'?: string
+  id?: string
+}
+
+/**
+ * 标准设计系统数字输入与微调控件（对标 Mantine / Linear / Apple macOS）：
+ * - 基于 text + inputMode 实现，支持自然输入负号/小数中间态、Shift+方向键 10x 快调与失焦自动归一化；
+ * - 默认采用右侧 24px 极窄双层上下微调栈，在 88px~96px 窄列中亦保留充裕数字宽度、绝不截断。
+ */
+export function NumberInput({
+  value,
+  onValueChange,
+  min,
+  max,
+  step = 1,
+  unit,
+  placeholder,
+  size = 'md',
+  controls = 'stacked',
+  showSign = false,
+  disabled = false,
+  className,
+  inputClassName,
+  title,
+  'aria-label': ariaLabel,
+  id,
+}: NumberInputProps) {
+  const numVal = value === '' || value === null || value === undefined ? Number.NaN : Number(value)
+  const validNum = Number.isFinite(numVal) ? numVal : undefined
+  const [focused, setFocused] = React.useState(false)
+  const [draft, setDraft] = React.useState<string>('')
+
+  const formatDisplay = (n: number | undefined): string => {
+    if (n === undefined) return ''
+    if (showSign && n > 0) return `+${n}`
+    return String(n)
+  }
+
+  const clampAndRound = (raw: number): number => {
+    let next = raw
+    if (typeof min === 'number' && next < min) next = min
+    if (typeof max === 'number' && next > max) next = max
+    // 消除浮点步长精度尾数（如 0.85 + 0.05 = 0.9000000000000001）
+    const stepStr = String(step)
+    const decimals = stepStr.includes('.') ? stepStr.split('.')[1].length : 0
+    return decimals > 0 ? Number(next.toFixed(decimals)) : Math.round(next * 1e6) / 1e6
+  }
+
+  const nudge = (delta: number, multiplier = 1) => {
+    if (disabled) return
+    const base = validNum ?? (typeof min === 'number' ? min : 0)
+    const next = clampAndRound(base + delta * step * multiplier)
+    onValueChange(next)
+    if (focused) setDraft(String(next))
+  }
+
+  const commitDraft = () => {
+    const trimmed = draft.trim()
+    if (trimmed === '' || trimmed === '-' || trimmed === '+' || trimmed === '.' || trimmed === '-.') {
+      const fallback = typeof min === 'number' ? Math.max(0, min) : 0
+      onValueChange(clampAndRound(fallback))
+      return
+    }
+    const parsed = Number(trimmed)
+    if (Number.isFinite(parsed)) {
+      onValueChange(clampAndRound(parsed))
+    }
+  }
+
+  const canDec = !disabled && (validNum === undefined || typeof min !== 'number' || validNum > min)
+  const canInc = !disabled && (validNum === undefined || typeof max !== 'number' || validNum < max)
+  const allowNegative = typeof min !== 'number' || min < 0
+  const allowDecimal = step < 1 || !Number.isInteger(step)
+
+  return (
+    <div
+      title={title}
+      className={cn(
+        'group flex w-full items-center overflow-hidden rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/30 transition-colors duration-150',
+        size === 'sm' ? 'h-8' : 'h-8.5',
+        disabled && 'opacity-50 pointer-events-none',
+        className,
+      )}
+    >
+      {controls === 'stepper' && (
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-label="减少"
+          disabled={!canDec}
+          onClick={() => nudge(-1)}
+          className="h-full w-7 shrink-0 inline-flex items-center justify-center border-r border-[var(--mp-hairline)] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] disabled:opacity-30 transition-colors cursor-pointer"
+        >
+          <Minus className="h-3 w-3" />
+        </button>
+      )}
+
+      <input
+        id={id}
+        type="text"
+        inputMode={allowDecimal ? 'decimal' : 'numeric'}
+        autoComplete="off"
+        disabled={disabled}
+        aria-label={ariaLabel}
+        placeholder={placeholder}
+        value={focused ? draft : formatDisplay(validNum)}
+        onFocus={e => {
+          setFocused(true)
+          setDraft(validNum !== undefined ? String(validNum) : '')
+          const el = e.currentTarget
+          requestAnimationFrame(() => el.select())
+        }}
+        onChange={e => {
+          const raw = e.target.value.trim()
+          const pattern = allowDecimal
+            ? allowNegative
+              ? /^[+-]?\d*\.?\d*$/
+              : /^\+?\d*\.?\d*$/
+            : allowNegative
+              ? /^[+-]?\d*$/
+              : /^\+?\d*$/
+          if (!pattern.test(raw)) return
+          setDraft(raw)
+          if (raw === '' || raw === '-' || raw === '+' || raw === '.' || raw === '-.') return
+          const parsed = Number(raw)
+          if (Number.isFinite(parsed)) onValueChange(parsed)
+        }}
+        onBlur={() => {
+          setFocused(false)
+          commitDraft()
+        }}
+        onKeyDown={e => {
+          if (e.key === 'ArrowUp') {
+            e.preventDefault()
+            nudge(1, e.shiftKey ? 10 : 1)
+          } else if (e.key === 'ArrowDown') {
+            e.preventDefault()
+            nudge(-1, e.shiftKey ? 10 : 1)
+          } else if (e.key === 'Enter') {
+            commitDraft()
+          }
+        }}
+        className={cn(
+          'min-w-0 flex-1 bg-transparent font-mono tabular-nums text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] outline-none',
+          controls === 'stepper' ? 'px-2 text-center' : 'px-2.5',
+          size === 'sm' ? 'text-xs' : 'text-[13px]',
+          inputClassName,
+        )}
+      />
+
+      {unit && (
+        <span
+          className={cn(
+            'text-[11px] text-[var(--fg-muted)] select-none shrink-0',
+            controls === 'stacked' ? 'pr-1.5' : 'pr-2',
+          )}
+        >
+          {unit}
+        </span>
+      )}
+
+      {controls === 'stacked' && (
+        <div className="flex flex-col h-full w-6 shrink-0 border-l border-[var(--mp-hairline)]">
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label="增加"
+            disabled={!canInc}
+            onMouseDown={e => e.preventDefault()}
+            onClick={() => nudge(1)}
+            className="flex-1 w-full inline-flex items-center justify-center text-[var(--fg-muted)]/75 group-hover:text-[var(--fg-secondary)] hover:!text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] disabled:opacity-25 transition-colors cursor-pointer"
+          >
+            <ChevronUp className="h-2.5 w-2.5 stroke-[2.2]" />
+          </button>
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label="减少"
+            disabled={!canDec}
+            onMouseDown={e => e.preventDefault()}
+            onClick={() => nudge(-1)}
+            className="flex-1 w-full inline-flex items-center justify-center border-t border-[var(--mp-hairline)] text-[var(--fg-muted)]/75 group-hover:text-[var(--fg-secondary)] hover:!text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] disabled:opacity-25 transition-colors cursor-pointer"
+          >
+            <ChevronDown className="h-2.5 w-2.5 stroke-[2.2]" />
+          </button>
+        </div>
+      )}
+
+      {controls === 'stepper' && (
+        <button
+          type="button"
+          tabIndex={-1}
+          aria-label="增加"
+          disabled={!canInc}
+          onClick={() => nudge(1)}
+          className="h-full w-7 shrink-0 inline-flex items-center justify-center border-l border-[var(--mp-hairline)] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] disabled:opacity-30 transition-colors cursor-pointer"
+        >
+          <Plus className="h-3 w-3" />
+        </button>
+      )}
+    </div>
+  )
+}

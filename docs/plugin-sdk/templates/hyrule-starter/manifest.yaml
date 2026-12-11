@@ -1,0 +1,100 @@
+api_version: 1
+id: HyruleStarter
+name: 海拉鲁字幕工坊（参考模板）
+version: 1.0.0
+runtime: binary
+binary: ./hyrule-starter
+storage_namespace: HyruleStarter
+description: 完整演示 Plugin API v1 全家桶能力的参考模板：透明代理 Multipart 字幕上传与短时签名下载、transfer.complete 实时事件 + since_id 游标补拉、NeoLex 识别与 TMDB 详情、按路径/计划任务刷新 Emby、字幕写回媒体库、工作流自定义节点、MCP 工具与 Shadow DOM / iframe 双前端入口。
+author: MoviePilot-Neo-Go
+author_url: https://github.com/4Nest/moviepilot-neo-go
+label: 字幕工具,参考模板
+order: 90
+auth_level: 2
+min_core_version: v2.0.0
+permissions:
+  - kv:read
+  - kv:write
+  - config:read
+  - config:write
+  - storage:read
+  - storage:write
+  - transfer:read
+  - media:recognize
+  - metadata:read
+  - mediaserver:write
+  - ui:esm
+requires:
+  binaries:
+    - ffmpeg
+    - ffprobe
+resources:
+  max_memory_mb: 512
+http_proxy:
+  enabled: true
+  max_body_mb: 64
+  max_concurrency: 8
+  routes:
+    - prefix: /ping
+      min_role: user
+    - prefix: /status
+      min_role: admin
+    - prefix: /catchup
+      min_role: admin
+    - prefix: /upload
+      min_role: admin
+    - prefix: /download
+      min_role: user
+    - prefix: /recognize
+      min_role: admin
+    - prefix: /refresh-emby
+      min_role: admin
+events:
+  - transfer.complete
+exports:
+  - scan_subtitles
+  - lookup_subtitles
+workflow_actions:
+  - id: scan_subtitles
+    name: 海拉鲁扫描并匹配字幕
+    description: 按指定路径或最近整理游标执行字幕匹配与写回，供工作流 DAG 编排调用。
+    action: /workflow/scan_subtitles
+    input_schema:
+      type: object
+      properties:
+        path:
+          type: string
+          description: 目标视频文件或媒体目录路径（为空时按整理历史游标补拉）
+        refresh_emby:
+          type: boolean
+          description: 写回字幕后是否自动触发 Emby 局部路径刷新
+mcp_tools:
+  - name: lookup_subtitles
+    description: 查询海拉鲁字幕工坊当前队列状态、游标位置或按标题匹配已入库字幕记录（只读）。
+    read_only: true
+    action: /mcp/lookup_subtitles
+    input_schema:
+      type: object
+      properties:
+        query:
+          type: string
+          description: 可选影片标题关键词
+        limit:
+          type: integer
+          description: 最多返回条数（默认 20）
+cron_jobs:
+  - id: catchup_transfers
+    name: 游标补拉近期整理记录
+    expr: "*/15 * * * *"
+ui:
+  mode: hybrid
+  esm_entry: ui/dist/index.mjs
+  esm_css: ui/dist/style.css
+  iframe_entry: ui/index.html
+  mount_protocol: mount
+sidebar_nav:
+  - title: 海拉鲁字幕工坊
+    icon: mdi-subtitles-outline
+    section: tools
+    permission: admin
+    order: 90

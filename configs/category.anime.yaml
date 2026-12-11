@@ -1,0 +1,36 @@
+####### 动漫精细二级分类预设 #######
+# 将剧场版、日番、国漫、欧美动画与其他影视清晰隔离，适合重度动漫收藏库
+
+movie:
+  日本剧场版:
+    genre_ids: '16'
+    original_language: 'ja'
+  国产动画电影:
+    genre_ids: '16'
+    original_language: 'zh,cn'
+  欧美动画电影:
+    genre_ids: '16'
+    original_language: '!ja,!zh,!cn'
+  华语电影:
+    original_language: 'zh,cn,bo,za'
+  外语电影:
+
+tv:
+  日番:
+    genre_ids: '16'
+    origin_country: 'JP'
+  国漫:
+    genre_ids: '16'
+    origin_country: 'CN,TW,HK'
+  欧美动画:
+    genre_ids: '16'
+    origin_country: '!JP,!CN,!TW,!HK'
+  纪录片:
+    genre_ids: '99'
+  综艺:
+    genre_ids: '10764,10767'
+  日韩剧:
+    origin_country: 'JP,KP,KR'
+  国产剧:
+    origin_country: 'CN,TW,HK'
+  欧美剧:

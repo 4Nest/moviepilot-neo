@@ -1,0 +1,3756 @@
+{
+  "schema_version": 1,
+  "bundle_version": "1.0.3",
+  "upstream_auth_version": "2.4.10",
+  "upstream_indexer_version": "2.4.8",
+  "generated_at": "2026-12-09T19:41:54Z",
+  "templates": {
+    "NexusPhp": {
+      "encoding": "UTF-8",
+      "language": "zh",
+      "search": {
+        "paths": [
+          {
+            "path": "torrents.php",
+            "method": "get"
+          }
+        ],
+        "params": {
+          "search": "{keyword}",
+          "search_area": 4
+        },
+        "batch": {
+          "delimiter": " ",
+          "space_replace": "_"
+        }
+      },
+      "category": {
+        "movie": [
+          {
+            "id": 401,
+            "cat": "Movies",
+            "desc": "Movies"
+          },
+          {
+            "id": 404,
+            "cat": "Documentary",
+            "desc": "Documentaries"
+          },
+          {
+            "id": 405,
+            "cat": "Anime",
+            "desc": "Animations"
+          }
+        ],
+        "tv": [
+          {
+            "id": 402,
+            "cat": "TV",
+            "desc": "TV Series"
+          },
+          {
+            "id": 403,
+            "cat": "TV",
+            "desc": "TV Shows"
+          },
+          {
+            "id": 404,
+            "cat": "Documentary",
+            "desc": "Documentaries"
+          },
+          {
+            "id": 405,
+            "cat": "Anime",
+            "desc": "Animations"
+          }
+        ]
+      },
+      "torrents": {
+        "list": {
+          "selector": "table.torrents > tbody > tr:has(table.torrentname), table.torrents > tr:has(table.torrentname)"
+        },
+        "fields": {
+          "id": {
+            "selector": "a[href*=\"details.php?id=\"]",
+            "attribute": "href",
+            "filters": [
+              {
+                "name": "re_search",
+                "args": [
+                  "id=(\\d+)",
+                  1
+                ]
+              }
+            ]
+          },
+          "title": {
+            "selector": "table.torrentname a[href*=\"details.php?id=\"]",
+            "attribute": "title"
+          },
+          "title_fallback": {
+            "selector": "table.torrentname a[href*=\"details.php?id=\"]"
+          },
+          "description": {
+            "selector": "table.torrentname td.embedded"
+          },
+          "details": {
+            "selector": "a[href*=\"details.php?id=\"]",
+            "attribute": "href"
+          },
+          "download": {
+            "selector": "a[href*=\"download.php?id=\"]",
+            "attribute": "href"
+          },
+          "imdbid": {
+            "selector": "a[href*=\"imdb.com/title/tt\"]",
+            "attribute": "href",
+            "filters": [
+              {
+                "name": "re_search",
+                "args": [
+                  "(tt\\d+)",
+                  1
+                ]
+              }
+            ],
+            "optional": true
+          },
+          "date_added": {
+            "selector": "td.rowfollow:nth-last-child(6) span[title], td:nth-child(4) span[title]",
+            "attribute": "title",
+            "optional": true
+          },
+          "date_elapsed": {
+            "selector": "td.rowfollow:nth-last-child(6), td:nth-child(4)",
+            "optional": true
+          },
+          "size": {
+            "selector": "td.rowfollow:nth-last-child(5), td:nth-child(5)"
+          },
+          "seeders": {
+            "selector": "td.rowfollow:nth-last-child(4), td:nth-child(6)"
+          },
+          "leechers": {
+            "selector": "td.rowfollow:nth-last-child(3), td:nth-child(7)"
+          },
+          "grabs": {
+            "selector": "td.rowfollow:nth-last-child(2), td:nth-child(8)"
+          },
+          "downloadvolumefactor": {
+            "case": {
+              "img.pro_free": 0,
+              "img.pro_free2up": 0,
+              "img.pro_custom": 0.5,
+              "img.pro_50pctdown": 0.5,
+              "img.pro_50pctdown2up": 0.5,
+              "img.pro_30pctdown": 0.3,
+              "font.free": 0,
+              "font.twoupfree": 0,
+              "font.halfdown": 0.5,
+              "font.twouphalfdown": 0.5,
+              "font.thirtypercent": 0.3,
+              "*": 1
+            }
+          },
+          "uploadvolumefactor": {
+            "case": {
+              "img.pro_50pctdown2up": 2,
+              "img.pro_free2up": 2,
+              "img.pro_2up": 2,
+              "font.twoup": 2,
+              "font.twoupfree": 2,
+              "font.twouphalfdown": 2,
+              "*": 1
+            }
+          },
+          "hr": {
+            "selector": "img.hitandrun, span.hitandrun, img[title*='H&R']"
+          }
+        }
+      }
+    },
+    "Unit3d": {
+      "encoding": "UTF-8",
+      "language": "en",
+      "search": {
+        "paths": [
+          {
+            "path": "torrents",
+            "method": "get"
+          }
+        ],
+        "params": {
+          "name": "{keyword}"
+        }
+      },
+      "torrents": {
+        "list": {
+          "selector": "table.data-table tbody tr, div.torrent-search--list__row"
+        },
+        "fields": {
+          "title": {
+            "selector": "a[href*=\"/torrents/\"]"
+          },
+          "details": {
+            "selector": "a[href*=\"/torrents/\"]",
+            "attribute": "href"
+          },
+          "download": {
+            "selector": "a[href*=\"/torrents/download/\"]",
+            "attribute": "href"
+          },
+          "size": {
+            "selector": "td.torrent-search--list__size"
+          },
+          "seeders": {
+            "selector": "td.torrent-search--list__seeders"
+          },
+          "leechers": {
+            "selector": "td.torrent-search--list__leechers"
+          },
+          "grabs": {
+            "selector": "td.torrent-search--list__completed"
+          },
+          "downloadvolumefactor": {
+            "case": {
+              "i.fa-star, span.badge-extra:contains('Freeleech')": 0,
+              "*": 1
+            }
+          },
+          "uploadvolumefactor": {
+            "case": {
+              "i.fa-gem, span.badge-extra:contains('Double')": 2,
+              "*": 1
+            }
+          }
+        }
+      }
+    },
+    "Gazelle": {
+      "encoding": "UTF-8",
+      "language": "en",
+      "search": {
+        "paths": [
+          {
+            "path": "ajax.php",
+            "method": "get"
+          }
+        ],
+        "params": {
+          "action": "browse",
+          "searchstr": "{keyword}"
+        }
+      }
+    },
+    "PublicRSS": {
+      "encoding": "UTF-8",
+      "language": "zh",
+      "rss_mode": true
+    }
+  },
+  "auth_sites": {
+    "13city": {
+      "name": "13City",
+      "icon": "https://13city.org/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://13city.org",
+      "domain": "13city.org"
+    },
+    "agsvpt": {
+      "name": "AGSVPT",
+      "icon": "https://www.agsvpt.com/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://www.agsvpt.com",
+      "domain": "agsvpt.com"
+    },
+    "audiences": {
+      "name": "Audiences",
+      "icon": "https://audiences.me/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "convert": "int",
+          "tooltip": "站点用户UID，打开站点个人信息页面，在地址栏id=后面的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "base_url": "https://audiences.me",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "domain": "audiences.me"
+    },
+    "cangbao": {
+      "name": "藏宝阁",
+      "icon": "https://cangbao.ge/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://cangbao.ge",
+      "domain": "cangbao.ge"
+    },
+    "cspt": {
+      "name": "财神",
+      "icon": "https://cspt.cc/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://cspt.cc",
+      "domain": "cspt.cc"
+    },
+    "discfan": {
+      "name": "DiscFan",
+      "icon": "https://discfan.net/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://discfan.net",
+      "domain": "discfan.net"
+    },
+    "freefarm": {
+      "name": "FreeFarm",
+      "icon": "https://pt.0ff.cc/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://pt.0ff.cc",
+      "domain": "pt.0ff.cc"
+    },
+    "gtkpw": {
+      "name": "GTK",
+      "icon": "https://pt.gtkpw.xyz/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://pt.gtkpw.xyz",
+      "domain": "pt.gtkpw.xyz"
+    },
+    "haidan": {
+      "name": "海胆之家",
+      "icon": "https://www.haidan.cc/public/pic/favicon.ico",
+      "params": {
+        "id": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面后查看地址栏id=后面的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "haidan_id_passkey",
+      "base_url": "https://www.haidan.video",
+      "fallback_urls": [
+        "https://www.haidan.cc"
+      ],
+      "endpoint": "/api/user/info",
+      "domain": "haidan.video"
+    },
+    "hdbao": {
+      "name": "HDBAO",
+      "icon": "https://hdbao.cc/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://hdbao.cc",
+      "domain": "hdbao.cc"
+    },
+    "hddolby": {
+      "name": "HDDolby",
+      "icon": "https://www.hddolby.com/favicon.ico",
+      "params": {
+        "id": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，登录后用户名称UID:后面的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "hddolby_id_passkey",
+      "base_url": "https://www.hddolby.com",
+      "fallback_urls": [
+        "https://www.uhddolby.com"
+      ],
+      "endpoint": "/api/v1/user",
+      "domain": "hddolby.com"
+    },
+    "hdfans": {
+      "name": "HDFans",
+      "icon": "https://hdfans.org/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://hdfans.org",
+      "domain": "hdfans.org"
+    },
+    "hdkyl": {
+      "name": "麒麟",
+      "icon": "https://www.hdkyl.in/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://www.hdkyl.in",
+      "domain": "hdkyl.in"
+    },
+    "hhclub": {
+      "name": "HHClub",
+      "icon": "https://hhanclub.net/favicon.ico",
+      "params": {
+        "username": {
+          "name": "用户名",
+          "type": "text",
+          "placeholder": "username",
+          "tooltip": "站点登录使用的用户名"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_username_passkey",
+      "base_url": "https://hhanclub.top",
+      "fallback_urls": [
+        "https://hhanclub.net"
+      ],
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "domain": "hhanclub.top"
+    },
+    "hspt": {
+      "name": "回声",
+      "icon": "https://hspt.club/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://hspt.club",
+      "domain": "hspt.club"
+    },
+    "hxpt": {
+      "name": "好学",
+      "icon": "https://www.hxpt.org/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://www.hxpt.org",
+      "domain": "hxpt.org"
+    },
+    "icc2022": {
+      "name": "ICC2022",
+      "icon": "https://www.icc2022.com/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://www.icc2022.com",
+      "domain": "icc2022.com"
+    },
+    "iyuu": {
+      "name": "IYUU",
+      "icon": "https://iyuu.cn/static/logo/logo.png",
+      "params": {
+        "sign": {
+          "name": "用户令牌",
+          "type": "password",
+          "placeholder": "IYUUXXX",
+          "tooltip": "登录IYUU使用的用户名，需要先完成IYUU站点认证"
+        }
+      },
+      "protocol": "iyuu_sign",
+      "base_url": "https://iyuu.cn",
+      "endpoint": "/api/user/verify",
+      "domain": "iyuu.cn"
+    },
+    "kufei": {
+      "name": "库非",
+      "icon": "https://kufei.org/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://kufei.org",
+      "domain": "kufei.org"
+    },
+    "lajidui": {
+      "name": "LaJiDui",
+      "icon": "https://pt.lajidui.top/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://pt.lajidui.top",
+      "domain": "pt.lajidui.top"
+    },
+    "leaves": {
+      "name": "Leaves",
+      "icon": "https://leaves.red/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://leaves.red",
+      "domain": "leaves.red"
+    },
+    "longpt": {
+      "name": "LongPT",
+      "icon": "https://longpt.org/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://longpt.org",
+      "domain": "longpt.org"
+    },
+    "mteam": {
+      "name": "M-Team",
+      "icon": "https://xp.m-team.io/favicon.ico",
+      "params": {
+        "apikey": {
+          "name": "API Key",
+          "type": "password",
+          "placeholder": "API Key",
+          "tooltip": "在站点控制面板中获取 API Key"
+        }
+      },
+      "protocol": "mteam_apikey",
+      "base_url": "https://api.m-team.cc",
+      "fallback_urls": [
+        "https://api.m-team.io"
+      ],
+      "endpoint": "/api/member/profile",
+      "domain": "api.m-team.cc"
+    },
+    "playletpt": {
+      "name": "Playlet",
+      "icon": "https://playlet.cc/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://playlet.cc",
+      "domain": "playlet.cc"
+    },
+    "ptba": {
+      "name": "PTBA",
+      "icon": "https://1ptba.com/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://1ptba.com",
+      "domain": "1ptba.com"
+    },
+    "ptcafe": {
+      "name": "咖啡",
+      "icon": "https://ptcafe.club/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://ptcafe.club",
+      "domain": "ptcafe.club"
+    },
+    "ptlgs": {
+      "name": "PTLGS",
+      "icon": "https://ptlgs.org/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://ptlgs.org",
+      "domain": "ptlgs.org"
+    },
+    "ptskit": {
+      "name": "PTS",
+      "icon": "https://www.ptskit.org/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://www.ptskit.org",
+      "domain": "ptskit.org"
+    },
+    "ptvicomo": {
+      "name": "象站",
+      "icon": "https://ptvicomo.net/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://ptvicomo.net",
+      "domain": "ptvicomo.net"
+    },
+    "ptzone": {
+      "name": "PTZone",
+      "icon": "https://ptzone.xyz/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://ptzone.xyz",
+      "domain": "ptzone.xyz"
+    },
+    "qingwa": {
+      "name": "青蛙",
+      "icon": "https://www.qingwapt.com/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://www.qingwapt.com",
+      "domain": "qingwapt.com"
+    },
+    "raingfh": {
+      "name": "雨",
+      "icon": "https://raingfh.top/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://raingfh.top",
+      "domain": "raingfh.top"
+    },
+    "rousi": {
+      "name": "Rousi",
+      "icon": "https://rousi.zip/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://rousi.zip",
+      "domain": "rousi.zip"
+    },
+    "rousipro": {
+      "name": "Rousi Pro",
+      "icon": "https://rousi.pro/favicon.ico",
+      "params": {
+        "token": {
+          "name": "Passkey Token",
+          "type": "password",
+          "placeholder": "Passkey Token",
+          "tooltip": "在站点控制面板中获取 Passkey Token"
+        }
+      },
+      "protocol": "rousipro_token",
+      "base_url": "https://rousi.pro",
+      "endpoint": "/api/v1/profile",
+      "domain": "rousi.pro"
+    },
+    "sewerpt": {
+      "name": "下水道",
+      "icon": "https://sewerpt.com/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://sewerpt.com",
+      "domain": "sewerpt.com"
+    },
+    "sunny": {
+      "name": "Sunny",
+      "icon": "https://sunnypt.top/favicon.ico",
+      "params": {
+        "apikey": {
+          "name": "API Key",
+          "type": "password",
+          "placeholder": "API Key",
+          "tooltip": "在站点控制面板中获取 MoviePilot API Key"
+        }
+      },
+      "protocol": "sunny_apikey",
+      "base_url": "https://sunnypt.top",
+      "endpoint": "/api/v1/profile",
+      "domain": "sunnypt.top"
+    },
+    "tmpt": {
+      "name": "唐门",
+      "icon": "https://tmpt.top/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://tmpt.top",
+      "domain": "tmpt.top"
+    },
+    "wintersakura": {
+      "name": "WinterSakura",
+      "icon": "https://wintersakura.net/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://wintersakura.net",
+      "domain": "wintersakura.net"
+    },
+    "xingtan": {
+      "name": "杏坛",
+      "icon": "https://xingtan.one/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://xingtan.one",
+      "domain": "xingtan.one"
+    },
+    "xingyunge": {
+      "name": "星陨阁",
+      "icon": "https://xingyunge.top/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面用户ID/UID的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://xingyunge.top",
+      "domain": "xingyunge.top"
+    },
+    "yemapt": {
+      "name": "YemaPT",
+      "icon": "https://36af697e.sardine-ui.pages.dev/icons/icons8-mustang-96.png",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "UID",
+          "tooltip": "站点 个人面板->详情->个人详情 中获取UID"
+        },
+        "auth": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "auth",
+          "tooltip": "站点 个人面板->详情->安全设定 中获取auth"
+        }
+      },
+      "protocol": "yemapt_auth",
+      "base_url": "https://www.yemapt.org",
+      "endpoint": "/api/user/profile",
+      "domain": "yemapt.org"
+    },
+    "zmpt": {
+      "name": "ZmPT",
+      "icon": "https://zmpt.cc/favicon.ico",
+      "params": {
+        "uid": {
+          "name": "用户ID",
+          "type": "text",
+          "placeholder": "uid",
+          "tooltip": "站点用户UID，打开站点个人信息页面，在地址栏id=后面的数字"
+        },
+        "passkey": {
+          "name": "密钥",
+          "type": "password",
+          "placeholder": "passkey",
+          "tooltip": "在站点控制面板->密钥处获取"
+        }
+      },
+      "protocol": "nexusphp_uid_passkey",
+      "endpoint": "/torrentrss.php?rows=1&passkey={passkey}",
+      "base_url": "https://zmpt.cc",
+      "domain": "zmpt.cc"
+    }
+  },
+  "sites": {
+    "0ff.cc": {
+      "id": "0ff",
+      "name": "自由农场",
+      "domain": "0ff.cc",
+      "url": "https://pt.0ff.cc/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "13city.org": {
+      "id": "13city",
+      "name": "13City",
+      "domain": "13city.org",
+      "url": "https://13city.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "1ptba.com": {
+      "id": "1ptba",
+      "name": "1PTBA",
+      "domain": "1ptba.com",
+      "url": "https://1ptba.com/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "2xfree.org": {
+      "id": "2xfree",
+      "name": "2xFree",
+      "domain": "2xfree.org",
+      "url": "https://pt.2xfree.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "52movie.top": {
+      "id": "52movie",
+      "name": "52Movie",
+      "domain": "52movie.top",
+      "url": "https://www.52movie.top/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "52pt.site": {
+      "id": "52pt",
+      "name": "52pt",
+      "domain": "52pt.site",
+      "url": "https://52pt.site/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "541542.xyz": {
+      "id": "541542",
+      "name": "葫芦娃",
+      "domain": "541542.xyz",
+      "url": "https://pt.541542.xyz/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "acg.rip": {
+      "id": "acgrip",
+      "name": "ACG.RIP",
+      "domain": "acg.rip",
+      "url": "https://acg.rip/",
+      "public": true,
+      "parser": "PublicRSS",
+      "schema": "PublicRSS",
+      "language": "zh",
+      "template": "PublicRSS",
+      "rss_search_url": "https://acg.rip/.xml?term={keyword}"
+    },
+    "agsvpt.com": {
+      "id": "agsvpt",
+      "name": "AGSVPT",
+      "domain": "agsvpt.com",
+      "url": "https://www.agsvpt.com/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "aither.cc": {
+      "id": "aither",
+      "name": "Aither",
+      "domain": "aither.cc",
+      "url": "https://aither.cc/",
+      "public": false,
+      "parser": "Unit3d",
+      "schema": "Unit3d",
+      "language": "en",
+      "template": "Unit3d"
+    },
+    "aling.de": {
+      "id": "alingpt",
+      "name": "AlingPT",
+      "domain": "aling.de",
+      "url": "https://pt.aling.de/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "alpharatio.cc": {
+      "id": "alpharatio",
+      "name": "AlphaRatio",
+      "domain": "alpharatio.cc",
+      "url": "https://alpharatio.cc/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "anibt.net": {
+      "id": "anibt",
+      "name": "Anibt",
+      "domain": "anibt.net",
+      "url": "https://anibt.net/",
+      "public": true,
+      "parser": "AniBT",
+      "schema": "PublicRSS",
+      "language": "zh",
+      "template": "PublicRSS"
+    },
+    "animez.to": {
+      "id": "animez",
+      "name": "AnimeZ",
+      "domain": "animez.to",
+      "url": "https://animez.to/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "anthelion.me": {
+      "id": "anthelion",
+      "name": "Anthelion",
+      "domain": "anthelion.me",
+      "url": "https://anthelion.me/",
+      "public": false,
+      "parser": "Gazelle",
+      "schema": "Gazelle",
+      "language": "en",
+      "template": "Gazelle"
+    },
+    "asmrpt.org": {
+      "id": "asmrpt",
+      "name": "ASMR",
+      "domain": "asmrpt.org",
+      "url": "https://www.asmrpt.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "audiences.me": {
+      "id": "audiences",
+      "name": "观众",
+      "domain": "audiences.me",
+      "url": "https://audiences.me/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusAudiences",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "avgv.cc": {
+      "id": "Avgv",
+      "name": "艾薇",
+      "domain": "avgv.cc",
+      "url": "https://avgv.cc/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "azusa.wiki": {
+      "id": "azusa",
+      "name": "梓喵",
+      "domain": "azusa.wiki",
+      "url": "https://azusa.wiki/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "beitai.pt": {
+      "id": "beitai",
+      "name": "备胎",
+      "domain": "beitai.pt",
+      "url": "https://www.beitai.pt/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "beyond-hd.me": {
+      "id": "beyondhd",
+      "name": "BeyondHD",
+      "domain": "beyond-hd.me",
+      "url": "https://beyond-hd.me/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "bilibili.download": {
+      "id": "railgunpt",
+      "name": "RailgunPT",
+      "domain": "bilibili.download",
+      "url": "https://bilibili.download/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "brokenstones.is": {
+      "id": "brokenstones",
+      "name": "BrokenStones",
+      "domain": "brokenstones.is",
+      "url": "https://brokenstones.is/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "btschool.club": {
+      "id": "btschool",
+      "name": "学校",
+      "domain": "btschool.club",
+      "url": "https://pt.btschool.club/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "byr.pt": {
+      "id": "byr",
+      "name": "北邮人",
+      "domain": "byr.pt",
+      "url": "https://byr.pt/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "cangbao.ge": {
+      "id": "cangbao",
+      "name": "藏宝阁",
+      "domain": "cangbao.ge",
+      "url": "https://cangbao.ge/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "carpt.net": {
+      "id": "carpt",
+      "name": "CARPT",
+      "domain": "carpt.net",
+      "url": "https://carpt.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "cdy.skin": {
+      "id": "cdy",
+      "name": "传道院",
+      "domain": "cdy.skin",
+      "url": "https://pt.cdy.skin/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "chdbits.co": {
+      "id": "chdbits",
+      "name": "彩虹岛",
+      "domain": "chdbits.co",
+      "url": "https://ptchdbits.co/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "cinemageddon.net": {
+      "id": "cinemageddon",
+      "name": "CinemaGeddon",
+      "domain": "cinemageddon.net",
+      "url": "https://cinemageddon.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "colapt.com": {
+      "id": "colapt",
+      "name": "Cola",
+      "url": "https://www.colapt.com/",
+      "domain": "colapt.com",
+      "public": false,
+      "parser": "ColaPT",
+      "schema": "ColaPT",
+      "language": "zh",
+      "subtitles": false,
+      "template": ""
+    },
+    "crabpt.vip": {
+      "id": "crabpt",
+      "name": "蟹黄堡",
+      "domain": "crabpt.vip",
+      "url": "https://crabpt.vip/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "cspt.cc": {
+      "id": "cspt",
+      "name": "财神",
+      "domain": "cspt.cc",
+      "url": "https://cspt.cc/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "cspt.top": {
+      "id": "cspt",
+      "name": "财神",
+      "domain": "cspt.top",
+      "url": "https://cspt.cc/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "cyanbug.net": {
+      "id": "cyanbug",
+      "name": "大青虫",
+      "domain": "cyanbug.net",
+      "url": "https://cyanbug.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "dajiao.cyou": {
+      "id": "dajiao",
+      "name": "打胶",
+      "domain": "dajiao.cyou",
+      "url": "https://dajiao.cyou/",
+      "public": false,
+      "parser": "TNodeSpider",
+      "schema": "TNode",
+      "language": "zh",
+      "template": ""
+    },
+    "daxiangjiao.org": {
+      "id": "daxiangjiao",
+      "name": "大香蕉",
+      "domain": "daxiangjiao.org",
+      "url": "https://pt.daxiangjiao.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "dicmusic.com": {
+      "id": "dicmusic",
+      "name": "海豚",
+      "domain": "dicmusic.com",
+      "url": "https://dicmusic.com/",
+      "public": false,
+      "parser": "Gazelle",
+      "schema": "Gazelle",
+      "language": "zh",
+      "template": "Gazelle"
+    },
+    "discfan.net": {
+      "id": "discfan",
+      "name": "蝶粉",
+      "domain": "discfan.net",
+      "url": "https://discfan.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "dmhy.org": {
+      "id": "dmhy",
+      "name": "动漫花园",
+      "domain": "dmhy.org",
+      "url": "https://dmhy.org/",
+      "public": true,
+      "parser": "PublicRSS",
+      "schema": "PublicRSS",
+      "language": "zh",
+      "template": "PublicRSS",
+      "rss_search_url": "https://share.dmhy.org/topics/rss/rss.xml?keyword={keyword}"
+    },
+    "dragonhd.xyz": {
+      "id": "dragonhd",
+      "name": "龙之家",
+      "domain": "dragonhd.xyz",
+      "url": "https://www.dragonhd.xyz/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "dstudio.me": {
+      "id": "dstudio",
+      "name": "Depth Studio",
+      "domain": "dstudio.me",
+      "url": "https://dstudio.me/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "dubhe.site": {
+      "id": "dubhe",
+      "name": "天枢",
+      "domain": "dubhe.site",
+      "url": "https://dubhe.site/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "duckboobee.org": {
+      "id": "march",
+      "name": "March",
+      "domain": "duckboobee.org",
+      "url": "https://www.marchcms.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "eastgame.org": {
+      "id": "eastgame",
+      "name": "吐鲁番",
+      "domain": "eastgame.org",
+      "url": "https://pt.eastgame.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "et8.org": {
+      "id": "TCCF",
+      "name": "他吹吹风",
+      "domain": "et8.org",
+      "url": "https://et8.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "fearnopeer.com": {
+      "id": "fearnopeer",
+      "name": "FearNoPeer",
+      "domain": "fearnopeer.com",
+      "url": "https://fearnopeer.com/",
+      "public": false,
+      "parser": "Unit3d",
+      "schema": "Unit3d",
+      "language": "en",
+      "template": "Unit3d"
+    },
+    "filelist.io": {
+      "id": "filelist",
+      "name": "FileList",
+      "domain": "filelist.io",
+      "url": "https://filelist.io/",
+      "public": false,
+      "parser": "FileList",
+      "schema": "FileList",
+      "language": "en",
+      "template": ""
+    },
+    "gainbound.net": {
+      "id": "gainbound",
+      "name": "丐帮",
+      "domain": "gainbound.net",
+      "url": "https://gainbound.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "gamegamept.com": {
+      "id": "gamegamept",
+      "name": "GGPT",
+      "domain": "gamegamept.com",
+      "url": "https://www.gamegamept.com/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "generation-free.org": {
+      "id": "generation-free",
+      "name": "Generation-Free",
+      "domain": "generation-free.org",
+      "url": "https://generation-free.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "greatposterwall.com": {
+      "id": "greatposterwall",
+      "name": "海豹",
+      "domain": "greatposterwall.com",
+      "url": "https://greatposterwall.com/",
+      "public": false,
+      "parser": "Gazelle",
+      "schema": "Gazelle",
+      "language": "zh",
+      "template": "Gazelle"
+    },
+    "haidan.cc": {
+      "id": "haidan",
+      "name": "海胆之家",
+      "domain": "haidan.cc",
+      "url": "https://www.haidan.cc/",
+      "public": false,
+      "parser": "Haidan",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hamsters.space": {
+      "id": "hudbt",
+      "name": "蝴蝶",
+      "domain": "hamsters.space",
+      "url": "https://hudbt.hust.edu.cn/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hares.top": {
+      "id": "hares",
+      "name": "白兔",
+      "domain": "hares.top",
+      "url": "https://club.hares.top/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusRabbit",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hawke.uno": {
+      "id": "huno",
+      "name": "HUNO",
+      "domain": "hawke.uno",
+      "url": "https://hawke.uno/",
+      "public": false,
+      "parser": "Unit3d",
+      "schema": "Unit3d",
+      "language": "en",
+      "template": "Unit3d"
+    },
+    "hd-torrents.org": {
+      "id": "hd-torrents",
+      "name": "HD-Torrents",
+      "domain": "hd-torrents.org",
+      "url": "https://hd-torrents.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hd4fans.org": {
+      "id": "hd4fans",
+      "name": "兽站",
+      "domain": "hd4fans.org",
+      "url": "https://pt.hd4fans.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hdarea.club": {
+      "id": "HDarea",
+      "name": "高清视界",
+      "domain": "hdarea.club",
+      "url": "https://hdarea.club/",
+      "public": false,
+      "parser": "HDArea",
+      "schema": "HDArea",
+      "language": "zh",
+      "template": "",
+      "subtitles": true,
+      "category": {
+        "movie": [
+          {
+            "id": 300,
+            "cat": "Movies/UHD",
+            "desc": "Movies UHD-4K"
+          },
+          {
+            "id": 401,
+            "cat": "Movies/BluRay",
+            "desc": "Movies Blu-ray"
+          },
+          {
+            "id": 415,
+            "cat": "Movies/HD",
+            "desc": "Movies REMUX"
+          },
+          {
+            "id": 416,
+            "cat": "Movies/3D",
+            "desc": "Movies 3D"
+          },
+          {
+            "id": 410,
+            "cat": "Movies/HD",
+            "desc": "Movies 1080p"
+          },
+          {
+            "id": 411,
+            "cat": "Movies/HD",
+            "desc": "Movies 720p"
+          },
+          {
+            "id": 414,
+            "cat": "Movies/DVD",
+            "desc": "Movies DVD"
+          },
+          {
+            "id": 412,
+            "cat": "Movies/WEB-DL",
+            "desc": "Movies WEB-DL"
+          },
+          {
+            "id": 413,
+            "cat": "Movies/HD",
+            "desc": "Movies HDTV"
+          },
+          {
+            "id": 417,
+            "cat": "Movies/Other",
+            "desc": "Movies iPad"
+          },
+          {
+            "id": 405,
+            "cat": "Anime",
+            "desc": "Animations"
+          },
+          {
+            "id": 404,
+            "cat": "Documentary",
+            "desc": "Documentaries"
+          }
+        ],
+        "tv": [
+          {
+            "id": 404,
+            "cat": "Documentary",
+            "desc": "Documentaries"
+          },
+          {
+            "id": 405,
+            "cat": "Anime",
+            "desc": "Animations"
+          },
+          {
+            "id": 402,
+            "cat": "TV",
+            "desc": "TV Series"
+          },
+          {
+            "id": 403,
+            "cat": "TV",
+            "desc": "TV Shows"
+          }
+        ]
+      }
+    },
+    "hdatmos.club": {
+      "id": "hdatmos",
+      "name": "阿童木",
+      "domain": "hdatmos.club",
+      "url": "https://hdatmos.club/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hdbao.cc": {
+      "id": "hdbao",
+      "name": "红豆包",
+      "domain": "hdbao.cc",
+      "url": "https://hdbao.cc/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hdbd.us": {
+      "id": "hdbd",
+      "name": "伊甸园",
+      "domain": "hdbd.us",
+      "url": "https://pt.hdbd.us/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hdchina.org": {
+      "id": "hdchina",
+      "name": "瓷器",
+      "domain": "hdchina.org",
+      "url": "https://www.hdchina.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hdcity.city": {
+      "id": "hdcity",
+      "name": "城市",
+      "domain": "hdcity.city",
+      "url": "https://hdcity.city/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hdclone.top": {
+      "id": "hdclone",
+      "name": "HDClone",
+      "domain": "hdclone.top",
+      "url": "https://pt.hdclone.top/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hddolby.com": {
+      "id": "hddolby",
+      "name": "高清杜比",
+      "domain": "hddolby.com",
+      "url": "https://www.hddolby.com/",
+      "public": false,
+      "parser": "HDDolby",
+      "schema": "HDDolby",
+      "language": "zh",
+      "template": "",
+      "subtitles": true
+    },
+    "hdfans.org": {
+      "id": "hdfans",
+      "name": "红豆饭",
+      "domain": "hdfans.org",
+      "url": "https://hdfans.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hdfun.me": {
+      "id": "hdfun",
+      "name": "HDFun",
+      "domain": "hdfun.me",
+      "url": "https://hdfun.me/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hdhome.org": {
+      "id": "HDHome",
+      "name": "家园",
+      "domain": "hdhome.org",
+      "url": "https://hdhome.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hdkyl.in": {
+      "id": "hdkyl",
+      "name": "麒麟",
+      "domain": "hdkyl.in",
+      "url": "https://www.hdkyl.in/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hdkylin.com": {
+      "id": "hdkyl",
+      "name": "麒麟",
+      "domain": "hdkylin.com",
+      "url": "https://www.hdkyl.in/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hdmayi.com": {
+      "id": "hdmayi",
+      "name": "小蚂蚁",
+      "domain": "hdmayi.com",
+      "url": "http://hdmayi.com/",
+      "public": false,
+      "parser": "TNodeSpider",
+      "schema": "TNode",
+      "language": "zh",
+      "template": ""
+    },
+    "hdpt.xyz": {
+      "id": "hdpt",
+      "name": "明教",
+      "domain": "hdpt.xyz",
+      "url": "https://hdpt.xyz/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hdsky.me": {
+      "id": "hdsky",
+      "name": "天空",
+      "domain": "hdsky.me",
+      "url": "https://hdsky.my/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hdsky.my": {
+      "id": "hdsky",
+      "name": "天空",
+      "domain": "hdsky.my",
+      "url": "https://hdsky.my/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hdtime.org": {
+      "id": "HDTime",
+      "name": "高清时间",
+      "domain": "hdtime.org",
+      "url": "https://hdtime.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hdupt.com": {
+      "id": "HDU",
+      "name": "好多油",
+      "domain": "hdupt.com",
+      "url": "https://pt.hdupt.com/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hdvbits.com": {
+      "id": "hdvbits",
+      "name": "HDVBits",
+      "domain": "hdvbits.com",
+      "url": "https://hdvbits.com/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hdvideo.top": {
+      "id": "hdvideo",
+      "name": "HDVIDEO",
+      "domain": "hdvideo.top",
+      "url": "https://hdvideo.top/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hdwing.org": {
+      "id": "hdwing",
+      "name": "HDWinG",
+      "url": "https://hdwing.org/",
+      "domain": "hdwing.org",
+      "public": false,
+      "parser": "HDWing",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "encoding": "UTF-8",
+      "alias_of": "hdchina.org",
+      "search": {
+        "paths": [
+          {
+            "path": "torrents.php",
+            "method": "get"
+          }
+        ],
+        "params": {
+          "search": "{keyword}",
+          "search_area": 4
+        },
+        "batch": {
+          "delimiter": " ",
+          "space_replace": "_"
+        }
+      },
+      "category": {
+        "movie": [
+          {
+            "id": 20,
+            "cat": "Movies/BluRay",
+            "desc": "Movie Full BD"
+          },
+          {
+            "id": 17,
+            "cat": "Movies/HD",
+            "desc": "Movie 1080p"
+          },
+          {
+            "id": 16,
+            "cat": "Movies/HD",
+            "desc": "Movie 1080i"
+          },
+          {
+            "id": 9,
+            "cat": "Movies/HD",
+            "desc": "Movie 720p"
+          },
+          {
+            "id": 27,
+            "cat": "Movies/SD",
+            "desc": "iPad Video"
+          },
+          {
+            "id": 410,
+            "cat": "Movies/UHD",
+            "desc": "4K UltraHD"
+          },
+          {
+            "id": 14,
+            "cat": "Anime",
+            "desc": "Animation"
+          },
+          {
+            "id": 5,
+            "cat": "Documentary",
+            "desc": "Documentary"
+          }
+        ],
+        "tv": [
+          {
+            "id": 13,
+            "cat": "TV",
+            "desc": "EU/US TV series"
+          },
+          {
+            "id": 25,
+            "cat": "TV",
+            "desc": "Chinese TV series"
+          },
+          {
+            "id": 26,
+            "cat": "TV",
+            "desc": "Kor Drama"
+          },
+          {
+            "id": 24,
+            "cat": "TV",
+            "desc": "Jpn Drama"
+          },
+          {
+            "id": 21,
+            "cat": "TV",
+            "desc": "EU/US TV series pack"
+          },
+          {
+            "id": 22,
+            "cat": "TV",
+            "desc": "Chinese TV series pack"
+          },
+          {
+            "id": 23,
+            "cat": "TV",
+            "desc": "JPN/KOR drama pack"
+          },
+          {
+            "id": 5,
+            "cat": "Documentary",
+            "desc": "Documentary"
+          },
+          {
+            "id": 14,
+            "cat": "Anime",
+            "desc": "Animation"
+          },
+          {
+            "id": 401,
+            "cat": "TV",
+            "desc": "TV Shows"
+          }
+        ]
+      },
+      "subtitles": {
+        "search": {
+          "paths": [
+            {
+              "path": "subtitles.php?search={keyword}&lang_id=0",
+              "method": "get"
+            }
+          ]
+        },
+        "list": {
+          "selector": "tr:has(td.rowfollow)"
+        },
+        "fields": {
+          "language": {
+            "selector": "td:nth-child(1) img",
+            "attribute": "title"
+          },
+          "language_icon": {
+            "selector": "td:nth-child(1) img",
+            "attribute": "src"
+          },
+          "title": {
+            "selector": "td:nth-child(2) a"
+          },
+          "download": {
+            "selector": "td:nth-child(2) a",
+            "attribute": "href"
+          },
+          "date_added": {
+            "selector": "td:nth-child(3) span",
+            "attribute": "title",
+            "optional": true
+          },
+          "date_elapsed": {
+            "selector": "td:nth-child(3) span",
+            "optional": true
+          },
+          "size": {
+            "selector": "td:nth-child(4)"
+          },
+          "grabs": {
+            "selector": "td:nth-child(5)"
+          },
+          "uploader": {
+            "selector": "td:nth-child(6)"
+          },
+          "report": {
+            "selector": "td:nth-child(7) a",
+            "attribute": "href"
+          }
+        }
+      },
+      "torrents": {
+        "list": {
+          "selector": "table.torrent_list tr:has(\"td.t_cat\")"
+        },
+        "fields": {
+          "id": {
+            "selector": "a[href*=\"details.php?id=\"]",
+            "attribute": "href",
+            "filters": [
+              {
+                "name": "re_search",
+                "args": [
+                  "\\d+",
+                  0
+                ]
+              }
+            ]
+          },
+          "title": {
+            "selector": "a[href*=\"details.php?id=\"]",
+            "attribute": "title"
+          },
+          "description": {
+            "selector": "table.tbname tr > td:nth-child(2) > h4"
+          },
+          "labels": {
+            "selector": "table.tbname tr > td:nth-child(2) > h4 > span"
+          },
+          "category": {
+            "selector": "a[href*=\"?cat=\"]",
+            "attribute": "href",
+            "filters": [
+              {
+                "name": "querystring",
+                "args": "cat"
+              }
+            ]
+          },
+          "details": {
+            "selector": "a[href*=\"details.php?id=\"]",
+            "attribute": "href"
+          },
+          "download": {
+            "selector": "a[href*=\"download.php?hash=\"]",
+            "attribute": "href"
+          },
+          "size": {
+            "selector": "td.t_size"
+          },
+          "grabs": {
+            "selector": "td.t_completed"
+          },
+          "seeders": {
+            "selector": "td.t_torrents"
+          },
+          "leechers": {
+            "selector": "td.t_leech"
+          },
+          "date_elapsed": {
+            "selector": "td.t_time > span"
+          },
+          "date_added": {
+            "selector": "td.t_time > span",
+            "attribute": "title"
+          },
+          "csrf": {
+            "selector": "meta[name=\"x-csrf\"]",
+            "attribute": "content"
+          },
+          "downloadvolumefactor": {
+            "case": {
+              "img.pro_free": 0,
+              "img.pro_free2up": 0,
+              "img.pro_50pctdown": 0.5,
+              "img.pro_50pctdown2up": 0.5,
+              "img.pro_30pctdown": 0.3,
+              "*": 1
+            }
+          },
+          "uploadvolumefactor": {
+            "case": {
+              "img.pro_50pctdown2up": 2,
+              "img.pro_free2up": 2,
+              "img.pro_2up": 2,
+              "*": 1
+            }
+          },
+          "freedate": {
+            "selector": "span.sp_state_placeholder",
+            "optional": true
+          },
+          "hr": {
+            "selector": "img.hitandrun"
+          }
+        }
+      },
+      "template": "NexusPhp"
+    },
+    "hhan.club": {
+      "id": "hhanclub",
+      "name": "憨憨",
+      "domain": "hhan.club",
+      "url": "https://hhanclub.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hhanclub.net": {
+      "id": "hhanclub",
+      "name": "憨憨",
+      "domain": "hhanclub.net",
+      "url": "https://hhanclub.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusHhanclub",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hitpt.com": {
+      "id": "hitpt",
+      "name": "百川",
+      "domain": "hitpt.com",
+      "url": "https://www.hitpt.com/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hspt.club": {
+      "id": "hspt",
+      "name": "回声PT",
+      "domain": "hspt.club",
+      "url": "https://hspt.club/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "htpt.cc": {
+      "id": "htpt",
+      "name": "海棠",
+      "domain": "htpt.cc",
+      "url": "https://www.htpt.cc/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hudbt.hust.edu.cn": {
+      "id": "hudbt",
+      "name": "蝴蝶",
+      "domain": "hudbt.hust.edu.cn",
+      "url": "https://hudbt.hust.edu.cn/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "hxpt.org": {
+      "id": "hxpt",
+      "name": "好学",
+      "domain": "hxpt.org",
+      "url": "https://www.hxpt.org/",
+      "public": false,
+      "parser": "FluxTorrent",
+      "schema": "FluxTorrent",
+      "language": "zh",
+      "template": ""
+    },
+    "hxpt.top": {
+      "id": "hxpt",
+      "name": "好学",
+      "domain": "hxpt.top",
+      "url": "https://www.hxpt.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "icc2022.com": {
+      "id": "icc2022",
+      "name": "冰淇淋",
+      "domain": "icc2022.com",
+      "url": "https://www.icc2022.com/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "ihdbits.me": {
+      "id": "ihdbits",
+      "name": "iHDBits",
+      "domain": "ihdbits.me",
+      "url": "https://ihdbits.me/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "iptorrents.com": {
+      "id": "iptorrents",
+      "name": "IPT",
+      "domain": "iptorrents.com",
+      "url": "https://iptorrents.com/",
+      "public": false,
+      "parser": "IPTorrents",
+      "schema": "IPTorrents",
+      "language": "en",
+      "template": ""
+    },
+    "itzmx.com": {
+      "id": "itzmx",
+      "name": "ITZMX",
+      "domain": "itzmx.com",
+      "url": "https://pt.itzmx.com/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "joyhd.net": {
+      "id": "joyhd",
+      "name": "开心",
+      "domain": "joyhd.net",
+      "url": "https://www.joyhd.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "jpopsuki.eu": {
+      "id": "jpopsuki",
+      "name": "JPopsuki",
+      "domain": "jpopsuki.eu",
+      "url": "https://jpopsuki.eu/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "jptv.club": {
+      "id": "jptv",
+      "name": "JPTV",
+      "domain": "jptv.club",
+      "url": "https://jptv.club/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "kamept.com": {
+      "id": "kamept",
+      "name": "龟站",
+      "domain": "kamept.com",
+      "url": "https://kamept.com/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "keepfrds.com": {
+      "id": "keepfrds",
+      "name": "朋友",
+      "domain": "keepfrds.com",
+      "url": "https://pt.keepfrds.com/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "kelu.one": {
+      "id": "kelu",
+      "name": "Kelu",
+      "domain": "kelu.one",
+      "url": "https://our.kelu.one/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "kufei.org": {
+      "id": "kufei",
+      "name": "库非",
+      "domain": "kufei.org",
+      "url": "https://kufei.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "lajidui.top": {
+      "id": "lajidui",
+      "name": "LaJiDui",
+      "domain": "lajidui.top",
+      "url": "https://pt.lajidui.top/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "leaves.red": {
+      "id": "leaves",
+      "name": "红叶PT",
+      "domain": "leaves.red",
+      "url": "https://leaves.red/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "lemonhd.net": {
+      "id": "lemonhd",
+      "name": "柠檬",
+      "domain": "lemonhd.net",
+      "url": "https://lemonhd.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "longpt.org": {
+      "id": "longpt",
+      "name": "LongPT",
+      "domain": "longpt.org",
+      "url": "https://longpt.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "lst.gg": {
+      "id": "lst",
+      "name": "LST",
+      "domain": "lst.gg",
+      "url": "https://lst.gg/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "luckpt.de": {
+      "id": "luckpt",
+      "name": "LuckPT",
+      "domain": "luckpt.de",
+      "url": "https://pt.luckpt.de/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "m-team.cc": {
+      "id": "mteam",
+      "name": "馒头",
+      "domain": "m-team.cc",
+      "url": "https://xp.m-team.io/",
+      "public": false,
+      "parser": "mTorrent",
+      "schema": "MTorrent",
+      "language": "zh",
+      "template": "",
+      "api_url": "https://api.m-team.cc/api"
+    },
+    "m-team.io": {
+      "id": "mteam",
+      "name": "馒头",
+      "domain": "m-team.io",
+      "url": "https://xp.m-team.io/",
+      "public": false,
+      "parser": "mTorrent",
+      "schema": "MTorrent",
+      "language": "zh",
+      "template": "",
+      "api_url": "https://api.m-team.cc/api"
+    },
+    "marchcms.org": {
+      "id": "march",
+      "name": "March",
+      "domain": "marchcms.org",
+      "url": "https://www.marchcms.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "mikanani.me": {
+      "id": "mikanani",
+      "name": "MiKan",
+      "domain": "mikanani.me",
+      "url": "https://mikanani.me/",
+      "public": true,
+      "parser": "Mikan",
+      "schema": "PublicRSS",
+      "language": "zh",
+      "template": "PublicRSS"
+    },
+    "mikanime.tv": {
+      "id": "mikanani",
+      "name": "MiKan",
+      "domain": "mikanime.tv",
+      "url": "https://mikanani.me/",
+      "public": true,
+      "parser": "Mikan",
+      "schema": "PublicRSS",
+      "language": "zh",
+      "template": "PublicRSS"
+    },
+    "milkie.cc": {
+      "id": "milkie",
+      "name": "Milkie",
+      "domain": "milkie.cc",
+      "url": "https://milkie.cc/",
+      "public": false,
+      "parser": "Milkie",
+      "schema": "Unit3d",
+      "language": "en",
+      "template": ""
+    },
+    "momentpt.top": {
+      "id": "momentpt",
+      "name": "Moment",
+      "domain": "momentpt.top",
+      "url": "https://www.momentpt.top/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "monikadesign.uk": {
+      "id": "monikadesign",
+      "name": "莫妮卡",
+      "domain": "monikadesign.uk",
+      "url": "https://monikadesign.uk/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "morethantv.me": {
+      "id": "morethantv",
+      "name": "MoreThanTV",
+      "domain": "morethantv.me",
+      "url": "https://www.morethantv.me/",
+      "public": false,
+      "parser": "Gazelle",
+      "schema": "Gazelle",
+      "language": "en",
+      "template": "Gazelle"
+    },
+    "musopia.vip": {
+      "id": "musopia",
+      "name": "音乐乌托邦",
+      "domain": "musopia.vip",
+      "url": "https://www.musopia.vip/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "muxuege.org": {
+      "id": "muxuege",
+      "name": "慕雪阁",
+      "domain": "muxuege.org",
+      "url": "https://pt.muxuege.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "myanonamouse.net": {
+      "id": "myanonamouse",
+      "name": "MyAnonamouse",
+      "domain": "myanonamouse.net",
+      "url": "https://www.myanonamouse.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "mypt.cc": {
+      "id": "mypt",
+      "name": "我的PT",
+      "domain": "mypt.cc",
+      "url": "https://cc.mypt.cc/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "nanyangpt.com": {
+      "id": "nanyangpt",
+      "name": "南洋",
+      "domain": "nanyangpt.com",
+      "url": "https://nanyangpt.com/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "nebulance.io": {
+      "id": "nebulance",
+      "name": "Nebulance",
+      "domain": "nebulance.io",
+      "url": "https://nebulance.io/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "nexushd.org": {
+      "id": "nexushd",
+      "name": "NexusHD",
+      "domain": "nexushd.org",
+      "url": "https://nexushd.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "nicept.net": {
+      "id": "nicept",
+      "name": "老师",
+      "domain": "nicept.net",
+      "url": "https://www.nicept.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "njtupt.top": {
+      "id": "njtupt",
+      "name": "浦园PT",
+      "domain": "njtupt.top",
+      "url": "https://njtupt.top/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "novahd.top": {
+      "id": "novahd",
+      "name": "NovaHD",
+      "domain": "novahd.top",
+      "url": "https://pt.novahd.top/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "nyaa.si": {
+      "id": "nyaa",
+      "name": "Nyaa",
+      "domain": "nyaa.si",
+      "url": "https://nyaa.si/",
+      "public": true,
+      "parser": "PublicRSS",
+      "schema": "PublicRSS",
+      "language": "en",
+      "template": "PublicRSS",
+      "rss_search_url": "https://nyaa.si/?page=rss&q={keyword}"
+    },
+    "okpt.net": {
+      "id": "okpt",
+      "name": "OKPT",
+      "domain": "okpt.net",
+      "url": "https://www.okpt.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "open.cd": {
+      "id": "opencd",
+      "name": "皇后",
+      "domain": "open.cd",
+      "url": "https://open.cd/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "orpheus.network": {
+      "id": "orpheus",
+      "name": "Orpheus",
+      "domain": "orpheus.network",
+      "url": "https://orpheus.network/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "oshen.win": {
+      "id": "oshenpt",
+      "name": "OshenPT",
+      "domain": "oshen.win",
+      "url": "https://www.oshen.win/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "ourbits.club": {
+      "id": "ourbits",
+      "name": "我堡",
+      "domain": "ourbits.club",
+      "url": "https://ourbits.club/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "pandapt.net": {
+      "id": "pandapt",
+      "name": "熊猫高清",
+      "domain": "pandapt.net",
+      "url": "https://pandapt.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "piggo.me": {
+      "id": "piggo",
+      "name": "猪猪",
+      "domain": "piggo.me",
+      "url": "https://piggo.me/",
+      "public": false,
+      "parser": "Piggo",
+      "schema": "Piggo",
+      "language": "zh",
+      "template": "",
+      "api_url": "https://api.piggo.me/v1/api"
+    },
+    "playlet.cc": {
+      "id": "playletpt",
+      "name": "PlayLet",
+      "domain": "playlet.cc",
+      "url": "https://playlet.cc/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "pt.ecust.pp.ua": {
+      "id": "ecust",
+      "name": "花梨月下",
+      "domain": "pt.ecust.pp.ua",
+      "url": "https://pt.ecust.pp.ua/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "pt.gtk.pw": {
+      "id": "gtkpw",
+      "name": "GTK",
+      "domain": "pt.gtk.pw",
+      "url": "https://pt.gtkpw.xyz/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "pt.gtkpw.xyz": {
+      "id": "gtkpw",
+      "name": "GTK",
+      "domain": "pt.gtkpw.xyz",
+      "url": "https://pt.gtkpw.xyz/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "pt.sjtu.edu.cn": {
+      "id": "putao",
+      "name": "葡萄",
+      "domain": "pt.sjtu.edu.cn",
+      "url": "https://pt.sjtu.edu.cn/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "pt.ying.us.kg": {
+      "id": "ying",
+      "name": "樱花",
+      "domain": "pt.ying.us.kg",
+      "url": "https://pt.ying.us.kg/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "ptcafe.club": {
+      "id": "ptcafe",
+      "name": "咖啡",
+      "domain": "ptcafe.club",
+      "url": "https://ptcafe.club/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "ptchdbits.co": {
+      "id": "chdbits",
+      "name": "彩虹岛",
+      "domain": "ptchdbits.co",
+      "url": "https://ptchdbits.co/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "ptchina.org": {
+      "id": "ptchina",
+      "name": "铂金学院",
+      "domain": "ptchina.org",
+      "url": "https://ptchina.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "pterclub.com": {
+      "id": "pterclub",
+      "name": "猫站",
+      "domain": "pterclub.com",
+      "url": "https://pterclub.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "pterclub.net": {
+      "id": "pterclub",
+      "name": "猫站",
+      "domain": "pterclub.net",
+      "url": "https://pterclub.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "ptfans.cc": {
+      "id": "ptfans",
+      "name": "PTFans",
+      "domain": "ptfans.cc",
+      "url": "https://ptfans.cc/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "pthome.net": {
+      "id": "pthome",
+      "name": "铂金家",
+      "domain": "pthome.net",
+      "url": "https://pthome.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "ptlao.top": {
+      "id": "ptlao",
+      "name": "忘年桥",
+      "domain": "ptlao.top",
+      "url": "https://ptlao.top/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "ptlgs.org": {
+      "id": "ptlgs",
+      "name": "PTLGS",
+      "domain": "ptlgs.org",
+      "url": "https://ptlgs.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "ptlover.cc": {
+      "id": "ptlover",
+      "name": "AFUN",
+      "domain": "ptlover.cc",
+      "url": "https://www.ptlover.cc/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "ptlsp.com": {
+      "id": "ptlsp",
+      "name": "PTLSP",
+      "domain": "ptlsp.com",
+      "url": "https://www.ptlsp.com/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "ptsbao.club": {
+      "id": "ptsbao",
+      "name": "烧包乐园",
+      "domain": "ptsbao.club",
+      "url": "https://ptsbao.club/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "ptskit.org": {
+      "id": "ptskit",
+      "name": "PTS",
+      "domain": "ptskit.org",
+      "url": "https://www.ptskit.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "pttime.org": {
+      "id": "pttime",
+      "name": "PT时间",
+      "domain": "pttime.org",
+      "url": "https://www.pttime.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "pttime.top": {
+      "id": "pttime",
+      "name": "PT时间",
+      "domain": "pttime.top",
+      "url": "https://www.pttime.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "ptvicomo.net": {
+      "id": "ptvicomo",
+      "name": "象站",
+      "domain": "ptvicomo.net",
+      "url": "https://ptvicomo.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "ptzone.sitie": {
+      "id": "ptzone",
+      "name": "PTzone",
+      "domain": "ptzone.sitie",
+      "url": "https://ptzone.xyz/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "ptzone.xyz": {
+      "id": "ptzone",
+      "name": "PTzone",
+      "domain": "ptzone.xyz",
+      "url": "https://ptzone.xyz/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "qingwapt.com": {
+      "id": "qingwa",
+      "name": "青蛙",
+      "domain": "qingwapt.com",
+      "url": "https://www.qingwapt.com/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "raingfh.top": {
+      "id": "raingfh",
+      "name": "雨",
+      "domain": "raingfh.top",
+      "url": "https://raingfh.top/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "rousi.pro": {
+      "id": "rousipro",
+      "name": "Rousi Pro",
+      "domain": "rousi.pro",
+      "url": "https://rousi.pro/",
+      "public": false,
+      "parser": "RousiPro",
+      "schema": "RousiPro",
+      "language": "zh",
+      "template": ""
+    },
+    "rousi.zip": {
+      "id": "rousi",
+      "name": "Rousi",
+      "domain": "rousi.zip",
+      "url": "https://rousi.zip/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "sbpt.link": {
+      "id": "sbpt",
+      "name": "SBPT",
+      "domain": "sbpt.link",
+      "url": "https://sbpt.link/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "sewerpt.com": {
+      "id": "sewerpt",
+      "name": "下水道",
+      "domain": "sewerpt.com",
+      "url": "https://sewerpt.com/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "sharkpt.net": {
+      "id": "sharkpt",
+      "name": "鲨鱼",
+      "domain": "sharkpt.net",
+      "url": "https://sharkpt.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "si-qi.xyz": {
+      "id": "siqi",
+      "name": "思齐",
+      "domain": "si-qi.xyz",
+      "url": "https://si-qi.xyz/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "skyeysnow.com": {
+      "id": "skyeysnow",
+      "name": "天雪",
+      "domain": "skyeysnow.com",
+      "url": "https://skyeysnow.com/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "soulvoice.club": {
+      "id": "soulvoice",
+      "name": "聆音",
+      "domain": "soulvoice.club",
+      "url": "https://pt.soulvoice.club/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "sportscult.org": {
+      "id": "sportscult",
+      "name": "SportsCult",
+      "domain": "sportscult.org",
+      "url": "https://sportscult.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "springsunday.net": {
+      "id": "ssd",
+      "name": "春天",
+      "domain": "springsunday.net",
+      "url": "https://springsunday.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "star-space.net": {
+      "id": "starspace",
+      "name": "星空",
+      "domain": "star-space.net",
+      "url": "https://star-space.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "sunnypt.top": {
+      "id": "sunnypt",
+      "name": "Sunny",
+      "domain": "sunnypt.top",
+      "url": "https://sunnypt.top/",
+      "public": false,
+      "parser": "SunnyPT",
+      "schema": "SunnyPT",
+      "language": "zh",
+      "template": ""
+    },
+    "t-baozi.cc": {
+      "id": "baozi",
+      "name": "包子",
+      "domain": "t-baozi.cc",
+      "url": "https://p.t-baozi.cc/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "tangpt.top": {
+      "id": "tangpt",
+      "name": "躺平",
+      "domain": "tangpt.top",
+      "url": "https://www.tangpt.top/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "tey.cc": {
+      "id": "tey",
+      "name": "太乙",
+      "domain": "tey.cc",
+      "url": "https://pt.tey.cc/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "tjupt.org": {
+      "id": "tjupt",
+      "name": "北洋园",
+      "domain": "tjupt.org",
+      "url": "https://www.tjupt.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "tmpt.top": {
+      "id": "tmpt",
+      "name": "唐门",
+      "domain": "tmpt.top",
+      "url": "https://tmpt.top/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "tokyopt.xyz": {
+      "id": "tokyopt",
+      "name": "东京",
+      "domain": "tokyopt.xyz",
+      "url": "https://www.tokyopt.xyz/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "torrentgalaxy.one": {
+      "id": "torrentgalaxy",
+      "name": "TorrentGalaxy",
+      "domain": "torrentgalaxy.one",
+      "url": "https://torrentgalaxy.one/",
+      "public": true,
+      "parser": "PublicRSS",
+      "schema": "PublicRSS",
+      "language": "en",
+      "template": "PublicRSS",
+      "rss_search_url": "https://torrentgalaxy.one/rss?search={keyword}"
+    },
+    "torrentleech.org": {
+      "id": "torrentleech",
+      "name": "TorrentLeech",
+      "domain": "torrentleech.org",
+      "url": "https://www.torrentleech.org/",
+      "public": false,
+      "parser": "TorrentLeech",
+      "schema": "TorrentLeech",
+      "language": "en",
+      "template": ""
+    },
+    "tosky.club": {
+      "id": "tosky",
+      "name": "ToSky",
+      "domain": "tosky.club",
+      "url": "https://t.tosky.club/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "totheglory.im": {
+      "id": "ttg",
+      "name": "听听歌",
+      "domain": "totheglory.im",
+      "url": "https://totheglory.im/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "u2.dmhy.org": {
+      "id": "U2",
+      "name": "幼儿园",
+      "domain": "u2.dmhy.org",
+      "url": "https://u2.dmhy.org/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "ubits.club": {
+      "id": "ubits",
+      "name": "UBits",
+      "domain": "ubits.club",
+      "url": "https://ubits.club/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "uhddolby.com": {
+      "id": "hddolby",
+      "name": "高清杜比",
+      "url": "https://www.uhddolby.com/",
+      "domain": "uhddolby.com",
+      "public": false,
+      "parser": "HDDolby",
+      "schema": "HDDolby",
+      "language": "zh",
+      "subtitles": true,
+      "alias_of": "hddolby.com",
+      "template": ""
+    },
+    "ultrahd.net": {
+      "id": "ultrahd",
+      "name": "ultrahd",
+      "domain": "ultrahd.net",
+      "url": "https://ultrahd.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "uploads.ltd": {
+      "id": "uploads",
+      "name": "Uploads",
+      "domain": "uploads.ltd",
+      "url": "http://uploads.ltd/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "wintersakura.net": {
+      "id": "wintersakura",
+      "name": "冬樱",
+      "domain": "wintersakura.net",
+      "url": "https://wintersakura.net/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "xingtan.one": {
+      "id": "xingtan",
+      "name": "杏坛",
+      "domain": "xingtan.one",
+      "url": "https://xingtan.one/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "xingwan.cc": {
+      "id": "xingwan",
+      "name": "星湾",
+      "domain": "xingwan.cc",
+      "url": "https://xingwan.cc/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "xingyungept.cn": {
+      "id": "xingyunge",
+      "name": "星陨阁",
+      "domain": "xingyungept.cn",
+      "url": "https://pt.xingyungept.cn/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "xingyungept.org": {
+      "id": "xingyunge",
+      "name": "星陨阁",
+      "domain": "xingyungept.org",
+      "url": "https://pt.xingyungept.cn/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "xloli.cc": {
+      "id": "xloli",
+      "name": "萝莉",
+      "domain": "xloli.cc",
+      "url": "https://mua.xloli.cc/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "yemapt.org": {
+      "id": "yemapt",
+      "name": "YemaPT",
+      "domain": "yemapt.org",
+      "url": "https://www.yemapt.org/",
+      "public": false,
+      "parser": "Yema",
+      "schema": "Yema",
+      "language": "zh",
+      "template": ""
+    },
+    "yhpp.cc": {
+      "id": "yhpp",
+      "name": "昆仑",
+      "domain": "yhpp.cc",
+      "url": "https://www.yhpp.cc/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "zhuque.in": {
+      "id": "zhuque",
+      "name": "朱雀",
+      "domain": "zhuque.in",
+      "url": "https://zhuque.in/",
+      "public": false,
+      "parser": "TNodeSpider",
+      "schema": "TNode",
+      "language": "zh",
+      "template": ""
+    },
+    "zmpt.cc": {
+      "id": "zmpt",
+      "name": "织梦",
+      "domain": "zmpt.cc",
+      "url": "https://zmpt.cc/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    },
+    "zrpt.cc": {
+      "id": "zrpt",
+      "name": "自然",
+      "domain": "zrpt.cc",
+      "url": "https://zrpt.cc/",
+      "public": false,
+      "parser": "NexusPhp",
+      "schema": "NexusPhp",
+      "language": "zh",
+      "template": "NexusPhp"
+    }
+  },
+  "rss_link_conf": {
+    "uhddolby.com": {
+      "xpath": "//a[@class='faqlink']/@href",
+      "url": "getrss.php",
+      "params": {
+        "inclbookmarked": 0,
+        "itemsmalldescr": 1,
+        "showrows": 50,
+        "search_mode": 1,
+        "exp": 180
+      }
+    },
+    "hdwing.org": {
+      "xpath": "//a[@class='faqlink']/@href",
+      "url": "getrss.php",
+      "params": {
+        "inclbookmarked": 0,
+        "itemsmalldescr": 1,
+        "showrows": 50,
+        "search_mode": 1,
+        "rsscart": 0
+      }
+    }
+  },
+  "apikey_rss_templates": {
+    "hdarea.club": "torrentrss.php?rows=50&linktype=dl&apikey={apikey}"
+  },
+  "special_site_tests": {
+    "uhddolby.com": "hddolby.com"
+  },
+  "adapters": {
+    "HDArea": {
+      "spider_module": "adapters/spider/hdarea.py",
+      "spider_class": "HDAreaSpider",
+      "parser_module": "adapters/parser/hdarea.py",
+      "parser_class": "HDAreaSiteUserInfo",
+      "test_module": "adapters/test/hdarea.py",
+      "test_func": "test_site",
+      "domains": [
+        "hdarea.club"
+      ]
+    },
+    "HDWing": {
+      "spider_module": "adapters/spider/hdwing.py",
+      "spider_class": "HDWingSpider",
+      "domains": [
+        "hdwing.org"
+      ]
+    },
+    "Piggo": {
+      "spider_module": "adapters/spider/piggo.py",
+      "spider_class": "PiggoSpider",
+      "parser_module": "adapters/parser/piggo.py",
+      "parser_class": "PiggoSiteUserInfo",
+      "test_module": "adapters/test/piggo.py",
+      "test_func": "test_site",
+      "domains": [
+        "piggo.me"
+      ]
+    },
+    "FluxTorrent": {
+      "spider_module": "adapters/spider/fluxtorrent.py",
+      "spider_class": "FluxTorrentSpider",
+      "parser_module": "adapters/parser/fluxtorrent.py",
+      "parser_class": "FluxTorrentSiteUserInfo",
+      "test_module": "adapters/test/fluxtorrent.py",
+      "test_func": "test_site",
+      "domains": [
+        "hxpt.org"
+      ]
+    }
+  }
+}

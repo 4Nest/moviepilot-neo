@@ -1,0 +1,121 @@
+name: Reusable Plugin Pack & Publish
+
+on:
+  workflow_call:
+    inputs:
+      plugin_dir:
+        description: "Relative path to the plugin directory containing manifest.yaml"
+        required: true
+        type: string
+      output_dir:
+        description: "Directory where tar.gz archives and registry.json will be written"
+        required: false
+        default: "dist/plugins"
+        type: string
+      targets:
+        description: "Comma-separated GOOS/GOARCH list (default: linux/amd64,linux/arm64,linux/arm/v7,darwin/arm64)"
+        required: false
+        default: "linux/amd64,linux/arm64,linux/arm/v7,darwin/arm64"
+        type: string
+      base_url:
+        description: "Download URL prefix for generated registry.json artifacts"
+        required: false
+        default: ""
+        type: string
+      registry_path:
+        description: "Path to existing or output registry.json to update"
+        required: false
+        default: "dist/plugins/registry.json"
+        type: string
+      publisher:
+        description: "Publisher name written into registry.json"
+        required: false
+        default: ""
+        type: string
+      go_version:
+        description: "Go toolchain version"
+        required: false
+        default: "1.24"
+        type: string
+      mp_neo_ref:
+        description: "Ref of moviepilot-neo-go used to build mp-neo CLI when not running inside the core repo"
+        required: false
+        default: "main"
+        type: string
+      validate:
+        description: "Run mp-neo plugin validate before packing"
+        required: false
+        default: true
+        type: boolean
+    secrets:
+      signing_key:
+        description: "Optional base64-encoded ed25519 private key (seed or 64-byte key) to generate registry.json.sig"
+        required: false
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ inputs.go_version }}
+
+      - name: Build mp-neo CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "./cmd/mp-neo/main.go" ]; then
+            CGO_ENABLED=0 go build -trimpath -o /tmp/mp-neo ./cmd/mp-neo
+          else
+            git clone --depth 1 --branch "${{ inputs.mp_neo_ref }}" https://github.com/4Nest/moviepilot-neo-go.git /tmp/mp-neo-src
+            (cd /tmp/mp-neo-src && CGO_ENABLED=0 go build -trimpath -o /tmp/mp-neo ./cmd/mp-neo)
+          fi
+          chmod +x /tmp/mp-neo
+
+      - name: Validate plugin (manifest, permissions & conformance)
+        if: ${{ inputs.validate }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          /tmp/mp-neo plugin validate "${{ inputs.plugin_dir }}"
+
+      - name: Pack multi-arch plugin artifacts and update registry.json
+        shell: bash
+        env:
+          MP_SIGNING_KEY: ${{ secrets.signing_key }}
+        run: |
+          set -euo pipefail
+          ARGS=(
+            plugin pack "${{ inputs.plugin_dir }}"
+            --out "${{ inputs.output_dir }}"
+            --targets "${{ inputs.targets }}"
+            --registry "${{ inputs.registry_path }}"
+          )
+          if [ -n "${{ inputs.base_url }}" ]; then
+            ARGS+=(--base-url "${{ inputs.base_url }}")
+          fi
+          if [ -n "${{ inputs.publisher }}" ]; then
+            ARGS+=(--publisher "${{ inputs.publisher }}")
+          fi
+          if [ -n "${MP_SIGNING_KEY:-}" ]; then
+            KEY_FILE="$(mktemp)"
+            trap 'rm -f "$KEY_FILE"' EXIT
+            printf '%s' "$MP_SIGNING_KEY" > "$KEY_FILE"
+            chmod 600 "$KEY_FILE"
+            ARGS+=(--sign-key "$KEY_FILE")
+          fi
+          /tmp/mp-neo "${ARGS[@]}"
+
+      - name: Upload packed plugin artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-pack-artifacts
+          path: |
+            ${{ inputs.output_dir }}
+            ${{ inputs.registry_path }}
+            ${{ inputs.registry_path }}.sig
+          if-no-files-found: warn

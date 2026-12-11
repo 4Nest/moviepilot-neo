@@ -1,52 +1,52 @@
-.idea/
-.DS_Store
-*.c
+# 编译产物与二进制
+/bin/
+bin/
+/dist/
+/mp-neo
+/mp-corpus
+*.exe
+*.dll
 *.so
-*.pyd
-build/
-cython_cache/
-dist/
-rust/**/target/
-nginx/
-test.py
-safety_report.txt
-app/helper/sites.py
-app/helper/*.so
-app/helper/*.pyd
-app/helper/*.bin
-app/plugins/**
-!app/plugins/__init__.py
-config/cookies/
-config/app.env
-config/user.db*
-config/sites/**
-config/agent/
-config/logs/
-config/plugins/
-config/temp/
-config/cache/
-config/.cache/
-.runtime/
-public/
-.moviepilot.env
-*.pyc
+*.dylib
+*.test
+*.out
+coverage.html
+
+# 严禁提交任何私密凭据、真实数据库、运行期配置与日志
+.env
+.env.*
+app.env
+*.env
+*.db
+*.db-wal
+*.db-shm
+*.db.pre_neo_go.*.bak
+*.sqlite
+*.sqlite3
+*.bak
+*.key
+*.pem
+cookies*.txt
+*cookies*.json
+secrets.*
+config/
+logs/
 *.log
-.coverage
-coverage.xml
-coverage.json
-htmlcov/
-.vscode
-venv
-moviepilot-site-capture-*.zip
+data/
+tmp/
+/tmp/
 
-# Pylint
-pylint-report.json
-.pylint.d/
+# 前端依赖与构建缓存（web/dist 仅保留占位或 CI 产物，不提交 node_modules）
+web/dist/
+web/node_modules/
+web/.vite/
+plugins/*/ui/node_modules/
+plugins/*/ui/dist/
+plugins/*/bin/
 
-# AI
-.claude/
-!.claude/*.json
-.claude/settings.local.json
-
-# Superpowers 设计/计划文档（本地协作产物，不纳入仓库）
-docs/superpowers/
+# 编辑器与系统文件
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo

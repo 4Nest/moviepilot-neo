@@ -1,0 +1,636 @@
+@import "tailwindcss";
+@source "../../../plugins";
+
+@theme {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --color-canvas: var(--bg-canvas);
+  --color-sidebar: var(--bg-sidebar);
+  --color-surface: var(--bg-surface);
+  --color-elevated: var(--bg-elevated);
+
+  --color-fg: var(--fg-primary);
+  --color-fg-secondary: var(--fg-secondary);
+  --color-fg-muted: var(--fg-muted);
+
+  --color-line: var(--border-hairline);
+  --color-line-strong: var(--border-strong);
+
+  --color-accent: var(--accent-primary);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-soft: var(--accent-soft);
+
+  --color-info: var(--status-info);
+  --color-info-soft: var(--status-info-soft);
+  --color-ok: var(--status-ok);
+  --color-ok-soft: var(--status-ok-soft);
+  --color-warn: var(--status-warn);
+  --color-warn-soft: var(--status-warn-soft);
+  --color-err: var(--status-err);
+  --color-err-soft: var(--status-err-soft);
+}
+
+/* Quiet Workbench 四层中性炭黑表面体系（1:1 复刻 MoviePilot-Neo 旧版色阶与鸢尾紫强调色） */
+:root,
+html.dark {
+  color-scheme: dark;
+  --bg-sidebar: #0d0e11;
+  --bg-canvas: #131418;
+  --bg-surface: #17181c;
+  --bg-elevated: #212329;
+
+  --accent-primary: #8B7CF6;
+  --accent-hover: color-mix(in srgb, var(--accent-primary) 86%, white);
+  --accent-soft: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+  --accent-fg: #FFFFFF;
+
+  --surface-recessed: rgba(255, 255, 255, 0.03);
+  --tile-bg: rgba(255, 255, 255, 0.035);
+  --tile-hover-bg: rgba(255, 255, 255, 0.068);
+  --tile-selected-bg: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+  --tile-selected-border: color-mix(in srgb, var(--accent-primary) 42%, transparent);
+
+  --field-bg: rgba(7, 8, 10, 0.38);
+  --field-hover-bg: rgba(7, 8, 10, 0.5);
+  --field-inset-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.22);
+
+  --fg-primary: #F4F4F6;
+  --fg-secondary: #A6ABB8;
+  --fg-muted: #767B88;
+
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-hairline: rgba(255, 255, 255, 0.09);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --mp-hairline: rgba(255, 255, 255, 0.065);
+
+  --card-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.055),
+    0 1px 2px rgba(0, 0, 0, 0.14);
+  --card-hover-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    0 3px 8px -2px rgba(0, 0, 0, 0.18);
+  --overlay-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 6px 16px -4px rgba(0, 0, 0, 0.24);
+  --menu-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    0 4px 10px -2px rgba(0, 0, 0, 0.2);
+  --mp-navbar-scrolled-shadow: 0 2px 6px -2px rgba(0, 0, 0, 0.2);
+
+  --primary-btn-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    0 1px 2px rgba(0, 0, 0, 0.18);
+  --primary-btn-hover-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.26),
+    0 2px 6px -1px color-mix(in srgb, var(--accent-primary) 34%, transparent);
+
+  --mp-tab-groove-bg: rgba(0, 0, 0, 0.3);
+  --mp-tab-active-bg: #24262d;
+  --mp-tab-active-border: rgba(255, 255, 255, 0.1);
+  --mp-tab-active-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.075), 0 2px 6px rgba(0, 0, 0, 0.38);
+
+  --mp-nav-pill-active-bg: rgba(255, 255, 255, 0.08);
+  --mp-nav-pill-active-border: rgba(255, 255, 255, 0.09);
+  --mp-nav-pill-active-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 1px 2px rgba(0, 0, 0, 0.26);
+  --mp-switch-off-bg: #333640;
+
+  --status-info: #4DA3FF;
+  --status-info-soft: rgba(77, 163, 255, 0.14);
+  --status-ok: #34D399;
+  --status-ok-soft: rgba(52, 211, 153, 0.14);
+  --status-warn: #F5B74F;
+  --status-warn-soft: rgba(245, 183, 79, 0.15);
+  --status-err: #F87171;
+  --status-err-soft: rgba(248, 113, 113, 0.14);
+
+  --tone-violet: #A78BFA;
+  --tone-violet-soft: rgba(167, 139, 250, 0.14);
+
+  --overlay-scrim: rgba(7, 8, 10, 0.66);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.14);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
+  --mp-motion-ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --mp-motion-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* 统一 z-index 语义层级（彻底消除魔数覆盖 Toast / 系统重启遮罩） */
+  --z-dropdown: 40;
+  --z-drawer: 50;
+  --z-modal: 60;
+  --z-popover: 70;
+  --z-toast: 80;
+  --z-system: 100;
+}
+
+/* 亮色模式：洁净素纸材质阶梯（1:1 复刻旧版亮色主题） */
+html.light {
+  color-scheme: light;
+  --bg-sidebar: #eceef4;
+  --bg-canvas: #f3f4f8;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+
+  --accent-primary: #6E5DCF;
+  --accent-hover: color-mix(in srgb, var(--accent-primary) 88%, black);
+  --accent-soft: color-mix(in srgb, var(--accent-primary) 10%, transparent);
+  --accent-fg: #FFFFFF;
+
+  --surface-recessed: rgba(15, 23, 42, 0.035);
+  --tile-bg: rgba(15, 23, 42, 0.035);
+  --tile-hover-bg: rgba(15, 23, 42, 0.068);
+  --tile-selected-bg: color-mix(in srgb, var(--accent-primary) 10%, transparent);
+  --tile-selected-border: color-mix(in srgb, var(--accent-primary) 36%, transparent);
+
+  --field-bg: #f6f7fb;
+  --field-hover-bg: #eff1f7;
+  --field-inset-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.045);
+
+  --fg-primary: #181A22;
+  --fg-secondary: #5A6072;
+  --fg-muted: #7B8296;
+
+  --border-subtle: rgba(15, 23, 42, 0.08);
+  --border-hairline: rgba(15, 23, 42, 0.095);
+  --border-strong: rgba(15, 23, 42, 0.175);
+  --mp-hairline: rgba(15, 23, 42, 0.075);
+
+  --card-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.05),
+    0 4px 12px -2px rgba(15, 23, 42, 0.045);
+  --card-hover-shadow:
+    0 2px 4px rgba(15, 23, 42, 0.06),
+    0 8px 20px -4px rgba(15, 23, 42, 0.08);
+  --overlay-shadow:
+    0 14px 32px -6px rgba(15, 23, 42, 0.14),
+    0 4px 12px -2px rgba(15, 23, 42, 0.07);
+  --menu-shadow:
+    0 8px 20px -4px rgba(15, 23, 42, 0.11),
+    0 2px 6px -1px rgba(15, 23, 42, 0.06);
+  --mp-navbar-scrolled-shadow: 0 6px 20px -8px rgba(15, 23, 42, 0.1);
+
+  --primary-btn-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 1px 2px rgba(15, 23, 42, 0.1),
+    0 4px 12px -2px color-mix(in srgb, var(--accent-primary) 32%, transparent);
+  --primary-btn-hover-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 2px 4px rgba(15, 23, 42, 0.12),
+    0 8px 18px -4px color-mix(in srgb, var(--accent-primary) 42%, transparent);
+
+  --mp-tab-groove-bg: rgba(15, 23, 42, 0.055);
+  --mp-tab-active-bg: #ffffff;
+  --mp-tab-active-border: rgba(15, 23, 42, 0.09);
+  --mp-tab-active-shadow: 0 1px 2px rgba(15, 23, 42, 0.09), 0 2px 6px -1px rgba(15, 23, 42, 0.05);
+
+  --mp-nav-pill-active-bg: #ffffff;
+  --mp-nav-pill-active-border: rgba(15, 23, 42, 0.085);
+  --mp-nav-pill-active-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 2px 6px -1px rgba(15, 23, 42, 0.04);
+  --mp-switch-off-bg: #c6cddc;
+
+  --status-info: #2563EB;
+  --status-info-soft: rgba(37, 99, 235, 0.1);
+  --status-ok: #16A34A;
+  --status-ok-soft: rgba(22, 163, 74, 0.1);
+  --status-warn: #D97706;
+  --status-warn-soft: rgba(217, 119, 6, 0.11);
+  --status-err: #DC2626;
+  --status-err-soft: rgba(220, 38, 38, 0.1);
+
+  --tone-violet: #6E5DCF;
+  --tone-violet-soft: rgba(110, 93, 207, 0.1);
+
+  --overlay-scrim: rgba(15, 23, 42, 0.42);
+  --scrollbar-thumb: rgba(15, 23, 42, 0.16);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.28);
+  --mp-motion-ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --mp-motion-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes mp-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes mp-dialog-in {
+  from {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes mp-drawer-right-in {
+  from {
+    opacity: 0.6;
+    transform: translateX(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes mp-drawer-bottom-in {
+  from {
+    opacity: 0.6;
+    transform: translateY(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes mp-toast-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 20px, 0) scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes mp-toast-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(20px, 6px, 0) scale(0.95);
+  }
+}
+
+@keyframes mp-toast-progress {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+.mp-anim-fade-in {
+  animation: mp-fade-in 150ms var(--mp-motion-ease-out) backwards;
+}
+
+.mp-anim-dialog-in {
+  animation: mp-dialog-in 150ms var(--mp-motion-ease-out) backwards;
+}
+
+.mp-anim-drawer-right {
+  animation: mp-drawer-right-in 180ms var(--mp-motion-ease-out) backwards;
+}
+
+.mp-anim-drawer-bottom {
+  animation: mp-drawer-bottom-in 180ms var(--mp-motion-ease-out) backwards;
+}
+
+.mp-anim-toast-in {
+  animation: mp-toast-in 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.mp-anim-toast-out {
+  animation: mp-toast-out 200ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+.mp-toast-progress {
+  transform-origin: left center;
+  animation: mp-toast-progress var(--mp-toast-duration, 4200ms) linear forwards;
+}
+
+.mp-toast-card:hover .mp-toast-progress {
+  animation-play-state: paused;
+}
+
+@layer base {
+  * {
+    border-color: var(--border-hairline);
+  }
+
+  @media (min-width: 960px) {
+    html {
+      scrollbar-gutter: stable;
+    }
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    background-color: var(--bg-canvas);
+    color: var(--fg-primary);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+    caret-color: var(--accent-primary);
+  }
+
+  ::selection {
+    background-color: var(--accent-soft);
+    color: var(--fg-primary);
+  }
+
+  a {
+    text-underline-offset: 3px;
+  }
+
+  /* 统一隐藏浏览器原生丑陋数字增减箭头，由设计系统 NumberInput 接管 */
+  input[type='number']::-webkit-inner-spin-button,
+  input[type='number']::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+
+  input[type='number'] {
+    -moz-appearance: textfield;
+    appearance: textfield;
+  }
+
+  :focus-visible {
+    outline: 1.5px solid var(--accent-primary);
+    outline-offset: 1px;
+  }
+
+  /* 细窄低噪滚动条 */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 3px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--scrollbar-thumb-hover);
+  }
+  ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+
+  /* 替换原生灰白拖拽角块，与暗黑/亮色主题融为一体 */
+  textarea::-webkit-resizer {
+    background-color: transparent;
+    background-image:
+      linear-gradient(135deg, transparent 46%, var(--scrollbar-thumb) 46%, var(--scrollbar-thumb) 55%, transparent 55%),
+      linear-gradient(135deg, transparent 71%, var(--scrollbar-thumb) 71%, var(--scrollbar-thumb) 80%, transparent 80%);
+    background-size: 10px 10px;
+    background-repeat: no-repeat;
+    background-position: right 3px bottom 3px;
+  }
+}
+
+/* Quiet Workbench 可复用全局无框层级原语 */
+.mp-card {
+  border-radius: 12px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--card-shadow);
+}
+
+.mp-card-interactive {
+  transition: border-color 160ms var(--mp-motion-ease-standard), box-shadow 160ms var(--mp-motion-ease-standard);
+}
+
+.mp-card-interactive:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--card-hover-shadow);
+}
+
+.mp-well {
+  border-radius: 10px;
+  background-color: var(--surface-recessed);
+  border: 1px solid transparent;
+}
+
+.mp-tile {
+  border-radius: 10px;
+  background-color: var(--tile-bg);
+  border: 1px solid transparent;
+  transition:
+    background-color 150ms var(--mp-motion-ease-standard),
+    border-color 150ms var(--mp-motion-ease-standard),
+    color 150ms var(--mp-motion-ease-standard);
+}
+
+.mp-tile:hover {
+  background-color: var(--tile-hover-bg);
+}
+
+.mp-tile.is-selected {
+  background-color: var(--tile-selected-bg);
+  border-color: var(--tile-selected-border);
+}
+
+.mp-tab-groove {
+  border-radius: 9px;
+  background-color: var(--mp-tab-groove-bg);
+  padding: 3px;
+  border: 1px solid var(--border-subtle);
+}
+
+.mp-batch-bar {
+  border-radius: 10px;
+  background-color: var(--surface-recessed);
+  border: 1px solid var(--border-subtle);
+  padding: 8px 12px;
+}
+
+.mp-setting-card {
+  border-radius: 12px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--card-shadow);
+}
+
+.mp-switch-card {
+  border-radius: 10px;
+  background-color: var(--surface-recessed);
+  padding: 4px 12px;
+}
+
+.mp-hover-area {
+  position: relative;
+}
+
+.mp-hover-lift {
+  transition:
+    transform 180ms var(--mp-motion-ease-standard),
+    border-color 180ms var(--mp-motion-ease-standard),
+    box-shadow 180ms var(--mp-motion-ease-standard);
+}
+
+.mp-hover-area:hover > .mp-hover-lift,
+.mp-hover-lift:hover {
+  transform: translate3d(0, -3px, 0);
+  border-color: var(--border-strong);
+  box-shadow: var(--card-hover-shadow);
+}
+
+@keyframes mp-pulse-highlight {
+  0%, 100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+  25%, 65% {
+    box-shadow: 0 0 0 2px var(--accent-primary), 0 0 18px color-mix(in srgb, var(--accent-primary) 28%, transparent);
+  }
+}
+
+.mp-pulse-highlight {
+  animation: mp-pulse-highlight 2s ease-out;
+}
+
+.mp-no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.mp-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* 等宽数字与紧凑密度支持 */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+html[data-density="compact"] {
+  font-size: 13.5px;
+}
+
+@keyframes pulse-dot {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.38;
+  }
+}
+
+.mp-dot-pulse {
+  animation: pulse-dot 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+/* React Flow 适配 Quiet Workbench 极简发丝边框 */
+.react-flow__node {
+  box-shadow: none !important;
+}
+.react-flow__controls {
+  box-shadow: var(--card-shadow) !important;
+  border: 1px solid var(--border-hairline) !important;
+  background: var(--bg-surface) !important;
+  border-radius: 10px !important;
+  overflow: hidden;
+}
+.react-flow__controls-button {
+  background: var(--bg-surface) !important;
+  color: var(--fg-secondary) !important;
+  border-bottom: 1px solid var(--border-hairline) !important;
+}
+.react-flow__controls-button:hover {
+  background: var(--bg-elevated) !important;
+  color: var(--fg-primary) !important;
+}
+.react-flow__minimap {
+  background: var(--bg-sidebar) !important;
+  border: 1px solid var(--border-hairline) !important;
+  border-radius: 10px !important;
+}
+.react-flow__edge-textbg {
+  fill: var(--bg-surface) !important;
+  stroke: var(--border-strong) !important;
+  stroke-width: 1px !important;
+  rx: 4 !important;
+  ry: 4 !important;
+}
+.react-flow__edge-text {
+  fill: var(--fg-secondary) !important;
+  font-family: var(--font-mono) !important;
+  font-size: 11px !important;
+}
+.react-flow__attribution {
+  display: none !important;
+}
+
+/* ==================== 全局隐私保护模式：柔和高斯模糊 + 悬停偷窥 ==================== */
+.mp-privacy,
+.mp-privacy-block {
+  transition:
+    filter 260ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 220ms ease,
+    background-color 220ms ease;
+}
+
+.mp-privacy-media {
+  transition:
+    filter 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html[data-privacy="true"] .mp-privacy {
+  filter: blur(6.5px) saturate(1.12);
+  opacity: 0.86;
+  user-select: none;
+  border-radius: 5px;
+  background-color: color-mix(in srgb, var(--fg-primary) 5%, transparent);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+html[data-privacy="true"] .mp-privacy-block {
+  filter: blur(7px) saturate(1.08);
+  opacity: 0.86;
+  user-select: none;
+}
+
+/* 图片类敏感元素配合微放大，彻底消除高斯模糊边缘透出白边/暗边 */
+html[data-privacy="true"] .mp-privacy-media {
+  filter: blur(9px) saturate(1.1);
+  transform: scale(1.1);
+}
+
+/* 悬停停留 180ms 丝滑清晰预览，移开立刻恢复高斯模糊（不耽误自用、不误漏截图） */
+@media (hover: hover) {
+  html[data-privacy="true"] .mp-privacy:hover,
+  html[data-privacy="true"] .mp-privacy-block:hover {
+    filter: blur(0) saturate(1);
+    opacity: 1;
+    background-color: transparent;
+    transition-delay: 180ms;
+  }
+
+  html[data-privacy="true"] .mp-privacy-media:hover {
+    filter: blur(0) saturate(1);
+    transform: scale(1);
+    transition-delay: 180ms;
+  }
+}
+
+/* 输入框类敏感字段聚焦编辑时自动解除模糊 */
+html[data-privacy="true"] input.mp-privacy:focus,
+html[data-privacy="true"] textarea.mp-privacy:focus,
+html[data-privacy="true"] .mp-privacy:focus-within,
+html[data-privacy="true"] .mp-privacy-block:focus-within {
+  filter: blur(0) saturate(1);
+  opacity: 1;
+  background-color: transparent;
+  user-select: text;
+  transition-delay: 0ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mp-privacy,
+  .mp-privacy-block,
+  .mp-privacy-media {
+    transition: none;
+  }
+}

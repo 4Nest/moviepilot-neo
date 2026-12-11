@@ -1,0 +1,20 @@
+{
+  "name": "hyrule-subtitle-starter-ui",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build:shadow": "vite build --mode shadow",
+    "build:iframe": "vite build --mode iframe",
+    "build": "npm run build:shadow && npm run build:iframe"
+  },
+  "dependencies": {
+    "vue": "^3.5.13"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.1",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.0"
+  }
+}
