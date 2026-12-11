@@ -58,9 +58,10 @@ jobs:
 
       - name: Run SDK & Go Tests (-race)
         run: |
-          (cd pkg/pluginsdk && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -race -count=1 ./...)
+          (cd pkg/pluginsdk && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=1 go test -race -count=1 ./...)
           CGO_ENABLED=0 go vet ./...
-          CGO_ENABLED=0 go test -race -p 4 -count=1 ./...
+          CGO_ENABLED=0 go build -o /tmp/mp-neo-static ./cmd/mp-neo
+          CGO_ENABLED=1 go test -race -p 4 -count=1 ./...
 
       - name: Run NeoLex Corpus Benchmark Gate
         run: CGO_ENABLED=0 go run ./cmd/mp-corpus bench --fail-on-gate
