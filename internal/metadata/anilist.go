@@ -106,6 +106,7 @@ func (m aniListMedia) yearStr() string {
 }
 
 func (m aniListMedia) toDiscoverItem(category string, rank int) DiscoverItem {
+	alts := dedupeStrings([]string{m.Title.Romaji, m.Title.English, m.Title.Native})
 	return DiscoverItem{
 		Source:        SourceAniList,
 		Category:      category,
@@ -113,6 +114,7 @@ func (m aniListMedia) toDiscoverItem(category string, rank int) DiscoverItem {
 		Title:         firstNonEmpty(m.Title.Native, m.Title.English, m.Title.Romaji),
 		OriginalTitle: firstNonEmpty(m.Title.Native, m.Title.Romaji),
 		EnTitle:       firstNonEmpty(m.Title.English, m.Title.Romaji),
+		AltTitles:     alts,
 		Year:          m.yearStr(),
 		AniListID:     m.ID,
 		PosterPath:    firstNonEmpty(m.CoverImage.ExtraLarge, m.CoverImage.Large),

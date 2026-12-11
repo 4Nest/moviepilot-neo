@@ -78,6 +78,7 @@ func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResu
 			strings.TrimSpace(q.Year),
 			string(q.MediaType),
 			strconv.Itoa(q.Season),
+			strconv.Itoa(q.Episode),
 			strconv.Itoa(q.TMDBID),
 			strings.TrimSpace(q.IMDBID),
 			strings.TrimSpace(q.DoubanID),
@@ -198,7 +199,7 @@ func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResu
 					}
 				}()
 			}
-			if a.bangumi != nil && (!q.RecognizeMode || containsCJK(kw)) {
+			if a.bangumi != nil && (!q.RecognizeMode || containsCJK(kw) || q.MediaType != domain.MediaTypeMovie) {
 				fallbackWG.Add(1)
 				go func() {
 					defer fallbackWG.Done()
@@ -999,7 +1000,7 @@ func pickBestMatch(items []DiscoverItem, keyword, year string) *DiscoverItem {
 	bestScore := -1e9
 	bestTitleScore := 0.0
 	for _, it := range items {
-		sc, ts := scoreDiscoverCandidate(it, []string{wantKey}, wantYear, domain.MediaTypeUnknown, 0)
+		sc, ts := scoreDiscoverCandidate(it, []string{wantKey}, nil, wantYear, domain.MediaTypeUnknown, 0, 0)
 		if best == nil || sc > bestScore {
 			cp := it
 			best = &cp
@@ -1007,7 +1008,7 @@ func pickBestMatch(items []DiscoverItem, keyword, year string) *DiscoverItem {
 			bestTitleScore = ts
 		}
 	}
-	if best == nil || (bestTitleScore < 5 && bestScore < 12) {
+	if best == nil || bestTitleScore < 5 {
 		return nil
 	}
 	return best

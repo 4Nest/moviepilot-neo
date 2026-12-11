@@ -430,6 +430,30 @@ type tmdbAltTitlesPayload struct {
 	} `json:"results"`
 }
 
+// GetAlternativeTitles 拉取 TMDB 指定条目的全部多语言/罗马音官方别名（含电影 titles 与剧集 results）。
+func (c *TMDBClient) GetAlternativeTitles(ctx context.Context, mediaType domain.MediaType, tmdbID int) ([]string, error) {
+	if tmdbID <= 0 {
+		return nil, errors.New("TMDB ID 必须大于 0")
+	}
+	reqPath := fmt.Sprintf("/%s/%d/alternative_titles", tmdbKind(mediaType), tmdbID)
+	var payload tmdbAltTitlesPayload
+	if err := c.getJSON(ctx, reqPath, nil, &payload); err != nil {
+		return nil, err
+	}
+	raw := make([]string, 0, len(payload.Titles)+len(payload.Results))
+	for _, it := range payload.Titles {
+		if t := strings.TrimSpace(it.Title); t != "" {
+			raw = append(raw, t)
+		}
+	}
+	for _, it := range payload.Results {
+		if t := strings.TrimSpace(it.Title); t != "" {
+			raw = append(raw, t)
+		}
+	}
+	return dedupeStrings(raw), nil
+}
+
 // GetDetail 优先通过单次 append_to_response HTTP 拉取全部详情、演职员、外链、别名、翻译与推荐，
 // 若服务端未返回内嵌块（如测试桩）则按需并发降级补拉。
 func (c *TMDBClient) GetDetail(ctx context.Context, mediaType domain.MediaType, tmdbID int, season int, episodeGroupID string) (*TMDBDetailResult, error) {
