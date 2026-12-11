@@ -361,6 +361,96 @@ func (s *Server) handleDownloadClients(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+func normalizeMediaTypeLabel(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "movie", "电影":
+		return string(domain.MediaTypeMovie)
+	case "tv", "series", "电视剧":
+		return string(domain.MediaTypeTV)
+	default:
+		return strings.TrimSpace(raw)
+	}
+}
+
+func resolveDownloadPathFromDirectories(ctx context.Context, database *db.DB, mediaType, mediaCategory string) string {
+	if database == nil {
+		return ""
+	}
+	raw, ok, err := database.GetConfig(ctx, "Directories")
+	if err != nil || !ok || raw == nil {
+		return ""
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		return ""
+	}
+	mt := strings.TrimSpace(mediaType)
+	mc := strings.TrimSpace(mediaCategory)
+	var (
+		bestPath string
+		bestSpec = -1
+		bestPrio = 0
+	)
+	for _, it := range arr {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		if en, exists := m["enabled"]; exists {
+			if b, isB := en.(bool); isB && !b {
+				continue
+			}
+		}
+		strFromMap := func(k string) string {
+			v, _ := m[k].(string)
+			return strings.TrimSpace(v)
+		}
+		monType := strings.ToLower(strFromMap("monitor_type"))
+		if monType == "manual" {
+			continue
+		}
+		dlPath := strFromMap("download_path")
+		if dlPath == "" {
+			dlPath = strFromMap("dir_src_path")
+		}
+		if dlPath == "" {
+			continue
+		}
+		ruleType := strFromMap("media_type")
+		ruleCat := strFromMap("media_category")
+		spec := 0
+		if ruleType != "" {
+			if mt != "" && !strings.EqualFold(ruleType, mt) {
+				continue
+			}
+			if mt != "" {
+				spec += 2
+			}
+		}
+		if ruleCat != "" {
+			if mc != "" && !strings.EqualFold(ruleCat, mc) {
+				continue
+			}
+			if mc != "" {
+				spec += 4
+			}
+		}
+		prio := 0
+		switch pv := m["priority"].(type) {
+		case float64:
+			prio = int(pv)
+		case int:
+			prio = pv
+		}
+		if bestPath == "" || spec > bestSpec || (spec == bestSpec && prio < bestPrio) {
+			bestPath = dlPath
+			bestSpec = spec
+			bestPrio = prio
+		}
+	}
+	return bestPath
+}
+
 func formatETASeconds(sec int64) string {
 	if sec <= 0 {
 		return ""
@@ -467,12 +557,14 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		Labels         []string `json:"labels"`
 		PubDate        string   `json:"pubdate"`
 		FreeDate       string   `json:"freedate"`
+		Category       string   `json:"category"`
 		TorrentContent string   `json:"torrent_content"`
 	}
 	type mediaInPayload struct {
 		Title        string `json:"title"`
 		Year         string `json:"year"`
 		Type         string `json:"type"`
+		Category     string `json:"category"`
 		TMDBID       int    `json:"tmdbid"`
 		TMDBIDAlt    int    `json:"tmdb_id"`
 		Season       *int   `json:"season"`
@@ -650,6 +742,18 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	savePath := strings.TrimSpace(req.SavePath)
 	if savePath == "" && btSavePath != "" {
 		savePath = btSavePath
+	}
+	if savePath == "" && s.deps.DB != nil {
+		mType := ""
+		mCat := ""
+		if req.MediaIn != nil {
+			mType = normalizeMediaTypeLabel(req.MediaIn.Type)
+			mCat = strings.TrimSpace(req.MediaIn.Category)
+		}
+		if mCat == "" && req.TorrentIn != nil && strings.TrimSpace(req.TorrentIn.Category) != "" {
+			mCat = strings.TrimSpace(req.TorrentIn.Category)
+		}
+		savePath = resolveDownloadPathFromDirectories(r.Context(), s.deps.DB, mType, mCat)
 	}
 	opts := downloader.AddOptions{
 		SavePath: savePath,

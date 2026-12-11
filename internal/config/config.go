@@ -6,6 +6,7 @@ package config
 import (
 	"bufio"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"os"
 	"path/filepath"
@@ -237,7 +238,10 @@ func LoadBootstrap(explicitConfigDir string) (*BootstrapConfig, error) {
 	}
 	resourceSecretKey := lookup("RESOURCE_SECRET_KEY", "")
 	if resourceSecretKey == "" {
-		resourceSecretKey = randomURLSafeToken(32)
+		// 未显式配置 RESOURCE_SECRET_KEY 时，基于持久化 SECRET_KEY 确定性派生，
+		// 避免容器重启后密钥漂移导致磁盘上已有 .strm 的 /redirect HMAC 签名全线失效（403）。
+		sum := sha256.Sum256([]byte("mp-neo-resource-v1:" + secretKey))
+		resourceSecretKey = base64.RawURLEncoding.EncodeToString(sum[:])
 	}
 
 	cfg := &BootstrapConfig{
