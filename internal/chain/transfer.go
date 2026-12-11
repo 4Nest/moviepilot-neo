@@ -55,7 +55,9 @@ type TransferTask struct {
 	DownloadHash     string              `json:"download_hash,omitempty"`
 	SubscribeID      int64               `json:"subscribe_id,omitempty"`
 	Season           int                 `json:"season,omitempty"`
+	HasSeason        bool                `json:"has_season,omitempty"` // 区分未设置季号与显式第 0 季 (S00)
 	Episodes         []int               `json:"episodes,omitempty"`
+	EpisodeGroup     string              `json:"episode_group,omitempty"`
 	VersionID        string              `json:"version_id,omitempty"`
 	FileSize         int64               `json:"file_size,omitempty"`
 	ServerName               string                  `json:"server_name,omitempty"`
@@ -152,6 +154,7 @@ type TransferHistoryRecord struct {
 	IMDBID       string           `json:"imdbid"`
 	Seasons      string           `json:"seasons"`
 	Episodes     string           `json:"episodes"`
+	EpisodeGroup string           `json:"episode_group,omitempty"`
 	Image        string           `json:"image,omitempty"`
 	DownloadHash string           `json:"download_hash"`
 	Status       bool             `json:"status"`
@@ -866,11 +869,23 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		if err := domain.AssertNotHTTPURL(finalCloudPath); err != nil {
 			return c.failTask(ctx, task, outcome, err, startedAt)
 		}
+		resolvedSize := maxInt64(mvRes.FileSize, task.FileSize)
+		if resolvedSize <= 0 {
+			if ovHelper, ok := c.deps.CloudExec.(CloudOverwriteHelper); ok {
+				if stat, serr := ovHelper.StatCloudPath(ctx, storageSlug, finalCloudPath); serr == nil && stat != nil && stat.Size > 0 {
+					resolvedSize = stat.Size
+				}
+			}
+		}
+		if resolvedSize > 0 {
+			task.FileSize = resolvedSize
+		}
 		if c.deps.Logger != nil {
 			c.deps.Logger.InfoContext(ctx, fmt.Sprintf("云端改名并移动完成：%s → %s", srcBase, finalCloudPath),
 				"cloud_path", finalCloudPath,
 				"pick_code", firstNonEmptyStr(mvRes.PickCode, task.SrcPickCode),
 				"companions", len(task.CompanionFiles),
+				"file_size", resolvedSize,
 				"span_ms", time.Since(cloudOpStart).Milliseconds(),
 			)
 		}
@@ -895,7 +910,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			RemoteFileID:  outcome.RemoteFileID,
 			PickCode:      outcome.PickCode,
 			CloudPath:     finalCloudPath,
-			FileSize:      maxInt64(mvRes.FileSize, task.FileSize),
+			FileSize:      resolvedSize,
 			SHA1:          mvRes.SHA1,
 			Source:        transferSource,
 			TransferID:    &tid,
@@ -1101,17 +1116,25 @@ func buildTransferCompletePayload(task TransferTask, outcome *TransferOutcome, r
 	return payload
 }
 
-func (c *TransferChain) recordHistory(ctx context.Context, task TransferTask, destPath, destStorage string, ok bool, errMsg string) (int64, error) {
-	if c.deps.HistoryStore == nil {
-		return 0, nil
-	}
+// EvalManualEpisodeOffset 评估手动整理传入的集数偏移公式（复用订阅偏移引擎）。
+func EvalManualEpisodeOffset(expr string, ep int) (int, bool) {
+	return evalEpisodeOffsetFormula(expr, ep)
+}
+
+// BuildTransferHistoryRecord 根据整理任务与结果构造兼容存量 transferhistory 21 表的记录对象。
+func BuildTransferHistoryRecord(task TransferTask, destPath, destStorage string, ok bool, errMsg string) *TransferHistoryRecord {
 	srcStorage := firstNonEmptyStr(task.SrcStorage, "local")
+	epGroup := strings.TrimSpace(task.EpisodeGroup)
+	if epGroup == "" && task.Parsed != nil {
+		epGroup = strings.TrimSpace(task.Parsed.EpisodeGroup)
+	}
 	rec := &TransferHistoryRecord{
 		Src:          task.SrcPath,
 		SrcStorage:   srcStorage,
 		Dest:         destPath,
 		DestStorage:  destStorage,
 		Mode:         string(task.Mode),
+		EpisodeGroup: epGroup,
 		DownloadHash: strings.ToLower(strings.TrimSpace(task.DownloadHash)),
 		Status:       ok,
 		ErrMsg:       errMsg,
@@ -1129,13 +1152,13 @@ func (c *TransferChain) recordHistory(ctx context.Context, task TransferTask, de
 		isMovie = task.Media.Type == domain.MediaTypeMovie
 	}
 	if !isMovie {
-		if task.Season > 0 {
+		if task.Season > 0 || task.HasSeason {
 			rec.Seasons = fmt.Sprintf("S%02d", task.Season)
 		}
 		if len(task.Episodes) > 0 {
 			parts := make([]string, 0, len(task.Episodes))
 			for _, e := range task.Episodes {
-				if e > 0 {
+				if e >= 0 {
 					parts = append(parts, fmt.Sprintf("E%02d", e))
 				}
 			}
@@ -1195,6 +1218,14 @@ func (c *TransferChain) recordHistory(ctx context.Context, task TransferTask, de
 			"size":    destSize,
 		}
 	}
+	return rec
+}
+
+func (c *TransferChain) recordHistory(ctx context.Context, task TransferTask, destPath, destStorage string, ok bool, errMsg string) (int64, error) {
+	if c.deps.HistoryStore == nil {
+		return 0, nil
+	}
+	rec := BuildTransferHistoryRecord(task, destPath, destStorage, ok, errMsg)
 	return c.deps.HistoryStore.InsertTransferHistory(ctx, rec)
 }
 
@@ -1219,6 +1250,31 @@ func (c *TransferChain) failTask(ctx context.Context, task TransferTask, outcome
 	}
 	c.publishFailure(ctx, task, err.Error())
 	return outcome, err
+}
+
+// RecordBlockedFailure 记录前置护栏拦截的整理失败历史（status=0）并广播失败事件，不执行任何文件迁移、上传或 STRM 写入。
+func (c *TransferChain) RecordBlockedFailure(ctx context.Context, task TransferTask, reason string) int64 {
+	if c == nil {
+		return 0
+	}
+	msg := strings.TrimSpace(reason)
+	if msg == "" {
+		msg = "元数据识别失败或超时，已阻止未识别文件名入库"
+	}
+	destStorage := firstNonEmptyStr(task.DestStorage, "local")
+	tid, _ := c.recordHistory(ctx, task, "", destStorage, false, msg)
+	if c.deps.Logger != nil {
+		srcBase := filepath.Base(strings.TrimSpace(task.SrcPath))
+		c.deps.Logger.ErrorContext(ctx, fmt.Sprintf("整理已拦截：%s（%s）", srcBase, msg),
+			"mode", string(task.Mode),
+			"src", task.SrcPath,
+			"dest_storage", destStorage,
+			"transfer_id", tid,
+			"error", msg,
+		)
+	}
+	c.publishFailure(ctx, task, msg)
+	return tid
 }
 
 func formatTransferModeCN(mode TransferMode) string {
@@ -2839,6 +2895,83 @@ func countVideosInSingleDir(dir string) int {
 		}
 	}
 	return n
+}
+
+// CloudCompanionEntry 描述 115 云端同目录候选文件条目。
+type CloudCompanionEntry struct {
+	Name         string
+	Path         string
+	RemoteFileID string
+	Size         int64
+	IsDir        bool
+}
+
+// CollectCloudCompanionFiles 从 115 云端同目录文件列表中匹配主视频的伴生外挂字幕/NFO/音轨，
+// 复用与本地整理一致的主干匹配与防撞车规则，返回待云端改名并秒移的 CompanionFile 列表。
+func CollectCloudCompanionFiles(videoCloudPath, destFileName string, dirItems []CloudCompanionEntry, usedTargets map[string]bool) []CompanionFile {
+	trimmedSrc := strings.TrimSpace(videoCloudPath)
+	if trimmedSrc == "" || strings.TrimSpace(destFileName) == "" || len(dirItems) == 0 {
+		return nil
+	}
+	srcClean := path.Clean("/" + strings.TrimLeft(trimmedSrc, "/"))
+	if srcClean == "/" {
+		return nil
+	}
+	videoBase := path.Base(srcClean)
+	videoStem := strings.TrimSuffix(videoBase, path.Ext(videoBase))
+	if videoStem == "" {
+		return nil
+	}
+	destStem := strings.TrimSuffix(destFileName, path.Ext(destFileName))
+	if destStem == "" {
+		return nil
+	}
+	type rawComp struct {
+		entry  CloudCompanionEntry
+		suffix string
+	}
+	var collected []rawComp
+	seenID := make(map[string]bool)
+	for _, ent := range dirItems {
+		if ent.IsDir || strings.HasPrefix(ent.Name, ".") || strings.TrimSpace(ent.RemoteFileID) == "" {
+			continue
+		}
+		if !supportedCompanionExts[strings.ToLower(path.Ext(ent.Name))] {
+			continue
+		}
+		if seenID[ent.RemoteFileID] {
+			continue
+		}
+		if sfx, ok := matchCompanionStemPrefix(ent.Name, videoStem); ok {
+			seenID[ent.RemoteFileID] = true
+			collected = append(collected, rawComp{entry: ent, suffix: sfx})
+		}
+	}
+	if len(collected) == 0 {
+		return nil
+	}
+	sort.Slice(collected, func(i, j int) bool {
+		if collected[i].suffix != collected[j].suffix {
+			return collected[i].suffix < collected[j].suffix
+		}
+		return collected[i].entry.Name < collected[j].entry.Name
+	})
+	out := make([]CompanionFile, 0, len(collected))
+	for _, item := range collected {
+		targetName := buildCompanionTargetFileName(destStem, item.suffix, usedTargets)
+		if targetName != "" {
+			p := strings.TrimSpace(item.entry.Path)
+			if p == "" {
+				p = path.Join(path.Dir(srcClean), item.entry.Name)
+			}
+			out = append(out, CompanionFile{
+				SrcPath:      p,
+				RemoteFileID: item.entry.RemoteFileID,
+				TargetName:   targetName,
+			})
+		}
+	}
+	return out
 }
 
 func matchCompanionStemPrefix(fileName, videoStem string) (string, bool) {

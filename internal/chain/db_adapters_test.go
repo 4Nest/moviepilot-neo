@@ -589,3 +589,109 @@ func TestSubscribeChainAddAutoFillAndUpgradeMediaInfoRecalc(t *testing.T) {
 	}
 }
 
+type cloudMoveStatStub struct {
+	statSize int64
+}
+
+func (s *cloudMoveStatStub) UploadToCloud(_ context.Context, _, _, p string) (*CloudUploadResult, error) {
+	return &CloudUploadResult{CloudPath: p}, nil
+}
+func (s *cloudMoveStatStub) RenameCloudFile(_ context.Context, _, _, _ string) error { return nil }
+func (s *cloudMoveStatStub) MoveCloudFile(_ context.Context, _, fid, targetDir string) (*CloudUploadResult, error) {
+	return &CloudUploadResult{
+		RemoteFileID: fid,
+		PickCode:     "pc-moved",
+		CloudPath:    targetDir + "/moved.mkv",
+	}, nil
+}
+func (s *cloudMoveStatStub) StatCloudPath(_ context.Context, _, _ string) (*CloudFileStat, error) {
+	return &CloudFileStat{RemoteFileID: "fid-1", Size: s.statSize}, nil
+}
+func (s *cloudMoveStatStub) DeleteCloudFile(_ context.Context, _, _, _ string, _ bool) error {
+	return nil
+}
+
+func TestCloud115MoveSizeBackfillEpisodeGroupAndSeasonZeroHistory(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	database, err := db.Open(ctx, db.Config{
+		Type:       "sqlite",
+		SQLitePath: filepath.Join(tmpDir, "cloud_move_size.db"),
+		WALEnable:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	const realBytes = int64(2147483648)
+	tc := NewTransferChain(TransferChainDeps{
+		Projector: domain.PathProjector{
+			LocalRoot: filepath.Join(tmpDir, "media"),
+			CloudRoot: "/media",
+			StrmRoot:  filepath.Join(tmpDir, "strm"),
+		},
+		CloudExec:    &cloudMoveStatStub{statSize: realBytes},
+		StrmWriter:   &mockStrmWriter{},
+		StrmStore:    database,
+		HistoryStore: NewDBTransferHistoryStore(database),
+	})
+
+	rel, err := domain.NewMediaRelPath("日韩剧/测试剧集 (2024)/Season 00/测试剧集 - S00E00 - 1080p.mkv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := tc.Execute(ctx, TransferTask{
+		SrcStorage:      "u115",
+		SrcPath:         "/BT/test.mkv",
+		SrcRemoteFileID: "fid-src-1",
+		DestStorage:     "u115",
+		StorageSlug:     "u115",
+		MediaRelPath:    rel,
+		Mode:            TransferModeCloud115Move,
+		Media:           &domain.MediaInfo{Type: domain.MediaTypeTV, Title: "测试剧集", Year: "2024", TMDBID: 71446},
+		Season:          0,
+		HasSeason:       true,
+		Episodes:        []int{0},
+		EpisodeGroup:    "5ae0275b0e0a26156c00de9f",
+	})
+	if err != nil || !out.Status {
+		t.Fatalf("cloud_rename_move 失败: out=%+v err=%v", out, err)
+	}
+
+	rows, total, err := database.ListTransferHistory(ctx, "", nil, 1, 10)
+	if err != nil || total != 1 || len(rows) != 1 {
+		t.Fatalf("查询历史失败: total=%d err=%v", total, err)
+	}
+	r := rows[0]
+	if r.Size != realBytes {
+		t.Fatalf("cloud_rename_move 应回填 115 云端真实字节数 %d，实际=%d (src=%+v dest=%+v)", realBytes, r.Size, r.SrcFileItem, r.DestFileItem)
+	}
+	if r.Seasons != "S00" || r.Episodes != "E00" {
+		t.Fatalf("S00/E00 应精确写入历史，实际 seasons=%q episodes=%q", r.Seasons, r.Episodes)
+	}
+	if r.EpisodeGroup != "5ae0275b0e0a26156c00de9f" {
+		t.Fatalf("episode_group 应写入历史，实际=%q", r.EpisodeGroup)
+	}
+
+	// 验证云端同目录伴生字幕采集与防撞车命名
+	cloudComps := CollectCloudCompanionFiles(
+		"/media/Test/_inbox/Dune.Part.Two.2024.1080p.WEB-DL.H264-Test.mkv",
+		"沙丘2 (2024) - [1080p].mkv",
+		[]CloudCompanionEntry{
+			{Name: "Dune.Part.Two.2024.1080p.WEB-DL.H264-Test.mkv", RemoteFileID: "fid-vid", Size: realBytes},
+			{Name: "Dune.Part.Two.2024.1080p.WEB-DL.H264-Test.sc.ass", RemoteFileID: "fid-sub-sc", Path: "/media/Test/_inbox/Dune.Part.Two.2024.1080p.WEB-DL.H264-Test.sc.ass"},
+			{Name: "Dune.Part.Two.2024.1080p.WEB-DL.H264-Test.srt", RemoteFileID: "fid-sub-srt"},
+			{Name: "OtherMovie.2024.sc.ass", RemoteFileID: "fid-other"},
+		},
+		make(map[string]bool),
+	)
+	if len(cloudComps) != 2 {
+		t.Fatalf("期望精确匹配 2 个云端伴生字幕，实际=%+v", cloudComps)
+	}
+	if cloudComps[0].RemoteFileID != "fid-sub-sc" || cloudComps[0].TargetName != "沙丘2 (2024) - [1080p].sc.ass" {
+		t.Fatalf("云端伴生字幕目标名或 FileID 异常: %+v", cloudComps[0])
+	}
+}
+
+

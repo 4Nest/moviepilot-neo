@@ -3,7 +3,6 @@
 bin/
 /dist/
 /mp-neo
-mp-neo
 /mp-corpus
 *.exe
 *.dll

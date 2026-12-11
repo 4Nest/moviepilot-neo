@@ -189,3 +189,57 @@ func TestLiveABCompare50Samples(t *testing.T) {
 	}
 	fmt.Printf("50-sample A/B comparison completed: total=%d diff_rows=%d\n", len(samples), diffs)
 }
+
+func TestAnimeBracketSpecialEpisodeRecognizedAsSeasonZero(t *testing.T) {
+	eng := NewEngine(ParseOptions{})
+	cases := []struct {
+		name      string
+		raw       string
+		isFile    bool
+		wantTitle string
+		wantSE    string
+	}{
+		{
+			name:      "BracketSP01",
+			raw:       "[VCB-Studio] Violet Evergarden [SP01][Ma10p_1080p][x265_flac].mkv",
+			isFile:    true,
+			wantTitle: "Violet Evergarden",
+			wantSE:    "S00E01",
+		},
+		{
+			name:      "BracketOVA02",
+			raw:       "[SubsPlease] Horimiya [OVA02][1080p].mkv",
+			isFile:    true,
+			wantTitle: "Horimiya",
+			wantSE:    "S00E02",
+		},
+		{
+			name:      "DashSP03",
+			raw:       "[Moozzi2] Violet Evergarden - SP03 [1920x1080].mkv",
+			isFile:    true,
+			wantTitle: "Violet Evergarden",
+			wantSE:    "S00E03",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pm, err := eng.Parse(context.Background(), tc.raw, "", nil, tc.isFile)
+			if err != nil {
+				t.Fatalf("Parse 失败: %v", err)
+			}
+			if pm.Type != domain.MediaTypeTV {
+				t.Fatalf("特典单集应识别为电视剧，实际=%v", pm.Type)
+			}
+			if pm.BeginSeason == nil || *pm.BeginSeason != 0 {
+				t.Fatalf("特典单集 BeginSeason 应为 0，实际=%v", pm.BeginSeason)
+			}
+			if pm.SeasonEpisode != tc.wantSE {
+				t.Fatalf("期望 SeasonEpisode=%q，实际=%q", tc.wantSE, pm.SeasonEpisode)
+			}
+			if !strings.EqualFold(strings.TrimSpace(pm.Title), tc.wantTitle) {
+				t.Fatalf("期望 Title=%q，实际=%q", tc.wantTitle, pm.Title)
+			}
+		})
+	}
+}
+

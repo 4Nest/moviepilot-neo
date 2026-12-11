@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1171,6 +1172,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		Path       string `json:"path"`
 		FileID     string `json:"fileid"`
 		Name       string `json:"name"`
+		Size       int64  `json:"size"`
 		SearchRoot string `json:"-"`
 	}
 	var req struct {
@@ -1183,12 +1185,14 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		DestRoot              string           `json:"dest_root"`
 		TransferType          string           `json:"transfer_type"`
 		EpisodeOffset         string           `json:"episode_offset"`
+		EpisodeGroup          string           `json:"episode_group"`
+		EpisodePart           string           `json:"episode_part"`
 		MediaType             string           `json:"type_name"`
 		TMDBID                int              `json:"tmdbid"`
 		DoubanID              string           `json:"doubanid"`
 		BangumiID             int              `json:"bangumiid"`
 		SubscribeID           int64            `json:"subscribe_id"`
-		Season                int              `json:"season"`
+		Season                *int             `json:"season"`
 		Episodes              []int            `json:"episodes"`
 		Part                  string           `json:"part"`
 		DownloadHash          string           `json:"download_hash"`
@@ -1311,16 +1315,33 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		destRoot = s.resolveDefaultLocalLibraryRoot(ctx)
 	}
 
-	resolveRelPath := func(srcPath string) (string, *domain.ParsedMedia, *domain.MediaInfo, bool) {
+	explicitExternalID := req.TMDBID > 0 || strings.TrimSpace(req.DoubanID) != "" || req.BangumiID > 0
+	episodeGroup := strings.TrimSpace(req.EpisodeGroup)
+	partHintReq := strings.TrimSpace(req.Part)
+	if partHintReq == "" {
+		partHintReq = strings.TrimSpace(req.EpisodePart)
+	}
+
+	type manualResolveResult struct {
+		rawTarget   string
+		parsed      *domain.ParsedMedia
+		media       *domain.MediaInfo
+		isBlurayDir bool
+		recognized  bool
+		metaErr     error
+	}
+
+	resolveRelPath := func(srcPath string) manualResolveResult {
 		isBlurayDir := chain.IsLocalBlurayDir(srcPath)
 		dirChain := extractDirChain(srcPath)
 		baseName := filepath.Base(srcPath)
 		var parsed *domain.ParsedMedia
 		var media *domain.MediaInfo
+		var metaErr error
 
 		// 1. 优先通过 MediaChain 完整识别（L1 词法 + L2 TMDB 中文元数据 + 二级分类）；
 		//    若调用方显式指定了 tmdbid/doubanid/bangumiid，则精准刮削对应词条。
-		if req.TMDBID > 0 || strings.TrimSpace(req.DoubanID) != "" || req.BangumiID > 0 {
+		if explicitExternalID {
 			if s.deps.Recognizer != nil {
 				parsed, _ = s.deps.Recognizer.Parse(ctx, baseName, "", dirChain, !isBlurayDir)
 			}
@@ -1329,16 +1350,24 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				if hintType == domain.MediaTypeUnknown && parsed != nil {
 					hintType = parsed.Type
 				}
-				qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				scrapeSeason := 0
+				if req.Season != nil && *req.Season > 0 {
+					scrapeSeason = *req.Season
+				}
+				qCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 				res, err := s.deps.Metadata.Scrape(qCtx, metadata.ScrapeQuery{
 					TMDBID:        req.TMDBID,
 					DoubanID:      strings.TrimSpace(req.DoubanID),
 					BangumiID:     req.BangumiID,
 					MediaType:     hintType,
+					Season:        scrapeSeason,
+					EpisodeGroup:  episodeGroup,
 					RecognizeMode: true,
 				})
 				cancel()
-				if err == nil && res != nil && res.Media != nil {
+				if err != nil {
+					metaErr = err
+				} else if res != nil && res.Media != nil {
 					media = res.Media
 					if media.Category == "" && s.deps.CategoryMatcher != nil {
 						media.Category = s.deps.CategoryMatcher.MatchMediaInfo(media)
@@ -1346,25 +1375,19 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		} else if s.deps.MediaChain != nil {
-			qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			parsed, media, _ = s.deps.MediaChain.Recognize(qCtx, baseName, "", dirChain, !isBlurayDir)
+			qCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			parsed, media, metaErr = s.deps.MediaChain.Recognize(qCtx, baseName, "", dirChain, !isBlurayDir)
 			cancel()
 		} else if s.deps.Recognizer != nil {
 			parsed, _ = s.deps.Recognizer.Parse(ctx, baseName, "", dirChain, !isBlurayDir)
 		}
 
-		if parsed != nil && req.Season > 0 && parsed.BeginSeason == nil {
-			sn := req.Season
-			parsed.BeginSeason = &sn
-		}
-		if parsed != nil && len(req.Episodes) > 0 && len(parsed.EpisodeList) == 0 {
-			parsed.EpisodeList = append([]int(nil), req.Episodes...)
-			firstEp := req.Episodes[0]
-			parsed.BeginEpisode = &firstEp
-		}
-		if parsed != nil && strings.TrimSpace(req.Part) != "" {
-			parsed.Part = strings.TrimSpace(req.Part)
-		}
+		// 在合成兜底 MediaInfo 前检查是否真正命中有效外部元数据 ID
+		recognized := hasValidManualMetadata(media)
+
+		// 强制覆写季号、集数、集数偏移、Part、剧集组并重算 SeasonEpisode，确保预览=实盘=DB
+		parsed = applyManualOverridesToParsed(parsed, req.Season, req.Episodes, req.EpisodeOffset, partHintReq, episodeGroup)
+
 		mType := domain.NormalizeMediaType(req.MediaType)
 		if mType == domain.MediaTypeUnknown && media != nil && media.Type != domain.MediaTypeUnknown {
 			mType = media.Type
@@ -1405,8 +1428,8 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				media.Year = strings.TrimSpace(parsed.Year)
 			}
 		}
-		if req.Season > 0 {
-			sn := req.Season
+		if req.Season != nil && *req.Season >= 0 {
+			sn := *req.Season
 			media.Season = &sn
 		}
 		if media.Category == "" && s.deps.CategoryMatcher != nil {
@@ -1444,7 +1467,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		}
 		if isBlurayDir && !(len(items) == 1 && explicitRelTarget != "") {
 			if renderedRel, rerr := domain.NewMediaRelPath(rawTarget); rerr == nil {
-				partHint := strings.TrimSpace(req.Part)
+				partHint := partHintReq
 				if partHint == "" && parsed != nil {
 					partHint = strings.TrimSpace(parsed.Part)
 				}
@@ -1453,15 +1476,23 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		return rawTarget, parsed, media, isBlurayDir
+		return manualResolveResult{
+			rawTarget:   rawTarget,
+			parsed:      parsed,
+			media:       media,
+			isBlurayDir: isBlurayDir,
+			recognized:  recognized,
+			metaErr:     metaErr,
+		}
 	}
 
 	if req.DryRun {
 		previewItems := make([]map[string]any, 0, len(items))
 		usedPreviewTargets := make(map[string]int, len(items))
 		for _, it := range items {
-			rawTarget, parsed, _, isBlurayDir := resolveRelPath(it.Path)
-			if isBlurayDir {
+			resolved := resolveRelPath(it.Path)
+			rawTarget := resolved.rawTarget
+			if resolved.isBlurayDir {
 				rawTarget = dedupManualBlurayRelPath(rawTarget, usedPreviewTargets)
 			}
 			fullTarget := rawTarget
@@ -1475,8 +1506,8 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				"target":         fullTarget,
 				"target_storage": destStorage,
 				"dest_root":      destRoot,
-				"is_bluray_dir":  isBlurayDir,
-				"parsed":         parsed,
+				"is_bluray_dir":  resolved.isBlurayDir,
+				"parsed":         resolved.parsed,
 			})
 		}
 		writeJSON(w, http.StatusOK, APIResponse{
@@ -1532,6 +1563,37 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 	}
 	usedManualCompanions := make(map[string]bool, len(items)*2)
 	usedManualBlurayTargets := make(map[string]int, len(items))
+	cloudDirItemsCache := make(map[string][]cloud115.FileItem)
+	loadCloudDirItems := func(cloudFilePath string) []cloud115.FileItem {
+		if s.deps.Cloud115 == nil || strings.TrimSpace(cloudFilePath) == "" {
+			return nil
+		}
+		normFile := path.Clean("/" + strings.TrimLeft(strings.TrimSpace(cloudFilePath), "/"))
+		normDir := path.Dir(normFile)
+		if normDir == "." || normDir == "" {
+			normDir = "/"
+		}
+		if cached, ok := cloudDirItemsCache[normDir]; ok {
+			return cached
+		}
+		var dirID string
+		if normDir == "/" {
+			dirID = "0"
+		} else if dirItem, err := s.deps.Cloud115.GetItemStrict(ctx, normDir); err == nil && dirItem != nil {
+			dirID = strings.TrimSpace(dirItem.FileID)
+		}
+		if dirID == "" {
+			cloudDirItemsCache[normDir] = nil
+			return nil
+		}
+		list, err := s.deps.Cloud115.ListDir(ctx, domain.QoSP1Transfer, dirID, normDir)
+		if err != nil {
+			cloudDirItemsCache[normDir] = nil
+			return nil
+		}
+		cloudDirItemsCache[normDir] = list
+		return list
+	}
 	outcomes := make([]*chain.TransferOutcome, 0, len(items))
 	newTransferIDs := make(map[int64]bool, len(items))
 	var failedMsgs []string
@@ -1540,49 +1602,28 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		if srcStorage == "" {
 			srcStorage = "local"
 		}
-		rawTarget, parsed, media, isBlurayDir := resolveRelPath(it.Path)
-		if isBlurayDir {
-			rawTarget = dedupManualBlurayRelPath(rawTarget, usedManualBlurayTargets)
-		}
-		relPath, err := domain.NewMediaRelPath(rawTarget)
-		if err != nil {
-			failedMsgs = append(failedMsgs, filepath.Base(it.Path)+": "+err.Error())
-			if transferLog != nil {
-				transferLog.ErrorContext(ctx, fmt.Sprintf("手动整理路径校验失败：%s（%s）", filepath.Base(it.Path), err.Error()),
-					"src", it.Path, "raw_target", rawTarget, "error", err.Error())
-			}
-			continue
-		}
+		resolved := resolveRelPath(it.Path)
+		rawTarget := resolved.rawTarget
+		parsed := resolved.parsed
+		media := resolved.media
+		isBlurayDir := resolved.isBlurayDir
 		rawMode := strings.ToLower(strings.TrimSpace(req.TransferType))
-		var mode chain.TransferMode
-		if destStorage == "u115" || destStorage == "115" {
-			if srcStorage == "u115" || srcStorage == "115" {
-				mode = chain.TransferModeCloud115Move
-			} else {
-				mode = chain.TransferModeLocalUpload115
-			}
-		} else {
-			switch rawMode {
-			case "move":
-				mode = chain.TransferModeLocalMove
-			case "softlink", "symlink":
-				mode = chain.TransferModeLocalSoftlink
-			case "link", "hardlink":
-				mode = chain.TransferModeLocalLink
-			case "upload_115":
-				mode = chain.TransferModeLocalUpload115
-			case "cloud_rename_move":
-				mode = chain.TransferModeCloud115Move
-			default:
-				mode = chain.TransferModeLocalCopy
-			}
-		}
-		season := req.Season
-		if season <= 0 && parsed != nil && parsed.BeginSeason != nil {
+		mode := resolveManualTransferMode(srcStorage, destStorage, rawMode)
+		season := 0
+		hasSeason := false
+		if req.Season != nil && *req.Season >= 0 {
+			season = *req.Season
+			hasSeason = true
+		} else if parsed != nil && parsed.BeginSeason != nil && *parsed.BeginSeason >= 0 {
 			season = *parsed.BeginSeason
+			hasSeason = true
+		} else if media != nil && media.Type == domain.MediaTypeTV && !isBlurayDir {
+			// 绝对集番剧等缺省季号的剧集在重命名模板中默认归入 Season 01，同步写入 S01
+			season = 1
+			hasSeason = true
 		}
-		episodes := append([]int(nil), req.Episodes...)
-		if len(episodes) == 0 && parsed != nil {
+		var episodes []int
+		if parsed != nil {
 			if len(parsed.EpisodeList) > 0 {
 				episodes = append([]int(nil), parsed.EpisodeList...)
 			} else if parsed.BeginEpisode != nil {
@@ -1595,22 +1636,122 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 					episodes = append(episodes, ep)
 				}
 			}
+		} else if len(req.Episodes) > 0 {
+			episodes = append([]int(nil), req.Episodes...)
+		}
+		remoteFileID := strings.TrimSpace(it.FileID)
+		fileSize := it.Size
+		var cloudDirItems []cloud115.FileItem
+		if srcStorage == "local" {
+			if isBlurayDir {
+				fileSize = chain.CalcBlurayDirSize(it.Path)
+			} else if fi, serr := os.Stat(it.Path); serr == nil && !fi.IsDir() {
+				fileSize = fi.Size()
+			}
+		} else if (srcStorage == "u115" || srcStorage == "115") && s.deps.Cloud115 != nil && strings.TrimSpace(it.Path) != "" {
+			cloudDirItems = loadCloudDirItems(it.Path)
+			if remoteFileID == "" || fileSize <= 0 {
+				targetBase := path.Base(path.Clean("/" + strings.TrimLeft(strings.TrimSpace(it.Path), "/")))
+				for _, ci := range cloudDirItems {
+					if ci.IsDir {
+						continue
+					}
+					if strings.EqualFold(ci.Name, targetBase) || (remoteFileID != "" && ci.FileID == remoteFileID) {
+						if remoteFileID == "" && strings.TrimSpace(ci.FileID) != "" {
+							remoteFileID = strings.TrimSpace(ci.FileID)
+						}
+						if fileSize <= 0 && ci.Size > 0 {
+							fileSize = ci.Size
+						}
+						break
+					}
+				}
+			}
+			if (remoteFileID == "" || fileSize <= 0) {
+				if item, ierr := s.deps.Cloud115.GetItemStrict(ctx, it.Path); ierr == nil && item != nil {
+					if fileSize <= 0 && item.Size > 0 {
+						fileSize = item.Size
+					}
+					if remoteFileID == "" && strings.TrimSpace(item.FileID) != "" {
+						remoteFileID = strings.TrimSpace(item.FileID)
+					}
+				}
+			}
+		}
+		// 硬护栏：实际执行整理且未命中任何有效外部元数据 ID（且未由调用方显式指定外部 ID）时，
+		// 严禁静默降级用裸文件名上传 115 或写入媒体库/STRM，拦截为整理失败并写入 status=0 历史。
+		if !resolved.recognized && !explicitExternalID {
+			reason := "元数据识别失败或超时，已阻止未识别文件名入库"
+			if resolved.metaErr != nil {
+				reason = fmt.Sprintf("元数据识别失败或超时，已阻止未识别文件名入库（%v）", resolved.metaErr)
+			}
+			blockedTask := chain.TransferTask{
+				Mode:            mode,
+				SrcStorage:      srcStorage,
+				SrcPath:         it.Path,
+				SrcRemoteFileID: remoteFileID,
+				DestStorage:     destStorage,
+				DestRoot:        destRoot,
+				StorageSlug:     "u115",
+				Parsed:          parsed,
+				Media:           media,
+				SubscribeID:     req.SubscribeID,
+				Season:          season,
+				HasSeason:       hasSeason,
+				Episodes:        episodes,
+				EpisodeGroup:    episodeGroup,
+				FileSize:        fileSize,
+				DownloadHash:    strings.ToLower(strings.TrimSpace(req.DownloadHash)),
+				ReplaceLogIDs:   oldLogIDs,
+			}
+			tid := s.deps.TransferChain.RecordBlockedFailure(ctx, blockedTask, reason)
+			if tid == 0 && s.deps.DB != nil {
+				if histID, herr := recordBlockedTransferHistoryFallback(ctx, s.deps.DB, blockedTask, reason); herr == nil {
+					tid = histID
+				}
+			}
+			if tid > 0 {
+				newTransferIDs[tid] = true
+			}
+			if transferLog != nil {
+				transferLog.ErrorContext(ctx, fmt.Sprintf("手动整理已拦截：%s（%s）", filepath.Base(it.Path), reason),
+					"src", it.Path, "src_storage", srcStorage, "dest_storage", destStorage, "transfer_id", tid, "error", reason)
+			}
+			failedMsgs = append(failedMsgs, filepath.Base(it.Path)+": "+reason)
+			continue
+		}
+
+		if isBlurayDir {
+			rawTarget = dedupManualBlurayRelPath(rawTarget, usedManualBlurayTargets)
+		}
+		relPath, err := domain.NewMediaRelPath(rawTarget)
+		if err != nil {
+			failedMsgs = append(failedMsgs, filepath.Base(it.Path)+": "+err.Error())
+			if transferLog != nil {
+				transferLog.ErrorContext(ctx, fmt.Sprintf("手动整理路径校验失败：%s（%s）", filepath.Base(it.Path), err.Error()),
+					"src", it.Path, "raw_target", rawTarget, "error", err.Error())
+			}
+			continue
 		}
 		var strategyOverride domain.NonRapidStrategy
 		if strings.TrimSpace(req.NonRapidStrategy) != "" {
 			strategyOverride = domain.NormalizeNonRapidStrategy(req.NonRapidStrategy)
 		}
 		var companions []chain.CompanionFile
-		var fileSize int64
-		if srcStorage == "local" {
-			if isBlurayDir {
-				fileSize = chain.CalcBlurayDirSize(it.Path)
-			} else {
-				companions = chain.CollectLocalCompanionFiles(it.Path, it.SearchRoot, relPath.Base(), usedManualCompanions)
-				if fi, serr := os.Stat(it.Path); serr == nil && !fi.IsDir() {
-					fileSize = fi.Size()
-				}
+		if srcStorage == "local" && !isBlurayDir {
+			companions = chain.CollectLocalCompanionFiles(it.Path, it.SearchRoot, relPath.Base(), usedManualCompanions)
+		} else if (srcStorage == "u115" || srcStorage == "115") && !isBlurayDir && len(cloudDirItems) > 0 {
+			cloudEntries := make([]chain.CloudCompanionEntry, 0, len(cloudDirItems))
+			for _, ci := range cloudDirItems {
+				cloudEntries = append(cloudEntries, chain.CloudCompanionEntry{
+					Name:         ci.Name,
+					Path:         ci.Path,
+					RemoteFileID: ci.FileID,
+					Size:         ci.Size,
+					IsDir:        ci.IsDir,
+				})
 			}
+			companions = chain.CollectCloudCompanionFiles(it.Path, relPath.Base(), cloudEntries, usedManualCompanions)
 		}
 		asyncUpload := !isBlurayDir && (mode == chain.TransferModeLocalUpload115 || mode == chain.TransferModeLocalRapid115)
 		outcome, err := s.deps.TransferChain.Execute(ctx, chain.TransferTask{
@@ -1619,7 +1760,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			CompanionFiles:           companions,
 			SrcStorage:               srcStorage,
 			SrcPath:                  it.Path,
-			SrcRemoteFileID:          strings.TrimSpace(it.FileID),
+			SrcRemoteFileID:          remoteFileID,
 			DestStorage:              destStorage,
 			DestRoot:                 destRoot,
 			StorageSlug:              "u115",
@@ -1628,7 +1769,9 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			Media:                    media,
 			SubscribeID:              req.SubscribeID,
 			Season:                   season,
+			HasSeason:                hasSeason,
 			Episodes:                 episodes,
+			EpisodeGroup:             episodeGroup,
 			FileSize:                 fileSize,
 			DownloadHash:             strings.ToLower(strings.TrimSpace(req.DownloadHash)),
 			NonRapidStrategyOverride: strategyOverride,
@@ -1883,7 +2026,7 @@ func (s *Server) resolveDirectoryFolderFlags(ctx context.Context, destRoot strin
 						break
 					}
 				}
-				if matched == nil && normDest == "" {
+				if matched == nil {
 					matched = firstFallback
 				}
 				if matched != nil {
@@ -1968,6 +2111,13 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 	subtitle := strings.TrimSpace(r.URL.Query().Get("subtitle"))
 	customFmt := strings.TrimSpace(r.URL.Query().Get("format"))
 	fileType := strings.TrimSpace(r.URL.Query().Get("filetype"))
+	destRoot := strings.TrimSpace(r.URL.Query().Get("dest_root"))
+	episodeOffset := strings.TrimSpace(r.URL.Query().Get("episode_offset"))
+	episodeGroup := strings.TrimSpace(r.URL.Query().Get("episode_group"))
+	partHint := strings.TrimSpace(r.URL.Query().Get("part"))
+	if partHint == "" {
+		partHint = strings.TrimSpace(r.URL.Query().Get("episode_part"))
+	}
 	tmdbID := parseIntQuery(r, "tmdbid", 0)
 	var reqTypeDir, reqCatDir *bool
 	if raw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("library_type_folder"))); raw == "true" || raw == "1" {
@@ -2027,6 +2177,7 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 				res, err := s.deps.Metadata.Scrape(qCtx, metadata.ScrapeQuery{
 					TMDBID:        tmdbID,
 					MediaType:     hintType,
+					EpisodeGroup:  episodeGroup,
 					RecognizeMode: true,
 				})
 				cancel()
@@ -2050,27 +2201,28 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 	category := ""
 	var renderErr string
 	if parsed != nil {
-		// 支持前端手动整理实时预览覆写季号、指定集数与 Part，仅作用于当前请求副本
-		previewParsed := *parsed
+		// 支持前端手动整理实时预览覆写季号、指定集数、集数偏移、Part 与剧集组，与实际执行共用同一覆写逻辑
+		var reqSeason *int
 		if rawSeason := strings.TrimSpace(r.URL.Query().Get("season")); rawSeason != "" {
 			if sn, err := strconv.Atoi(rawSeason); err == nil && sn >= 0 && sn <= 100 {
-				previewParsed.BeginSeason = &sn
+				reqSeason = &sn
 			}
 		}
-		if rawEp := strings.TrimSpace(r.URL.Query().Get("episode")); rawEp != "" {
+		var reqEpisodes []int
+		if rawEps := strings.TrimSpace(r.URL.Query().Get("episodes")); rawEps != "" {
+			for _, seg := range strings.Split(rawEps, ",") {
+				seg = strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(seg), "E"), "e")
+				if ep, err := strconv.Atoi(seg); err == nil && ep >= 0 {
+					reqEpisodes = append(reqEpisodes, ep)
+				}
+			}
+		} else if rawEp := strings.TrimSpace(r.URL.Query().Get("episode")); rawEp != "" {
 			trimmedEp := strings.TrimPrefix(strings.TrimPrefix(rawEp, "E"), "e")
-			if ep, err := strconv.Atoi(trimmedEp); err == nil && ep > 0 {
-				previewParsed.BeginEpisode = &ep
-				previewParsed.EndEpisode = nil
+			if ep, err := strconv.Atoi(trimmedEp); err == nil && ep >= 0 {
+				reqEpisodes = append(reqEpisodes, ep)
 			}
 		}
-		if rawPart := strings.TrimSpace(r.URL.Query().Get("part")); rawPart != "" {
-			previewParsed.Part = rawPart
-		}
-		if se := metainfo.FormatSeasonEpisode(&previewParsed); se != "" {
-			previewParsed.SeasonEpisode = se
-		}
-		parsed = &previewParsed
+		parsed = applyManualOverridesToParsed(parsed, reqSeason, reqEpisodes, episodeOffset, partHint, episodeGroup)
 
 		ext := metainfo.ExtractSafeMediaExt(filename)
 		if ext == "" {
@@ -2095,6 +2247,10 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 		} else if media.Category == "" && s.deps.CategoryMatcher != nil {
 			media.Category = strings.TrimSpace(s.deps.CategoryMatcher.MatchMediaInfo(media))
 		}
+		if reqSeason != nil && *reqSeason >= 0 {
+			sn := *reqSeason
+			media.Season = &sn
+		}
 		category = strings.TrimSpace(media.Category)
 
 		tpl := customFmt
@@ -2105,7 +2261,7 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 		if out, err := metainfo.RenderRenamePath(tpl, ctxMap, ""); err != nil {
 			renderErr = err.Error()
 		} else {
-			useTypeDir, useCatDir := s.resolveDirectoryFolderFlags(ctx, "", reqTypeDir, reqCatDir)
+			useTypeDir, useCatDir := s.resolveDirectoryFolderFlags(ctx, destRoot, reqTypeDir, reqCatDir)
 			rendered = applyFolderPrefixes(out, mType, category, useTypeDir, useCatDir)
 			if isBlurayPreview {
 				if renderedRel, rerr := domain.NewMediaRelPath(rendered); rerr == nil {
@@ -3398,6 +3554,133 @@ func (s *Server) handleMediaServerRefresh(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已加入媒体服防抖局部刷新队列"})
+}
+
+func hasValidManualMetadata(media *domain.MediaInfo) bool {
+	if media == nil {
+		return false
+	}
+	return media.TMDBID > 0 ||
+		strings.TrimSpace(media.DoubanID) != "" ||
+		media.BangumiID > 0 ||
+		strings.TrimSpace(media.IMDBID) != ""
+}
+
+func applyManualOverridesToParsed(parsed *domain.ParsedMedia, reqSeason *int, reqEpisodes []int, episodeOffset, partHint, episodeGroup string) *domain.ParsedMedia {
+	if parsed == nil {
+		return nil
+	}
+	p := *parsed
+	if reqSeason != nil && *reqSeason >= 0 {
+		sn := *reqSeason
+		p.BeginSeason = &sn
+		p.EndSeason = nil
+		p.TotalSeason = 1
+	}
+	if len(reqEpisodes) > 0 {
+		eps := make([]int, 0, len(reqEpisodes))
+		for _, e := range reqEpisodes {
+			if e >= 0 {
+				eps = append(eps, e)
+			}
+		}
+		if len(eps) > 0 {
+			p.EpisodeList = eps
+			firstEp := eps[0]
+			p.BeginEpisode = &firstEp
+			if len(eps) > 1 {
+				lastEp := eps[len(eps)-1]
+				p.EndEpisode = &lastEp
+			} else {
+				p.EndEpisode = nil
+			}
+			p.TotalEpisode = len(eps)
+		}
+	}
+	if offsetExpr := strings.TrimSpace(episodeOffset); offsetExpr != "" {
+		if len(p.EpisodeList) > 0 {
+			shifted := make([]int, 0, len(p.EpisodeList))
+			allOK := true
+			for _, ep := range p.EpisodeList {
+				mapped, ok := chain.EvalManualEpisodeOffset(offsetExpr, ep)
+				if !ok {
+					allOK = false
+					break
+				}
+				if mapped >= 0 {
+					shifted = append(shifted, mapped)
+				}
+			}
+			if allOK && len(shifted) > 0 {
+				p.EpisodeList = shifted
+				firstEp := shifted[0]
+				p.BeginEpisode = &firstEp
+				if len(shifted) > 1 {
+					lastEp := shifted[len(shifted)-1]
+					p.EndEpisode = &lastEp
+				} else {
+					p.EndEpisode = nil
+				}
+				p.TotalEpisode = len(shifted)
+			}
+		} else if p.BeginEpisode != nil {
+			if mapped, ok := chain.EvalManualEpisodeOffset(offsetExpr, *p.BeginEpisode); ok && mapped >= 0 {
+				p.BeginEpisode = &mapped
+				if p.EndEpisode != nil {
+					if mappedEnd, ok2 := chain.EvalManualEpisodeOffset(offsetExpr, *p.EndEpisode); ok2 && mappedEnd >= mapped {
+						p.EndEpisode = &mappedEnd
+						p.TotalEpisode = mappedEnd - mapped + 1
+					}
+				}
+			}
+		}
+	}
+	if pt := strings.TrimSpace(partHint); pt != "" {
+		p.Part = pt
+	}
+	if eg := strings.TrimSpace(episodeGroup); eg != "" {
+		p.EpisodeGroup = eg
+	}
+	if se := metainfo.FormatSeasonEpisode(&p); se != "" {
+		p.SeasonEpisode = se
+	}
+	return &p
+}
+
+func resolveManualTransferMode(srcStorage, destStorage, rawMode string) chain.TransferMode {
+	if destStorage == "u115" || destStorage == "115" {
+		if srcStorage == "u115" || srcStorage == "115" {
+			return chain.TransferModeCloud115Move
+		}
+		return chain.TransferModeLocalUpload115
+	}
+	switch rawMode {
+	case "move":
+		return chain.TransferModeLocalMove
+	case "softlink", "symlink":
+		return chain.TransferModeLocalSoftlink
+	case "link", "hardlink":
+		return chain.TransferModeLocalLink
+	case "upload_115":
+		return chain.TransferModeLocalUpload115
+	case "cloud_rename_move":
+		return chain.TransferModeCloud115Move
+	default:
+		return chain.TransferModeLocalCopy
+	}
+}
+
+func recordBlockedTransferHistoryFallback(ctx context.Context, database *db.DB, task chain.TransferTask, reason string) (int64, error) {
+	if database == nil {
+		return 0, nil
+	}
+	destStorage := strings.TrimSpace(task.DestStorage)
+	if destStorage == "" {
+		destStorage = "local"
+	}
+	store := chain.NewDBTransferHistoryStore(database)
+	rec := chain.BuildTransferHistoryRecord(task, "", destStorage, false, reason)
+	return store.InsertTransferHistory(ctx, rec)
 }
 
 // unused strconv guard

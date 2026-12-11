@@ -180,6 +180,23 @@ func (c *TMDBClient) credentialsSnapshot() (token string, isV3 bool) {
 	return c.token, c.isV3
 }
 
+func safeTMDBNetErrReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return ": timeout"
+	}
+	var netErr interface{ Timeout() bool }
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return ": timeout"
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return ": eof"
+	}
+	return ""
+}
+
 func (c *TMDBClient) getJSON(ctx context.Context, reqPath string, params map[string]string, dest any) error {
 	tok, isV3 := c.credentialsSnapshot()
 	if tok == "" {
@@ -200,34 +217,57 @@ func (c *TMDBClient) getJSON(ctx context.Context, reqPath string, params map[str
 		q.Set("api_key", tok)
 	}
 	u.RawQuery = q.Encode()
+	reqURL := u.String()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return errors.New("TMDB 请求构造失败")
-	}
-	req.Header.Set("Accept", "application/json")
-	if !isV3 {
-		req.Header.Set("Authorization", "Bearer "+tok)
+	const retryBackoff = 300 * time.Millisecond
+	doOnce := func() (bool, error) {
+		if ctx.Err() != nil {
+			return false, fmt.Errorf("TMDB 请求已取消或超时: %s (%v)", reqPath, ctx.Err())
+		}
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+		if reqErr != nil {
+			return false, errors.New("TMDB 请求构造失败")
+		}
+		req.Header.Set("Accept", "application/json")
+		if !isV3 {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+
+		resp, doErr := c.client.Do(req)
+		if doErr != nil {
+			// 严禁直接返回 *url.Error，防止 ?api_key= 泄露
+			return ctx.Err() == nil, fmt.Errorf("TMDB 请求失败: %s%s", reqPath, safeTMDBNetErrReason(doErr))
+		}
+		defer resp.Body.Close()
+
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		if readErr != nil {
+			return ctx.Err() == nil, fmt.Errorf("TMDB 读取响应失败: %s%s", reqPath, safeTMDBNetErrReason(readErr))
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			// 4xx 与单测依赖的 500 不重试；502/503/504 网关临时故障可重试 1 次
+			canRetry := ctx.Err() == nil && (resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusGatewayTimeout)
+			return canRetry, fmt.Errorf("TMDB HTTP %d (%s)", resp.StatusCode, reqPath)
+		}
+		if unmarshalErr := json.Unmarshal(body, dest); unmarshalErr != nil {
+			return false, fmt.Errorf("TMDB JSON 解析失败 (%s)", reqPath)
+		}
+		return false, nil
 	}
 
-	resp, err := c.client.Do(req)
-	if err != nil {
-		// 严禁直接返回 *url.Error，防止 ?api_key= 泄露
-		return fmt.Errorf("TMDB 请求失败: %s", reqPath)
+	retryable, err := doOnce()
+	if err == nil || !retryable || ctx.Err() != nil {
+		return err
 	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return fmt.Errorf("TMDB 读取响应失败: %s", reqPath)
+	timer := time.NewTimer(retryBackoff)
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		timer.Stop()
+		return err
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("TMDB HTTP %d (%s)", resp.StatusCode, reqPath)
-	}
-	if err := json.Unmarshal(body, dest); err != nil {
-		return fmt.Errorf("TMDB JSON 解析失败 (%s)", reqPath)
-	}
-	return nil
+	_, retryErr := doOnce()
+	return retryErr
 }
 
 func (c *TMDBClient) fullImageURL(base, p string) string {

@@ -1608,6 +1608,18 @@ func parseDialectBAnime(tree LexTree, _ string, opts ParseOptions) dialectEviden
 			}
 		}
 
+		// 检查是否为方括号特典单集 `[SP01]` / `[SP01-03]` / `[OVA01]` / `[OAD01]` -> S00E01（双字符零分配快速守卫）
+		if !isMovie && len(inner) >= 3 {
+			b0, b1 := inner[0]|0x20, inner[1]|0x20
+			if ((b0 == 's' && b1 == 'p') || (b0 == 'o' && (b1 == 'v' || b1 == 'a'))) && parseAnimeBracketSpecialEpisode(inner, &ev) {
+				roles[i] = roleEpisode
+				if firstEpisodeNodeEnd < 0 {
+					firstEpisodeNodeEnd = node.EndByte
+				}
+				continue
+			}
+		}
+
 		// 检查是否为括号集号 `[01]` / `[01v2]` / `[01-13Fin]` / `[第01话]` / `[TV 08]` / `[总第67~85]` / `[01-13 精修合集]` / `[TV 01-13 Fin+SP]` / `[1551]`
 		if !isMovie && parseAnimeBracketEpisode(inner, &ev) {
 			roles[i] = roleEpisode
@@ -1893,6 +1905,132 @@ func parseAnimeBracketSeason(inner string, ev *dialectEvidence) bool {
 		} else {
 			ev.TotalSeason = 1
 		}
+	}
+	return true
+}
+
+func parseAnimeBracketSpecialEpisode(inner string, ev *dialectEvidence) bool {
+	s := strings.TrimSpace(inner)
+	n := len(s)
+	if n < 3 {
+		return false
+	}
+	// 纯零分配字节级解析：(?:SP|OVA|OAD|OAV)[\s._-]*0*(\d{1,3})(?:v\d{1,2})?(?:\s*[-~～–—]\s*(?:prefix)?0*(\d{1,3})(?:v\d{1,2})?)?
+	consumePrefix := func(str string, pos int) (int, bool) {
+		rem := len(str) - pos
+		if rem >= 2 && (str[pos]|0x20) == 's' && (str[pos+1]|0x20) == 'p' {
+			return pos + 2, true
+		}
+		if rem >= 3 && (str[pos]|0x20) == 'o' {
+			c1, c2 := str[pos+1]|0x20, str[pos+2]|0x20
+			if (c1 == 'v' && c2 == 'a') || (c1 == 'a' && (c2 == 'd' || c2 == 'v')) {
+				return pos + 3, true
+			}
+		}
+		return pos, false
+	}
+	skipSep := func(str string, pos int) int {
+		for pos < len(str) {
+			c := str[pos]
+			if c == ' ' || c == '\t' || c == '.' || c == '_' || c == '-' {
+				pos++
+			} else {
+				break
+			}
+		}
+		return pos
+	}
+	readDigits := func(str string, pos int) (val int, next int, ok bool) {
+		for pos < len(str) && str[pos] == '0' {
+			pos++
+			ok = true
+		}
+		digits := 0
+		for pos < len(str) && str[pos] >= '0' && str[pos] <= '9' {
+			val = val*10 + int(str[pos]-'0')
+			pos++
+			digits++
+			ok = true
+			if digits > 3 {
+				return 0, pos, false
+			}
+		}
+		if !ok {
+			return 0, pos, false
+		}
+		// 可选版本后缀 v2 / v10
+		if pos+1 < len(str) && (str[pos]|0x20) == 'v' && str[pos+1] >= '0' && str[pos+1] <= '9' {
+			pos++
+			vd := 0
+			for pos < len(str) && str[pos] >= '0' && str[pos] <= '9' && vd < 2 {
+				pos++
+				vd++
+			}
+		}
+		return val, pos, true
+	}
+
+	pos, ok := consumePrefix(s, 0)
+	if !ok {
+		return false
+	}
+	pos = skipSep(s, pos)
+	e1, pos, ok := readDigits(s, pos)
+	if !ok || e1 < 0 || e1 >= 1900 {
+		return false
+	}
+	hasE2 := false
+	e2 := 0
+	if pos < n {
+		// 检查区间分隔符 [-~～–—]
+		for pos < n && (s[pos] == ' ' || s[pos] == '\t') {
+			pos++
+		}
+		if pos < n {
+			switch {
+			case s[pos] == '-' || s[pos] == '~':
+				pos++
+			case strings.HasPrefix(s[pos:], "～"):
+				pos += len("～")
+			case strings.HasPrefix(s[pos:], "–"):
+				pos += len("–")
+			case strings.HasPrefix(s[pos:], "—"):
+				pos += len("—")
+			default:
+				return false
+			}
+			for pos < n && (s[pos] == ' ' || s[pos] == '\t') {
+				pos++
+			}
+			if np, pok := consumePrefix(s, pos); pok {
+				pos = skipSep(s, np)
+			}
+			var ok2 bool
+			e2, pos, ok2 = readDigits(s, pos)
+			if !ok2 || pos != n {
+				return false
+			}
+			hasE2 = true
+		}
+	}
+	if pos != n {
+		return false
+	}
+	s0 := 0
+	if ev.BeginSeason == nil {
+		ev.BeginSeason = &s0
+		ev.TotalSeason = 1
+	}
+	if ev.BeginEpisode == nil {
+		ev.BeginEpisode = &e1
+		ev.TotalEpisode = 1
+		if hasE2 && e2 >= e1 && e2 < 1900 {
+			ev.EndEpisode = &e2
+			ev.TotalEpisode = e2 - e1 + 1
+		}
+	}
+	if ev.Type == domain.MediaTypeUnknown {
+		ev.Type = domain.MediaTypeTV
 	}
 	return true
 }
@@ -2197,9 +2335,13 @@ func parseAnimeMainBody(body string, isMovie bool, sceneStyleHyphen bool, ev *di
 		}
 	}
 
-	// 清理独立特典后缀如 " - SP01" / " - OVA"（仅当命中 AC 提示才跑正则）
+	// 清理独立特典后缀如 " - SP01" / " - OVA"（仅当命中 AC 提示才跑正则，并在缺省季集时提取编号特典 S00Exx）
 	if specialTagHintAC.ContainsAny(titlePart) {
 		if loc := reSpecialTag.FindStringIndex(titlePart); loc != nil && loc[0] > 0 {
+			if !isMovie {
+				seg := strings.TrimLeft(titlePart[loc[0]:loc[1]], " \t-_·•–—")
+				_ = parseAnimeBracketSpecialEpisode(seg, ev)
+			}
 			titlePart = strings.TrimSpace(titlePart[:loc[0]])
 		}
 	}

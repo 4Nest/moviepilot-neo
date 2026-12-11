@@ -600,12 +600,12 @@ func (s *DBTransferHistoryStore) InsertTransferHistory(ctx context.Context, rec 
 	q := `INSERT INTO transferhistory (
 		src, src_storage, src_fileitem, dest, dest_storage, dest_fileitem,
 		mode, type, category, title, year,
-		tmdbid, imdbid, seasons, episodes, image, download_hash, status, errmsg, date
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+		tmdbid, imdbid, seasons, episodes, episode_group, image, download_hash, status, errmsg, date
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
 	args := []any{
 		rec.Src, rec.SrcStorage, srcItemJSON, rec.Dest, rec.DestStorage, destItemJSON,
 		rec.Mode, string(rec.Type), strings.TrimSpace(rec.Category), rec.Title, rec.Year,
-		rec.TMDBID, rec.IMDBID, rec.Seasons, rec.Episodes, strings.TrimSpace(rec.Image),
+		rec.TMDBID, rec.IMDBID, rec.Seasons, rec.Episodes, strings.TrimSpace(rec.EpisodeGroup), strings.TrimSpace(rec.Image),
 		strings.ToLower(strings.TrimSpace(rec.DownloadHash)),
 		rec.Status, rec.ErrMsg, rec.Date,
 	}

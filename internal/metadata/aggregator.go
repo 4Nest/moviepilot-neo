@@ -398,7 +398,9 @@ func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResu
 	}
 
 	if len(bySource) == 0 {
-		if cacheKey != "" && a.recogCache != nil {
+		// 仅当全部元数据源均无错误/超时且上下文未取消（即明确 not_found）时写入负缓存；
+		// 任何网络错误、超时、读取失败、429 限流绝不写入负缓存，防止后续重试秒挂。
+		if cacheKey != "" && a.recogCache != nil && len(errs) == 0 && ctx.Err() == nil {
 			a.recogCache.set(cacheKey, nil, recognizeNegCacheTTL)
 		}
 		if a.logger != nil {
