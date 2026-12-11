@@ -54,6 +54,7 @@ import {
   DropdownMenuTrigger,
   EmptyState,
   Input,
+  PageTitle,
   Select,
   Skeleton,
   Switch,
@@ -64,6 +65,7 @@ import {
 import { api } from '@/lib/api/client'
 import type { TransferHistoryItem } from '@/lib/api/types'
 import { formatEpisodeStringRange } from '@/lib/formatEpisodes'
+import { resolveMediaImageUrl } from '@/lib/mediaImage'
 import { useUIStore } from '@/stores/uiStore'
 import { ReorganizeDialog, type ReorganizeHistorySeed } from '@/features/files/ReorganizeDialog'
 import { TransferQueueList, useTransferQueue } from './TransferQueuePanel'
@@ -155,6 +157,55 @@ function getSeasonEpisodeTagMeta(item: TransferHistoryItem): { short: string; fu
 
 function getSeasonEpisodeTag(item: TransferHistoryItem): string {
   return getSeasonEpisodeTagMeta(item).short
+}
+
+/** 从目标/源文件名解析画质标签（分辨率 + 动态范围），如「2160p · DV」，无法识别返回空串 */
+function getQualityTag(item: TransferHistoryItem): string {
+  const hay = [item.dest, item.src, item.dest_fileitem?.name, item.src_fileitem?.name]
+    .map(v => splitPathDirAndName(typeof v === 'string' ? v : '').name)
+    .filter(Boolean)
+    .join(' ')
+  if (!hay) return ''
+  let resolution = ''
+  if (/(?:^|[^a-z0-9])(?:2160p|4k|uhd)(?:[^a-z0-9]|$)/i.test(hay)) resolution = '2160p'
+  else if (/1080[pi]/i.test(hay)) resolution = '1080p'
+  else if (/720p/i.test(hay)) resolution = '720p'
+  else if (/(?:480|576)p/i.test(hay)) resolution = 'SD'
+  let range = ''
+  if (/(?:^|[^a-z0-9])(?:dv|dovi|dolby[ ._-]?vision)(?:[^a-z0-9]|$)/i.test(hay)) range = 'DV'
+  else if (/hdr10\+|hdr10plus/i.test(hay)) range = 'HDR10+'
+  else if (/(?:^|[^a-z0-9])hdr(?:10)?(?:[^a-z0-9]|$)/i.test(hay)) range = 'HDR'
+  return [resolution, range].filter(Boolean).join(' · ')
+}
+
+/** 2:3 海报缩略图：优先媒体海报（经统一图片解析/防盗链代理），加载失败或缺失回退为影/剧占位块 */
+function HistoryPoster({ item, className }: { item: TransferHistoryItem; className?: string }) {
+  const [failed, setFailed] = useState(false)
+  const src = failed ? undefined : resolveMediaImageUrl(item.image, 'w185')
+  const isTv = isTvItem(item)
+  return (
+    <span
+      className={cn(
+        'aspect-[2/3] shrink-0 overflow-hidden rounded-[6px] border border-[var(--mp-hairline)] bg-[var(--surface-recessed)] inline-flex items-center justify-center text-[var(--fg-muted)]',
+        className,
+      )}
+    >
+      {src ? (
+        <img
+          src={src}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          onError={() => setFailed(true)}
+          className="h-full w-full object-cover"
+        />
+      ) : isTv ? (
+        <Tv className="h-4 w-4" aria-hidden />
+      ) : (
+        <Film className="h-4 w-4" aria-hidden />
+      )}
+    </span>
+  )
 }
 
 /** 获取记录的文件大小（兼容 src_fileitem.size / dest_fileitem.size / filesize / size） */
@@ -276,6 +327,7 @@ export default function HistoryPage() {
   const [selectedIds, setSelectedIds] = useState<Record<number, TransferHistoryItem>>({})
   const [mobileBatchMode, setMobileBatchMode] = useState(false)
   const [mobileExpandedPaths, setMobileExpandedPaths] = useState<Record<number, boolean>>({})
+  const [desktopExpandedPaths, setDesktopExpandedPaths] = useState<Record<number, boolean>>({})
   const lastSelectIdxRef = useRef<number | null>(null)
   const pendingShiftClickRef = useRef(false)
 
@@ -568,10 +620,26 @@ export default function HistoryPage() {
     const strmSplit = splitPathDirAndName(item.strm_path)
     const showCloudPath = Boolean(item.cloud_path && item.cloud_path !== item.dest)
     const timeMeta = formatCompactNaturalTime(item.date)
-    const isTv = isTvItem(item)
     const fileSize = getHistoryFileSize(item)
     const episodeMeta = getSeasonEpisodeTagMeta(item)
+    const qualityTag = getQualityTag(item)
     const secondaryLine = item.category || [item.year, item.type].filter(Boolean).join(' · ') || item.type || ''
+    const pathExpanded = Boolean(desktopExpandedPaths[item.id])
+    const hasAnyPath = Boolean(item.src || item.dest || showCloudPath || item.strm_path)
+    // 路径为次要信息：默认仅单行展示文件名（title 悬停可看全路径），展开后显示完整目录 + 文件名
+    const renderPathText = (split: { dir: string; name: string }, nameClass: string) =>
+      pathExpanded ? (
+        <>
+          <span className="text-[var(--fg-muted)]/75">{split.dir}</span>
+          <span className={nameClass}>{split.name}</span>
+        </>
+      ) : (
+        <span className={nameClass}>{split.name || split.dir}</span>
+      )
+    const pathTextClass = cn(
+      'flex-1 min-w-0 text-[12px] leading-[1.42]',
+      pathExpanded ? 'break-words [overflow-wrap:anywhere]' : 'truncate',
+    )
 
     return (
       <tr
@@ -600,17 +668,15 @@ export default function HistoryPage() {
           </div>
         </td>
 
-        {/* 2. 标题 / 季集列（1:1 对齐老版 30×30 中性灰图标槽 + 紧致两行，严格限宽防溢出） */}
+        {/* 2. 海报 + 「片名 / 季集 / 画质」主信息列（严格限宽防溢出） */}
         <td
           className={cn(
             'px-3 py-2.5 min-w-0 align-top',
-            groupMode ? 'w-[172px] max-w-[172px]' : 'w-[240px] xl:w-[260px] max-w-[260px]',
+            groupMode ? 'w-[200px] max-w-[200px]' : 'w-[260px] xl:w-[290px] max-w-[290px]',
           )}
         >
           <div className="flex items-start gap-2.5 min-w-0">
-            <span className="h-[30px] w-[30px] rounded-[8px] border border-[var(--border-subtle)] bg-[var(--tile-bg)] text-[var(--fg-secondary)] inline-flex items-center justify-center shrink-0">
-              {isTv ? <Tv className="h-[15px] w-[15px]" /> : <Film className="h-[15px] w-[15px]" />}
-            </span>
+            <HistoryPoster item={item} className="w-[40px]" />
             <div className="min-w-0 flex-1">
               {groupMode ? (
                 <div
@@ -635,30 +701,33 @@ export default function HistoryPage() {
                   )}
                 </div>
               )}
-              {secondaryLine && (
-                <div className="text-[11.5px] text-[var(--fg-muted)] truncate mt-0.5 leading-[1.35]">
-                  {secondaryLine}
+              {(qualityTag || secondaryLine) && (
+                <div className="mt-1 flex items-center gap-1.5 min-w-0 leading-[1.35]">
+                  {qualityTag && (
+                    <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums">
+                      {qualityTag}
+                    </span>
+                  )}
+                  {secondaryLine && (
+                    <span className="text-[11.5px] text-[var(--fg-muted)] truncate min-w-0">{secondaryLine}</span>
+                  )}
                 </div>
               )}
             </div>
           </div>
         </td>
 
-        {/* 3. 多行结构化路径列（定宽表格自动吃满剩余空间，绝不被标题列压扁） */}
-        <td className="px-3 py-2.5 min-w-[260px] align-top">
-          <div className="flex flex-col gap-1 min-w-0 py-0.5">
+        {/* 3. 多行结构化路径列（次要信息：默认单行文件名，可展开完整路径） */}
+        <td className="relative px-3 py-2.5 min-w-[260px] align-top">
+          <div className={cn('flex flex-col gap-1 min-w-0 py-0.5', hasAnyPath && 'pr-7')}>
             {/* 源路径行 */}
             {item.src && (
               <div className="flex items-start gap-1.5 min-w-0">
                 <span className="inline-flex shrink-0 items-center px-1.5 py-[1px] mt-[1px] rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium leading-[1.4] whitespace-nowrap">
                   {getStorageLabel(item.src_storage)}
                 </span>
-                <span
-                  className="flex-1 min-w-0 text-[12px] leading-[1.42] break-words [overflow-wrap:anywhere] mp-privacy"
-                  title={item.src}
-                >
-                  <span className="text-[var(--fg-muted)]/75">{srcSplit.dir}</span>
-                  <span className="text-[var(--fg-primary)]/85">{srcSplit.name}</span>
+                <span className={cn(pathTextClass, 'mp-privacy')} title={item.src}>
+                  {renderPathText(srcSplit, 'text-[var(--fg-secondary)]')}
                 </span>
               </div>
             )}
@@ -670,12 +739,8 @@ export default function HistoryPage() {
                 <span className="inline-flex shrink-0 items-center px-1.5 py-[1px] mt-[1px] rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium leading-[1.4] whitespace-nowrap">
                   {getStorageLabel(item.dest_storage)}
                 </span>
-                <span
-                  className="flex-1 min-w-0 text-[12px] leading-[1.42] break-words [overflow-wrap:anywhere] mp-privacy"
-                  title={item.dest}
-                >
-                  <span className="text-[var(--fg-muted)]/75">{destSplit.dir}</span>
-                  <span className="text-[var(--fg-primary)] font-medium">{destSplit.name}</span>
+                <span className={cn(pathTextClass, 'mp-privacy')} title={item.dest}>
+                  {renderPathText(destSplit, 'text-[var(--fg-primary)]/90')}
                 </span>
               </div>
             )}
@@ -688,12 +753,8 @@ export default function HistoryPage() {
                   <Cloud className="h-3 w-3" />
                   云盘
                 </span>
-                <span
-                  className="flex-1 min-w-0 text-[12px] leading-[1.42] break-words [overflow-wrap:anywhere] mp-privacy"
-                  title={item.cloud_path}
-                >
-                  <span className="text-[var(--fg-muted)]/75">{cloudSplit.dir}</span>
-                  <span className="text-[var(--status-info)] font-medium">{cloudSplit.name}</span>
+                <span className={cn(pathTextClass, 'mp-privacy')} title={item.cloud_path}>
+                  {renderPathText(cloudSplit, 'text-[var(--status-info)]')}
                 </span>
                 <button
                   type="button"
@@ -718,12 +779,8 @@ export default function HistoryPage() {
                   <LayoutGrid className="h-3 w-3" />
                   STRM
                 </span>
-                <span
-                  className="flex-1 min-w-0 text-[12px] leading-[1.42] break-words [overflow-wrap:anywhere]"
-                  title={item.strm_path}
-                >
-                  <span className="text-[var(--fg-muted)]/75">{strmSplit.dir}</span>
-                  <span className="text-[var(--fg-secondary)] font-medium">{strmSplit.name}</span>
+                <span className={pathTextClass} title={item.strm_path}>
+                  {renderPathText(strmSplit, 'text-[var(--fg-secondary)]')}
                 </span>
                 <button
                   type="button"
@@ -747,6 +804,21 @@ export default function HistoryPage() {
               </div>
             )}
           </div>
+          {hasAnyPath && (
+            <button
+              type="button"
+              onClick={e => {
+                e.stopPropagation()
+                setDesktopExpandedPaths(prev => ({ ...prev, [item.id]: !pathExpanded }))
+              }}
+              title={pathExpanded ? '收起完整路径' : '展开完整路径'}
+              aria-label={pathExpanded ? '收起完整路径' : '展开完整路径'}
+              aria-expanded={pathExpanded}
+              className="absolute right-2 top-2.5 h-6 w-6 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer"
+            >
+              <ChevronDown className={cn('h-3.5 w-3.5 transition-transform duration-150', pathExpanded && 'rotate-180')} />
+            </button>
+          )}
         </td>
 
         {/* 4. 状态 / 大小与时间列（1:1 对齐老版紧凑双行） */}
@@ -771,7 +843,7 @@ export default function HistoryPage() {
                   item.mode === 'rapid_115'
                     ? 'bg-[var(--status-info-soft)] text-[var(--status-info)]'
                     : item.mode === 'upload_115'
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)]'
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
                       : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
                 )}
               >
@@ -839,6 +911,7 @@ export default function HistoryPage() {
 
   return (
     <div className="space-y-4">
+      <PageTitle>整理历史</PageTitle>
       {/* ==================== 桌面端：1:1 老版高密度单卡片工作台 ==================== */}
       <div className="hidden md:flex flex-col mp-card overflow-hidden">
         {/* 顶部 54px 标准工具栏 */}
@@ -906,7 +979,7 @@ export default function HistoryPage() {
                         className={cn(
                           'w-full px-3 py-1.5 text-left text-xs flex items-center gap-2 transition-colors cursor-pointer',
                           active
-                            ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] font-medium'
+                            ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
                             : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
                         )}
                       >
@@ -931,7 +1004,7 @@ export default function HistoryPage() {
           <div className="flex items-center gap-1.5 flex-wrap">
             {selectedArray.length > 0 && (
               <>
-                <span className="px-2 h-6 rounded-md text-xs font-medium tabular-nums bg-[var(--accent-soft)] text-[var(--accent-primary)] inline-flex items-center">
+                <span className="px-2 h-6 rounded-md text-xs font-medium tabular-nums bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center">
                   已选 {selectedArray.length} 项
                 </span>
                 <Button size="xs" variant="ghost" onClick={() => setSelectedIds({})}>
@@ -957,7 +1030,7 @@ export default function HistoryPage() {
               <Hourglass className="h-3.5 w-3.5" />
               整理队列
               {activeQueueItems.length > 0 && (
-                <span className="ml-0.5 px-1.5 h-[18px] rounded-full bg-[var(--accent-soft)] text-[var(--accent-primary)] font-mono text-[10.5px] font-semibold tabular-nums inline-flex items-center">
+                <span className="ml-0.5 px-1.5 h-[18px] rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono text-[11px] font-semibold tabular-nums inline-flex items-center">
                   {activeQueueItems.length}
                 </span>
               )}
@@ -1040,16 +1113,16 @@ export default function HistoryPage() {
           />
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[780px] table-fixed border-collapse text-left">
+            <table className="w-full min-w-[820px] table-fixed border-collapse text-left">
               <thead>
                 <tr className="h-[38px] bg-[var(--surface-recessed)] border-b border-[var(--mp-hairline)] text-[12px] font-medium text-[var(--fg-muted)]">
                   <th className="w-[44px] pl-4 pr-2">
-                    <Checkbox checked={allRowsSelected} onCheckedChange={toggleAllSelect} />
+                    <Checkbox checked={allRowsSelected} onCheckedChange={toggleAllSelect} aria-label="全选本页记录" />
                   </th>
                   <th
                     className={cn(
                       'px-3 font-medium',
-                      groupMode ? 'w-[172px] max-w-[172px]' : 'w-[240px] xl:w-[260px] max-w-[260px]',
+                      groupMode ? 'w-[200px] max-w-[200px]' : 'w-[260px] xl:w-[290px] max-w-[290px]',
                     )}
                   >
                     {groupMode ? '季集' : '标题'}
@@ -1074,7 +1147,10 @@ export default function HistoryPage() {
                                   onClick={() =>
                                     setCollapsedGroups(prev => ({ ...prev, [group.title]: !collapsed }))
                                   }
-                                  className="h-5 w-5 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
+                                  title={collapsed ? `展开 ${group.title}` : `收起 ${group.title}`}
+                                  aria-label={collapsed ? `展开 ${group.title}` : `收起 ${group.title}`}
+                                  aria-expanded={!collapsed}
+                                  className="h-6 w-6 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
                                 >
                                   {collapsed ? (
                                     <ChevronRight className="h-3.5 w-3.5" />
@@ -1085,6 +1161,7 @@ export default function HistoryPage() {
                                 <Checkbox
                                   checked={groupAllSelected}
                                   onCheckedChange={() => toggleGroupSelect(group.items)}
+                                  aria-label={`选择分组 ${group.title} 全部记录`}
                                 />
                                 <span className="text-[13px] font-semibold text-[var(--fg-primary)]">
                                   {group.title}
@@ -1163,7 +1240,7 @@ export default function HistoryPage() {
                     className={cn(
                       'min-w-7 h-7 px-1.5 rounded-[6px] text-xs tabular-nums inline-flex items-center justify-center transition-colors cursor-pointer',
                       p === page
-                        ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] font-semibold'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
                         : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
                     )}
                   >
@@ -1213,16 +1290,17 @@ export default function HistoryPage() {
               value={searchInput}
               onChange={e => setSearchInput(e.target.value)}
               placeholder="搜索 (支持 * ? 通配符)"
-              className="pl-8 pr-7 h-9 text-xs"
+              aria-label="搜索整理记录（支持 * ? 通配符）"
+              className="pl-8 pr-10 h-10 text-xs"
             />
             {searchInput && (
               <button
                 type="button"
                 onClick={() => applySearchValue('')}
                 aria-label="清空搜索"
-                className="h-5 w-5 rounded absolute right-2 top-1/2 -translate-y-1/2 inline-flex items-center justify-center text-[var(--fg-muted)] cursor-pointer"
+                className="h-10 w-10 rounded absolute right-0 top-1/2 -translate-y-1/2 inline-flex items-center justify-center text-[var(--fg-muted)] cursor-pointer"
               >
-                <X className="h-3 w-3" />
+                <X className="h-3.5 w-3.5" />
               </button>
             )}
           </div>
@@ -1231,21 +1309,24 @@ export default function HistoryPage() {
             <Button
               size="icon"
               variant="secondary"
-              className="h-[34px] w-[34px]"
+              className="h-10 w-10"
               onClick={() => setQueueOpen(true)}
               title="整理队列"
+              aria-label="打开整理队列"
             >
               <Hourglass className="h-4 w-4" />
             </Button>
             <Button
               size="icon"
               variant={mobileBatchMode ? 'primary' : 'secondary'}
-              className="h-[34px] w-[34px]"
+              className="h-10 w-10"
               onClick={() => {
                 setMobileBatchMode(prev => !prev)
                 setSelectedIds({})
               }}
               title="批量选择"
+              aria-label={mobileBatchMode ? '退出批量选择' : '进入批量选择'}
+              aria-pressed={mobileBatchMode}
             >
               <CheckSquare className="h-4 w-4" />
             </Button>
@@ -1285,18 +1366,16 @@ export default function HistoryPage() {
               const timeMeta = formatCompactNaturalTime(item.date)
               const fileSize = getHistoryFileSize(item)
               const episodeTag = getSeasonEpisodeTag(item)
+              const qualityTag = getQualityTag(item)
+              const srcName = splitPathDirAndName(item.src).name
+              const destName = splitPathDirAndName(item.dest).name
+              const itemLabel = item.title || srcName || `记录 #${item.id}`
               return (
                 <div key={item.id} className="mp-card p-3 space-y-2.5">
-                  <div className="grid grid-cols-[48px_1fr_32px] gap-2.5 items-start">
-                    <div className="w-[48px] h-[70px] rounded-lg overflow-hidden bg-[var(--surface-recessed)] border border-[var(--mp-hairline)] relative flex items-center justify-center shrink-0">
-                      {item.image ? (
-                        <img src={item.image} alt={item.title || ''} className="h-full w-full object-cover" loading="lazy" />
-                      ) : isTv ? (
-                        <Tv className="h-5 w-5 text-[var(--fg-muted)]" />
-                      ) : (
-                        <Film className="h-5 w-5 text-[var(--fg-muted)]" />
-                      )}
-                      <span className="absolute left-1 bottom-1 px-1 py-0.5 rounded bg-black/75 text-[9px] text-white leading-none">
+                  <div className="grid grid-cols-[48px_1fr_40px] gap-2.5 items-start">
+                    <div className="relative w-[48px] shrink-0">
+                      <HistoryPoster item={item} className="w-[48px] rounded-lg" />
+                      <span className="absolute left-1 bottom-1 px-1 py-0.5 rounded bg-black/75 text-[11px] text-white leading-none">
                         {isTv ? '剧' : '影'}
                       </span>
                     </div>
@@ -1306,20 +1385,35 @@ export default function HistoryPage() {
                         {item.title || '未识别'}
                         {episodeTag ? ` ${episodeTag}` : ''}
                       </div>
-                      <div className="mt-1 text-[11.5px] text-[var(--fg-muted)] truncate tabular-nums">
-                        {[item.category, item.year].filter(Boolean).join(' / ') || item.type || '—'}
+                      <div className="mt-1 flex items-center gap-1.5 min-w-0">
+                        {qualityTag && (
+                          <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums">
+                            {qualityTag}
+                          </span>
+                        )}
+                        <span className="text-[11.5px] text-[var(--fg-muted)] truncate tabular-nums">
+                          {[item.category, item.year].filter(Boolean).join(' / ') || item.type || '—'}
+                        </span>
                       </div>
                     </div>
 
                     <div className="flex justify-end">
                       {mobileBatchMode ? (
-                        <Checkbox checked={checked} onCheckedChange={() => toggleRowSelect(item, idx, false)} />
+                        <label className="h-10 w-10 -mt-2 -mr-2 inline-flex items-center justify-center cursor-pointer">
+                          <Checkbox
+                            checked={checked}
+                            aria-label={`选择 ${itemLabel}`}
+                            onCheckedChange={() => toggleRowSelect(item, idx, false)}
+                          />
+                        </label>
                       ) : (
                         <DropdownMenu>
                           <DropdownMenuTrigger asChild>
                             <button
                               type="button"
-                              className="h-7 w-7 rounded-lg inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] cursor-pointer"
+                              title="更多操作"
+                              aria-label={`更多操作：${itemLabel}`}
+                              className="h-10 w-10 -mt-2 -mr-2 rounded-lg inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] cursor-pointer"
                             >
                               <MoreVertical className="h-4 w-4" />
                             </button>
@@ -1354,35 +1448,61 @@ export default function HistoryPage() {
                     </div>
                   </div>
 
-                  {/* 中段路径凹槽（点击展开/收起云盘与 STRM 路径） */}
+                  {/* 中段路径凹槽（次要信息：默认仅文件名，点击展开完整路径与云盘/STRM 路径） */}
                   <div
+                    role="button"
+                    tabIndex={0}
+                    aria-expanded={expanded}
+                    aria-label={expanded ? '收起完整路径' : '展开完整路径'}
                     onClick={() =>
                       setMobileExpandedPaths(prev => ({ ...prev, [item.id]: !expanded }))
                     }
-                    className="mp-well p-2.5 space-y-1.5 text-[11.5px] break-words [overflow-wrap:anywhere] cursor-pointer"
+                    onKeyDown={e => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        setMobileExpandedPaths(prev => ({ ...prev, [item.id]: !expanded }))
+                      }
+                    }}
+                    className="mp-well p-2.5 space-y-1.5 text-[11.5px] cursor-pointer"
                   >
-                    <div className="flex items-start gap-1.5">
-                      <span className="px-1.5 py-[1px] rounded text-[10px] bg-[var(--bg-surface)] text-[var(--fg-secondary)] shrink-0">
+                    <div className="flex items-start gap-1.5 min-w-0">
+                      <span className="px-1.5 py-[1px] rounded text-[11px] bg-[var(--bg-surface)] text-[var(--fg-secondary)] shrink-0">
                         {getStorageLabel(item.src_storage)}
                       </span>
-                      <span className="text-[var(--fg-secondary)] line-clamp-2">{item.src || '—'}</span>
+                      <span
+                        title={item.src}
+                        className={cn(
+                          'min-w-0 text-[var(--fg-secondary)] mp-privacy',
+                          expanded ? 'break-words [overflow-wrap:anywhere]' : 'truncate',
+                        )}
+                      >
+                        {(expanded ? item.src : srcName) || '—'}
+                      </span>
                     </div>
                     <div className="pl-2 text-[var(--fg-muted)]">
                       <ArrowDown className="h-3 w-3" />
                     </div>
-                    <div className="flex items-start gap-1.5">
-                      <span className="px-1.5 py-[1px] rounded text-[10px] bg-[var(--tile-hover-bg)] text-[var(--fg-primary)] shrink-0">
+                    <div className="flex items-start gap-1.5 min-w-0">
+                      <span className="px-1.5 py-[1px] rounded text-[11px] bg-[var(--tile-hover-bg)] text-[var(--fg-primary)] shrink-0">
                         {getStorageLabel(item.dest_storage)}
                       </span>
-                      <span className="text-[var(--fg-primary)] font-medium line-clamp-2">{item.dest || '—'}</span>
+                      <span
+                        title={item.dest}
+                        className={cn(
+                          'min-w-0 text-[var(--fg-primary)] font-medium mp-privacy',
+                          expanded ? 'break-words [overflow-wrap:anywhere]' : 'truncate',
+                        )}
+                      >
+                        {(expanded ? item.dest : destName) || '—'}
+                      </span>
                     </div>
                     {expanded && item.cloud_path && item.cloud_path !== item.dest && (
-                      <div className="pt-1 border-t border-[var(--mp-hairline)] text-[var(--status-info)]">
+                      <div className="pt-1 border-t border-[var(--mp-hairline)] text-[var(--status-info)] break-words [overflow-wrap:anywhere] mp-privacy">
                         云盘：{item.cloud_path}
                       </div>
                     )}
                     {expanded && item.strm_path && (
-                      <div className="pt-1 border-t border-[var(--mp-hairline)] text-[var(--fg-secondary)]">
+                      <div className="pt-1 border-t border-[var(--mp-hairline)] text-[var(--fg-secondary)] break-words [overflow-wrap:anywhere]">
                         STRM：{item.strm_path}
                       </div>
                     )}
@@ -1420,7 +1540,13 @@ export default function HistoryPage() {
 
             {totalPages > 1 && (
               <div className="flex items-center justify-center gap-2 pt-1">
-                <Button size="sm" variant="secondary" disabled={page <= 1} onClick={() => setPage(p => Math.max(1, p - 1))}>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  className="h-10 px-4"
+                  disabled={page <= 1}
+                  onClick={() => setPage(p => Math.max(1, p - 1))}
+                >
                   上一页
                 </Button>
                 <span className="text-xs font-mono tabular-nums text-[var(--fg-secondary)]">
@@ -1429,6 +1555,7 @@ export default function HistoryPage() {
                 <Button
                   size="sm"
                   variant="secondary"
+                  className="h-10 px-4"
                   disabled={page >= totalPages}
                   onClick={() => setPage(p => Math.min(totalPages, p + 1))}
                 >
@@ -1501,7 +1628,7 @@ export default function HistoryPage() {
                       <>
                         {singleItem.src && (
                           <div className="flex items-start gap-2 min-w-0">
-                            <span className="px-1.5 py-[1px] rounded bg-[var(--bg-surface)] text-[10.5px] font-medium text-[var(--fg-muted)] shrink-0">
+                            <span className="px-1.5 py-[1px] rounded bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--fg-muted)] shrink-0">
                               源 · {getStorageLabel(singleItem.src_storage)}
                             </span>
                             <span
@@ -1514,7 +1641,7 @@ export default function HistoryPage() {
                         )}
                         {(singleItem.dest || singleItem.cloud_path) && (
                           <div className="flex items-start gap-2 min-w-0">
-                            <span className="px-1.5 py-[1px] rounded bg-[var(--bg-surface)] text-[10.5px] font-medium text-[var(--fg-muted)] shrink-0">
+                            <span className="px-1.5 py-[1px] rounded bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--fg-muted)] shrink-0">
                               库 · {getStorageLabel(singleItem.dest_storage)}
                             </span>
                             <span
@@ -1529,7 +1656,7 @@ export default function HistoryPage() {
                         )}
                         {singleItem.strm_path && (
                           <div className="flex items-start gap-2 min-w-0">
-                            <span className="px-1.5 py-[1px] rounded bg-[var(--bg-surface)] text-[10.5px] font-medium text-[var(--fg-muted)] shrink-0">
+                            <span className="px-1.5 py-[1px] rounded bg-[var(--bg-surface)] text-[11px] font-medium text-[var(--fg-muted)] shrink-0">
                               STRM
                             </span>
                             <span
@@ -1587,7 +1714,7 @@ export default function HistoryPage() {
                           <div className="text-[11px] text-[var(--fg-muted)]">仅清除整理记录，不影响磁盘与云盘文件</div>
                         </div>
                       </div>
-                      <span className="px-2 py-0.5 rounded-md bg-[var(--tile-bg)] text-[10.5px] font-medium text-[var(--fg-muted)] shrink-0">
+                      <span className="px-2 py-0.5 rounded-md bg-[var(--tile-bg)] text-[11px] font-medium text-[var(--fg-muted)] shrink-0">
                         默认
                       </span>
                     </div>
@@ -1630,7 +1757,7 @@ export default function HistoryPage() {
                           <div className="flex items-center gap-1.5">
                             <span className="text-[13px] font-medium text-[var(--fg-primary)]">同时删除源文件</span>
                             {deleteSummary.srcCount > 0 && (
-                              <span className="text-[10.5px] font-mono text-[var(--fg-muted)]">
+                              <span className="text-[11px] font-mono text-[var(--fg-muted)]">
                                 {deleteSummary.srcStorageText} · {deleteSummary.srcCount} 项
                               </span>
                             )}
@@ -1690,7 +1817,7 @@ export default function HistoryPage() {
                           <div className="flex items-center gap-1.5">
                             <span className="text-[13px] font-medium text-[var(--fg-primary)]">同时删除媒体库文件</span>
                             {deleteSummary.destCount > 0 && (
-                              <span className="text-[10.5px] font-mono text-[var(--fg-muted)]">
+                              <span className="text-[11px] font-mono text-[var(--fg-muted)]">
                                 {deleteSummary.destStorageText} · {deleteSummary.destCount} 项
                               </span>
                             )}

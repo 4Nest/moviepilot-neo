@@ -5,26 +5,28 @@ import {
   Activity,
   AlertCircle,
   ArrowDown,
+  ArrowRight,
   ArrowUp,
   Bell,
   Bot,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Cloud,
   Copy,
   Download,
   FileCode2,
   FolderCog,
-  FolderOpen,
   Globe,
   HardDrive,
+  HelpCircle,
   KeyRound,
   Loader2,
   MessageSquareText,
   MinusCircle,
   Play,
   Plus,
-  QrCode,
   RefreshCw,
   Rss,
   Save,
@@ -34,17 +36,15 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
-  Square,
   Swords,
   Tv,
   Upload,
-  Zap,
   X,
 } from 'lucide-react'
 import {
   Badge,
   Button,
-  ConfirmDialog,
+  DangerConfirmDialog,
   HeaderTab,
   Input,
   Label,
@@ -52,15 +52,15 @@ import {
   ProgressiveGrid,
   Select,
   StatusDot,
+  Textarea,
+  UnsavedChangesBar,
   cn,
-  formatBytes,
   toast,
+  useUnsavedGuard,
   type HeaderTabItem,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
-import { StoragePathPickerDialog } from '@/features/files/StoragePathPickerDialog'
-import { formatCloudChannelLabel } from '@/lib/displayLabels'
-import type { CloudGuardStatus, StorageStat } from '@/lib/api/types'
+import type { StorageStat } from '@/lib/api/types'
 import {
   LEGACY_MODULE_TO_SECTION,
   SETTING_TABS,
@@ -98,6 +98,7 @@ import {
   AddInstanceCard,
   DirectoryCard,
   DownloaderCard,
+  FieldHelpTip,
   FilterRuleGroupCard,
   MediaServerCard,
   NotificationChannelCard,
@@ -119,6 +120,7 @@ import {
   SecretInput,
   StorageModal,
   SubscribeCategoryRuleModal,
+  type MediaServerSaveExtra,
 } from './SettingModals'
 import {
   NOTIFICATION_TEMPLATE_METAS,
@@ -128,7 +130,6 @@ import {
   type NotificationTemplateKey,
   type NotificationTemplatesMap,
 } from './NotificationTemplateDialog'
-import { Cloud115QrModal, type Cloud115QrMode } from './Cloud115QrPanel'
 
 const VALID_TABS = new Set<string>(SETTING_TABS.map(t => t.id))
 
@@ -143,7 +144,6 @@ const TAB_ICONS: Record<SettingTabId, React.ReactNode> = {
   search: <Search className="h-4 w-4" />,
   subscribe: <Rss className="h-4 w-4" />,
   notification: <Bell className="h-4 w-4" />,
-  cloud: <Cloud className="h-4 w-4" />,
   service: <Activity className="h-4 w-4" />,
 }
 
@@ -172,6 +172,196 @@ interface SchedulerHistoryRow {
   finished_at?: string
 }
 
+interface SettingsManualSnapshot {
+  app_domain: string
+  api_token: string
+  github_token: string
+  tslm_mode: string
+  tslm_endpoint: string
+  tslm_token: string
+  tslm_confidence: number
+  tslm_timeout_ms: number
+  emby_refresh_debounce: number
+  scrap_source: string
+  mounted_delete_empty_dirs: boolean
+  transfer_mediainfo_probe: boolean
+  movie_rename_format: string
+  tv_rename_format: string
+  customization_placeholder: string
+  custom_identifiers: string
+  search_source: string
+  search_timeout_sec: number
+  search_resource_pages: number
+  torrent_tag: string
+  transfer_exclude_tags: string
+  search_early_stop: boolean
+  search_multiple_name: boolean
+  search_filter_rule_groups: string[]
+  torrent_priority: string[]
+  subscribe_mode: string
+  subscribe_rss_interval: number
+  subscribe_search_interval: string
+  subscribe_search_concurrency: number
+  subscribe_search_timeout: number
+  subscribe_local_check: boolean
+  subscribe_filter_rule_groups: string[]
+  best_version_filter_rule_groups: string[]
+  notify_start_time: string
+  notify_end_time: string
+}
+
+const SECTION_SNAPSHOT_KEYS = {
+  basic: ['app_domain', 'api_token', 'github_token'],
+  tslm: ['tslm_mode', 'tslm_endpoint', 'tslm_token', 'tslm_confidence', 'tslm_timeout_ms'],
+  mediaservers: ['emby_refresh_debounce'],
+  organize: [
+    'scrap_source',
+    'mounted_delete_empty_dirs',
+    'transfer_mediainfo_probe',
+    'movie_rename_format',
+    'tv_rename_format',
+    'customization_placeholder',
+  ],
+  identifiers: ['custom_identifiers'],
+  search: [
+    'search_source',
+    'search_timeout_sec',
+    'search_resource_pages',
+    'torrent_tag',
+    'transfer_exclude_tags',
+    'search_early_stop',
+    'search_multiple_name',
+    'search_filter_rule_groups',
+    'torrent_priority',
+  ],
+  subscribe: [
+    'subscribe_mode',
+    'subscribe_rss_interval',
+    'subscribe_search_interval',
+    'subscribe_search_concurrency',
+    'subscribe_search_timeout',
+    'subscribe_local_check',
+    'subscribe_filter_rule_groups',
+    'best_version_filter_rule_groups',
+  ],
+  notifSchedule: ['notify_start_time', 'notify_end_time'],
+} as const satisfies Record<string, ReadonlyArray<keyof SettingsManualSnapshot>>
+
+function buildManualSnapshot(
+  cfg: Record<string, any>,
+  searchFilterRuleGroups: string[],
+  torrentPriority: string[],
+  subscribeFilterRuleGroups: string[],
+  bestVersionFilterRuleGroups: string[],
+): SettingsManualSnapshot {
+  return {
+    app_domain: String(cfg.app_domain ?? ''),
+    api_token: String(cfg.api_token ?? ''),
+    github_token: String(cfg.github_token ?? ''),
+    tslm_mode: String(cfg.tslm_mode ?? 'ingest_and_fallback'),
+    tslm_endpoint: String(cfg.tslm_endpoint ?? 'http://127.0.0.1:8765'),
+    tslm_token: String(cfg.tslm_token ?? ''),
+    tslm_confidence: Number(cfg.tslm_confidence ?? 0.85) || 0.85,
+    tslm_timeout_ms: Number(cfg.tslm_timeout_ms ?? 1800) || 1800,
+    emby_refresh_debounce: Number(cfg.emby_refresh_debounce ?? 30),
+    scrap_source: String(cfg.scrap_source ?? 'themoviedb'),
+    mounted_delete_empty_dirs: Boolean(cfg.mounted_delete_empty_dirs),
+    transfer_mediainfo_probe: Boolean(cfg.transfer_mediainfo_probe),
+    movie_rename_format: String(cfg.movie_rename_format ?? ''),
+    tv_rename_format: String(cfg.tv_rename_format ?? ''),
+    customization_placeholder: String(cfg.customization_placeholder ?? ''),
+    custom_identifiers: String(cfg.custom_identifiers ?? ''),
+    search_source: String(cfg.search_source ?? 'themoviedb'),
+    search_timeout_sec: Number(cfg.search_timeout_sec ?? 25),
+    search_resource_pages: Number(cfg.search_resource_pages ?? 1),
+    torrent_tag: String(cfg.torrent_tag ?? ''),
+    transfer_exclude_tags: String(cfg.transfer_exclude_tags ?? ''),
+    search_early_stop: Boolean(cfg.search_early_stop),
+    search_multiple_name: Boolean(cfg.search_multiple_name),
+    search_filter_rule_groups: [...searchFilterRuleGroups],
+    torrent_priority: [...torrentPriority],
+    subscribe_mode: String(cfg.subscribe_mode ?? 'rss'),
+    subscribe_rss_interval: Number(cfg.subscribe_rss_interval ?? 30),
+    subscribe_search_interval: String(cfg.subscribe_search_interval ?? '24'),
+    subscribe_search_concurrency: Number(cfg.subscribe_search_concurrency ?? 4),
+    subscribe_search_timeout: Number(cfg.subscribe_search_timeout ?? 45),
+    subscribe_local_check: Boolean(cfg.subscribe_local_check),
+    subscribe_filter_rule_groups: [...subscribeFilterRuleGroups],
+    best_version_filter_rule_groups: [...bestVersionFilterRuleGroups],
+    notify_start_time: String(cfg.notify_start_time ?? '00:00'),
+    notify_end_time: String(cfg.notify_end_time ?? '23:59'),
+  }
+}
+
+function isSnapshotFieldEqual(a: unknown, b: unknown): boolean {
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return JSON.stringify(a || []) === JSON.stringify(b || [])
+  }
+  return a === b
+}
+
+const INITIAL_SETTINGS_CFG: Record<string, any> = {
+  // 系统基础
+  app_domain: '',
+  api_token: '',
+  github_token: '',
+  // 媒体服全局策略
+  emby_refresh_debounce: 30,
+  emby_delete_confirm: true,
+  plex_local_refresh: true,
+  // 站点认证与网络代理
+  auth_primary_site: 'audiences',
+  auth_backup_site: 'mteam',
+  cookiecloud_host: '',
+  cookiecloud_key: '',
+  cookiecloud_password: '',
+  cookiecloud_only_on_invalid: true,
+  proxy_host: '',
+  sentinel_fail_threshold: 3,
+  // TSLM 外置模型网关
+  tslm_mode: 'ingest_and_fallback',
+  tslm_endpoint: 'http://127.0.0.1:8765',
+  tslm_token: '',
+  tslm_confidence: 0.85,
+  tslm_timeout_ms: 1800,
+  // 整理与重命名
+  scrap_source: 'themoviedb',
+  mounted_delete_empty_dirs: true,
+  transfer_mediainfo_probe: false,
+  transfer_exclude_words: 'sample,trailer,NCOP,NCED',
+  rename_preset: 'standard',
+  rename_media_tab: 'movie',
+  movie_rename_format: DEFAULT_RENAME_FORMATS.movie,
+  tv_rename_format: DEFAULT_RENAME_FORMATS.tv,
+  customization_placeholder: '',
+  // NeoLex 词表
+  custom_identifiers: '',
+  custom_release_groups: 'FRDS,ADWeb,HHWEB,ANi,LoliHouse',
+  words_sync_sources: '',
+  // 搜索 & 下载
+  search_source: 'themoviedb',
+  search_early_stop: true,
+  search_timeout_sec: 25,
+  torrent_tag: 'MoviePilot',
+  search_resource_pages: 1,
+  search_multiple_name: false,
+  transfer_exclude_tags: 'keep,保种,seed',
+  // 订阅（默认 RSS 轮询）
+  subscribe_mode: 'rss',
+  subscribe_rss_interval: 30,
+  subscribe_search_interval: '24',
+  subscribe_search_concurrency: 4,
+  subscribe_search_timeout: 45,
+  default_sub_rule_group: '默认 4K 洗版',
+  best_version_rule_group: '默认 4K 洗版',
+  subscribe_search_schedule: true,
+  subscribe_local_check: true,
+  first_download_backfill: true,
+  // 通知时段
+  notify_start_time: '00:00',
+  notify_end_time: '23:59',
+}
+
 const TAB_LABELS: Record<SettingTabId, string> = Object.fromEntries(SETTING_TABS.map(t => [t.id, t.label])) as Record<
   SettingTabId,
   string
@@ -189,12 +379,14 @@ const BACKFILL_FIELDS = [
 function OrderedRuleGroupPicker({
   label,
   hint,
+  help,
   options,
   value,
   onChange,
 }: {
   label: string
   hint?: string
+  help?: { summary: string; recommended?: string }
   options: string[]
   value: string[]
   onChange: (next: string[]) => void
@@ -228,7 +420,10 @@ function OrderedRuleGroupPicker({
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between gap-2 flex-wrap">
-        <Label className="mb-0">{label}</Label>
+        <div className="flex items-center gap-1.5">
+          <Label className="mb-0">{label}</Label>
+          {help && <FieldHelpTip label={label} summary={help.summary} recommended={help.recommended} />}
+        </div>
         {hint && <span className="text-[11px] text-[var(--fg-muted)]">{hint}</span>}
       </div>
 
@@ -244,12 +439,13 @@ function OrderedRuleGroupPicker({
               onClick={() => toggleItem(name)}
               className={cn(
                 'mp-tile px-2.5 py-1.5 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer',
-                selected && 'is-selected text-[var(--accent-primary)]',
+                selected && 'is-selected text-[var(--accent-text)]',
               )}
             >
               <span
+                aria-hidden={!selected || undefined}
                 className={cn(
-                  'h-4 w-4 rounded text-[10px] font-mono inline-flex items-center justify-center shrink-0 transition-colors',
+                  'h-4 w-4 rounded text-[11px] font-mono inline-flex items-center justify-center shrink-0 transition-colors',
                   selected
                     ? 'bg-[var(--accent-primary)] text-white'
                     : 'border border-[var(--border-strong)] text-transparent',
@@ -272,7 +468,7 @@ function OrderedRuleGroupPicker({
               key={name}
               className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-surface)] border border-[var(--border-hairline)] px-2 py-0.5 text-[var(--fg-primary)]"
             >
-              <span className="font-mono text-[10px] text-[var(--accent-primary)]">{idx + 1}.</span>
+              <span className="font-mono text-[11px] text-[var(--accent-text)]">{idx + 1}.</span>
               <span>{name}</span>
               <button
                 type="button"
@@ -372,11 +568,8 @@ export default function SettingsPage() {
     open: false,
     type: 'organizeSuccess',
   })
-  const [cloud115QrModal, setCloud115QrModal] = useState<{ open: boolean; mode: Cloud115QrMode }>({
-    open: false,
-    mode: 'oauth',
-  })
   const [newlyAddedDirIdx, setNewlyAddedDirIdx] = useState<number | null>(null)
+  const [identifierHelpOpen, setIdentifierHelpOpen] = useState(false)
 
   // 卡片原生拖拽排序状态
   const [cardDrag, setCardDrag] = useState<{ group: string; fromIndex: number; overIndex: number } | null>(null)
@@ -437,11 +630,15 @@ export default function SettingsPage() {
     }, 90)
   }
 
-  // URL 查询参数定位（兼容 ?tab=...&section=... 和旧 ?module=...）
+  // URL 查询参数定位（兼容 ?tab=...&section=...、已迁移的 ?tab=cloud 和旧 ?module=...）
   useEffect(() => {
     const qTab = searchParams.get('tab')
     const qSec = searchParams.get('section')
     const qMod = searchParams.get('module')
+    if (qTab === 'cloud') {
+      navigate(qSec === 'sec-cloud-neowarp' ? '/cloud?tab=neowarp' : '/cloud?tab=settings', { replace: true })
+      return
+    }
     if (qTab && VALID_TABS.has(qTab)) {
       setActiveTab(qTab as SettingTabId)
       if (qSec) triggerScrollPulse(qSec)
@@ -449,43 +646,64 @@ export default function SettingsPage() {
     }
     if (qMod && LEGACY_MODULE_TO_SECTION[qMod]) {
       const target = LEGACY_MODULE_TO_SECTION[qMod]
+      if (target.externalPath) {
+        navigate(target.externalPath, { replace: true })
+        return
+      }
       setActiveTab(target.tab)
       triggerScrollPulse(target.sectionId)
     }
-  }, [searchParams])
+  }, [searchParams, navigate])
 
   const handleTabChange = (nextTab: string) => {
-    const tab = nextTab as SettingTabId
-    setActiveTab(tab)
-    setSearchParams({ tab }, { replace: true })
+    if (nextTab === activeTab) return
+    confirmLeave(() => {
+      resetDirtyToBaseline()
+      const tab = nextTab as SettingTabId
+      setActiveTab(tab)
+      setSearchParams({ tab }, { replace: true })
+    })
   }
 
   const handleJumpSelect = (entry: SettingJumpEntry) => {
     setJumpOpen(false)
     setJumpQuery('')
-    if (entry.externalPath) {
-      navigate(entry.externalPath)
+    const executeJump = (resetDirty = false) => {
+      if (resetDirty) resetDirtyToBaseline()
+      if (entry.externalPath) {
+        navigate(entry.externalPath)
+        return
+      }
+      if (entry.id === 'sec-cloud-u115' || entry.id === 'sec-cloud-upload-policy') {
+        navigate('/cloud?tab=settings')
+        return
+      }
+      setActiveTab(entry.tab)
+      setSearchParams({ tab: entry.tab, section: entry.sectionId }, { replace: true })
+      if (entry.advancedTab) {
+        setAdvancedModal({ open: true, tab: entry.advancedTab })
+        return
+      }
+      if (entry.openModal === 'category') {
+        setCategoryModalOpen(true)
+        return
+      }
+      if (entry.openModal === 'filterPk') {
+        setFilterPkModalOpen(true)
+        return
+      }
+      if (entry.openModal === 'neolex') {
+        setNeolexModalOpen(true)
+        return
+      }
+      triggerScrollPulse(entry.sectionId)
+    }
+
+    if (entry.externalPath || entry.id === 'sec-cloud-u115' || entry.id === 'sec-cloud-upload-policy' || entry.tab !== activeTab) {
+      confirmLeave(() => executeJump(true))
       return
     }
-    setActiveTab(entry.tab)
-    setSearchParams({ tab: entry.tab, section: entry.sectionId }, { replace: true })
-    if (entry.advancedTab) {
-      setAdvancedModal({ open: true, tab: entry.advancedTab })
-      return
-    }
-    if (entry.openModal === 'category') {
-      setCategoryModalOpen(true)
-      return
-    }
-    if (entry.openModal === 'filterPk') {
-      setFilterPkModalOpen(true)
-      return
-    }
-    if (entry.openModal === 'neolex') {
-      setNeolexModalOpen(true)
-      return
-    }
-    triggerScrollPulse(entry.sectionId)
+    executeJump(false)
   }
 
   // ==================== 后端真实数据加载（100% 承接既有端点与水合契约） ====================
@@ -540,6 +758,7 @@ export default function SettingsPage() {
         subscribeFilterRuleGroups,
         bestVersionFilterRuleGroups,
         notificationTemplates,
+        plexPartialRefresh,
         mediaProxyConfig,
       ] = await Promise.all([
         fetchKey('Downloaders'),
@@ -573,6 +792,7 @@ export default function SettingsPage() {
         fetchKey('SubscribeFilterRuleGroups'),
         fetchKey('BestVersionFilterRuleGroups'),
         fetchKey('NotificationTemplates'),
+        fetchKey('PlexPartialRefresh'),
         api
           .get<{ data?: Record<string, any> } | Record<string, any>>('mediaproxy/config', { reveal: '1' })
           .then(res => (res && typeof res === 'object' && 'data' in res && res.data ? res.data : res))
@@ -610,6 +830,7 @@ export default function SettingsPage() {
         subscribeFilterRuleGroups,
         bestVersionFilterRuleGroups,
         notificationTemplates,
+        plexPartialRefresh,
         mediaProxyConfig,
       }
     },
@@ -681,90 +902,6 @@ export default function SettingsPage() {
     enabled: activeTab === 'directory',
   })
 
-  const cloudGuardQ = useQuery({
-    queryKey: ['cloud', 'guard'],
-    queryFn: async () => {
-      const res: any = await api.get('cloud/guard').catch(() => null)
-      return (res?.data || res || null) as CloudGuardStatus | null
-    },
-    enabled: activeTab === 'cloud',
-  })
-
-  interface Cloud115UploadPolicyForm {
-    non_rapid_strategy: 'direct' | 'delay_then_upload' | 'rapid_only'
-    check_instant_upload: boolean
-    delay_upload_seconds: number
-    instant_check_interval: number
-    instant_check_count: number
-    small_file_threshold_mb: number
-    pre_upload_local_strm: boolean
-    max_upload_tasks: number
-    upload_retry_count: number
-    upload_retry_interval: number
-  }
-
-  const [uploadPolicy, setUploadPolicy] = useState<Cloud115UploadPolicyForm>({
-    non_rapid_strategy: 'direct',
-    check_instant_upload: true,
-    delay_upload_seconds: 3600,
-    instant_check_interval: 300,
-    instant_check_count: 3,
-    small_file_threshold_mb: 100,
-    pre_upload_local_strm: false,
-    max_upload_tasks: 2,
-    upload_retry_count: 3,
-    upload_retry_interval: 60,
-  })
-
-  const uploadPolicyQ = useQuery({
-    queryKey: ['cloud115', 'upload-policy'],
-    queryFn: async () => {
-      const res: any = await api.get('cloud115/upload-policy').catch(() => null)
-      return (res?.data || res || null) as Partial<Cloud115UploadPolicyForm> | null
-    },
-    enabled: activeTab === 'cloud',
-  })
-
-  useEffect(() => {
-    const d = uploadPolicyQ.data
-    if (!d || typeof d !== 'object') return
-    setUploadPolicy(prev => ({
-      ...prev,
-      non_rapid_strategy:
-        d.non_rapid_strategy === 'delay_then_upload' || d.non_rapid_strategy === 'rapid_only'
-          ? d.non_rapid_strategy
-          : 'direct',
-      check_instant_upload: typeof d.check_instant_upload === 'boolean' ? d.check_instant_upload : prev.check_instant_upload,
-      delay_upload_seconds: typeof d.delay_upload_seconds === 'number' ? d.delay_upload_seconds : prev.delay_upload_seconds,
-      instant_check_interval:
-        typeof d.instant_check_interval === 'number' ? d.instant_check_interval : prev.instant_check_interval,
-      instant_check_count: typeof d.instant_check_count === 'number' ? d.instant_check_count : prev.instant_check_count,
-      small_file_threshold_mb:
-        typeof d.small_file_threshold_mb === 'number' ? d.small_file_threshold_mb : prev.small_file_threshold_mb,
-      pre_upload_local_strm:
-        typeof d.pre_upload_local_strm === 'boolean' ? d.pre_upload_local_strm : prev.pre_upload_local_strm,
-      max_upload_tasks: typeof d.max_upload_tasks === 'number' ? d.max_upload_tasks : prev.max_upload_tasks,
-      upload_retry_count: typeof d.upload_retry_count === 'number' ? d.upload_retry_count : prev.upload_retry_count,
-      upload_retry_interval:
-        typeof d.upload_retry_interval === 'number' ? d.upload_retry_interval : prev.upload_retry_interval,
-    }))
-  }, [uploadPolicyQ.data])
-
-  const mediaProxyStatusQ = useQuery({
-    queryKey: ['mediaproxy', 'status'],
-    queryFn: async () => {
-      const [statusRes, metricsRes]: any[] = await Promise.all([
-        api.get('mediaproxy/status').catch(() => null),
-        api.get('mediaproxy/metrics').catch(() => null),
-      ])
-      return {
-        running: Boolean(statusRes?.data?.running ?? metricsRes?.enabled),
-        metrics: metricsRes || null,
-      }
-    },
-    enabled: activeTab === 'cloud',
-  })
-
   // ==================== 6 类实例数组 + 目录数组状态（从水合包同步） ====================
 
   const [downloaders, setDownloaders] = useState<DownloaderConf[]>([])
@@ -788,101 +925,13 @@ export default function SettingsPage() {
   )
 
   // 常规表单状态（由 hydrateSettingsForm 水合）
-  const [cfg, setCfg] = useState<Record<string, any>>({
-    // 系统基础
-    app_domain: '',
-    api_token: '',
-    github_token: '',
-    // 媒体服全局策略
-    emby_refresh_debounce: 30,
-    emby_delete_confirm: true,
-    plex_local_refresh: true,
-    // 站点认证与网络代理
-    auth_primary_site: 'audiences',
-    auth_backup_site: 'mteam',
-    cookiecloud_host: '',
-    cookiecloud_key: '',
-    cookiecloud_password: '',
-    cookiecloud_only_on_invalid: true,
-    proxy_host: '',
-    sentinel_fail_threshold: 3,
-    // TSLM 外置模型网关
-    tslm_mode: 'ingest_and_fallback',
-    tslm_endpoint: 'http://127.0.0.1:8765',
-    tslm_token: '',
-    tslm_confidence: 0.85,
-    tslm_timeout_ms: 1800,
-    // 整理与重命名
-    scrap_source: 'themoviedb',
-    mounted_delete_empty_dirs: true,
-    transfer_mediainfo_probe: false,
-    transfer_exclude_words: 'sample,trailer,NCOP,NCED',
-    rename_preset: 'standard',
-    rename_media_tab: 'movie',
-    movie_rename_format: DEFAULT_RENAME_FORMATS.movie,
-    tv_rename_format: DEFAULT_RENAME_FORMATS.tv,
-    customization_placeholder: '',
-    // NeoLex 词表
-    custom_identifiers: '',
-    custom_release_groups: 'FRDS,ADWeb,HHWEB,ANi,LoliHouse',
-    words_sync_sources: '',
-    // 搜索 & 下载
-    search_source: 'themoviedb',
-    search_early_stop: true,
-    search_timeout_sec: 25,
-    torrent_tag: 'MoviePilot',
-    search_resource_pages: 1,
-    search_multiple_name: false,
-    transfer_exclude_tags: 'keep,保种,seed',
-    // 订阅（默认 RSS 轮询）
-    subscribe_mode: 'rss',
-    subscribe_rss_interval: 30,
-    subscribe_search_interval: '24',
-    subscribe_search_concurrency: 4,
-    subscribe_search_timeout: 45,
-    default_sub_rule_group: '默认 4K 洗版',
-    best_version_rule_group: '默认 4K 洗版',
-    subscribe_search_schedule: true,
-    subscribe_local_check: true,
-    first_download_backfill: true,
-    // 通知时段
-    notify_start_time: '00:00',
-    notify_end_time: '23:59',
-    // 115 与 CloudGuard
-    u115_channel_priority: 'cookie_first',
-    u115_api_qps: 3,
-    u115_downurl_qps: 1,
-    cloudguard_cooldown_min: 15,
-    // Neo-Warp 302 反代
-    neowarp_enabled: true,
-    neowarp_port: 8097,
-    neowarp_server_type: 'emby',
-    neowarp_upstream_server: '',
-    neowarp_upstream_url: '',
-    redirect_base_url: '',
-    neowarp_disable_strm_transcode: true,
-    neowarp_block_ffprobe: true,
-    neowarp_web_cors_patch: true,
-    neowarp_external_player: true,
-    neowarp_ip_bucket_mode: 'server_egress',
-    neowarp_detail_preheat: true,
-    neowarp_lead_seconds: 180,
-    neowarp_mediainfo_persist: true,
-    neowarp_p2_probe_interval: 30,
-    neowarp_image_cache_ttl: 86400,
-    neowarp_subtitle_srt_to_ass: true,
-    neowarp_ua_mode: 'off',
-    neowarp_ua_list: 'Infuse,VidHub,SenPlayer,Emby',
-    // STRM 与 LifeEvent
-    dir_strm_output: '/media/strm',
-    dir_strm_template: '',
-    strm_follow_subtitles: true,
-    bdmv_main_stream_strm: false,
-    lifeevent_interval_sec: 120,
-    audit_12libs_cron: '0 4 * * *',
-  })
+  const [cfg, setCfg] = useState<Record<string, any>>(() => ({ ...INITIAL_SETTINGS_CFG }))
+  const [baseline, setBaseline] = useState<SettingsManualSnapshot>(() =>
+    buildManualSnapshot(INITIAL_SETTINGS_CFG, [], ['torrent', 'site', 'seeder'], [], []),
+  )
+  const baselineRef = useRef(baseline)
+  baselineRef.current = baseline
 
-  const [strmOutputPickerOpen, setStrmOutputPickerOpen] = useState(false)
   const setField = (k: string, v: any) => setCfg(prev => ({ ...prev, [k]: v }))
 
   // 重命名模板实时预览（防抖 300ms 调后端 GET transfer/name 渲染）
@@ -951,29 +1000,48 @@ export default function SettingsPage() {
       if (s?.trim()) extraPatch.notify_start_time = s.trim()
       if (e?.trim()) extraPatch.notify_end_time = e.trim()
     }
-    const mp = settingsBundleQ.data?.mediaProxyConfig
-    if (mp && typeof mp === 'object') {
-      if (mp.server_type && mp.server_type !== 'plex') extraPatch.neowarp_server_type = mp.server_type
-      if (mp.upstream_url) extraPatch.neowarp_upstream_url = mp.upstream_url
-      if (mp.server_name) extraPatch.neowarp_upstream_server = mp.server_name
-      if (typeof mp.block_ffprobe_on_hit === 'boolean') extraPatch.neowarp_block_ffprobe = mp.block_ffprobe_on_hit
-      if (typeof mp.prewarm_on_detail === 'boolean') extraPatch.neowarp_detail_preheat = mp.prewarm_on_detail
-      if (typeof mp.modify_base_html_player === 'boolean') extraPatch.neowarp_web_cors_patch = mp.modify_base_html_player
-      if (typeof mp.enable_emby_srt_to_ass === 'boolean') extraPatch.neowarp_subtitle_srt_to_ass = mp.enable_emby_srt_to_ass
-      if (mp.client_filter_mode) extraPatch.neowarp_ua_mode = mp.client_filter_mode
-      if (Array.isArray(mp.client_filter_patterns) && mp.client_filter_patterns.length > 0) {
-        extraPatch.neowarp_ua_list = mp.client_filter_patterns.join(',')
-      }
-      if (typeof mp.listen_addr === 'string' && mp.listen_addr.includes(':')) {
-        const port = Number(mp.listen_addr.split(':').pop())
-        if (Number.isFinite(port) && port > 0) extraPatch.neowarp_port = port
-      }
+
+    if (typeof settingsBundleQ.data?.plexPartialRefresh === 'boolean' && env.PLEX_LOCAL_REFRESH === undefined) {
+      extraPatch.plex_local_refresh = settingsBundleQ.data.plexPartialRefresh
     }
 
     if (Object.keys(hydrated.patch).length > 0 || Object.keys(extraPatch).length > 0) {
-      setCfg(prev => ({ ...prev, ...hydrated.patch, ...extraPatch }))
+      const mergedPatch = { ...hydrated.patch, ...extraPatch }
+      const snapPatch: Partial<SettingsManualSnapshot> = {}
+      for (const key of Object.keys(mergedPatch)) {
+        if (key in baselineRef.current) {
+          ;(snapPatch as Record<string, unknown>)[key] = mergedPatch[key]
+        }
+      }
+      const nextBase = buildManualSnapshot(
+        { ...baselineRef.current, ...snapPatch },
+        baselineRef.current.search_filter_rule_groups,
+        baselineRef.current.torrent_priority,
+        baselineRef.current.subscribe_filter_rule_groups,
+        baselineRef.current.best_version_filter_rule_groups,
+      )
+
+      setCfg(prev => {
+        const next = { ...prev }
+        const prevSnap = buildManualSnapshot(prev, [], [], [], [])
+        for (const [k, v] of Object.entries(mergedPatch)) {
+          if (k in prevSnap) {
+            const sk = k as keyof SettingsManualSnapshot
+            if (isSnapshotFieldEqual(prevSnap[sk], baselineRef.current[sk])) {
+              next[k] = v
+            }
+          } else {
+            next[k] = v
+          }
+        }
+        return next
+      })
+      setBaseline(prev => ({
+        ...prev,
+        ...Object.fromEntries(Object.keys(snapPatch).map(k => [k, nextBase[k as keyof SettingsManualSnapshot]])),
+      }))
     }
-  }, [hydrated.patch, envQ.data, settingsBundleQ.data?.mediaProxyConfig])
+  }, [hydrated.patch, envQ.data, settingsBundleQ.data?.plexPartialRefresh])
 
   useEffect(() => {
     const b = settingsBundleQ.data
@@ -986,8 +1054,13 @@ export default function SettingsPage() {
     setNotifications(asArray<NotificationConf>(b.notifications))
     setFilterProfiles(asArray<StructuredFilterProfile>(b.structuredFilterProfiles))
     setCustomRules(asArray<CustomFilterRule>(b.customFilterRules))
+    const arrayBasePatch: Partial<SettingsManualSnapshot> = {}
     if (Array.isArray(b.torrentsPriority) && b.torrentsPriority.length > 0) {
-      setTorrentPriority(b.torrentsPriority.map(String))
+      const nextPrio = b.torrentsPriority.map(String)
+      arrayBasePatch.torrent_priority = nextPrio
+      setTorrentPriority(prev =>
+        isSnapshotFieldEqual(prev, baselineRef.current.torrent_priority) ? nextPrio : prev,
+      )
     }
     if (Array.isArray(b.indexerSites)) {
       setSelectedSearchSites(b.indexerSites.map(Number).filter(Number.isFinite))
@@ -1016,18 +1089,83 @@ export default function SettingsPage() {
       setBackfillFields(b.subscribeBackfillFields.map(String))
     }
     if (Array.isArray(hydrated.patch.search_filter_rule_groups)) {
-      setSearchFilterRuleGroups(hydrated.patch.search_filter_rule_groups)
+      const nextGrp = hydrated.patch.search_filter_rule_groups
+      arrayBasePatch.search_filter_rule_groups = nextGrp
+      setSearchFilterRuleGroups(prev =>
+        isSnapshotFieldEqual(prev, baselineRef.current.search_filter_rule_groups) ? nextGrp : prev,
+      )
     }
     if (Array.isArray(hydrated.patch.subscribe_filter_rule_groups)) {
-      setSubscribeFilterRuleGroups(hydrated.patch.subscribe_filter_rule_groups)
+      const nextGrp = hydrated.patch.subscribe_filter_rule_groups
+      arrayBasePatch.subscribe_filter_rule_groups = nextGrp
+      setSubscribeFilterRuleGroups(prev =>
+        isSnapshotFieldEqual(prev, baselineRef.current.subscribe_filter_rule_groups) ? nextGrp : prev,
+      )
     }
     if (Array.isArray(hydrated.patch.best_version_filter_rule_groups)) {
-      setBestVersionFilterRuleGroups(hydrated.patch.best_version_filter_rule_groups)
+      const nextGrp = hydrated.patch.best_version_filter_rule_groups
+      arrayBasePatch.best_version_filter_rule_groups = nextGrp
+      setBestVersionFilterRuleGroups(prev =>
+        isSnapshotFieldEqual(prev, baselineRef.current.best_version_filter_rule_groups) ? nextGrp : prev,
+      )
+    }
+    if (Object.keys(arrayBasePatch).length > 0) {
+      setBaseline(prev => ({ ...prev, ...arrayBasePatch }))
     }
     if (b.notificationTemplates && typeof b.notificationTemplates === 'object') {
       setNotificationTemplates(normalizeNotificationTemplates(b.notificationTemplates))
     }
   }, [settingsBundleQ.data, hydrated.patch])
+
+  // ==================== 统一手动保存脏状态追踪 + 未保存护栏 ====================
+
+  const currentSnapshot = useMemo(
+    () =>
+      buildManualSnapshot(
+        cfg,
+        searchFilterRuleGroups,
+        torrentPriority,
+        subscribeFilterRuleGroups,
+        bestVersionFilterRuleGroups,
+      ),
+    [cfg, searchFilterRuleGroups, torrentPriority, subscribeFilterRuleGroups, bestVersionFilterRuleGroups],
+  )
+
+  const { dirtyFlags, dirtyCount } = useMemo(() => {
+    const flags: Record<keyof typeof SECTION_SNAPSHOT_KEYS, boolean> = {
+      basic: false,
+      tslm: false,
+      mediaservers: false,
+      organize: false,
+      identifiers: false,
+      search: false,
+      subscribe: false,
+      notifSchedule: false,
+    }
+    let count = 0
+    ;(Object.keys(SECTION_SNAPSHOT_KEYS) as Array<keyof typeof SECTION_SNAPSHOT_KEYS>).forEach(sec => {
+      for (const field of SECTION_SNAPSHOT_KEYS[sec]) {
+        if (!isSnapshotFieldEqual(currentSnapshot[field], baseline[field])) {
+          flags[sec] = true
+          count += 1
+        }
+      }
+    })
+    return { dirtyFlags: flags, dirtyCount: count }
+  }, [currentSnapshot, baseline])
+
+  const isDirty = dirtyCount > 0
+  const { confirmLeave, guardDialog } = useUnsavedGuard(isDirty, { count: dirtyCount })
+
+  const commitBaselineSection = (sec: keyof typeof SECTION_SNAPSHOT_KEYS, snap: SettingsManualSnapshot) => {
+    setBaseline(prev => {
+      const next = { ...prev }
+      for (const field of SECTION_SNAPSHOT_KEYS[sec]) {
+        ;(next as Record<string, unknown>)[field] = snap[field]
+      }
+      return next
+    })
+  }
 
   // ==================== 统一持久化辅助（调用真实 Go API 热更新） ====================
 
@@ -1039,7 +1177,7 @@ export default function SettingsPage() {
         toast.error(res.message || `保存 ${key} 失败`)
         return false
       }
-      toast.success(successMsg)
+      if (successMsg) toast.success(successMsg)
       void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
       return true
     } catch (err) {
@@ -1058,7 +1196,7 @@ export default function SettingsPage() {
         toast.error(res.message || '保存系统参数失败')
         return false
       }
-      toast.success(successMsg)
+      if (successMsg) toast.success(successMsg)
       void queryClient.invalidateQueries({ queryKey: ['system', 'env'] })
       return true
     } catch (err) {
@@ -1066,6 +1204,258 @@ export default function SettingsPage() {
       return false
     } finally {
       if (sectionTag) setSavingSection(null)
+    }
+  }
+
+  const saveBasicSection = async (silentToast = false) => {
+    const snap = currentSnapshot
+    const ok = await persistEnvPatch(
+      {
+        APP_DOMAIN: cfg.app_domain,
+        API_TOKEN: cfg.api_token,
+        GITHUB_TOKEN: cfg.github_token,
+      },
+      silentToast ? '' : '基础设置已保存并热生效',
+      silentToast ? undefined : 'sec-system-basic',
+    )
+    if (ok) commitBaselineSection('basic', snap)
+    return ok
+  }
+
+  const saveTslmSection = async (silentToast = false) => {
+    const snap = currentSnapshot
+    const ok = await persistSettingKey(
+      'ExtModelConfig',
+      {
+        mode: cfg.tslm_mode,
+        endpoint: cfg.tslm_endpoint,
+        token: cfg.tslm_token,
+        confidence_threshold: Number(cfg.tslm_confidence) || 0.85,
+        timeout_ms: Number(cfg.tslm_timeout_ms) || 1800,
+      },
+      silentToast ? '' : '外置识别模型（TSLM）配置已保存',
+      silentToast ? undefined : 'sec-system-tslm',
+    )
+    if (ok) commitBaselineSection('tslm', snap)
+    return ok
+  }
+
+  const saveMediaServerDebounceSection = async (silentToast = false) => {
+    const snap = currentSnapshot
+    const ok = await persistEnvPatch(
+      { EMBY_REFRESH_DEBOUNCE_SEC: Number(cfg.emby_refresh_debounce) || 30 },
+      silentToast ? '' : '媒体服务器刷新防抖窗口已保存',
+      silentToast ? undefined : 'sec-system-mediaservers',
+    )
+    if (ok) commitBaselineSection('mediaservers', snap)
+    return ok
+  }
+
+  const saveOrganizeSection = async (silentToast = false) => {
+    const snap = currentSnapshot
+    if (!silentToast) setSavingSection('sec-dir-organize')
+    try {
+      await Promise.all([
+        api.post('system/env', {
+          SCRAP_SOURCE: cfg.scrap_source,
+          MOVIE_RENAME_FORMAT: cfg.movie_rename_format,
+          TV_RENAME_FORMAT: cfg.tv_rename_format,
+          CUSTOMIZATION_PLACEHOLDER: cfg.customization_placeholder,
+        }),
+        api.post('system/setting/MountedLocalDiskDeleteEmptyDirs', Boolean(cfg.mounted_delete_empty_dirs)),
+        api.post('system/setting/TransferMediaInfoProbe', Boolean(cfg.transfer_mediainfo_probe)),
+      ])
+      commitBaselineSection('organize', snap)
+      if (!silentToast) toast.success('刮削与重命名模板已保存并热生效')
+      void queryClient.invalidateQueries({ queryKey: ['system', 'env'] })
+      void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
+      return true
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存失败')
+      return false
+    } finally {
+      if (!silentToast) setSavingSection(null)
+    }
+  }
+
+  const saveIdentifiersSection = async (silentToast = false) => {
+    const snap = currentSnapshot
+    const lines = String(cfg.custom_identifiers || '')
+      .split(/\r?\n/)
+      .filter(line => line.trim().length > 0)
+    const ok = await persistSettingKey(
+      'CustomIdentifiers',
+      lines,
+      silentToast ? '' : '自定义识别词已保存并热加载',
+      silentToast ? undefined : 'sec-rule-identifiers',
+    )
+    if (ok) commitBaselineSection('identifiers', snap)
+    return ok
+  }
+
+  const saveSearchSection = async (silentToast = false) => {
+    const snap = currentSnapshot
+    if (!silentToast) setSavingSection('sec-search-basic')
+    try {
+      const sourceCsv = selectedSearchSources.join(',')
+      await Promise.all([
+        api.post('system/env', {
+          SEARCH_SOURCE: sourceCsv,
+          TORRENT_TAG: String(cfg.torrent_tag || '').trim(),
+          SEARCH_RESOURCE_PAGES: Math.max(1, Number(cfg.search_resource_pages) || 1),
+          SEARCH_MULTIPLE_NAME: Boolean(cfg.search_multiple_name),
+        }),
+        api.post('system/setting/SEARCH_SOURCE', sourceCsv),
+        api.post('system/setting/SearchFilterRuleGroups', searchFilterRuleGroups),
+        api.post(
+          'system/setting/TransferExcludeTags',
+          String(cfg.transfer_exclude_tags || '')
+            .split(',')
+            .map(s => s.trim())
+            .filter(Boolean),
+        ),
+        api.post('system/setting/TorrentsPriority', torrentPriority),
+        api.post('system/setting/SearchStrategy', {
+          search_early_stop: Boolean(cfg.search_early_stop),
+          search_timeout_sec: Number(cfg.search_timeout_sec) || 25,
+        }),
+      ])
+      commitBaselineSection('search', snap)
+      if (!silentToast) toast.success('搜索与下载策略已保存')
+      void queryClient.invalidateQueries({ queryKey: ['system', 'env'] })
+      void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
+      return true
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存失败')
+      return false
+    } finally {
+      if (!silentToast) setSavingSection(null)
+    }
+  }
+
+  const saveSubscribeSection = async (silentToast = false) => {
+    const snap = currentSnapshot
+    if (!silentToast) setSavingSection('sec-subscribe-basic')
+    try {
+      const primarySubGroup = subscribeFilterRuleGroups[0] || cfg.default_sub_rule_group || ''
+      const primaryBestGroup = bestVersionFilterRuleGroups[0] || cfg.best_version_rule_group || ''
+      const rawInterval = Number(cfg.subscribe_search_interval)
+      const normalizedInterval = Number.isFinite(rawInterval) && rawInterval >= 0 ? rawInterval : 24
+      const searchEnabled = normalizedInterval > 0
+      await Promise.all([
+        api.post('system/env', {
+          SUBSCRIBE_MODE: cfg.subscribe_mode,
+          SUBSCRIBE_RSS_INTERVAL: Number(cfg.subscribe_rss_interval) || 30,
+          SUBSCRIBE_SEARCH_INTERVAL: normalizedInterval,
+        }),
+        api.post('system/setting/SubscribeFilterRuleGroups', subscribeFilterRuleGroups),
+        api.post('system/setting/BestVersionFilterRuleGroups', bestVersionFilterRuleGroups),
+        api.post('system/setting/FilterSubscribeStrategy', {
+          subscribe_mode: cfg.subscribe_mode,
+          subscribe_rss_interval: Number(cfg.subscribe_rss_interval) || 30,
+          subscribe_search_interval: normalizedInterval,
+          subscribe_search_concurrency: Number(cfg.subscribe_search_concurrency) || 4,
+          subscribe_search_timeout: Number(cfg.subscribe_search_timeout) || 45,
+          default_sub_rule_group: primarySubGroup,
+          best_version_rule_group: primaryBestGroup,
+          subscribe_search_schedule: searchEnabled,
+          subscribe_local_check: Boolean(cfg.subscribe_local_check),
+          first_download_backfill: Boolean(cfg.first_download_backfill),
+        }),
+      ])
+      setField('subscribe_search_schedule', searchEnabled)
+      setField('default_sub_rule_group', primarySubGroup)
+      setField('best_version_rule_group', primaryBestGroup)
+      commitBaselineSection('subscribe', snap)
+      if (!silentToast) toast.success('订阅与洗版策略已保存')
+      void queryClient.invalidateQueries({ queryKey: ['system', 'env'] })
+      void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
+      return true
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存失败')
+      return false
+    } finally {
+      if (!silentToast) setSavingSection(null)
+    }
+  }
+
+  const saveNotifScheduleSection = async (silentToast = false) => {
+    const snap = currentSnapshot
+    const ok = await persistEnvPatch(
+      { MESSAGER_TIME_RANGE: `${cfg.notify_start_time}-${cfg.notify_end_time}` },
+      silentToast ? '' : '通知发送时段已保存',
+      silentToast ? undefined : 'sec-notif-schedule',
+    )
+    if (ok) commitBaselineSection('notifSchedule', snap)
+    return ok
+  }
+
+  const resetDirtyToBaseline = () => {
+    const b = baselineRef.current
+    setCfg(prev => ({
+      ...prev,
+      app_domain: b.app_domain,
+      api_token: b.api_token,
+      github_token: b.github_token,
+      tslm_mode: b.tslm_mode,
+      tslm_endpoint: b.tslm_endpoint,
+      tslm_token: b.tslm_token,
+      tslm_confidence: b.tslm_confidence,
+      tslm_timeout_ms: b.tslm_timeout_ms,
+      emby_refresh_debounce: b.emby_refresh_debounce,
+      scrap_source: b.scrap_source,
+      mounted_delete_empty_dirs: b.mounted_delete_empty_dirs,
+      transfer_mediainfo_probe: b.transfer_mediainfo_probe,
+      movie_rename_format: b.movie_rename_format,
+      tv_rename_format: b.tv_rename_format,
+      customization_placeholder: b.customization_placeholder,
+      custom_identifiers: b.custom_identifiers,
+      search_source: b.search_source,
+      search_timeout_sec: b.search_timeout_sec,
+      search_resource_pages: b.search_resource_pages,
+      torrent_tag: b.torrent_tag,
+      transfer_exclude_tags: b.transfer_exclude_tags,
+      search_early_stop: b.search_early_stop,
+      search_multiple_name: b.search_multiple_name,
+      subscribe_mode: b.subscribe_mode,
+      subscribe_rss_interval: b.subscribe_rss_interval,
+      subscribe_search_interval: b.subscribe_search_interval,
+      subscribe_search_concurrency: b.subscribe_search_concurrency,
+      subscribe_search_timeout: b.subscribe_search_timeout,
+      subscribe_local_check: b.subscribe_local_check,
+      notify_start_time: b.notify_start_time,
+      notify_end_time: b.notify_end_time,
+    }))
+    setSearchFilterRuleGroups([...b.search_filter_rule_groups])
+    setTorrentPriority([...b.torrent_priority])
+    setSubscribeFilterRuleGroups([...b.subscribe_filter_rule_groups])
+    setBestVersionFilterRuleGroups([...b.best_version_filter_rule_groups])
+  }
+
+  const handleDiscardAll = () => {
+    resetDirtyToBaseline()
+    toast.info('已放弃未保存更改')
+  }
+
+  const handleSaveAllDirty = async () => {
+    const tasks: Array<Promise<boolean>> = []
+    if (dirtyFlags.basic) tasks.push(saveBasicSection(true))
+    if (dirtyFlags.tslm) tasks.push(saveTslmSection(true))
+    if (dirtyFlags.mediaservers) tasks.push(saveMediaServerDebounceSection(true))
+    if (dirtyFlags.organize) tasks.push(saveOrganizeSection(true))
+    if (dirtyFlags.identifiers) tasks.push(saveIdentifiersSection(true))
+    if (dirtyFlags.search) tasks.push(saveSearchSection(true))
+    if (dirtyFlags.subscribe) tasks.push(saveSubscribeSection(true))
+    if (dirtyFlags.notifSchedule) tasks.push(saveNotifScheduleSection(true))
+    if (tasks.length === 0) return
+    setSavingSection('all')
+    try {
+      const results = await Promise.all(tasks)
+      if (results.every(Boolean)) {
+        toast.success('已保存全部更改')
+      }
+    } finally {
+      setSavingSection(null)
     }
   }
 
@@ -1210,15 +1600,48 @@ export default function SettingsPage() {
     }
   }
 
-  // 媒体服务器 CRUD + 刷新
-  const handleSaveMediaServer = async (next: MediaServerConf) => {
+  // 媒体服务器 CRUD + 刷新（同步写入 Emby 同步删除联动或 Plex 精准局部刷新）
+  const handleSaveMediaServer = async (next: MediaServerConf, extra?: MediaServerSaveExtra) => {
     const nextList = [...mediaServers]
     if (msModal.index >= 0) nextList[msModal.index] = next
     else nextList.push(next)
-    const ok = await persistSettingKey('MediaServers', nextList, `已保存媒体服务器 ${next.name}`, 'ms-modal')
-    if (ok) {
+    setSavingSection('ms-modal')
+    try {
+      const res: any = await api.post('system/setting/MediaServers', nextList)
+      if (res && typeof res === 'object' && res.success === false) {
+        toast.error(res.message || `保存媒体服务器 ${next.name} 失败`)
+        return
+      }
+      if (extra?.syncDelete) {
+        const sdRes: any = await api.post('cloud/sync-delete/config', {
+          enabled: extra.syncDelete.enabled,
+          mode: extra.syncDelete.mode,
+        })
+        if (sdRes && typeof sdRes === 'object' && sdRes.success === false) {
+          toast.error(sdRes.message || '保存 Emby 同步删除策略失败')
+          return
+        }
+        void queryClient.invalidateQueries({ queryKey: ['cloud', 'sync-delete'] })
+      }
+      if (extra?.plexLocalRefresh !== undefined) {
+        await Promise.all([
+          api.post('system/env', {
+            PLEX_LOCAL_REFRESH: extra.plexLocalRefresh,
+            plex_local_refresh: extra.plexLocalRefresh,
+          }),
+          api.post('system/setting/PlexPartialRefresh', extra.plexLocalRefresh),
+        ])
+        setField('plex_local_refresh', extra.plexLocalRefresh)
+        void queryClient.invalidateQueries({ queryKey: ['system', 'env'] })
+      }
       setMediaServers(nextList)
       setMsModal({ open: false, index: -1, item: null })
+      toast.success(`已保存媒体服务器 ${next.name}`)
+      void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : `保存媒体服务器 ${next.name} 失败`)
+    } finally {
+      setSavingSection(null)
     }
   }
 
@@ -1361,7 +1784,7 @@ export default function SettingsPage() {
       kind: 'filterProfile',
       index: idx,
       title: '删除过滤规则组',
-      description: `确认删除 L1-L3 过滤规则组「${target?.name || `#${idx + 1}`}」？删除后将立即热更新规则引擎且不可恢复。`,
+      description: `确认删除三层过滤规则组（L1-L3）「${target?.name || `#${idx + 1}`}」？删除后将立即热更新规则引擎且不可恢复。`,
     })
   }
 
@@ -1429,10 +1852,12 @@ export default function SettingsPage() {
   const handleTestNotification = async (channel: NotificationConf) => {
     setTestingNotifName(channel.name)
     try {
+      const isTelegram = String(channel.type || '').toLowerCase() === 'telegram'
       const res: any = await api.post('system/notification/test', {
         channel: channel.name,
         title: `MoviePilot 渠道测试 · ${channel.name}`,
         text: '通知渠道连通性校验正常。',
+        ...(isTelegram ? { rich_message: channel.config?.TELEGRAM_RICH_MESSAGE !== false } : {}),
       })
       if (res?.success === false) {
         toast.error(res?.message || '发送测试失败')
@@ -1469,71 +1894,7 @@ export default function SettingsPage() {
     }
   }
 
-  // Neo-Warp 配置与启停
-  const buildNeoWarpPayload = () => {
-    const safeType = cfg.neowarp_server_type === 'jellyfin' ? 'jellyfin' : 'emby'
-    return {
-      enabled: Boolean(cfg.neowarp_enabled),
-      listen_addr: `:${Number(cfg.neowarp_port) || 8097}`,
-      server_name: cfg.neowarp_upstream_server || 'Emby',
-      server_type: safeType,
-      upstream_url: (cfg.neowarp_upstream_url || '').trim(),
-      default_storage: 'u115',
-      block_ffprobe_on_hit: Boolean(cfg.neowarp_block_ffprobe),
-      disable_transcode_for_strm: Boolean(cfg.neowarp_disable_strm_transcode),
-      ip_bucket_mode: cfg.neowarp_ip_bucket_mode || 'server_egress',
-      prewarm_on_detail: Boolean(cfg.neowarp_detail_preheat),
-      prewarm_on_progress: true,
-      prewarm_lead_seconds: Number(cfg.neowarp_lead_seconds) || 180,
-      modify_base_html_player: Boolean(cfg.neowarp_web_cors_patch),
-      enable_emby_srt_to_ass: Boolean(cfg.neowarp_subtitle_srt_to_ass),
-      client_filter_mode: cfg.neowarp_ua_mode || 'off',
-      client_filter_patterns: String(cfg.neowarp_ua_list || '')
-        .split(',')
-        .map(s => s.trim())
-        .filter(Boolean),
-    }
-  }
-
-  const handleSaveNeoWarp = async (sectionId: string) => {
-    setSavingSection(sectionId)
-    try {
-      await Promise.all([
-        api.post('mediaproxy/config', buildNeoWarpPayload()),
-        api.post('system/env', {
-          NEOWARP_PORT: Number(cfg.neowarp_port) || 8097,
-          REDIRECT_BASE_URL: (cfg.redirect_base_url || '').trim(),
-        }),
-      ])
-      toast.success('Neo-Warp 302 反代配置已保存')
-      void queryClient.invalidateQueries({ queryKey: ['mediaproxy'] })
-      void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存 Neo-Warp 配置失败')
-    } finally {
-      setSavingSection(null)
-    }
-  }
-
-  const toggleNeoWarpMut = useMutation({
-    mutationFn: async (start: boolean) => {
-      if (start) {
-        return api.post<{ success?: boolean; message?: string }>('mediaproxy/start', buildNeoWarpPayload())
-      }
-      return api.post<{ success?: boolean; message?: string }>('mediaproxy/stop')
-    },
-    onSuccess: (res, start) => {
-      if (res?.success === false) {
-        toast.error(res.message || (start ? '启动失败' : '停止失败'))
-      } else {
-        toast.success(res?.message || (start ? 'Neo-Warp 已启动' : 'Neo-Warp 已停止'))
-        void queryClient.invalidateQueries({ queryKey: ['mediaproxy', 'status'] })
-      }
-    },
-    onError: err => toast.error(err instanceof Error ? err.message : '操作失败'),
-  })
-
-  // 其它专项 Mutation（TSLM 探活 / 定时任务运行 / 115 扫码 / LifeEvent 同步）
+  // 其它专项 Mutation（TSLM 探活 / 定时任务运行）
   const probeTslmMut = useMutation({
     mutationFn: async () => {
       const t0 = performance.now()
@@ -1551,12 +1912,12 @@ export default function SettingsPage() {
     },
     onSuccess: res => {
       setTslmProbeResult(res)
-      if (res.ok) toast.success(`TSLM 网关连通正常（${res.version} · ${Math.round(res.latency_ms || 0)}ms）`)
-      else toast.error('TSLM 网关探测未通过')
+      if (res.ok) toast.success(`外置识别模型（TSLM）连通正常（${res.version} · ${Math.round(res.latency_ms || 0)}ms）`)
+      else toast.error('外置识别模型（TSLM）探测未通过')
     },
     onError: err => {
       setTslmProbeResult({ ok: false })
-      toast.error(err instanceof Error ? err.message : '探活失败，已回退内置 NeoLex')
+      toast.error(err instanceof Error ? err.message : '探活失败，已回退内置词法识别（NeoLex v2）')
     },
   })
 
@@ -1655,10 +2016,6 @@ export default function SettingsPage() {
     )
   }
 
-  const open115QrModal = (mode: Cloud115QrMode) => {
-    setCloud115QrModal({ open: true, mode })
-  }
-
   const generateRandomApiToken = () => {
     const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
     const bytes = new Uint8Array(24)
@@ -1684,12 +2041,6 @@ export default function SettingsPage() {
         icon: TAB_ICONS[t.id],
       })),
     [],
-  )
-
-  // 可用于 Neo-Warp 上游的 Emby / Jellyfin 实例（硬红线过滤 Plex）
-  const warpEligibleServers = useMemo(
-    () => mediaServers.filter(ms => ['emby', 'jellyfin'].includes(String(ms.type || '').toLowerCase())),
-    [mediaServers],
   )
 
   const ruleGroupNames = useMemo(() => filterProfiles.map(p => p.name).filter(Boolean), [filterProfiles])
@@ -1745,7 +2096,7 @@ export default function SettingsPage() {
                         {entry.envKeys.slice(0, 3).map(k => (
                           <span
                             key={k}
-                            className="px-1.5 py-0.2 rounded bg-[var(--tile-bg)] font-mono text-[10px] text-[var(--fg-secondary)]"
+                            className="px-1.5 py-0.2 rounded bg-[var(--tile-bg)] font-mono text-[11px] text-[var(--fg-secondary)]"
                           >
                             {k}
                           </span>
@@ -1770,355 +2121,371 @@ export default function SettingsPage() {
       {/* 1:1 吸顶顶栏 HeaderTab + 右侧全局配置搜索跳板 */}
       <HeaderTab items={headerTabItems} value={activeTab} onChange={handleTabChange} append={searchJumpAppend} />
 
-      {/* ==================== Tab 1: 系统 ==================== */}
+      {/* ==================== Tab 1: 系统（宽屏 2×2 双列 Bento：基础+TSLM / 下载器+媒体服） ==================== */}
       {activeTab === 'system' && (
-        <div className="space-y-4">
-          {/* 基础设置卡（头右并排：高级设置 + 保存） */}
-          <SettingSectionCard
-            id="sec-system-basic"
-            icon={<Server />}
-            tone="accent"
-            title="基础设置"
-            highlighted={pulseSectionId === 'sec-system-basic'}
-            actions={
-              <>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => setAdvancedModal({ open: true, tab: 'system' })}
-                >
-                  <SlidersHorizontal className="h-3.5 w-3.5" /> 高级设置
-                </Button>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  loading={savingSection === 'sec-system-basic'}
-                  onClick={() =>
-                    persistEnvPatch(
-                      {
-                        APP_DOMAIN: cfg.app_domain,
-                        API_TOKEN: cfg.api_token,
-                        GITHUB_TOKEN: cfg.github_token,
-                      },
-                      '基础设置已保存并热生效',
-                      'sec-system-basic',
-                    )
-                  }
-                >
-                  <Save className="h-3.5 w-3.5" /> 保存
-                </Button>
-              </>
-            }
-          >
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <div>
-                <Label>站点访问域名</Label>
-                <div className="relative">
-                  <Globe className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--fg-muted)]" />
-                  <Input
-                    value={cfg.app_domain}
-                    onChange={e => setField('app_domain', e.target.value)}
-                    placeholder="https://mp.example.com"
-                    className="pl-8 font-mono text-xs mp-privacy"
-                  />
+        <div key="settings-tab-system" className="space-y-4 mp-anim-tab-in">
+          {/* 行 1：基础设置 | 外置识别模型网关 (TSLM) */}
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-stretch">
+            <SettingSectionCard
+              id="sec-system-basic"
+              icon={<Server />}
+              tone="accent"
+              title="基础设置"
+              dirty={dirtyFlags.basic}
+              highlighted={pulseSectionId === 'sec-system-basic'}
+              actions={
+                <>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setAdvancedModal({ open: true, tab: 'system' })}
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" /> 高级设置
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={!dirtyFlags.basic && savingSection !== 'sec-system-basic'}
+                    loading={savingSection === 'sec-system-basic'}
+                    onClick={() => void saveBasicSection()}
+                  >
+                    <Save className="h-3.5 w-3.5" /> 保存
+                  </Button>
+                </>
+              }
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="sm:col-span-2">
+                  <Label htmlFor="setting-app-domain">站点访问域名</Label>
+                  <div className="relative">
+                    <Globe className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--fg-muted)]" />
+                    <Input
+                      id="setting-app-domain"
+                      value={cfg.app_domain}
+                      onChange={e => setField('app_domain', e.target.value)}
+                      placeholder="https://mp.example.com"
+                      className="pl-8 font-mono text-xs mp-privacy"
+                    />
+                  </div>
                 </div>
-              </div>
-              <div>
-                <Label>API Token</Label>
-                <div className="relative">
-                  <KeyRound className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--fg-muted)]" />
-                  <Input
-                    value={cfg.api_token || ''}
-                    onChange={e => setField('api_token', e.target.value)}
-                    placeholder="不少于 16 位字符"
-                    className="pl-8 pr-16 font-mono text-xs mp-privacy"
-                  />
-                  <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
-                    <button
-                      type="button"
-                      title="重新生成随机 Token"
-                      aria-label="重新生成随机 Token"
-                      onClick={generateRandomApiToken}
-                      className="h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      title="复制 API Token"
-                      aria-label="复制 API Token"
-                      onClick={() => {
-                        if (cfg.api_token) {
-                          void navigator.clipboard?.writeText(cfg.api_token)
+                <div>
+                  <div className="flex items-center gap-1 mb-1.5">
+                    <Label htmlFor="setting-api-token" className="mb-0">
+                      API Token
+                    </Label>
+                    <FieldHelpTip
+                      label="API Token"
+                      summary="供外部工具、快捷指令或浏览器扩展访问本系统 API 的认证密钥。"
+                      recommended="不少于 16 位字符，可点击右侧按钮随机生成"
+                    />
+                  </div>
+                  <div className="relative">
+                    <KeyRound className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--fg-muted)]" />
+                    <Input
+                      id="setting-api-token"
+                      value={cfg.api_token || ''}
+                      onChange={e => setField('api_token', e.target.value)}
+                      placeholder="不少于 16 位字符"
+                      className="pl-8 pr-16 font-mono text-xs mp-privacy"
+                    />
+                    <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
+                      <button
+                        type="button"
+                        title="重新生成随机 Token"
+                        aria-label="重新生成随机 Token"
+                        onClick={generateRandomApiToken}
+                        className="h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        title="复制 API Token"
+                        aria-label="复制 API Token"
+                        onClick={() => {
+                          if (cfg.api_token) {
+                            void navigator.clipboard?.writeText(cfg.api_token)
+                            toast.info('已复制到剪贴板')
+                          }
+                        }}
+                        className="h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div>
+                  <div className="flex items-center gap-1 mb-1.5">
+                    <Label htmlFor="setting-github-token" className="mb-0">
+                      GitHub Token
+                    </Label>
+                    <FieldHelpTip
+                      label="GitHub Token"
+                      summary="用于拉取 GitHub 插件与词表更新，避免匿名接口触发限流。"
+                      recommended="不装第三方插件可留空"
+                    />
+                  </div>
+                  <div className="relative">
+                    <KeyRound className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--fg-muted)]" />
+                    <Input
+                      id="setting-github-token"
+                      value={cfg.github_token || ''}
+                      onChange={e => setField('github_token', e.target.value)}
+                      placeholder="ghp_...（可选）"
+                      className="pl-8 pr-8 font-mono text-xs mp-privacy"
+                    />
+                    {cfg.github_token && (
+                      <button
+                        type="button"
+                        title="复制 GitHub Token"
+                        aria-label="复制 GitHub Token"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(cfg.github_token)
                           toast.info('已复制到剪贴板')
-                        }
-                      }}
-                      className="h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
-                    >
-                      <Copy className="h-3.5 w-3.5" />
-                    </button>
+                        }}
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>
-              <div>
-                <Label>GitHub Token</Label>
-                <div className="relative">
-                  <KeyRound className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--fg-muted)]" />
-                  <Input
-                    value={cfg.github_token || ''}
-                    onChange={e => setField('github_token', e.target.value)}
-                    placeholder="ghp_...（可选）"
-                    className="pl-8 pr-8 font-mono text-xs mp-privacy"
-                  />
-                  {cfg.github_token && (
-                    <button
-                      type="button"
-                      title="复制 GitHub Token"
-                      aria-label="复制 GitHub Token"
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(cfg.github_token)
-                        toast.info('已复制到剪贴板')
-                      }}
-                      className="absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
-                    >
-                      <Copy className="h-3.5 w-3.5" />
-                    </button>
-                  )}
+            </SettingSectionCard>
+
+            <SettingSectionCard
+              id="sec-system-tslm"
+              icon={<Bot />}
+              tone="accent"
+              title="外置识别模型（TSLM）"
+              dirty={dirtyFlags.tslm}
+              help={{
+                label: '外置识别模型（TSLM）',
+                summary: '当内置词法引擎（NeoLex v2）对复杂种子名置信度不足时，调用外置小模型网关辅助纠偏。',
+                recommended: '日常选「低置信兜底」，阈值 0.85',
+              }}
+              highlighted={pulseSectionId === 'sec-system-tslm'}
+              actions={
+                <>
+                  <Button size="sm" variant="secondary" loading={probeTslmMut.isPending} onClick={() => probeTslmMut.mutate()}>
+                    <Activity className="h-3.5 w-3.5" /> 连通探活
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={!dirtyFlags.tslm && savingSection !== 'sec-system-tslm'}
+                    loading={savingSection === 'sec-system-tslm'}
+                    onClick={() => void saveTslmSection()}
+                  >
+                    <Save className="h-3.5 w-3.5" /> 保存
+                  </Button>
+                </>
+              }
+            >
+              <div className="space-y-3.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <Label htmlFor="setting-tslm-endpoint">网关地址</Label>
+                    <Input
+                      id="setting-tslm-endpoint"
+                      value={cfg.tslm_endpoint}
+                      onChange={e => setField('tslm_endpoint', e.target.value)}
+                      placeholder="http://127.0.0.1:8765"
+                      className="font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="setting-tslm-token">访问令牌</Label>
+                    <SecretInput id="setting-tslm-token" value={cfg.tslm_token} onChange={v => setField('tslm_token', v)} />
+                  </div>
+                  <div>
+                    <Label>协同模式</Label>
+                    <Select
+                      value={cfg.tslm_mode}
+                      onValueChange={v => setField('tslm_mode', v)}
+                      options={[
+                        { value: 'off', label: '关闭（仅用内置词法识别 NeoLex v2）' },
+                        { value: 'ingest_and_fallback', label: '低置信兜底（推荐默认）' },
+                        { value: 'batch_all', label: '搜索批量识别' },
+                        { value: 'prefer_model', label: '外置模型优先' },
+                        { value: 'shadow_compare', label: '影子对比' },
+                      ]}
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-1 mb-1.5">
+                      <Label htmlFor="setting-tslm-confidence" className="mb-0">
+                        低置信兜底阈值
+                      </Label>
+                      <FieldHelpTip
+                        label="低置信兜底阈值"
+                        summary="内置词法识别置信度低于该值时，才请求外置模型介入。"
+                        recommended="0.85（0.70–0.90 之间）"
+                      />
+                    </div>
+                    <NumberInput
+                      id="setting-tslm-confidence"
+                      aria-label="低置信兜底阈值"
+                      step={0.05}
+                      min={0}
+                      max={1}
+                      value={cfg.tslm_confidence}
+                      onValueChange={v => setField('tslm_confidence', v)}
+                    />
+                  </div>
                 </div>
+                {tslmProbeResult && (
+                  <div className="mp-well px-3.5 py-2 flex items-center gap-2 text-xs">
+                    <StatusDot status={tslmProbeResult.ok ? 'ok' : 'err'} />
+                    <span className={tslmProbeResult.ok ? 'text-[var(--fg-primary)]' : 'text-[var(--status-err)]'}>
+                      {tslmProbeResult.ok
+                        ? `已连通 ${tslmProbeResult.version} · ${tslmProbeResult.model_hash} (${Math.round(tslmProbeResult.latency_ms || 0)}ms)`
+                        : '探活失败，已回退内置词法识别（NeoLex v2）'}
+                    </span>
+                  </div>
+                )}
               </div>
-            </div>
-          </SettingSectionCard>
+            </SettingSectionCard>
+          </div>
 
-          {/* 下载器实例卡片网格 */}
-          <SettingSectionCard
-            id="sec-system-downloaders"
-            icon={<Download />}
-            tone="info"
-            title="下载器"
-            count={downloaders.length}
-            highlighted={pulseSectionId === 'sec-system-downloaders'}
-            actions={
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() =>
-                  setDlModal({ open: true, index: -1, item: createDefaultDownloader('qbittorrent', downloaders.length) })
-                }
-              >
-                <Plus className="h-3.5 w-3.5" /> 添加下载器
-              </Button>
-            }
-          >
-            <ProgressiveGrid minItemWidth={256} gap={12}>
-              {downloaders.map((dl, idx) => (
-                <DownloaderCard
-                  key={`${dl.name}-${idx}`}
-                  downloader={dl}
-                  stats={dl.default ? downloaderStatQ.data || undefined : undefined}
-                  testing={testingDlName === dl.name}
-                  dragProps={buildDragProps('downloaders', idx, downloaders, setDownloaders, 'Downloaders', '下载器')}
-                  onEdit={() => {
-                    if (draggedRecentlyRef.current) return
-                    setDlModal({ open: true, index: idx, item: dl })
-                  }}
-                  onTest={() => handleTestDownloader(dl)}
-                  onDelete={() => requestDeleteDownloader(idx)}
-                />
-              ))}
-              <AddInstanceCard
-                label="添加下载器"
-                hint="qB / TR / rTorrent"
-                onClick={() =>
-                  setDlModal({ open: true, index: -1, item: createDefaultDownloader('qbittorrent', downloaders.length) })
-                }
-              />
-            </ProgressiveGrid>
-          </SettingSectionCard>
-
-          {/* 媒体服务器实例卡片网格 */}
-          <SettingSectionCard
-            id="sec-system-mediaservers"
-            icon={<Tv />}
-            tone="ok"
-            title="媒体服务器"
-            count={mediaServers.length}
-            highlighted={pulseSectionId === 'sec-system-mediaservers'}
-            actions={
-              <>
+          {/* 行 2：下载器 | 媒体服务器 */}
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-stretch">
+            <SettingSectionCard
+              id="sec-system-downloaders"
+              icon={<Download />}
+              tone="info"
+              title="下载器"
+              count={downloaders.length}
+              highlighted={pulseSectionId === 'sec-system-downloaders'}
+              actions={
                 <Button
                   size="sm"
                   variant="secondary"
                   onClick={() =>
-                    setMsModal({ open: true, index: -1, item: createDefaultMediaServer('emby', mediaServers.length) })
+                    setDlModal({ open: true, index: -1, item: createDefaultDownloader('qbittorrent', downloaders.length) })
                   }
                 >
-                  <Plus className="h-3.5 w-3.5" /> 添加媒体服务器
+                  <Plus className="h-3.5 w-3.5" /> 添加下载器
                 </Button>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  loading={savingSection === 'sec-system-mediaservers'}
-                  onClick={() =>
-                    persistEnvPatch(
-                      {
-                        EMBY_REFRESH_DEBOUNCE_SEC: Number(cfg.emby_refresh_debounce) || 30,
-                        EMBY_DELETE_CONFIRM_ENABLED: Boolean(cfg.emby_delete_confirm),
-                        PLEX_LOCAL_REFRESH: Boolean(cfg.plex_local_refresh),
-                        plex_local_refresh: Boolean(cfg.plex_local_refresh),
-                      },
-                      '媒体服务器刷新与确认策略已保存',
-                      'sec-system-mediaservers',
-                    )
-                  }
-                >
-                  <Save className="h-3.5 w-3.5" /> 保存
-                </Button>
-              </>
-            }
-          >
-            <div className="space-y-4">
-              <ProgressiveGrid minItemWidth={256} gap={12}>
-                {mediaServers.map((ms, idx) => (
-                  <MediaServerCard
-                    key={`${ms.name}-${idx}`}
-                    server={ms}
-                    refreshing={refreshingMsName === ms.name}
-                    dragProps={buildDragProps('mediaServers', idx, mediaServers, setMediaServers, 'MediaServers', '媒体服务器')}
+              }
+            >
+              <ProgressiveGrid minItemWidth={232} gap={12}>
+                {downloaders.map((dl, idx) => (
+                  <DownloaderCard
+                    key={`${dl.name}-${idx}`}
+                    downloader={dl}
+                    stats={dl.default ? downloaderStatQ.data || undefined : undefined}
+                    testing={testingDlName === dl.name}
+                    dragProps={buildDragProps('downloaders', idx, downloaders, setDownloaders, 'Downloaders', '下载器')}
                     onEdit={() => {
                       if (draggedRecentlyRef.current) return
-                      setMsModal({ open: true, index: idx, item: ms })
+                      setDlModal({ open: true, index: idx, item: dl })
                     }}
-                    onRefresh={() => handleRefreshMediaServer(ms)}
-                    onDelete={() => requestDeleteMediaServer(idx)}
+                    onTest={() => handleTestDownloader(dl)}
+                    onDelete={() => requestDeleteDownloader(idx)}
                   />
                 ))}
                 <AddInstanceCard
-                  label="添加媒体服务器"
-                  hint="Emby / Jellyfin / Plex"
+                  label="添加下载器"
+                  hint="qB / TR / rTorrent"
                   onClick={() =>
-                    setMsModal({ open: true, index: -1, item: createDefaultMediaServer('emby', mediaServers.length) })
+                    setDlModal({ open: true, index: -1, item: createDefaultDownloader('qbittorrent', downloaders.length) })
                   }
                 />
               </ProgressiveGrid>
+            </SettingSectionCard>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end pt-1">
-                <div>
-                  <Label>局部刷新防抖窗口</Label>
-                  <NumberInput
-                    min={0}
-                    unit="秒"
-                    value={cfg.emby_refresh_debounce}
-                    onValueChange={v => setField('emby_refresh_debounce', v)}
+            <SettingSectionCard
+              id="sec-system-mediaservers"
+              icon={<Tv />}
+              tone="ok"
+              title="媒体服务器"
+              count={mediaServers.length}
+              dirty={dirtyFlags.mediaservers}
+              highlighted={pulseSectionId === 'sec-system-mediaservers'}
+              actions={
+                <>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() =>
+                      setMsModal({ open: true, index: -1, item: createDefaultMediaServer('emby', mediaServers.length) })
+                    }
+                  >
+                    <Plus className="h-3.5 w-3.5" /> 添加媒体服务器
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={!dirtyFlags.mediaservers && savingSection !== 'sec-system-mediaservers'}
+                    loading={savingSection === 'sec-system-mediaservers'}
+                    onClick={() => void saveMediaServerDebounceSection()}
+                  >
+                    <Save className="h-3.5 w-3.5" /> 保存
+                  </Button>
+                </>
+              }
+            >
+              <div className="space-y-4">
+                <ProgressiveGrid minItemWidth={232} gap={12}>
+                  {mediaServers.map((ms, idx) => (
+                    <MediaServerCard
+                      key={`${ms.name}-${idx}`}
+                      server={ms}
+                      refreshing={refreshingMsName === ms.name}
+                      dragProps={buildDragProps('mediaServers', idx, mediaServers, setMediaServers, 'MediaServers', '媒体服务器')}
+                      onEdit={() => {
+                        if (draggedRecentlyRef.current) return
+                        setMsModal({ open: true, index: idx, item: ms })
+                      }}
+                      onRefresh={() => handleRefreshMediaServer(ms)}
+                      onDelete={() => requestDeleteMediaServer(idx)}
+                    />
+                  ))}
+                  <AddInstanceCard
+                    label="添加媒体服务器"
+                    hint="Emby / Jellyfin / Plex"
+                    onClick={() =>
+                      setMsModal({ open: true, index: -1, item: createDefaultMediaServer('emby', mediaServers.length) })
+                    }
                   />
-                </div>
-                <SettingSwitchTile
-                  label="Emby 删片二次确认"
-                  checked={Boolean(cfg.emby_delete_confirm)}
-                  onCheckedChange={v => setField('emby_delete_confirm', v)}
-                />
-                <SettingSwitchTile
-                  label="Plex 精准局部刷新"
-                  checked={Boolean(cfg.plex_local_refresh)}
-                  onCheckedChange={v => setField('plex_local_refresh', v)}
-                />
-              </div>
-            </div>
-          </SettingSectionCard>
+                </ProgressiveGrid>
 
-          {/* AI / 外置 TSLM 模型网关 */}
-          <SettingSectionCard
-            id="sec-system-tslm"
-            icon={<Bot />}
-            tone="accent"
-            title="外置识别模型网关 (TSLM)"
-            highlighted={pulseSectionId === 'sec-system-tslm'}
-            actions={
-              <>
-                <Button size="sm" variant="secondary" loading={probeTslmMut.isPending} onClick={() => probeTslmMut.mutate()}>
-                  <Activity className="h-3.5 w-3.5" /> 连通探活
-                </Button>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  loading={savingSection === 'sec-system-tslm'}
-                  onClick={() =>
-                    persistSettingKey(
-                      'ExtModelConfig',
-                      {
-                        mode: cfg.tslm_mode,
-                        endpoint: cfg.tslm_endpoint,
-                        token: cfg.tslm_token,
-                        confidence_threshold: Number(cfg.tslm_confidence) || 0.85,
-                        timeout_ms: Number(cfg.tslm_timeout_ms) || 1800,
-                      },
-                      '外置 TSLM 网关配置已保存',
-                      'sec-system-tslm',
-                    )
-                  }
-                >
-                  <Save className="h-3.5 w-3.5" /> 保存
-                </Button>
-              </>
-            }
-          >
-            <div className="space-y-3.5">
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-                <div>
-                  <Label>网关地址</Label>
-                  <Input
-                    value={cfg.tslm_endpoint}
-                    onChange={e => setField('tslm_endpoint', e.target.value)}
-                    placeholder="http://127.0.0.1:8765"
-                    className="font-mono text-xs"
-                  />
-                </div>
-                <div>
-                  <Label>访问令牌</Label>
-                  <SecretInput value={cfg.tslm_token} onChange={v => setField('tslm_token', v)} />
-                </div>
-                <div>
-                  <Label>协同模式</Label>
-                  <Select
-                    value={cfg.tslm_mode}
-                    onValueChange={v => setField('tslm_mode', v)}
-                    options={[
-                      { value: 'off', label: '关闭（仅内置 NeoLex）' },
-                      { value: 'ingest_and_fallback', label: '低置信兜底（默认）' },
-                      { value: 'batch_all', label: '搜索批量识别' },
-                      { value: 'prefer_model', label: '外置模型优先' },
-                      { value: 'shadow_compare', label: '影子对比' },
-                    ]}
-                  />
-                </div>
-                <div>
-                  <Label>低置信兜底阈值</Label>
-                  <NumberInput
-                    step={0.05}
-                    min={0}
-                    max={1}
-                    value={cfg.tslm_confidence}
-                    onValueChange={v => setField('tslm_confidence', v)}
-                  />
+                <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pt-2 border-t border-[var(--mp-hairline)]">
+                  <div className="w-full sm:max-w-[200px] shrink-0">
+                    <div className="flex items-center gap-1 mb-1.5">
+                      <Label htmlFor="setting-emby-debounce" className="mb-0">
+                        局部刷新防抖窗口
+                      </Label>
+                      <FieldHelpTip
+                        label="局部刷新防抖窗口"
+                        summary="短时间内连续入库多集时合并等待，窗口结束后再统一刷新媒体库。"
+                        recommended="30 秒"
+                      />
+                    </div>
+                    <NumberInput
+                      id="setting-emby-debounce"
+                      aria-label="局部刷新防抖窗口"
+                      min={0}
+                      unit="秒"
+                      value={cfg.emby_refresh_debounce}
+                      onValueChange={v => setField('emby_refresh_debounce', v)}
+                    />
+                  </div>
+                  <p className="text-xs text-[var(--fg-muted)] sm:pb-1.5">
+                    Emby 同步删除与 Plex 局部刷新在对应服务器卡片内配置。
+                  </p>
                 </div>
               </div>
-              {tslmProbeResult && (
-                <div className="mp-well px-3.5 py-2 flex items-center gap-2 text-xs">
-                  <StatusDot status={tslmProbeResult.ok ? 'ok' : 'err'} />
-                  <span className={tslmProbeResult.ok ? 'text-[var(--fg-primary)]' : 'text-[var(--status-err)]'}>
-                    {tslmProbeResult.ok
-                      ? `已连通 ${tslmProbeResult.version} · ${tslmProbeResult.model_hash} (${Math.round(tslmProbeResult.latency_ms || 0)}ms)`
-                      : '探活失败，已回退内置 NeoLex'}
-                  </span>
-                </div>
-              )}
-            </div>
-          </SettingSectionCard>
+            </SettingSectionCard>
+          </div>
         </div>
       )}
 
       {/* ==================== Tab 2: 存储 & 目录 ==================== */}
       {activeTab === 'directory' && (
-        <div className="space-y-4">
+        <div key="settings-tab-directory" className="space-y-4 mp-anim-tab-in">
           {/* 存储实例卡片网格 */}
           <SettingSectionCard
             id="sec-dir-storage"
@@ -2171,6 +2538,21 @@ export default function SettingsPage() {
                 }
               />
             </ProgressiveGrid>
+
+            <div className="mt-3 mp-well px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="inline-flex items-center gap-2 text-[var(--fg-secondary)]">
+                <Cloud className="h-3.5 w-3.5 text-[var(--status-info)] shrink-0" />
+                <span>115 授权、速率防风控、STRM 与 302 反代已统一整合至「STRM」页面。</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => navigate('/cloud?tab=settings')}
+                className="inline-flex items-center gap-1 font-medium text-[var(--accent-text)] hover:underline cursor-pointer shrink-0"
+              >
+                <span>前往 STRM 管理 115、STRM 与 302 反代</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </SettingSectionCard>
 
           {/* 折叠展开式目录配置列表 + 二级分类按钮（已移除重复的整理排除关键词） */}
@@ -2186,7 +2568,7 @@ export default function SettingsPage() {
                 <Button size="sm" variant="secondary" onClick={() => setCategoryModalOpen(true)}>
                   <FileCode2 className="h-3.5 w-3.5" /> 二级分类
                 </Button>
-                <Button size="sm" variant="primary" onClick={handleAddDirectory}>
+                <Button size="sm" variant="secondary" onClick={handleAddDirectory}>
                   <Plus className="h-3.5 w-3.5" /> 添加目录
                 </Button>
               </>
@@ -2232,6 +2614,7 @@ export default function SettingsPage() {
             icon={<FileCode2 />}
             tone="ok"
             title="刮削与重命名模板"
+            dirty={dirtyFlags.organize}
             highlighted={pulseSectionId === 'sec-dir-organize'}
             actions={
               <>
@@ -2244,29 +2627,10 @@ export default function SettingsPage() {
                 </Button>
                 <Button
                   size="sm"
-                  variant="primary"
+                  variant="secondary"
+                  disabled={!dirtyFlags.organize && savingSection !== 'sec-dir-organize'}
                   loading={savingSection === 'sec-dir-organize'}
-                  onClick={async () => {
-                    setSavingSection('sec-dir-organize')
-                    try {
-                      await Promise.all([
-                        api.post('system/env', {
-                          SCRAP_SOURCE: cfg.scrap_source,
-                          MOVIE_RENAME_FORMAT: cfg.movie_rename_format,
-                          TV_RENAME_FORMAT: cfg.tv_rename_format,
-                          CUSTOMIZATION_PLACEHOLDER: cfg.customization_placeholder,
-                        }),
-                        api.post('system/setting/MountedLocalDiskDeleteEmptyDirs', Boolean(cfg.mounted_delete_empty_dirs)),
-                        api.post('system/setting/TransferMediaInfoProbe', Boolean(cfg.transfer_mediainfo_probe)),
-                      ])
-                      toast.success('刮削与重命名模板已保存并热生效')
-                      void queryClient.invalidateQueries({ queryKey: ['system', 'env'] })
-                    } catch (err) {
-                      toast.error(err instanceof Error ? err.message : '保存失败')
-                    } finally {
-                      setSavingSection(null)
-                    }
-                  }}
+                  onClick={() => void saveOrganizeSection()}
                 >
                   <Save className="h-3.5 w-3.5" /> 保存
                 </Button>
@@ -2295,6 +2659,10 @@ export default function SettingsPage() {
                 />
                 <SettingSwitchTile
                   label="缺参按需 MediaInfo 探测"
+                  help={{
+                    summary: '当文件名缺少分辨率或编码信息时，按需读取视频文件头补全属性。',
+                    recommended: '本地硬盘可开启；网盘挂载建议关闭以防触发风控',
+                  }}
                   checked={Boolean(cfg.transfer_mediainfo_probe)}
                   onCheckedChange={v => setField('transfer_mediainfo_probe', v)}
                 />
@@ -2325,13 +2693,14 @@ export default function SettingsPage() {
 
       {/* ==================== Tab 3: 规则 ==================== */}
       {activeTab === 'rule' && (
-        <div className="space-y-4">
+        <div key="settings-tab-rule" className="space-y-4 mp-anim-tab-in">
           {/* 统一的 L1-L3 过滤规则组主工作台（含内置正则/制作组/体积门槛，无重复自定义规则区） */}
           <SettingSectionCard
             id="sec-rule-groups"
             icon={<SlidersHorizontal />}
             tone="accent"
             title="过滤规则组"
+            subtitle="三层过滤（L1-L3）：硬门槛淘汰 · 品质分档洗版 · 特征加权择优"
             count={filterProfiles.length}
             highlighted={pulseSectionId === 'sec-rule-groups'}
             actions={
@@ -2360,7 +2729,7 @@ export default function SettingsPage() {
                 </Button>
                 <Button
                   size="sm"
-                  variant="primary"
+                  variant="secondary"
                   onClick={() =>
                     setFilterModal({
                       open: true,
@@ -2407,58 +2776,101 @@ export default function SettingsPage() {
               />
             </ProgressiveGrid>
           </SettingSectionCard>
+
+          <SettingSectionCard
+            id="sec-rule-identifiers"
+            icon={<Sparkles />}
+            tone="info"
+            title="自定义识别词（NeoLex v2）"
+            subtitle="按行纠正文件名错词、屏蔽干扰词或修正集数偏移"
+            dirty={dirtyFlags.identifiers}
+            help={{
+              label: '自定义识别词',
+              summary: '在内置词法引擎识别前按行预处理标题，常用于生肉片名替换或跨季剧集集数偏移。',
+              recommended: '仅对识别出错的特定片源添加规则',
+            }}
+            highlighted={pulseSectionId === 'sec-rule-identifiers'}
+            actions={
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={!dirtyFlags.identifiers && savingSection !== 'sec-rule-identifiers'}
+                loading={savingSection === 'sec-rule-identifiers'}
+                onClick={() => void saveIdentifiersSection()}
+              >
+                <Save className="h-3.5 w-3.5" /> 保存
+              </Button>
+            }
+          >
+            <div className="space-y-2.5">
+              <div>
+                <Label htmlFor="setting-custom-identifiers">识别词规则（每行一条）</Label>
+                <Textarea
+                  id="setting-custom-identifiers"
+                  rows={5}
+                  value={cfg.custom_identifiers || ''}
+                  onChange={e => setField('custom_identifiers', e.target.value)}
+                  placeholder={'示例：\nFrieren => 葬送的芙莉莲\n第 <> 话 >> EP-12'}
+                  className="font-mono text-xs leading-5"
+                />
+              </div>
+
+              <div>
+                <button
+                  type="button"
+                  aria-expanded={identifierHelpOpen}
+                  onClick={() => setIdentifierHelpOpen(v => !v)}
+                  className="inline-flex items-center gap-1 text-xs text-[var(--accent-text)] hover:underline cursor-pointer"
+                >
+                  <HelpCircle className="h-3.5 w-3.5" />
+                  <span>{identifierHelpOpen ? '收起语法速查' : '语法速查（=> 替换 / <> 偏移 / >> 集数 / && 组合）'}</span>
+                  {identifierHelpOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                </button>
+
+                {identifierHelpOpen && (
+                  <div className="mt-2 mp-well p-3 text-[11.5px] text-[var(--fg-secondary)] space-y-1 font-mono leading-5">
+                    <div>
+                      <strong className="text-[var(--fg-primary)] font-sans">屏蔽词：</strong>
+                      直接填写关键字或正则（如 <code>某广告前缀</code>）
+                    </div>
+                    <div>
+                      <strong className="text-[var(--fg-primary)] font-sans">=&gt; 替换：</strong>
+                      <code>被替换文本 =&gt; 新文本</code>（如 <code>Sousou =&gt; 葬送的芙莉莲</code>）
+                    </div>
+                    <div>
+                      <strong className="text-[var(--fg-primary)] font-sans">&lt;&gt; 定位 &amp; &gt;&gt; 集数：</strong>
+                      <code>前定位 &lt;&gt; 后定位 &gt;&gt; EP-12</code>（修正绝对集数偏移）
+                    </div>
+                    <div>
+                      <strong className="text-[var(--fg-primary)] font-sans">&amp;&amp; 组合：</strong>
+                      <code>原词 =&gt; 新词 &amp;&amp; 前定位 &lt;&gt; 后定位 &gt;&gt; EP+1</code>（先替换后偏移）
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </SettingSectionCard>
         </div>
       )}
 
-      {/* ==================== Tab 4: 搜索 & 下载 ==================== */}
+      {/* ==================== Tab 4: 搜索 & 下载（宽屏两列：左 7 策略 | 右 5 默认搜索站点） ==================== */}
       {activeTab === 'search' && (
-        <div className="space-y-4">
+        <div key="settings-tab-search" className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start mp-anim-tab-in">
           <SettingSectionCard
             id="sec-search-basic"
             icon={<Search />}
             tone="accent"
             title="搜索与下载策略"
+            dirty={dirtyFlags.search}
             highlighted={pulseSectionId === 'sec-search-basic'}
+            className="xl:col-span-7"
             actions={
               <Button
                 size="sm"
-                variant="primary"
+                variant="secondary"
+                disabled={!dirtyFlags.search && savingSection !== 'sec-search-basic'}
                 loading={savingSection === 'sec-search-basic'}
-                onClick={async () => {
-                  setSavingSection('sec-search-basic')
-                  try {
-                    const sourceCsv = selectedSearchSources.join(',')
-                    await Promise.all([
-                      api.post('system/env', {
-                        SEARCH_SOURCE: sourceCsv,
-                        TORRENT_TAG: String(cfg.torrent_tag || '').trim(),
-                        SEARCH_RESOURCE_PAGES: Math.max(1, Number(cfg.search_resource_pages) || 1),
-                        SEARCH_MULTIPLE_NAME: Boolean(cfg.search_multiple_name),
-                      }),
-                      api.post('system/setting/SEARCH_SOURCE', sourceCsv),
-                      api.post('system/setting/SearchFilterRuleGroups', searchFilterRuleGroups),
-                      api.post(
-                        'system/setting/TransferExcludeTags',
-                        String(cfg.transfer_exclude_tags || '')
-                          .split(',')
-                          .map(s => s.trim())
-                          .filter(Boolean),
-                      ),
-                      api.post('system/setting/TorrentsPriority', torrentPriority),
-                      api.post('system/setting/SearchStrategy', {
-                        search_early_stop: Boolean(cfg.search_early_stop),
-                        search_timeout_sec: Number(cfg.search_timeout_sec) || 25,
-                      }),
-                    ])
-                    toast.success('搜索与下载策略已保存')
-                    void queryClient.invalidateQueries({ queryKey: ['system', 'env'] })
-                    void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
-                  } catch (err) {
-                    toast.error(err instanceof Error ? err.message : '保存失败')
-                  } finally {
-                    setSavingSection(null)
-                  }
-                }}
+                onClick={() => void saveSearchSection()}
               >
                 <Save className="h-3.5 w-3.5" /> 保存
               </Button>
@@ -2480,12 +2892,13 @@ export default function SettingsPage() {
                         title={opt.desc}
                         className={cn(
                           'mp-tile px-3 py-2 text-xs font-medium inline-flex items-center gap-2 cursor-pointer',
-                          active && 'is-selected text-[var(--accent-primary)]',
+                          active && 'is-selected text-[var(--accent-text)]',
                         )}
                       >
                         <span
+                          aria-hidden={!active || undefined}
                           className={cn(
-                            'h-4 w-4 rounded text-[10px] font-mono inline-flex items-center justify-center shrink-0 transition-colors',
+                            'h-4 w-4 rounded text-[11px] font-mono inline-flex items-center justify-center shrink-0 transition-colors',
                             active
                               ? 'bg-[var(--accent-primary)] text-white'
                               : 'border border-[var(--border-strong)] text-transparent',
@@ -2500,10 +2913,12 @@ export default function SettingsPage() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <Label>单站搜索超时</Label>
+                  <Label htmlFor="setting-search-timeout">单站搜索超时</Label>
                   <NumberInput
+                    id="setting-search-timeout"
+                    aria-label="单站搜索超时"
                     min={5}
                     unit="秒"
                     value={cfg.search_timeout_sec}
@@ -2511,8 +2926,10 @@ export default function SettingsPage() {
                   />
                 </div>
                 <div>
-                  <Label>单站检索页数</Label>
+                  <Label htmlFor="setting-search-pages">单站检索页数</Label>
                   <NumberInput
+                    id="setting-search-pages"
+                    aria-label="单站检索页数"
                     min={1}
                     max={20}
                     unit="页"
@@ -2521,16 +2938,18 @@ export default function SettingsPage() {
                   />
                 </div>
                 <div>
-                  <Label>种子自动标签</Label>
+                  <Label htmlFor="setting-torrent-tag">种子自动标签</Label>
                   <Input
+                    id="setting-torrent-tag"
                     value={cfg.torrent_tag}
                     onChange={e => setField('torrent_tag', e.target.value)}
                     placeholder="MoviePilot"
                   />
                 </div>
                 <div>
-                  <Label>排除整理标签（逗号分隔）</Label>
+                  <Label htmlFor="setting-exclude-tags">排除整理标签（逗号分隔）</Label>
                   <Input
+                    id="setting-exclude-tags"
                     value={cfg.transfer_exclude_tags}
                     onChange={e => setField('transfer_exclude_tags', e.target.value)}
                     placeholder="keep,保种,seed"
@@ -2541,6 +2960,10 @@ export default function SettingsPage() {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 <SettingSwitchTile
                   label="命中高档即早停"
+                  help={{
+                    summary: '搜到符合所选规则组最高画质档位的种子后立即结束后续搜索，缩短等待时间。',
+                    recommended: '开启（追求最高可洗版画质时可关闭）',
+                  }}
                   checked={Boolean(cfg.search_early_stop)}
                   onCheckedChange={v => setField('search_early_stop', v)}
                 />
@@ -2555,6 +2978,10 @@ export default function SettingsPage() {
               <OrderedRuleGroupPicker
                 label="默认搜索规则组"
                 hint="留空不限"
+                help={{
+                  summary: '手动搜索时按顺位套用的三层筛选规则组，靠前规则组优先。',
+                  recommended: '选 1–2 个常用规则组，留空则不过滤',
+                }}
                 options={ruleGroupNames}
                 value={searchFilterRuleGroups}
                 onChange={setSearchFilterRuleGroups}
@@ -2575,16 +3002,16 @@ export default function SettingsPage() {
                             ? torrentPriority.filter(v => v !== opt.value)
                             : [...torrentPriority, opt.value]
                           setTorrentPriority(next)
-                          void persistSettingKey('TorrentsPriority', next, '选种优先级已即时保存')
                         }}
                         className={cn(
                           'mp-tile px-3 py-2 text-xs font-medium flex items-center gap-2 cursor-pointer',
-                          active && 'is-selected text-[var(--accent-primary)]',
+                          active && 'is-selected text-[var(--accent-text)]',
                         )}
                       >
                         <span
+                          aria-hidden={!active || undefined}
                           className={cn(
-                            'h-4 w-4 rounded text-[10px] font-mono inline-flex items-center justify-center shrink-0 transition-colors',
+                            'h-4 w-4 rounded text-[11px] font-mono inline-flex items-center justify-center shrink-0 transition-colors',
                             active
                               ? 'bg-[var(--accent-primary)] text-white'
                               : 'border border-[var(--border-strong)] text-transparent',
@@ -2607,9 +3034,11 @@ export default function SettingsPage() {
             icon={<Activity />}
             tone="info"
             title="默认搜索站点"
-            subtitle="未选时检索全部已启用站点"
+            instant
+            subtitle="点击磁贴即时生效，未选时检索全部已启用站点"
             count={`${selectedSearchSites.length} / ${(sitesQ.data || []).length}`}
             highlighted={pulseSectionId === 'sec-search-sites'}
+            className="xl:col-span-5"
             actions={
               <>
                 <Button
@@ -2655,7 +3084,7 @@ export default function SettingsPage() {
                       }}
                       className={cn(
                         'mp-tile px-3 py-2 text-xs font-medium inline-flex items-center gap-2 cursor-pointer',
-                        selected && 'is-selected text-[var(--accent-primary)]',
+                        selected && 'is-selected text-[var(--accent-text)]',
                       )}
                     >
                       <StatusDot status={site.is_active === false ? 'idle' : 'ok'} />
@@ -2669,69 +3098,32 @@ export default function SettingsPage() {
         </div>
       )}
 
-      {/* ==================== Tab 5: 订阅 ==================== */}
+      {/* ==================== Tab 5: 订阅（宽屏两列：左 7 订阅与洗版策略 | 右 5 RSS站点与分类回填） ==================== */}
       {activeTab === 'subscribe' && (
-        <div className="space-y-4">
+        <div key="settings-tab-subscribe" className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start mp-anim-tab-in">
           <SettingSectionCard
             id="sec-subscribe-basic"
             icon={<Rss />}
             tone="accent"
             title="订阅与洗版策略"
+            dirty={dirtyFlags.subscribe}
             highlighted={pulseSectionId === 'sec-subscribe-basic'}
+            className="xl:col-span-7"
             actions={
               <Button
                 size="sm"
-                variant="primary"
+                variant="secondary"
+                disabled={!dirtyFlags.subscribe && savingSection !== 'sec-subscribe-basic'}
                 loading={savingSection === 'sec-subscribe-basic'}
-                onClick={async () => {
-                  setSavingSection('sec-subscribe-basic')
-                  try {
-                    const primarySubGroup = subscribeFilterRuleGroups[0] || cfg.default_sub_rule_group || ''
-                    const primaryBestGroup = bestVersionFilterRuleGroups[0] || cfg.best_version_rule_group || ''
-                    const rawInterval = Number(cfg.subscribe_search_interval)
-                    const normalizedInterval = Number.isFinite(rawInterval) && rawInterval >= 0 ? rawInterval : 24
-                    const searchEnabled = normalizedInterval > 0
-                    await Promise.all([
-                      api.post('system/env', {
-                        SUBSCRIBE_MODE: cfg.subscribe_mode,
-                        SUBSCRIBE_RSS_INTERVAL: Number(cfg.subscribe_rss_interval) || 30,
-                        SUBSCRIBE_SEARCH_INTERVAL: normalizedInterval,
-                      }),
-                      api.post('system/setting/SubscribeFilterRuleGroups', subscribeFilterRuleGroups),
-                      api.post('system/setting/BestVersionFilterRuleGroups', bestVersionFilterRuleGroups),
-                      api.post('system/setting/FilterSubscribeStrategy', {
-                        subscribe_mode: cfg.subscribe_mode,
-                        subscribe_rss_interval: Number(cfg.subscribe_rss_interval) || 30,
-                        subscribe_search_interval: normalizedInterval,
-                        subscribe_search_concurrency: Number(cfg.subscribe_search_concurrency) || 4,
-                        subscribe_search_timeout: Number(cfg.subscribe_search_timeout) || 45,
-                        default_sub_rule_group: primarySubGroup,
-                        best_version_rule_group: primaryBestGroup,
-                        subscribe_search_schedule: searchEnabled,
-                        subscribe_local_check: Boolean(cfg.subscribe_local_check),
-                        first_download_backfill: Boolean(cfg.first_download_backfill),
-                      }),
-                    ])
-                    setField('subscribe_search_schedule', searchEnabled)
-                    setField('default_sub_rule_group', primarySubGroup)
-                    setField('best_version_rule_group', primaryBestGroup)
-                    toast.success('订阅与洗版策略已保存')
-                    void queryClient.invalidateQueries({ queryKey: ['system', 'env'] })
-                    void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
-                  } catch (err) {
-                    toast.error(err instanceof Error ? err.message : '保存失败')
-                  } finally {
-                    setSavingSection(null)
-                  }
-                }}
+                onClick={() => void saveSubscribeSection()}
               >
                 <Save className="h-3.5 w-3.5" /> 保存
               </Button>
             }
           >
             <div className="space-y-4">
-              {/* 2 行 × 3 列严格对齐网格，消除同列双输入挤压与重复补搜开关 */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
+              {/* 2 列紧凑网格，在 7/12 宽屏列与中小屏下自然整齐对齐 */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
                 <div>
                   <Label>订阅刷新模式</Label>
                   <Select
@@ -2744,8 +3136,10 @@ export default function SettingsPage() {
                   />
                 </div>
                 <div>
-                  <Label>RSS 刷新周期</Label>
+                  <Label htmlFor="setting-subscribe-rss-interval">RSS 刷新周期</Label>
                   <NumberInput
+                    id="setting-subscribe-rss-interval"
+                    aria-label="RSS 刷新周期"
                     min={5}
                     unit="分钟"
                     value={cfg.subscribe_rss_interval}
@@ -2764,8 +3158,10 @@ export default function SettingsPage() {
                   />
                 </div>
                 <div>
-                  <Label>补搜并发数</Label>
+                  <Label htmlFor="setting-subscribe-concurrency">补搜并发数</Label>
                   <NumberInput
+                    id="setting-subscribe-concurrency"
+                    aria-label="补搜并发数"
                     min={1}
                     max={16}
                     disabled={String(cfg.subscribe_search_interval) === '0'}
@@ -2774,8 +3170,10 @@ export default function SettingsPage() {
                   />
                 </div>
                 <div>
-                  <Label>单次补搜超时</Label>
+                  <Label htmlFor="setting-subscribe-timeout">单次补搜超时</Label>
                   <NumberInput
+                    id="setting-subscribe-timeout"
+                    aria-label="单次补搜超时"
                     min={10}
                     unit="秒"
                     disabled={String(cfg.subscribe_search_interval) === '0'}
@@ -2794,6 +3192,10 @@ export default function SettingsPage() {
                 <div className="mp-well p-3.5">
                   <OrderedRuleGroupPicker
                     label="默认订阅规则组"
+                    help={{
+                      summary: '新订阅默认套用的三层过滤规则组（L1-L3）。',
+                      recommended: '选 1 个主力追更规则组',
+                    }}
                     options={ruleGroupNames}
                     value={subscribeFilterRuleGroups}
                     onChange={next => {
@@ -2805,6 +3207,10 @@ export default function SettingsPage() {
                 <div className="mp-well p-3.5">
                   <OrderedRuleGroupPicker
                     label="默认洗版规则组"
+                    help={{
+                      summary: '订阅开启自动升级画质（洗版）时参考的三层过滤规则组。',
+                      recommended: '选择含 4K / REMUX 分档的规则组',
+                    }}
                     options={ruleGroupNames}
                     value={bestVersionFilterRuleGroups}
                     onChange={next => {
@@ -2817,12 +3223,14 @@ export default function SettingsPage() {
             </div>
           </SettingSectionCard>
 
-          {/* RSS 订阅站点磁贴 */}
+          {/* 右列（5/12）：RSS 订阅站点 + 分类自动填充与下载后回填 */}
+          <div className="xl:col-span-5 space-y-4">
           <SettingSectionCard
             id="sec-subscribe-sites"
             icon={<Rss />}
             tone="info"
             title="RSS 订阅站点"
+            instant
             subtitle="点击磁贴即时生效"
             count={`${selectedRssSites.length} / ${(sitesQ.data || []).length}`}
             highlighted={pulseSectionId === 'sec-subscribe-sites'}
@@ -2871,7 +3279,7 @@ export default function SettingsPage() {
                       }}
                       className={cn(
                         'mp-tile px-3 py-2 text-xs font-medium inline-flex items-center gap-2 cursor-pointer',
-                        selected && 'is-selected text-[var(--accent-primary)]',
+                        selected && 'is-selected text-[var(--accent-text)]',
                       )}
                     >
                       <StatusDot status={site.is_active === false ? 'idle' : 'ok'} />
@@ -2944,11 +3352,24 @@ export default function SettingsPage() {
               <div className="pt-3 border-t border-[var(--mp-hairline)] space-y-3">
                 <SettingSwitchTile
                   label="首次下载自动回填订阅属性"
+                  instant
+                  help={{
+                    summary: '剧集/番剧首次成功下载后，把该种子对应的制作组、分辨率等特征自动回填到订阅限定条件中。',
+                    recommended: '追更番剧建议开启，防止中途混入其它字幕组',
+                  }}
                   checked={Boolean(cfg.first_download_backfill)}
                   onCheckedChange={v => void toggleFirstDownloadBackfill(v)}
                 />
-                <div className={cn('space-y-2 transition-opacity', !cfg.first_download_backfill && 'opacity-50 pointer-events-none')}>
-                  <Label>回填属性字段</Label>
+                <div
+                  aria-disabled={!cfg.first_download_backfill}
+                  className={cn('space-y-2 transition-opacity', !cfg.first_download_backfill && 'opacity-50 pointer-events-none')}
+                >
+                  <div className="flex items-center gap-1.5">
+                    <Label className="mb-0">回填属性字段</Label>
+                    <span className="px-1.5 py-0.5 rounded bg-[var(--status-ok-soft)] text-[var(--status-ok)] text-[11px] font-medium leading-none">
+                      即时生效
+                    </span>
+                  </div>
                   <div className="flex flex-wrap gap-2">
                     {BACKFILL_FIELDS.map(item => {
                       const selected = backfillFields.includes(item.key)
@@ -2966,7 +3387,7 @@ export default function SettingsPage() {
                           }}
                           className={cn(
                             'mp-tile px-3 py-1.5 text-xs font-medium cursor-pointer',
-                            selected && 'is-selected text-[var(--accent-primary)]',
+                            selected && 'is-selected text-[var(--accent-text)]',
                           )}
                         >
                           {item.label}
@@ -2978,846 +3399,219 @@ export default function SettingsPage() {
               </div>
             </div>
           </SettingSectionCard>
+          </div>
         </div>
       )}
 
-      {/* ==================== Tab 6: 通知 ==================== */}
+      {/* ==================== Tab 6: 通知（宽屏两列：左 7 渠道+模板 | 右 5 场景开关+时段） ==================== */}
       {activeTab === 'notification' && (
-        <div className="space-y-4">
-          {/* 通知渠道实例卡片网格 */}
-          <SettingSectionCard
-            id="sec-notif-channels"
-            icon={<Bell />}
-            tone="accent"
-            title="通知渠道"
-            count={notifications.length}
-            highlighted={pulseSectionId === 'sec-notif-channels'}
-            actions={
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() =>
-                  setNotifModal({
-                    open: true,
-                    index: -1,
-                    item: createDefaultNotification('telegram', notifications.length),
-                  })
-                }
-              >
-                <Plus className="h-3.5 w-3.5" /> 添加通知渠道
-              </Button>
-            }
-          >
-            <ProgressiveGrid minItemWidth={256} gap={12}>
-              {notifications.map((ch, idx) => (
-                <NotificationChannelCard
-                  key={`${ch.name}-${idx}`}
-                  channel={ch}
-                  testing={testingNotifName === ch.name}
-                  dragProps={buildDragProps(
-                    'notifications',
-                    idx,
-                    notifications,
-                    setNotifications,
-                    'Notifications',
-                    '通知渠道',
-                  )}
-                  onEdit={() => {
-                    if (draggedRecentlyRef.current) return
-                    setNotifModal({ open: true, index: idx, item: ch })
-                  }}
-                  onTest={() => handleTestNotification(ch)}
-                  onDelete={() => requestDeleteNotification(idx)}
-                />
-              ))}
-              <AddInstanceCard
-                label="添加通知渠道"
-                hint="Telegram / 企业微信 / Webhook"
-                onClick={() =>
-                  setNotifModal({
-                    open: true,
-                    index: -1,
-                    item: createDefaultNotification('telegram', notifications.length),
-                  })
-                }
-              />
-            </ProgressiveGrid>
-          </SettingSectionCard>
-
-          {/* 场景通知开关矩阵 */}
-          <SettingSectionCard
-            id="sec-notif-matrix"
-            icon={<SlidersHorizontal />}
-            tone="info"
-            title="场景通知开关"
-            highlighted={pulseSectionId === 'sec-notif-matrix'}
-          >
-            <div className="mp-well overflow-hidden divide-y divide-[var(--mp-hairline)]">
-              {notifSwitches.map((item, idx) => (
-                <div
-                  key={item.mtype}
-                  className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
-                >
-                  <div className="min-w-0">
-                    <div className="text-[13px] font-medium text-[var(--fg-primary)]">{item.label}</div>
-                    <div className="text-[11.5px] text-[var(--fg-muted)]">{item.desc}</div>
-                  </div>
-                  <div className="mp-tab-groove inline-flex items-center gap-0.5 self-start sm:self-center shrink-0">
-                    {([
-                      { v: 'all' as const, label: '全部用户' },
-                      { v: 'admin' as const, label: '仅管理员' },
-                      { v: 'off' as const, label: '关闭' },
-                    ]).map(opt => (
-                      <button
-                        key={opt.v}
-                        type="button"
-                        onClick={() => {
-                          const next = notifSwitches.map((row, i) => (i === idx ? { ...row, action: opt.v } : row))
-                          setNotifSwitches(next)
-                          void persistSettingKey(
-                            'NotificationSwitchs',
-                            next.map(r => ({ mtype: r.mtype, action: r.action })),
-                            `${item.label}通知策略已更新`,
-                          )
-                        }}
-                        className={cn(
-                          'h-7 px-3 rounded-[6px] text-xs font-medium cursor-pointer border transition-colors',
-                          item.action === opt.v
-                            ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] border-[var(--mp-tab-active-border)]'
-                            : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                        )}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </SettingSectionCard>
-
-          {/* 通知消息模板（4 类场景模板编辑器入口） */}
-          <SettingSectionCard
-            id="sec-notif-templates"
-            icon={<MessageSquareText />}
-            tone="ok"
-            title="通知消息模板"
-            count={NOTIFICATION_TEMPLATE_METAS.length}
-            highlighted={pulseSectionId === 'sec-notif-templates'}
-            actions={
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => setNotifTemplateModal({ open: true, type: 'organizeSuccess' })}
-              >
-                <FileCode2 className="h-3.5 w-3.5" /> 模板编辑器
-              </Button>
-            }
-          >
-            <ProgressiveGrid minItemWidth={248} gap={12}>
-              {NOTIFICATION_TEMPLATE_METAS.map(meta => {
-                const entry = notificationTemplates[meta.key]
-                return (
-                  <button
-                    key={meta.key}
-                    type="button"
-                    onClick={() => setNotifTemplateModal({ open: true, type: meta.key })}
-                    className="group mp-tile text-left min-h-[70px] px-3.5 py-3 cursor-pointer flex flex-col justify-between gap-1.5"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[13.5px] font-semibold text-[var(--fg-primary)]">{meta.label}</span>
-                      <Badge tone="neutral">{meta.variables.length} 变量</Badge>
-                    </div>
-                    <div className="font-mono text-[11px] text-[var(--fg-secondary)] truncate bg-[var(--bg-surface)]/70 px-2 py-1 rounded">
-                      {entry?.title_template || meta.defaultTitle}
-                    </div>
-                  </button>
-                )
-              })}
-            </ProgressiveGrid>
-          </SettingSectionCard>
-
-          {/* 发送时间段 */}
-          <SettingSectionCard
-            id="sec-notif-schedule"
-            icon={<Clock />}
-            tone="neutral"
-            title="通知发送时段"
-            subtitle="时段外静默免打扰"
-            highlighted={pulseSectionId === 'sec-notif-schedule'}
-            actions={
-              <Button
-                size="sm"
-                variant="primary"
-                loading={savingSection === 'sec-notif-schedule'}
-                onClick={() =>
-                  persistEnvPatch(
-                    { MESSAGER_TIME_RANGE: `${cfg.notify_start_time}-${cfg.notify_end_time}` },
-                    '通知发送时段已保存',
-                    'sec-notif-schedule',
-                  )
-                }
-              >
-                <Save className="h-3.5 w-3.5" /> 保存
-              </Button>
-            }
-          >
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <Label>允许推送开始时间</Label>
-                <Input
-                  type="time"
-                  value={cfg.notify_start_time}
-                  onChange={e => setField('notify_start_time', e.target.value)}
-                  className="font-mono"
-                />
-              </div>
-              <div>
-                <Label>允许推送结束时间</Label>
-                <Input
-                  type="time"
-                  value={cfg.notify_end_time}
-                  onChange={e => setField('notify_end_time', e.target.value)}
-                  className="font-mono"
-                />
-              </div>
-            </div>
-          </SettingSectionCard>
-        </div>
-      )}
-
-      {/* ==================== Tab 7: 115 & 302 反代 ==================== */}
-      {activeTab === 'cloud' && (
-        <div className="space-y-4">
-          {/* 115 速率与防风控 (CloudGuard) */}
-          <SettingSectionCard
-            id="sec-cloud-u115"
-            icon={<Cloud />}
-            tone="info"
-            title="115 速率与防风控"
-            highlighted={pulseSectionId === 'sec-cloud-u115'}
-            actions={
-              <>
-                <Button size="sm" variant="secondary" onClick={() => open115QrModal('oauth')}>
-                  <QrCode className="h-3.5 w-3.5" /> 授权 / 扫码
-                </Button>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  loading={savingSection === 'sec-cloud-u115'}
-                  onClick={async () => {
-                    setSavingSection('sec-cloud-u115')
-                    try {
-                      await Promise.all([
-                        api.post('system/setting/U115StrmConfig', {
-                          ...(settingsBundleQ.data?.u115StrmConfig && typeof settingsBundleQ.data.u115StrmConfig === 'object'
-                            ? settingsBundleQ.data.u115StrmConfig
-                            : {}),
-                          channel_priority: cfg.u115_channel_priority,
-                          api_qps: Number(cfg.u115_api_qps) || 3,
-                          downurl_qps: Number(cfg.u115_downurl_qps) || 1,
-                          cloudguard_cooldown_min: Number(cfg.cloudguard_cooldown_min) || 15,
-                        }),
-                        api.post('system/env', {
-                          U115_AUTH_MODE: cfg.u115_channel_priority,
-                          U115_QPS_LIMIT: Number(cfg.u115_api_qps) || 3,
-                          U115_DOWNURL_QPS: Number(cfg.u115_downurl_qps) || 1,
-                        }),
-                      ])
-                      toast.success('115 速率与 CloudGuard 参数已保存')
-                      void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
-                    } catch (err) {
-                      toast.error(err instanceof Error ? err.message : '保存失败')
-                    } finally {
-                      setSavingSection(null)
-                    }
-                  }}
-                >
-                  <Save className="h-3.5 w-3.5" /> 保存
-                </Button>
-              </>
-            }
-          >
-            <div className="space-y-4">
-              {cloudGuardQ.data && (
-                <div className="mp-well px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs">
-                  <div className="flex items-center gap-2 flex-wrap min-w-0">
-                    <StatusDot
-                      status={
-                        cloudGuardQ.data.state === 'healthy'
-                          ? 'ok'
-                          : cloudGuardQ.data.state === 'cooldown'
-                            ? 'err'
-                            : 'warn'
-                      }
-                    />
-                    <span className="font-medium text-[var(--fg-primary)]">
-                      CloudGuard：
-                      {cloudGuardQ.data.state === 'healthy'
-                        ? '正常'
-                        : cloudGuardQ.data.state === 'cooldown'
-                          ? '429 冷却中'
-                          : '降级'}
-                    </span>
-                    <Badge tone="neutral">{formatCloudChannelLabel(cloudGuardQ.data.active_channel)}</Badge>
-                    {cloudGuardQ.data.account?.user_name && (
-                      <>
-                        <span className="text-[var(--fg-muted)]">·</span>
-                        <span className="font-medium text-[var(--fg-primary)] truncate mp-privacy">
-                          {cloudGuardQ.data.account.user_name}
-                        </span>
-                        {cloudGuardQ.data.account.vip_level && (
-                          <Badge tone="info">{cloudGuardQ.data.account.vip_level}</Badge>
-                        )}
-                      </>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-3 font-mono text-[11px] text-[var(--fg-muted)] tabular-nums shrink-0">
-                    {(cloudGuardQ.data.account?.total || 0) > 0 && (
-                      <span>
-                        剩余 {cloudGuardQ.data.account?.remain_format || formatBytes(cloudGuardQ.data.account?.available || 0)}
-                      </span>
-                    )}
-                    <span>
-                      P0:{cloudGuardQ.data.p0_queue ?? 0} · P1:{cloudGuardQ.data.p1_queue ?? 0} · P2:{cloudGuardQ.data.p2_queue ?? 0}
-                    </span>
-                  </div>
-                </div>
-              )}
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                <div>
-                  <Label>直链通道优先级</Label>
-                  <Select
-                    value={cfg.u115_channel_priority}
-                    onValueChange={v => setField('u115_channel_priority', v)}
-                    options={[
-                      { value: 'cookie_first', label: 'Cookie 优先，OpenAPI 兜底' },
-                      { value: 'openapi_first', label: 'OpenAPI 优先，Cookie 兜底' },
-                      { value: 'openapi_only', label: '仅 OpenAPI' },
-                    ]}
-                  />
-                </div>
-                <div>
-                  <Label>目录 QPS 限流</Label>
-                  <NumberInput
-                    min={1}
-                    unit="/s"
-                    value={cfg.u115_api_qps}
-                    onValueChange={v => setField('u115_api_qps', v)}
-                  />
-                </div>
-                <div>
-                  <Label>直链 QPS 限流</Label>
-                  <NumberInput
-                    min={1}
-                    unit="/s"
-                    value={cfg.u115_downurl_qps}
-                    onValueChange={v => setField('u115_downurl_qps', v)}
-                  />
-                </div>
-                <div>
-                  <Label>429 风控冷却</Label>
-                  <NumberInput
-                    min={1}
-                    unit="分钟"
-                    value={cfg.cloudguard_cooldown_min}
-                    onValueChange={v => setField('cloudguard_cooldown_min', v)}
-                  />
-                </div>
-              </div>
-            </div>
-          </SettingSectionCard>
-
-          {/* 115 秒传与上传策略 */}
-          <SettingSectionCard
-            id="sec-cloud-upload-policy"
-            icon={<Upload />}
-            tone="accent"
-            title="115 秒传与上传策略"
-            highlighted={pulseSectionId === 'sec-cloud-upload-policy'}
-            actions={
-              <Button
-                size="sm"
-                variant="primary"
-                loading={savingSection === 'sec-cloud-upload-policy'}
-                onClick={async () => {
-                  setSavingSection('sec-cloud-upload-policy')
-                  try {
-                    const res = await api.put<{ success?: boolean; message?: string }>(
-                      'cloud115/upload-policy',
-                      uploadPolicy,
-                    )
-                    if (res?.success === false) {
-                      toast.error(res.message || '保存 115 上传策略失败')
-                    } else {
-                      toast.success(res?.message || '115 秒传与上传策略已保存')
-                      void queryClient.invalidateQueries({ queryKey: ['cloud115', 'upload-policy'] })
-                    }
-                  } catch (err) {
-                    toast.error(err instanceof Error ? err.message : '保存 115 上传策略失败')
-                  } finally {
-                    setSavingSection(null)
-                  }
-                }}
-              >
-                <Save className="h-3.5 w-3.5" /> 保存
-              </Button>
-            }
-          >
-            <div className="space-y-4">
-              <div className="space-y-2">
-                <Label>未命中秒传处理方案</Label>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
-                  {(
-                    [
-                      { value: 'direct', title: '立即上传', desc: '未命中秒传直接走 OSS 分片上传' },
-                      { value: 'delay_then_upload', title: '延迟重试秒传', desc: '先挂起重试秒传，超时后再上传' },
-                      { value: 'rapid_only', title: '仅允许秒传', desc: '未命中跳过，不消耗上行带宽' },
-                    ] as const
-                  ).map(opt => {
-                    const active = uploadPolicy.non_rapid_strategy === opt.value
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => setUploadPolicy(prev => ({ ...prev, non_rapid_strategy: opt.value }))}
-                        className={cn(
-                          'rounded-xl px-3.5 py-2.5 text-left transition-colors cursor-pointer border',
-                          active
-                            ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/45'
-                            : 'bg-[var(--surface-recessed)]/65 border-transparent hover:bg-[var(--tile-hover-bg)]',
-                        )}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span
-                            className={cn(
-                              'text-[13px] font-semibold',
-                              active ? 'text-[var(--accent-primary)]' : 'text-[var(--fg-primary)]',
-                            )}
-                          >
-                            {opt.title}
-                          </span>
-                          {opt.value === 'delay_then_upload' && (
-                            <Badge tone={active ? 'accent' : 'neutral'} className="text-[10px]">
-                              推荐
-                            </Badge>
-                          )}
-                        </div>
-                        <p className="mt-1 text-[11.5px] text-[var(--fg-muted)]">{opt.desc}</p>
-                      </button>
-                    )
-                  })}
-                </div>
-              </div>
-
-              <div
-                className={cn(
-                  'mp-well p-3.5 space-y-3 transition-opacity',
-                  uploadPolicy.non_rapid_strategy !== 'delay_then_upload' && 'opacity-50',
-                )}
-              >
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-                  <div>
-                    <Label>延迟上传等待</Label>
-                    <NumberInput
-                      min={0}
-                      unit="秒"
-                      disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
-                      value={uploadPolicy.delay_upload_seconds}
-                      onValueChange={v => setUploadPolicy(prev => ({ ...prev, delay_upload_seconds: v }))}
-                    />
-                  </div>
-                  <div>
-                    <Label>秒传重试间隔</Label>
-                    <NumberInput
-                      min={10}
-                      unit="秒"
-                      disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
-                      value={uploadPolicy.instant_check_interval}
-                      onValueChange={v => setUploadPolicy(prev => ({ ...prev, instant_check_interval: v }))}
-                    />
-                  </div>
-                  <div>
-                    <Label>最大秒传重试</Label>
-                    <NumberInput
-                      min={0}
-                      max={50}
-                      unit="次"
-                      disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
-                      value={uploadPolicy.instant_check_count}
-                      onValueChange={v => setUploadPolicy(prev => ({ ...prev, instant_check_count: v }))}
-                    />
-                  </div>
-                  <div>
-                    <Label>小文件直传阈值</Label>
-                    <NumberInput
-                      min={0}
-                      unit="MB"
-                      disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
-                      value={uploadPolicy.small_file_threshold_mb}
-                      onValueChange={v => setUploadPolicy(prev => ({ ...prev, small_file_threshold_mb: v }))}
-                    />
-                  </div>
-                </div>
-
-                <SettingSwitchTile
-                  label="等待上传期间先生成本地 STRM"
-                  disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
-                  checked={uploadPolicy.pre_upload_local_strm}
-                  onCheckedChange={checked => setUploadPolicy(prev => ({ ...prev, pre_upload_local_strm: checked }))}
-                />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 items-end">
-                <div>
-                  <Label>最大并发上传</Label>
-                  <NumberInput
-                    min={1}
-                    max={6}
-                    value={uploadPolicy.max_upload_tasks}
-                    onValueChange={v => setUploadPolicy(prev => ({ ...prev, max_upload_tasks: v }))}
-                  />
-                </div>
-                <div>
-                  <Label>失败自动重试</Label>
-                  <NumberInput
-                    min={0}
-                    max={10}
-                    unit="次"
-                    value={uploadPolicy.upload_retry_count}
-                    onValueChange={v => setUploadPolicy(prev => ({ ...prev, upload_retry_count: v }))}
-                  />
-                </div>
-                <div>
-                  <Label>失败重试间隔</Label>
-                  <NumberInput
-                    min={5}
-                    unit="秒"
-                    value={uploadPolicy.upload_retry_interval}
-                    onValueChange={v => setUploadPolicy(prev => ({ ...prev, upload_retry_interval: v }))}
-                  />
-                </div>
-                <SettingSwitchTile
-                  label="上传前预校验秒传"
-                  checked={uploadPolicy.check_instant_upload}
-                  onCheckedChange={checked => setUploadPolicy(prev => ({ ...prev, check_instant_upload: checked }))}
-                />
-              </div>
-            </div>
-          </SettingSectionCard>
-
-          {/* Neo-Warp 302 反代与起播预热 */}
-          <SettingSectionCard
-            id="sec-cloud-neowarp"
-            icon={<Zap />}
-            tone="accent"
-            title="Neo-Warp 302 反代"
-            highlighted={pulseSectionId === 'sec-cloud-neowarp'}
-            actions={
-              <>
-                <Button
-                  size="sm"
-                  variant={mediaProxyStatusQ.data?.running ? 'danger' : 'secondary'}
-                  loading={toggleNeoWarpMut.isPending}
-                  onClick={() => toggleNeoWarpMut.mutate(!mediaProxyStatusQ.data?.running)}
-                >
-                  {mediaProxyStatusQ.data?.running ? (
-                    <>
-                      <Square className="h-3 w-3" /> 停止反代
-                    </>
-                  ) : (
-                    <>
-                      <Play className="h-3 w-3" /> 启动反代
-                    </>
-                  )}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  loading={savingSection === 'sec-cloud-neowarp'}
-                  onClick={() => handleSaveNeoWarp('sec-cloud-neowarp')}
-                >
-                  <Save className="h-3.5 w-3.5" /> 保存
-                </Button>
-              </>
-            }
-          >
-            <div className="space-y-4">
-              <div className="mp-well px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-2">
-                  <StatusDot status={mediaProxyStatusQ.data?.running ? 'ok' : 'idle'} pulse={mediaProxyStatusQ.data?.running} />
-                  <span className="font-medium text-[var(--fg-primary)]">
-                    Neo-Warp 引擎：{mediaProxyStatusQ.data?.running ? '运行中' : '未启动'}
-                  </span>
-                </div>
-                {mediaProxyStatusQ.data?.metrics && (
-                  <span className="font-mono text-[11px] text-[var(--fg-muted)] tabular-nums">
-                    今日 302：{mediaProxyStatusQ.data.metrics.requests_today ?? 0} · 命中率：
-                    {Math.round((mediaProxyStatusQ.data.metrics.redirect_hit_rate ?? 0) * 100)}% · 平均延迟：
-                    {Number(mediaProxyStatusQ.data.metrics.avg_latency_ms ?? 0).toFixed(1)}ms
-                  </span>
-                )}
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-                <div>
-                  <Label>监听端口</Label>
-                  <NumberInput
-                    min={1}
-                    max={65535}
-                    value={cfg.neowarp_port}
-                    onValueChange={v => setField('neowarp_port', v)}
-                  />
-                </div>
-                <div>
-                  <Label>上游服务器类型</Label>
-                  <Select
-                    value={cfg.neowarp_server_type}
-                    onValueChange={v => setField('neowarp_server_type', v)}
-                    options={[
-                      { value: 'emby', label: 'Emby' },
-                      { value: 'jellyfin', label: 'Jellyfin' },
-                    ]}
-                  />
-                </div>
-                <div className="sm:col-span-2">
-                  <Label>上游 Emby / Jellyfin 地址</Label>
-                  <div className="flex gap-2">
-                    <Input
-                      value={cfg.neowarp_upstream_url}
-                      onChange={e => setField('neowarp_upstream_url', e.target.value)}
-                      placeholder="http://192.168.1.10:8096"
-                      className="font-mono text-xs flex-1 mp-privacy"
-                    />
-                    {warpEligibleServers.length > 0 && (
-                      <Select
-                        value=""
-                        placeholder="从媒体服填入"
-                        onValueChange={name => {
-                          const found = warpEligibleServers.find(s => s.name === name)
-                          if (found) {
-                            setField('neowarp_upstream_server', found.name)
-                            setField('neowarp_server_type', String(found.type || 'emby').toLowerCase())
-                            if (found.config?.host) setField('neowarp_upstream_url', found.config.host)
-                          }
-                        }}
-                        options={warpEligibleServers.map(s => ({ value: s.name, label: s.name }))}
-                        className="w-36 shrink-0"
-                      />
-                    )}
-                  </div>
-                </div>
-                <div className="sm:col-span-2 lg:col-span-4">
-                  <Label>直链前缀地址</Label>
-                  <Input
-                    value={cfg.redirect_base_url}
-                    onChange={e => setField('redirect_base_url', e.target.value)}
-                    placeholder="http://192.168.1.10:3001/redirect"
-                    className="font-mono text-xs mp-privacy"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 pt-2 border-t border-[var(--mp-hairline)]">
-                <div>
-                  <Label>直链分桶模式</Label>
-                  <Select
-                    value={cfg.neowarp_ip_bucket_mode}
-                    onValueChange={v => setField('neowarp_ip_bucket_mode', v)}
-                    options={[
-                      { value: 'server_egress', label: '单出口共享缓存' },
-                      { value: 'client_ip', label: '按客户端 IP 隔离' },
-                    ]}
-                  />
-                </div>
-                <div>
-                  <Label>下一集预热提前</Label>
-                  <NumberInput
-                    min={30}
-                    unit="秒"
-                    value={cfg.neowarp_lead_seconds}
-                    onValueChange={v => setField('neowarp_lead_seconds', v)}
-                  />
-                </div>
-                <div>
-                  <Label>客户端 UA 策略</Label>
-                  <Select
-                    value={cfg.neowarp_ua_mode}
-                    onValueChange={v => setField('neowarp_ua_mode', v)}
-                    options={[
-                      { value: 'off', label: '全部放行' },
-                      { value: 'whitelist', label: '仅放行白名单' },
-                      { value: 'blacklist', label: '拦截黑名单' },
-                    ]}
-                  />
-                </div>
-                <div>
-                  <Label>UA 匹配关键词（逗号分隔）</Label>
-                  <Input
-                    value={cfg.neowarp_ua_list}
-                    onChange={e => setField('neowarp_ua_list', e.target.value)}
-                    placeholder="Infuse,VidHub,SenPlayer"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                <SettingSwitchTile
-                  label="启用 Neo-Warp 302 反代"
-                  checked={Boolean(cfg.neowarp_enabled)}
-                  onCheckedChange={v => setField('neowarp_enabled', v)}
-                />
-                <SettingSwitchTile
-                  label="STRM 强制直连禁转码"
-                  checked={Boolean(cfg.neowarp_disable_strm_transcode)}
-                  onCheckedChange={v => setField('neowarp_disable_strm_transcode', v)}
-                />
-                <SettingSwitchTile
-                  label="命中缓存时阻断 ffprobe"
-                  checked={Boolean(cfg.neowarp_block_ffprobe)}
-                  onCheckedChange={v => setField('neowarp_block_ffprobe', v)}
-                />
-                <SettingSwitchTile
-                  label="Web 跨域与外置播放器"
-                  checked={Boolean(cfg.neowarp_web_cors_patch)}
-                  onCheckedChange={v => setField('neowarp_web_cors_patch', v)}
-                />
-                <SettingSwitchTile
-                  label="详情页预解析直链"
-                  checked={Boolean(cfg.neowarp_detail_preheat)}
-                  onCheckedChange={v => setField('neowarp_detail_preheat', v)}
-                />
-                <SettingSwitchTile
-                  label="Emby SRT 自动增强 ASS"
-                  checked={Boolean(cfg.neowarp_subtitle_srt_to_ass)}
-                  onCheckedChange={v => setField('neowarp_subtitle_srt_to_ass', v)}
-                />
-              </div>
-            </div>
-          </SettingSectionCard>
-
-          {/* STRM 规则与 LifeEvent 增量同步 */}
-          <SettingSectionCard
-            id="sec-cloud-strm"
-            icon={<RefreshCw />}
-            tone="neutral"
-            title="STRM 与 LifeEvent 同步"
-            highlighted={pulseSectionId === 'sec-cloud-strm'}
-            actions={
-              <>
+        <div key="settings-tab-notification" className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start mp-anim-tab-in">
+          {/* 左列：通知渠道 + 通知消息模板 */}
+          <div className="xl:col-span-7 space-y-4">
+            <SettingSectionCard
+              id="sec-notif-channels"
+              icon={<Bell />}
+              tone="accent"
+              title="通知渠道"
+              count={notifications.length}
+              highlighted={pulseSectionId === 'sec-notif-channels'}
+              actions={
                 <Button
                   size="sm"
                   variant="secondary"
                   onClick={() =>
-                    api
-                      .post('cloud/lifeevent/sync')
-                      .then(() => toast.success('已触发 115 LifeEvent 增量同步'))
-                      .catch(err => toast.error(err instanceof Error ? err.message : '触发同步失败'))
+                    setNotifModal({
+                      open: true,
+                      index: -1,
+                      item: createDefaultNotification('telegram', notifications.length),
+                    })
                   }
                 >
-                  <RefreshCw className="h-3.5 w-3.5" /> 立即同步
+                  <Plus className="h-3.5 w-3.5" /> 添加通知渠道
                 </Button>
+              }
+            >
+              <ProgressiveGrid minItemWidth={240} gap={12}>
+                {notifications.map((ch, idx) => (
+                  <NotificationChannelCard
+                    key={`${ch.name}-${idx}`}
+                    channel={ch}
+                    testing={testingNotifName === ch.name}
+                    dragProps={buildDragProps(
+                      'notifications',
+                      idx,
+                      notifications,
+                      setNotifications,
+                      'Notifications',
+                      '通知渠道',
+                    )}
+                    onEdit={() => {
+                      if (draggedRecentlyRef.current) return
+                      setNotifModal({ open: true, index: idx, item: ch })
+                    }}
+                    onTest={() => handleTestNotification(ch)}
+                    onDelete={() => requestDeleteNotification(idx)}
+                  />
+                ))}
+                <AddInstanceCard
+                  label="添加通知渠道"
+                  hint="Telegram / 企业微信 / Webhook"
+                  onClick={() =>
+                    setNotifModal({
+                      open: true,
+                      index: -1,
+                      item: createDefaultNotification('telegram', notifications.length),
+                    })
+                  }
+                />
+              </ProgressiveGrid>
+            </SettingSectionCard>
+
+            <SettingSectionCard
+              id="sec-notif-templates"
+              icon={<MessageSquareText />}
+              tone="ok"
+              title="通知消息模板"
+              count={NOTIFICATION_TEMPLATE_METAS.length}
+              highlighted={pulseSectionId === 'sec-notif-templates'}
+              actions={
                 <Button
                   size="sm"
-                  variant="primary"
-                  loading={savingSection === 'sec-cloud-strm'}
-                  onClick={() =>
-                    persistSettingKey(
-                      'U115StrmConfig',
-                      {
-                        ...(settingsBundleQ.data?.u115StrmConfig && typeof settingsBundleQ.data.u115StrmConfig === 'object'
-                          ? settingsBundleQ.data.u115StrmConfig
-                          : {}),
-                        strm_output_dir: cfg.dir_strm_output,
-                        strm_url_template: cfg.dir_strm_template,
-                        strm_follow_subtitles: Boolean(cfg.strm_follow_subtitles),
-                        bdmv_main_stream_strm: Boolean(cfg.bdmv_main_stream_strm),
-                        lifeevent_interval_sec: Number(cfg.lifeevent_interval_sec) || 120,
-                        audit_12libs_cron: cfg.audit_12libs_cron,
-                      },
-                      'STRM 与 LifeEvent 同步策略已保存',
-                      'sec-cloud-strm',
-                    )
-                  }
+                  variant="secondary"
+                  onClick={() => setNotifTemplateModal({ open: true, type: 'organizeSuccess' })}
+                >
+                  <FileCode2 className="h-3.5 w-3.5" /> 模板编辑器
+                </Button>
+              }
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {NOTIFICATION_TEMPLATE_METAS.map(meta => {
+                  const entry = notificationTemplates[meta.key]
+                  return (
+                    <button
+                      key={meta.key}
+                      type="button"
+                      onClick={() => setNotifTemplateModal({ open: true, type: meta.key })}
+                      className="group mp-tile text-left min-h-[70px] px-3.5 py-3 cursor-pointer flex flex-col justify-between gap-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[13.5px] font-semibold text-[var(--fg-primary)]">{meta.label}</span>
+                        <Badge tone="neutral">{meta.variables.length} 变量</Badge>
+                      </div>
+                      <div className="font-mono text-[11px] text-[var(--fg-secondary)] truncate bg-[var(--bg-surface)]/70 px-2 py-1 rounded">
+                        {entry?.title_template || meta.defaultTitle}
+                      </div>
+                    </button>
+                  )
+                })}
+              </div>
+            </SettingSectionCard>
+          </div>
+
+          {/* 右列：场景通知开关 + 通知发送时段 */}
+          <div className="xl:col-span-5 space-y-4">
+            <SettingSectionCard
+              id="sec-notif-matrix"
+              icon={<SlidersHorizontal />}
+              tone="info"
+              title="场景通知开关"
+              instant
+              highlighted={pulseSectionId === 'sec-notif-matrix'}
+            >
+              <div className="mp-well overflow-hidden divide-y divide-[var(--mp-hairline)]">
+                {notifSwitches.map((item, idx) => (
+                  <div
+                    key={item.mtype}
+                    className="px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-medium text-[var(--fg-primary)]">{item.label}</div>
+                      <div className="text-[11px] text-[var(--fg-muted)]">{item.desc}</div>
+                    </div>
+                    <div className="mp-tab-groove inline-flex items-center gap-0.5 self-start sm:self-center shrink-0">
+                      {([
+                        { v: 'all' as const, label: '全部用户' },
+                        { v: 'admin' as const, label: '仅管理员' },
+                        { v: 'off' as const, label: '关闭' },
+                      ]).map(opt => (
+                        <button
+                          key={opt.v}
+                          type="button"
+                          onClick={() => {
+                            const next = notifSwitches.map((row, i) => (i === idx ? { ...row, action: opt.v } : row))
+                            setNotifSwitches(next)
+                            void persistSettingKey(
+                              'NotificationSwitchs',
+                              next.map(r => ({ mtype: r.mtype, action: r.action })),
+                              `${item.label}通知策略已更新`,
+                            )
+                          }}
+                          className={cn(
+                            'h-7 px-2.5 rounded-[6px] text-xs font-medium cursor-pointer border transition-colors',
+                            item.action === opt.v
+                              ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] border-[var(--mp-tab-active-border)]'
+                              : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
+                          )}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </SettingSectionCard>
+
+            <SettingSectionCard
+              id="sec-notif-schedule"
+              icon={<Clock />}
+              tone="neutral"
+              title="通知发送时段"
+              subtitle="时段外静默免打扰"
+              dirty={dirtyFlags.notifSchedule}
+              highlighted={pulseSectionId === 'sec-notif-schedule'}
+              actions={
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={!dirtyFlags.notifSchedule && savingSection !== 'sec-notif-schedule'}
+                  loading={savingSection === 'sec-notif-schedule'}
+                  onClick={() => void saveNotifScheduleSection()}
                 >
                   <Save className="h-3.5 w-3.5" /> 保存
                 </Button>
-              </>
-            }
-          >
-            <div className="space-y-4">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              }
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
-                  <Label>STRM 本地输出根目录</Label>
-                  <div className="flex items-center gap-1.5">
-                    <Input
-                      value={cfg.dir_strm_output}
-                      onChange={e => setField('dir_strm_output', e.target.value)}
-                      placeholder="/media/strm"
-                      className="font-mono text-xs flex-1 min-w-0"
-                    />
-                    <Button
-                      type="button"
-                      size="icon"
-                      variant="secondary"
-                      title="浏览并选择本地 STRM 输出根目录"
-                      aria-label="浏览并选择本地 STRM 输出根目录"
-                      className="h-8.5 w-8.5 shrink-0"
-                      onClick={() => setStrmOutputPickerOpen(true)}
-                    >
-                      <FolderOpen className="h-3.5 w-3.5" />
-                    </Button>
-                  </div>
-                </div>
-                <div>
-                  <Label>STRM 访问基址 / URL 模板（留空自动生成含文件名完整 HTTP URL）</Label>
+                  <Label htmlFor="setting-notify-start">允许推送开始时间</Label>
                   <Input
-                    value={cfg.dir_strm_template}
-                    onChange={e => setField('dir_strm_template', e.target.value)}
-                    placeholder="http://192.168.x.x:3801/redirect"
-                    className="font-mono text-xs"
+                    id="setting-notify-start"
+                    type="time"
+                    value={cfg.notify_start_time}
+                    onChange={e => setField('notify_start_time', e.target.value)}
+                    className="font-mono"
                   />
                 </div>
                 <div>
-                  <Label>LifeEvent 轮询间隔</Label>
-                  <NumberInput
-                    min={30}
-                    unit="秒"
-                    value={cfg.lifeevent_interval_sec}
-                    onValueChange={v => setField('lifeevent_interval_sec', v)}
-                  />
-                </div>
-                <div>
-                  <Label>12 子库定时巡检 Cron</Label>
+                  <Label htmlFor="setting-notify-end">允许推送结束时间</Label>
                   <Input
-                    value={cfg.audit_12libs_cron}
-                    onChange={e => setField('audit_12libs_cron', e.target.value)}
-                    placeholder="0 4 * * *"
-                    className="font-mono text-xs"
+                    id="setting-notify-end"
+                    type="time"
+                    value={cfg.notify_end_time}
+                    onChange={e => setField('notify_end_time', e.target.value)}
+                    className="font-mono"
                   />
                 </div>
               </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <SettingSwitchTile
-                  label="上传 115 时伴生外挂字幕同步至 STRM 同目录"
-                  checked={Boolean(cfg.strm_follow_subtitles)}
-                  onCheckedChange={v => setField('strm_follow_subtitles', v)}
-                />
-                <SettingSwitchTile
-                  label="为单正片 BDMV 生成主 m2ts 播放 STRM"
-                  checked={Boolean(cfg.bdmv_main_stream_strm)}
-                  onCheckedChange={v => setField('bdmv_main_stream_strm', v)}
-                />
-              </div>
-            </div>
-          </SettingSectionCard>
+            </SettingSectionCard>
+          </div>
         </div>
       )}
 
-      {/* ==================== Tab 8: 服务 & 自检 ==================== */}
+      {/* ==================== Tab 7: 服务 & 自检（通栏上下双卡，内部三列高密度卡片网格） ==================== */}
       {activeTab === 'service' && (
-        <div className="space-y-4">
+        <div key="settings-tab-service" className="space-y-4 mp-anim-tab-in">
           {/* 定时服务 */}
           <SettingSectionCard
             id="sec-system-scheduler"
@@ -3844,49 +3638,80 @@ export default function SettingsPage() {
               {(schedulesQ.data || []).length === 0 ? (
                 <div className="mp-well px-4 py-6 text-center text-xs text-[var(--fg-muted)]">暂无运行中的定时作业</div>
               ) : (
-                <div className="mp-well overflow-hidden divide-y divide-[var(--mp-hairline)]">
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
                   {(schedulesQ.data || []).map(job => (
-                    <div key={job.id} className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <StatusDot status={job.status === 'running' ? 'accent' : 'ok'} pulse={job.status === 'running'} />
-                        <span className="truncate font-medium text-[var(--fg-primary)]">{job.name}</span>
+                    <div
+                      key={job.id}
+                      className="mp-well px-3 py-2.5 flex items-center justify-between gap-2.5 min-w-0 hover:bg-[var(--tile-hover-bg)] transition-colors"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                        <StatusDot
+                          status={job.status === 'running' ? 'accent' : 'ok'}
+                          pulse={job.status === 'running'}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[13px] font-medium text-[var(--fg-primary)] truncate" title={job.name}>
+                            {job.name}
+                          </div>
+                          <div
+                            className="mt-0.5 font-mono text-[11px] text-[var(--fg-muted)] tabular-nums truncate"
+                            title={job.next_run}
+                          >
+                            {job.next_run || '—'}
+                          </div>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-3 shrink-0">
-                        <span className="font-mono text-[11px] text-[var(--fg-muted)] tabular-nums">{job.next_run}</span>
-                        <Button
-                          size="xs"
-                          variant="secondary"
-                          loading={runningJobId === job.id}
-                          onClick={() => runSchedulerMut.mutate({ id: job.id, name: job.name })}
-                          title="立即运行"
-                        >
-                          <Play className="h-3 w-3" /> 运行
-                        </Button>
-                      </div>
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        className="shrink-0"
+                        loading={runningJobId === job.id}
+                        onClick={() => runSchedulerMut.mutate({ id: job.id, name: job.name })}
+                        title="立即运行"
+                      >
+                        <Play className="h-3 w-3" /> 运行
+                      </Button>
                     </div>
                   ))}
                 </div>
               )}
 
               {(scheduleHistoryQ.data || []).length > 0 && (
-                <div className="space-y-1.5">
-                  <div className="text-[11px] font-medium text-[var(--fg-muted)] px-0.5">最近执行记录</div>
-                  <div className="mp-well overflow-hidden divide-y divide-[var(--mp-hairline)]">
+                <div className="space-y-2 pt-2 border-t border-[var(--mp-hairline)]">
+                  <div className="flex items-center justify-between px-0.5">
+                    <span className="text-[11.5px] font-medium text-[var(--fg-muted)]">最近执行记录</span>
+                    <span className="text-[11px] font-mono text-[var(--fg-muted)] tabular-nums">
+                      最近 {(scheduleHistoryQ.data || []).length} 条
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
                     {(scheduleHistoryQ.data || []).map((row, idx) => {
                       const failed = row.status === 'failed' || row.status === 'error'
                       return (
                         <div
                           key={`${row.id ?? row.job_id ?? idx}-${idx}`}
-                          className="px-3.5 py-2 flex items-center justify-between gap-3 text-[11.5px]"
+                          className={cn(
+                            'mp-well px-3 py-2 flex items-center justify-between gap-2.5 text-[11.5px] min-w-0',
+                            failed && 'bg-[color-mix(in_srgb,var(--status-err)_6%,transparent)]',
+                          )}
                         >
-                          <div className="flex items-center gap-2 min-w-0">
+                          <div className="flex items-center gap-2 min-w-0 flex-1">
                             <StatusDot status={failed ? 'err' : 'ok'} />
-                            <span className="truncate text-[var(--fg-primary)]">{row.job_name || row.job_id}</span>
-                            {failed && row.error && (
-                              <span className="truncate text-[var(--status-err)]">{row.error}</span>
-                            )}
+                            <div className="min-w-0 flex-1">
+                              <div
+                                className="truncate font-medium text-[var(--fg-primary)]"
+                                title={row.job_name || row.job_id}
+                              >
+                                {row.job_name || row.job_id}
+                              </div>
+                              {failed && row.error && (
+                                <div className="truncate text-[11px] text-[var(--status-err)]" title={row.error}>
+                                  {row.error}
+                                </div>
+                              )}
+                            </div>
                           </div>
-                          <div className="flex items-center gap-2.5 shrink-0 font-mono text-[11px] text-[var(--fg-muted)] tabular-nums">
+                          <div className="flex items-center gap-2 shrink-0 font-mono text-[11px] text-[var(--fg-muted)] tabular-nums">
                             {typeof row.duration_ms === 'number' && <span>{row.duration_ms}ms</span>}
                             <span>{row.finished_at || row.started_at || '—'}</span>
                           </div>
@@ -3935,7 +3760,7 @@ export default function SettingsPage() {
                 点击右上角「运行自检」开始检测系统连通性
               </div>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
                 {(healthModulesQ.data || []).map(mod => {
                   const st = moduleCheckMap[mod.id]
                   const status = st?.status || 'idle'
@@ -3943,14 +3768,16 @@ export default function SettingsPage() {
                     <div
                       key={mod.id}
                       className={cn(
-                        'mp-well px-3.5 py-2.5 flex items-center justify-between gap-3',
-                        status === 'error' && 'bg-[color-mix(in_srgb,var(--status-err)_6%,transparent)]',
+                        'mp-well px-3 py-2.5 flex items-center justify-between gap-2.5 min-w-0 transition-colors',
+                        status === 'error'
+                          ? 'bg-[color-mix(in_srgb,var(--status-err)_6%,transparent)]'
+                          : 'hover:bg-[var(--tile-hover-bg)]',
                       )}
                     >
                       <div className="flex items-center gap-2.5 min-w-0 flex-1">
                         <span className="shrink-0">
                           {status === 'checking' ? (
-                            <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-primary)]" />
+                            <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-text)]" />
                           ) : status === 'ok' ? (
                             <CheckCircle2 className="h-4 w-4 text-[var(--status-ok)]" />
                           ) : status === 'error' ? (
@@ -3965,7 +3792,7 @@ export default function SettingsPage() {
                           </div>
                           <div
                             className={cn(
-                              'text-[11px] truncate',
+                              'mt-0.5 text-[11px] truncate',
                               status === 'error' ? 'text-[var(--status-err)]' : 'text-[var(--fg-muted)]',
                             )}
                             title={st?.message || (mod.configured ? '待检测' : '未配置')}
@@ -3974,7 +3801,7 @@ export default function SettingsPage() {
                           </div>
                         </div>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex items-center gap-1.5 shrink-0">
                         {typeof st?.latencyMs === 'number' && (
                           <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
                             {st.latencyMs}ms
@@ -4014,8 +3841,13 @@ export default function SettingsPage() {
         initial={msModal.item}
         isNew={msModal.index < 0}
         saving={savingSection === 'ms-modal'}
+        plexLocalRefresh={Boolean(cfg.plex_local_refresh)}
         onOpenChange={open => setMsModal(prev => ({ ...prev, open }))}
         onSave={handleSaveMediaServer}
+        onNavigateSyncDelete={() => {
+          setMsModal({ open: false, index: -1, item: null })
+          navigate('/cloud?tab=sync-delete')
+        }}
       />
 
       <StorageModal
@@ -4082,17 +3914,6 @@ export default function SettingsPage() {
       <CategoryYamlModal open={categoryModalOpen} onOpenChange={setCategoryModalOpen} />
       <FilterPkModal open={filterPkModalOpen} ruleGroups={ruleGroupNames} onOpenChange={setFilterPkModalOpen} />
       <NeoLexSandboxModal open={neolexModalOpen} onOpenChange={setNeolexModalOpen} />
-      <Cloud115QrModal
-        open={cloud115QrModal.open}
-        initialMode={cloud115QrModal.mode}
-        onOpenChange={open => setCloud115QrModal(prev => ({ ...prev, open }))}
-        onAuthorized={() => {
-          void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
-          void queryClient.invalidateQueries({ queryKey: ['dashboard', 'storage'] })
-          void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u115'] })
-          void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
-        }}
-      />
 
       <RuleShareModal
         open={ruleShareModal.open}
@@ -4151,33 +3972,29 @@ export default function SettingsPage() {
         }}
       />
 
-      <StoragePathPickerDialog
-        open={strmOutputPickerOpen}
-        onOpenChange={setStrmOutputPickerOpen}
-        storage="local"
-        initialPath={String(cfg.dir_strm_output || '').trim() || '/'}
-        storageOptions={[{ value: 'local', label: '本地存储' }]}
-        title="选择 STRM 本地输出根目录"
-        description="选择本地存放 .strm 镜像目录树的根文件夹。"
-        allowClear={false}
-        onSelect={({ path }) => {
-          setField('dir_strm_output', path)
-          setStrmOutputPickerOpen(false)
-        }}
-      />
-
-      <ConfirmDialog
+      <DangerConfirmDialog
         open={Boolean(pendingDelete)}
         onOpenChange={open => {
           if (!open && !deletingConfirm) setPendingDelete(null)
         }}
         title={pendingDelete?.title || '确认删除'}
         description={pendingDelete?.description}
+        impacts={['该配置项将立即从系统生效列表移除且无法撤销']}
         confirmText="确认删除"
-        tone="danger"
         loading={deletingConfirm}
         onConfirm={executeConfirmedDelete}
       />
+
+      <UnsavedChangesBar
+        visible={isDirty}
+        count={dirtyCount}
+        saving={savingSection === 'all'}
+        saveText="全部保存"
+        discardText="放弃"
+        onSave={handleSaveAllDirty}
+        onDiscard={handleDiscardAll}
+      />
+      {guardDialog}
     </div>
   )
 }

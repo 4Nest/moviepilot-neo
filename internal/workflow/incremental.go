@@ -3,6 +3,7 @@ package workflow
 import (
 	"crypto/sha1"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -23,6 +24,34 @@ type IncrementalState struct {
 	BaselineTime   string           `json:"baseline_time"`
 	Seen           []string         `json:"seen"`
 	SeenAt         map[string]int64 `json:"seen_at,omitempty"`
+}
+
+// UnmarshalJSON 兼容反序列化存量 Python 增量基线（支持 seen_at 浮点秒时间戳及混合类型 seen）。
+func (s *IncrementalState) UnmarshalJSON(data []byte) error {
+	if isJSONNullOrEmpty(data) || !isJSONObject(data) {
+		return nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	var out IncrementalState
+	out.ScopeSignature = decodeFlexString(raw["scope_signature"])
+	out.BaselineTime = decodeFlexString(raw["baseline_time"])
+	out.Seen = decodeFlexStringSlice(raw["seen"], false)
+	if rawSeenAt, ok := raw["seen_at"]; ok && isJSONObject(rawSeenAt) {
+		var sm map[string]json.RawMessage
+		if json.Unmarshal(rawSeenAt, &sm) == nil && len(sm) > 0 {
+			out.SeenAt = make(map[string]int64, len(sm))
+			for k, v := range sm {
+				if ts, ok := decodeFlexInt64(v); ok {
+					out.SeenAt[k] = ts
+				}
+			}
+		}
+	}
+	*s = out
+	return nil
 }
 
 // ParseTorrentPubDate 解析多种常见种子发布时间字符串（标准格式 / ISO 8601 / RFC 2822）。

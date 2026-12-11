@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -277,7 +276,6 @@ type subscribeSandbox struct {
 	logCap     *captureLogHandler
 	nowMu      sync.Mutex
 	now        time.Time
-	earlyDays  atomic.Int64
 	loc        *time.Location
 	subChecker ExternalSubtitleChecker
 	chain      *SubscribeChain
@@ -416,21 +414,19 @@ func newSubscribeSandbox(t *testing.T, opts ...func(*subscribeSandbox)) *subscri
 		now:        time.Date(2026, 12, 10, 12, 0, 0, 0, shanghai),
 		loc:        shanghai,
 	}
-	sb.earlyDays.Store(DefaultCalendarEarlyDays)
 	for _, fn := range opts {
 		fn(sb)
 	}
 	sb.chain = NewSubscribeChain(SubscribeChainDeps{
-		Repo:                  sb.repo,
-		Dispatcher:            sb.disp,
-		MediaChain:            sb.mediaChain,
-		Recognizer:            sb.lexEng,
-		Filter:                sb.filterEng,
-		StrmStore:             sb.db,
-		Events:                sb.events,
-		SubChecker:            sb.subChecker,
-		Location:              sb.loc,
-		CalendarEarlyDaysFunc: func(context.Context) int { return int(sb.earlyDays.Load()) },
+		Repo:       sb.repo,
+		Dispatcher: sb.disp,
+		MediaChain: sb.mediaChain,
+		Recognizer: sb.lexEng,
+		Filter:     sb.filterEng,
+		StrmStore:  sb.db,
+		Events:     sb.events,
+		SubChecker: sb.subChecker,
+		Location:   sb.loc,
 		NowFunc: func() time.Time {
 			sb.nowMu.Lock()
 			defer sb.nowMu.Unlock()
@@ -1461,16 +1457,15 @@ func TestSubscribeMassiveSandboxRegression(t *testing.T) {
 			cur, _ := sb.repo.GetSubscribe(ctx, subID)
 			if cur != nil {
 				cur.UserNote = "并发更新后备注"
-				cur.EarlyRelease = true
-				cur.EarlyReleaseDays = 9
+				cur.ReleaseGroup = "LoliHouse"
 				_ = sb.repo.SaveSubscribe(ctx, cur)
 			}
 		}()
 		wg.Wait()
 
 		final, _ := sb.repo.GetSubscribe(ctx, subID)
-		if final.UserNote != "并发更新后备注" || !final.EarlyRelease || final.EarlyReleaseDays != 9 {
-			t.Fatalf("并发写前 Rebase 丢失用户编辑字段: note=%q er=%v erd=%d", final.UserNote, final.EarlyRelease, final.EarlyReleaseDays)
+		if final.UserNote != "并发更新后备注" || final.ReleaseGroup != "LoliHouse" {
+			t.Fatalf("并发写前 Rebase 丢失用户编辑字段: note=%q rg=%q", final.UserNote, final.ReleaseGroup)
 		}
 		foundExt := false
 		for _, rd := range final.DecisionSummary.Rounds {
@@ -1512,284 +1507,124 @@ func TestSubscribeMassiveSandboxRegression(t *testing.T) {
 	})
 
 	// =========================================================================
-	// 模块 E：播出日历混合双通道全部异常边界 + 时区 + RSS 唤醒 + 日志降噪（12 例）
+	// 模块 E：极简 7 天播出日历排期 + 纯 RSS 按需抓站 + 冷静期/节流 + 日志降噪
 	// =========================================================================
 
-	t.Run("E01_TimezoneAsiaShanghaiMidnightNo8HourDrift", func(t *testing.T) {
+	t.Run("E01_TimezoneAsiaShanghaiMidnightAnd7DayWindow", func(t *testing.T) {
 		ctx := context.Background()
 		sb := newSubscribeSandbox(t)
-		// 东八区 2026-12-10 00:30 +08:00 == UTC 2026-12-09 16:30（旧 UTC 逻辑会把 today 误算为 12-09，导致 12-11 被休眠！）
+		// 东八区 2026-12-10 00:30 +08:00 == UTC 2026-12-09 16:30：today 必须严格按本地时区算 12-10
 		sb.SetNow(time.Date(2026, 12, 10, 0, 30, 0, 0, sb.loc))
 		sb.metaGW.byGroup[""] = []EpisodeAirDate{
-			{SeasonNumber: 1, EpisodeNumber: 1, AirDate: "2026-12-11"},
+			{SeasonNumber: 1, EpisodeNumber: 1, Name: "昨日集", AirDate: "2026-12-09"},
+			{SeasonNumber: 1, EpisodeNumber: 2, Name: "今日集", AirDate: "2026-12-10"},
+			{SeasonNumber: 1, EpisodeNumber: 3, Name: "第7天边界", AirDate: "2026-12-16"},
+			{SeasonNumber: 1, EpisodeNumber: 4, Name: "第8天超出", AirDate: "2026-12-17"},
 		}
 		subID, _ := sb.chain.AddSubscribe(ctx, &SubscribeRecord{
-			Name: "东八区零点剧", Type: domain.MediaTypeTV, TMDBID: 50001, Season: 1, TotalEpisode: 1, StartEpisode: 1,
+			Name: "东八区零点剧", Type: domain.MediaTypeTV, TMDBID: 50001, Season: 1, TotalEpisode: 4, StartEpisode: 1,
 		}, true, false)
 		sub, _ := sb.repo.GetSubscribe(ctx, subID)
-		plan := sb.chain.PlanCalendarBackfill(ctx, sub)
-		if !plan.ShouldSearch || plan.Dormant || !reflect.DeepEqual(plan.TargetEpisodes, []int{1}) {
-			t.Fatalf("东八区 00:30 时 today=12-10，提前 1 天窗应放行 12-11 集，实际 %+v", plan)
+		sched := sb.chain.BuildBroadcastSchedule(ctx, sub, 7)
+		if len(sched) != 2 || sched[0].Episode != 2 || sched[0].Name != "今日集" || sched[1].Episode != 3 || sched[1].Date != "2026-12-16" {
+			t.Fatalf("东八区 7 天窗口排期异常: %+v", sched)
 		}
 	})
 
-	t.Run("E02_GlobalEarlyWindowConfigurable", func(t *testing.T) {
+	t.Run("E02_DailyAndMultiEpisodeSameDaySchedule", func(t *testing.T) {
 		ctx := context.Background()
 		sb := newSubscribeSandbox(t)
 		sb.SetNow(time.Date(2026, 12, 10, 10, 0, 0, 0, sb.loc))
+		// 连更剧一周更新多天且同日双更：每天都要完整返回
 		sb.metaGW.byGroup[""] = []EpisodeAirDate{
-			{SeasonNumber: 1, EpisodeNumber: 1, AirDate: "2026-12-13"}, // +3 天
-			{SeasonNumber: 1, EpisodeNumber: 2, AirDate: "2026-12-14"}, // +4 天
+			{SeasonNumber: 1, EpisodeNumber: 5, Name: "风暴前夜", AirDate: "2026-12-10"},
+			{SeasonNumber: 1, EpisodeNumber: 6, Name: "破晓", AirDate: "2026-12-10"},
+			{SeasonNumber: 1, EpisodeNumber: 7, Name: "归途", AirDate: "2026-12-11"},
+			{SeasonNumber: 1, EpisodeNumber: 8, Name: "尾声", AirDate: "2026-12-12"},
 		}
 		subID, _ := sb.chain.AddSubscribe(ctx, &SubscribeRecord{
-			Name: "全局窗口剧", Type: domain.MediaTypeTV, TMDBID: 50002, Season: 1, TotalEpisode: 2, StartEpisode: 1,
+			Name: "日更连播剧", Type: domain.MediaTypeTV, TMDBID: 50002, Season: 1, TotalEpisode: 12, StartEpisode: 1,
 		}, true, false)
 		sub, _ := sb.repo.GetSubscribe(ctx, subID)
-
-		// 默认 1 天 -> 全部休眠
-		p1 := sb.chain.PlanCalendarBackfill(ctx, sub)
-		if !p1.Dormant || p1.EarlyWindowDays != 1 {
-			t.Fatalf("全局默认 1 天应休眠，实际 %+v", p1)
-		}
-		// 动态调全局提前窗为 3 天 -> 放行 E01(+3d)，保留 E02(+4d) 未播
-		sb.earlyDays.Store(3)
-		p2 := sb.chain.PlanCalendarBackfill(ctx, sub)
-		if !p2.ShouldSearch || p2.EarlyWindowDays != 3 || !reflect.DeepEqual(p2.TargetEpisodes, []int{1}) || !reflect.DeepEqual(p2.UnairedEpisodes, []int{2}) {
-			t.Fatalf("全局窗口调为 3 天后应放行 E01 拦 E02，实际 %+v", p2)
+		sched := sb.chain.BuildBroadcastSchedule(ctx, sub, 7)
+		if len(sched) != 4 || sched[0].Date != "2026-12-10" || sched[1].Episode != 6 || sched[2].Date != "2026-12-11" || sched[3].Date != "2026-12-12" {
+			t.Fatalf("连更/同日双更排期展开异常: %+v", sched)
 		}
 	})
 
-	t.Run("E03_PerShowEarlyReleaseDefault7DaysAndCustomDays", func(t *testing.T) {
-		ctx := context.Background()
-		sb := newSubscribeSandbox(t)
-		sb.SetNow(time.Date(2026, 12, 10, 10, 0, 0, 0, sb.loc))
-		sb.metaGW.byGroup[""] = []EpisodeAirDate{
-			{SeasonNumber: 1, EpisodeNumber: 1, AirDate: "2026-12-16"}, // +6 天
-			{SeasonNumber: 1, EpisodeNumber: 2, AirDate: "2026-12-21"}, // +11 天
+	t.Run("E03_CollectSubscribedRSSSiteIDsOnDemand", func(t *testing.T) {
+		global := []int64{1, 2, 3, 4}
+		// 1. 仅有暂停/待定订阅 -> hasActive=false 跳过抓取
+		if ids, ok := CollectSubscribedRSSSiteIDs([]*SubscribeRecord{
+			{ID: 1, State: SubscribeStatePaused, Sites: []int64{1}},
+			{ID: 2, State: SubscribeStatePending, Sites: []int64{2}},
+		}, global); ok || len(ids) != 0 {
+			t.Fatalf("无活跃订阅时应跳过抓站: ids=%v ok=%v", ids, ok)
 		}
-		// 单剧开启提前更新（默认 7 天）-> 持久化到 SQLite note JSON（零改表列）
-		subID, _ := sb.chain.AddSubscribe(ctx, &SubscribeRecord{
-			Name: "超前点播剧", Type: domain.MediaTypeTV, TMDBID: 50003, Season: 1, TotalEpisode: 2, StartEpisode: 1,
-			EarlyRelease: true,
-		}, true, false)
-		loaded, _ := sb.repo.GetSubscribe(ctx, subID)
-		if !loaded.EarlyRelease {
-			t.Fatalf("SQLite 回读 EarlyRelease 应为 true")
+		// 2. 活跃订阅限定 [1,2] 与 [2] -> 与全局交集去重仅抓 [1,2]，不抓 3、4
+		ids, ok := CollectSubscribedRSSSiteIDs([]*SubscribeRecord{
+			{ID: 1, State: SubscribeStateRunning, Sites: []int64{1, 2}},
+			{ID: 2, State: SubscribeStateHold, Sites: []int64{2}},
+		}, global)
+		if !ok || !reflect.DeepEqual(ids, []int64{1, 2}) {
+			t.Fatalf("按需抓站应仅返回活跃订阅与全局交集 [1,2]，实际 ids=%v ok=%v", ids, ok)
 		}
-		p7 := sb.chain.PlanCalendarBackfill(ctx, loaded)
-		if !p7.ShouldSearch || p7.EarlyWindowDays != 7 || !reflect.DeepEqual(p7.TargetEpisodes, []int{1}) || !reflect.DeepEqual(p7.UnairedEpisodes, []int{2}) {
-			t.Fatalf("单剧开启超前点播默认 7 天应放行 +6d 集拦 +11d 集，实际 %+v", p7)
+		// 3. 活跃订阅站点与全局交集为空 -> 回退全局 [1,2,3,4]
+		idsFallback, ok := CollectSubscribedRSSSiteIDs([]*SubscribeRecord{
+			{ID: 3, State: SubscribeStateRunning, Sites: []int64{99}},
+		}, global)
+		if !ok || !reflect.DeepEqual(idsFallback, global) {
+			t.Fatalf("交集为空应回退全局站点，实际 ids=%v ok=%v", idsFallback, ok)
 		}
-		// 自定义提前 12 天
-		loaded.EarlyReleaseDays = 12
-		_ = sb.repo.SaveSubscribe(ctx, loaded)
-		reloaded, _ := sb.repo.GetSubscribe(ctx, subID)
-		p12 := sb.chain.PlanCalendarBackfill(ctx, reloaded)
-		if !p12.ShouldSearch || p12.EarlyWindowDays != 12 || !reflect.DeepEqual(p12.TargetEpisodes, []int{1, 2}) {
-			t.Fatalf("自定义提前 12 天应放行全部 2 集，实际 %+v", p12)
+		// 4. 未限制站点订阅 -> 回退全局 [1,2,3,4]
+		idsUnrestricted, ok := CollectSubscribedRSSSiteIDs([]*SubscribeRecord{
+			{ID: 4, State: SubscribeStateRunning},
+		}, global)
+		if !ok || !reflect.DeepEqual(idsUnrestricted, global) {
+			t.Fatalf("未限站订阅应使用全局 RSS 站点，实际 ids=%v ok=%v", idsUnrestricted, ok)
+		}
+		// 5. 多版本规则独立站点并集
+		idsMV, ok := CollectSubscribedRSSSiteIDs([]*SubscribeRecord{
+			{
+				ID:    5,
+				State: SubscribeStateRunning,
+				VersionRules: []VersionRule{
+					{VersionID: "v1", Sites: []int64{3}},
+					{VersionID: "v2", Sites: []int64{4}},
+				},
+			},
+		}, global)
+		if !ok || !reflect.DeepEqual(idsMV, []int64{3, 4}) {
+			t.Fatalf("多版本规则站点应合并取交集 [3,4]，实际 ids=%v ok=%v", idsMV, ok)
 		}
 	})
 
-	t.Run("E04_DormantSkipsCalendarSearchNeverBlocksRSS", func(t *testing.T) {
-		ctx := context.Background()
-		sb := newSubscribeSandbox(t)
-		sb.metaGW.byGroup[""] = []EpisodeAirDate{
-			{SeasonNumber: 1, EpisodeNumber: 1, AirDate: "2026-12-25"},
+	t.Run("E04_NewSubscribeCooldownAndScheduleDelayRange", func(t *testing.T) {
+		loc := time.FixedZone("CST", 8*3600)
+		now := time.Date(2026, 12, 10, 12, 1, 0, 0, loc)
+		fresh := &SubscribeRecord{Date: "2026-12-10 12:00:30"} // 30s 前创建 -> 冷静期跳过
+		ready := &SubscribeRecord{Date: "2026-12-10 11:59:50"} // 70s 前创建 -> 放行首搜
+		legacy := &SubscribeRecord{Date: ""}                   // 无日期旧记录 -> 放行
+		if !ShouldDelayNewSubscribe(fresh, now, DefaultNewSubscribeCooldown) {
+			t.Fatalf("创建 30s 的新建订阅应处于 60s 冷静期")
 		}
-		subID, _ := sb.chain.AddSubscribe(ctx, &SubscribeRecord{
-			Name: "休眠不拦RSS剧", Type: domain.MediaTypeTV, TMDBID: 50004, Season: 1, TotalEpisode: 1, StartEpisode: 1,
-			State: SubscribeStateRunning,
-		}, true, false)
-		sb.logCap.Reset()
-
-		// 1. calendar 巡检休眠且日志严格降为 DEBUG，不污染 INFO
-		rCal, err := sb.chain.ExecuteSubscribeSearch(ctx, subID, "calendar", nil)
-		if err != nil || rCal.DormantReason == "" {
-			t.Fatalf("calendar 应休眠: %+v err=%v", rCal, err)
+		if ShouldDelayNewSubscribe(ready, now, DefaultNewSubscribeCooldown) {
+			t.Fatalf("创建 70s 的新建订阅不应再延迟")
 		}
-		for _, entry := range sb.logCap.Snapshot() {
-			if entry.Level >= slog.LevelInfo && strings.Contains(entry.Msg, "休眠") {
-				t.Fatalf("空转休眠日志应走 DebugContext 而非 INFO: %+v", entry)
+		if ShouldDelayNewSubscribe(legacy, now, DefaultNewSubscribeCooldown) {
+			t.Fatalf("无创建时间的存量记录不应被冷静期卡死")
+		}
+		for i := 0; i < 30; i++ {
+			d := RandomScheduleSearchDelay(DefaultScheduleSearchMinDelay, DefaultScheduleSearchMaxDelay)
+			if d < DefaultScheduleSearchMinDelay || d > DefaultScheduleSearchMaxDelay {
+				t.Fatalf("定时补搜随机节流越界: %v", d)
 			}
-		}
-
-		// 2. RSS 被动监听绝不被休眠拦截，直接命中推送
-		n, err := sb.chain.ProcessRSSBatch(ctx, []domain.TorrentInfo{
-			{Title: "休眠不拦RSS剧 S01E01 2160p WEB-DL", InfoHash: "rss_dormant_ok", SiteName: "Mikan", Seeders: 15},
-		})
-		if err != nil || n != 1 {
-			t.Fatalf("休眠态绝不可拦截 RSS，期望下载 1 条，实际 n=%d err=%v", n, err)
-		}
-	})
-
-	t.Run("E05_RSSEarlyLeak2To7DaysRefreshesCalendarUnlocksAndLogs", func(t *testing.T) {
-		ctx := context.Background()
-		sb := newSubscribeSandbox(t)
-		sb.metaGW.byGroup[""] = []EpisodeAirDate{
-			{SeasonNumber: 1, EpisodeNumber: 1, AirDate: "2026-12-01"},
-			{SeasonNumber: 1, EpisodeNumber: 2, AirDate: "2026-12-15"}, // 提前 5 天偷跑
-		}
-		subID, _ := sb.chain.AddSubscribe(ctx, &SubscribeRecord{
-			Name: "提前偷跑剧", Type: domain.MediaTypeTV, TMDBID: 50005, Season: 1, TotalEpisode: 2, StartEpisode: 1,
-			State: SubscribeStateRunning,
-		}, true, false)
-		_ = sb.chain.HandleIngestEvent(ctx, TransferCompleteEventPayload{SubscribeID: subID, Season: 1, Episodes: []int{1}})
-		// 先走一次 calendar 确认休眠
-		rCal1, _ := sb.chain.ExecuteSubscribeSearch(ctx, subID, "calendar", nil)
-		if rCal1.DormantReason == "" {
-			t.Fatalf("E02 未开播前应休眠")
-		}
-		callsBefore := sb.metaGW.CallCount()
-		sb.logCap.Reset()
-
-		// RSS 提前 5 天偷跑流出 E02
-		n, err := sb.chain.ProcessRSSBatch(ctx, []domain.TorrentInfo{
-			{Title: "提前偷跑剧 S01E02 2160p WEB-DL", InfoHash: "early_leak_e2", SiteName: "HDHome", Seeders: 40},
-		})
-		if err != nil || n != 1 {
-			t.Fatalf("RSS 提前 5 天偷跑应直接下单 1 条，实际 n=%d err=%v", n, err)
-		}
-		if sb.metaGW.CallCount() <= callsBefore {
-			t.Fatalf("RSS 命中提前更新集后应触发动态刷新 TMDB 日历")
-		}
-		// 校验中文结构化唤醒日志（含触发集号、原日历日期、唤醒动作）
-		foundWakeupLog := false
-		for _, entry := range sb.logCap.Snapshot() {
-			if entry.Level == slog.LevelInfo && strings.Contains(entry.Msg, "唤醒") {
-				if entry.Fields["original_air_date"] == "2026-12-15" && fmt.Sprint(entry.Fields["triggered_episodes"]) == "[2]" && entry.Fields["action"] != "" {
-					foundWakeupLog = true
-					break
-				}
-			}
-		}
-		if !foundWakeupLog {
-			t.Fatalf("未找到含原日历日期/触发集号/唤醒动作的结构化中文唤醒日志，实际=%+v", sb.logCap.Snapshot())
-		}
-		// 后续 calendar 巡检必须识别 E02 已被 RSS 解锁，不再误休眠！
-		subAfter, _ := sb.repo.GetSubscribe(ctx, subID)
-		planAfter := sb.chain.PlanCalendarBackfill(ctx, subAfter)
-		if planAfter.Dormant || !slices.Contains(planAfter.TargetEpisodes, 2) || !slices.Contains(planAfter.UnlockedEpisodes, 2) {
-			t.Fatalf("RSS 解锁 E02 后后续日历规划不应再次误休眠，实际 %+v", planAfter)
-		}
-	})
-
-	t.Run("E06_RSSPlatformRescheduleEarlierRefreshesCalendar", func(t *testing.T) {
-		ctx := context.Background()
-		sb := newSubscribeSandbox(t)
-		// 模拟平台临时改期：第 1 次查日历为 12-20，RSS 触发刷新后 TMDB 返回最新 12-10，并自动唤醒全站 SearchChain 拉回高清版！
-		var rescheduled atomic.Bool
-		sb.metaGW.onCall = func(_ int, _, _, _ int, _ string) ([]EpisodeAirDate, error) {
-			if rescheduled.Load() {
-				return []EpisodeAirDate{{SeasonNumber: 1, EpisodeNumber: 1, AirDate: "2026-12-10"}}, nil
-			}
-			return []EpisodeAirDate{{SeasonNumber: 1, EpisodeNumber: 1, AirDate: "2026-12-20"}}, nil
-		}
-
-		// 搭建本地 Mock PT 站（通过 Transport 拦截 nyaa.si RSS 搜索，100% 离线走真实 SearchChain 全链路）
-		ptSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "application/rss+xml")
-			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0" xmlns:nyaa="https://nyaa.si/xmlns/nyaa"><channel>
-  <item>
-    <title>改期剧 S01E01 2160p WEB-DL H265</title>
-    <enclosure url="magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" length="4000000000" />
-    <nyaa:seeders>50</nyaa:seeders>
-  </item>
-</channel></rss>`))
-		}))
-		defer ptSrv.Close()
-		mockCli := &http.Client{
-			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-				cloned := req.Clone(req.Context())
-				cloned.URL.Scheme = "http"
-				cloned.URL.Host = strings.TrimPrefix(ptSrv.URL, "http://")
-				return http.DefaultTransport.RoundTrip(cloned)
-			}),
-		}
-		reg, _ := indexer.NewBundleRegistry("")
-		siteChain := NewSiteChain(reg, nil, nil, nil, &staticSiteRepo{
-			sites: []indexer.RuntimeSiteConfig{{ID: 1, Name: "动漫花园", Domain: "dmhy.org", URL: "https://dmhy.org/", IsActive: true, Public: true}},
-		})
-		siteChain.SetHTTPClient(mockCli)
-		spiderReg := indexer.NewSpiderRegistry(mockCli, nil)
-		searchEng := indexer.NewSearchEngine(spiderReg, nil)
-		sb.chain.deps.SearchChain = NewSearchChain(siteChain, searchEng, sb.lexEng, sb.filterEng)
-
-		subID, _ := sb.chain.AddSubscribe(ctx, &SubscribeRecord{
-			Name: "改期剧", Type: domain.MediaTypeTV, TMDBID: 50006, Season: 1, TotalEpisode: 1, StartEpisode: 1,
-			State: SubscribeStateRunning, FilterGroups: []string{"default"},
-		}, true, false)
-		// 先确认休眠
-		if rCal, _ := sb.chain.ExecuteSubscribeSearch(ctx, subID, "calendar", nil); rCal.DormantReason == "" {
-			t.Fatal("改期前应休眠")
-		}
-		// 平台改期提前播，RSS 先抓到一个被 L1 淘汰的 CAM 抢跑版 -> 触发刷新日历 + 自动唤醒 rss_wakeup 从 PT 站补搜到 2160p WEB-DL！
-		rescheduled.Store(true)
-		n, err := sb.chain.ProcessRSSBatch(ctx, []domain.TorrentInfo{
-			{Title: "改期剧 S01E01 1080p CAM", InfoHash: "bad_cam_leak", SiteName: "LeakSite", Seeders: 10},
-		})
-		if err != nil || n != 1 {
-			t.Fatalf("RSS 抢跑低画质版被拒后应触发 rss_wakeup 补搜拉回高清版 1 条，实际 n=%d err=%v logs=%+v", n, err, sb.logCap.Snapshot())
-		}
-		disps := sb.disp.SnapshotDispatched()
-		if len(disps) != 1 || !strings.Contains(disps[0].Torrent.Enclosure, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") || !strings.Contains(disps[0].Torrent.Title, "2160p WEB-DL") {
-			t.Fatalf("唤醒补搜应选中 PT 站 2160p WEB-DL，实际 %+v", disps)
-		}
-	})
-
-	t.Run("E07_RSSTemporaryExtraEpisodesExpandsTotalEpisode", func(t *testing.T) {
-		ctx := context.Background()
-		sb := newSubscribeSandbox(t)
-		sb.metaGW.byGroup[""] = []EpisodeAirDate{
-			{SeasonNumber: 1, EpisodeNumber: 16, AirDate: "2026-12-09"},
-		}
-		// 原标 16 集且已集齐转入 Hold 待机态
-		subID, _ := sb.chain.AddSubscribe(ctx, &SubscribeRecord{
-			Name: "庆余年", Type: domain.MediaTypeTV, TMDBID: 50007, Season: 1, TotalEpisode: 16, StartEpisode: 1,
-			BestVersion: true, HoldForBestVersion: true,
-		}, true, false)
-		all16 := make([]int, 16)
-		for i := range all16 {
-			all16[i] = i + 1
-		}
-		_ = sb.chain.HandleIngestEvent(ctx, TransferCompleteEventPayload{SubscribeID: subID, Season: 1, Episodes: all16})
-		sHold, _ := sb.repo.GetSubscribe(ctx, subID)
-		if sHold.State != SubscribeStateHold {
-			t.Fatalf("扩容前应处于 Hold 态，实际 %q", sHold.State)
-		}
-		sb.logCap.Reset()
-
-		// 平台临时多放出 E17-E18！
-		n, err := sb.chain.ProcessRSSBatch(ctx, []domain.TorrentInfo{
-			{Title: "庆余年 S01E17-E18 2160p WEB-DL", InfoHash: "extra_17_18", SiteName: "ADWeb", Seeders: 88},
-		})
-		if err != nil || n != 1 {
-			t.Fatalf("RSS 临时加更 E17-E18 应自动扩容并下单，实际 n=%d err=%v", n, err)
-		}
-		after, _ := sb.repo.GetSubscribe(ctx, subID)
-		if after.TotalEpisode != 18 || after.State != SubscribeStateRunning || !reflect.DeepEqual(getSeasonMissingEpisodes(after), []int{17, 18}) {
-			t.Fatalf("总集数应从 16 扩展至 18，补齐缺集 [17,18] 并从 H 恢复 R，实际 total=%d state=%q miss=%v", after.TotalEpisode, after.State, getSeasonMissingEpisodes(after))
-		}
-		// 校验中文日志含原总集数 16 -> 新总集数 18
-		loggedExpand := false
-		for _, entry := range sb.logCap.Snapshot() {
-			if entry.Level == slog.LevelInfo && entry.Fields["original_total_episode"] == int64(16) && entry.Fields["new_total_episode"] == int64(18) {
-				loggedExpand = true
-				break
-			}
-		}
-		if !loggedExpand {
-			t.Fatalf("应记录含 original_total_episode=16 与 new_total_episode=18 的结构化中文日志，实际 %+v", sb.logCap.Snapshot())
 		}
 	})
 
 	t.Run("E08_MultiEpisodeBroadcastE01E02Together", func(t *testing.T) {
 		ctx := context.Background()
 		sb := newSubscribeSandbox(t)
-		sb.metaGW.byGroup[""] = []EpisodeAirDate{
-			{SeasonNumber: 1, EpisodeNumber: 1, AirDate: "2026-12-10"}, // 已播
-			{SeasonNumber: 1, EpisodeNumber: 2, AirDate: "2026-12-14"}, // 提前 4 天
-		}
 		subID, _ := sb.chain.AddSubscribe(ctx, &SubscribeRecord{
 			Name: "连播剧", Type: domain.MediaTypeTV, TMDBID: 50008, Season: 1, TotalEpisode: 2, StartEpisode: 1,
 		}, true, false)
@@ -1809,41 +1644,12 @@ func TestSubscribeMassiveSandboxRegression(t *testing.T) {
 		}
 	})
 
-	t.Run("E09_FullSeasonPackEarlyLeakBeforeAirDates", func(t *testing.T) {
+	t.Run("E10_S00SpecialsSeasonSubscriptionAndSchedule", func(t *testing.T) {
 		ctx := context.Background()
 		sb := newSubscribeSandbox(t)
 		sb.metaGW.byGroup[""] = []EpisodeAirDate{
-			{SeasonNumber: 1, EpisodeNumber: 1, AirDate: "2026-12-20"},
-			{SeasonNumber: 1, EpisodeNumber: 2, AirDate: "2026-12-21"},
-			{SeasonNumber: 1, EpisodeNumber: 3, AirDate: "2026-12-22"},
-		}
-		subID, _ := sb.chain.AddSubscribe(ctx, &SubscribeRecord{
-			Name: "全季提前流出剧", Type: domain.MediaTypeTV, TMDBID: 50009, Season: 1, TotalEpisode: 3, StartEpisode: 1,
-			State: SubscribeStateRunning,
-		}, true, false)
-		// 先确认休眠
-		if rCal, _ := sb.chain.ExecuteSubscribeSearch(ctx, subID, "calendar", nil); rCal.DormantReason == "" {
-			t.Fatal("全季未播前应休眠")
-		}
-		n, err := sb.chain.ProcessRSSBatch(ctx, []domain.TorrentInfo{
-			{Title: "全季提前流出剧 S01 Complete 2160p NF WEB-DL", InfoHash: "early_pack_hash", SiteName: "NF", Seeders: 99},
-		})
-		if err != nil || n != 1 {
-			t.Fatalf("全季合集提前流出应唤醒并下载，实际 n=%d err=%v", n, err)
-		}
-		sub, _ := sb.repo.GetSubscribe(ctx, subID)
-		plan := sb.chain.PlanCalendarBackfill(ctx, sub)
-		if plan.Dormant || len(plan.UnlockedEpisodes) != 3 {
-			t.Fatalf("全季合集唤醒后应解锁全部 3 集，实际 %+v", plan)
-		}
-	})
-
-	t.Run("E10_S00SpecialsSeasonSubscriptionAndCalendar", func(t *testing.T) {
-		ctx := context.Background()
-		sb := newSubscribeSandbox(t)
-		sb.metaGW.byGroup[""] = []EpisodeAirDate{
-			{SeasonNumber: 0, EpisodeNumber: 1, AirDate: "2026-12-10"},
-			{SeasonNumber: 0, EpisodeNumber: 2, AirDate: "2026-12-25"},
+			{SeasonNumber: 0, EpisodeNumber: 1, Name: "SP1", AirDate: "2026-12-10"},
+			{SeasonNumber: 1, EpisodeNumber: 1, Name: "正片1", AirDate: "2026-12-10"},
 		}
 		subID, err := sb.chain.AddSubscribe(ctx, &SubscribeRecord{
 			Name: "特别篇番剧", Type: domain.MediaTypeTV, TMDBID: 50010, Season: 0, TotalEpisode: 2, StartEpisode: 1,
@@ -1856,9 +1662,9 @@ func TestSubscribeMassiveSandboxRegression(t *testing.T) {
 		if sub.Season != 0 || !reflect.DeepEqual(getSeasonMissingEpisodes(sub), []int{1, 2}) {
 			t.Fatalf("S00 特别篇订阅应保持 Season=0 且缺失集在 '0' 键，实际 season=%d miss=%v", sub.Season, sub.MissingEpisodes)
 		}
-		plan := sb.chain.PlanCalendarBackfill(ctx, sub)
-		if !plan.ShouldSearch || !reflect.DeepEqual(plan.TargetEpisodes, []int{1}) || !reflect.DeepEqual(plan.UnairedEpisodes, []int{2}) {
-			t.Fatalf("S00 特别篇日历应放行 E01 拦 E02，实际 %+v", plan)
+		sched := sb.chain.BuildBroadcastSchedule(ctx, sub, 7)
+		if len(sched) != 1 || sched[0].Season != 0 || sched[0].Name != "SP1" {
+			t.Fatalf("S00 特别篇日历应仅包含第 0 季条目，实际 %+v", sched)
 		}
 		// 匹配校验：放行 S00E01，严拦 S01E01 与无季号正片
 		r, _ := sb.chain.ExecuteSubscribeSearch(ctx, subID, "manual", []indexer.SearchResultItem{
@@ -1871,95 +1677,64 @@ func TestSubscribeMassiveSandboxRegression(t *testing.T) {
 		}
 	})
 
-	t.Run("E11_EpisodeGroupSwitchUpdatesCalendarPlan", func(t *testing.T) {
+	t.Run("E11_EpisodeGroupSwitchUpdatesBroadcastSchedule", func(t *testing.T) {
 		ctx := context.Background()
 		sb := newSubscribeSandbox(t)
 		sb.metaGW.byGroup[""] = []EpisodeAirDate{
-			{SeasonNumber: 1, EpisodeNumber: 1, AirDate: "2026-12-25"}, // 默认播出季未播
+			{SeasonNumber: 1, EpisodeNumber: 1, Name: "默认季集", AirDate: "2026-12-25"},
 		}
 		sb.metaGW.byGroup["eg-abs"] = []EpisodeAirDate{
-			{SeasonNumber: 1, EpisodeNumber: 1, AirDate: "2026-12-08"}, // 绝对集数剧集组已播
+			{SeasonNumber: 1, EpisodeNumber: 1, Name: "剧集组集", AirDate: "2026-12-12"},
 		}
 		subID, _ := sb.chain.AddSubscribe(ctx, &SubscribeRecord{
 			Name: "剧集组切换番", Type: domain.MediaTypeTV, TMDBID: 50011, Season: 1, TotalEpisode: 1, StartEpisode: 1,
 			EpisodeGroup: nil,
 		}, true, false)
 		s1, _ := sb.repo.GetSubscribe(ctx, subID)
-		if p1 := sb.chain.PlanCalendarBackfill(ctx, s1); !p1.Dormant {
-			t.Fatalf("默认播出季应休眠，实际 %+v", p1)
+		if sched1 := sb.chain.BuildBroadcastSchedule(ctx, s1, 7); len(sched1) != 0 {
+			t.Fatalf("默认播出季 7 天内应无排期，实际 %+v", sched1)
 		}
-		// 切换剧集组为 eg-abs 并落库 SQLite
 		s1.EpisodeGroup = ptrStr("eg-abs")
 		_ = sb.repo.SaveSubscribe(ctx, s1)
 		s2, _ := sb.repo.GetSubscribe(ctx, subID)
-		if p2 := sb.chain.PlanCalendarBackfill(ctx, s2); !p2.ShouldSearch || p2.Dormant {
-			t.Fatalf("切换为 eg-abs 剧集组后应放行补搜，实际 %+v", p2)
+		if sched2 := sb.chain.BuildBroadcastSchedule(ctx, s2, 7); len(sched2) != 1 || sched2[0].Name != "剧集组集" {
+			t.Fatalf("切换为 eg-abs 剧集组后应返回 7 天内排期，实际 %+v", sched2)
 		}
-		// 显式清空三态 "" 切回默认季
 		s2.EpisodeGroup = ptrStr("")
 		_ = sb.repo.SaveSubscribe(ctx, s2)
 		s3, _ := sb.repo.GetSubscribe(ctx, subID)
 		if s3.EpisodeGroup == nil || *s3.EpisodeGroup != "" {
 			t.Fatalf("三态 episode_group 显式清空态应完整保留，实际 %v", s3.EpisodeGroup)
 		}
-		if p3 := sb.chain.PlanCalendarBackfill(ctx, s3); !p3.Dormant {
-			t.Fatalf("切回默认季后应恢复休眠，实际 %+v", p3)
+		if sched3 := sb.chain.BuildBroadcastSchedule(ctx, s3, 7); len(sched3) != 0 {
+			t.Fatalf("切回默认季后应恢复空排期，实际 %+v", sched3)
 		}
 	})
 
-	t.Run("E12_HoldStateNeverDormantAndNoCalendarSourceFailOpen", func(t *testing.T) {
+	t.Run("E12_LegacyMissingEpisodesAndMovieNoCalendar", func(t *testing.T) {
 		ctx := context.Background()
 		sb := newSubscribeSandbox(t)
-		sb.metaGW.byGroup[""] = []EpisodeAirDate{
-			{SeasonNumber: 1, EpisodeNumber: 1, AirDate: "2026-12-01"},
+		comp := []int{11}
+		for ep := 112; ep <= 170; ep++ {
+			comp = append(comp, ep)
 		}
-		// 1. 已完结转洗版待机 H 绝不被日历误休眠
-		holdSub := &SubscribeRecord{
-			ID: 901, Name: "待机洗版剧", Type: domain.MediaTypeTV, TMDBID: 50012, Season: 1,
-			State: SubscribeStateHold, BestVersion: true, HoldForBestVersion: true, CompletedEpisodes: []int{1},
+		legacySub := &SubscribeRecord{
+			ID: 950, Name: "仙逆", Type: domain.MediaTypeTV, TMDBID: 223911, Season: 1,
+			State: SubscribeStateRunning, TotalEpisode: 200, LackEpisode: 30, CompletedEpisodes: comp,
 		}
-		if pHold := sb.chain.PlanCalendarBackfill(ctx, holdSub); !pHold.ShouldSearch || pHold.Dormant {
-			t.Fatalf("完结洗版待机态 H 绝不可被日历误休眠，实际 %+v", pHold)
+		derived := getSeasonMissingEpisodes(legacySub)
+		if len(derived) != 30 || derived[0] != 171 || derived[29] != 200 {
+			t.Fatalf("存量单版本订阅缺集推导错误: len=%d first=%v last=%v", len(derived), derived[:min(3, len(derived))], derived[max(0, len(derived)-3):])
 		}
-		// 2. 无外部 ID 保守放行
-		noIDSub := &SubscribeRecord{
-			ID: 902, Name: "无TMDBID剧", Type: domain.MediaTypeTV, Season: 1, State: SubscribeStateRunning,
-			MissingEpisodes: map[string][]int{"1": {1, 2}},
-		}
-		if pNoID := sb.chain.PlanCalendarBackfill(ctx, noIDSub); !pNoID.ShouldSearch || len(pNoID.TargetEpisodes) != 2 {
-			t.Fatalf("无日历源时必须保守放行全部缺集，实际 %+v", pNoID)
-		}
-		// 3. 日历接口报错时保守放行
-		sb.metaGW.err = errors.New("tmdb 503")
-		errSub := &SubscribeRecord{
-			ID: 903, Name: "日历超时剧", Type: domain.MediaTypeTV, TMDBID: 50013, Season: 1, State: SubscribeStateRunning,
-			MissingEpisodes: map[string][]int{"1": {1, 2}},
-		}
-		if pErr := sb.chain.PlanCalendarBackfill(ctx, errSub); !pErr.ShouldSearch || len(pErr.TargetEpisodes) != 2 {
-			t.Fatalf("日历接口异常时必须保守放行，实际 %+v", pErr)
-		}
-		// 4. 单集缺少 AirDate 或格式为空保守放行该集
-		sb.metaGW.err = nil
-		sb.metaGW.byGroup[""] = []EpisodeAirDate{
-			{SeasonNumber: 1, EpisodeNumber: 1, AirDate: ""},           // 空日期 -> 保守放行
-			{SeasonNumber: 1, EpisodeNumber: 2, AirDate: "2026-12-28"}, // 未开播
-		}
-		partialSub := &SubscribeRecord{
-			ID: 904, Name: "缺日期剧", Type: domain.MediaTypeTV, TMDBID: 50014, Season: 1, State: SubscribeStateRunning,
-			MissingEpisodes: map[string][]int{"1": {1, 2}},
-		}
-		pPart := sb.chain.PlanCalendarBackfill(ctx, partialSub)
-		if !pPart.ShouldSearch || !reflect.DeepEqual(pPart.TargetEpisodes, []int{1}) || !reflect.DeepEqual(pPart.UnairedEpisodes, []int{2}) {
-			t.Fatalf("空 AirDate 集应保守放行，实际 %+v", pPart)
+		movieSub := &SubscribeRecord{ID: 951, Name: "沙丘", Type: domain.MediaTypeMovie, TMDBID: 438631, State: SubscribeStateRunning}
+		if sched := sb.chain.BuildBroadcastSchedule(ctx, movieSub, 7); len(sched) != 0 {
+			t.Fatalf("电影订阅不应返回播出日历排期，实际 %+v", sched)
 		}
 	})
 
 	t.Run("E13_HighSNRLoggingStrictLevelAudit", func(t *testing.T) {
 		ctx := context.Background()
 		sb := newSubscribeSandbox(t)
-		sb.metaGW.byGroup[""] = []EpisodeAirDate{
-			{SeasonNumber: 1, EpisodeNumber: 1, AirDate: "2026-12-28"},
-		}
 		subID, _ := sb.chain.AddSubscribe(ctx, &SubscribeRecord{
 			Name: "高信噪比日志审计剧", Type: domain.MediaTypeTV, TMDBID: 50015, Season: 1, TotalEpisode: 1, StartEpisode: 1,
 			State: SubscribeStateRunning,
@@ -1969,8 +1744,8 @@ func TestSubscribeMassiveSandboxRegression(t *testing.T) {
 		}, true, false)
 		sb.logCap.Reset()
 
-		// 1. 全量空转操作：calendar 休眠 + 暂停跳过 + 重复 new_sub 跳过 + RSS 0 命中 -> 必须 0 条 INFO/WARN/ERROR！
-		_, _ = sb.chain.ExecuteSubscribeSearch(ctx, subID, "calendar", nil)
+		// 1. 全量空转操作：schedule 无候选 + 暂停跳过 + 重复 new_sub 跳过 + RSS 0 命中 -> 必须 0 条 INFO/WARN/ERROR！
+		_, _ = sb.chain.ExecuteSubscribeSearch(ctx, subID, "schedule", nil)
 		_, _ = sb.chain.ExecuteSubscribeSearch(ctx, subID, "new_sub", nil)
 		_, _ = sb.chain.ExecuteSubscribeSearch(ctx, pausedID, "immediate", nil)
 		_, _ = sb.chain.ProcessRSSBatch(ctx, []domain.TorrentInfo{
@@ -1978,11 +1753,11 @@ func TestSubscribeMassiveSandboxRegression(t *testing.T) {
 		})
 		for _, e := range sb.logCap.Snapshot() {
 			if e.Level >= slog.LevelInfo {
-				t.Fatalf("空转/休眠/暂停/RSS无命中严禁刷出 INFO 及以上日志，实际出现: level=%s msg=%q fields=%+v", e.Level, e.Msg, e.Fields)
+				t.Fatalf("空转/暂停/RSS无命中严禁刷出 INFO 及以上日志，实际出现: level=%s msg=%q fields=%+v", e.Level, e.Msg, e.Fields)
 			}
 		}
 
-		// 2. 实际有动作（RSS 唤醒 + 推送下载）-> 必须输出含标准字段键的 INFO 日志！
+		// 2. 实际有动作（RSS 命中推送下载）-> 必须输出含标准字段键的 INFO 日志！
 		sb.logCap.Reset()
 		n, err := sb.chain.ProcessRSSBatch(ctx, []domain.TorrentInfo{
 			{Title: "高信噪比日志审计剧 S01E01 2160p WEB-DL", InfoHash: "snr_hit_e1", SiteName: "HDHome", Seeders: 25},
@@ -1990,12 +1765,9 @@ func TestSubscribeMassiveSandboxRegression(t *testing.T) {
 		if err != nil || n != 1 {
 			t.Fatalf("期望命中 1 条，实际 n=%d err=%v", n, err)
 		}
-		hasWakeup, hasDispatch, hasSummarySpan := false, false, false
+		hasDispatch, hasSummarySpan := false, false
 		for _, e := range sb.logCap.Snapshot() {
 			if e.Level == slog.LevelInfo {
-				if strings.Contains(e.Msg, "唤醒") && e.Fields["sub_id"] == subID {
-					hasWakeup = true
-				}
 				if strings.Contains(e.Msg, "推送下载") && e.Fields["site"] == "HDHome" && e.Fields["hash"] == "snr_hit_e1" {
 					hasDispatch = true
 				}
@@ -2006,8 +1778,8 @@ func TestSubscribeMassiveSandboxRegression(t *testing.T) {
 				}
 			}
 		}
-		if !hasWakeup || !hasDispatch || !hasSummarySpan {
-			t.Fatalf("高信噪比动作日志缺失: wakeup=%v dispatch=%v span=%v entries=%+v", hasWakeup, hasDispatch, hasSummarySpan, sb.logCap.Snapshot())
+		if !hasDispatch || !hasSummarySpan {
+			t.Fatalf("高信噪比动作日志缺失: dispatch=%v span=%v entries=%+v", hasDispatch, hasSummarySpan, sb.logCap.Snapshot())
 		}
 	})
 

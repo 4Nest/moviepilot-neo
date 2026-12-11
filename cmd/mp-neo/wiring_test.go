@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -170,9 +171,10 @@ SUPERUSER_PASSWORD=WiringAdmin@2026!
 		t.Fatal(err)
 	}
 	app, err := BuildApp(ctx, AppOptions{
-		ConfigDir:      tmpDir,
-		EchoStderr:     false,
-		DisablePlugins: true,
+		ConfigDir:               tmpDir,
+		EchoStderr:              false,
+		DisablePlugins:          true,
+		ScheduleSearchDelayFunc: func(context.Context) error { return nil },
 	})
 	if err != nil {
 		t.Fatalf("BuildApp 失败: %v", err)
@@ -511,12 +513,11 @@ func TestSubscribePauseNotDisappearAndEditPreservesDecision(t *testing.T) {
 		EpisodePriority:   map[string]int{"1": 2400, "2": 2400},
 		CurrentPriority:   2400,
 		DecisionSummary: &chain.SubscribeDecisionHistory{
-			NextAirDate:   "2026-12-25",
-			CountdownDays: 5,
+			HoldMode: true,
 			Rounds: []chain.DecisionRoundSummary{
 				{
 					RoundID:    "round-1",
-					Trigger:    "calendar",
+					Trigger:    "schedule",
 					TotalFound: 3,
 					Candidates: []chain.CandidateDecisionRecord{
 						{CandidateID: "cand-1", Title: "Frieren.S01E03.1080p", Outcome: "rejected_l1", Reason: "低于门槛"},
@@ -558,9 +559,8 @@ func TestSubscribePauseNotDisappearAndEditPreservesDecision(t *testing.T) {
 		list[0].Backdrop != "https://image.tmdb.org/t/p/original/frieren_bg.jpg" ||
 		list[0].DoubanID != "36087494" ||
 		list[0].Vote != 8.9 ||
-		list[0].CustomWords != "Frieren => 葬送的芙莉莲" ||
-		list[0].NextAirDate != "2026-12-25" {
-		t.Fatalf("存量列持久化或 NextAirDate 附加不完整: %+v", list[0])
+		list[0].CustomWords != "Frieren => 葬送的芙莉莲" {
+		t.Fatalf("存量列持久化不完整: %+v", list[0])
 	}
 
 	// 后台搜索仅查 ListActiveSubscribes，必须不包含暂停态 'S'
@@ -597,7 +597,7 @@ func TestSubscribePauseNotDisappearAndEditPreservesDecision(t *testing.T) {
 	if after.Quality != "BluRay" || after.Include != "简繁内封" || after.UserNote != "等待BD洗版" {
 		t.Fatalf("用户编辑字段未生效: %+v", after)
 	}
-	if after.DecisionSummary == nil || len(after.DecisionSummary.Rounds) != 1 || after.DecisionSummary.NextAirDate != "2026-12-25" {
+	if after.DecisionSummary == nil || len(after.DecisionSummary.Rounds) != 1 || !after.DecisionSummary.HoldMode {
 		t.Fatalf("PUT 更新误清空了 DecisionSummary: %+v", after.DecisionSummary)
 	}
 	if len(after.CompletedEpisodes) != 2 || len(after.MissingEpisodes["1"]) != 2 {
@@ -991,21 +991,21 @@ func TestConfigHotReloadDownloadersAndNotifiers(t *testing.T) {
 		return pm != nil && strings.EqualFold(pm.ResourceTeam, "MyHotGroup")
 	})
 
-	// 7. 验证 JobSubscribeSearch 同时遍历 Running('R') 与 Hold('H') 并以 trigger="calendar" 执行
+	// 7. 验证 JobSubscribeSearch 同时遍历 Running('R') 与 Hold('H') 并以 trigger="schedule" 执行
 	holdSubID, err := app.SubscribeRepo.CreateSubscribe(ctx, &chain.SubscribeRecord{
-		Name:            "完结洗版待机测试剧",
-		Year:            "2024",
-		Type:            domain.MediaTypeTV,
-		Season:          1,
-		State:           chain.SubscribeStateHold,
-		BestVersion:     true,
+		Name:               "完结洗版待机测试剧",
+		Year:               "2024",
+		Type:               domain.MediaTypeTV,
+		Season:             1,
+		State:              chain.SubscribeStateHold,
+		BestVersion:        true,
 		HoldForBestVersion: true,
-		CompletedEpisodes: []int{1, 2},
+		CompletedEpisodes:  []int{1, 2},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 手动触发 JobSubscribeSearch，验证 Hold('H') 订阅产出了 trigger="calendar" 决策轮次
+	// 手动触发 JobSubscribeSearch，验证 Hold('H') 订阅产出了 trigger="schedule" 决策轮次
 	if res := app.Scheduler.RunNow(ctx, scheduler.JobSubscribeSearch); res.Err != nil {
 		t.Fatalf("触发 JobSubscribeSearch 失败: %+v", res)
 	}
@@ -1013,8 +1013,8 @@ func TestConfigHotReloadDownloadersAndNotifiers(t *testing.T) {
 	if holdAfter == nil || holdAfter.DecisionSummary == nil || len(holdAfter.DecisionSummary.Rounds) == 0 {
 		t.Fatalf("JobSubscribeSearch 未执行 Hold('H') 订阅搜索: %+v", holdAfter)
 	}
-	if holdAfter.DecisionSummary.Rounds[0].Trigger != "calendar" {
-		t.Fatalf("JobSubscribeSearch 必须以 trigger='calendar' 触发，实际=%s", holdAfter.DecisionSummary.Rounds[0].Trigger)
+	if holdAfter.DecisionSummary.Rounds[0].Trigger != "schedule" {
+		t.Fatalf("JobSubscribeSearch 必须以 trigger='schedule' 触发，实际=%s", holdAfter.DecisionSummary.Rounds[0].Trigger)
 	}
 
 	// 确认 metainfo.LocalProber 已装配
@@ -1099,7 +1099,8 @@ func TestSubscribeAddAutoSearchAndRSSRefreshEndToEnd(t *testing.T) {
 		t.Fatalf("写入 RssSites 配置失败: %v", err)
 	}
 
-	// 1. POST /api/v1/subscribe/ 新建订阅（不手动点搜索！）-> 必须自动触发后台首搜并把状态从 'N' 推进为 'R' 且落盘决策卡
+	// 1. POST /api/v1/subscribe/ 新建订阅后保持 'N'（留出 1 分钟编辑冷静期，不 0 秒抢搜），
+	//    冷静期内 JobNewSubscribeSearch 跳过，超过 1 分钟后由 JobNewSubscribeSearch 执行 trigger='new_sub' 推进至 'R'
 	createResp := authReq(http.MethodPost, "/api/v1/subscribe/", map[string]any{
 		"name":          "信号",
 		"year":          "2016",
@@ -1121,12 +1122,29 @@ func TestSubscribeAddAutoSearchAndRSSRefreshEndToEnd(t *testing.T) {
 	}
 	subID := createOut.Data.ID
 
-	waitUntil(t, 5*time.Second, "等待新建订阅自动异步首搜完成并推进状态 N->R", func() bool {
-		sub, gerr := app.SubscribeRepo.GetSubscribe(ctx, subID)
-		return gerr == nil && sub != nil && sub.State == chain.SubscribeStateRunning &&
-			sub.DecisionSummary != nil && len(sub.DecisionSummary.Rounds) >= 1 &&
-			sub.DecisionSummary.Rounds[0].Trigger == "immediate"
-	})
+	// 冷静期内（刚创建 <60s）JobNewSubscribeSearch 应安静跳过，状态仍为 'N'
+	if res := app.Scheduler.RunNow(ctx, scheduler.JobNewSubscribeSearch); res.Err != nil {
+		t.Fatalf("执行 JobNewSubscribeSearch 失败: %+v", res)
+	}
+	subFresh, _ := app.SubscribeRepo.GetSubscribe(ctx, subID)
+	if subFresh == nil || subFresh.State != chain.SubscribeStateNew {
+		t.Fatalf("新建订阅在 1 分钟冷静期内不应立即转 R，实际=%+v", subFresh)
+	}
+
+	// 将创建时间回调至 2 分钟前，再执行 JobNewSubscribeSearch 应触发 new_sub 首搜并推进为 'R'
+	oldDate := time.Now().Add(-2 * time.Minute).Format("2006-01-02 15:04:05")
+	if _, err := app.DB.Exec(ctx, `UPDATE subscribe SET date = ? WHERE id = ?`, oldDate, subID); err != nil {
+		t.Fatalf("回拨订阅创建时间失败: %v", err)
+	}
+	if res := app.Scheduler.RunNow(ctx, scheduler.JobNewSubscribeSearch); res.Err != nil {
+		t.Fatalf("超过冷静期执行 JobNewSubscribeSearch 失败: %+v", res)
+	}
+	subReady, _ := app.SubscribeRepo.GetSubscribe(ctx, subID)
+	if subReady == nil || subReady.State != chain.SubscribeStateRunning ||
+		subReady.DecisionSummary == nil || len(subReady.DecisionSummary.Rounds) < 1 ||
+		subReady.DecisionSummary.Rounds[0].Trigger != "new_sub" {
+		t.Fatalf("超过冷静期后 JobNewSubscribeSearch 应推进状态为 R 且记录 trigger='new_sub'，实际=%+v", subReady)
+	}
 
 	// 2. 触发定时任务 JobSubscribeRefresh：自动拉取站点 RSS、带 Cookie 预拉 E01 .torrent 推送到下载器并落盘 downloadhistory
 	if res := app.Scheduler.RunNow(ctx, scheduler.JobSubscribeRefresh); res.Err != nil {
@@ -1880,4 +1898,107 @@ func TestResolveDirectoryRuleForSourceLongestPrefixWins(t *testing.T) {
 		t.Fatalf("父目录文件应命中 目录1，实际=%+v", parentRule)
 	}
 }
+
+// TestSubscribePureRSSAndScheduleHardening 端到端验证纯 RSS + 定时补搜优化：
+// 1. JobSubscribeRefresh 按活跃非暂停订阅实际用到的站点并集抓站，不刷无关站点；
+// 2. JobSubscribeSearch 在多订阅之间执行节流等待，支持 ctx.Done() 立即中断，且 trigger='schedule'。
+func TestSubscribePureRSSAndScheduleHardening(t *testing.T) {
+	ctx := context.Background()
+	var siteAHits, siteBHits atomic.Int32
+	ptSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rss-a":
+			siteAHits.Add(1)
+		case "/rss-b":
+			siteBHits.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Mock</title></channel></rss>`))
+	}))
+	defer ptSrv.Close()
+
+	tmpDir := t.TempDir()
+	envContent := "HOST=127.0.0.1\nPORT=13831\nSECRET_KEY=pure_rss_test_secret_0001\nRESOURCE_SECRET_KEY=pure_rss_res_key_0001\nAPI_TOKEN=pure_rss_token_0001\nSUPERUSER=admin\nSUPERUSER_PASSWORD=WiringAdmin@2026!\n"
+	if err := os.WriteFile(filepath.Join(tmpDir, "app.env"), []byte(envContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var delayCalls atomic.Int32
+	app, err := BuildApp(ctx, AppOptions{
+		ConfigDir:      tmpDir,
+		EchoStderr:     false,
+		DisablePlugins: true,
+		ScheduleSearchDelayFunc: func(c context.Context) error {
+			delayCalls.Add(1)
+			select {
+			case <-c.Done():
+				return c.Err()
+			default:
+				return nil
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildApp 失败: %v", err)
+	}
+	defer func() { _ = RunDeterministicShutdown(app.ShutdownStepsFor(nil)) }()
+
+	resA, err := app.DB.Exec(ctx, `INSERT INTO site (name, domain, url, pri, rss, public, is_active) VALUES ('SiteA', 'site-a.local', ?, 1, ?, 1, 1)`, ptSrv.URL, ptSrv.URL+"/rss-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	siteAID, _ := resA.LastInsertId()
+	resB, err := app.DB.Exec(ctx, `INSERT INTO site (name, domain, url, pri, rss, public, is_active) VALUES ('SiteB', 'site-b.local', ?, 2, ?, 1, 1)`, ptSrv.URL, ptSrv.URL+"/rss-b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	siteBID, _ := resB.LastInsertId()
+
+	if err := app.DB.SetConfig(ctx, "RssSites", []any{float64(siteAID), float64(siteBID)}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 仅创建一个绑定 SiteA 的活跃订阅 -> JobSubscribeRefresh 只能抓 SiteA，严禁白刷 SiteB
+	sub1ID, err := app.SubscribeRepo.CreateSubscribe(ctx, &chain.SubscribeRecord{
+		Name: "仅A站剧", Type: domain.MediaTypeTV, Season: 1, State: chain.SubscribeStateRunning, Sites: []int64{siteAID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := app.Scheduler.RunNow(ctx, scheduler.JobSubscribeRefresh); res.Err != nil {
+		t.Fatalf("JobSubscribeRefresh 失败: %+v", res)
+	}
+	if siteAHits.Load() != 1 || siteBHits.Load() != 0 {
+		t.Fatalf("按需抓站应仅抓 SiteA 不抓 SiteB，实际 A=%d B=%d", siteAHits.Load(), siteBHits.Load())
+	}
+
+	// 再添加一个运行中订阅（不限站点）-> JobSubscribeRefresh 应同时抓 SiteA 与 SiteB
+	sub2ID, err := app.SubscribeRepo.CreateSubscribe(ctx, &chain.SubscribeRecord{
+		Name: "全站剧", Type: domain.MediaTypeTV, Season: 1, State: chain.SubscribeStateRunning,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res := app.Scheduler.RunNow(ctx, scheduler.JobSubscribeRefresh); res.Err != nil {
+		t.Fatalf("二次 JobSubscribeRefresh 失败: %+v", res)
+	}
+	if siteAHits.Load() != 2 || siteBHits.Load() != 1 {
+		t.Fatalf("加入不限站订阅后应同时抓 SiteA 与 SiteB，实际 A=%d B=%d", siteAHits.Load(), siteBHits.Load())
+	}
+
+	// 触发 JobSubscribeSearch：2 条活跃订阅之间应调用恰好 1 次节流等待，且均为 trigger='schedule'
+	if res := app.Scheduler.RunNow(ctx, scheduler.JobSubscribeSearch); res.Err != nil {
+		t.Fatalf("JobSubscribeSearch 失败: %+v", res)
+	}
+	if delayCalls.Load() != 1 {
+		t.Fatalf("2 条运行中订阅定时补搜之间应节流等待 1 次，实际=%d", delayCalls.Load())
+	}
+	for _, id := range []int64{sub1ID, sub2ID} {
+		rec, _ := app.SubscribeRepo.GetSubscribe(ctx, id)
+		if rec == nil || rec.DecisionSummary == nil || len(rec.DecisionSummary.Rounds) == 0 || rec.DecisionSummary.Rounds[0].Trigger != "schedule" {
+			t.Fatalf("订阅 %d 应产出 trigger='schedule' 决策轮次，实际=%+v", id, rec)
+		}
+	}
+}
+
 

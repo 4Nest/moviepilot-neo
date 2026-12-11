@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowRight,
@@ -19,6 +19,7 @@ import {
   Badge,
   Button,
   ConfirmDialog,
+  DangerConfirmDialog,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -120,8 +121,11 @@ function resolvePluginIconUrl(id: string, rawIcon?: string, assetsVersion?: stri
   if (trimmed.startsWith('data:image/')) {
     return trimmed
   }
-  const safeAsset = resolvePluginAssetUrl(id, trimmed || 'icon.png', assetsVersion)
-  return safeAsset || `/api/v1/plugin/assets/${encodeURIComponent(id)}/icon.png`
+  // 后端只返回插件目录内真实存在的图标；为空或不安全时直接走首字母占位，不再盲拼 icon.png 造成 404
+  if (!trimmed) {
+    return ''
+  }
+  return resolvePluginAssetUrl(id, trimmed, assetsVersion) || ''
 }
 
 function PluginIcon({
@@ -173,7 +177,6 @@ function PluginIcon({
 }
 
 export default function PluginsPage() {
-  const navigate = useNavigate()
   const queryClient = useQueryClient()
   const openLogModal = useUIStore(s => s.openLogModal)
 
@@ -189,6 +192,8 @@ export default function PluginsPage() {
   const [rollbackTarget, setRollbackTarget] = useState<InstalledPlugin | null>(null)
   // 卸载弹窗
   const [uninstallTarget, setUninstallTarget] = useState<InstalledPlugin | null>(null)
+  // 重置状态二次确认（会清空插件配置与存储数据）
+  const [resetTarget, setResetTarget] = useState<InstalledPlugin | null>(null)
 
   const listQ = useQuery({
     queryKey: ['plugin', 'installed'],
@@ -225,6 +230,7 @@ export default function PluginsPage() {
     mutationFn: (id: string) => api.post(`plugin/${encodeURIComponent(id)}/reset`),
     onSuccess: (_, id) => {
       toast.success(`已重置 ${id}`)
+      setResetTarget(null)
       void queryClient.invalidateQueries({ queryKey: ['plugin'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '重置失败'),
@@ -240,7 +246,7 @@ export default function PluginsPage() {
     onError: err => toast.error(err instanceof Error ? err.message : '回滚失败'),
   })
 
-  const plugins = listQ.data || []
+  const plugins = useMemo(() => listQ.data || [], [listQ.data])
   const enabledCount = useMemo(() => plugins.filter(p => p.enabled || p.running).length, [plugins])
   const attentionCount = useMemo(
     () => plugins.filter(p => isPendingGrant(p) || p.missing_binaries.length > 0 || p.health === 'circuit_open').length,
@@ -308,6 +314,7 @@ export default function PluginsPage() {
               value={search}
               onValueChange={setSearch}
               placeholder="搜索插件..."
+              aria-label="搜索插件"
               className="w-44 sm:w-52"
             />
           )}
@@ -326,6 +333,7 @@ export default function PluginsPage() {
             variant="secondary"
             onClick={() => void listQ.refetch()}
             title="刷新插件列表"
+            aria-label="刷新插件列表"
           >
             <RefreshCw className={cn('h-3.5 w-3.5', listQ.isFetching && 'animate-spin')} />
           </Button>
@@ -372,17 +380,8 @@ export default function PluginsPage() {
             return (
               <div
                 key={plugin.id}
-                role="button"
-                tabIndex={0}
-                onClick={() => navigate(detailPath)}
-                onKeyDown={e => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault()
-                    navigate(detailPath)
-                  }
-                }}
                 className={cn(
-                  'group mp-card mp-hover-lift p-4 flex flex-col justify-between gap-3 cursor-pointer transition-all',
+                  'group relative mp-card mp-hover-lift p-4 flex flex-col justify-between gap-3 transition-all focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/40',
                   !isActive && !pendingGrant && !hasMissingBins && 'opacity-75 hover:opacity-100',
                 )}
               >
@@ -397,9 +396,15 @@ export default function PluginsPage() {
                     />
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                        <h3 className="text-[14.5px] font-semibold text-[var(--fg-primary)] truncate leading-snug">
-                          {displayName}
-                        </h3>
+                        <h2 className="text-[14.5px] font-semibold text-[var(--fg-primary)] truncate leading-snug">
+                          {/* 原生链接覆盖整卡（after 伪元素铺满），支持右键 / 中键新标签页打开详情 */}
+                          <Link
+                            to={detailPath}
+                            className="outline-none after:absolute after:inset-0 after:rounded-[inherit] after:content-['']"
+                          >
+                            {displayName}
+                          </Link>
+                        </h2>
                         {plugin.version && (
                           <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)] shrink-0">
                             v{plugin.version}
@@ -423,11 +428,7 @@ export default function PluginsPage() {
                     </div>
                   </div>
 
-                  <div
-                    className="flex items-center gap-1.5 shrink-0 pt-0.5"
-                    onClick={e => e.stopPropagation()}
-                    onKeyDown={e => e.stopPropagation()}
-                  >
+                  <div className="relative z-10 flex items-center gap-1.5 shrink-0 pt-0.5">
                     <Switch
                       aria-label={`切换 ${displayName} 启用状态`}
                       checked={isActive}
@@ -471,7 +472,7 @@ export default function PluginsPage() {
                           {plugin.backup_versions[0] ? ` (v${plugin.backup_versions[0]})` : ''}
                         </DropdownMenuItem>
                         <DropdownMenuSeparator />
-                        <DropdownMenuItem onSelect={() => resetMut.mutate(plugin.id)}>
+                        <DropdownMenuItem onSelect={() => setResetTarget(plugin)}>
                           <RotateCcw className="h-3.5 w-3.5" />
                           重置状态
                         </DropdownMenuItem>
@@ -486,11 +487,7 @@ export default function PluginsPage() {
 
                 {/* 待授权 / 依赖缺失内联提示条（无硬边框反套娃风格） */}
                 {(pendingGrant || hasMissingBins) && (
-                  <div
-                    className="space-y-1.5"
-                    onClick={e => e.stopPropagation()}
-                    onKeyDown={e => e.stopPropagation()}
-                  >
+                  <div className="relative z-10 space-y-1.5">
                     {pendingGrant && (
                       <div className="flex items-center justify-between gap-2 rounded-lg bg-[var(--status-warn-soft)] px-2.5 py-1.5 text-[11.5px] text-[var(--status-warn)]">
                         <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
@@ -527,11 +524,11 @@ export default function PluginsPage() {
                   </p>
                   <div className="flex items-center gap-2 shrink-0">
                     {plugin.can_rollback && (
-                      <Badge tone="neutral" className="text-[10px]">
+                      <Badge tone="neutral" className="text-[11px]">
                         可回滚
                       </Badge>
                     )}
-                    <span className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-[var(--fg-muted)] group-hover:text-[var(--accent-primary)] transition-colors">
+                    <span className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-[var(--fg-muted)] group-hover:text-[var(--accent-text)] transition-colors">
                       进入
                       <ArrowRight className="h-3.5 w-3.5 transition-transform duration-150 group-hover:translate-x-0.5" />
                     </span>
@@ -579,6 +576,26 @@ export default function PluginsPage() {
         onConfirm={() => {
           if (rollbackTarget) {
             rollbackMut.mutate(rollbackTarget)
+          }
+        }}
+      />
+
+      {/* 重置状态二次确认：后端会停止进程、清空配置与存储数据后重启 */}
+      <DangerConfirmDialog
+        open={Boolean(resetTarget)}
+        onOpenChange={open => {
+          if (!open) setResetTarget(null)
+        }}
+        title="重置插件状态？"
+        description={
+          resetTarget ? `确认重置「${resetTarget.name || resetTarget.id}」？此操作不可撤销。` : undefined
+        }
+        impacts={['停止当前运行中的插件子进程', '清空该插件的全部配置与 KV 存储数据', '使用默认初始状态重新启动插件']}
+        confirmText="重置插件状态"
+        loading={resetMut.isPending}
+        onConfirm={() => {
+          if (resetTarget) {
+            resetMut.mutate(resetTarget.id)
           }
         }}
       />

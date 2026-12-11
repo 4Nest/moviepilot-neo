@@ -99,7 +99,7 @@ function ChipMultiSelect({
             className={cn(
               'px-2 py-1 rounded-md text-[11.5px] font-medium border transition-colors cursor-pointer',
               active
-                ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] border-[var(--tile-selected-border)]'
+                ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--tile-selected-border)]'
                 : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] border-transparent hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
             )}
           >

@@ -38,9 +38,10 @@ export type NavLayoutMode = 'vertical' | 'collapsed' | 'horizontal'
 export type DensityMode = 'default' | 'compact'
 export type ContentWidthMode = 'standard' | 'wide' | 'full'
 
-// 1:1 复刻旧版 ThemeCustomizer 的 12 色强调色预设
+// 1:1 复刻旧版 ThemeCustomizer 的 12 色强调色预设（持久化/单测保留 #8B7CF6，渲染时映射为达标对比度色阶）
 export const DEFAULT_DARK_ACCENT = '#8B7CF6'
-export const DEFAULT_LIGHT_ACCENT = '#6E5DCF'
+export const DEFAULT_LIGHT_ACCENT = '#6450C8'
+const RESOLVED_DARK_ACCENT = '#6C5AE0'
 
 export const ACCENT_PRESETS: Array<{ hex: string; name: string }> = [
   { hex: '#8B7CF6', name: '鸢尾紫（默认）' },
@@ -154,24 +155,34 @@ function resolveSystemTheme(): ThemeMode {
   return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
 }
 
-function hexLuminance(hex: string): number {
+function relativeLuminance(hex: string): number {
   const clean = hex.replace('#', '')
-  if (clean.length !== 6) return 0.3
-  const r = parseInt(clean.slice(0, 2), 16) / 255
-  const g = parseInt(clean.slice(2, 4), 16) / 255
-  const b = parseInt(clean.slice(4, 6), 16) / 255
-  return 0.299 * r + 0.587 * g + 0.114 * b
+  if (clean.length !== 6) return 0.2
+  const toLinear = (v: number) => (v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4))
+  const r = toLinear(parseInt(clean.slice(0, 2), 16) / 255)
+  const g = toLinear(parseInt(clean.slice(2, 4), 16) / 255)
+  const b = toLinear(parseInt(clean.slice(4, 6), 16) / 255)
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+function contrastRatio(lumA: number, lumB: number): number {
+  return (Math.max(lumA, lumB) + 0.05) / (Math.min(lumA, lumB) + 0.05)
 }
 
 export function applyAccentToDocument(hex: string, resolvedTheme: ThemeMode) {
   if (typeof document === 'undefined') return
   const root = document.documentElement
-  const effectiveHex =
-    hex.toUpperCase() === DEFAULT_DARK_ACCENT.toUpperCase() && resolvedTheme === 'light'
+  const isDefaultIris = hex.toUpperCase() === DEFAULT_DARK_ACCENT.toUpperCase()
+  const effectiveHex = isDefaultIris
+    ? resolvedTheme === 'light'
       ? DEFAULT_LIGHT_ACCENT
-      : hex
+      : RESOLVED_DARK_ACCENT
+    : hex
+  const bgLum = relativeLuminance(effectiveHex)
+  const whiteContrast = contrastRatio(bgLum, 1)
+  const darkContrast = contrastRatio(bgLum, relativeLuminance('#181A22'))
   root.style.setProperty('--accent-primary', effectiveHex)
-  root.style.setProperty('--accent-fg', hexLuminance(effectiveHex) > 0.68 ? '#181A22' : '#FFFFFF')
+  root.style.setProperty('--accent-fg', whiteContrast >= 4.5 || whiteContrast >= darkContrast ? '#FFFFFF' : '#181A22')
 }
 
 export function applyThemeToDocument(theme: ThemeMode, accentColor?: string) {

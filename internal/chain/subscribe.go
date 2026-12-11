@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
+	"math/rand/v2"
 	"net/url"
 	"regexp"
 	"sort"
@@ -36,10 +36,11 @@ const (
 	DefaultLeaseTTL               = 48 * time.Hour
 	DefaultFailureCooldown        = 7 * 24 * time.Hour
 
-	DefaultCalendarEarlyDays = 1  // 全局默认日历提前窗口（1 天）
-	DefaultEarlyReleaseDays  = 7  // 单剧开启「提前更新/超前点播」默认提前窗口（7 天）
-	MaxCalendarEarlyDays     = 30 // 日历提前窗口上限（30 天）
-	MaxAutoExpandEpisodes    = 50 // RSS 临时加更单次自动扩展集数安全上限
+	DefaultBroadcastCalendarDays  = 7
+	DefaultNewSubscribeCooldown   = 60 * time.Second // 新建订阅编辑冷静期（60s），避免刚点添加还未调整规则即被首搜
+	DefaultScheduleSearchMinDelay = 15 * time.Second // 定时补搜多订阅间最小随机节流间隔
+	DefaultScheduleSearchMaxDelay = 45 * time.Second // 定时补搜多订阅间最大随机节流间隔
+	MaxAutoExpandEpisodes         = 50               // RSS 临时加更单次自动扩展集数安全上限
 )
 
 // NormalizeSubscribeState 将外部传入的全拼/别名订阅状态（如 running/paused/hold/new/pending）规范化为标准单字母枚举 N/R/H/P/S。
@@ -185,7 +186,7 @@ type CandidateDecisionRecord struct {
 // DecisionRoundSummary 记录单轮订阅搜索/RSS 决策账单。
 type DecisionRoundSummary struct {
 	RoundID            string                    `json:"round_id"`
-	Trigger            string                    `json:"trigger"` // immediate | rss | calendar | manual | force_approve
+	Trigger            string                    `json:"trigger"` // immediate | new_sub | rss | schedule | manual | force_approve
 	Timestamp          time.Time                 `json:"timestamp"`
 	TotalFound         int                       `json:"total_found"`
 	SelectedCount      int                       `json:"selected_count"`
@@ -196,16 +197,14 @@ type DecisionRoundSummary struct {
 	DeltaInsufficient  int                       `json:"delta_insufficient_count"`
 	FoldedBySeasonPack int                       `json:"folded_by_season_pack_count"`
 	SeasonPackUsed     bool                      `json:"season_pack_used,omitempty"`
-	DormantReason      string                    `json:"dormant_reason,omitempty"`
+	SkipReason         string                    `json:"skip_reason,omitempty"`
 	Candidates         []CandidateDecisionRecord `json:"candidates,omitempty"`
 }
 
 // SubscribeDecisionHistory 直接映射并持久化到存量 subscribe.decision_summary JSON 列（零改表，保留近 20 轮）。
 type SubscribeDecisionHistory struct {
-	Rounds        []DecisionRoundSummary `json:"rounds"`
-	NextAirDate   string                 `json:"next_air_date,omitempty"`
-	CountdownDays int                    `json:"countdown_days,omitempty"`
-	HoldMode      bool                   `json:"hold_mode,omitempty"`
+	Rounds   []DecisionRoundSummary `json:"rounds"`
+	HoldMode bool                   `json:"hold_mode,omitempty"`
 }
 
 // SubscribeRecord 100% 兼容存量 subscribe 表字段（含多版本/变体/episode_group 三态/decision_summary）。
@@ -258,8 +257,6 @@ type SubscribeRecord struct {
 	SearchIMDBID        bool                      `json:"search_imdbid"`
 	MediaCategory       string                    `json:"media_category,omitempty"`
 	BackfillOnFirstDL   bool                      `json:"backfill_on_first_download"`
-	EarlyRelease        bool                      `json:"early_release,omitempty"`      // 单剧「提前更新/超前点播」开关（持久化于 note JSON，零改表列）
-	EarlyReleaseDays    int                       `json:"early_release_days,omitempty"` // 自定义日历提前窗口天数（>0 覆盖默认 7 天，持久化于 note JSON）
 	MissingEpisodes     map[string][]int          `json:"missing_episodes,omitempty"` // 季号字符串 -> 缺集列表（写前自动清理空键）
 	CompletedEpisodes   []int                     `json:"completed_episodes,omitempty"`
 	ExistingRelPaths    map[int]string            `json:"existing_rel_paths,omitempty"` // 集号 -> MediaRelPath（电影用 0）供真实 MediaInfo 洗版
@@ -267,7 +264,7 @@ type SubscribeRecord struct {
 	Note                map[string]any            `json:"note,omitempty"`
 	UserNote            string                    `json:"user_note,omitempty"`
 	InFlightEpisodes    []int                     `json:"in_flight_episodes,omitempty"`
-	NextAirDate         string                    `json:"next_air_date,omitempty"`
+	Date                string                    `json:"date,omitempty"`
 	LastUpdate          string                    `json:"last_update,omitempty"`
 }
 
@@ -338,18 +335,12 @@ type SubscribeFormPreset struct {
 	EpisodeGroupHint   EpisodeGroupHint `json:"episode_group_hint"`
 }
 
-// CalendarBackfillPlan 描述播出日历感知调度对单条订阅的规划决策。
-type CalendarBackfillPlan struct {
-	SubscribeID      int64  `json:"subscribe_id"`
-	ShouldSearch     bool   `json:"should_search"`
-	Dormant          bool   `json:"dormant"`
-	TargetEpisodes   []int  `json:"target_episodes,omitempty"`
-	UnairedEpisodes  []int  `json:"unaired_episodes,omitempty"`
-	UnlockedEpisodes []int  `json:"unlocked_episodes,omitempty"`
-	EarlyWindowDays  int    `json:"early_window_days,omitempty"`
-	NextAirDate      string `json:"next_air_date,omitempty"`
-	CountdownDays    int    `json:"countdown_days,omitempty"`
-	Reason           string `json:"reason"`
+// BroadcastScheduleEpisode 描述订阅剧集在未来播出日历中的单集排期信息。
+type BroadcastScheduleEpisode struct {
+	Date    string `json:"date"`           // YYYY-MM-DD（本地时区）
+	Season  int    `json:"season"`
+	Episode int    `json:"episode"`
+	Name    string `json:"name,omitempty"` // 单集标题（TMDB/Bangumi）
 }
 
 // SubscribeRepository 抽象存量 subscribe 表与 downloadfailure 表的持久化读写。
@@ -389,13 +380,11 @@ type SubscribeChainDeps struct {
 	SubLock               *keylock.SubscribeLock
 	SubChecker            ExternalSubtitleChecker
 	DefaultSiteIDs        func(ctx context.Context) []int64
-	CategoryRules         []SubscribeCategoryRule
-	StalledThreshold      time.Duration
-	Location              *time.Location              // 日历判断所用本地时区（默认 time.Local，消除 UTC 8 小时错位）
-	CalendarEarlyDays     int                         // 全局默认日历提前窗口天数（默认 1 天）
-	CalendarEarlyDaysFunc func(ctx context.Context) int // 可选动态读取全局日历提前窗口天数
-	NowFunc               func() time.Time
-	Logger                *slog.Logger
+	CategoryRules    []SubscribeCategoryRule
+	StalledThreshold time.Duration
+	Location         *time.Location // 播出日历所用本地时区（默认 time.Local，消除 UTC 8 小时错位）
+	NowFunc          func() time.Time
+	Logger           *slog.Logger
 }
 
 type rawCandidateURL struct {
@@ -409,12 +398,22 @@ type downloadHashConflictChecker interface {
 	HasDownloadOrTransferHashForOtherTMDB(ctx context.Context, infoHash string, tmdbID int, mediaType domain.MediaType) (bool, int, error)
 }
 
-// SubscribeChain 实现全面升级的 7 大订阅闭环与全部存量成熟状态机契约。
+type labelRecognizer interface {
+	ParseWithLabels(ctx context.Context, title, subtitle string, labels []string) (*domain.ParsedMedia, error)
+}
+
+type labelAndWordRecognizer interface {
+	ParseWithExtra(ctx context.Context, title, subtitle string, labels []string, extraCustomWords []string) (*domain.ParsedMedia, error)
+}
+
+type cachedMediaAliases struct {
+	aliases   []string
+	expiresAt time.Time
+}
+
+// SubscribeChain 实现全面升级的订阅闭环与全部存量成熟状态机契约。
 type SubscribeChain struct {
 	deps SubscribeChainDeps
-
-	cfgMu             sync.RWMutex
-	calendarEarlyDays int
 
 	leaseMu sync.Mutex
 	leases  map[EpisodeLeaseKey]*InFlightEpisodeLease
@@ -426,6 +425,9 @@ type SubscribeChain struct {
 	rawURLMu    sync.Mutex
 	rawURLs     map[string]rawCandidateURL
 	rawURLOrder []string
+
+	aliasMu    sync.RWMutex
+	aliasCache map[string]cachedMediaAliases
 }
 
 // NewSubscribeChain 创建订阅闭环编排链。
@@ -439,16 +441,12 @@ func NewSubscribeChain(deps SubscribeChainDeps) *SubscribeChain {
 	if deps.NowFunc == nil {
 		deps.NowFunc = time.Now
 	}
-	earlyDays := deps.CalendarEarlyDays
-	if earlyDays <= 0 {
-		earlyDays = DefaultCalendarEarlyDays
-	}
 	return &SubscribeChain{
-		deps:              deps,
-		calendarEarlyDays: clampCalendarEarlyDays(earlyDays),
-		leases:            make(map[EpisodeLeaseKey]*InFlightEpisodeLease),
-		rssSeenMap:        make(map[string]struct{}),
-		rawURLs:           make(map[string]rawCandidateURL),
+		deps:       deps,
+		leases:     make(map[EpisodeLeaseKey]*InFlightEpisodeLease),
+		rssSeenMap: make(map[string]struct{}),
+		rawURLs:    make(map[string]rawCandidateURL),
+		aliasCache: make(map[string]cachedMediaAliases),
 	}
 }
 
@@ -460,66 +458,11 @@ func (c *SubscribeChain) AcquireSubscribeLock(ctx context.Context, subID int64) 
 	return c.deps.SubLock.Acquire(ctx, subID)
 }
 
-// SetCalendarEarlyDays 动态调整全局默认播出日历提前窗口天数（默认 1 天，范围 0~30 天）。
-func (c *SubscribeChain) SetCalendarEarlyDays(days int) {
-	if c == nil {
-		return
-	}
-	c.cfgMu.Lock()
-	c.calendarEarlyDays = clampCalendarEarlyDays(days)
-	c.cfgMu.Unlock()
-}
-
-func clampCalendarEarlyDays(days int) int {
-	if days < 0 {
-		return 0
-	}
-	if days > MaxCalendarEarlyDays {
-		return MaxCalendarEarlyDays
-	}
-	return days
-}
-
 func (c *SubscribeChain) resolveLocation() *time.Location {
 	if c != nil && c.deps.Location != nil {
 		return c.deps.Location
 	}
 	return time.Local
-}
-
-func (c *SubscribeChain) resolveEarlyWindowDays(ctx context.Context, sub *SubscribeRecord) int {
-	if sub != nil {
-		days := sub.EarlyReleaseDays
-		if days <= 0 && sub.Note != nil {
-			days = toIntAny(sub.Note["early_release_days"])
-		}
-		if days > 0 {
-			return clampCalendarEarlyDays(days)
-		}
-		early := sub.EarlyRelease
-		if !early && sub.Note != nil {
-			if b, ok := sub.Note["early_release"].(bool); ok {
-				early = b
-			}
-		}
-		if early {
-			return DefaultEarlyReleaseDays
-		}
-	}
-	if c != nil && c.deps.CalendarEarlyDaysFunc != nil {
-		if g := c.deps.CalendarEarlyDaysFunc(ctx); g >= 0 {
-			return clampCalendarEarlyDays(g)
-		}
-	}
-	if c != nil {
-		c.cfgMu.RLock()
-		d := c.calendarEarlyDays
-		c.cfgMu.RUnlock()
-		if d >= 0 {
-			return clampCalendarEarlyDays(d)
-		}
-	}
-	return DefaultCalendarEarlyDays
 }
 
 // BindEvents 向全局 EventBus 注册全通道入库自动回消与 TransferFailed 自动撤回监听。
@@ -769,21 +712,6 @@ func (c *SubscribeChain) AddSubscribe(ctx context.Context, sub *SubscribeRecord,
 		}
 	}
 
-	// 归一化提前更新/超前点播配置至 Note JSON（零改表列）
-	if sub.EarlyReleaseDays > 0 {
-		sub.EarlyReleaseDays = clampCalendarEarlyDays(sub.EarlyReleaseDays)
-		sub.EarlyRelease = true
-	}
-	if sub.EarlyRelease || sub.EarlyReleaseDays > 0 {
-		if sub.Note == nil {
-			sub.Note = make(map[string]any)
-		}
-		sub.Note["early_release"] = sub.EarlyRelease
-		if sub.EarlyReleaseDays > 0 {
-			sub.Note["early_release_days"] = sub.EarlyReleaseDays
-		}
-	}
-
 	if sub.Type == domain.MediaTypeTV && sub.TotalEpisode > 0 && len(sub.MissingEpisodes) == 0 {
 		season := sub.Season
 		if season < 0 || (season == 0 && !isExplicitSpecialSeason(sub)) {
@@ -832,47 +760,20 @@ func (c *SubscribeChain) AddSubscribe(ctx context.Context, sub *SubscribeRecord,
 	return id, nil
 }
 
-// PlanCalendarBackfill 升级 2 (Trigger C)：播出日历感知精准补搜规划（混合双通道策略）。
-// 使用本地时区（默认 time.Local）替代 UTC，支持全局可配提前窗口（默认 1 天）与单剧「提前更新/超前点播」（默认 7 天或自定义天数），
-// 并结合 RSS 已解锁提前集，确保未开播剧集休眠防空刷，同时绝不误休眠洗版待机态 (H) 或无日历源订阅。
-func (c *SubscribeChain) PlanCalendarBackfill(ctx context.Context, sub *SubscribeRecord) CalendarBackfillPlan {
-	if sub == nil {
-		return CalendarBackfillPlan{Reason: "订阅为空"}
+// BuildBroadcastSchedule 获取单条剧集订阅未来 days 天（含今日，默认 7 天）的真实分集播出排期。
+// 仅用于播出日历展示，完全解耦于订阅启停与搜索调度。
+func (c *SubscribeChain) BuildBroadcastSchedule(ctx context.Context, sub *SubscribeRecord, days int) []BroadcastScheduleEpisode {
+	if c == nil || sub == nil || sub.Type == domain.MediaTypeMovie {
+		return []BroadcastScheduleEpisode{}
 	}
-	earlyDays := c.resolveEarlyWindowDays(ctx, sub)
-	plan := CalendarBackfillPlan{
-		SubscribeID:     sub.ID,
-		EarlyWindowDays: earlyDays,
-	}
-	if sub.State == SubscribeStatePaused || sub.State == SubscribeStatePending {
-		plan.Dormant = true
-		plan.Reason = "订阅处于暂停或待定态"
-		return plan
-	}
-	if sub.Type == domain.MediaTypeMovie {
-		plan.ShouldSearch = true
-		plan.Reason = "电影订阅按策略检索"
-		return plan
-	}
-
-	missing := getEffectiveMissingEpisodes(sub)
-	if len(missing) == 0 {
-		if sub.State == SubscribeStateHold || sub.BestVersion || hasEnabledBestVersionRule(sub) {
-			plan.ShouldSearch = true
-			plan.Reason = "已集齐处于洗版/完结待机态，检索更优版本"
-			return plan
-		}
-		plan.Dormant = true
-		plan.Reason = "无缺失集且未开启洗版"
-		return plan
-	}
-
-	// 无元数据日历或无外部 ID 时保守放行全部缺集
 	if c.deps.MediaChain == nil || (sub.TMDBID <= 0 && sub.BangumiID <= 0) {
-		plan.ShouldSearch = true
-		plan.TargetEpisodes = missing
-		plan.Reason = "无播出日历源，按全部缺集补搜"
-		return plan
+		return []BroadcastScheduleEpisode{}
+	}
+	if days <= 0 {
+		days = DefaultBroadcastCalendarDays
+	}
+	if days > 30 {
+		days = 30
 	}
 
 	epGroup := ""
@@ -881,89 +782,261 @@ func (c *SubscribeChain) PlanCalendarBackfill(ctx context.Context, sub *Subscrib
 	}
 	airDates, err := c.deps.MediaChain.GetEpisodeAirDates(ctx, sub.TMDBID, sub.BangumiID, sub.Season, epGroup)
 	if err != nil || len(airDates) == 0 {
-		plan.ShouldSearch = true
-		plan.TargetEpisodes = missing
-		plan.Reason = "未能获取播出日历，按全部缺集补搜"
-		return plan
+		return []BroadcastScheduleEpisode{}
 	}
 
 	loc := c.resolveLocation()
-	airMap := make(map[int]time.Time, len(airDates))
+	nowLocal := c.deps.NowFunc().In(loc)
+	today := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, loc)
+	endExclusive := today.AddDate(0, 0, days)
+	hasSubSeason := sub.Season > 0 && airDatesHasSeason(airDates, sub.Season)
+
+	type schedKey struct {
+		date    string
+		season  int
+		episode int
+	}
+	byKey := make(map[schedKey]BroadcastScheduleEpisode)
 	for _, ad := range airDates {
-		// 若数据源同时返回多季日历，过滤非本季条目（保留 SeasonNumber==0 且订阅 S00 或数据源未填 SeasonNumber 的情形）
-		if sub.Season > 0 && ad.SeasonNumber >= 0 && ad.SeasonNumber != sub.Season && !(ad.SeasonNumber == 0 && len(airDates) > 0 && !airDatesHasSeason(airDates, sub.Season)) {
+		if ad.EpisodeNumber <= 0 {
+			continue
+		}
+		if sub.Season > 0 && ad.SeasonNumber >= 0 && ad.SeasonNumber != sub.Season && !(ad.SeasonNumber == 0 && !hasSubSeason) {
 			continue
 		}
 		if sub.Season == 0 && isExplicitSpecialSeason(sub) && ad.SeasonNumber > 0 {
 			continue
 		}
-		if t, perr := time.ParseInLocation("2006-01-02", strings.TrimSpace(ad.AirDate), loc); perr == nil {
-			airMap[ad.EpisodeNumber] = t
-		}
-	}
-
-	nowLocal := c.deps.NowFunc().In(loc)
-	today := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, loc)
-	cutoff := today.AddDate(0, 0, earlyDays)
-	unlockedSet := getRSSUnlockedEpisodesSet(sub)
-
-	var nextAir *time.Time
-	for _, ep := range missing {
-		if unlockedSet[ep] {
-			plan.TargetEpisodes = append(plan.TargetEpisodes, ep)
-			plan.UnlockedEpisodes = append(plan.UnlockedEpisodes, ep)
+		rawDate := strings.TrimSpace(ad.AirDate)
+		if rawDate == "" {
 			continue
 		}
-		airTime, ok := airMap[ep]
-		if !ok {
-			// 日历未标注日期或无有效日期的集数保守视为待搜
-			plan.TargetEpisodes = append(plan.TargetEpisodes, ep)
+		airTime, perr := time.ParseInLocation("2006-01-02", rawDate, loc)
+		if perr != nil {
 			continue
 		}
-		if !airTime.After(cutoff) {
-			plan.TargetEpisodes = append(plan.TargetEpisodes, ep)
-		} else {
-			plan.UnairedEpisodes = append(plan.UnairedEpisodes, ep)
-			if nextAir == nil || airTime.Before(*nextAir) {
-				tCopy := airTime
-				nextAir = &tCopy
+		if airTime.Before(today) || !airTime.Before(endExclusive) {
+			continue
+		}
+		seasonNum := ad.SeasonNumber
+		if seasonNum == 0 && sub.Season > 0 {
+			seasonNum = sub.Season
+		}
+		dateStr := airTime.Format("2006-01-02")
+		key := schedKey{date: dateStr, season: seasonNum, episode: ad.EpisodeNumber}
+		epName := strings.TrimSpace(ad.Name)
+		if cur, exists := byKey[key]; !exists || (cur.Name == "" && epName != "") {
+			byKey[key] = BroadcastScheduleEpisode{
+				Date:    dateStr,
+				Season:  seasonNum,
+				Episode: ad.EpisodeNumber,
+				Name:    epName,
 			}
 		}
 	}
 
-	if nextAir != nil {
-		plan.NextAirDate = nextAir.Format("2006-01-02")
-		days := int(math.Round(nextAir.Sub(today).Hours() / 24))
-		if days < 0 {
-			days = 0
-		}
-		plan.CountdownDays = days
+	out := make([]BroadcastScheduleEpisode, 0, len(byKey))
+	for _, item := range byKey {
+		out = append(out, item)
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Date != out[j].Date {
+			return out[i].Date < out[j].Date
+		}
+		if out[i].Season != out[j].Season {
+			return out[i].Season < out[j].Season
+		}
+		return out[i].Episode < out[j].Episode
+	})
+	return out
+}
 
-	if len(plan.TargetEpisodes) > 0 {
-		plan.ShouldSearch = true
-		if len(plan.UnlockedEpisodes) > 0 {
-			plan.Reason = fmt.Sprintf("检测到 %d 集待补搜（含 %d 集 RSS 提前解锁，提前窗 %d 天）", len(plan.TargetEpisodes), len(plan.UnlockedEpisodes), earlyDays)
+// ResolveSeasonEpisodeCount 从元数据分集列表中估算本季最大集号（供缺集重算兜底）。
+func (c *SubscribeChain) ResolveSeasonEpisodeCount(ctx context.Context, sub *SubscribeRecord) int {
+	if c == nil || sub == nil || sub.Type == domain.MediaTypeMovie || c.deps.MediaChain == nil {
+		return 0
+	}
+	if sub.TMDBID <= 0 && sub.BangumiID <= 0 {
+		return 0
+	}
+	epGroup := ""
+	if sub.EpisodeGroup != nil {
+		epGroup = *sub.EpisodeGroup
+	}
+	airDates, err := c.deps.MediaChain.GetEpisodeAirDates(ctx, sub.TMDBID, sub.BangumiID, sub.Season, epGroup)
+	if err != nil || len(airDates) == 0 {
+		return 0
+	}
+	hasSubSeason := sub.Season > 0 && airDatesHasSeason(airDates, sub.Season)
+	maxEp := 0
+	for _, ad := range airDates {
+		if sub.Season > 0 && ad.SeasonNumber >= 0 && ad.SeasonNumber != sub.Season && !(ad.SeasonNumber == 0 && !hasSubSeason) {
+			continue
+		}
+		if sub.Season == 0 && isExplicitSpecialSeason(sub) && ad.SeasonNumber > 0 {
+			continue
+		}
+		if ad.EpisodeNumber > maxEp {
+			maxEp = ad.EpisodeNumber
+		}
+	}
+	return maxEp
+}
+
+// CollectSubscribedRSSSiteIDs 对齐老 Neo 按需抓站：仅汇总当前活跃非暂停订阅实际涉及的站点并集。
+// 规则：
+//   - 无活跃订阅（排除暂停 S / 待定 P）：返回空切片与 hasActive=false，调用方跳过 RSS 抓取；
+//   - 每个活跃订阅收集自身 Sites 与启用多版本规则 Sites：
+//     * 若未限制站点：回退并入全部 globalRSSSiteIDs（若全局未配置则返回 nil 表示抓取全部启用 RSS 站点）；
+//     * 若指定了站点：当全局 globalRSSSiteIDs 非空时取交集，交集为空则回退全局 globalRSSSiteIDs；全局为空则直接并入该订阅站点。
+func CollectSubscribedRSSSiteIDs(subs []*SubscribeRecord, globalRSSSiteIDs []int64) (siteIDs []int64, hasActive bool) {
+	globalSet := make(map[int64]struct{}, len(globalRSSSiteIDs))
+	for _, id := range globalRSSSiteIDs {
+		if id > 0 {
+			globalSet[id] = struct{}{}
+		}
+	}
+	selected := make(map[int64]struct{})
+	needAllEnabled := false
+
+	for _, sub := range subs {
+		if sub == nil || sub.State == SubscribeStatePaused || sub.State == SubscribeStatePending {
+			continue
+		}
+		hasActive = true
+
+		subSites := make([]int64, 0, len(sub.Sites))
+		unrestricted := false
+		if len(sub.VersionRules) > 0 {
+			enabledRules := 0
+			for _, rule := range sub.VersionRules {
+				if !rule.IsEnabled() {
+					continue
+				}
+				enabledRules++
+				rs := rule.resolvedSites()
+				if len(rs) > 0 {
+					subSites = append(subSites, rs...)
+				} else if len(sub.Sites) > 0 {
+					subSites = append(subSites, sub.Sites...)
+				} else {
+					unrestricted = true
+				}
+			}
+			if enabledRules == 0 {
+				if len(sub.Sites) > 0 {
+					subSites = append(subSites, sub.Sites...)
+				} else {
+					unrestricted = true
+				}
+			}
+		} else if len(sub.Sites) > 0 {
+			subSites = append(subSites, sub.Sites...)
 		} else {
-			plan.Reason = fmt.Sprintf("检测到 %d 集已播出仍缺失（提前窗 %d 天），定向补搜", len(plan.TargetEpisodes), earlyDays)
+			unrestricted = true
 		}
-		return plan
-	}
-	if sub.State == SubscribeStateHold {
-		plan.ShouldSearch = true
-		plan.Reason = "处于完结洗版待机态，不被日历休眠"
-		return plan
-	}
-	if (sub.BestVersion || hasEnabledBestVersionRule(sub)) && hasAnyCompletedEpisode(sub) {
-		plan.ShouldSearch = true
-		plan.Reason = "新集未开播，但已播集开启洗版待升级"
-		return plan
+
+		if unrestricted {
+			if len(globalSet) == 0 {
+				needAllEnabled = true
+				continue
+			}
+			for _, id := range globalRSSSiteIDs {
+				if id > 0 {
+					selected[id] = struct{}{}
+				}
+			}
+			continue
+		}
+
+		if len(globalSet) == 0 {
+			for _, id := range subSites {
+				if id > 0 {
+					selected[id] = struct{}{}
+				}
+			}
+			continue
+		}
+
+		matchedAny := false
+		for _, id := range subSites {
+			if id > 0 {
+				if _, ok := globalSet[id]; ok {
+					selected[id] = struct{}{}
+					matchedAny = true
+				}
+			}
+		}
+		if !matchedAny {
+			for _, id := range globalRSSSiteIDs {
+				if id > 0 {
+					selected[id] = struct{}{}
+				}
+			}
+		}
 	}
 
-	plan.Dormant = true
-	plan.ShouldSearch = false
-	plan.Reason = fmt.Sprintf("全部缺集尚未开播（提前窗 %d 天），休眠等待下集 %s（%d 天后）", earlyDays, plan.NextAirDate, plan.CountdownDays)
-	return plan
+	if !hasActive {
+		return nil, false
+	}
+	if needAllEnabled {
+		return nil, true
+	}
+
+	out := make([]int64, 0, len(selected))
+	added := make(map[int64]struct{}, len(selected))
+	for _, id := range globalRSSSiteIDs {
+		if _, ok := selected[id]; ok {
+			if _, dup := added[id]; !dup {
+				out = append(out, id)
+				added[id] = struct{}{}
+			}
+		}
+	}
+	var extra []int64
+	for id := range selected {
+		if _, dup := added[id]; !dup {
+			extra = append(extra, id)
+		}
+	}
+	sort.Slice(extra, func(i, j int) bool { return extra[i] < extra[j] })
+	out = append(out, extra...)
+	return out, true
+}
+
+// ShouldDelayNewSubscribe 判断新建订阅是否仍处于编辑冷静期内（默认 60s），给用户留出编辑规则/站点/起播集的时间。
+func ShouldDelayNewSubscribe(sub *SubscribeRecord, now time.Time, cooldown time.Duration) bool {
+	if sub == nil || cooldown <= 0 {
+		return false
+	}
+	raw := strings.TrimSpace(sub.Date)
+	if raw == "" {
+		return false
+	}
+	var createdAt time.Time
+	var err error
+	if createdAt, err = time.Parse(time.RFC3339, raw); err != nil {
+		if createdAt, err = time.ParseInLocation("2006-01-02 15:04:05", raw, now.Location()); err != nil {
+			return false
+		}
+	}
+	age := now.Sub(createdAt)
+	return age >= 0 && age < cooldown
+}
+
+// RandomScheduleSearchDelay 返回定时补搜在多订阅之间插入的随机节流等待时长（[minDelay, maxDelay]）。
+func RandomScheduleSearchDelay(minDelay, maxDelay time.Duration) time.Duration {
+	if maxDelay <= 0 {
+		return 0
+	}
+	if minDelay < 0 {
+		minDelay = 0
+	}
+	if maxDelay <= minDelay {
+		return minDelay
+	}
+	span := maxDelay - minDelay
+	return minDelay + time.Duration(rand.Int64N(int64(span)+1))
 }
 
 // EvaluateExistingMediaBaseline 升级 1：读取 strm_mediainfo_cache + 外挂字幕检测，
@@ -1178,7 +1251,6 @@ type effectiveVersionPlan struct {
 	UpgradeMinDelta int
 	MissingSet      map[int]bool
 	CompletedSet    map[int]bool
-	UnairedSet      map[int]bool
 }
 
 // ExecuteSubscribeSearch 对指定订阅执行单轮核心匹配、多版本并行洗版比对、全季包折叠、在途占坑锁、首次下载回填与决策追踪卡持久化。
@@ -1217,9 +1289,9 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			c.deps.Logger.DebugContext(ctx, "跳过重复新建订阅搜索", "sub_id", sub.ID, "name", sub.Name, "state", sub.State, "trigger", trigger)
 		}
 		return &DecisionRoundSummary{
-			Trigger:       trigger,
-			Timestamp:     c.deps.NowFunc().UTC(),
-			DormantReason: "订阅已完成首搜或非新建态，跳过重复新增搜索",
+			Trigger:    trigger,
+			Timestamp:  c.deps.NowFunc().UTC(),
+			SkipReason: "订阅已完成首搜或非新建态，跳过重复新增搜索",
 		}, nil
 	}
 	if trigger != "manual" && (sub.State == SubscribeStatePaused || sub.State == SubscribeStatePending) {
@@ -1227,9 +1299,9 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			c.deps.Logger.DebugContext(ctx, "订阅处于暂停或待定态，跳过搜索", "sub_id", sub.ID, "name", sub.Name, "state", sub.State, "trigger", trigger)
 		}
 		return &DecisionRoundSummary{
-			Trigger:       trigger,
-			Timestamp:     c.deps.NowFunc().UTC(),
-			DormantReason: "订阅处于暂停或待定态",
+			Trigger:    trigger,
+			Timestamp:  c.deps.NowFunc().UTC(),
+			SkipReason: "订阅处于暂停或待定态",
 		}, nil
 	}
 
@@ -1250,38 +1322,8 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 		Timestamp: now,
 	}
 
-	// Trigger C（日历补搜）先检查播出日历：未开播则休眠并落盘倒计时，零空刷 PT 站！
-	var targetEpisodes []int
-	var unairedSet map[int]bool
-	if trigger == "calendar" && providedCandidates == nil {
-		plan := c.PlanCalendarBackfill(ctx, sub)
-		ensureDecisionHistory(sub)
-		sub.DecisionSummary.NextAirDate = plan.NextAirDate
-		sub.DecisionSummary.CountdownDays = plan.CountdownDays
-		if plan.Dormant || !plan.ShouldSearch {
-			if c.deps.Logger != nil {
-				c.deps.Logger.DebugContext(ctx, "订阅日历检查休眠，跳过搜索",
-					"sub_id", sub.ID,
-					"name", sub.Name,
-					"season", sub.Season,
-					"next_air_date", plan.NextAirDate,
-					"countdown_days", plan.CountdownDays,
-					"reason", plan.Reason,
-					"span_ms", time.Since(startAt).Milliseconds(),
-				)
-			}
-			round.DormantReason = plan.Reason
-			appendDecisionRound(sub, *round)
-			_ = c.rebaseAndSaveWithSnapshotLocked(ctx, sub, initSnap, round)
-			return round, nil
-		}
-		targetEpisodes = plan.TargetEpisodes
-		unairedSet = intSliceToSet(plan.UnairedEpisodes)
-	} else {
-		targetEpisodes = getEffectiveMissingEpisodes(sub)
-	}
-
-	versionPlans := buildEffectiveVersionPlans(sub, targetEpisodes, unairedSet)
+	targetEpisodes := getEffectiveMissingEpisodes(sub)
+	versionPlans := buildEffectiveVersionPlans(sub, targetEpisodes)
 	isMultiVersion := len(sub.VersionRules) > 0
 
 	profileName := ""
@@ -1366,12 +1408,13 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 		parsed      *domain.ParsedMedia
 	}
 	preCands := make([]preEvaluatedCand, len(candidates))
+	hasSubCustomWords := strings.TrimSpace(sub.CustomWords) != ""
 	for idx, cand := range candidates {
 		fp := TorrentFingerprint(cand.Torrent)
 		blacklisted, _ := c.deps.Repo.IsDownloadBlacklisted(ctx, fp, now)
 		parsed := cand.Parsed
-		if !blacklisted && parsed == nil && c.deps.Recognizer != nil {
-			parsed, _ = c.deps.Recognizer.Parse(ctx, cand.Torrent.Title, cand.Torrent.Description, nil, false)
+		if !blacklisted && c.deps.Recognizer != nil && (parsed == nil || hasSubCustomWords) {
+			parsed = c.parseCandidate(ctx, cand.Torrent, sub)
 		}
 		preCands[idx] = preEvaluatedCand{
 			idx:         idx,
@@ -1534,7 +1577,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			}
 
 			// 5. 提取覆盖集数（自动应用 EpisodeOffset 集数偏移）与是否全季包
-			eps, isPack := extractCandidateEpisodes(effSub, parsed)
+			eps, isPack := extractCandidateEpisodesForTorrent(effSub, cand.Torrent, parsed)
 			rec.Episodes = eps
 			rec.IsSeasonPack = isPack
 			if len(eps) == 0 {
@@ -1582,15 +1625,6 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 
 				isMissing := vp.MissingSet[ep] || (effSub.Type == domain.MediaTypeMovie && len(vp.CompletedSet) == 0)
 				isCompleted := vp.CompletedSet[ep] || (effSub.Type == domain.MediaTypeMovie && len(vp.CompletedSet) > 0)
-
-				// 日历未开播集护栏（仅针对 trigger=="calendar" 下既非缺集也非已完成洗版的未来集）
-				if !isMissing && !isCompleted && vp.UnairedSet[ep] {
-					if rejectOutcome == "" {
-						rejectOutcome = "rejected_existing"
-						rejectReason = fmt.Sprintf("第 %d 集尚未到达播出日历窗口", ep)
-					}
-					continue
-				}
 
 				// 6a. 检查在途下载占坑锁（升级 4，按版本严格隔离）
 				leaseKey := EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: vp.VersionID}
@@ -1978,6 +2012,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 				}
 				resTerm := ""
 				variant := ""
+				webSource := ""
 				if sel.parsed != nil {
 					var parts []string
 					for _, p := range []string{sel.parsed.ResourcePix, sel.parsed.ResourceType, sel.parsed.VideoEncode, sel.parsed.AudioEncode} {
@@ -1986,6 +2021,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 						}
 					}
 					resTerm = strings.Join(parts, " ")
+					webSource = strings.TrimSpace(sel.parsed.WebSource)
 					if sel.parsed.ContentVariant != "" && sel.parsed.ContentVariant != domain.VariantMain {
 						variant = string(sel.parsed.ContentVariant)
 					}
@@ -2008,27 +2044,43 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 				if imgURL == "" {
 					imgURL = strings.TrimSpace(sub.Poster)
 				}
-				c.deps.Events.Publish(ctx, domain.EventDownloadAdded, map[string]any{
+				cleanTitle := strings.TrimSpace(sel.item.Torrent.Title)
+				categoryText := firstNonEmptyStr(strings.TrimSpace(sub.MediaCategory), strings.TrimSpace(sel.item.Torrent.Category))
+				payload := map[string]any{
 					"title_year":        titleYear,
+					"type":              string(sub.Type),
+					"category":          categoryText,
 					"season_fmt":        seasonFmt,
 					"season_episode":    seasonEp,
 					"download_episodes": dlEps,
 					"variant":           variant,
 					"site_name":         strings.TrimSpace(sel.item.Torrent.SiteName),
+					"webSource":         webSource,
 					"resource_term":     resTerm,
 					"size":              sizeText,
-					"torrent_title":     strings.TrimSpace(sel.item.Torrent.Title),
+					"original_name":     cleanTitle,
+					"torrent_title":     cleanTitle,
 					"page_url":          strings.TrimSpace(sel.item.Torrent.PageURL),
 					"description":       strings.TrimSpace(sel.item.Torrent.Description),
 					"seeders":           sel.item.Torrent.Seeders,
 					"volume_factor":     strings.TrimSpace(sel.item.Torrent.Freeleech),
 					"hit_and_run":       hrText,
 					"labels":            strings.Join(sel.item.Torrent.Labels, ", "),
-					"pubdate":           strings.TrimSpace(sel.item.Torrent.PubDate),
-					"freedate":          strings.TrimSpace(sel.item.Torrent.FreeDate),
+					"pubdate":           indexer.NormalizeRSSPubDate(sel.item.Torrent.PubDate),
+					"freedate":          indexer.NormalizeRSSPubDate(sel.item.Torrent.FreeDate),
 					"image":             imgURL,
 					"username":          strings.TrimSpace(sub.Username),
-				})
+				}
+				if sub.TMDBID > 0 {
+					payload["tmdbid"] = sub.TMDBID
+				}
+				if d := strings.TrimSpace(sub.DoubanID); d != "" {
+					payload["doubanid"] = d
+				}
+				if sub.BangumiID > 0 {
+					payload["bangumiid"] = sub.BangumiID
+				}
+				c.deps.Events.Publish(ctx, domain.EventDownloadAdded, payload)
 			}
 
 			if c.deps.Logger != nil {
@@ -2101,13 +2153,12 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			"folded_by_pack", round.FoldedBySeasonPack,
 			"span_ms", spanMs,
 		}
-		// 高信噪比降噪原则：仅实际推送、人工/首搜/唤醒触发或状态变迁输出 INFO，其余定时空转降为 DEBUG
+		// 高信噪比降噪原则：仅实际推送、人工/首搜触发或状态变迁输出 INFO，其余定时空转降为 DEBUG
 		shouldLogInfo := round.SelectedCount > 0 ||
 			stateTransitioned ||
 			initialState == SubscribeStateNew ||
 			trigger == "manual" ||
-			trigger == "immediate" ||
-			trigger == "rss_wakeup"
+			trigger == "immediate"
 		if shouldLogInfo {
 			c.deps.Logger.InfoContext(ctx, "订阅搜索匹配完成", summaryAttrs...)
 		} else {
@@ -2262,21 +2313,7 @@ func (c *SubscribeChain) ForceApproveCandidate(ctx context.Context, subID int64,
 	return dlHash, nil
 }
 
-type rssWakeupOutcome struct {
-	Triggered            bool
-	WasDormant           bool
-	ExpandedTotal        bool
-	TriggeredEpisodes    []int
-	OriginalAirDate      string
-	OriginalTotalEpisode int
-	NewTotalEpisode      int
-	Action               string
-}
-
-// ProcessRSSBatch 升级 2 (Trigger B)：混合双通道 RSS 增量直推。
-// 1. 日历休眠（Dormant）绝不拦截 RSS 被动监听；
-// 2. 当 RSS 命中尚未到 TMDB 播出日期的提前更新/超前点播集，或命中超出当前 total_episode 的临时加更集时，
-//    自动动态刷新 TMDB 剧集日历、按需扩展 total_episode、解锁对应集号唤醒休眠订阅，并记录清晰中文结构化日志。
+// ProcessRSSBatch RSS 增量直推：去重 → 词法识别 → 按活跃订阅匹配 → 执行过滤/洗版/下单闭环。
 func (c *SubscribeChain) ProcessRSSBatch(ctx context.Context, torrents []domain.TorrentInfo) (int, error) {
 	if c.deps.Repo == nil || len(torrents) == 0 {
 		return 0, nil
@@ -2298,7 +2335,7 @@ func (c *SubscribeChain) ProcessRSSBatch(ctx context.Context, torrents []domain.
 		}
 		var parsed *domain.ParsedMedia
 		if c.deps.Recognizer != nil {
-			parsed, _ = c.deps.Recognizer.Parse(ctx, t.Title, t.Description, nil, false)
+			parsed = c.parseCandidate(ctx, t, nil)
 		}
 		newItems = append(newItems, indexer.SearchResultItem{Torrent: t, Parsed: parsed})
 	}
@@ -2328,46 +2365,27 @@ func (c *SubscribeChain) ProcessRSSBatch(ctx context.Context, torrents []domain.
 		if sub.State == SubscribeStatePaused || sub.State == SubscribeStatePending {
 			continue
 		}
+		subAliases := c.collectSubscribeRSSAliases(ctx, sub)
+		hasSubWords := strings.TrimSpace(sub.CustomWords) != ""
 		var matching []indexer.SearchResultItem
 		for _, item := range newItems {
-			if rssItemMatchesSubscribe(sub, item) {
-				matching = append(matching, item)
+			candItem := item
+			if hasSubWords && c.deps.Recognizer != nil {
+				if reParsed := c.parseCandidate(ctx, item.Torrent, sub); reParsed != nil {
+					candItem.Parsed = reParsed
+				}
+			}
+			if rssItemMatchesSubscribeWithAliases(sub, candItem, subAliases) {
+				matching = append(matching, candItem)
 			}
 		}
 		if len(matching) == 0 {
 			continue
 		}
 		matchedSubs++
-
-		// 混合双通道：检测提前更新/超前点播/临时加更 -> 动态刷新日历 + 扩容总集数 + 解锁唤醒
-		wakeup := c.reconcileRSSCalendarWakeup(ctx, sub.ID, matching)
-
-		round, serr := c.ExecuteSubscribeSearch(ctx, sub.ID, "rss", matching)
-		rssSelected := 0
-		if serr == nil && round != nil {
-			rssSelected = round.SelectedCount
-			matchedDownloads += rssSelected
-		}
-
-		// 若触发了休眠唤醒/提前更新/临时加更，且配置了 SearchChain：
-		// 当本批 RSS 未能全部覆盖刚解锁/加更的缺集或 RSS 候选未选中时，自动触发主动唤醒补搜！
-		if wakeup.Triggered && c.deps.SearchChain != nil {
-			needBackfill := rssSelected == 0 || wakeup.ExpandedTotal || wakeup.WasDormant
-			if needBackfill {
-				wRound, werr := c.ExecuteSubscribeSearch(ctx, sub.ID, "rss_wakeup", nil)
-				if werr == nil && wRound != nil {
-					matchedDownloads += wRound.SelectedCount
-					if c.deps.Logger != nil && wRound.SelectedCount > 0 {
-						c.deps.Logger.InfoContext(ctx, "RSS 唤醒主动补搜命中下载",
-							"sub_id", sub.ID,
-							"name", sub.Name,
-							"season", sub.Season,
-							"selected", wRound.SelectedCount,
-							"count", wRound.TotalFound,
-						)
-					}
-				}
-			}
+		c.expandTotalEpisodeForRSS(ctx, sub.ID, matching)
+		if round, serr := c.ExecuteSubscribeSearch(ctx, sub.ID, "rss", matching); serr == nil && round != nil {
+			matchedDownloads += round.SelectedCount
 		}
 	}
 	if c.deps.Logger != nil {
@@ -2390,28 +2408,24 @@ func (c *SubscribeChain) ProcessRSSBatch(ctx context.Context, torrents []domain.
 	return matchedDownloads, nil
 }
 
-// reconcileRSSCalendarWakeup 检测 RSS 命中的提前更新/超前点播集或临时加更集，
-// 自动动态刷新 TMDB 剧集日历、按需扩展 total_episode 并解锁对应集号唤醒休眠态。
-func (c *SubscribeChain) reconcileRSSCalendarWakeup(ctx context.Context, subID int64, matching []indexer.SearchResultItem) rssWakeupOutcome {
-	var out rssWakeupOutcome
+// expandTotalEpisodeForRSS 纯 RSS 临时加更自动扩容：当本批匹配种子出现超出当前 total_episode 的本季新集（安全上限 +50 集）时，
+// 自动扩展总集数与缺集（兼容多版本与完结待机态恢复），零日历耦合。
+func (c *SubscribeChain) expandTotalEpisodeForRSS(ctx context.Context, subID int64, matching []indexer.SearchResultItem) {
 	if c.deps.Repo == nil || len(matching) == 0 {
-		return out
+		return
 	}
 	unlock, err := c.deps.SubLock.Acquire(ctx, subID)
 	if err != nil {
-		return out
+		return
 	}
 	defer unlock()
 
 	sub, err := c.deps.Repo.GetSubscribe(ctx, subID)
-	if err != nil || sub == nil || sub.Type != domain.MediaTypeTV {
-		return out
+	if err != nil || sub == nil || sub.Type != domain.MediaTypeTV || sub.TotalEpisode <= 0 {
+		return
 	}
 	initSnap := cloneSubscribeUserSnapshot(sub)
 
-	// 1. 提取本次 RSS 匹配条目中属于本季的有效集号与全季包标记
-	observedSet := make(map[int]bool)
-	hasPack := false
 	maxObservedEp := 0
 	for _, item := range matching {
 		if item.Parsed != nil && !isVariantAllowed(sub, item.Parsed.ContentVariant) {
@@ -2420,208 +2434,45 @@ func (c *SubscribeChain) reconcileRSSCalendarWakeup(ctx context.Context, subID i
 		if okSeason, _ := checkSeasonOnly(sub, item.Torrent, item.Parsed); !okSeason {
 			continue
 		}
-		eps, isPack := extractCandidateEpisodes(sub, item.Parsed)
-		if isPack {
-			hasPack = true
-		}
+		eps, _ := extractCandidateEpisodesForTorrent(sub, item.Torrent, item.Parsed)
 		for _, ep := range eps {
-			if ep > 0 {
-				observedSet[ep] = true
-				if ep > maxObservedEp {
-					maxObservedEp = ep
-				}
+			if ep > maxObservedEp {
+				maxObservedEp = ep
 			}
 		}
 	}
-	if len(observedSet) == 0 {
-		return out
-	}
 
-	// 2. 检测之前是否处于日历休眠态
-	wasDormant := false
-	if sub.DecisionSummary != nil && len(sub.DecisionSummary.Rounds) > 0 {
-		lastRound := sub.DecisionSummary.Rounds[len(sub.DecisionSummary.Rounds)-1]
-		if lastRound.Trigger == "calendar" && lastRound.DormantReason != "" {
-			wasDormant = true
-		}
-	}
-	out.WasDormant = wasDormant
-	out.OriginalTotalEpisode = sub.TotalEpisode
-
-	// 3. 检测是否超出当前 total_episode（临时加更）
 	origTotal := sub.TotalEpisode
-	expanded := origTotal > 0 && maxObservedEp > origTotal && maxObservedEp <= origTotal+MaxAutoExpandEpisodes && maxObservedEp <= 2000
-
-	// 4. 查询当前日历，判断是否命中尚未到播出窗口的提前更新/超前点播集
-	var earlyEps []int
-	var earliestOrigAir string
-	var refreshedAirDates []EpisodeAirDate
-	hasCalendarSource := c.deps.MediaChain != nil && (sub.TMDBID > 0 || sub.BangumiID > 0)
-	epGroup := ""
-	if sub.EpisodeGroup != nil {
-		epGroup = *sub.EpisodeGroup
+	if maxObservedEp <= origTotal || maxObservedEp > origTotal+MaxAutoExpandEpisodes || maxObservedEp > 2000 {
+		return
 	}
 
-	loc := c.resolveLocation()
-	nowLocal := c.deps.NowFunc().In(loc)
-	today := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, loc)
-	earlyDays := c.resolveEarlyWindowDays(ctx, sub)
-	cutoff := today.AddDate(0, 0, earlyDays)
-
-	if hasCalendarSource {
-		if airDates, aerr := c.deps.MediaChain.GetEpisodeAirDates(ctx, sub.TMDBID, sub.BangumiID, sub.Season, epGroup); aerr == nil && len(airDates) > 0 {
-			airMap := make(map[int]time.Time, len(airDates))
-			for _, ad := range airDates {
-				if sub.Season > 0 && ad.SeasonNumber >= 0 && ad.SeasonNumber != sub.Season && !(!airDatesHasSeason(airDates, sub.Season) && ad.SeasonNumber == 0) {
-					continue
-				}
-				if sub.Season == 0 && isExplicitSpecialSeason(sub) && ad.SeasonNumber > 0 {
-					continue
-				}
-				if t, perr := time.ParseInLocation("2006-01-02", strings.TrimSpace(ad.AirDate), loc); perr == nil {
-					airMap[ad.EpisodeNumber] = t
-				}
-			}
-			for ep := range observedSet {
-				if airTime, ok := airMap[ep]; ok && airTime.After(cutoff) {
-					earlyEps = append(earlyEps, ep)
-					dStr := airTime.Format("2006-01-02")
-					if earliestOrigAir == "" || dStr < earliestOrigAir {
-						earliestOrigAir = dStr
-					}
-				}
-			}
-			sort.Ints(earlyEps)
-			refreshedAirDates = airDates
-		}
-	}
-
-	// 判断是否需要触发混合双通道唤醒动作
-	if !expanded && len(earlyEps) == 0 && !wasDormant {
-		return out
-	}
-
-	// 5. 动态刷新 TMDB 剧集日历（二次拉取以获取最新平台改期/临时加更排期）
-	maxCalendarEp := 0
-	if hasCalendarSource {
-		if latestAirDates, rerr := c.deps.MediaChain.GetEpisodeAirDates(ctx, sub.TMDBID, sub.BangumiID, sub.Season, epGroup); rerr == nil && len(latestAirDates) > 0 {
-			refreshedAirDates = latestAirDates
-		}
-		for _, ad := range refreshedAirDates {
-			if sub.Season > 0 && ad.SeasonNumber >= 0 && ad.SeasonNumber != sub.Season && !(!airDatesHasSeason(refreshedAirDates, sub.Season) && ad.SeasonNumber == 0) {
-				continue
-			}
-			if sub.Season == 0 && isExplicitSpecialSeason(sub) && ad.SeasonNumber > 0 {
-				continue
-			}
-			if ad.EpisodeNumber > maxCalendarEp {
-				maxCalendarEp = ad.EpisodeNumber
-			}
-		}
-	}
-
-	// 6. 按需扩展 total_episode 与 MissingEpisodes（临时加更）
-	newTotal := origTotal
-	if expanded {
-		newTotal = maxInt(newTotal, maxObservedEp)
-		if maxCalendarEp > newTotal && maxCalendarEp <= origTotal+MaxAutoExpandEpisodes {
-			newTotal = maxCalendarEp
-		}
-	}
 	seasonKey := subscribeSeasonKey(sub)
-	if newTotal > origTotal && origTotal > 0 {
-		sub.TotalEpisode = newTotal
-		if sub.MissingEpisodes == nil {
-			sub.MissingEpisodes = make(map[string][]int)
-		}
-		for ep := origTotal + 1; ep <= newTotal; ep++ {
-			sub.MissingEpisodes[seasonKey] = appendUniqueInt(sub.MissingEpisodes[seasonKey], ep)
-		}
-		sort.Ints(sub.MissingEpisodes[seasonKey])
-		if len(sub.VersionRules) > 0 {
-			reconcileMultiVersionAggregate(sub, seasonKey)
-		}
-		sub.LackEpisode = len(getEffectiveMissingEpisodes(sub))
-		if sub.State == SubscribeStateHold {
-			sub.State = SubscribeStateRunning
-		}
-		out.ExpandedTotal = true
+	sub.TotalEpisode = maxObservedEp
+	if sub.MissingEpisodes == nil {
+		sub.MissingEpisodes = make(map[string][]int)
 	}
-	out.NewTotalEpisode = sub.TotalEpisode
-
-	// 7. 收集所有需要解锁的触发集号并持久化到 sub.Note["rss_unlocked_episodes"]
-	triggeredSet := make(map[int]bool)
-	for _, ep := range earlyEps {
-		triggeredSet[ep] = true
+	for ep := origTotal + 1; ep <= maxObservedEp; ep++ {
+		sub.MissingEpisodes[seasonKey] = appendUniqueInt(sub.MissingEpisodes[seasonKey], ep)
 	}
-	if out.ExpandedTotal {
-		for ep := origTotal + 1; ep <= sub.TotalEpisode; ep++ {
-			triggeredSet[ep] = true
-		}
+	sort.Ints(sub.MissingEpisodes[seasonKey])
+	if len(sub.VersionRules) > 0 {
+		reconcileMultiVersionAggregate(sub, seasonKey)
 	}
-	if wasDormant || hasPack {
-		for ep := range observedSet {
-			triggeredSet[ep] = true
-		}
+	sub.LackEpisode = len(getEffectiveMissingEpisodes(sub))
+	if sub.State == SubscribeStateHold {
+		sub.State = SubscribeStateRunning
 	}
-	triggeredEps := make([]int, 0, len(triggeredSet))
-	for ep := range triggeredSet {
-		triggeredEps = append(triggeredEps, ep)
-	}
-	sort.Ints(triggeredEps)
-	addRSSUnlockedEpisodes(sub, triggeredEps)
-
-	// 刷新日历元数据快照
-	if len(refreshedAirDates) > 0 {
-		newPlan := c.PlanCalendarBackfill(ctx, sub)
-		ensureDecisionHistory(sub)
-		sub.DecisionSummary.NextAirDate = newPlan.NextAirDate
-		sub.DecisionSummary.CountdownDays = newPlan.CountdownDays
-	}
-
-	out.Triggered = true
-	out.TriggeredEpisodes = triggeredEps
-	out.OriginalAirDate = earliestOrigAir
-
-	var actions []string
-	if hasCalendarSource {
-		actions = append(actions, "动态刷新TMDB日历")
-	}
-	if out.ExpandedTotal {
-		actions = append(actions, fmt.Sprintf("总集数扩展 %d→%d", origTotal, sub.TotalEpisode))
-	}
-	if wasDormant {
-		actions = append(actions, "从休眠态唤醒触发补搜")
-	} else {
-		actions = append(actions, "解锁提前集立即匹配")
-	}
-	out.Action = strings.Join(actions, "，")
-
 	if c.deps.Logger != nil {
-		reason := "RSS命中提前更新/超前点播集"
-		if out.ExpandedTotal && len(earlyEps) > 0 {
-			reason = "RSS命中临时加更且提前更新集"
-		} else if out.ExpandedTotal {
-			reason = "RSS命中超出总集数的临时加更集"
-		} else if hasPack {
-			reason = "RSS命中提前流出全季合集包"
-		}
-		c.deps.Logger.InfoContext(ctx, "RSS混合双通道触发日历唤醒",
+		c.deps.Logger.InfoContext(ctx, "RSS 检测到临时加更集，自动扩展订阅总集数",
 			"sub_id", sub.ID,
 			"name", sub.Name,
 			"season", sub.Season,
-			"reason", reason,
-			"triggered_episodes", triggeredEps,
-			"original_air_date", earliestOrigAir,
 			"original_total_episode", origTotal,
 			"new_total_episode", sub.TotalEpisode,
-			"was_dormant", wasDormant,
-			"action", out.Action,
 		)
 	}
-
 	_ = c.rebaseAndSaveWithSnapshotLocked(ctx, sub, initSnap, nil)
-	return out
 }
 
 // HandleIngestEvent 升级 4 + 升级 3：全通道入库自动回消（本地整理 / 115 离线秒移 / 115 分享转存 / LifeEvent）
@@ -2676,20 +2527,6 @@ func (c *SubscribeChain) HandleIngestEvent(ctx context.Context, payload Transfer
 			c.applyMultiVersionIngestLocked(ctx, sub, versionID, seasonKey, eps, payload.MediaRelPath)
 		} else {
 			c.applySingleVersionIngestLocked(ctx, sub, versionID, seasonKey, eps, payload.MediaRelPath)
-		}
-
-		// 移除已入库集号在 RSS 提前解锁表中的陈旧标记
-		if !isMultiVersion {
-			removeRSSUnlockedEpisodes(sub, eps)
-		} else {
-			stillMissing := intSliceToSet(getEffectiveMissingEpisodes(sub))
-			var doneEps []int
-			for _, ep := range eps {
-				if !stillMissing[ep] {
-					doneEps = append(doneEps, ep)
-				}
-			}
-			removeRSSUnlockedEpisodes(sub, doneEps)
 		}
 
 		cleanEmptyMissingSeasonKeys(sub)
@@ -3313,11 +3150,9 @@ type subscribeUserSnapshot struct {
 	Effect           string
 	Include          string
 	Exclude          string
-	ReleaseGroup     string
-	EpisodeOffset    string
-	TargetStorage    string
-	EarlyRelease     bool
-	EarlyReleaseDays int
+	ReleaseGroup  string
+	EpisodeOffset string
+	TargetStorage string
 }
 
 func cloneSubscribeUserSnapshot(sub *SubscribeRecord) subscribeUserSnapshot {
@@ -3325,19 +3160,17 @@ func cloneSubscribeUserSnapshot(sub *SubscribeRecord) subscribeUserSnapshot {
 		return subscribeUserSnapshot{}
 	}
 	return subscribeUserSnapshot{
-		State:            sub.State,
-		Keyword:          sub.Keyword,
-		UserNote:         sub.UserNote,
-		Quality:          sub.Quality,
-		Resolution:       sub.Resolution,
-		Effect:           sub.Effect,
-		Include:          sub.Include,
-		Exclude:          sub.Exclude,
-		ReleaseGroup:     sub.ReleaseGroup,
-		EpisodeOffset:    sub.EpisodeOffset,
-		TargetStorage:    sub.TargetStorage,
-		EarlyRelease:     sub.EarlyRelease,
-		EarlyReleaseDays: sub.EarlyReleaseDays,
+		State:         sub.State,
+		Keyword:       sub.Keyword,
+		UserNote:      sub.UserNote,
+		Quality:       sub.Quality,
+		Resolution:    sub.Resolution,
+		Effect:        sub.Effect,
+		Include:       sub.Include,
+		Exclude:       sub.Exclude,
+		ReleaseGroup:  sub.ReleaseGroup,
+		EpisodeOffset: sub.EpisodeOffset,
+		TargetStorage: sub.TargetStorage,
 	}
 }
 
@@ -3395,12 +3228,6 @@ func (c *SubscribeChain) rebaseAndSaveWithSnapshotLocked(
 		if latest.TargetStorage != initSnap.TargetStorage && sub.TargetStorage == initSnap.TargetStorage {
 			sub.TargetStorage = latest.TargetStorage
 		}
-		if latest.EarlyRelease != initSnap.EarlyRelease && sub.EarlyRelease == initSnap.EarlyRelease {
-			sub.EarlyRelease = latest.EarlyRelease
-		}
-		if latest.EarlyReleaseDays != initSnap.EarlyReleaseDays && sub.EarlyReleaseDays == initSnap.EarlyReleaseDays {
-			sub.EarlyReleaseDays = latest.EarlyReleaseDays
-		}
 
 		// 关键并发保护：保留 latest.DecisionSummary 中由外部并发写入的轮次（如测试或强放写入），再合入本轮新增
 		if latest.DecisionSummary != nil && len(latest.DecisionSummary.Rounds) > 0 {
@@ -3431,10 +3258,6 @@ func (c *SubscribeChain) rebaseAndSaveWithSnapshotLocked(
 				merged = merged[len(merged)-MaxDecisionRounds:]
 			}
 			sub.DecisionSummary.Rounds = merged
-			if sub.DecisionSummary.NextAirDate == "" && latest.DecisionSummary.NextAirDate != "" {
-				sub.DecisionSummary.NextAirDate = latest.DecisionSummary.NextAirDate
-				sub.DecisionSummary.CountdownDays = latest.DecisionSummary.CountdownDays
-			}
 			if latest.DecisionSummary.HoldMode && sub.State == SubscribeStateHold {
 				sub.DecisionSummary.HoldMode = true
 			}
@@ -3676,24 +3499,64 @@ func subscribeSeasonKey(sub *SubscribeRecord) string {
 	return strconv.Itoa(maxInt(sub.Season, 1))
 }
 
-func getSeasonMissingEpisodes(sub *SubscribeRecord) []int {
-	if sub == nil || sub.MissingEpisodes == nil {
+// deriveLegacySeasonMissingEpisodes 兼容旧版 Python 存量订阅：
+// 存量单版本订阅仅在 note JSON 数组记录 CompletedEpisodes 及顶层 TotalEpisode/StartEpisode/LackEpisode，未落盘 MissingEpisodes。
+// 当 MissingEpisodes 缺失但 LackEpisode > 0 且 TotalEpisode > 0 时，从 [start..TotalEpisode] 剔除已完成集；
+// 若剩余集数多于 LackEpisode（说明前段集数早已存在于媒体库），仅截取尾部 LackEpisode 集，防止误将已入库老集标成缺集重下。
+func deriveLegacySeasonMissingEpisodes(sub *SubscribeRecord) []int {
+	if sub == nil || sub.Type != domain.MediaTypeTV || sub.LackEpisode <= 0 || sub.TotalEpisode <= 0 {
 		return nil
 	}
-	if sub.Season == 0 {
-		if eps, ok := sub.MissingEpisodes["0"]; ok && len(eps) > 0 {
+	start := sub.StartEpisode
+	if start <= 0 {
+		start = 1
+	}
+	if start > sub.TotalEpisode {
+		return nil
+	}
+	done := make(map[int]bool, len(sub.CompletedEpisodes))
+	for _, ep := range sub.CompletedEpisodes {
+		if ep > 0 {
+			done[ep] = true
+		}
+	}
+	fullDiff := make([]int, 0, sub.TotalEpisode-start+1)
+	for ep := start; ep <= sub.TotalEpisode; ep++ {
+		if !done[ep] {
+			fullDiff = append(fullDiff, ep)
+		}
+	}
+	if len(fullDiff) == 0 {
+		return nil
+	}
+	if len(fullDiff) > sub.LackEpisode {
+		return fullDiff[len(fullDiff)-sub.LackEpisode:]
+	}
+	return fullDiff
+}
+
+func getSeasonMissingEpisodes(sub *SubscribeRecord) []int {
+	if sub == nil {
+		return nil
+	}
+	if sub.MissingEpisodes != nil {
+		if sub.Season == 0 {
+			if eps, ok := sub.MissingEpisodes["0"]; ok && len(eps) > 0 {
+				out := make([]int, len(eps))
+				copy(out, eps)
+				sort.Ints(out)
+				return out
+			}
+		}
+		key := strconv.Itoa(maxInt(sub.Season, 1))
+		if eps, ok := sub.MissingEpisodes[key]; ok {
 			out := make([]int, len(eps))
 			copy(out, eps)
 			sort.Ints(out)
 			return out
 		}
 	}
-	key := strconv.Itoa(maxInt(sub.Season, 1))
-	eps := sub.MissingEpisodes[key]
-	out := make([]int, len(eps))
-	copy(out, eps)
-	sort.Ints(out)
-	return out
+	return deriveLegacySeasonMissingEpisodes(sub)
 }
 
 func expectedEpisodeRange(sub *SubscribeRecord) []int {
@@ -3846,7 +3709,7 @@ func hasAnyCompletedEpisode(sub *SubscribeRecord) bool {
 	return false
 }
 
-func buildEffectiveVersionPlans(sub *SubscribeRecord, targetEpisodes []int, unairedSet map[int]bool) []effectiveVersionPlan {
+func buildEffectiveVersionPlans(sub *SubscribeRecord, targetEpisodes []int) []effectiveVersionPlan {
 	if sub == nil {
 		return nil
 	}
@@ -3871,7 +3734,6 @@ func buildEffectiveVersionPlans(sub *SubscribeRecord, targetEpisodes []int, unai
 				UpgradeMinDelta: sub.UpgradeMinDelta,
 				MissingSet:      intSliceToSet(targetEpisodes),
 				CompletedSet:    intSliceToSet(sub.CompletedEpisodes),
-				UnairedSet:      unairedSet,
 			},
 		}
 	}
@@ -3934,7 +3796,7 @@ func buildEffectiveVersionPlans(sub *SubscribeRecord, targetEpisodes []int, unai
 		}
 		vCompletedSet := intSliceToSet(vCompleted)
 
-		// 计算该版本本轮独立缺失集（如传入了 calendar targetEpisodes，仅放行已到窗缺集）
+		// 计算该版本本轮独立缺失集
 		vMissingSet := make(map[int]bool)
 		if sub.Type == domain.MediaTypeMovie {
 			if len(vCompletedSet) == 0 {
@@ -3943,9 +3805,6 @@ func buildEffectiveVersionPlans(sub *SubscribeRecord, targetEpisodes []int, unai
 		} else {
 			for _, ep := range allExpected {
 				if ep <= 0 || vCompletedSet[ep] {
-					continue
-				}
-				if len(unairedSet) > 0 && unairedSet[ep] {
 					continue
 				}
 				if len(targetSet) == 0 || targetSet[ep] {
@@ -3969,7 +3828,6 @@ func buildEffectiveVersionPlans(sub *SubscribeRecord, targetEpisodes []int, unai
 			UpgradeMinDelta: eff.UpgradeMinDelta,
 			MissingSet:      vMissingSet,
 			CompletedSet:    vCompletedSet,
-			UnairedSet:      unairedSet,
 		})
 	}
 	return plans
@@ -4341,7 +4199,157 @@ func applyEpisodeOffset(expr string, eps []int) []int {
 	return out
 }
 
+var (
+	reExplicitSingleEpInTitle = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:S\d{1,2}E\d{1,4}|EP\d{1,4}|E\d{2,4})(?:$|[^A-Za-z0-9-])|第\s*\d{1,4}\s*[集话話]`)
+	reExplicitRangeEpInTitle  = regexp.MustCompile(`(?i)(?:S\d{1,2}E\d{1,4}\s*[-~]\s*E?\d{1,4}|EP?\d{1,4}\s*[-~]\s*(?:EP?)?\d{1,4}|第\s*\d{1,4}\s*[-~至到]\s*\d{1,4}\s*[集话話])`)
+	reExplicitSeasonPackHint  = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:complete|full|season[\s._-]*\d{1,2}|S\d{1,2}(?:[-~]S\d{1,2})?)(?:$|[^A-Za-z0-9])|全\s*\d*\s*[集话話季]|全集|合集|整季|完结`)
+	reCustomWordAnchorStrip   = regexp.MustCompile(`\{\[[^\]]*\]\}`)
+	reSubDescTagPrefix        = regexp.MustCompile(`^(?:\[[^\]]{1,24}\]|【[^】]{1,24}】)\s*`)
+	reSubDescSeasonEpTail     = regexp.MustCompile(`(?i)\s*(?:第\s*(?:\d+|[一二三四五六七八九十百]+)\s*[季部集话話期]|全\s*\d+\s*[集话話]|更新至.*|S\d{1,2}(?:E\d{1,4})?(?:[-~]E?\d{1,4})?|(?:19|20)\d{2}年?).*$`)
+)
+
+func parseSubscribeCustomWords(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	out := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		noCR := strings.TrimRight(ln, "\r\n")
+		trimmed := strings.TrimSpace(noCR)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if strings.Contains(noCR, "=>") {
+			out = append(out, strings.TrimLeft(noCR, " \t"))
+		} else {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func (c *SubscribeChain) parseCandidate(ctx context.Context, tor domain.TorrentInfo, sub *SubscribeRecord) *domain.ParsedMedia {
+	if c == nil || c.deps.Recognizer == nil {
+		return nil
+	}
+	var extraWords []string
+	if sub != nil {
+		extraWords = parseSubscribeCustomWords(sub.CustomWords)
+	}
+	if len(extraWords) > 0 {
+		if ext, ok := c.deps.Recognizer.(labelAndWordRecognizer); ok {
+			if pm, err := ext.ParseWithExtra(ctx, tor.Title, tor.Description, tor.Labels, extraWords); err == nil && pm != nil {
+				return pm
+			}
+		}
+	}
+	if len(tor.Labels) > 0 {
+		if lr, ok := c.deps.Recognizer.(labelRecognizer); ok {
+			if pm, err := lr.ParseWithLabels(ctx, tor.Title, tor.Description, tor.Labels); err == nil && pm != nil {
+				return pm
+			}
+		}
+	}
+	pm, _ := c.deps.Recognizer.Parse(ctx, tor.Title, tor.Description, nil, false)
+	return pm
+}
+
+func extractCustomWordTargetAliases(raw string) []string {
+	words := parseSubscribeCustomWords(raw)
+	if len(words) == 0 {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]struct{})
+	for _, w := range words {
+		idx := strings.Index(w, "=>")
+		if idx < 0 {
+			continue
+		}
+		rhs := w[idx+2:]
+		if andIdx := strings.Index(rhs, "&&"); andIdx >= 0 {
+			rhs = rhs[:andIdx]
+		}
+		rhs = reCustomWordAnchorStrip.ReplaceAllString(rhs, " ")
+		rhs = reSubDescSeasonEpTail.ReplaceAllString(rhs, "")
+		rhs = strings.TrimSpace(rhs)
+		if len([]rune(normalizeRSSMatchText(rhs))) < 3 {
+			continue
+		}
+		low := strings.ToLower(rhs)
+		if _, ok := seen[low]; !ok {
+			seen[low] = struct{}{}
+			out = append(out, rhs)
+		}
+	}
+	return out
+}
+
+func (c *SubscribeChain) collectSubscribeRSSAliases(ctx context.Context, sub *SubscribeRecord) []string {
+	if sub == nil {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" || len([]rune(normalizeRSSMatchText(v))) < 2 {
+			return
+		}
+		low := strings.ToLower(v)
+		if _, ok := seen[low]; !ok {
+			seen[low] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	for _, a := range extractCustomWordTargetAliases(sub.CustomWords) {
+		add(a)
+	}
+	if c != nil && c.deps.MediaChain != nil && sub.TMDBID > 0 {
+		cacheKey := fmt.Sprintf("%s:%d", sub.Type, sub.TMDBID)
+		now := c.deps.NowFunc()
+		c.aliasMu.RLock()
+		entry, hit := c.aliasCache[cacheKey]
+		c.aliasMu.RUnlock()
+		if hit && now.Before(entry.expiresAt) {
+			for _, a := range entry.aliases {
+				add(a)
+			}
+		} else {
+			dCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			var fetched []string
+			if detail, err := c.deps.MediaChain.GetDetail(dCtx, "tmdb", strconv.Itoa(sub.TMDBID), sub.Type); err == nil && detail != nil {
+				if t := strings.TrimSpace(detail.EnTitle); t != "" {
+					fetched = append(fetched, t)
+				}
+				if t := strings.TrimSpace(detail.OriginalTitle); t != "" {
+					fetched = append(fetched, t)
+				}
+			}
+			cancel()
+			c.aliasMu.Lock()
+			if c.aliasCache == nil {
+				c.aliasCache = make(map[string]cachedMediaAliases)
+			}
+			c.aliasCache[cacheKey] = cachedMediaAliases{
+				aliases:   fetched,
+				expiresAt: now.Add(6 * time.Hour),
+			}
+			c.aliasMu.Unlock()
+			for _, a := range fetched {
+				add(a)
+			}
+		}
+	}
+	return out
+}
+
 func extractCandidateEpisodes(sub *SubscribeRecord, parsed *domain.ParsedMedia) ([]int, bool) {
+	return extractCandidateEpisodesForTorrent(sub, domain.TorrentInfo{}, parsed)
+}
+
+func extractCandidateEpisodesForTorrent(sub *SubscribeRecord, tor domain.TorrentInfo, parsed *domain.ParsedMedia) ([]int, bool) {
 	if sub.Type == domain.MediaTypeMovie {
 		return []int{0}, false
 	}
@@ -4373,7 +4381,25 @@ func extractCandidateEpisodes(sub *SubscribeRecord, parsed *domain.ParsedMedia) 
 		isPack := sub.TotalEpisode > 1 && len(out) >= sub.TotalEpisode
 		return out, isPack
 	}
-	// 无明确单集编号但带有季号：视为全季完整包
+
+	// 防误判守卫：若原始标题明显包含单集编号（如 S02E183 / E183 / 第183集）却因污染或规则异常未抽出集号，
+	// 严禁盲目冒充全季包展开为 E01-E202 污染订阅进度与在途租约！
+	rawCheck := strings.TrimSpace(tor.Title)
+	if rawCheck != "" && reExplicitSingleEpInTitle.MatchString(rawCheck) && !reExplicitRangeEpInTitle.MatchString(rawCheck) {
+		return nil, false
+	}
+
+	// 仅当具备明确整季/合集证据（解析出季号，或标题/副标题含 Complete/全集/合集/S01 等整季标记）时才视为全季完整包
+	fullHint := strings.TrimSpace(tor.Title + " " + tor.Description)
+	if parsed.BeginSeason == nil && (fullHint != "" && !reExplicitSeasonPackHint.MatchString(fullHint)) {
+		return nil, false
+	}
+	if parsed.BeginSeason == nil && fullHint == "" {
+		// 兼容旧单测仅传入 parsed（无 tor 文本）且无季号时：若既无季号也无集号则拒绝盲目全季展开
+		return nil, false
+	}
+
+	// 无明确单集编号但带有季号或明确整季合集标记：视为全季完整包
 	total := sub.TotalEpisode
 	if total <= 0 {
 		missing := getEffectiveMissingEpisodes(sub)
@@ -4626,6 +4652,44 @@ func normalizeRSSMatchText(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		switch r {
+		case 'Ⅰ', 'ⅰ':
+			b.WriteByte('i')
+			continue
+		case 'Ⅱ', 'ⅱ':
+			b.WriteString("ii")
+			continue
+		case 'Ⅲ', 'ⅲ':
+			b.WriteString("iii")
+			continue
+		case 'Ⅳ', 'ⅳ':
+			b.WriteString("iv")
+			continue
+		case 'Ⅴ', 'ⅴ':
+			b.WriteByte('v')
+			continue
+		case 'Ⅵ', 'ⅵ':
+			b.WriteString("vi")
+			continue
+		case 'Ⅶ', 'ⅶ':
+			b.WriteString("vii")
+			continue
+		case 'Ⅷ', 'ⅷ':
+			b.WriteString("viii")
+			continue
+		case 'Ⅸ', 'ⅸ':
+			b.WriteString("ix")
+			continue
+		case 'Ⅹ', 'ⅹ':
+			b.WriteByte('x')
+			continue
+		case 'Ⅺ', 'ⅺ':
+			b.WriteString("xi")
+			continue
+		case 'Ⅻ', 'ⅻ':
+			b.WriteString("xii")
+			continue
+		}
 		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') ||
 			(r >= 0x4E00 && r <= 0x9FFF) ||
 			(r >= 0x3040 && r <= 0x30FF) ||
@@ -4749,7 +4813,72 @@ func rssItemIsSeriesForMovie(item indexer.SearchResultItem) bool {
 	return reMovieRejectSeriesTitle.MatchString(item.Torrent.Title)
 }
 
+// extractSubtitleTitleAliasSegments 从 PT 副标题（按 `|` / `/` 分隔）提取独立短片名段（严禁把长剧情简介纳入），
+// 仅用于与订阅名做整段精确匹配，彻底解决英文主标题 PT 种子无法匹配中文订阅名的问题，同时杜绝短片名在剧情简介中撞词误下单。
+func extractSubtitleTitleAliasSegments(desc string) []string {
+	trimmed := strings.TrimSpace(desc)
+	if trimmed == "" {
+		return nil
+	}
+	if nl := strings.IndexByte(trimmed, '\n'); nl > 0 {
+		trimmed = strings.TrimSpace(trimmed[:nl])
+	}
+	var out []string
+	seen := make(map[string]struct{})
+	rawParts := strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == '|' || r == '｜' || r == '/'
+	})
+	limit := len(rawParts)
+	if limit > 8 {
+		limit = 8
+	}
+	for _, p := range rawParts[:limit] {
+		seg := strings.TrimSpace(p)
+		if seg == "" || len([]rune(seg)) > 48 {
+			continue
+		}
+		if strings.Contains(seg, "类型") || strings.Contains(seg, "主演") || strings.Contains(seg, "导演") ||
+			strings.Contains(seg, "編劇") || strings.Contains(seg, "编剧") || strings.Contains(seg, "简介") ||
+			strings.Contains(seg, "剧情") || strings.Contains(seg, "故事") || strings.Contains(seg, "原名") ||
+			strings.Contains(seg, "豆瓣") || strings.Contains(seg, "IMDb") || strings.Contains(seg, "：") || strings.Contains(seg, ":") {
+			// 若是 `原名：xxx` 这类显式片名键，剥离前缀后保留值；其余说明键值直接跳过
+			if strings.HasPrefix(seg, "原名：") || strings.HasPrefix(seg, "原名:") || strings.HasPrefix(seg, "译名：") || strings.HasPrefix(seg, "译名:") || strings.HasPrefix(seg, "又名：") || strings.HasPrefix(seg, "又名:") {
+				idx := strings.IndexAny(seg, ":：")
+				if idx >= 0 {
+					seg = strings.TrimSpace(seg[idx+1:])
+					if strings.HasPrefix(seg, "：") {
+						seg = strings.TrimSpace(strings.TrimPrefix(seg, "："))
+					}
+				}
+			} else {
+				continue
+			}
+		}
+		for {
+			next := reSubDescTagPrefix.ReplaceAllString(seg, "")
+			if next == seg {
+				break
+			}
+			seg = strings.TrimSpace(next)
+		}
+		seg = strings.TrimSpace(reSubDescSeasonEpTail.ReplaceAllString(seg, ""))
+		norm := normalizeRSSMatchText(seg)
+		if len([]rune(norm)) < 2 || len([]rune(norm)) > 36 {
+			continue
+		}
+		if _, ok := seen[norm]; !ok {
+			seen[norm] = struct{}{}
+			out = append(out, norm)
+		}
+	}
+	return out
+}
+
 func rssItemMatchesSubscribe(sub *SubscribeRecord, item indexer.SearchResultItem) bool {
+	return rssItemMatchesSubscribeWithAliases(sub, item, nil)
+}
+
+func rssItemMatchesSubscribeWithAliases(sub *SubscribeRecord, item indexer.SearchResultItem, extraAliases []string) bool {
 	if sub == nil {
 		return false
 	}
@@ -4792,7 +4921,7 @@ func rssItemMatchesSubscribe(sub *SubscribeRecord, item indexer.SearchResultItem
 	if item.Parsed != nil && sub.TMDBID > 0 && item.Parsed.ExplicitTMDBID != nil && *item.Parsed.ExplicitTMDBID > 0 {
 		return *item.Parsed.ExplicitTMDBID == sub.TMDBID
 	}
-	// 4. 仅基于种子标题与解析片名匹配（严禁把 Description 剧情简介拼入做裸子串匹配，防止短片名在简介中撞词误下单）
+	// 4. 基于种子标题、解析片名与副标题独立片名别名段匹配（严禁把长剧情简介拼入做裸子串匹配，防止短片名撞词误下单）
 	rawTitle := strings.ToLower(item.Torrent.Title)
 	normTitle := normalizeRSSMatchText(rawTitle)
 	var parsedNames []string
@@ -4803,6 +4932,8 @@ func rssItemMatchesSubscribe(sub *SubscribeRecord, item indexer.SearchResultItem
 			}
 		}
 	}
+	subAliasSegs := extractSubtitleTitleAliasSegments(item.Torrent.Description)
+
 	matchKey := func(kw string) bool {
 		kw = strings.TrimSpace(kw)
 		if kw == "" {
@@ -4811,6 +4942,12 @@ func rssItemMatchesSubscribe(sub *SubscribeRecord, item indexer.SearchResultItem
 		nk := normalizeRSSMatchText(kw)
 		if len([]rune(nk)) < 2 {
 			return false
+		}
+		// 副标题中 `|` / `/` 切分出的独立短片名段，仅允许整段完全相等匹配（免疫剧情简介撞词）
+		for _, seg := range subAliasSegs {
+			if seg == nk {
+				return true
+			}
 		}
 		if isShortRSSKeyword(nk) {
 			for _, pn := range parsedNames {
@@ -4839,6 +4976,11 @@ func rssItemMatchesSubscribe(sub *SubscribeRecord, item indexer.SearchResultItem
 	if matchKey(sub.Name) {
 		return true
 	}
+	for _, alias := range extraAliases {
+		if matchKey(alias) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -4849,75 +4991,6 @@ func airDatesHasSeason(airDates []EpisodeAirDate, season int) bool {
 		}
 	}
 	return false
-}
-
-func getRSSUnlockedEpisodesSet(sub *SubscribeRecord) map[int]bool {
-	out := make(map[int]bool)
-	if sub == nil || sub.Note == nil {
-		return out
-	}
-	switch raw := sub.Note["rss_unlocked_episodes"].(type) {
-	case []int:
-		for _, ep := range raw {
-			if ep > 0 {
-				out[ep] = true
-			}
-		}
-	case []any:
-		for _, item := range raw {
-			if ep := toIntAny(item); ep > 0 {
-				out[ep] = true
-			}
-		}
-	}
-	return out
-}
-
-func addRSSUnlockedEpisodes(sub *SubscribeRecord, eps []int) {
-	if sub == nil || len(eps) == 0 {
-		return
-	}
-	set := getRSSUnlockedEpisodesSet(sub)
-	for _, ep := range eps {
-		if ep > 0 {
-			set[ep] = true
-		}
-	}
-	if len(set) == 0 {
-		return
-	}
-	merged := make([]int, 0, len(set))
-	for ep := range set {
-		merged = append(merged, ep)
-	}
-	sort.Ints(merged)
-	if sub.Note == nil {
-		sub.Note = make(map[string]any)
-	}
-	sub.Note["rss_unlocked_episodes"] = merged
-}
-
-func removeRSSUnlockedEpisodes(sub *SubscribeRecord, eps []int) {
-	if sub == nil || sub.Note == nil || len(eps) == 0 {
-		return
-	}
-	set := getRSSUnlockedEpisodesSet(sub)
-	if len(set) == 0 {
-		return
-	}
-	for _, ep := range eps {
-		delete(set, ep)
-	}
-	if len(set) == 0 {
-		delete(sub.Note, "rss_unlocked_episodes")
-		return
-	}
-	rem := make([]int, 0, len(set))
-	for ep := range set {
-		rem = append(rem, ep)
-	}
-	sort.Ints(rem)
-	sub.Note["rss_unlocked_episodes"] = rem
 }
 
 func containsInt(slice []int, v int) bool {

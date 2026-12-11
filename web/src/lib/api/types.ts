@@ -292,35 +292,30 @@ export interface DecisionRoundSummary {
   delta_insufficient_count: number
   folded_by_season_pack_count: number
   season_pack_used?: boolean
-  dormant_reason?: string
+  skip_reason?: string
   trace_id?: string
   candidates?: CandidateDecisionRecord[]
 }
 
 export interface SubscribeDecisionHistory {
   rounds: DecisionRoundSummary[]
-  next_air_date?: string
-  countdown_days?: number
   hold_mode?: boolean
 }
 
-export interface SubscribeCalendarPlan {
-  subscribe_id?: number
-  should_search: boolean
-  dormant: boolean
-  target_episodes?: number[]
-  unaired_episodes?: number[]
-  next_air_date?: string
-  countdown_days?: number
-  reason?: string
+export interface SubscribeCalendarEpisode {
+  date: string
+  season: number
+  episode: number
+  name?: string
 }
 
 export interface SubscribeCalendarItem {
   subscribe_id: number
   name: string
   season?: number
+  poster?: string
   state: string
-  plan: SubscribeCalendarPlan
+  episodes: SubscribeCalendarEpisode[]
 }
 
 export interface SubscribeDecisionCandidate {

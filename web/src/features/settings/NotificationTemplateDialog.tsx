@@ -51,6 +51,7 @@ import {
   TooltipTrigger,
   cn,
   toast,
+  useUnsavedGuard,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import {
@@ -668,6 +669,8 @@ export function NotificationTemplateDialog({
   const lastInteractionPaneRef = useRef<'source' | 'preview'>('source')
   const pendingCursorTargetRef = useRef<PendingCursorTarget | null>(null)
   const generatedRichBaselineRef = useRef('')
+  const [savedPlainSnapshot, setSavedPlainSnapshot] = useState('')
+  const [savedRichSnapshot, setSavedRichSnapshot] = useState('')
 
   const plainRef = useRef(editablePlain)
   plainRef.current = editablePlain
@@ -943,6 +946,8 @@ export function NotificationTemplateDialog({
       generatedRichBaselineRef.current = nextIsGenerated ? normalizeLineEndings(nextRich) : ''
       setEditablePlain(nextPlain)
       setEditableRich(nextRich)
+      setSavedPlainSnapshot(nextPlain)
+      setSavedRichSnapshot(nextRich)
       setIsGeneratedRich(nextIsGenerated)
       setPlainChangedSinceTranspile(false)
 
@@ -1286,6 +1291,8 @@ export function NotificationTemplateDialog({
         return
       }
       toast.success(result?.message || '模板保存成功')
+      setSavedPlainSnapshot(plainRef.current)
+      setSavedRichSnapshot(richPayload)
       onSaved?.({
         templateType,
         plainTemplate: plainRef.current,
@@ -1306,8 +1313,12 @@ export function NotificationTemplateDialog({
     setPreviewSelectionText('')
   }, [])
 
+  const isDirty = open && !loadingTemplate && (editablePlain !== savedPlainSnapshot || editableRich !== savedRichSnapshot)
+  const { confirmLeave, guardDialog } = useUnsavedGuard(isDirty)
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <>
+    <Dialog open={open} onOpenChange={next => (next ? onOpenChange(true) : confirmLeave(() => onOpenChange(false)))}>
       <DialogContent
         className={cn(
           'notification-template-editor-dialog max-h-[calc(100dvh-1.5rem)]',
@@ -1379,7 +1390,7 @@ export function NotificationTemplateDialog({
             <Button
               size="xs"
               variant="ghost"
-              className="text-[var(--accent-primary)] hover:text-[var(--accent-primary)] hover:bg-[var(--accent-soft)]"
+              className="text-[var(--accent-text)] hover:text-[var(--accent-text)] hover:bg-[var(--accent-soft)]"
               onClick={() => setShowSyntaxHelp(prev => !prev)}
             >
               {showSyntaxHelp ? <ChevronUp className="h-3.5 w-3.5" /> : <HelpCircle className="h-3.5 w-3.5" />}
@@ -1582,7 +1593,7 @@ export function NotificationTemplateDialog({
             <div className="template-source-pane" onMouseDown={handleSourcePaneActivate}>
               {loadingTemplate ? (
                 <div className="flex flex-1 items-center justify-center gap-2 text-xs text-[var(--fg-muted)]">
-                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-primary)]" />
+                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-text)]" />
                   <span>正在加载模板配置…</span>
                 </div>
               ) : (
@@ -1638,7 +1649,7 @@ export function NotificationTemplateDialog({
                       onClick={() => void validateTemplates({ randomizeImage: true })}
                     >
                       {shufflingImage ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-primary)]" />
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-text)]" />
                       ) : (
                         <ImageIcon className="h-4 w-4" />
                       )}
@@ -1719,7 +1730,7 @@ export function NotificationTemplateDialog({
           <div className="template-diagnostic-strip" role="status" aria-live="polite">
             {validationState === 'validating' ? (
               <div className="template-diagnostic-row">
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-primary)] template-diagnostic-spinner" />
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-text)] template-diagnostic-spinner" />
                 <span className="template-diagnostic-text">语法检测中…</span>
               </div>
             ) : primaryError ? (
@@ -1793,7 +1804,7 @@ export function NotificationTemplateDialog({
           </div>
 
           <div className="template-submit-actions">
-            <Button size="sm" variant="ghost" onClick={() => onOpenChange(false)}>
+            <Button size="sm" variant="ghost" onClick={() => confirmLeave(() => onOpenChange(false))}>
               取消
             </Button>
             <Button
@@ -1810,5 +1821,7 @@ export function NotificationTemplateDialog({
         </div>
       </DialogContent>
     </Dialog>
+    {guardDialog}
+    </>
   )
 }

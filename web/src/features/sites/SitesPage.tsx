@@ -506,6 +506,7 @@ export default function SitesPage() {
                 value={searchQuery}
                 onValueChange={setSearchQuery}
                 placeholder="搜索站点或域名..."
+                aria-label="搜索站点或域名"
                 className="w-full sm:w-52"
               />
 
@@ -538,7 +539,7 @@ export default function SitesPage() {
                       <span className="inline-flex items-center gap-2">
                         <Check
                           className={cn(
-                            'h-3.5 w-3.5 text-[var(--accent-primary)]',
+                            'h-3.5 w-3.5 text-[var(--accent-text)]',
                             statusFilter !== opt.value && 'opacity-0',
                           )}
                         />

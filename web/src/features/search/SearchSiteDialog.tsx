@@ -19,6 +19,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  SegmentedControl,
   Skeleton,
   cn,
 } from '@/design-system'
@@ -286,56 +287,45 @@ export function SearchSiteDialog({
           <DialogTitle>{title}</DialogTitle>
         </DialogHeader>
 
-        {/* 顶部两页凹槽分段切换：站点 / 过滤规则 */}
+        {/* 顶部两页凹槽分段切换：站点 / 过滤规则（带平滑滑块指示器） */}
         <div className="px-5 pt-3 pb-2.5 border-b border-[var(--border-subtle)] shrink-0">
-          <div className="mp-tab-groove grid grid-cols-2 gap-0.5" role="tablist" aria-label="站点与规则切换">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'sites'}
-              onClick={() => setActiveTab('sites')}
-              className={cn(
-                'h-[30px] rounded-[6px] text-[12.5px] inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer border',
-                activeTab === 'sites'
-                  ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
-                  : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-              )}
-            >
-              <Globe className="h-3.5 w-3.5" />
-              <span>搜索站点</span>
-              <span className="px-1.5 h-[18px] rounded-[5px] bg-[var(--tile-bg)] text-[11px] text-[var(--fg-muted)] tabular-nums inline-flex items-center">
-                {selectedSiteIds.length}/{activeSites.length}
-              </span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'rules'}
-              onClick={() => setActiveTab('rules')}
-              className={cn(
-                'h-[30px] rounded-[6px] text-[12.5px] inline-flex items-center justify-center gap-1.5 transition-all cursor-pointer border',
-                activeTab === 'rules'
-                  ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
-                  : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-              )}
-            >
-              <Filter className="h-3.5 w-3.5" />
-              <span>过滤规则</span>
-              <span
-                className={cn(
-                  'px-1.5 h-[18px] rounded-[5px] text-[11px] tabular-nums inline-flex items-center',
-                  ruleMode === 'none'
-                    ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
-                    : 'bg-[var(--tile-bg)] text-[var(--fg-muted)]',
-                )}
-              >
-                {ruleBadge}
-              </span>
-            </button>
-          </div>
+          <SegmentedControl<'sites' | 'rules'>
+            fullWidth
+            size="md"
+            roleMode="tab"
+            ariaLabel="站点与规则切换"
+            value={activeTab}
+            onValueChange={setActiveTab}
+            options={[
+              {
+                value: 'sites',
+                label: '搜索站点',
+                icon: <Globe />,
+                badge: `${selectedSiteIds.length}/${activeSites.length}`,
+              },
+              {
+                value: 'rules',
+                label: '过滤规则',
+                icon: <Filter />,
+                extra: (
+                  <span
+                    className={cn(
+                      'px-1.5 h-[16px] rounded-[4px] text-[11px] tabular-nums inline-flex items-center',
+                      ruleMode === 'none'
+                        ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
+                        : 'bg-[var(--tile-bg)] text-[var(--fg-muted)]',
+                    )}
+                  >
+                    {ruleBadge}
+                  </span>
+                ),
+              },
+            ]}
+          />
         </div>
 
-        <DialogBody className="min-h-[240px]">
+        <DialogBody className="h-[min(440px,56vh)] min-h-[280px]">
+          <div key={`search-site-tab-${activeTab}`} className="mp-anim-tab-in">
           {activeTab === 'sites' ? (
             sitesQuery.isLoading ? (
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
@@ -376,7 +366,7 @@ export function SearchSiteDialog({
                         )}
                       >
                         {checked ? (
-                          <CheckCircle2 className="h-4 w-4 text-[var(--accent-primary)] shrink-0" />
+                          <CheckCircle2 className="h-4 w-4 text-[var(--accent-text)] shrink-0" />
                         ) : (
                           <Circle className="h-4 w-4 text-[var(--fg-muted)] shrink-0" />
                         )}
@@ -428,11 +418,11 @@ export function SearchSiteDialog({
               {ruleMode === 'default' && (
                 <div className="mp-well p-4 space-y-1.5">
                   <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--fg-primary)]">
-                    <ShieldCheck className="h-4 w-4 text-[var(--accent-primary)]" />
+                    <ShieldCheck className="h-4 w-4 text-[var(--accent-text)]" />
                     <span>沿用系统默认过滤规则</span>
                   </div>
                   <p className="text-xs text-[var(--fg-muted)] leading-5">
-                    按系统已启用的 L1-L3 结构化过滤配置自动执行门槛拦截、梯队分级与优先级打分。
+                    按已启用的过滤规则组依次执行：硬门槛拦截（L1）→ 品质分档（L2）→ 特征加权评分（L3）。
                   </p>
                 </div>
               )}
@@ -459,7 +449,7 @@ export function SearchSiteDialog({
                     </div>
                   ) : ruleProfiles.length === 0 ? (
                     <div className="mp-well p-4 text-xs text-[var(--fg-muted)]">
-                      暂未配置 L1-L3 结构化规则组，可前往「设定 → 规则过滤」新增。
+                      暂未配置过滤规则组（L1-L3），可前往「设定 → 规则过滤」新增。
                     </div>
                   ) : (
                     <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
@@ -479,7 +469,7 @@ export function SearchSiteDialog({
                           >
                             <span className="inline-flex items-center gap-2 min-w-0">
                               {checked ? (
-                                <span className="h-[18px] w-[18px] rounded-full bg-[var(--accent-primary)] text-[var(--accent-fg)] text-[10.5px] font-semibold tabular-nums inline-flex items-center justify-center shrink-0">
+                                <span className="h-[18px] w-[18px] rounded-full bg-[var(--accent-primary)] text-[var(--accent-fg)] text-[11px] font-semibold tabular-nums inline-flex items-center justify-center shrink-0">
                                   {seq + 1}
                                 </span>
                               ) : (
@@ -504,6 +494,7 @@ export function SearchSiteDialog({
               )}
             </div>
           )}
+          </div>
         </DialogBody>
 
         <DialogFooter className="justify-between">

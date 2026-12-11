@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
   ArrowLeft,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -457,6 +458,7 @@ export default function MediaDetailPage() {
   const [notExistsReady, setNotExistsReady] = useState(false)
   const [backdropFailed, setBackdropFailed] = useState(false)
   const [posterFailed, setPosterFailed] = useState(false)
+  const [heroSubHover, setHeroSubHover] = useState(false)
 
   const groupReqSeq = useRef(0)
   const episodeReqGen = useRef(0)
@@ -855,6 +857,23 @@ export default function MediaDetailPage() {
         : Array.isArray(media.extra?.episode_groups)
           ? media.extra.episode_groups
           : []
+  const activeEpisodeGroup = selectedEpisodeGroup
+    ? episodeGroups.find(g => g.id === selectedEpisodeGroup)
+    : undefined
+  const activeSeasonCount = selectedEpisodeGroup
+    ? activeSeasons.length > 0
+      ? activeSeasons.length
+      : activeEpisodeGroup?.group_count || 0
+    : seasons.length > 0
+      ? seasons.length
+      : media.number_of_seasons || 0
+  const activeEpisodeCount = selectedEpisodeGroup
+    ? activeSeasons.length > 0
+      ? activeSeasons.reduce((sum, s) => sum + s.episode_count, 0)
+      : activeEpisodeGroup?.episode_count || 0
+    : seasons.length > 0
+      ? seasons.reduce((sum, s) => sum + s.episode_count, 0) || media.number_of_episodes || 0
+      : media.number_of_episodes || 0
 
   const externalLinks = [
     media.tmdb_id
@@ -913,10 +932,10 @@ export default function MediaDetailPage() {
       : null,
     runtime ? { label: isTV ? '单集片长' : '片长', value: `${runtime} 分钟` } : null,
     certification ? { label: '内容分级', value: certification } : null,
-    isTV && (media.number_of_seasons || seasons.length > 0)
+    isTV && (activeSeasonCount > 0 || activeEpisodeCount > 0)
       ? {
-          label: '季 / 集数',
-          value: `${media.number_of_seasons || seasons.length} 季${media.number_of_episodes ? ` · ${media.number_of_episodes} 集` : ''}`,
+          label: activeEpisodeGroup ? '组 / 集数' : '季 / 集数',
+          value: `${activeSeasonCount} ${activeEpisodeGroup ? '组' : '季'}${activeEpisodeCount > 0 ? ` · ${activeEpisodeCount} 集` : ''}`,
         }
       : null,
     media.original_language
@@ -1204,19 +1223,27 @@ export default function MediaDetailPage() {
               </button>
             )}
 
-            {/* 订阅 / 已订阅 */}
+            {/* 订阅 / 已订阅（统一成功绿已激活语义，hover/聚焦时才提示「取消订阅」） */}
             <button
               type="button"
               onClick={() => openSubscribe()}
+              onMouseEnter={() => setHeroSubHover(true)}
+              onMouseLeave={() => setHeroSubHover(false)}
+              onFocus={() => setHeroSubHover(true)}
+              onBlur={() => setHeroSubHover(false)}
+              title={isSubscribed ? '编辑或取消订阅' : '创建订阅'}
+              aria-label={isSubscribed ? '已订阅，点击编辑或取消订阅' : '订阅'}
               className={cn(
-                'h-9 px-4 rounded-full text-[13px] font-semibold inline-flex items-center justify-center gap-1.5 border transition-all cursor-pointer',
+                'h-9 px-4 rounded-full text-[13px] font-semibold inline-flex items-center justify-center gap-1.5 border transition-colors duration-150 cursor-pointer',
                 isSubscribed
-                  ? 'bg-[var(--status-err-soft)] border-[color-mix(in_srgb,var(--status-err)_42%,transparent)] text-[var(--status-err)] hover:bg-[var(--status-err)] hover:text-white'
+                  ? heroSubHover
+                    ? 'bg-[var(--status-err-soft)] border-[color-mix(in_srgb,var(--status-err)_42%,transparent)] text-[var(--status-err)]'
+                    : 'bg-[var(--status-ok-soft)] border-[color-mix(in_srgb,var(--status-ok)_42%,transparent)] text-[var(--status-ok)]'
                   : 'bg-[var(--accent-primary)] border-transparent text-[var(--accent-fg)] [box-shadow:var(--primary-btn-shadow)] hover:brightness-105',
               )}
             >
-              <Heart className={cn('h-3.5 w-3.5', isSubscribed && 'fill-current')} />
-              <span>{isSubscribed ? '已订阅' : '订阅'}</span>
+              {isSubscribed ? <Check className="h-3.5 w-3.5 stroke-[2.5]" /> : <Heart className="h-3.5 w-3.5" />}
+              <span>{isSubscribed ? (heroSubHover ? '取消订阅' : '已订阅') : '订阅'}</span>
             </button>
 
             {/* 在线播放（已入库时展示，直开媒体服务器真实播放链接） */}
@@ -1274,7 +1301,7 @@ export default function MediaDetailPage() {
                             to={`/person/${encodeURIComponent(String(m.id || m.name))}?source=${encodeURIComponent(
                               media.source || 'tmdb',
                             )}`}
-                            className="hover:text-[var(--accent-primary)] transition-colors"
+                            className="hover:text-[var(--accent-text)] transition-colors"
                           >
                             {m.name}
                           </Link>
@@ -1311,7 +1338,7 @@ export default function MediaDetailPage() {
               {episodeGroups.length > 0 && (
                 <div className="space-y-2">
                   <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[var(--fg-primary)]">
-                    <Layers className="h-4 w-4 text-[var(--accent-primary)]" />
+                    <Layers className="h-4 w-4 text-[var(--accent-text)]" />
                     <span>剧集组</span>
                   </div>
                   <div className="flex gap-2.5 overflow-x-auto mp-no-scrollbar pb-1">
@@ -1408,7 +1435,7 @@ export default function MediaDetailPage() {
                               ) : (
                                 <ChevronRight className="h-4 w-4 text-[var(--fg-muted)] shrink-0" />
                               )}
-                              <span className="font-mono text-xs font-semibold text-[var(--accent-primary)] shrink-0">
+                              <span className="font-mono text-xs font-semibold text-[var(--accent-text)] shrink-0">
                                 S{String(season.season_number).padStart(2, '0')}
                               </span>
                               <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate">
@@ -1439,7 +1466,11 @@ export default function MediaDetailPage() {
                                     : 'bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-primary)]',
                                 )}
                               >
-                                <Heart className={cn('h-3.5 w-3.5', seasonSub && 'fill-current')} />
+                                {seasonSub ? (
+                                  <Check className="h-3.5 w-3.5 stroke-[2.5]" />
+                                ) : (
+                                  <Heart className="h-3.5 w-3.5" />
+                                )}
                                 <span>{seasonSub ? '已订阅' : '订阅'}</span>
                               </button>
                             </div>
@@ -1453,7 +1484,7 @@ export default function MediaDetailPage() {
                               )}
                               {epLoading ? (
                                 <div className="flex items-center gap-2 py-4 text-xs text-[var(--fg-muted)]">
-                                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-primary)]" />
+                                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-text)]" />
                                   <span>正在加载单集详情...</span>
                                 </div>
                               ) : displayEpisodes.some(ep => ep.still_path || ep.name || ep.overview || ep.air_date) ? (
@@ -1467,7 +1498,7 @@ export default function MediaDetailPage() {
                                       >
                                         <div className="min-w-0 flex-1 space-y-1">
                                           <div className="flex items-center gap-2 flex-wrap">
-                                            <span className="font-mono text-xs font-semibold text-[var(--accent-primary)]">
+                                            <span className="font-mono text-xs font-semibold text-[var(--accent-text)]">
                                               E{String(ep.episode_number).padStart(2, '0')}
                                             </span>
                                             <span className="text-[13px] font-semibold text-[var(--fg-primary)]">
@@ -1554,12 +1585,12 @@ export default function MediaDetailPage() {
               {facts.map(row => (
                 <div key={row.label} className="px-3.5 py-2 flex items-start justify-between gap-3">
                   <dt className="text-[12px] text-[var(--fg-muted)] shrink-0 inline-flex items-center gap-1">
-                    {row.label === '实体蓝光' && <Disc className="h-3 w-3 text-[var(--accent-primary)]" />}
+                    {row.label === '实体蓝光' && <Disc className="h-3 w-3 text-[var(--accent-text)]" />}
                     <span>{row.label}</span>
                   </dt>
                   <dd className="text-[12.5px] font-medium text-[var(--fg-primary)] text-right break-all tabular-nums inline-flex items-center justify-end gap-1.5">
                     {row.badge && (
-                      <span className="px-1.5 h-[18px] rounded-[4px] bg-[var(--tile-bg)] text-[10px] font-mono font-semibold text-[var(--fg-secondary)] inline-flex items-center">
+                      <span className="px-1.5 h-[18px] rounded-[4px] bg-[var(--tile-bg)] text-[11px] font-mono font-semibold text-[var(--fg-secondary)] inline-flex items-center">
                         {row.badge}
                       </span>
                     )}
@@ -1605,7 +1636,7 @@ export default function MediaDetailPage() {
                   )}
                 </div>
                 <div className="mt-2 text-center px-1">
-                  <div className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate group-hover:text-[var(--accent-primary)] transition-colors">
+                  <div className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate group-hover:text-[var(--accent-text)] transition-colors">
                     {person.name}
                   </div>
                   {(person.character || person.known_for_department) && (

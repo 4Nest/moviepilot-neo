@@ -166,6 +166,9 @@ func (c *PlexClient) BuildLibraryURL(sectionKey, machineID string) string {
 
 // BuildPlayURL 返回指向 Plex 条目详情页的安全 Web 链接。
 func (c *PlexClient) BuildPlayURL(ctx context.Context, itemID string) string {
+	if key := PlexRatingKey(itemID); key != "" {
+		itemID = key
+	}
 	safeID, err := SanitizeItemID(itemID)
 	if err != nil {
 		return ""
@@ -183,6 +186,92 @@ func (c *PlexClient) BuildPlayURL(ctx context.Context, itemID string) string {
 		return base + "/web/index.html#!/server/" + url.PathEscape(mid) + "/details?key=" + key
 	}
 	return base + "/web/index.html"
+}
+
+// PlexRatingKey 把存量 mediaserveritem.item_id 的 "/library/metadata/123" 形态或纯 "123" 归一化为纯数字 ratingKey，非法输入返回空串。
+func PlexRatingKey(raw string) string {
+	s := strings.Trim(strings.TrimPrefix(strings.TrimSpace(raw), "/library/metadata/"), "/")
+	if s == "" || len(s) > 20 {
+		return ""
+	}
+	for _, ch := range s {
+		if ch < '0' || ch > '9' {
+			return ""
+		}
+	}
+	return s
+}
+
+// FetchImage 拉取 Plex 条目海报/背景图（librarySection=true 时取该媒体库最新入库条目的背景图），
+// 经 Plex 自带 /photo/:/transcode 按 maxWidth 缩放后返回图片流与 Content-Type；调用方负责关闭 body。
+// imgType 取值同 Emby（Backdrop/Banner 走 art，其余走 thumb）。
+func (c *PlexClient) FetchImage(ctx context.Context, key, imgType string, maxWidth int, librarySection bool) (io.ReadCloser, string, error) {
+	key = PlexRatingKey(key)
+	if key == "" || c.baseURL == "" {
+		return nil, "", ErrInvalidItemID
+	}
+	wide := imgType == "Backdrop" || imgType == "Banner"
+	var imgPath string
+	if librarySection {
+		var resp struct {
+			MediaContainer struct {
+				Metadata []struct {
+					Thumb string `json:"thumb"`
+					Art   string `json:"art"`
+				} `json:"Metadata"`
+			} `json:"MediaContainer"`
+		}
+		q := "/library/sections/" + key + "/all?sort=addedAt:desc&X-Plex-Container-Start=0&X-Plex-Container-Size=1"
+		if err := c.doRequest(ctx, http.MethodGet, q, &resp); err != nil {
+			return nil, "", err
+		}
+		if len(resp.MediaContainer.Metadata) == 0 {
+			return nil, "", fmt.Errorf("plex 媒体库 %s 暂无条目", key)
+		}
+		md := resp.MediaContainer.Metadata[0]
+		// 媒体库卡片为横幅比例，优先背景图
+		imgPath = md.Art
+		if imgPath == "" {
+			imgPath = md.Thumb
+		}
+		wide = true
+	} else if wide {
+		imgPath = "/library/metadata/" + key + "/art"
+	} else {
+		imgPath = "/library/metadata/" + key + "/thumb"
+	}
+	if !strings.HasPrefix(imgPath, "/") {
+		return nil, "", fmt.Errorf("plex 条目 %s 无可用图片", key)
+	}
+	height := maxWidth * 3 / 2
+	if wide {
+		height = maxWidth * 9 / 16
+	}
+	transcode := c.baseURL + "/photo/:/transcode?" + url.Values{
+		"width":   {fmt.Sprint(maxWidth)},
+		"height":  {fmt.Sprint(height)},
+		"minSize": {"1"},
+		"upscale": {"1"},
+		"url":     {imgPath},
+	}.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, transcode, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("X-Plex-Token", c.cfg.APIKey)
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, "", fmt.Errorf("plex 图片 HTTP %d", resp.StatusCode)
+	}
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "image/jpeg"
+	}
+	return resp.Body, ct, nil
 }
 
 func (c *PlexClient) GetLibraries(ctx context.Context) ([]Library, error) {

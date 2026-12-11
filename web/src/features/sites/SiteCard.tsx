@@ -130,9 +130,19 @@ export function SiteCard({
             <div className="min-w-0 flex-1">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 min-w-0">
-                  <span className="text-[14.5px] font-semibold text-[var(--fg-primary)] leading-5 truncate">
+                  {/* 站名为原生按钮：键盘 Tab 可达，Enter/空格打开站点资源 */}
+                  <button
+                    type="button"
+                    disabled={sortMode}
+                    onClick={e => {
+                      e.stopPropagation()
+                      onOpenResource()
+                    }}
+                    aria-label={`浏览 ${site.name} 资源`}
+                    className="min-w-0 text-left text-[14.5px] font-semibold text-[var(--fg-primary)] leading-5 truncate rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/50 disabled:cursor-grab cursor-pointer"
+                  >
                     {site.name}
-                  </span>
+                  </button>
                   <span
                     className={cn('h-[7px] w-[7px] rounded-full shrink-0', dotCls)}
                     title={
@@ -146,7 +156,7 @@ export function SiteCard({
                     }
                   />
                   {site.is_active === false && (
-                    <Badge tone="neutral" className="text-[10px] px-1 py-0">
+                    <Badge tone="neutral" className="text-[11px] px-1 py-0">
                       停用
                     </Badge>
                   )}
@@ -196,8 +206,11 @@ export function SiteCard({
                   {displayHost}
                 </a>
                 {typeof site.pri === 'number' && site.pri > 0 && sortMode && (
-                  <span className="font-mono text-[10px] px-1 rounded bg-[var(--tile-bg)] text-[var(--fg-muted)] tabular-nums shrink-0">
-                    #{site.pri}
+                  <span
+                    title={`优先级 ${site.pri}：数字越小，搜索与下载时越优先使用该站点`}
+                    className="font-mono text-[11px] px-1 rounded bg-[var(--tile-bg)] text-[var(--fg-muted)] tabular-nums shrink-0"
+                  >
+                    <span className="font-sans">优先级 </span>#{site.pri}
                   </span>
                 )}
               </div>
@@ -217,7 +230,7 @@ export function SiteCard({
         <div className="relative border-t border-[var(--mp-hairline)] px-3.5 py-2.5 flex items-center justify-between gap-2 min-h-[44px]">
           {isPublic ? (
             <div className="flex items-center gap-2 text-xs text-[var(--fg-muted)] min-w-0">
-              <Badge tone="ok" className="text-[10.5px]">
+              <Badge tone="ok" className="text-[11px]">
                 公开 BT
               </Badge>
               <span className="truncate text-[11.5px]">点击浏览资源</span>
@@ -225,7 +238,7 @@ export function SiteCard({
           ) : (
             <div className="grid grid-cols-4 gap-2 w-full text-[11.5px] font-mono tabular-nums mp-privacy">
               <div className="min-w-0" title="上传量">
-                <div className="flex items-center gap-0.5 text-[10px] text-[var(--fg-muted)] leading-none mb-1 font-sans">
+                <div className="flex items-center gap-0.5 text-[11px] text-[var(--fg-muted)] leading-none mb-1 font-sans">
                   <ArrowUp className="h-2.5 w-2.5 text-[var(--status-ok)] shrink-0" />
                   上传
                 </div>
@@ -234,7 +247,7 @@ export function SiteCard({
                 </div>
               </div>
               <div className="min-w-0" title="下载量">
-                <div className="flex items-center gap-0.5 text-[10px] text-[var(--fg-muted)] leading-none mb-1 font-sans">
+                <div className="flex items-center gap-0.5 text-[11px] text-[var(--fg-muted)] leading-none mb-1 font-sans">
                   <ArrowDown className="h-2.5 w-2.5 text-[var(--status-info)] shrink-0" />
                   下载
                 </div>
@@ -243,7 +256,7 @@ export function SiteCard({
                 </div>
               </div>
               <div className="min-w-0" title="分享率">
-                <div className="text-[10px] text-[var(--fg-muted)] leading-none mb-1 font-sans">分享率</div>
+                <div className="text-[11px] text-[var(--fg-muted)] leading-none mb-1 font-sans">分享率</div>
                 <div className="font-semibold text-[var(--fg-primary)] truncate leading-none">
                   {formatRatio(userData?.ratio)}
                 </div>
@@ -252,7 +265,7 @@ export function SiteCard({
                 className="min-w-0"
                 title={userData?.seeding_size ? `保种体积 ${formatBytes(userData.seeding_size)}` : '做种数'}
               >
-                <div className="text-[10px] text-[var(--fg-muted)] leading-none mb-1 font-sans">做种</div>
+                <div className="text-[11px] text-[var(--fg-muted)] leading-none mb-1 font-sans">做种</div>
                 <div className="font-semibold text-[var(--fg-primary)] truncate leading-none">
                   {userData ? userData.seeding : '—'}
                 </div>
@@ -260,35 +273,41 @@ export function SiteCard({
             </div>
           )}
 
-          {/* 悬停优雅浮出底栏操作条（不挡标题/图标/右上角延迟） */}
+          {/* 悬停 / 键盘聚焦时浮出底栏操作条（不挡标题/图标/右上角延迟）；触屏设备改用下方常显操作行 */}
           {!sortMode && (
             <div
               onClick={e => e.stopPropagation()}
-              className="hidden sm:flex items-center gap-0.5 px-1.5 py-1 rounded-lg bg-[var(--bg-elevated)]/96 border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] absolute right-2 top-1/2 -translate-y-1/2 opacity-0 translate-y-[-44%] pointer-events-none group-hover:opacity-100 group-hover:-translate-y-1/2 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto transition-all duration-150"
+              className="hidden sm:flex [@media(hover:none)]:!hidden items-center gap-0.5 px-1 py-1 rounded-lg bg-[var(--bg-elevated)]/96 border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] absolute right-2 top-1/2 -translate-y-1/2 opacity-0 translate-y-[-44%] pointer-events-none group-hover:opacity-100 group-hover:-translate-y-1/2 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:-translate-y-1/2 group-focus-within:pointer-events-auto transition-all duration-150 motion-reduce:transition-none"
             >
               <Button
-                size="icon-xs"
+                size="icon-sm"
                 variant="ghost"
                 loading={testing}
                 onClick={onTest}
                 title="测活"
-                aria-label="测活"
+                aria-label={`测活 ${site.name}`}
               >
                 <Activity className="h-3.5 w-3.5" />
               </Button>
               {!isPublic && (
                 <Button
-                  size="icon-xs"
+                  size="icon-sm"
                   variant="ghost"
                   loading={syncing}
                   onClick={onSync}
                   title="刷新站点数据"
-                  aria-label="刷新站点数据"
+                  aria-label={`刷新 ${site.name} 站点数据`}
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
                 </Button>
               )}
-              <Button size="icon-xs" variant="ghost" onClick={onEdit} title="编辑站点" aria-label="编辑站点">
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                onClick={onEdit}
+                title="编辑站点"
+                aria-label={`编辑 ${site.name}`}
+              >
                 <Edit3 className="h-3.5 w-3.5" />
               </Button>
               <a
@@ -296,17 +315,17 @@ export function SiteCard({
                 target="_blank"
                 rel="noreferrer"
                 title="打开站点"
-                aria-label="打开站点"
-                className="h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] transition-colors"
+                aria-label={`在新标签页打开 ${site.name}`}
+                className="h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/50"
               >
                 <ExternalLink className="h-3.5 w-3.5" />
               </a>
               <Button
-                size="icon-xs"
+                size="icon-sm"
                 variant="ghost"
                 onClick={onDelete}
                 title="删除"
-                aria-label="删除"
+                aria-label={`删除 ${site.name}`}
                 className="hover:text-[var(--status-err)] hover:bg-[var(--status-err-soft)]"
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -315,31 +334,65 @@ export function SiteCard({
           )}
         </div>
 
-        {/* 移动端操作行 */}
+        {/* 移动端 / 触屏设备常显操作行（热区 40px） */}
         {!sortMode && (
           <div
             onClick={e => e.stopPropagation()}
-            className="sm:hidden px-3 py-1.5 bg-[var(--surface-recessed)] border-t border-[var(--mp-hairline)] flex items-center justify-end gap-1"
+            className="sm:hidden [@media(hover:none)]:!flex px-2 py-1 bg-[var(--surface-recessed)] border-t border-[var(--mp-hairline)] flex items-center justify-end gap-1"
           >
-            <Button size="icon-sm" variant="ghost" loading={testing} onClick={onTest} title="测活">
-              <Activity className="h-3.5 w-3.5" />
+            <Button
+              size="icon"
+              variant="ghost"
+              loading={testing}
+              onClick={onTest}
+              title="测活"
+              aria-label={`测活 ${site.name}`}
+              className="h-10 w-10"
+            >
+              <Activity className="h-4 w-4" />
             </Button>
             {!isPublic && (
-              <Button size="icon-sm" variant="ghost" loading={syncing} onClick={onSync} title="同步">
-                <RefreshCw className="h-3.5 w-3.5" />
+              <Button
+                size="icon"
+                variant="ghost"
+                loading={syncing}
+                onClick={onSync}
+                title="同步"
+                aria-label={`刷新 ${site.name} 站点数据`}
+                className="h-10 w-10"
+              >
+                <RefreshCw className="h-4 w-4" />
               </Button>
             )}
-            <Button size="icon-sm" variant="ghost" onClick={onEdit} title="编辑">
-              <Edit3 className="h-3.5 w-3.5" />
-            </Button>
             <Button
-              size="icon-sm"
+              size="icon"
+              variant="ghost"
+              onClick={onEdit}
+              title="编辑"
+              aria-label={`编辑 ${site.name}`}
+              className="h-10 w-10"
+            >
+              <Edit3 className="h-4 w-4" />
+            </Button>
+            <a
+              href={site.url}
+              target="_blank"
+              rel="noreferrer"
+              title="打开站点"
+              aria-label={`在新标签页打开 ${site.name}`}
+              className="h-10 w-10 rounded-md inline-flex items-center justify-center text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] transition-colors"
+            >
+              <ExternalLink className="h-4 w-4" />
+            </a>
+            <Button
+              size="icon"
               variant="ghost"
               onClick={onDelete}
               title="删除"
-              className="text-[var(--status-err)]"
+              aria-label={`删除 ${site.name}`}
+              className="h-10 w-10 text-[var(--status-err)]"
             >
-              <Trash2 className="h-3.5 w-3.5" />
+              <Trash2 className="h-4 w-4" />
             </Button>
           </div>
         )}

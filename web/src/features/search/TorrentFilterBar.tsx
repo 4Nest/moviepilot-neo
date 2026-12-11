@@ -152,9 +152,9 @@ export function TorrentFilterBar({
                 <ArrowUpDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
                 <span>{TORRENT_SORT_TITLES[sortField]}</span>
                 {sortOrder === 'asc' ? (
-                  <ArrowUp className="h-3 w-3 text-[var(--accent-primary)]" />
+                  <ArrowUp className="h-3 w-3 text-[var(--accent-text)]" />
                 ) : (
-                  <ArrowDown className="h-3 w-3 text-[var(--accent-primary)]" />
+                  <ArrowDown className="h-3 w-3 text-[var(--accent-text)]" />
                 )}
               </button>
             </DropdownMenuTrigger>
@@ -169,7 +169,7 @@ export function TorrentFilterBar({
                     className="justify-between"
                   >
                     <span>{TORRENT_SORT_TITLES[field]}</span>
-                    {active && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
+                    {active && <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
                   </DropdownMenuItem>
                 )
               })}
@@ -180,7 +180,7 @@ export function TorrentFilterBar({
                   onClick={() => onSortOrderChange('desc')}
                   className={cn(
                     'mp-tile h-7 rounded-md text-xs inline-flex items-center justify-center gap-1 cursor-pointer',
-                    sortOrder === 'desc' && 'is-selected text-[var(--accent-primary)] font-medium',
+                    sortOrder === 'desc' && 'is-selected text-[var(--accent-text)] font-medium',
                   )}
                 >
                   <ArrowDown className="h-3 w-3" />
@@ -191,7 +191,7 @@ export function TorrentFilterBar({
                   onClick={() => onSortOrderChange('asc')}
                   className={cn(
                     'mp-tile h-7 rounded-md text-xs inline-flex items-center justify-center gap-1 cursor-pointer',
-                    sortOrder === 'asc' && 'is-selected text-[var(--accent-primary)] font-medium',
+                    sortOrder === 'asc' && 'is-selected text-[var(--accent-text)] font-medium',
                   )}
                 >
                   <ArrowUp className="h-3 w-3" />
@@ -242,14 +242,14 @@ export function TorrentFilterBar({
                       className={cn(
                         'mp-tile h-[28px] px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-xs whitespace-nowrap shrink-0 cursor-pointer',
                         hasSelection
-                          ? 'is-selected text-[var(--accent-primary)] font-medium'
+                          ? 'is-selected text-[var(--accent-text)] font-medium'
                           : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
                       )}
                     >
                       <Icon className="h-3.5 w-3.5 shrink-0" />
                       <span>{TORRENT_FILTER_TITLES[dim]}</span>
                       {hasSelection && (
-                        <span className="h-[17px] min-w-[17px] px-1 rounded-[5px] bg-[var(--accent-primary)] text-[var(--accent-fg)] text-[10.5px] font-semibold inline-flex items-center justify-center tabular-nums">
+                        <span className="h-[17px] min-w-[17px] px-1 rounded-[5px] bg-[var(--accent-primary)] text-[var(--accent-fg)] text-[11px] font-semibold inline-flex items-center justify-center tabular-nums">
                           {selected.length}
                         </span>
                       )}
@@ -258,7 +258,7 @@ export function TorrentFilterBar({
                   <PopoverContent align="start" className="w-[min(320px,88vw)] p-3 space-y-2.5">
                     <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[var(--border-subtle)]">
                       <span className="text-xs font-semibold text-[var(--fg-primary)] inline-flex items-center gap-1.5">
-                        <Icon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                        <Icon className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                         {TORRENT_FILTER_TITLES[dim]}
                         <span className="text-[11px] font-normal text-[var(--fg-muted)] tabular-nums">
                           ({options.length})
@@ -288,7 +288,7 @@ export function TorrentFilterBar({
                             onClick={() => onToggleFilterValue(dim, opt)}
                             className={cn(
                               'mp-tile h-7 px-2.5 rounded-[6px] text-xs inline-flex items-center gap-1 cursor-pointer tabular-nums',
-                              active && 'is-selected text-[var(--accent-primary)] font-medium',
+                              active && 'is-selected text-[var(--accent-text)] font-medium',
                             )}
                           >
                             <Check
@@ -333,7 +333,7 @@ export function TorrentFilterBar({
                 key={`${tag.dim}:${tag.value}`}
                 type="button"
                 onClick={() => onToggleFilterValue(tag.dim, tag.value)}
-                className="inline-flex items-center gap-1 h-[22px] px-2 rounded-[6px] bg-[var(--accent-soft)] text-[var(--accent-primary)] text-[11.5px] font-medium hover:opacity-85 transition-opacity cursor-pointer"
+                className="inline-flex items-center gap-1 h-[22px] px-2 rounded-[6px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11.5px] font-medium hover:opacity-85 transition-opacity cursor-pointer"
               >
                 <span className="opacity-75">{tag.label}:</span>
                 <span>{tag.value}</span>
@@ -366,7 +366,7 @@ export function TorrentFilterBar({
                 <div key={dim} className="space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-[var(--fg-primary)] inline-flex items-center gap-1.5">
-                      <Icon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                      <Icon className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                       {TORRENT_FILTER_TITLES[dim]}
                     </span>
                     <div className="flex items-center gap-1">
@@ -393,7 +393,7 @@ export function TorrentFilterBar({
                           onClick={() => onToggleFilterValue(dim, opt)}
                           className={cn(
                             'mp-tile h-7 px-2.5 rounded-[6px] text-xs inline-flex items-center gap-1 cursor-pointer tabular-nums',
-                            active && 'is-selected text-[var(--accent-primary)] font-medium',
+                            active && 'is-selected text-[var(--accent-text)] font-medium',
                           )}
                         >
                           <Check

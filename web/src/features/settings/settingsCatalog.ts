@@ -18,10 +18,10 @@ export interface SettingsModuleMeta {
 
 export const SETTINGS_DOMAINS: SettingsDomainMeta[] = [
   { id: 'connectivity', title: '连接与节点', subtitle: '115、下载器、媒体服、站点认证与代理' },
-  { id: 'neowarp', title: '直链与反代 (Neo-Warp)', subtitle: 'Emby/Jellyfin 302 反代、预热与字幕缓存' },
-  { id: 'recognition', title: '识别与刮削', subtitle: 'NeoLex v2、TSLM 模型网关与二级分类' },
-  { id: 'transfer', title: '整理与 STRM', subtitle: '目录流水线、重命名模板与 LifeEvent' },
-  { id: 'rules_system', title: '规则、通知与系统', subtitle: 'L1-L3 洗版规则、通知渠道与系统维护' },
+  { id: 'neowarp', title: '播放加速（Neo-Warp 302）', subtitle: 'Emby/Jellyfin 302 直链播放、预热与字幕缓存' },
+  { id: 'recognition', title: '识别与刮削', subtitle: '内置词法（NeoLex v2）、外置识别模型（TSLM）与二级分类' },
+  { id: 'transfer', title: '整理与 STRM', subtitle: '目录流水线、重命名模板与云端变更同步（LifeEvent）' },
+  { id: 'rules_system', title: '规则、通知与系统', subtitle: '三层过滤规则（L1-L3）、通知渠道与系统维护' },
 ]
 
 // 严格对齐第八章 5 大业务域 × 15 个高内聚模块
@@ -31,7 +31,7 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
     id: 'u115-storage',
     domain: 'connectivity',
     title: '115 与存储实例',
-    description: '115 PKCE + 多端 Cookie 双扫码、直链通道优先级、QPS 与 CloudGuard 熔断阈值',
+    description: '115 自建应用（PKCE）+ 多端 Cookie 双扫码、直链通道优先级、速率与风控熔断（CloudGuard）',
     pinyin: '115yccsl u115 cloudguard',
     envKeys: ['U115_AUTH_MODE', 'U115_QPS_LIMIT', 'U115_DOWNURL_QPS', 'STORAGE_CONF'],
     keywords: ['115', '云盘', 'PKCE', 'Cookie', '扫码', 'CloudGuard', 'QPS', 'WebDAV', 'OpenList', '存储'],
@@ -97,7 +97,7 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
   {
     id: 'neolex-words',
     domain: 'recognition',
-    title: 'Go 词法 (NeoLex v2) 与词表',
+    title: '内置词法识别与词表（NeoLex v2）',
     description: '四类 CustomIdentifiers、集格式规则、内容变体词、制作组、同步源与内置识别对比沙盒',
     pinyin: 'gocf neolex cb customidentifiers',
     envKeys: ['CUSTOM_IDENTIFIERS', 'CUSTOM_RELEASE_GROUPS', 'WORDS_SYNC_SOURCES'],
@@ -106,7 +106,7 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
   {
     id: 'tslm-gateway',
     domain: 'recognition',
-    title: '外置 TSLM 模型网关',
+    title: '外置识别模型网关（TSLM）',
     description: 'extmodel Endpoint 与 Token、5 档协同模式、置信度阈值、熔断退回与一键连通探活',
     pinyin: 'wztslmmxwg extmodel tslm',
     envKeys: ['EXTMODEL_MODE', 'EXTMODEL_ENDPOINT', 'EXTMODEL_TOKEN', 'EXTMODEL_CONFIDENCE_THRESHOLD'],
@@ -144,8 +144,8 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
   {
     id: 'strm-lifeevent',
     domain: 'transfer',
-    title: 'STRM 策略与 LifeEvent 同步',
-    description: 'STRM URL 模板预设、伴生字幕跟随策略、115 生活事件游标轮询间隔与 12 子库巡检计划',
+    title: '直链文件与云端变更同步（STRM / LifeEvent）',
+    description: 'STRM URL 模板预设、伴生字幕跟随策略、115 生活事件游标轮询与 12 个媒体分区巡检（12 子库）',
     pinyin: 'strmcl y lifeevent tb',
     envKeys: ['STRM_URL_TEMPLATE', 'STRM_FOLLOW_SUBTITLES', 'U115_LIFEEVENT_INTERVAL_SEC'],
     keywords: ['STRM', 'LifeEvent', '生活事件', '伴生字幕', 'ass', 'srt', 'nfo', '12 子库'],
@@ -156,7 +156,7 @@ export const SETTINGS_MODULES: SettingsModuleMeta[] = [
     id: 'filter-subscribe',
     domain: 'rules_system',
     title: '过滤洗版与订阅搜索策略',
-    description: 'L1+L2+L3 三层规则组管理（含同档分差与规则 PK 模拟器）、二级分类自动填充与早停策略',
+    description: '三层过滤规则组管理（L1-L3 含同档分差与规则对比模拟器）、二级分类自动填充与早停策略',
     pinyin: 'glxbydysscl filter l1 l2 l3 subscribe',
     envKeys: ['STRUCTURED_FILTER_PROFILES', 'SUBSCRIBE_CATEGORY_RULES', 'SEARCH_EARLY_STOP'],
     keywords: ['过滤', '洗版', 'L1', 'L2', 'L3', '规则组', 'PK', '模拟器', '早停', 'DVP5', '分差'],
@@ -181,7 +181,7 @@ export function searchSettingsModules(query: string): SettingsModuleMeta[] {
   })
 }
 
-// ==================== 设置中心 8 分组导航与配置搜索跳板索引 ====================
+// ==================== 设置中心 7 分组导航与配置搜索跳板索引 ====================
 
 export type SettingTabId =
   | 'system'
@@ -190,7 +190,6 @@ export type SettingTabId =
   | 'search'
   | 'subscribe'
   | 'notification'
-  | 'cloud'
   | 'service'
 
 export type AdvancedSettingTabId = 'system' | 'media' | 'network' | 'data' | 'log' | 'lab'
@@ -204,11 +203,10 @@ export interface SettingTabMeta {
 export const SETTING_TABS: SettingTabMeta[] = [
   { id: 'system', label: '系统', hint: '基础服务、下载器、媒体服、模型与代理' },
   { id: 'directory', label: '存储 & 目录', hint: '存储实例、目录流水线与重命名模板' },
-  { id: 'rule', label: '规则', hint: 'L1-L3 过滤规则组、PK 模拟与识别沙盒' },
+  { id: 'rule', label: '规则', hint: '三层过滤规则组（L1-L3）、规则 PK 模拟与识别沙盒' },
   { id: 'search', label: '搜索 & 下载', hint: '检索策略、默认站点与选种排序' },
   { id: 'subscribe', label: '订阅', hint: '追更洗版、RSS 站点与自动填充' },
   { id: 'notification', label: '通知', hint: '推送渠道、场景开关与消息模板' },
-  { id: 'cloud', label: '115 & 302 反代', hint: '115 限流、Neo-Warp 反代与 STRM' },
   { id: 'service', label: '服务 & 自检', hint: '定时作业调度与模块健康自检' },
 ]
 
@@ -258,7 +256,7 @@ export const SETTING_JUMP_ENTRIES: SettingJumpEntry[] = [
     id: 'sec-system-tslm',
     tab: 'system',
     sectionId: 'sec-system-tslm',
-    title: '外置 TSLM 模型网关',
+    title: '外置识别模型（TSLM）',
     subtitle: '网关地址、协同模式、置信度阈值与探活',
     envKeys: ['EXTMODEL_MODE', 'EXTMODEL_ENDPOINT', 'EXTMODEL_TOKEN', 'EXTMODEL_CONFIDENCE_THRESHOLD'],
     keywords: ['ai', 'tslm', 'extmodel', '模型', '网关', '探活', '识别模型', 'wzmx'],
@@ -385,11 +383,20 @@ export const SETTING_JUMP_ENTRIES: SettingJumpEntry[] = [
     keywords: ['规则组', '过滤', '洗版', '自定义规则', '正则', '体积', '做种', 'l1', 'l2', 'l3', 'dvp5', '分档', '优先级', 'gzz'],
   },
   {
+    id: 'sec-rule-identifiers',
+    tab: 'rule',
+    sectionId: 'sec-rule-identifiers',
+    title: '自定义识别词（NeoLex v2）',
+    subtitle: '按行纠正片名替换、定位偏移或组合规则，内置语法速查',
+    envKeys: ['CUSTOM_IDENTIFIERS'],
+    keywords: ['识别词', '替换', '偏移', 'NeoLex', '词表', 'sbm'],
+  },
+  {
     id: 'sec-rule-pk',
     tab: 'rule',
     sectionId: 'sec-rule-groups',
-    title: 'Filter PK 规则对比模拟器',
-    subtitle: '两枚候选种子实时跑 L1-L3 规则组并裁决洗版分差',
+    title: '规则对比模拟器（Filter PK）',
+    subtitle: '两枚候选种子实时跑三层过滤规则组（L1-L3）并裁决洗版分差',
     envKeys: ['STRUCTURED_FILTER_PROFILES'],
     keywords: ['pk', '模拟', '对比', '测试规则', 'filter'],
     openModal: 'filterPk',
@@ -398,7 +405,7 @@ export const SETTING_JUMP_ENTRIES: SettingJumpEntry[] = [
     id: 'sec-rule-neolex',
     tab: 'rule',
     sectionId: 'sec-rule-groups',
-    title: 'NeoLex v2 识别对比沙盒',
+    title: '词法识别对比沙盒（NeoLex v2）',
     subtitle: '输入种子标题与副标题实时检验词法解析、变体与置信度',
     envKeys: ['CUSTOM_IDENTIFIERS'],
     keywords: ['沙盒', 'neolex', '识别测试', 'sandbox'],
@@ -483,35 +490,36 @@ export const SETTING_JUMP_ENTRIES: SettingJumpEntry[] = [
     keywords: ['免打扰', '发送时段', '时间段', 'mdr'],
   },
 
-  // 7. 115 & 302 反代
+  // 7. STRM / 115 / Neo-Warp 快捷跳板（统一收口在 /cloud「STRM」页面）
   {
     id: 'sec-cloud-u115',
-    tab: 'cloud',
+    tab: 'directory',
     sectionId: 'sec-cloud-u115',
     title: '115 速率与防风控',
-    subtitle: '授权通道、目录/直链 QPS 与 429 冷却',
+    subtitle: '前往「STRM → 设置」管理授权通道、QPS 与 429 冷却',
     envKeys: ['U115_AUTH_MODE', 'U115_QPS_LIMIT', 'U115_DOWNURL_QPS'],
     keywords: ['115', 'cloudguard', 'pkce', 'cookie', '扫码', 'qps', '限流', '429', '风控'],
+    externalPath: '/cloud?tab=settings',
   },
   {
     id: 'sec-cloud-upload-policy',
-    tab: 'cloud',
+    tab: 'directory',
     sectionId: 'sec-cloud-upload-policy',
     title: '115 秒传与上传策略',
-    subtitle: '秒传未命中方案、延迟轮询秒传、小文件直传阈值与并发控制',
+    subtitle: '前往「STRM → 设置」管理秒传未命中方案与并发控制',
     envKeys: [],
     keywords: ['115', '秒传', '上传', '延迟上传', '仅秒传', '小文件', '本地strm', '并发', '重试', 'rapid', 'muvyo'],
+    externalPath: '/cloud?tab=settings',
   },
   {
     id: 'sec-cloud-neowarp',
-    tab: 'cloud',
+    tab: 'directory',
     sectionId: 'sec-cloud-neowarp',
     title: 'Neo-Warp 302 反代与起播预热',
-    subtitle: 'Emby/Jellyfin 302 端口、直连预热、分桶缓存与 UA 管控',
+    subtitle: '前往「STRM → 302 反代」管理端口、直连预热与 UA 管控',
     envKeys: [
       'NEOWARP_ENABLED',
       'NEOWARP_PORT',
-      'REDIRECT_BASE_URL',
       'DISABLE_TRANSCODE_FOR_STRM',
       'NEOWARP_IP_BUCKET_MODE',
       'NEOWARP_PREHEAT_LEAD_SECONDS',
@@ -519,15 +527,17 @@ export const SETTING_JUMP_ENTRIES: SettingJumpEntry[] = [
       'NEOWARP_CLIENT_FILTER',
     ],
     keywords: ['neowarp', '302', '反代', 'playbackinfo', '预热', 'server_egress', 'client_ip', '字幕', 'srt', 'ass', 'ua', 'iina', 'infuse', 'fd', 'yr'],
+    externalPath: '/cloud?tab=neowarp',
   },
   {
     id: 'sec-cloud-strm',
-    tab: 'cloud',
+    tab: 'directory',
     sectionId: 'sec-cloud-strm',
-    title: 'STRM 与 LifeEvent 同步',
-    subtitle: 'STRM 目录与模板、伴生字幕、生活事件与巡检',
+    title: '直链与云端变更同步（STRM / LifeEvent）',
+    subtitle: '前往「STRM → 设置」管理 STRM 目录、URL 模板、伴生字幕与生活事件',
     envKeys: ['STRM_URL_TEMPLATE', 'STRM_FOLLOW_SUBTITLES', 'U115_LIFEEVENT_INTERVAL_SEC'],
     keywords: ['strm', 'lifeevent', '生活事件', '伴生字幕', '巡检', '增量同步'],
+    externalPath: '/cloud?tab=settings',
   },
 
   // 8. 服务 & 自检
@@ -551,21 +561,24 @@ export const SETTING_JUMP_ENTRIES: SettingJumpEntry[] = [
   },
 ]
 
-/** 将历史 ?module=<15模块id> 映射到新 8 分组 Tab 与对应目标卡片 ID */
-export const LEGACY_MODULE_TO_SECTION: Record<string, { tab: SettingTabId; sectionId: string }> = {
-  'u115-storage': { tab: 'cloud', sectionId: 'sec-cloud-u115' },
+/** 将历史 ?module=<15模块id> 映射到当前 7 分组 Tab 或外部路由 */
+export const LEGACY_MODULE_TO_SECTION: Record<
+  string,
+  { tab: SettingTabId; sectionId: string; externalPath?: string }
+> = {
+  'u115-storage': { tab: 'directory', sectionId: 'sec-cloud-u115', externalPath: '/cloud?tab=settings' },
   downloaders: { tab: 'system', sectionId: 'sec-system-downloaders' },
   mediaservers: { tab: 'system', sectionId: 'sec-system-mediaservers' },
   'site-auth': { tab: 'system', sectionId: 'sec-system-auth-network' },
-  'neowarp-core': { tab: 'cloud', sectionId: 'sec-cloud-neowarp' },
-  'neowarp-preheat': { tab: 'cloud', sectionId: 'sec-cloud-neowarp' },
-  'neowarp-edge': { tab: 'cloud', sectionId: 'sec-cloud-neowarp' },
+  'neowarp-core': { tab: 'directory', sectionId: 'sec-cloud-neowarp', externalPath: '/cloud?tab=neowarp' },
+  'neowarp-preheat': { tab: 'directory', sectionId: 'sec-cloud-neowarp', externalPath: '/cloud?tab=neowarp' },
+  'neowarp-edge': { tab: 'directory', sectionId: 'sec-cloud-neowarp', externalPath: '/cloud?tab=neowarp' },
   'neolex-words': { tab: 'rule', sectionId: 'sec-rule-custom' },
   'tslm-gateway': { tab: 'system', sectionId: 'sec-system-tslm' },
   'metadata-category': { tab: 'directory', sectionId: 'sec-dir-organize' },
   'transfer-pipeline': { tab: 'directory', sectionId: 'sec-dir-list' },
   'rename-templates': { tab: 'directory', sectionId: 'sec-dir-organize' },
-  'strm-lifeevent': { tab: 'cloud', sectionId: 'sec-cloud-strm' },
+  'strm-lifeevent': { tab: 'directory', sectionId: 'sec-cloud-strm', externalPath: '/cloud?tab=settings' },
   'filter-subscribe': { tab: 'rule', sectionId: 'sec-rule-groups' },
   'notify-system': { tab: 'notification', sectionId: 'sec-notif-channels' },
 }

@@ -345,7 +345,7 @@ export function WorkflowTemplateDialog({
       <DialogContent size="lg">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <Sparkles className="h-4 w-4 text-[var(--accent-primary)]" />
+            <Sparkles className="h-4 w-4 text-[var(--accent-text)]" />
             从内置模板创建工作流
           </DialogTitle>
           <DialogDescription>选择一个高频自动化场景模板一键生成编排画布，创建后可继续微调节点参数。</DialogDescription>
@@ -377,7 +377,7 @@ export function WorkflowTemplateDialog({
                           'h-7 w-7 rounded-lg inline-flex items-center justify-center shrink-0',
                           active
                             ? 'bg-[var(--accent-primary)] text-white'
-                            : 'bg-[var(--tile-bg)] text-[var(--accent-primary)]',
+                            : 'bg-[var(--tile-bg)] text-[var(--accent-text)]',
                         )}
                       >
                         {tpl.icon}
@@ -395,7 +395,7 @@ export function WorkflowTemplateDialog({
 
                   <div className="flex items-center gap-1 flex-wrap pt-0.5">
                     {tpl.actions.map((act, idx) => (
-                      <span key={act.id} className="inline-flex items-center gap-1 text-[10.5px] text-[var(--fg-muted)]">
+                      <span key={act.id} className="inline-flex items-center gap-1 text-[11px] text-[var(--fg-muted)]">
                         <span className="px-1.5 py-0.5 rounded bg-[var(--bg-surface)] text-[var(--fg-secondary)]">
                           {act.name}
                         </span>

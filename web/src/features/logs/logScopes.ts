@@ -1,19 +1,19 @@
 import type { NeoLogScopeInfo } from '@/lib/api/types'
 
 export const STANDARD_LOG_SCOPES: NeoLogScopeInfo[] = [
-  { id: 'all', name: '全局摘要', description: '全站主日志（高频域仅 WARN/ERROR 镜像）', category: 'overview', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
-  { id: 'subscribe', name: '订阅追更', description: '播出日历调度、在途租约与洗版决策', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
-  { id: 'search', name: '资源聚搜', description: '多站并发搜索、早停与 L1-L3 过滤', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
+  { id: 'all', name: '全局摘要', description: '全站主日志（高频板块只汇总警告与错误）', category: 'overview', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
+  { id: 'subscribe', name: '订阅追更', description: 'RSS 匹配、定时补搜与洗版决策', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
+  { id: 'search', name: '资源聚搜', description: '多站并发搜索与分级过滤（L1-L3）', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
   { id: 'download', name: '下载器', description: 'qB / TR / rTorrent 推送与状态同步', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
-  { id: 'transfer', name: '整理入库', description: 'NeoLex v2 识别、重命名与上云整理', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
-  { id: 'cloud115', name: '115 与 STRM', description: '双通道 QoS、秒传续传、LifeEvent 与 CloudGuard', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
-  { id: 'mediaproxy', name: 'Neo-Warp 302', description: 'Emby/Jellyfin 302 反代、预热与 MediaStreams 回填', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
-  { id: 'metadata', name: '元数据刮削', description: 'TMDB / 豆瓣 / Bangumi / TSLM 识别请求', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
-  { id: 'mediaserver', name: '媒体服务器', description: 'Emby/Plex 局部刷新与 Webhook 删片审批', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
-  { id: 'workflow', name: '工作流', description: 'DAG 节点调度与 Simulate 沙盒', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
-  { id: 'notification', name: '消息通知', description: 'Telegram Rich HTML / WeCom / AppPush 回调', category: 'system', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
-  { id: 'plugin', name: '插件宿主', description: 'Unix Socket 守护与子进程 stdout/stderr 捕获', category: 'plugin', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
-  { id: 'system', name: '系统内核', description: 'DB 双池、认证、调度器与全局错误镜像', category: 'system', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
+  { id: 'transfer', name: '整理入库', description: '文件名识别（NeoLex）、重命名与上云整理', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
+  { id: 'cloud115', name: '115 与 STRM', description: '秒传续传、云端变更同步（LifeEvent）与风控保护（CloudGuard）', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
+  { id: 'mediaproxy', name: 'Neo-Warp 302', description: 'Emby/Jellyfin 直链播放（302 反代）与预热', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
+  { id: 'metadata', name: '元数据刮削', description: 'TMDB / 豆瓣 / Bangumi 与外置识别模型（TSLM）请求', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
+  { id: 'mediaserver', name: '媒体服务器', description: 'Emby/Plex 局部刷新与删片同步（Webhook）', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
+  { id: 'workflow', name: '工作流', description: '流程节点调度与模拟运行', category: 'business', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
+  { id: 'notification', name: '消息通知', description: 'Telegram / 企业微信 / App 推送', category: 'system', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
+  { id: 'plugin', name: '插件宿主', description: '插件进程守护与输出捕获', category: 'plugin', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
+  { id: 'system', name: '系统内核', description: '数据库、认证、定时调度与全局错误汇总', category: 'system', file_size: 0, latest_seq: 0, error_count_1h: 0, warn_count_1h: 0 },
 ]
 
 export interface RawLogScopeStatus {

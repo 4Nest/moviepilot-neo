@@ -268,6 +268,7 @@ export function MediaCard({
   const [imgLoaded, setImgLoaded] = useState(false)
   const [hovering, setHovering] = useState(false)
   const [touchOpen, setTouchOpen] = useState(false)
+  const [focusWithin, setFocusWithin] = useState(false)
   const [detectedExists, setDetectedExists] = useState(false)
   const [siteDialogOpen, setSiteDialogOpen] = useState(false)
   const [seasonDialogOpen, setSeasonDialogOpen] = useState(false)
@@ -351,18 +352,20 @@ export function MediaCard({
     return () => document.removeEventListener('pointerdown', onPointerDown, true)
   }, [touchOpen])
 
-  const isOverlayVisible = hovering || touchOpen
+  const isOverlayVisible = hovering || touchOpen || focusWithin
 
-  const handleCardClick = () => {
+  // 原生 <a href> 导航：中键/修饰键/右键交给浏览器；触摸端首次轻触仅展开遮罩
+  const handleLinkClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return
     const isTouch =
       typeof window !== 'undefined' &&
       Boolean(window.matchMedia?.('(hover: none), (pointer: coarse)').matches)
     if (isTouch && !touchOpen) {
+      e.preventDefault()
       setTouchOpen(true)
       return
     }
     setTouchOpen(false)
-    navigate(detailHref)
   }
 
   const handleSearchClick = (e: React.MouseEvent) => {
@@ -406,22 +409,18 @@ export function MediaCard({
   return (
     <div
       ref={cardRef}
+      data-media-card=""
       onMouseEnter={() => setHovering(true)}
       onMouseLeave={() => setHovering(false)}
+      onFocus={() => setFocusWithin(true)}
+      onBlur={e => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFocusWithin(false)
+      }}
       className={cn('relative w-full select-none', className)}
     >
       <div
-        role="button"
-        tabIndex={0}
-        onClick={handleCardClick}
-        onKeyDown={e => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault()
-            navigate(detailHref)
-          }
-        }}
         className={cn(
-          'relative aspect-[2/3] w-full rounded-[12px] overflow-hidden border transition-all duration-200 cursor-pointer outline-none',
+          'relative aspect-[2/3] w-full rounded-[12px] overflow-hidden border transition-all duration-200 has-[a:focus-visible]:ring-2 has-[a:focus-visible]:ring-[var(--accent-primary)]',
           isOverlayVisible
             ? '-translate-y-0.5 border-[var(--border-strong)] [box-shadow:var(--card-hover-shadow)]'
             : 'border-[var(--border-hairline)] [box-shadow:var(--card-shadow)]',
@@ -470,7 +469,6 @@ export function MediaCard({
           <div
             className={cn(
               'pointer-events-none absolute inset-x-0 bottom-0 z-[2] px-2.5 pt-7 pb-2.5 flex flex-col gap-[3px]',
-              normalizedSource && 'pr-[30px]',
             )}
             style={{
               background: isLightFallback
@@ -504,7 +502,7 @@ export function MediaCard({
         {!isOverlayVisible && typeLabel !== '其他' && (
           <span
             className={cn(
-              'pointer-events-none absolute top-[7px] left-[7px] z-[2] h-[19px] px-[6px] rounded-[5px] inline-flex items-center gap-1 text-[10.5px] font-semibold leading-none whitespace-nowrap border backdrop-blur-[6px]',
+              'pointer-events-none absolute top-[7px] left-[7px] z-[2] h-[20px] px-[6px] rounded-[5px] inline-flex items-center gap-1 text-[11px] font-semibold leading-none whitespace-nowrap border backdrop-blur-[6px]',
               isLightFallback
                 ? 'bg-white/90 border-[#0f172a]/10 text-[#181a22] shadow-[0_2px_6px_rgba(15,23,42,0.08)]'
                 : 'bg-[rgba(10,13,20,0.7)] border-white/10 text-[#f8fafc]/95 shadow-[0_2px_6px_rgba(0,0,0,0.22)]',
@@ -520,37 +518,37 @@ export function MediaCard({
           (effectiveExists ? (
             <span
               title="已入库"
-              className="pointer-events-none absolute top-[7px] right-[7px] z-[2] h-[19px] w-[19px] rounded-[5px] bg-[#10b981]/95 text-white inline-flex items-center justify-center shadow-[0_2px_6px_rgba(0,0,0,0.26)]"
+              className="pointer-events-none absolute top-[7px] right-[7px] z-[2] h-[20px] w-[20px] rounded-[5px] bg-[#15803d]/95 text-white inline-flex items-center justify-center shadow-[0_2px_6px_rgba(0,0,0,0.26)]"
             >
               <Check className="h-3 w-3 stroke-[3]" />
             </span>
           ) : score ? (
             <span
               className={cn(
-                'pointer-events-none absolute top-[7px] right-[7px] z-[2] h-[19px] px-[6px] rounded-[5px] inline-flex items-center gap-[3px] text-[10.5px] font-semibold tabular-nums leading-none whitespace-nowrap border backdrop-blur-[6px]',
+                'pointer-events-none absolute top-[7px] right-[7px] z-[2] h-[20px] px-[6px] rounded-[5px] inline-flex items-center gap-[3px] text-[11px] font-semibold tabular-nums leading-none whitespace-nowrap border backdrop-blur-[6px]',
                 isLightFallback
                   ? 'bg-white/90 border-[#0f172a]/10 text-[#181a22] shadow-[0_2px_6px_rgba(15,23,42,0.08)]'
                   : 'bg-[rgba(10,13,20,0.7)] border-white/10 text-[#f8fafc]/95 shadow-[0_2px_6px_rgba(0,0,0,0.22)]',
               )}
             >
-              <Star className={cn('h-[10.5px] w-[10.5px] fill-current', isLightFallback ? 'text-[#d97706]' : 'text-[#fbbf24]')} />
+              <Star className={cn('h-[11px] w-[11px] fill-current', isLightFallback ? 'text-[#b45309]' : 'text-[#fbbf24]')} />
               <span>{score.toFixed(1)}</span>
             </span>
           ) : null)}
 
-        {/* 常态右下角标：真实品牌矢量数据源标 */}
-        {!isOverlayVisible && normalizedSource && (
-          <MediaSourceBadge
-            source={normalizedSource}
-            lightSurface={isLightFallback}
-            className="absolute bottom-[6px] right-[6px] z-[2]"
-          />
-        )}
+        {/* 全幅原生链接层：支持中键/右键新标签打开详情 */}
+        <Link
+          to={detailHref}
+          onClick={handleLinkClick}
+          aria-label={title}
+          draggable={false}
+          className="absolute inset-0 z-[3] rounded-[12px] outline-none"
+        />
 
-        {/* Hover / 触摸展开全幅通透渐变详情遮罩 */}
+        {/* Hover / 触摸 / 键盘聚焦展开全幅通透渐变详情遮罩（背景穿透到链接层，仅按钮可点） */}
         {isOverlayVisible && (
           <div
-            className="absolute inset-0 z-[4] flex flex-col p-[7px_9px_9px]"
+            className="pointer-events-none absolute inset-0 z-[4] flex flex-col p-[7px_9px_9px]"
             style={{
               background: isLightFallback
                 ? 'linear-gradient(180deg, rgba(246,247,252,0.18) 0%, rgba(246,247,252,0.02) 26%, rgba(241,244,250,0.18) 52%, rgba(244,246,252,0.86) 72%, rgba(248,249,253,0.96) 88%, rgba(251,252,255,0.99) 100%)'
@@ -558,12 +556,12 @@ export function MediaCard({
               color: isLightFallback ? '#181a22' : '#f8fafc',
             }}
           >
-            {/* 顶部年份/类型微胶囊 + 金星评分 */}
-            <div className="flex items-center justify-between gap-1.5 min-h-[19px]">
+            {/* 顶部年份/类型微胶囊 + 金星评分 + 数据源标 */}
+            <div className="flex items-center justify-between gap-1.5 min-h-[20px]">
               {item.year || typeLabel !== '其他' ? (
                 <span
                   className={cn(
-                    'h-[19px] px-[6px] rounded-[5px] inline-flex items-center gap-1 text-[10.5px] font-semibold tabular-nums leading-none max-w-[70%] truncate border backdrop-blur-[6px]',
+                    'h-[20px] px-[6px] rounded-[5px] inline-flex items-center gap-1 text-[11px] font-semibold tabular-nums leading-none max-w-[60%] truncate border backdrop-blur-[6px]',
                     isLightFallback
                       ? 'bg-white/90 border-[#0f172a]/10 text-[#181a22]'
                       : 'bg-[rgba(10,13,20,0.68)] border-white/10 text-[#f8fafc]/95',
@@ -576,19 +574,22 @@ export function MediaCard({
                 <span />
               )}
 
-              {score && (
-                <span
-                  className={cn(
-                    'h-[19px] px-[6px] rounded-[5px] inline-flex items-center gap-[3px] text-[10.5px] font-semibold tabular-nums leading-none shrink-0 border backdrop-blur-[6px]',
-                    isLightFallback
-                      ? 'bg-white/90 border-[#0f172a]/10 text-[#181a22]'
-                      : 'bg-[rgba(10,13,20,0.68)] border-white/10 text-[#f8fafc]/95',
-                  )}
-                >
-                  <Star className={cn('h-[10.5px] w-[10.5px] fill-current', isLightFallback ? 'text-[#d97706]' : 'text-[#fbbf24]')} />
-                  <span>{score.toFixed(1)}</span>
-                </span>
-              )}
+              <span className="inline-flex items-center gap-1 shrink-0">
+                {score && (
+                  <span
+                    className={cn(
+                      'h-[20px] px-[6px] rounded-[5px] inline-flex items-center gap-[3px] text-[11px] font-semibold tabular-nums leading-none shrink-0 border backdrop-blur-[6px]',
+                      isLightFallback
+                        ? 'bg-white/90 border-[#0f172a]/10 text-[#181a22]'
+                        : 'bg-[rgba(10,13,20,0.68)] border-white/10 text-[#f8fafc]/95',
+                    )}
+                  >
+                    <Star className={cn('h-[11px] w-[11px] fill-current', isLightFallback ? 'text-[#b45309]' : 'text-[#fbbf24]')} />
+                    <span>{score.toFixed(1)}</span>
+                  </span>
+                )}
+                {normalizedSource && <MediaSourceBadge source={normalizedSource} lightSurface={isLightFallback} />}
+              </span>
             </div>
 
             <div className="flex-1 min-h-[16px]" />
@@ -622,7 +623,7 @@ export function MediaCard({
                   <p
                     title={subLineText}
                     className={cn(
-                      'text-[10.5px] leading-[14px] truncate',
+                      'text-[11px] leading-[15px] truncate',
                       isLightFallback ? 'text-[#646b80]' : 'text-[#cbd5e1]/72 [text-shadow:0_1px_4px_rgba(0,0,0,0.65)]',
                     )}
                   >
@@ -632,14 +633,14 @@ export function MediaCard({
               </div>
             )}
 
-            {/* 底部 2 列等宽 26px 轻量毛玻璃操作按钮 */}
-            <div className="grid grid-cols-2 gap-1.5">
+            {/* 底部 2 列等宽 28px 轻量毛玻璃操作按钮 */}
+            <div className="pointer-events-auto grid grid-cols-2 gap-1.5">
               <button
                 type="button"
                 onClick={handleSearchClick}
                 aria-label={`搜索 ${title}`}
                 className={cn(
-                  'h-[26px] px-2 rounded-[6px] inline-flex items-center justify-center gap-1 text-[11px] font-medium whitespace-nowrap border backdrop-blur-[8px] transition-colors cursor-pointer',
+                  'h-[28px] px-2 rounded-[6px] inline-flex items-center justify-center gap-1 text-[11px] font-medium whitespace-nowrap border backdrop-blur-[8px] transition-colors cursor-pointer',
                   isLightFallback
                     ? 'bg-[#0f172a]/[0.06] hover:bg-[#0f172a]/[0.12] border-[#0f172a]/10 text-[#181a22]'
                     : 'bg-white/[0.14] hover:bg-white/[0.24] border-white/[0.08] text-white/95',
@@ -654,17 +655,21 @@ export function MediaCard({
                 onClick={handleSubscribeClick}
                 aria-label={subscribed ? `已订阅 ${title}` : `订阅 ${title}`}
                 className={cn(
-                  'h-[26px] px-2 rounded-[6px] inline-flex items-center justify-center gap-1 text-[11px] font-medium whitespace-nowrap border backdrop-blur-[8px] transition-colors cursor-pointer',
+                  'h-[28px] px-2 rounded-[6px] inline-flex items-center justify-center gap-1 text-[11px] font-medium whitespace-nowrap border backdrop-blur-[8px] transition-colors cursor-pointer',
                   subscribed
                     ? isLightFallback
-                      ? 'bg-[#dc2626]/12 hover:bg-[#dc2626]/18 border-[#dc2626]/25 text-[#dc2626]'
-                      : 'bg-[color-mix(in_srgb,var(--status-err)_24%,transparent)] hover:bg-[color-mix(in_srgb,var(--status-err)_34%,transparent)] border-[color-mix(in_srgb,var(--status-err)_36%,transparent)] text-[#fca5a5]'
+                      ? 'bg-[#15803d]/12 hover:bg-[#15803d]/18 border-[#15803d]/30 text-[#15803d]'
+                      : 'bg-[color-mix(in_srgb,var(--status-ok)_22%,transparent)] hover:bg-[color-mix(in_srgb,var(--status-ok)_32%,transparent)] border-[color-mix(in_srgb,var(--status-ok)_36%,transparent)] text-[#6ee7b7]'
                     : isLightFallback
                       ? 'bg-[#0f172a]/[0.06] hover:bg-[#0f172a]/[0.12] border-[#0f172a]/10 text-[#181a22]'
                       : 'bg-white/[0.14] hover:bg-white/[0.24] border-white/[0.08] text-white/95',
                 )}
               >
-                <Heart className={cn('h-3 w-3 shrink-0 opacity-90', subscribed && 'fill-current')} />
+                {subscribed ? (
+                  <Check className="h-3 w-3 shrink-0 stroke-[2.5]" />
+                ) : (
+                  <Heart className="h-3 w-3 shrink-0 opacity-90" />
+                )}
                 <span>{subscribed ? '已订阅' : '订阅'}</span>
               </button>
             </div>
@@ -752,7 +757,7 @@ export function MediaRail({
         {moreHref && (
           <Link
             to={moreHref}
-            className="inline-flex items-center gap-0.5 text-[12.5px] font-medium text-[var(--accent-primary)] hover:underline"
+            className="inline-flex items-center gap-0.5 text-[12.5px] font-medium text-[var(--accent-text)] hover:underline"
           >
             <span>更多</span>
             <ChevronRight className="h-3.5 w-3.5" />

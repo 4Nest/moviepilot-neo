@@ -467,8 +467,8 @@ func TestSubscribeChainSevenUpgradesAndLegacyContracts(t *testing.T) {
 	metaGW := &mockMetadataGW{
 		airDates: []EpisodeAirDate{
 			{SeasonNumber: 1, EpisodeNumber: 1, AirDate: "2026-12-01"},
-			{SeasonNumber: 1, EpisodeNumber: 2, AirDate: "2026-12-08"},
-			{SeasonNumber: 1, EpisodeNumber: 3, AirDate: "2026-12-20"}, // 未开播
+			{SeasonNumber: 1, EpisodeNumber: 2, Name: "魔法使", AirDate: "2026-12-10"},
+			{SeasonNumber: 1, EpisodeNumber: 3, AirDate: "2026-12-20"}, // 超出 7 天窗口
 		},
 		groups: []EpisodeGroupSummary{
 			{ID: "eg-1", Name: "绝对集数", EpisodeCount: 28, GroupCount: 1},
@@ -524,11 +524,11 @@ func TestSubscribeChainSevenUpgradesAndLegacyContracts(t *testing.T) {
 		t.Fatalf("超管创建订阅失败: %v", err)
 	}
 
-	// 升级 2 (Trigger C)：播出日历感知——第 1、2 集已播应搜，第 3 集 12-20 未开播不搜且给出倒计时
+	// 播出日历（只读展示）：今天 2026-12-10 起未来 7 天内不把 12-20（+10 天）混入，且已播旧集不重复展示
 	subObj, _ := repo.GetSubscribe(context.Background(), subID)
-	plan := sc.PlanCalendarBackfill(context.Background(), subObj)
-	if !plan.ShouldSearch || len(plan.TargetEpisodes) != 2 || len(plan.UnairedEpisodes) != 1 || plan.NextAirDate != "2026-12-20" || plan.CountdownDays != 10 {
-		t.Fatalf("升级 2 播出日历规划异常: %+v", plan)
+	sched := sc.BuildBroadcastSchedule(context.Background(), subObj, 7)
+	if len(sched) != 1 || sched[0].Episode != 2 || sched[0].Date != "2026-12-10" {
+		t.Fatalf("7 天播出排期异常: %+v", sched)
 	}
 
 	// 模拟第 1、2 集在途下载 + 全季包折叠 + 压制者@官组回填 + L1 淘汰与决策追踪卡
@@ -682,8 +682,9 @@ func TestSubscribeRSSPushDormantCalendarDecisionCapAndConcurrentTransfer(t *test
 	disp := &mockDispatcher{}
 	metaGW := &mockMetadataGW{
 		airDates: []EpisodeAirDate{
-			{SeasonNumber: 1, EpisodeNumber: 1, AirDate: "2026-12-25"}, // 全部未开播
-			{SeasonNumber: 1, EpisodeNumber: 2, AirDate: "2027-01-01"},
+			{SeasonNumber: 1, EpisodeNumber: 1, Name: "序幕", AirDate: "2026-12-11"},
+			{SeasonNumber: 1, EpisodeNumber: 2, Name: "第二章", AirDate: "2026-12-12"},
+			{SeasonNumber: 1, EpisodeNumber: 3, Name: "远期集", AirDate: "2026-12-25"},
 		},
 	}
 	sc := NewSubscribeChain(SubscribeChainDeps{
@@ -699,7 +700,7 @@ func TestSubscribeRSSPushDormantCalendarDecisionCapAndConcurrentTransfer(t *test
 		Type:         domain.MediaTypeTV,
 		TMDBID:       999001,
 		Season:       1,
-		TotalEpisode: 2,
+		TotalEpisode: 3,
 		StartEpisode: 1,
 		VersionMode:  "all",
 		VersionRules: []VersionRule{
@@ -711,14 +712,17 @@ func TestSubscribeRSSPushDormantCalendarDecisionCapAndConcurrentTransfer(t *test
 		t.Fatal(err)
 	}
 
-	// Trigger C：全部未开播 -> 自动休眠并持久化 NextAirDate/CountdownDays，不刷 PT 站
-	roundCal, err := sc.ExecuteSubscribeSearch(context.Background(), subID, "calendar", nil)
-	if err != nil || roundCal.DormantReason == "" {
-		t.Fatalf("全部未开播订阅应进入休眠: %+v err=%v", roundCal, err)
-	}
+	// 播出日历（纯展示）：返回未来 7 天内的真实分集（连更两天均出现，第 3 集 +15 天不展示）
 	subSnap, _ := repo.GetSubscribe(context.Background(), subID)
-	if subSnap.DecisionSummary == nil || subSnap.DecisionSummary.NextAirDate != "2026-12-25" || subSnap.DecisionSummary.CountdownDays != 15 {
-		t.Fatalf("休眠倒计时未落盘到 decision_summary: %+v", subSnap.DecisionSummary)
+	sched := sc.BuildBroadcastSchedule(context.Background(), subSnap, 7)
+	if len(sched) != 2 || sched[0].Episode != 1 || sched[0].Name != "序幕" || sched[1].Episode != 2 || sched[1].Date != "2026-12-12" {
+		t.Fatalf("7 天真实排期展开异常: %+v", sched)
+	}
+
+	// 定时补搜（trigger="schedule"）：绝不因日历休眠拦截，正常记录决策轮次
+	roundSched, err := sc.ExecuteSubscribeSearch(context.Background(), subID, "schedule", nil)
+	if err != nil || roundSched.SkipReason != "" {
+		t.Fatalf("定时补搜不应被日历休眠拦截: %+v err=%v", roundSched, err)
 	}
 
 	// Trigger B：RSS 增量直推——相同指纹第二次推送必须去重不重复处理
@@ -738,7 +742,7 @@ func TestSubscribeRSSPushDormantCalendarDecisionCapAndConcurrentTransfer(t *test
 
 	// 验证 decision_summary 严格滚动保留最多 20 轮
 	for i := 0; i < 25; i++ {
-		_, _ = sc.ExecuteSubscribeSearch(context.Background(), subID, "calendar", nil)
+		_, _ = sc.ExecuteSubscribeSearch(context.Background(), subID, "schedule", nil)
 	}
 	subCapped, _ := repo.GetSubscribe(context.Background(), subID)
 	if len(subCapped.DecisionSummary.Rounds) != MaxDecisionRounds {

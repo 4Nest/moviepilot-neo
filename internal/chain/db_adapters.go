@@ -156,7 +156,7 @@ func NewDBSubscribeRepository(database *db.DB) *DBSubscribeRepository {
 const subscribeSelectCols = `
 	id, name, year, type, keyword, tmdbid, imdbid, doubanid, bangumiid, season,
 	poster, backdrop, description, vote, custom_words,
-	total_episode, start_episode, lack_episode, note, state, last_update,
+	total_episode, start_episode, lack_episode, note, state, last_update, date,
 	username, sites, downloader, best_version, best_version_full, current_priority,
 	episode_priority, version_rules, version_progress, decision_summary, version_mode,
 	save_path, search_imdbid, skip_library_check, include_variants, include_variant_types,
@@ -166,7 +166,7 @@ func scanSubscribeRow(row interface{ Scan(...any) error }) (*SubscribeRecord, er
 	var (
 		rec                                                                                                  SubscribeRecord
 		year, mtype, keyword, imdb, douban, poster, backdrop, desc, customWords                              sql.NullString
-		noteRaw, lastUpdate, username, sitesRaw, downloader                                                  sql.NullString
+		noteRaw, lastUpdate, createdDate, username, sitesRaw, downloader                                     sql.NullString
 		epPriRaw, verRulesRaw, verProgRaw, decSumRaw, verMode, savePath, incVarTypesRaw                      sql.NullString
 		inc, exc, qual, res, eff, mediaCat, filterGroupsRaw, epGroup                                         sql.NullString
 		tmdbID, bangumiID, season, totalEp, startEp, lackEp, bestVer, bestVerFull, curPri, searchIMDB, skipL sql.NullInt64
@@ -176,7 +176,7 @@ func scanSubscribeRow(row interface{ Scan(...any) error }) (*SubscribeRecord, er
 	err := row.Scan(
 		&rec.ID, &rec.Name, &year, &mtype, &keyword, &tmdbID, &imdb, &douban, &bangumiID, &season,
 		&poster, &backdrop, &desc, &vote, &customWords,
-		&totalEp, &startEp, &lackEp, &noteRaw, &rec.State, &lastUpdate,
+		&totalEp, &startEp, &lackEp, &noteRaw, &rec.State, &lastUpdate, &createdDate,
 		&username, &sitesRaw, &downloader, &bestVer, &bestVerFull, &curPri,
 		&epPriRaw, &verRulesRaw, &verProgRaw, &decSumRaw, &verMode,
 		&savePath, &searchIMDB, &skipL, &incVar, &incVarTypesRaw,
@@ -202,6 +202,7 @@ func scanSubscribeRow(row interface{ Scan(...any) error }) (*SubscribeRecord, er
 	rec.StartEpisode = int(startEp.Int64)
 	rec.LackEpisode = int(lackEp.Int64)
 	rec.LastUpdate = lastUpdate.String
+	rec.Date = createdDate.String
 	rec.Username = username.String
 	rec.Downloader = downloader.String
 	rec.BestVersion = bestVer.Int64 != 0
@@ -276,15 +277,6 @@ func scanSubscribeRow(row interface{ Scan(...any) error }) (*SubscribeRecord, er
 				}
 				if ts, ok := noteObj["target_storage"].(string); ok {
 					rec.TargetStorage = strings.TrimSpace(ts)
-				}
-				if er, ok := noteObj["early_release"].(bool); ok {
-					rec.EarlyRelease = er
-				}
-				if erd, ok := noteObj["early_release_days"]; ok {
-					if days := toIntAny(erd); days > 0 {
-						rec.EarlyReleaseDays = days
-						rec.EarlyRelease = true
-					}
 				}
 				if rawMissing, ok := noteObj["missing_episodes"]; ok {
 					b, _ := json.Marshal(rawMissing)
@@ -364,10 +356,15 @@ func (r *DBSubscribeRepository) CreateSubscribe(ctx context.Context, sub *Subscr
 		epGroupArg = *sub.EpisodeGroup
 	}
 	nowStr := time.Now().Format("2006-01-02 15:04:05")
+	createdDate := strings.TrimSpace(sub.Date)
+	if createdDate == "" {
+		createdDate = nowStr
+		sub.Date = createdDate
+	}
 	args := []any{
 		sub.Name, sub.Year, string(sub.Type), sub.Keyword, sub.TMDBID, sub.IMDBID, sub.DoubanID, sub.BangumiID, sub.Season,
 		sub.Poster, sub.Backdrop, sub.Description, sub.Vote, sub.CustomWords,
-		sub.TotalEpisode, sub.StartEpisode, sub.LackEpisode, noteStr, sub.State, nowStr, nowStr,
+		sub.TotalEpisode, sub.StartEpisode, sub.LackEpisode, noteStr, sub.State, nowStr, createdDate,
 		sub.Username, sitesStr, sub.Downloader, boolToInt(sub.BestVersion), boolToInt(sub.BestVersionFull), sub.CurrentPriority,
 		epPriStr, verRulesStr, verProgStr, decSumStr, sub.VersionMode,
 		sub.SavePath, boolToInt(sub.SearchIMDBID), boolToInt(sub.SkipLibraryCheck), boolToInt(sub.IncludeVariants), incVarTypesStr,
@@ -683,17 +680,9 @@ func encodeSubscribeNote(sub *SubscribeRecord) string {
 	} else {
 		delete(note, "existing_rel_paths")
 	}
-	if sub.EarlyRelease || sub.EarlyReleaseDays > 0 {
-		note["early_release"] = true
-		if sub.EarlyReleaseDays > 0 {
-			note["early_release_days"] = sub.EarlyReleaseDays
-		} else {
-			delete(note, "early_release_days")
-		}
-	} else {
-		delete(note, "early_release")
-		delete(note, "early_release_days")
-	}
+	delete(note, "early_release")
+	delete(note, "early_release_days")
+	delete(note, "rss_unlocked_episodes")
 	if sub.UserNote != "" {
 		note["user_note"] = sub.UserNote
 	} else {

@@ -99,27 +99,185 @@ function getPromotionPillClass(promo: PromotionInfo): string {
     case 'bonus':
       return 'bg-[var(--status-info-soft)] text-[var(--status-info)]'
     default:
-      return 'bg-[var(--accent-soft)] text-[var(--accent-primary)]'
+      return 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
   }
 }
 
-function collectNeutralTechChips(ctx: SearchResultContext): string[] {
+type TechChipCategory = 'resolution' | 'hdr' | 'subtitle' | 'team' | 'neutral'
+
+interface TechChip {
+  label: string
+  category: TechChipCategory
+}
+
+/** 卡片视图：关键画质胶囊（分辨率 / HDR·版本 / 字幕）最多 3 枚，次要文字标签最多 2 个，其余折叠为 +N */
+const MAX_KEY_TECH_CHIPS = 3
+const MAX_CARD_SECONDARY_CHIPS = 2
+const RESOLUTION_CHIP_RE = /^(?:8k|4k|2160p|1080p|1080i|720p|576p|480p|uhd)$/i
+const HDR_CHIP_RE = /(?:dovi|dolby\s*vision|\bdv\b|hdr10\+?|hdr|hlg|remux|blu-?ray|bdmv|imax)/i
+const SUBTITLE_CHIP_RE = /(?:中字|简体|繁体|简繁|双语|特效|国语|粤语|中英|官方中字|\bchs\b|\bcht\b)/i
+
+function classifyTechChip(label: string, fallback: TechChipCategory = 'neutral'): TechChipCategory {
+  if (SUBTITLE_CHIP_RE.test(label)) return 'subtitle'
+  if (HDR_CHIP_RE.test(label)) return 'hdr'
+  if (RESOLUTION_CHIP_RE.test(label)) return 'resolution'
+  return fallback
+}
+
+function getKeyChipClass(category: TechChipCategory): string {
+  switch (category) {
+    case 'resolution':
+      return 'bg-[var(--status-info-soft)] text-[var(--status-info)]'
+    case 'hdr':
+      return 'bg-[var(--tone-violet-soft)] text-[var(--tone-violet)]'
+    case 'subtitle':
+      return 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
+    default:
+      return 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]'
+  }
+}
+
+/**
+ * 两级标签层级：分辨率 / HDR·版本 / 字幕等决定「要不要下」的关键画质保留语义微色胶囊；
+ * 制作组、编码、流媒体来源与其余站点标签降为无底弱色文字。
+ */
+function splitTechChips(chips: TechChip[]): { keyChips: TechChip[]; secondaryChips: TechChip[] } {
+  const keyChips: TechChip[] = []
+  const secondaryChips: TechChip[] = []
+  for (const chip of chips) {
+    const isKey = chip.category === 'resolution' || chip.category === 'hdr' || chip.category === 'subtitle'
+    if (isKey && keyChips.length < MAX_KEY_TECH_CHIPS) keyChips.push(chip)
+    else secondaryChips.push(chip)
+  }
+  return { keyChips, secondaryChips }
+}
+
+function TechChipCluster({
+  chips,
+  maxSecondary,
+  chipHeightClass,
+  trailing,
+}: {
+  chips: TechChip[]
+  /** 次要标签可见上限；不传则全部展示 */
+  maxSecondary?: number
+  chipHeightClass: string
+  trailing?: React.ReactNode
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const { keyChips, secondaryChips } = splitTechChips(chips)
+  const limit = maxSecondary === undefined || expanded ? secondaryChips.length : maxSecondary
+  const visibleSecondary = secondaryChips.slice(0, limit)
+  const hiddenSecondary = secondaryChips.slice(limit)
+  const canCollapse = expanded && maxSecondary !== undefined && secondaryChips.length > maxSecondary
+
+  if (keyChips.length === 0 && secondaryChips.length === 0 && !trailing) return null
+
+  return (
+    <div className="flex flex-wrap items-center gap-x-1 gap-y-1">
+      {keyChips.map((chip, idx) => (
+        <span
+          key={`key-${chip.label}-${idx}`}
+          className={cn(
+            'inline-flex items-center px-1.5 rounded-[5px] text-[11px] font-medium tabular-nums leading-none',
+            chipHeightClass,
+            getKeyChipClass(chip.category),
+          )}
+        >
+          {chip.label}
+        </span>
+      ))}
+      {trailing}
+      {visibleSecondary.map((chip, idx) => (
+        <span
+          key={`sec-${chip.label}-${idx}`}
+          className="inline-flex items-center px-1 text-[11px] leading-none text-[var(--fg-muted)] tabular-nums"
+        >
+          {chip.label}
+        </span>
+      ))}
+      {hiddenSecondary.length > 0 && (
+        <button
+          type="button"
+          aria-expanded={false}
+          aria-label={`展开其余 ${hiddenSecondary.length} 个标签`}
+          title={hiddenSecondary.map(c => c.label).join(' · ')}
+          onClick={e => {
+            e.stopPropagation()
+            setExpanded(true)
+          }}
+          className={cn(
+            'inline-flex items-center px-1.5 rounded-[5px] text-[11px] font-medium tabular-nums leading-none cursor-pointer transition-colors duration-150 ease-linear text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)]',
+            chipHeightClass,
+          )}
+        >
+          +{hiddenSecondary.length}
+        </button>
+      )}
+      {canCollapse && (
+        <button
+          type="button"
+          aria-expanded
+          onClick={e => {
+            e.stopPropagation()
+            setExpanded(false)
+          }}
+          className={cn(
+            'inline-flex items-center px-1.5 rounded-[5px] text-[11px] tabular-nums leading-none cursor-pointer transition-colors duration-150 ease-linear text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)]',
+            chipHeightClass,
+          )}
+        >
+          收起
+        </button>
+      )}
+    </div>
+  )
+}
+
+function collectTechChips(ctx: SearchResultContext): TechChip[] {
   const m = ctx.meta_info
   const t = ctx.torrent_info
-  const chips: string[] = []
-  const pushUnique = (val?: string | null) => {
+  const chips: TechChip[] = []
+  const seen = new Set<string>()
+  const pushUnique = (val?: string | null, fallback: TechChipCategory = 'neutral', forceCategory?: TechChipCategory) => {
     const trimmed = typeof val === 'string' ? val.trim() : ''
-    if (trimmed && !chips.includes(trimmed)) chips.push(trimmed)
+    if (!trimmed) return
+    const norm = trimmed.toLowerCase()
+    if (seen.has(norm)) return
+    seen.add(norm)
+    chips.push({
+      label: trimmed,
+      category: forceCategory ?? classifyTechChip(trimmed, fallback),
+    })
   }
 
-  pushUnique(m?.web_source)
-  pushUnique(getEditionLabel(m))
-  pushUnique(m?.resource_pix)
-  pushUnique(m?.video_encode)
-  pushUnique(getTorrentTeam(m))
-  if (Array.isArray(t?.labels)) {
-    for (const label of t.labels) pushUnique(label)
+  // 1. 核心画质与版本（优先进入关键胶囊）
+  pushUnique(m?.resource_pix, 'resolution')
+  const edition = getEditionLabel(m)
+  if (edition) {
+    pushUnique(edition, HDR_CHIP_RE.test(edition) ? 'hdr' : 'neutral')
   }
+
+  // 2. 字幕 / 语言特征优先置前
+  const rawLabels = Array.isArray(t?.labels) ? t.labels : []
+  for (const label of rawLabels) {
+    if (typeof label === 'string' && SUBTITLE_CHIP_RE.test(label)) {
+      pushUnique(label, 'subtitle', 'subtitle')
+    }
+  }
+
+  // 3. 制作组微高亮
+  pushUnique(getTorrentTeam(m), 'team', 'team')
+
+  // 4. 编码与流媒体来源
+  pushUnique(m?.video_encode, 'neutral')
+  pushUnique(m?.web_source, 'neutral')
+
+  // 5. 其余站点标签
+  for (const label of rawLabels) {
+    pushUnique(label, 'neutral')
+  }
+
   return chips
 }
 
@@ -140,18 +298,19 @@ function formatPubDate(ctx: SearchResultContext): string {
  */
 export function FilterTracePanel({ trace }: { trace?: FilterTrace }) {
   if (!trace) {
-    return <p className="text-xs text-[var(--fg-muted)]">无 L1-L3 规则评分账单明细。</p>
+    return <p className="text-xs text-[var(--fg-muted)]">暂无规则评分明细。</p>
   }
 
   return (
     <div className="space-y-2.5">
       <div className="flex flex-wrap items-center gap-2 text-xs">
         <Badge tone={trace.l1_passed ? 'ok' : 'err'}>
-          {trace.l1_passed ? 'L1 门槛通过' : 'L1 门槛拦截'}
+          {trace.l1_passed ? '硬门槛通过（L1）' : '硬门槛拦截（L1）'}
         </Badge>
-        {trace.l2_tier && <Badge tone="accent">L2 · {trace.l2_tier}</Badge>}
-        <span className="font-mono text-[11.5px] font-semibold tabular-nums text-[var(--fg-primary)]">
-          L3 评分 {trace.l3_score >= 0 ? `+${trace.l3_score}` : trace.l3_score}
+        {trace.l2_tier && <Badge tone="accent">品质分档（L2）· {trace.l2_tier}</Badge>}
+        <span className="text-[11.5px] font-semibold tabular-nums text-[var(--fg-primary)]">
+          特征加权（L3）
+          <span className="font-mono ml-1">{trace.l3_score >= 0 ? `+${trace.l3_score}` : trace.l3_score}</span>
         </span>
         <span className="font-mono text-[11px] tabular-nums text-[var(--fg-muted)]">
           综合优先级 {trace.encoded_priority}
@@ -170,7 +329,7 @@ export function FilterTracePanel({ trace }: { trace?: FilterTrace }) {
 
       {trace.l1_reject_reasons && trace.l1_reject_reasons.length > 0 && (
         <div className="rounded-lg bg-[var(--status-err-soft)] px-3 py-2 text-xs text-[var(--status-err)]">
-          L1 拦截原因：{trace.l1_reject_reasons.join('；')}
+          硬门槛拦截原因（L1）：{trace.l1_reject_reasons.join('；')}
         </div>
       )}
 
@@ -265,12 +424,13 @@ export function TorrentCard({
   onToggleTrace,
   onOpenMoreSources,
 }: TorrentCardProps) {
+  const [sourcesExpanded, setSourcesExpanded] = useState(false)
   const t = ctx.torrent_info
   const m = ctx.meta_info
   const ft = ctx.filter_trace
   const mediaTitle = getTorrentMediaTitle(ctx)
   const promo = getPromotionInfo(t)
-  const techChips = collectNeutralTechChips(ctx)
+  const techChips = collectTechChips(ctx)
   const pubDateText = formatPubDate(ctx)
   const description = cleanTorrentDescription(m?.subtitle) || cleanTorrentDescription(t?.description)
 
@@ -287,7 +447,7 @@ export function TorrentCard({
       <div
         onClick={handleCardClick}
         className={cn(
-          'mp-hover-lift relative h-full flex flex-col overflow-hidden rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] transition-colors cursor-pointer',
+          'mp-hover-lift relative h-full flex flex-col justify-between overflow-hidden rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] transition-colors cursor-pointer',
           rejectedStyle && 'opacity-82',
           isDownloaded && !selected && 'border-[var(--status-ok)]/40',
           batchMode && selected && 'ring-2 ring-[var(--accent-primary)] bg-[var(--accent-soft)]/35',
@@ -307,184 +467,300 @@ export function TorrentCard({
           </span>
         )}
 
-        {/* 头部：片名 + 季集 + 已下载 / 右促销 + 倒计时 */}
-        <div className={cn('px-[15px] pt-[13px] flex items-start justify-between gap-2', batchMode && 'pl-10')}>
-          <div className="min-w-0 text-[15px] font-semibold leading-[1.35] text-[var(--fg-primary)]">
-            <span className="break-words">{mediaTitle}</span>
-            {m?.season_episode && (
-              <span className="ml-1.5 inline-flex items-center h-5 px-1.5 rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-semibold tabular-nums align-middle">
-                {m.season_episode}
-              </span>
-            )}
-            {isDownloaded && (
-              <span className="ml-1.5 inline-flex items-center h-5 px-1.5 rounded-[5px] bg-[var(--status-ok-soft)] text-[var(--status-ok)] text-[11px] font-medium align-middle">
-                已下载
-              </span>
-            )}
-          </div>
-
-          {(promo || t.freedate_diff) && (
-            <div className="inline-flex items-center gap-1 shrink-0">
-              {promo && (
-                <span
-                  className={cn(
-                    'inline-flex items-center h-5 px-1.5 rounded-[5px] text-[11px] font-semibold tabular-nums whitespace-nowrap',
-                    getPromotionPillClass(promo),
-                  )}
-                >
-                  {promo.label}
-                </span>
-              )}
-              {t.freedate_diff && (
-                <span className="inline-flex items-center gap-0.5 h-5 px-1.5 rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums whitespace-nowrap">
-                  <Timer className="h-2.5 w-2.5" />
-                  {t.freedate_diff}
-                </span>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* 主体：种子原始标题 + 副标题 + 统一降噪技术参数胶囊簇 + H&R */}
-        <div className="px-[15px] pt-[7px] pb-[11px] flex-1 flex flex-col">
-          <div className="text-[12.5px] font-medium leading-[1.45] text-[var(--fg-primary)]/84 break-words [overflow-wrap:anywhere] mb-1">
-            {t.title || mediaTitle}
-          </div>
-
-          {description && (
-            <div className="text-[12px] leading-[1.4] text-[var(--fg-muted)] line-clamp-2 break-words mb-2">
-              {description}
-            </div>
-          )}
-
-          <div className="mt-auto pt-1 flex flex-wrap items-center gap-1">
-            {techChips.map((chip, idx) => (
+        {/* 上半内容区：严格定型节奏，不无限撑高 */}
+        <div className="flex-1 flex flex-col min-h-0">
+          {/* 顶行：片名 + 集数胶囊 + 已下载 / 右上促销标 + H&R */}
+          <div className={cn('px-[15px] pt-[13px] flex items-start justify-between gap-2', batchMode && 'pl-10')}>
+            <div className="min-w-0 flex-1 flex items-center gap-1.5">
               <span
-                key={`${chip}-${idx}`}
-                className="inline-flex items-center h-5 px-1.5 rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums"
+                title={mediaTitle}
+                className="text-[14.5px] font-semibold leading-[1.35] text-[var(--fg-primary)] truncate"
               >
-                {chip}
+                {mediaTitle}
               </span>
-            ))}
-            {t.hit_and_run && (
-              <span className="inline-flex items-center gap-0.5 h-5 px-1.5 rounded-[5px] bg-[var(--status-err-soft)] text-[var(--status-err)] text-[11px] font-semibold">
-                <ShieldAlert className="h-2.5 w-2.5" />
-                H&amp;R
-              </span>
+              {m?.season_episode && (
+                <span className="shrink-0 inline-flex items-center h-[19px] px-1.5 rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-semibold tabular-nums">
+                  {m.season_episode}
+                </span>
+              )}
+              {isDownloaded && (
+                <span className="shrink-0 inline-flex items-center h-[19px] px-1.5 rounded-[5px] bg-[var(--status-ok-soft)] text-[var(--status-ok)] text-[11px] font-medium">
+                  已下载
+                </span>
+              )}
+            </div>
+
+            {(promo || t.freedate_diff || t.hit_and_run) && (
+              <div className="inline-flex items-center gap-1.5 shrink-0">
+                {promo && (
+                  <span
+                    className={cn(
+                      'inline-flex items-center h-[19px] px-1.5 rounded-[5px] text-[11px] font-semibold tabular-nums whitespace-nowrap',
+                      getPromotionPillClass(promo),
+                    )}
+                  >
+                    {promo.label}
+                  </span>
+                )}
+                {t.freedate_diff && (
+                  <span
+                    title={`促销剩余 ${t.freedate_diff}`}
+                    className="inline-flex items-center gap-0.5 text-[11px] text-[var(--fg-muted)] tabular-nums whitespace-nowrap"
+                  >
+                    <Timer className="h-3 w-3 shrink-0" />
+                    {t.freedate_diff}
+                  </span>
+                )}
+                {t.hit_and_run && (
+                  <span className="inline-flex items-center gap-0.5 h-[19px] px-1.5 rounded-[5px] bg-[var(--status-err-soft)] text-[var(--status-err)] text-[11px] font-semibold whitespace-nowrap">
+                    <ShieldAlert className="h-3 w-3" />
+                    H&amp;R
+                  </span>
+                )}
+              </div>
             )}
           </div>
 
-          {/* L1 被拦截原因摘要（已过滤区域视图显示） */}
-          {rejectedStyle && ft?.l1_reject_reasons && ft.l1_reject_reasons.length > 0 && (
-            <div className="mt-2 pt-2 border-t border-dashed border-[var(--border-hairline)] text-[11.5px] text-[var(--status-warn)]">
-              过滤原因：{ft.l1_reject_reasons.join('；')}
+          {/* 主体：2 行定型种子标题 + 弱化副标题 + 语义微色特征标签（最多 6 + +N） */}
+          <div className="px-[15px] pt-2 pb-3 flex-1 flex flex-col gap-1.5">
+            <div
+              title={t.title || mediaTitle}
+              className="text-[12.5px] font-medium leading-[1.4] text-[var(--fg-primary)]/86 line-clamp-2 min-h-[2.2rem] break-words [overflow-wrap:anywhere]"
+            >
+              {t.title || mediaTitle}
             </div>
-          )}
+
+            {description && (
+              <div
+                title={description}
+                className="text-[11.5px] leading-[1.4] text-[var(--fg-muted)] line-clamp-2 break-words"
+              >
+                {description}
+              </div>
+            )}
+
+            <div className="mt-auto pt-1">
+              <TechChipCluster
+                chips={techChips}
+                maxSecondary={MAX_CARD_SECONDARY_CHIPS}
+                chipHeightClass="h-[19px]"
+              />
+            </div>
+
+            {/* L1 被拦截原因摘要（已过滤区域视图显示） */}
+            {rejectedStyle && ft?.l1_reject_reasons && ft.l1_reject_reasons.length > 0 && (
+              <div className="mt-1 pt-1.5 border-t border-dashed border-[var(--border-hairline)] text-[11px] text-[var(--status-warn)] line-clamp-2">
+                过滤原因：{ft.l1_reject_reasons.join('；')}
+              </div>
+            )}
+          </div>
         </div>
 
-        {/* 底栏：站点/时间 + 更多来源 + 做种/下载/体积 + 评分账单 + 外链 + 一键下载 */}
+        {/* 底部固定两段式 Footer：无论有无聚合多源严格同高齐平 */}
         <div
-          className="border-t border-[var(--mp-hairline)] min-h-[42px] px-[14px] py-2 flex items-center justify-between gap-2 flex-wrap"
+          className="mt-auto px-[14px] pt-2.5 pb-2.5 border-t border-[var(--border-hairline)] space-y-2"
           onClick={e => e.stopPropagation()}
         >
-          <div className="flex items-center gap-2 min-w-0">
-            <SiteIconBadge siteId={t.site} siteName={t.site_name} size="sm" />
-            <div className="min-w-0 flex flex-col leading-tight">
-              <span className="text-[12px] font-semibold text-[var(--fg-primary)]/90 truncate max-w-[110px]">
+          {/* 第 1 行（信息行）：左站点/时间/+N 源 · 右做种/下载/文件大小 */}
+          <div className="h-[22px] flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <SiteIconBadge siteId={t.site} siteName={t.site_name} size="sm" />
+              <span
+                title={t.site_name || '未知站点'}
+                className="text-[12px] font-semibold text-[var(--fg-primary)]/90 truncate"
+              >
                 {t.site_name || '未知站点'}
               </span>
               {pubDateText && (
-                <span className="text-[10.5px] text-[var(--fg-muted)] tabular-nums truncate">
+                <span className="text-[11px] text-[var(--fg-muted)] tabular-nums shrink-0 truncate max-w-[68px]">
                   {pubDateText}
                 </span>
               )}
+              {more.length > 0 && (
+                <button
+                  type="button"
+                  aria-expanded={sourcesExpanded}
+                  onClick={() => setSourcesExpanded(v => !v)}
+                  title={sourcesExpanded ? '收起同源站点列表' : `展开其余 ${more.length} 个同源站点`}
+                  className={cn(
+                    'inline-flex items-center gap-0.5 h-[19px] px-1.5 rounded-[5px] text-[11px] font-semibold tabular-nums whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 ease-linear border',
+                    sourcesExpanded
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--tile-selected-border)]'
+                      : 'bg-[var(--accent-soft)]/75 text-[var(--accent-text)] border-transparent hover:bg-[var(--accent-soft)]',
+                  )}
+                >
+                  <span>+{more.length} 源</span>
+                  <ChevronDown className={cn('h-2.5 w-2.5 transition-transform', sourcesExpanded && 'rotate-180')} />
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0 whitespace-nowrap tabular-nums text-[12px]">
+              <span
+                title="做种数"
+                className="inline-flex items-center gap-0.5 font-semibold text-[var(--status-ok)]"
+              >
+                <ArrowUp className="h-3.5 w-3.5" />
+                {t.seeders ?? 0}
+              </span>
+              <span
+                title="下载数"
+                className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[var(--fg-muted)]"
+              >
+                <ArrowDown className="h-3 w-3" />
+                {t.peers ?? 0}
+              </span>
+              <span aria-hidden="true" className="text-[var(--fg-muted)]/55">
+                ·
+              </span>
+              <span title="体积" className="font-semibold text-[var(--fg-primary)]">
+                {formatTorrentSize(t.size)}
+              </span>
             </div>
           </div>
 
-          <div className="flex items-center gap-1 flex-wrap justify-end ml-auto">
-            {more.length > 0 && onOpenMoreSources && (
-              <button
-                type="button"
-                onClick={onOpenMoreSources}
-                className="h-[22px] px-1.5 rounded-[6px] text-[11.5px] font-medium text-[var(--accent-primary)] hover:bg-[var(--accent-soft)] inline-flex items-center gap-0.5 tabular-nums cursor-pointer transition-colors"
+          {/* 第 2 行（操作行）：左评分账单或同源提示 · 右外链图标 + 下载主按钮 */}
+          <div className="h-[26px] flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-1.5 min-w-0">
+              {ft ? (
+                <button
+                  type="button"
+                  onClick={e => {
+                    e.stopPropagation()
+                    onToggleTrace()
+                  }}
+                  title="展开规则评分明细（L1-L3）"
+                  aria-expanded={traceExpanded}
+                  className={cn(
+                    'inline-flex items-center gap-1 h-[22px] px-1.5 rounded-[6px] text-[11px] font-mono font-semibold tabular-nums cursor-pointer transition-colors border shrink-0',
+                    traceExpanded
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--tile-selected-border)]'
+                      : !ft.l1_passed
+                        ? 'bg-[var(--status-err-soft)] text-[var(--status-err)] border-transparent'
+                        : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] border-transparent hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)]',
+                  )}
+                >
+                  <Scale className="h-2.5 w-2.5" />
+                  {!ft.l1_passed ? '拦截' : ft.l3_score >= 0 ? `+${ft.l3_score}` : ft.l3_score}
+                </button>
+              ) : more.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setSourcesExpanded(v => !v)}
+                  className="text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] truncate cursor-pointer transition-colors"
+                >
+                  {sourcesExpanded ? '收起同源列表' : `含 ${more.length + 1} 站同源`}
+                </button>
+              ) : null}
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0 ml-auto">
+              {t.page_url && (
+                <a
+                  href={t.page_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  title="打开站点详情"
+                  aria-label="打开站点详情"
+                  className="h-[26px] w-[26px] rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+              )}
+
+              <Button
+                size="xs"
+                variant="tonal"
+                loading={downloading}
+                onClick={() => onDownload(ctx)}
+                aria-label="下载"
+                title="下载"
+                className="h-[26px] px-2.5"
               >
-                <ChevronDown className="h-3 w-3" />
-                更多来源 ({more.length})
-              </button>
-            )}
-
-            <span
-              title="做种数"
-              className="inline-flex items-center gap-0.5 h-[21px] px-1.5 rounded-[6px] bg-[var(--status-ok-soft)] text-[var(--status-ok)] text-[11.5px] font-semibold tabular-nums"
-            >
-              <ArrowUp className="h-3 w-3" />
-              {t.seeders ?? 0}
-            </span>
-            <span
-              title="下载数"
-              className="inline-flex items-center gap-0.5 h-[21px] px-1.5 rounded-[6px] bg-[var(--status-warn-soft)] text-[var(--status-warn)] text-[11.5px] font-semibold tabular-nums"
-            >
-              <ArrowDown className="h-3 w-3" />
-              {t.peers ?? 0}
-            </span>
-            <span
-              title="体积"
-              className="inline-flex items-center gap-1 h-[21px] px-1.5 rounded-[6px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11.5px] font-semibold tabular-nums"
-            >
-              <HardDrive className="h-2.5 w-2.5 opacity-75" />
-              {formatTorrentSize(t.size)}
-            </span>
-
-            {ft && (
-              <button
-                type="button"
-                onClick={e => {
-                  e.stopPropagation()
-                  onToggleTrace()
-                }}
-                title="展开 L1-L3 评分账单"
-                aria-expanded={traceExpanded}
-                className={cn(
-                  'inline-flex items-center gap-1 h-[21px] px-1.5 rounded-[6px] text-[11px] font-mono font-semibold tabular-nums cursor-pointer transition-colors border',
-                  traceExpanded
-                    ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] border-[var(--tile-selected-border)]'
-                    : !ft.l1_passed
-                      ? 'bg-[var(--status-err-soft)] text-[var(--status-err)] border-transparent'
-                      : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] border-transparent hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)]',
-                )}
-              >
-                <Scale className="h-2.5 w-2.5" />
-                {!ft.l1_passed ? '拦截' : ft.l3_score >= 0 ? `+${ft.l3_score}` : ft.l3_score}
-              </button>
-            )}
-
-            {t.page_url && (
-              <a
-                href={t.page_url}
-                target="_blank"
-                rel="noreferrer"
-                title="打开站点详情"
-                aria-label="打开站点详情"
-                className="h-[26px] w-[26px] rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors"
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-              </a>
-            )}
-
-            <Button
-              size="xs"
-              variant="ghost"
-              loading={downloading}
-              onClick={() => onDownload(ctx)}
-              aria-label="下载"
-              title="下载"
-              className="h-[24px] px-1.5 text-[var(--fg-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent-primary)]"
-            >
-              <Download className="h-3 w-3" />
-              下载
-            </Button>
+                <Download className="h-3 w-3" />
+                下载
+              </Button>
+            </div>
           </div>
         </div>
+
+        {/* 原地展开同源多站点列表 */}
+        {sourcesExpanded && more.length > 0 && (
+          <div
+            className="px-[14px] py-2.5 border-t border-[var(--mp-hairline)] bg-[var(--surface-recessed)]/65 space-y-1.5"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--fg-muted)]">
+              <span>其他同源站点 ({more.length})</span>
+              {onOpenMoreSources && (
+                <button
+                  type="button"
+                  onClick={onOpenMoreSources}
+                  className="text-[var(--accent-text)] hover:underline cursor-pointer"
+                >
+                  弹窗查看全部
+                </button>
+              )}
+            </div>
+            <div className="space-y-1">
+              {more.map((alt, idx) => {
+                const altInfo = alt.torrent_info
+                const altPromo = getPromotionInfo(altInfo)
+                const altKey = altInfo.enclosure || altInfo.page_url || `${altInfo.site_name}-${idx}`
+                return (
+                  <div
+                    key={altKey}
+                    className="flex items-center justify-between gap-2 rounded-[7px] px-2 py-1.5 bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] transition-colors"
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <SiteIconBadge siteId={altInfo.site} siteName={altInfo.site_name} size="sm" />
+                      <span className="text-[11.5px] font-medium text-[var(--fg-primary)] truncate">
+                        {altInfo.site_name || '未知站点'}
+                      </span>
+                      {altPromo && (
+                        <span
+                          className={cn(
+                            'inline-flex items-center h-[18px] px-1.5 rounded-[4px] text-[11px] font-semibold tabular-nums shrink-0',
+                            getPromotionPillClass(altPromo),
+                          )}
+                        >
+                          {altPromo.label}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0 tabular-nums text-[11px]">
+                      <span className="inline-flex items-center gap-0.5 text-[var(--status-ok)] font-semibold">
+                        <ArrowUp className="h-2.5 w-2.5" />
+                        {altInfo.seeders ?? 0}
+                      </span>
+                      <span className="text-[var(--fg-muted)]">{formatTorrentSize(altInfo.size)}</span>
+                      {altInfo.page_url && (
+                        <a
+                          href={altInfo.page_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          title="打开站点详情"
+                          className="h-5 w-5 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)]"
+                        >
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onDownload(alt)}
+                        title="从此站点下载"
+                        className="h-[22px] px-2 rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] hover:bg-[var(--accent-primary)] hover:text-[var(--accent-fg)] text-[11px] font-medium inline-flex items-center gap-0.5 cursor-pointer transition-colors duration-150 ease-linear"
+                      >
+                        <Download className="h-2.5 w-2.5" />
+                        下载
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        )}
 
         {/* 原地展开 L1-L3 FilterTrace 评分账单（无额外 .mp-well 框套娃） */}
         {traceExpanded && (
@@ -521,7 +797,7 @@ export function TorrentRowItem({
   const ft = ctx.filter_trace
   const mediaTitle = getTorrentMediaTitle(ctx)
   const promo = getPromotionInfo(t)
-  const techChips = collectNeutralTechChips(ctx)
+  const techChips = collectTechChips(ctx)
   const pubDateText = formatPubDate(ctx)
   const description = cleanTorrentDescription(m?.subtitle) || cleanTorrentDescription(t?.description)
 
@@ -564,7 +840,7 @@ export function TorrentRowItem({
               className="mp-well w-[46px] py-1.5 px-1 flex flex-col items-center justify-center gap-1 shrink-0"
             >
               <SiteIconBadge siteId={t.site} siteName={t.site_name} size="md" />
-              <span className="text-[10px] font-medium text-[var(--fg-secondary)] truncate max-w-[40px] leading-tight">
+              <span className="text-[11px] font-medium text-[var(--fg-secondary)] truncate max-w-[42px] leading-tight">
                 {t.site_name || '未知'}
               </span>
             </div>
@@ -598,8 +874,8 @@ export function TorrentRowItem({
                 </span>
               )}
               {t.freedate_diff && (
-                <span className="inline-flex items-center gap-0.5 h-5 px-1.5 rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums">
-                  <Timer className="h-2.5 w-2.5" />
+                <span className="inline-flex items-center gap-0.5 text-[11px] text-[var(--fg-muted)] font-medium tabular-nums">
+                  <Timer className="h-3 w-3" />
                   {t.freedate_diff}
                 </span>
               )}
@@ -621,22 +897,20 @@ export function TorrentRowItem({
               <div className="text-[12px] text-[var(--fg-muted)] line-clamp-1">{description}</div>
             )}
 
-            {/* 行 4：统一降噪技术参数胶囊簇 + H&R */}
-            <div className="flex flex-wrap items-center gap-1 pt-0.5">
-              {techChips.map((chip, idx) => (
-                <span
-                  key={`${chip}-${idx}`}
-                  className="inline-flex items-center h-5 px-1.5 rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums"
-                >
-                  {chip}
-                </span>
-              ))}
-              {t.hit_and_run && (
-                <span className="inline-flex items-center gap-0.5 h-5 px-1.5 rounded-[5px] bg-[var(--status-err-soft)] text-[var(--status-err)] text-[11px] font-semibold">
-                  <ShieldAlert className="h-2.5 w-2.5" />
-                  H&amp;R
-                </span>
-              )}
+            {/* 行 4：关键画质胶囊 + 次要文字标签 + H&R */}
+            <div className="pt-0.5">
+              <TechChipCluster
+                chips={techChips}
+                chipHeightClass="h-5"
+                trailing={
+                  t.hit_and_run ? (
+                    <span className="inline-flex items-center gap-0.5 h-5 px-1.5 rounded-[5px] bg-[var(--status-err-soft)] text-[var(--status-err)] text-[11px] font-semibold">
+                      <ShieldAlert className="h-3 w-3" />
+                      H&amp;R
+                    </span>
+                  ) : undefined
+                }
+              />
             </div>
 
             {rejectedStyle && ft?.l1_reject_reasons && ft.l1_reject_reasons.length > 0 && (
@@ -657,12 +931,12 @@ export function TorrentRowItem({
                   <ArrowUp className="h-3 w-3" />
                   {t.seeders ?? 0}
                 </span>
-                <span className="inline-flex items-center gap-0.5 h-[21px] px-1.5 rounded-[6px] bg-[var(--status-warn-soft)] text-[var(--status-warn)] text-[11.5px] font-semibold tabular-nums">
+                <span className="inline-flex items-center gap-0.5 h-[21px] px-1.5 rounded-[6px] bg-[var(--tile-bg)] text-[var(--fg-muted)] text-[11px] font-medium tabular-nums">
                   <ArrowDown className="h-3 w-3" />
                   {t.peers ?? 0}
                 </span>
               </div>
-              <span className="inline-flex items-center gap-1 h-[21px] px-1.5 rounded-[6px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11.5px] font-semibold tabular-nums">
+              <span className="inline-flex items-center gap-1 h-[21px] px-1.5 rounded-[6px] bg-[var(--tile-bg)] text-[var(--fg-primary)] text-[11.5px] font-semibold tabular-nums">
                 <HardDrive className="h-2.5 w-2.5 opacity-75" />
                 {formatTorrentSize(t.size)}
               </span>
@@ -676,12 +950,12 @@ export function TorrentRowItem({
                     e.stopPropagation()
                     onToggleTrace()
                   }}
-                  title="展开 L1-L3 评分账单"
+                  title="展开规则评分明细（L1-L3）"
                   aria-expanded={traceExpanded}
                   className={cn(
                     'inline-flex items-center gap-1 h-[26px] px-2 rounded-[6px] text-[11px] font-mono font-semibold tabular-nums cursor-pointer transition-colors border',
                     traceExpanded
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] border-[var(--tile-selected-border)]'
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--tile-selected-border)]'
                       : !ft.l1_passed
                         ? 'bg-[var(--status-err-soft)] text-[var(--status-err)] border-transparent'
                         : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] border-transparent hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)]',
@@ -712,7 +986,7 @@ export function TorrentRowItem({
                 onClick={() => onDownload(ctx)}
                 aria-label="下载"
                 title="下载"
-                className="h-[26px] px-2 text-[var(--fg-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent-primary)]"
+                className="h-[26px] px-2 text-[var(--fg-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)]"
               >
                 <Download className="h-3 w-3" />
                 下载
@@ -787,10 +1061,10 @@ export function MoreSourcesDialog({
                       </span>
                     )}
                     {downloaded && <Badge tone="ok">已下载</Badge>}
-                    {ctx.filter_trace?.l2_tier && <Badge tone="accent">{ctx.filter_trace.l2_tier}</Badge>}
+                    {ctx.filter_trace?.l2_tier && <Badge tone="accent">品质分档（L2）· {ctx.filter_trace.l2_tier}</Badge>}
                     {ctx.filter_trace && (
                       <span className="font-mono text-[11px] text-[var(--fg-secondary)] tabular-nums">
-                        L3 {ctx.filter_trace.l3_score >= 0 ? `+${ctx.filter_trace.l3_score}` : ctx.filter_trace.l3_score}
+                        加权（L3）{ctx.filter_trace.l3_score >= 0 ? `+${ctx.filter_trace.l3_score}` : ctx.filter_trace.l3_score}
                       </span>
                     )}
                   </div>

@@ -21,7 +21,6 @@ type StrmRuntimeConfig struct {
 	StrmURLTemplate      string             `json:"strm_url_template"`
 	EffectiveRedirectURL string             `json:"effective_redirect_url"`
 	StrmFollowSubtitles  bool               `json:"strm_follow_subtitles"`
-	BDMVMainStreamStrm   bool               `json:"bdmv_main_stream_strm"`
 	LifeEventIntervalSec int                `json:"lifeevent_interval_sec"`
 	Audit12LibsCron      string             `json:"audit_12libs_cron"`
 	StagingPrefixes      []string           `json:"staging_prefixes"`
@@ -37,7 +36,6 @@ func LoadStrmRuntimeConfig(ctx context.Context, database *db.DB, defaultStrmRoot
 	cfg := StrmRuntimeConfig{
 		StrmOutputDir:        strings.TrimSpace(defaultStrmRoot),
 		StrmFollowSubtitles:  true,
-		BDMVMainStreamStrm:   false,
 		LifeEventIntervalSec: 120,
 		Audit12LibsCron:      "0 4 * * *",
 		StagingPrefixes:      append([]string(nil), DefaultStagingPrefixes...),
@@ -66,11 +64,6 @@ func LoadStrmRuntimeConfig(ctx context.Context, database *db.DB, defaultStrmRoot
 		if v, exists := rawMap["strm_follow_subtitles"]; exists {
 			if b, ok := coerceFlexBool(v); ok {
 				cfg.StrmFollowSubtitles = b
-			}
-		}
-		if v, exists := rawMap["bdmv_main_stream_strm"]; exists {
-			if b, ok := coerceFlexBool(v); ok {
-				cfg.BDMVMainStreamStrm = b
 			}
 		}
 		if n := toIntAnyLocal(rawMap["lifeevent_interval_sec"]); n >= 30 {

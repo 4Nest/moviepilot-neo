@@ -219,3 +219,149 @@ func TestNeoLogDebugIsolationAndSpanFallback(t *testing.T) {
 		t.Fatalf("elapsed_ms 应自动回填至 rec.SpanMs=1420，实际=%d", allRes.Items[0].SpanMs)
 	}
 }
+
+func TestClearScopeSingleAndAll(t *testing.T) {
+	tmpDir := t.TempDir()
+	mgr, err := logging.NewManager(logging.Config{
+		LogDir:         tmpDir,
+		DefaultLevel:   "INFO",
+		RingCapacity:   200,
+		RotateMaxBytes: 800, // 极小阈值，确保触发 .jsonl.zst 轮转归档
+		MaxTotalBytes:  2 * 1024 * 1024,
+		BurstWindow:    500 * time.Millisecond,
+		BurstThreshold: 100,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close(context.Background())
+
+	dlLog := mgr.Logger(domain.ScopeDownload)
+	sysLog := mgr.Logger(domain.ScopeSystem)
+	plugLog := mgr.Logger("plugin:SeedCleaner")
+
+	for i := 0; i < 12; i++ {
+		dlLog.Info("download task progress padding message for archive rotation", "idx", i)
+	}
+	dlLog.Warn("download tracker slow")
+	dlLog.Error("download auth failed")
+	sysLog.Info("system heartbeat ok")
+	plugLog.Error("seed cleaner failed once")
+
+	// 确认清理前 download 有归档和告警计数
+	findScopeStatus := func(sc string) domain.LogScopeStatus {
+		t.Helper()
+		for _, st := range mgr.ScopesStatus() {
+			if st.Scope == sc {
+				return st
+			}
+		}
+		t.Fatalf("未找到板块 %s 状态", sc)
+		return domain.LogScopeStatus{}
+	}
+
+	beforeDl := findScopeStatus(domain.ScopeDownload)
+	if beforeDl.FileSize <= 0 || beforeDl.ErrorCount1h == 0 || beforeDl.WarningCount1h == 0 {
+		t.Fatalf("清理前 download 应有文件占用与 1h 告警计数: %+v", beforeDl)
+	}
+
+	// 1. 单板块清理 download
+	cleared, err := mgr.ClearScope(domain.ScopeDownload)
+	if err != nil {
+		t.Fatalf("ClearScope(download) 失败: %v", err)
+	}
+	if cleared <= 0 {
+		t.Fatalf("ClearScope(download) 应返回被清理条数 > 0，实际=%d", cleared)
+	}
+
+	dlRes, err := mgr.Query(domain.LogQueryParams{Scope: domain.ScopeDownload, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dlRes.Items) != 0 {
+		t.Fatalf("清理后 download 查询应为 0 条，实际=%d", len(dlRes.Items))
+	}
+	afterDl := findScopeStatus(domain.ScopeDownload)
+	if afterDl.FileSize != 0 || afterDl.ErrorCount1h != 0 || afterDl.WarningCount1h != 0 || afterDl.TotalBuffered != 0 {
+		t.Fatalf("清理后 download 统计应全部归零: %+v", afterDl)
+	}
+
+	// 确认 scopes 目录下无 download 活跃文件或归档残留
+	entries, err := os.ReadDir(filepath.Join(tmpDir, "scopes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() == "download.jsonl" || (strings.HasPrefix(e.Name(), "download.") && strings.HasSuffix(e.Name(), ".jsonl.zst")) {
+			t.Fatalf("清理后不应残留 download 日志文件: %s", e.Name())
+		}
+	}
+
+	// 其他板块不应受影响
+	plugRes, err := mgr.Query(domain.LogQueryParams{Scope: "plugin:SeedCleaner", Limit: 20})
+	if err != nil || len(plugRes.Items) == 0 {
+		t.Fatalf("单清 download 不应影响 plugin:SeedCleaner: len=%d err=%v", len(plugRes.Items), err)
+	}
+
+	// 清理后继续写入 download 应正常落盘并可查询
+	dlLog.Info("download resumed after clear")
+	dlRes2, err := mgr.Query(domain.LogQueryParams{Scope: domain.ScopeDownload, Limit: 20})
+	if err != nil || len(dlRes2.Items) != 1 || dlRes2.Items[0].Message != "download resumed after clear" {
+		t.Fatalf("清理后新写入应正常查询: items=%+v err=%v", dlRes2.Items, err)
+	}
+	if st := findScopeStatus(domain.ScopeDownload); st.FileSize <= 0 {
+		t.Fatalf("清理后新写入应正常落盘，期望 FileSize > 0，实际=%d", st.FileSize)
+	}
+
+	// 2. 清理单个插件板块 plugin:SeedCleaner
+	if _, err := mgr.ClearScope("plugin:SeedCleaner"); err != nil {
+		t.Fatalf("ClearScope(plugin:SeedCleaner) 失败: %v", err)
+	}
+	plugResAfter, _ := mgr.Query(domain.LogQueryParams{Scope: "plugin:SeedCleaner", Limit: 20})
+	if len(plugResAfter.Items) != 0 {
+		t.Fatalf("plugin:SeedCleaner 清理后应为 0 条，实际=%d", len(plugResAfter.Items))
+	}
+	if st := findScopeStatus("plugin:SeedCleaner"); st.FileSize != 0 || st.ErrorCount1h != 0 {
+		t.Fatalf("plugin:SeedCleaner 统计应归零: %+v", st)
+	}
+
+	// 3. 全局清理 all
+	clearedAll, err := mgr.ClearScope(domain.ScopeAll)
+	if err != nil {
+		t.Fatalf("ClearScope(all) 失败: %v", err)
+	}
+	if clearedAll <= 0 {
+		t.Fatalf("ClearScope(all) 应返回被清理条数 > 0，实际=%d", clearedAll)
+	}
+	totalBytes, _, _ := mgr.DiskUsage()
+	if totalBytes != 0 {
+		t.Fatalf("ClearScope(all) 后总磁盘占用应为 0，实际=%d", totalBytes)
+	}
+	for _, st := range mgr.ScopesStatus() {
+		if st.FileSize != 0 || st.ErrorCount1h != 0 || st.WarningCount1h != 0 || st.TotalBuffered != 0 {
+			t.Fatalf("ClearScope(all) 后板块 %s 统计应归零: %+v", st.Scope, st)
+		}
+	}
+	allResAfter, _ := mgr.Query(domain.LogQueryParams{Scope: domain.ScopeAll, Limit: 50})
+	if len(allResAfter.Items) != 0 {
+		t.Fatalf("ClearScope(all) 后 all 查询应为 0 条，实际=%d", len(allResAfter.Items))
+	}
+
+	// 全局清理后继续写入应正常落盘与查询
+	sysLog.Warn("system active after full clear")
+	sysAfter, err := mgr.Query(domain.LogQueryParams{Scope: domain.ScopeSystem, Limit: 10})
+	if err != nil || len(sysAfter.Items) != 1 || sysAfter.Items[0].Message != "system active after full clear" {
+		t.Fatalf("全局清理后继续写入应正常落盘并查询: items=%+v err=%v", sysAfter.Items, err)
+	}
+	if st := findScopeStatus(domain.ScopeSystem); st.FileSize <= 0 || st.WarningCount1h != 1 {
+		t.Fatalf("全局清理后新写入应刷新 FileSize 与 WarningCount1h: %+v", st)
+	}
+
+	// 4. 非法板块报错
+	if _, err := mgr.ClearScope("invalid_scope_xyz"); err == nil {
+		t.Fatalf("非法板块应返回错误")
+	}
+	if _, err := mgr.ClearScope("plugin:../escape"); err == nil {
+		t.Fatalf("路径穿越插件板块应返回错误")
+	}
+}

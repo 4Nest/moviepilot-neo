@@ -526,7 +526,7 @@ export function RenameFormatEditor({
                   >
                     <div className="w-full flex items-center justify-between gap-2">
                       <span className="font-medium text-[var(--fg-primary)]">{preset.title}</span>
-                      {active && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
+                      {active && <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
                     </div>
                     <span className="text-[11px] text-[var(--fg-muted)]">{preset.desc}</span>
                   </DropdownMenuItem>
@@ -587,7 +587,7 @@ export function RenameFormatEditor({
                       )}
                     >
                       {isFile ? (
-                        <Film className="h-3 w-3 text-[var(--accent-primary)] shrink-0" />
+                        <Film className="h-3 w-3 text-[var(--accent-text)] shrink-0" />
                       ) : (
                         <Folder className="h-3 w-3 text-[var(--fg-muted)] shrink-0" />
                       )}
@@ -616,7 +616,7 @@ export function RenameFormatEditor({
                 >
                   <div className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--fg-muted)] w-16 shrink-0 pt-1">
                     {level.kind === 'file' ? (
-                      <Film className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                      <Film className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                     ) : (
                       <Folder className="h-3.5 w-3.5" />
                     )}
@@ -634,7 +634,7 @@ export function RenameFormatEditor({
                         )}
                       >
                         {grp.cond && (
-                          <span className="text-[10px] text-[var(--fg-muted)] px-1 select-none">
+                          <span className="text-[11px] text-[var(--fg-muted)] px-1 select-none">
                             {condDisplayLabel(grp.cond)}
                           </span>
                         )}
@@ -660,7 +660,7 @@ export function RenameFormatEditor({
                                 className={cn(
                                   'group inline-flex items-center gap-1 h-6.5 px-2 rounded-md text-[11.5px] cursor-grab active:cursor-grabbing select-none border transition-colors',
                                   token.type === 'field'
-                                    ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] border-[var(--accent-primary)]/25 font-medium'
+                                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--accent-primary)]/25 font-medium'
                                     : token.type === 'raw'
                                       ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)] border-transparent font-mono'
                                       : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] border-transparent font-mono',
@@ -799,7 +799,7 @@ export function RenameFormatEditor({
                 {fieldGroups.map((group, gi) => (
                   <React.Fragment key={group.name}>
                     {gi > 0 && <DropdownMenuSeparator />}
-                    <div className="px-2.5 py-1 text-[10.5px] font-semibold text-[var(--fg-muted)]">
+                    <div className="px-2.5 py-1 text-[11px] font-semibold text-[var(--fg-muted)]">
                       {group.name}
                     </div>
                     {group.fields.map(fk => (
@@ -809,7 +809,7 @@ export function RenameFormatEditor({
                         className="justify-between"
                       >
                         <span>{FIELD_LABELS[fk] || fk}</span>
-                        <span className="font-mono text-[10.5px] text-[var(--fg-muted)]">{fk}</span>
+                        <span className="font-mono text-[11px] text-[var(--fg-muted)]">{fk}</span>
                       </DropdownMenuItem>
                     ))}
                   </React.Fragment>
@@ -840,7 +840,7 @@ export function RenameFormatEditor({
             className={cn(
               'inline-flex items-center gap-2 h-7 px-2.5 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer select-none',
               insertOptional
-                ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)]'
+                ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
                 : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
             )}
           >

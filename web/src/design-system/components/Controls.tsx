@@ -13,14 +13,14 @@ export function Switch({
   return (
     <SwitchPrimitive.Root
       className={cn(
-        'peer inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors duration-150 bg-[var(--mp-switch-off-bg)] data-[state=checked]:bg-[var(--accent-primary)] disabled:cursor-not-allowed disabled:opacity-50',
+        'peer inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-[background-color,box-shadow,transform] duration-200 ease-[cubic-bezier(0.2,0,0,1)] active:scale-95 bg-[var(--mp-switch-off-bg)] data-[state=checked]:bg-[var(--accent-primary)] disabled:cursor-not-allowed disabled:opacity-50',
         className,
       )}
       {...props}
     >
       <SwitchPrimitive.Thumb
         className={cn(
-          'pointer-events-none block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform duration-150 translate-x-[3px] data-[state=checked]:translate-x-[19px]',
+          'pointer-events-none block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform duration-200 ease-[cubic-bezier(0.2,0,0,1)] translate-x-[3px] data-[state=checked]:translate-x-[19px]',
         )}
       />
     </SwitchPrimitive.Root>
@@ -34,12 +34,12 @@ export function Checkbox({
   return (
     <CheckboxPrimitive.Root
       className={cn(
-        'peer h-4 w-4 shrink-0 rounded-[5px] border border-[var(--border-strong)] bg-[var(--field-bg)] cursor-pointer transition-colors duration-150 data-[state=checked]:bg-[var(--accent-primary)] data-[state=checked]:border-[var(--accent-primary)] data-[state=checked]:text-white flex items-center justify-center disabled:opacity-50',
+        'peer h-4 w-4 shrink-0 rounded-[5px] border border-[var(--border-strong)] bg-[var(--field-bg)] cursor-pointer transition-[background-color,border-color,transform] duration-150 active:scale-90 data-[state=checked]:bg-[var(--accent-primary)] data-[state=checked]:border-[var(--accent-primary)] data-[state=checked]:text-white flex items-center justify-center disabled:opacity-50',
         className,
       )}
       {...props}
     >
-      <CheckboxPrimitive.Indicator className="flex items-center justify-center text-current">
+      <CheckboxPrimitive.Indicator className="flex items-center justify-center text-current mp-anim-check-in">
         <Check className="h-3 w-3 stroke-[2.5]" />
       </CheckboxPrimitive.Indicator>
     </CheckboxPrimitive.Root>
@@ -69,9 +69,11 @@ export function Select({
   className?: string
   disabled?: boolean
 }) {
-  // Radix Select 不允许空字符串作为 SelectItem.value，用哨兵值双向转换
+  // Radix Select 不允许空字符串作为 SelectItem.value：仅当 options 显式包含空值项时启用哨兵值，
+  // 否则将 "" 归一化为 undefined，避免屏蔽 placeholder 或造成触发器渲染空白。
   const EMPTY_SENTINEL = '__MP_EMPTY__'
-  const safeValue = value === '' ? EMPTY_SENTINEL : value
+  const hasEmptyOption = options.some(opt => opt.value === '')
+  const safeValue = value === '' ? (hasEmptyOption ? EMPTY_SENTINEL : undefined) : value
   return (
     <SelectPrimitive.Root
       value={safeValue}
@@ -80,7 +82,7 @@ export function Select({
     >
       <SelectPrimitive.Trigger
         className={cn(
-          'flex w-full items-center justify-between gap-2 rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] px-2.5 text-[var(--fg-primary)] border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus:border-[var(--accent-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/30 transition-colors duration-150 disabled:opacity-50 cursor-pointer',
+          'group flex w-full items-center justify-between gap-2 rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] px-2.5 text-[var(--fg-primary)] border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus:border-[var(--accent-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/30 transition-[background-color,border-color,box-shadow] duration-150 disabled:opacity-50 cursor-pointer',
           size === 'sm' ? 'h-8 text-xs' : 'h-8.5 text-[13px]',
           className,
         )}
@@ -89,7 +91,7 @@ export function Select({
           <SelectPrimitive.Value placeholder={placeholder} />
         </span>
         <SelectPrimitive.Icon asChild>
-          <ChevronDown className="h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0" />
+          <ChevronDown className="h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0 transition-transform duration-150 ease-[cubic-bezier(0.2,0,0,1)] group-data-[state=open]:rotate-180" />
         </SelectPrimitive.Icon>
       </SelectPrimitive.Trigger>
       <SelectPrimitive.Portal>
@@ -97,7 +99,7 @@ export function Select({
           position="popper"
           sideOffset={6}
           collisionPadding={8}
-          className="z-[var(--z-popover)] max-h-72 min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] text-[var(--fg-primary)]"
+          className="z-[var(--z-popover)] max-h-72 min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] text-[var(--fg-primary)] mp-anim-popover-in"
         >
           <SelectPrimitive.Viewport className="p-1">
             {options.map(opt => {
@@ -130,17 +132,20 @@ export interface SegmentedOption<T extends string = string> {
   label: string
   icon?: React.ReactNode
   badge?: number | string
+  extra?: React.ReactNode
   disabled?: boolean
 }
 
 /**
- * 统一凹槽分段切换控件（收编全站手写 `.mp-tab-groove`，提供 sm/md 固定档位与键盘左右方向键导航）。
+ * 统一凹槽分段切换控件（收编全站手写 `.mp-tab-groove`，内置真实测量平滑滑块指示器与键盘左右方向键导航）。
  */
 export function SegmentedControl<T extends string = string>({
   options,
   value,
   onValueChange,
   size = 'sm',
+  fullWidth = false,
+  roleMode = 'radio',
   className,
   ariaLabel,
 }: {
@@ -148,9 +153,65 @@ export function SegmentedControl<T extends string = string>({
   value: T
   onValueChange: (val: T) => void
   size?: 'sm' | 'md'
+  fullWidth?: boolean
+  roleMode?: 'radio' | 'tab'
   className?: string
   ariaLabel?: string
 }) {
+  const containerRef = React.useRef<HTMLDivElement | null>(null)
+  const itemRefs = React.useRef<Record<string, HTMLButtonElement | null>>({})
+  const mountedRef = React.useRef(false)
+  const [indicator, setIndicator] = React.useState<{
+    left: number
+    width: number
+    top: number
+    height: number
+    animate: boolean
+  } | null>(null)
+
+  const measureIndicator = React.useCallback(
+    (allowAnimate: boolean) => {
+      const btn = itemRefs.current[value]
+      if (!btn || btn.offsetWidth <= 0 || btn.offsetHeight <= 0) {
+        setIndicator(null)
+        return
+      }
+      setIndicator(prev => {
+        const next = {
+          left: btn.offsetLeft,
+          width: btn.offsetWidth,
+          top: btn.offsetTop,
+          height: btn.offsetHeight,
+          animate: allowAnimate && prev !== null,
+        }
+        if (
+          prev &&
+          prev.left === next.left &&
+          prev.width === next.width &&
+          prev.top === next.top &&
+          prev.height === next.height
+        ) {
+          return prev
+        }
+        return next
+      })
+    },
+    [value],
+  )
+
+  React.useLayoutEffect(() => {
+    measureIndicator(mountedRef.current)
+    mountedRef.current = true
+  }, [measureIndicator, options.length, fullWidth, size])
+
+  React.useEffect(() => {
+    const el = containerRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => measureIndicator(false))
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [measureIndicator])
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     const enabled = options.filter(o => !o.disabled)
     if (enabled.length <= 1) return
@@ -163,48 +224,84 @@ export function SegmentedControl<T extends string = string>({
       onValueChange(enabled[(curIdx - 1 + enabled.length) % enabled.length].value)
     }
   }
+
+  const hasFloatingIndicator = indicator !== null
+
   return (
     <div
-      role="radiogroup"
+      ref={containerRef}
+      role={roleMode === 'tab' ? 'tablist' : 'radiogroup'}
       aria-label={ariaLabel}
       onKeyDown={handleKeyDown}
       className={cn(
-        'mp-tab-groove inline-flex items-center gap-0.5 max-w-full overflow-x-auto mp-no-scrollbar',
+        'mp-tab-groove relative items-center gap-0.5 max-w-full overflow-x-auto mp-no-scrollbar',
+        fullWidth ? 'grid' : 'inline-flex',
         size === 'sm' ? 'p-[2px]' : 'p-[3px]',
         className,
       )}
+      style={fullWidth ? { gridTemplateColumns: `repeat(${Math.max(1, options.length)}, minmax(0, 1fr))` } : undefined}
     >
+      {hasFloatingIndicator && (
+        <span
+          aria-hidden="true"
+          className={cn(
+            'mp-tab-indicator pointer-events-none absolute left-0 top-0 rounded-[6px] bg-[var(--mp-tab-active-bg)] border border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]',
+            indicator.animate && 'transition-[transform,width] duration-200 ease-[cubic-bezier(0.2,0,0,1)]',
+          )}
+          style={{
+            width: `${indicator.width}px`,
+            height: `${indicator.height}px`,
+            transform: `translate3d(${indicator.left}px, ${indicator.top}px, 0)`,
+          }}
+        />
+      )}
       {options.map(opt => {
         const active = opt.value === value
         return (
           <button
             key={opt.value}
+            ref={el => {
+              itemRefs.current[opt.value] = el
+            }}
             type="button"
-            role="radio"
-            aria-checked={active}
+            role={roleMode === 'tab' ? 'tab' : 'radio'}
+            aria-checked={roleMode === 'radio' ? active : undefined}
+            aria-selected={roleMode === 'tab' ? active : undefined}
             disabled={opt.disabled}
             onClick={() => onValueChange(opt.value)}
             className={cn(
-              'inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 rounded-[6px] border transition-all duration-150 cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
+              'relative z-[1] inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 rounded-[6px] border transition-colors duration-150 cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
               size === 'sm' ? 'h-[26px] px-2.5 text-[12px]' : 'h-[30px] px-3 text-[13px]',
               active
-                ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
+                ? hasFloatingIndicator
+                  ? 'bg-transparent text-[var(--fg-primary)] font-semibold border-transparent'
+                  : 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
                 : 'bg-transparent text-[var(--fg-secondary)] font-medium border-transparent hover:text-[var(--fg-primary)]',
               opt.disabled && 'opacity-45 pointer-events-none',
             )}
           >
-            {opt.icon && <span className="shrink-0 flex items-center [&>svg]:h-3.5 [&>svg]:w-3.5">{opt.icon}</span>}
+            {opt.icon && (
+              <span
+                className={cn(
+                  'shrink-0 flex items-center [&>svg]:h-3.5 [&>svg]:w-3.5 transition-colors duration-150',
+                  active ? 'text-[var(--accent-text)]' : 'text-[var(--fg-muted)]',
+                )}
+              >
+                {opt.icon}
+              </span>
+            )}
             <span>{opt.label}</span>
             {opt.badge !== undefined && opt.badge !== '' && (
               <span
                 className={cn(
-                  'px-1.5 h-[16px] rounded-[4px] text-[10.5px] font-medium tabular-nums inline-flex items-center justify-center',
-                  active ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)]' : 'bg-[var(--tile-bg)] text-[var(--fg-muted)]',
+                  'px-1.5 h-[18px] rounded-[4px] mp-text-ui font-medium tabular-nums inline-flex items-center justify-center transition-colors duration-150',
+                  active ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]' : 'bg-[var(--tile-bg)] text-[var(--fg-muted)]',
                 )}
               >
                 {opt.badge}
               </span>
             )}
+            {opt.extra}
           </button>
         )
       })}
@@ -251,7 +348,108 @@ export function TabsTrigger({
   )
 }
 
-export const TabsContent = TabsPrimitive.Content
+export function TabsContent({
+  className,
+  ...props
+}: React.ComponentPropsWithoutRef<typeof TabsPrimitive.Content>) {
+  return <TabsPrimitive.Content className={cn('mp-anim-tab-in outline-none', className)} {...props} />
+}
+
+export interface SliderProps {
+  value: number
+  onValueChange: (val: number) => void
+  min?: number
+  max?: number
+  step?: number
+  disabled?: boolean
+  className?: string
+  formatTooltip?: (val: number) => string
+  'aria-label'?: string
+}
+
+/**
+ * 设计系统高颜值滑动条（替代粗糙浏览器原生 range）：
+ * - 5px 冷静深槽轨道 + 主题色实时填充进度条 + 14px 精致高光圆点拇指；
+ * - 拖拽时实时跟手无延迟 + 柔光环反馈与可选浮层数值提示，点击轨道跳转带平滑过渡；
+ * - 底层透明 range 承接完整鼠标/触摸/键盘无障碍交互。
+ */
+export function Slider({
+  value,
+  onValueChange,
+  min = 0,
+  max = 100,
+  step = 1,
+  disabled = false,
+  className,
+  formatTooltip,
+  'aria-label': ariaLabel,
+}: SliderProps) {
+  const [dragging, setDragging] = React.useState(false)
+  const [hovered, setHovered] = React.useState(false)
+  const safeSpan = max > min ? max - min : 1
+  const clamped = Math.min(max, Math.max(min, Number.isFinite(value) ? value : min))
+  const percent = ((clamped - min) / safeSpan) * 100
+  const showTip = Boolean(formatTooltip) && (dragging || hovered)
+
+  return (
+    <div
+      onMouseEnter={() => setHovered(true)}
+      onMouseLeave={() => setHovered(false)}
+      className={cn(
+        'group/slider relative flex h-6 w-full items-center select-none touch-none',
+        disabled && 'opacity-45 pointer-events-none',
+        className,
+      )}
+    >
+      {/* 底层原生 range 覆盖：零额外依赖获得完整触摸/拖拽/键盘方向键/无障碍支持 */}
+      <input
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={clamped}
+        disabled={disabled}
+        aria-label={ariaLabel}
+        onPointerDown={() => setDragging(true)}
+        onPointerUp={() => setDragging(false)}
+        onPointerCancel={() => setDragging(false)}
+        onBlur={() => setDragging(false)}
+        onChange={e => onValueChange(Number(e.target.value))}
+        className="peer absolute inset-0 z-[2] h-full w-full cursor-pointer opacity-0 m-0"
+      />
+
+      {/* 视觉轨道与填充条 */}
+      <div className="relative h-[5px] w-full rounded-full bg-[var(--tile-hover-bg)] ring-1 ring-inset ring-[var(--border-subtle)] overflow-hidden">
+        <div
+          className={cn(
+            'absolute left-0 top-0 bottom-0 rounded-full bg-[var(--accent-primary)]',
+            !dragging && 'transition-[width] duration-150 ease-[cubic-bezier(0.2,0,0,1)]',
+          )}
+          style={{ width: `${percent}%` }}
+        />
+      </div>
+
+      {/* 视觉精致拇指圆点 */}
+      <div
+        aria-hidden="true"
+        className={cn(
+          'pointer-events-none absolute top-1/2 z-[1] -translate-x-1/2 -translate-y-1/2 h-[14px] w-[14px] rounded-full bg-white border-[2px] border-[var(--accent-primary)] shadow-[0_1px_4px_rgba(0,0,0,0.3)]',
+          !dragging && 'transition-[left,transform,box-shadow] duration-150 ease-[cubic-bezier(0.2,0,0,1)]',
+          dragging
+            ? 'scale-[1.18] ring-[5px] ring-[var(--accent-primary)]/25'
+            : 'group-hover/slider:scale-110 peer-focus-visible:ring-[4px] peer-focus-visible:ring-[var(--accent-primary)]/30',
+        )}
+        style={{ left: `${percent}%` }}
+      >
+        {showTip && formatTooltip && (
+          <span className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 px-1.5 py-0.5 rounded-md bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] mp-text-ui font-mono font-semibold tabular-nums text-[var(--fg-primary)] whitespace-nowrap mp-anim-tooltip-in">
+            {formatTooltip(clamped)}
+          </span>
+        )}
+      </div>
+    </div>
+  )
+}
 
 export interface NumberInputProps {
   value: number | string | null | undefined
@@ -423,7 +621,7 @@ export function NumberInput({
       {unit && (
         <span
           className={cn(
-            'text-[11px] text-[var(--fg-muted)] select-none shrink-0',
+            'mp-text-ui text-[var(--fg-muted)] select-none shrink-0',
             controls === 'stacked' ? 'pr-1.5' : 'pr-2',
           )}
         >

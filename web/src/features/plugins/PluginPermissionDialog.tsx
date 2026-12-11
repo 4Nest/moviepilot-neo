@@ -238,7 +238,7 @@ export function PluginPermissionDialog({
               <span className="font-medium text-[var(--fg-secondary)]">{inspectData.name}</span>
               <span className="font-mono text-[11px]">{inspectData.plugin_id}</span>
               {inspectData.is_upgrade && inspectData.current_version ? (
-                <span className="font-mono text-[11px] text-[var(--accent-primary)]">
+                <span className="font-mono text-[11px] text-[var(--accent-text)]">
                   v{inspectData.current_version} → v{inspectData.version}
                 </span>
               ) : (

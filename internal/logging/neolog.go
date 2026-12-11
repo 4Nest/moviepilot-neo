@@ -191,6 +191,25 @@ func (r *scopeRing) snapshotDesc() []domain.LogRecord {
 	return out
 }
 
+func (r *scopeRing) clearAndCollectSeqs() []int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.size == 0 && len(r.warnTS) == 0 && len(r.errorTS) == 0 {
+		return nil
+	}
+	seqs := make([]int64, 0, r.size)
+	for i := 0; i < r.size; i++ {
+		pos := (r.head + i) % r.cap
+		seqs = append(seqs, r.items[pos].Seq)
+		r.items[pos] = domain.LogRecord{}
+	}
+	r.head = 0
+	r.size = 0
+	r.warnTS = nil
+	r.errorTS = nil
+	return seqs
+}
+
 type scopeFileWriter struct {
 	mu      sync.Mutex
 	path    string
@@ -731,30 +750,147 @@ func (m *Manager) getOrCreateWriter(scope string) (*scopeFileWriter, error) {
 }
 
 func (m *Manager) writeScopeLine(scope string, rec domain.LogRecord) {
-	w, err := m.getOrCreateWriter(scope)
-	if err != nil || w == nil {
-		return
-	}
 	line, err := json.Marshal(rec)
 	if err != nil {
 		return
 	}
 	line = append(line, '\n')
 
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.file == nil {
+	for attempt := 0; attempt < 2; attempt++ {
+		w, err := m.getOrCreateWriter(scope)
+		if err != nil || w == nil {
+			return
+		}
+		w.mu.Lock()
+		if w.file == nil {
+			// 可能刚被 ClearScope 关闭并从 m.files 移除，释放锁后重试重建 writer
+			w.mu.Unlock()
+			if m.closed.Load() {
+				return
+			}
+			continue
+		}
+		n, err := w.buf.Write(line)
+		if err != nil {
+			w.mu.Unlock()
+			return
+		}
+		_ = w.buf.Flush()
+		w.written += int64(n)
+		if w.written >= m.cfg.RotateMaxBytes {
+			m.rotateLocked(scope, w)
+		}
+		w.mu.Unlock()
 		return
 	}
-	n, err := w.buf.Write(line)
+}
+
+// ClearScope 清空指定板块（或 scope=="all" 时清空全部板块）的内存环形缓冲区、突发折叠桶与磁盘活跃/归档日志文件，
+// 并确保清理后后续新日志写入能够自动重建活跃文件正常落盘。
+func (m *Manager) ClearScope(scope string) (int, error) {
+	if m == nil {
+		return 0, nil
+	}
+	normScope, err := NormalizeScope(scope)
 	if err != nil {
-		return
+		return 0, err
 	}
-	_ = w.buf.Flush()
-	w.written += int64(n)
-	if w.written >= m.cfg.RotateMaxBytes {
-		m.rotateLocked(scope, w)
+
+	clearAll := normScope == domain.ScopeAll
+
+	// 1. 清空突发折叠桶，防止已清理的旧突发记录随后被后台冲刷回刚清空的板块
+	m.burstMu.Lock()
+	if clearAll {
+		clear(m.bursts)
+	} else {
+		for k := range m.bursts {
+			if k.scope == normScope {
+				delete(m.bursts, k)
+			}
+		}
 	}
+	m.burstMu.Unlock()
+
+	// 2. 清空内存环形缓冲及 1h WARN/ERROR 滑动计数
+	var cleared int
+	if clearAll {
+		m.ringsMu.RLock()
+		rings := make([]*scopeRing, 0, len(m.rings))
+		for _, r := range m.rings {
+			rings = append(rings, r)
+		}
+		m.ringsMu.RUnlock()
+
+		seen := make(map[int64]struct{})
+		for _, r := range rings {
+			for _, seq := range r.clearAndCollectSeqs() {
+				seen[seq] = struct{}{}
+			}
+		}
+		cleared = len(seen)
+	} else {
+		m.ringsMu.RLock()
+		r, ok := m.rings[normScope]
+		m.ringsMu.RUnlock()
+		if ok {
+			cleared = len(r.clearAndCollectSeqs())
+		}
+	}
+
+	// 3. 关闭并移除对应 writer 句柄，删除对应活跃 .jsonl 与轮转归档 .jsonl.zst 文件
+	m.filesMu.Lock()
+	defer m.filesMu.Unlock()
+
+	closeWriter := func(k string, w *scopeFileWriter) {
+		w.mu.Lock()
+		if w.file != nil {
+			_ = w.file.Close()
+			w.file = nil
+		}
+		w.buf = nil
+		w.written = 0
+		w.mu.Unlock()
+		delete(m.files, k)
+	}
+
+	if clearAll {
+		for k, w := range m.files {
+			closeWriter(k, w)
+		}
+	} else if w, ok := m.files[normScope]; ok {
+		closeWriter(normScope, w)
+	}
+
+	var errs []error
+	if m.scopesDir != "" {
+		entries, rerr := os.ReadDir(m.scopesDir)
+		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			errs = append(errs, rerr)
+		} else {
+			stem := safeScopeFileStem(normScope)
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
+				name := e.Name()
+				shouldRemove := false
+				if clearAll {
+					shouldRemove = strings.HasSuffix(name, ".jsonl") || strings.HasSuffix(name, ".jsonl.zst")
+				} else {
+					shouldRemove = name == stem+".jsonl" ||
+						(strings.HasPrefix(name, stem+".") && strings.HasSuffix(name, ".jsonl.zst"))
+				}
+				if !shouldRemove {
+					continue
+				}
+				if rmErr := os.Remove(filepath.Join(m.scopesDir, name)); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					errs = append(errs, rmErr)
+				}
+			}
+		}
+	}
+
+	return cleared, errors.Join(errs...)
 }
 
 func (m *Manager) rotateLocked(scope string, w *scopeFileWriter) {

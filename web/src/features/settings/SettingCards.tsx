@@ -12,6 +12,7 @@ import {
   FolderOpen,
   GripVertical,
   HardDrive,
+  HelpCircle,
   Loader2,
   Lock,
   Plus,
@@ -23,7 +24,7 @@ import {
   Tv,
   X,
 } from 'lucide-react'
-import { Badge, Button, Input, Label, Select, Switch, cn } from '@/design-system'
+import { Badge, Button, Input, Label, Popover, PopoverContent, PopoverTrigger, Select, Switch, cn } from '@/design-system'
 import {
   DOWNLOADER_TYPE_META,
   MEDIASERVER_TYPE_META,
@@ -46,11 +47,50 @@ import {
 type AccentTone = 'accent' | 'info' | 'ok' | 'warn' | 'neutral'
 
 const TONE_BADGE_MAP: Record<AccentTone, string> = {
-  accent: 'bg-[var(--accent-soft)] text-[var(--accent-primary)]',
+  accent: 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
   info: 'bg-[var(--status-info-soft)] text-[var(--status-info)]',
   ok: 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]',
   warn: 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
   neutral: 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
+}
+
+export interface FieldHelpConfig {
+  label?: string
+  summary: string
+  recommended?: string
+}
+
+/**
+ * 轻量字段说明气泡（?）：点击或键盘激活后展示作用与推荐默认值。
+ */
+export function FieldHelpTip({
+  label,
+  summary,
+  recommended,
+}: {
+  label: string
+  summary: string
+  recommended?: string
+}) {
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          aria-label={`${label}说明`}
+          title={`${label}说明`}
+          className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] transition-colors cursor-pointer"
+        >
+          <HelpCircle className="h-3.5 w-3.5" />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-64 space-y-1 text-xs leading-5">
+        <div className="font-medium text-[var(--fg-primary)]">{label}</div>
+        <p className="text-[var(--fg-secondary)]">{summary}</p>
+        {recommended && <p className="text-[11px] font-medium text-[var(--accent-text)]">推荐：{recommended}</p>}
+      </PopoverContent>
+    </Popover>
+  )
 }
 
 /**
@@ -64,6 +104,9 @@ export function SettingSectionCard({
   title,
   subtitle,
   count,
+  dirty = false,
+  instant = false,
+  help,
   actions,
   highlighted = false,
   className,
@@ -75,6 +118,9 @@ export function SettingSectionCard({
   title: string
   subtitle?: string
   count?: number | string
+  dirty?: boolean
+  instant?: boolean
+  help?: FieldHelpConfig
   actions?: React.ReactNode
   highlighted?: boolean
   className?: string
@@ -84,7 +130,7 @@ export function SettingSectionCard({
     <section
       id={id}
       className={cn(
-        'mp-setting-card overflow-hidden transition-shadow',
+        'mp-setting-card overflow-hidden transition-shadow flex flex-col',
         highlighted && 'mp-pulse-highlight border-[var(--accent-primary)]',
         className,
       )}
@@ -100,14 +146,25 @@ export function SettingSectionCard({
             {icon}
           </div>
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5 truncate">
                 {title}
               </h2>
+              {help && <FieldHelpTip label={help.label || title} summary={help.summary} recommended={help.recommended} />}
               {count !== undefined && count !== '' && (
                 <span className="px-1.5 h-[19px] rounded-full text-[11px] font-medium tabular-nums inline-flex items-center justify-center bg-[var(--tile-bg)] text-[var(--fg-secondary)]">
                   {count}
                 </span>
+              )}
+              {instant && (
+                <span className="px-1.5 py-0.5 rounded text-[11px] font-medium leading-none bg-[var(--status-ok-soft)] text-[var(--status-ok)] shrink-0">
+                  即时生效
+                </span>
+              )}
+              {dirty && (
+                <Badge tone="warn" className="shrink-0">
+                  未保存
+                </Badge>
               )}
             </div>
             {subtitle && <p className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4 truncate">{subtitle}</p>}
@@ -115,7 +172,7 @@ export function SettingSectionCard({
         </div>
         {actions && <div className="flex items-center gap-1.5 flex-wrap shrink-0">{actions}</div>}
       </header>
-      <div className="p-4 sm:p-[18px]">{children}</div>
+      <div className="p-4 sm:p-[18px] flex-1">{children}</div>
     </section>
   )
 }
@@ -126,6 +183,8 @@ export function SettingSectionCard({
 export function SettingSwitchTile({
   label,
   description,
+  instant = false,
+  help,
   checked,
   onCheckedChange,
   disabled,
@@ -133,6 +192,8 @@ export function SettingSwitchTile({
 }: {
   label: string
   description?: string
+  instant?: boolean
+  help?: FieldHelpConfig
   checked: boolean
   onCheckedChange: (checked: boolean) => void
   disabled?: boolean
@@ -147,10 +208,18 @@ export function SettingSwitchTile({
       )}
     >
       <div className="min-w-0">
-        <div className="text-[12.5px] font-medium text-[var(--fg-primary)] leading-4 truncate">{label}</div>
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span className="text-[12.5px] font-medium text-[var(--fg-primary)] leading-4 truncate">{label}</span>
+          {help && <FieldHelpTip label={help.label || label} summary={help.summary} recommended={help.recommended} />}
+          {instant && (
+            <span className="px-1.5 py-0.5 rounded bg-[var(--status-ok-soft)] text-[var(--status-ok)] text-[11px] font-medium leading-none shrink-0">
+              即时生效
+            </span>
+          )}
+        </div>
         {description && <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] leading-4 truncate">{description}</div>}
       </div>
-      <Switch checked={checked} onCheckedChange={onCheckedChange} disabled={disabled} />
+      <Switch aria-label={label} checked={checked} onCheckedChange={onCheckedChange} disabled={disabled} />
     </div>
   )
 }
@@ -174,7 +243,7 @@ export function AddInstanceCard({
       type="button"
       onClick={onClick}
       className={cn(
-        'group min-h-[66px] w-full rounded-[10px] border border-dashed border-[var(--border-strong)] bg-transparent px-3.5 py-3 flex items-center justify-center gap-2.5 text-[var(--fg-secondary)] hover:text-[var(--accent-primary)] hover:border-[var(--accent-primary)] hover:bg-[var(--accent-soft)] transition-all duration-150 cursor-pointer',
+        'group min-h-[66px] w-full rounded-[10px] border border-dashed border-[var(--border-strong)] bg-transparent px-3.5 py-3 flex items-center justify-center gap-2.5 text-[var(--fg-secondary)] hover:text-[var(--accent-text)] hover:border-[var(--accent-primary)] hover:bg-[var(--accent-soft)] transition-all duration-150 cursor-pointer',
         className,
       )}
     >
@@ -338,7 +407,7 @@ export function DownloaderCard({
           )}
         >
           <Download className="h-3.5 w-3.5 mb-0.5" />
-          <span className="leading-none text-[9.5px]">{meta.short}</span>
+          <span className="leading-none text-[11px]">{meta.short}</span>
         </div>
 
         <div className="flex-1 min-w-0">
@@ -354,12 +423,12 @@ export function DownloaderCard({
                 {downloader.name}
               </span>
               {downloader.default && enabled && (
-                <span className="px-1.5 py-0.2 rounded text-[10px] font-medium bg-[var(--accent-soft)] text-[var(--accent-primary)] shrink-0">
+                <span className="px-1.5 py-0.2 rounded text-[11px] font-medium bg-[var(--accent-soft)] text-[var(--accent-text)] shrink-0">
                   默认
                 </span>
               )}
               {downloader.bt_default && enabled && (
-                <span className="px-1.5 py-0.2 rounded text-[10px] font-medium bg-[var(--tile-bg)] text-[var(--fg-secondary)] shrink-0">
+                <span className="px-1.5 py-0.2 rounded text-[11px] font-medium bg-[var(--tile-bg)] text-[var(--fg-secondary)] shrink-0">
                   BT
                 </span>
               )}
@@ -377,10 +446,20 @@ export function DownloaderCard({
             </div>
           </div>
 
-          <div className="mt-1 flex items-center gap-1.5 text-[11.5px] text-[var(--fg-muted)] truncate">
+          <div
+            className={cn(
+              'mt-1 flex items-center gap-x-1.5 gap-y-0.5 text-[11.5px] text-[var(--fg-muted)] min-w-0',
+              enabled && stats && (stats.upload_speed || stats.download_speed) ? 'flex-wrap' : 'truncate',
+            )}
+          >
             {enabled && stats && (stats.upload_speed || stats.download_speed) ? (
-              <span className="font-mono tabular-nums text-[var(--fg-secondary)]">
-                ↑ {formatSpeed(stats.upload_speed)} · ↓ {formatSpeed(stats.download_speed)}
+              <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono tabular-nums text-[var(--fg-secondary)]">
+                <span className="whitespace-nowrap" aria-label={`上传 ${formatSpeed(stats.upload_speed)}`}>
+                  ↑ {formatSpeed(stats.upload_speed)}
+                </span>
+                <span className="whitespace-nowrap" aria-label={`下载 ${formatSpeed(stats.download_speed)}`}>
+                  ↓ {formatSpeed(stats.download_speed)}
+                </span>
               </span>
             ) : (
               <>
@@ -432,7 +511,7 @@ export function MediaServerCard({
           )}
         >
           <Tv className="h-3.5 w-3.5 mb-0.5" />
-          <span className="leading-none text-[9.5px]">{meta.short}</span>
+          <span className="leading-none text-[11px]">{meta.short}</span>
         </div>
 
         <div className="flex-1 min-w-0">
@@ -448,7 +527,7 @@ export function MediaServerCard({
                 {server.name}
               </span>
               {typeKey === 'plex' && (
-                <span className="px-1.5 py-0.2 rounded text-[10px] font-medium bg-[var(--tile-bg)] text-[var(--fg-muted)] shrink-0">
+                <span className="px-1.5 py-0.2 rounded text-[11px] font-medium bg-[var(--tile-bg)] text-[var(--fg-muted)] shrink-0">
                   仅局部刷新
                 </span>
               )}
@@ -536,7 +615,7 @@ export function StorageCard({
           ) : (
             <HardDrive className="h-3.5 w-3.5 mb-0.5" />
           )}
-          <span className="leading-none text-[9.5px]">{meta.short}</span>
+          <span className="leading-none text-[11px]">{meta.short}</span>
         </div>
 
         <div className="flex-1 min-w-0">
@@ -552,7 +631,7 @@ export function StorageCard({
                 {storage.name}
               </span>
               {typeKey === 'u115' && account?.vip_level && (
-                <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[var(--accent-soft)] text-[var(--accent-primary)] shrink-0">
+                <span className="px-1.5 py-0.5 rounded text-[11px] font-medium bg-[var(--accent-soft)] text-[var(--accent-text)] shrink-0">
                   {account.vip_level}
                 </span>
               )}
@@ -614,7 +693,7 @@ export function NotificationChannelCard({
   const meta = NOTIFICATION_TYPE_META[typeKey] || {
     label: channel.type || '自定义渠道',
     short: 'MSG',
-    toneClass: 'bg-[var(--accent-soft)] text-[var(--accent-primary)]',
+    toneClass: 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
   }
   const enabled = channel.enabled !== false
 
@@ -629,7 +708,7 @@ export function NotificationChannelCard({
           )}
         >
           <Bell className="h-3.5 w-3.5 mb-0.5" />
-          <span className="leading-none text-[9.5px]">{meta.short}</span>
+          <span className="leading-none text-[11px]">{meta.short}</span>
         </div>
 
         <div className="flex-1 min-w-0">
@@ -660,10 +739,10 @@ export function NotificationChannelCard({
             <span>{meta.label}</span>
             <span>·</span>
             <span>{enabled ? '已启用' : '未启用'}</span>
-            {typeKey === 'telegram' && channel.config?.TELEGRAM_RICH_MESSAGE && (
+            {typeKey === 'telegram' && channel.config?.TELEGRAM_RICH_MESSAGE !== false && (
               <>
                 <span>·</span>
-                <span className="text-[var(--accent-primary)]">Rich HTML</span>
+                <span className="text-[var(--accent-text)]">Rich HTML</span>
               </>
             )}
           </div>
@@ -709,7 +788,7 @@ export function FilterRuleGroupCard({
     <InstanceCardShell onClick={onEdit} disabledVisual={!enabled} dragProps={dragProps}>
       <div className="flex items-start gap-3 min-w-0">
         <DragHandleIcon visible={dragProps?.draggable} />
-        <div className="h-[38px] w-[38px] rounded-[9px] shrink-0 flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent-primary)] mt-0.5">
+        <div className="h-[38px] w-[38px] rounded-[9px] shrink-0 flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent-text)] mt-0.5">
           <SlidersHorizontal className="h-4 w-4" />
         </div>
 
@@ -742,7 +821,7 @@ export function FilterRuleGroupCard({
           )}
 
           <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-[var(--fg-muted)] flex-wrap">
-            <span className="px-1.5 py-0.5 rounded bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[10.5px]">
+            <span className="px-1.5 py-0.5 rounded bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px]">
               {scopeLabel}
             </span>
             <span className="tabular-nums">
@@ -752,11 +831,11 @@ export function FilterRuleGroupCard({
               <span
                 key={b.label}
                 className={cn(
-                  'px-1.5 py-0.5 rounded text-[10px]',
+                  'px-1.5 py-0.5 rounded text-[11px]',
                   b.tone === 'warn'
                     ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
                     : b.tone === 'accent'
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)]'
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
                       : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
                 )}
               >
@@ -809,11 +888,11 @@ export function CustomRuleCard({
               <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate" title={rule.name}>
                 {rule.name}
               </span>
-              <span className="px-1.5 py-0.2 rounded font-mono text-[10px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] shrink-0">
+              <span className="px-1.5 py-0.2 rounded font-mono text-[11px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] shrink-0">
                 {rule.id}
               </span>
               {referencedByCount > 0 && (
-                <span className="px-1.5 py-0.2 rounded text-[10px] bg-[var(--accent-soft)] text-[var(--accent-primary)] shrink-0">
+                <span className="px-1.5 py-0.2 rounded text-[11px] bg-[var(--accent-soft)] text-[var(--accent-text)] shrink-0">
                   已联动 {referencedByCount} 组
                 </span>
               )}
@@ -934,7 +1013,7 @@ export function DirectoryCard({
               <GripVertical className="h-4 w-4" />
             </span>
           )}
-          <span className="h-5 min-w-5 px-1 rounded-md bg-[var(--tile-bg)] text-[10.5px] font-mono font-semibold text-[var(--fg-muted)] tabular-nums inline-flex items-center justify-center shrink-0">
+          <span className="h-5 min-w-5 px-1 rounded-md bg-[var(--tile-bg)] text-[11px] font-mono font-semibold text-[var(--fg-muted)] tabular-nums inline-flex items-center justify-center shrink-0">
             #{index + 1}
           </span>
           <div className="h-8 w-8 rounded-lg bg-[var(--status-info-soft)] text-[var(--status-info)] flex items-center justify-center shrink-0">
@@ -964,7 +1043,7 @@ export function DirectoryCard({
           {draft.monitor_type && (
             <>
               <ArrowRight className="h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0" />
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent-primary)] text-[11px] shrink-0">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] shrink-0">
                 {resolveStorageName(draft.library_storage)}
               </span>
               <span className="font-mono text-[11.5px] text-[var(--fg-primary)] truncate" title={draft.library_path}>
@@ -1007,8 +1086,9 @@ export function DirectoryCard({
         <div className="border-t border-[var(--mp-hairline)] p-4 space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
-              <Label>目录别名</Label>
+              <Label htmlFor={`dir-${index}-name`}>目录别名</Label>
               <Input
+                id={`dir-${index}-name`}
                 value={draft.name || ''}
                 onChange={e => updateDraft('name', e.target.value)}
                 placeholder="如：4K 电影自动硬链"
@@ -1027,8 +1107,9 @@ export function DirectoryCard({
               />
             </div>
             <div>
-              <Label>限定二级分类</Label>
+              <Label htmlFor={`dir-${index}-category`}>限定二级分类</Label>
               <Input
+                id={`dir-${index}-category`}
                 value={draft.media_category || ''}
                 onChange={e => updateDraft('media_category', e.target.value)}
                 placeholder="留空不限，如 日番 / 华语电影"
@@ -1063,8 +1144,9 @@ export function DirectoryCard({
                   />
                 </div>
                 <div className="sm:col-span-2">
-                  <Label>源目录路径</Label>
+                  <Label htmlFor={`dir-${index}-src-path`}>源目录路径</Label>
                   <Input
+                    id={`dir-${index}-src-path`}
                     value={draft.download_path || ''}
                     onChange={e => updateDraft('download_path', e.target.value)}
                     placeholder="/downloads"
@@ -1124,8 +1206,9 @@ export function DirectoryCard({
                   />
                 </div>
                 <div className="sm:col-span-2">
-                  <Label>目标媒体库路径</Label>
+                  <Label htmlFor={`dir-${index}-dest-path`}>目标媒体库路径</Label>
                   <Input
+                    id={`dir-${index}-dest-path`}
                     value={draft.library_path || ''}
                     onChange={e => updateDraft('library_path', e.target.value)}
                     placeholder="/media"
@@ -1134,8 +1217,9 @@ export function DirectoryCard({
                 </div>
                 {draft.library_storage === 'u115' && (
                   <div className="sm:col-span-2">
-                    <Label>联动 STRM 输出目录</Label>
+                    <Label htmlFor={`dir-${index}-strm-dir`}>联动 STRM 输出目录</Label>
                     <Input
+                      id={`dir-${index}-strm-dir`}
                       value={draft.strm_output_dir || ''}
                       onChange={e => updateDraft('strm_output_dir', e.target.value)}
                       placeholder="/media/strm"
@@ -1183,7 +1267,7 @@ export function DirectoryCard({
             </Button>
             <Button
               size="sm"
-              variant="primary"
+              variant="secondary"
               loading={saving}
               onClick={() => {
                 onSave(draft)

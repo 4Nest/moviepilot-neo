@@ -66,6 +66,21 @@ func (e *Engine) ParseWithLabels(_ context.Context, title string, subtitle strin
 	return ParseWithOptions(title, subtitle, nil, false, opts), nil
 }
 
+// ParseWithExtra 执行带站点标签与附加自定义识别词（如订阅级 CustomWords）叠加的完整识别。
+func (e *Engine) ParseWithExtra(_ context.Context, title string, subtitle string, labels []string, extraCustomWords []string) (*domain.ParsedMedia, error) {
+	opts := e.snapshotOptions()
+	if len(labels) > 0 {
+		opts.SiteLabels = append(append([]string(nil), opts.SiteLabels...), labels...)
+	}
+	if len(extraCustomWords) > 0 {
+		merged := make([]string, 0, len(extraCustomWords)+len(opts.CustomIdentifiers))
+		merged = append(merged, extraCustomWords...)
+		merged = append(merged, opts.CustomIdentifiers...)
+		opts.CustomIdentifiers = merged
+	}
+	return ParseWithOptions(title, subtitle, nil, false, opts), nil
+}
+
 // ParseBatch 实现 domain.MediaRecognizer 接口：批量无锁识别。
 func (e *Engine) ParseBatch(ctx context.Context, items []domain.RecognizeInput) ([]*domain.ParsedMedia, error) {
 	opts := e.snapshotOptions()
@@ -153,7 +168,8 @@ func ParseWithOptions(title, subtitle string, dirChain []string, isFile bool, op
 	ev := parseTitleWithDialect(tree, overlayRes.PreparedText, opts)
 	mergeAnchor(&overlayRes.Anchor, ev.ExplicitAnchor)
 
-	// 若未应用自定义词前需要记录 OriginalName
+	// 若未应用自定义词前需要记录 OriginalName，同时检测自定义识别词是否显式剥离了原主标题中的季号（如 `Soul Land S02 => Soul Land II `）
+	seasonStrippedByWords := false
 	if len(overlayRes.AppliedWords) > 0 {
 		origTree := ScanLexTree(rawTitle, dirChain, isFile)
 		origEv := parseTitleWithDialect(origTree, rawTitle, ParseOptions{
@@ -161,6 +177,9 @@ func ParseWithOptions(title, subtitle string, dirChain []string, isFile bool, op
 			ContentVariantRules: opts.ContentVariantRules,
 		})
 		pm.OriginalName = preferredTitle(origEv.CNName, origEv.ENName)
+		if origEv.BeginSeason != nil && ev.BeginSeason == nil {
+			seasonStrippedByWords = true
+		}
 	}
 
 	// EpisodeFormatRuleTable 自定义集数定位兜底（主标题无集号时生效）
@@ -201,6 +220,12 @@ func ParseWithOptions(title, subtitle string, dirChain []string, isFile bool, op
 	// 解析副标题并遵循主标题优先原则融合（HTML 富文本副标题跳过季集/片名/变体提取，防止历史说明污染）
 	if preparedSub != "" && !negRes.IsHTMLSubtitle {
 		subEv := parseSubtitleEvidence(negRes.CleanSubtitle, negRes.TagSubtitle, &ev)
+		if seasonStrippedByWords {
+			// 自定义识别词已主动剥离原主标题季号（归入独立作品第 1 季），禁止被副标题残留的旧季号（如「第二季」）覆写回原季
+			subEv.BeginSeason = nil
+			subEv.EndSeason = nil
+			subEv.TotalSeason = 0
+		}
 		mergeSubtitleIntoEvidence(&ev, subEv, negRes)
 		// 副标题安全变体兜底（主标题无变体且为剧集/未知类型时触发）
 		if ev.ContentVariant == domain.VariantMain {

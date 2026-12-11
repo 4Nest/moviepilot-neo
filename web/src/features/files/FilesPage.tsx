@@ -24,6 +24,7 @@ import {
   FolderPlus,
   HardDrive,
   Home,
+  Info,
   Loader2,
   MoreVertical,
   PanelLeft,
@@ -55,6 +56,7 @@ import {
   EmptyState,
   Input,
   Label,
+  PageTitle,
   Popover,
   PopoverContent,
   PopoverTrigger,
@@ -65,6 +67,7 @@ import {
 } from '@/design-system'
 import { api, apiRequest } from '@/lib/api/client'
 import type { Cloud115AccountInfo, FileItem, MediaItem, ParsedMetaInfo } from '@/lib/api/types'
+import { FileInfoDrawer } from './FileInfoDrawer'
 import { ReorganizeDialog } from './ReorganizeDialog'
 import { ScrapeDialog } from './ScrapeDialog'
 
@@ -200,7 +203,7 @@ function getFileVisual(item: FileItem): { icon: React.ReactNode; boxClass: strin
   if (VIDEO_EXTS.has(ext)) {
     return {
       icon: <FileVideo className="h-3.5 w-3.5" />,
-      boxClass: 'bg-[var(--accent-soft)] text-[var(--accent-primary)]',
+      boxClass: 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
     }
   }
   if (SUB_EXTS.has(ext)) {
@@ -272,6 +275,14 @@ interface TreeNodeState {
   loading: boolean
 }
 
+interface RowAction {
+  key: string
+  label: string
+  icon: React.ReactNode
+  disabled?: boolean
+  onSelect: () => void
+}
+
 export default function FilesPage() {
   const queryClient = useQueryClient()
 
@@ -339,6 +350,9 @@ export default function FilesPage() {
   const [recognizeTarget, setRecognizeTarget] = useState<FileItem | null>(null)
   const [recognizeData, setRecognizeData] = useState<RecognizeResult | null>(null)
   const [recognizing, setRecognizing] = useState(false)
+
+  // 文件信息侧栏（单击非图片文件行时选中并打开）
+  const [infoTarget, setInfoTarget] = useState<FileItem | null>(null)
 
   // 独立图片预览弹窗（带认证 fetch 转 Blob URL）
   const [imagePreviewTarget, setImagePreviewTarget] = useState<FileItem | null>(null)
@@ -957,6 +971,9 @@ export default function FilesPage() {
           >
             <button
               type="button"
+              aria-label={`${expanded ? '收起' : '展开'} ${dir.name}`}
+              aria-expanded={expanded}
+              title={`${expanded ? '收起' : '展开'} ${dir.name}`}
               onClick={e => {
                 e.stopPropagation()
                 const next = !expanded
@@ -984,6 +1001,7 @@ export default function FilesPage() {
 
   return (
     <div className="space-y-4">
+      <PageTitle>文件管理</PageTitle>
       {/* 单张 12px 圆角 .mp-card 工作台壳 */}
       <div className="mp-card relative overflow-hidden flex flex-col">
         {/* 顶缘悬浮 2px 加载条（防止切路径下推抖动） */}
@@ -994,18 +1012,18 @@ export default function FilesPage() {
         )}
 
         {/* 一级 52px 主工具栏 */}
-        <div className="h-[52px] px-4 border-b border-[var(--mp-hairline)] flex items-center gap-2.5 shrink-0">
+        <div className="min-h-[52px] px-4 py-1.5 sm:py-0 border-b border-[var(--mp-hairline)] flex flex-wrap sm:flex-nowrap items-center gap-2.5 shrink-0">
           {/* 左：存储切换胶囊 */}
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <button
                 type="button"
-                className="h-8 px-2.5 rounded-lg bg-[var(--surface-recessed)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] inline-flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--fg-primary)] shrink-0 transition-colors cursor-pointer"
+                className="h-8 max-sm:h-10 px-2.5 rounded-lg bg-[var(--surface-recessed)] border border-[var(--border-subtle)] hover:border-[var(--border-strong)] inline-flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--fg-primary)] shrink-0 transition-colors cursor-pointer"
               >
                 {storage === 'u115' ? (
-                  <Cloud className="h-[15px] w-[15px] text-[var(--accent-primary)] shrink-0" />
+                  <Cloud className="h-[15px] w-[15px] text-[var(--accent-text)] shrink-0" />
                 ) : (
-                  <HardDrive className="h-[15px] w-[15px] text-[var(--accent-primary)] shrink-0" />
+                  <HardDrive className="h-[15px] w-[15px] text-[var(--accent-text)] shrink-0" />
                 )}
                 <span>{currentStorageMeta.name}</span>
                 <ChevronDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
@@ -1015,12 +1033,12 @@ export default function FilesPage() {
               {storageOptions.map(opt => (
                 <DropdownMenuItem key={opt.type} onSelect={() => switchStorage(opt.type)}>
                   {opt.type === 'u115' ? (
-                    <Cloud className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                    <Cloud className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                   ) : (
                     <HardDrive className="h-3.5 w-3.5 text-[var(--fg-secondary)]" />
                   )}
                   <span className="flex-1">{opt.name}</span>
-                  {opt.type === storage && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
+                  {opt.type === storage && <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
                 </DropdownMenuItem>
               ))}
             </DropdownMenuContent>
@@ -1044,20 +1062,23 @@ export default function FilesPage() {
                     if (e.key === 'Escape') setEditingPath(false)
                   }}
                   placeholder="/media"
+                  aria-label="输入要跳转的路径"
                   className="flex-1 min-w-0 bg-transparent px-1.5 text-xs font-mono text-[var(--fg-primary)] focus:outline-none"
                 />
                 <button
                   type="submit"
                   title="前往该路径"
-                  className="h-6 w-6 rounded-md inline-flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent-primary)] hover:brightness-110 cursor-pointer shrink-0"
+                  aria-label="前往该路径"
+                  className="h-6 w-6 max-sm:h-10 max-sm:w-10 rounded-md inline-flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent-text)] hover:brightness-110 cursor-pointer shrink-0"
                 >
                   <Check className="h-3.5 w-3.5" />
                 </button>
                 <button
                   type="button"
                   onClick={() => setEditingPath(false)}
-                  title="取消"
-                  className="h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer shrink-0"
+                  title="取消路径输入"
+                  aria-label="取消路径输入"
+                  className="h-6 w-6 max-sm:h-10 max-sm:w-10 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer shrink-0"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -1068,8 +1089,9 @@ export default function FilesPage() {
                   type="button"
                   onClick={() => navigateTo('/')}
                   title="根目录"
+                  aria-label="根目录"
                   className={cn(
-                    'h-6 w-6 rounded-md inline-flex items-center justify-center shrink-0 transition-colors cursor-pointer',
+                    'h-6 w-6 max-sm:h-10 max-sm:w-10 rounded-md inline-flex items-center justify-center shrink-0 transition-colors cursor-pointer',
                     currentPath === '/'
                       ? 'bg-[var(--bg-surface)] text-[var(--fg-primary)]'
                       : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
@@ -1111,7 +1133,8 @@ export default function FilesPage() {
                     setEditingPath(true)
                   }}
                   title="输入路径跳转"
-                  className="h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] shrink-0 cursor-pointer"
+                  aria-label="输入路径跳转"
+                  className="h-6 w-6 max-sm:h-10 max-sm:w-10 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] shrink-0 cursor-pointer"
                 >
                   <Pencil className="h-3 w-3" />
                 </button>
@@ -1124,8 +1147,10 @@ export default function FilesPage() {
             <Button
               size="icon"
               variant="ghost"
+              className="max-sm:h-10 max-sm:w-10"
               onClick={() => toggleSort(sortBy === 'name' ? 'time' : 'name')}
               title={sortBy === 'name' ? '当前按名称排序，点击切按时间排序' : '当前按时间排序，点击切按名称排序'}
+              aria-label={sortBy === 'name' ? '当前按名称排序，切换为按时间排序' : '当前按时间排序，切换为按名称排序'}
             >
               {sortBy === 'name' ? <ArrowDownAZ className="h-4 w-4" /> : <Clock className="h-4 w-4" />}
             </Button>
@@ -1134,14 +1159,23 @@ export default function FilesPage() {
               <Button
                 size="icon"
                 variant="ghost"
+                className="max-sm:h-10 max-sm:w-10"
                 onClick={() => navigateTo(parentPathOf(currentPath))}
                 title="返回上级目录"
+                aria-label="返回上级目录"
               >
                 <ArrowUp className="h-4 w-4" />
               </Button>
             )}
 
-            <Button size="icon" variant="ghost" onClick={() => setMkdirOpen(true)} title="新建文件夹">
+            <Button
+              size="icon"
+              variant="ghost"
+              className="max-sm:h-10 max-sm:w-10"
+              onClick={() => setMkdirOpen(true)}
+              title="新建文件夹"
+              aria-label="新建文件夹"
+            >
               <FolderPlus className="h-4 w-4" />
             </Button>
 
@@ -1150,8 +1184,12 @@ export default function FilesPage() {
                 <Button
                   size="icon"
                   variant="ghost"
-                  className={cn(isCurrentDefault && 'text-[var(--accent-primary)] bg-[var(--accent-soft)]')}
+                  className={cn(
+                    'max-sm:h-10 max-sm:w-10',
+                    isCurrentDefault && 'text-[var(--accent-text)] bg-[var(--accent-soft)]',
+                  )}
                   title="默认路径与快捷目录"
+                  aria-label="默认路径与快捷目录"
                 >
                   <Home className="h-4 w-4" />
                 </Button>
@@ -1166,6 +1204,7 @@ export default function FilesPage() {
                       value={defaultPathDraft}
                       onChange={e => setDefaultPathDraft(e.target.value)}
                       placeholder="/downloads"
+                      aria-label={`${currentStorageMeta.name}默认打开路径`}
                       className="h-7.5 text-xs font-mono"
                     />
                     <Button
@@ -1250,6 +1289,7 @@ export default function FilesPage() {
                     type="button"
                     onClick={() => void loadTreeNode('/')}
                     title="刷新目录树"
+                    aria-label="刷新目录树"
                     className="h-6 w-6 rounded inline-flex items-center justify-center hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer"
                   >
                     <RefreshCw className="h-3 w-3" />
@@ -1265,7 +1305,7 @@ export default function FilesPage() {
                         : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)]',
                     )}
                   >
-                    <Home className="h-3.5 w-3.5 text-[var(--accent-primary)] shrink-0" />
+                    <Home className="h-3.5 w-3.5 text-[var(--accent-text)] shrink-0" />
                     <span className="truncate">{currentStorageMeta.name} (/)</span>
                   </div>
                   {renderTreeNodes('/', 1)}
@@ -1298,10 +1338,12 @@ export default function FilesPage() {
                   type="button"
                   onClick={() => setTreeOpen(prev => !prev)}
                   title={treeOpen ? '收起目录树' : '展开目录树'}
+                  aria-label={treeOpen ? '收起目录树' : '展开目录树'}
+                  aria-pressed={treeOpen}
                   className={cn(
                     'hidden md:inline-flex h-8 w-8 rounded-lg items-center justify-center border transition-colors cursor-pointer shrink-0',
                     treeOpen
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] border-[var(--tile-selected-border)]'
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--tile-selected-border)]'
                       : 'bg-[var(--surface-recessed)] text-[var(--fg-secondary)] border-transparent hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)]',
                   )}
                 >
@@ -1311,7 +1353,7 @@ export default function FilesPage() {
                 {/* 名称过滤框（支持 * / ? 通配符） */}
                 <div className="relative flex-1 max-w-[260px] min-w-[140px]">
                   {isWildcard ? (
-                    <Asterisk className="h-3.5 w-3.5 text-[var(--accent-primary)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <Asterisk className="h-3.5 w-3.5 text-[var(--accent-text)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   ) : (
                     <Search className="h-3.5 w-3.5 text-[var(--fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   )}
@@ -1319,7 +1361,8 @@ export default function FilesPage() {
                     value={search}
                     onChange={e => setSearch(e.target.value)}
                     placeholder="过滤名称（支持 * 通配符）..."
-                    className="pl-8 h-8 text-xs"
+                    aria-label="按名称过滤当前目录（支持 * 与 ? 通配符）"
+                    className="pl-8 h-8 max-sm:h-10 text-xs"
                   />
                 </div>
 
@@ -1328,10 +1371,12 @@ export default function FilesPage() {
                   type="button"
                   onClick={() => setCaseSensitive(prev => !prev)}
                   title={caseSensitive ? '区分大小写（已开启）' : '忽略大小写'}
+                  aria-label="区分大小写"
+                  aria-pressed={caseSensitive}
                   className={cn(
-                    'h-8 w-8 rounded-lg inline-flex items-center justify-center border transition-colors cursor-pointer shrink-0',
+                    'h-8 w-8 max-sm:h-10 max-sm:w-10 rounded-lg inline-flex items-center justify-center border transition-colors cursor-pointer shrink-0',
                     caseSensitive
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] border-[var(--tile-selected-border)]'
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--tile-selected-border)]'
                       : 'bg-transparent text-[var(--fg-muted)] border-transparent hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
                   )}
                 >
@@ -1346,14 +1391,14 @@ export default function FilesPage() {
                 {/* 115 网盘账号与余量胶囊 */}
                 {storage === 'u115' && u115UsageQ.data?.configured && (
                   <div className="hidden lg:inline-flex items-center gap-1.5 ml-2 px-2 py-0.5 rounded-md bg-[var(--surface-recessed)] border border-[var(--mp-hairline)] text-[11px] text-[var(--fg-secondary)]">
-                    <Cloud className="h-3 w-3 text-[var(--accent-primary)] shrink-0" />
+                    <Cloud className="h-3 w-3 text-[var(--accent-text)] shrink-0" />
                     {u115UsageQ.data.user_name && (
                       <span className="font-medium text-[var(--fg-primary)] max-w-[110px] truncate mp-privacy">
                         {u115UsageQ.data.user_name}
                       </span>
                     )}
                     {u115UsageQ.data.vip_level && (
-                      <span className="px-1 rounded bg-[var(--accent-soft)] text-[var(--accent-primary)] text-[10px]">
+                      <span className="px-1 rounded bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px]">
                         {u115UsageQ.data.vip_level}
                       </span>
                     )}
@@ -1419,17 +1464,20 @@ export default function FilesPage() {
                     <Button
                       size="icon"
                       variant="ghost"
+                      className="max-sm:h-10 max-sm:w-10"
                       onClick={() => {
                         void listQ.refetch()
                         if (storage === 'u115') void u115UsageQ.refetch()
                       }}
                       title="刷新目录"
+                      aria-label="刷新目录"
                     >
                       <RefreshCw className={cn('h-3.5 w-3.5', listQ.isFetching && 'animate-spin')} />
                     </Button>
                     <Button
                       size="sm"
                       variant="secondary"
+                      className="max-sm:h-10"
                       onClick={() => setMultiSelectMode(true)}
                     >
                       <CheckSquare className="h-3.5 w-3.5" />
@@ -1461,7 +1509,7 @@ export default function FilesPage() {
                 {sortBy === 'time' &&
                   (sortAsc ? <ArrowUp className="h-3 w-3 shrink-0" /> : <ArrowDown className="h-3 w-3 shrink-0" />)}
               </button>
-              <div className="w-[184px] text-right shrink-0">操作</div>
+              <div className="w-[100px] text-right shrink-0">操作</div>
             </div>
 
             {/* 文件列表内容舞台 */}
@@ -1506,15 +1554,60 @@ export default function FilesPage() {
                     const vis = getFileVisual(item)
                     const isImg = isImageFileItem(item)
                     const isLocalFile = item.type === 'file' && (item.storage || storage || 'local').toLowerCase() === 'local'
+                    const infoActive = infoTarget?.path === item.path
+                    const downloading = downloadingPath === item.path
                     const openRowItem = () => {
                       if (item.type === 'dir') {
                         navigateTo(item.path, item.fileid)
                       } else if (isImg && isLocalFile) {
                         setImagePreviewTarget(item)
                       } else {
-                        openTransferDialog([item])
+                        setInfoTarget(item)
                       }
                     }
+                    // 行内次要动作：桌面收进「更多」菜单，移动端与整理/刮削一并列出
+                    const secondaryActions: RowAction[] = [
+                      ...(item.type === 'file'
+                        ? [{ key: 'info', label: '文件信息', icon: <Info />, onSelect: () => setInfoTarget(item) }]
+                        : []),
+                      ...(isImg && isLocalFile
+                        ? [{ key: 'preview', label: '预览图片', icon: <Eye />, onSelect: () => setImagePreviewTarget(item) }]
+                        : []),
+                      ...(isLocalFile
+                        ? [
+                            {
+                              key: 'download',
+                              label: downloading ? '正在下载…' : '下载文件',
+                              icon: downloading ? <Loader2 className="animate-spin" /> : <Download />,
+                              disabled: downloading,
+                              onSelect: () => void handleDownloadFile(item),
+                            },
+                          ]
+                        : []),
+                      { key: 'recognize', label: '识别媒体', icon: <ScanSearch />, onSelect: () => void handleRecognize(item) },
+                      {
+                        key: 'rename',
+                        label: '重命名',
+                        icon: <Pencil />,
+                        onSelect: () => {
+                          setRenameTarget(item)
+                          setRenameDraft(item.name)
+                        },
+                      },
+                    ]
+                    const renderActionItems = (actions: RowAction[]) =>
+                      actions.map(a => (
+                        <DropdownMenuItem key={a.key} disabled={a.disabled} onSelect={a.onSelect}>
+                          {a.icon}
+                          {a.label}
+                        </DropdownMenuItem>
+                      ))
+                    const deleteMenuItem = (
+                      <DropdownMenuItem danger onSelect={() => setDeleteTargets([item])}>
+                        <Trash2 />
+                        删除
+                      </DropdownMenuItem>
+                    )
                     return (
                       <div
                         key={item.path}
@@ -1527,7 +1620,7 @@ export default function FilesPage() {
                         }}
                         className={cn(
                           'h-[44px] px-4 border-b border-[var(--mp-hairline)] flex items-center gap-3 transition-colors group cursor-pointer',
-                          checked ? 'bg-[var(--tile-selected-bg)]' : 'hover:bg-[var(--tile-bg)]',
+                          checked || infoActive ? 'bg-[var(--tile-selected-bg)]' : 'hover:bg-[var(--tile-bg)]',
                           multiSelectMode && 'select-none',
                         )}
                       >
@@ -1558,13 +1651,13 @@ export default function FilesPage() {
                               openRowItem()
                             }}
                             title={item.name}
-                            className="text-left text-[13.5px] text-[var(--fg-primary)] group-hover:text-[var(--accent-primary)] truncate cursor-pointer transition-colors"
+                            className="text-left text-[13.5px] text-[var(--fg-primary)] group-hover:text-[var(--accent-text)] truncate cursor-pointer transition-colors"
                           >
                             {item.name}
                           </button>
 
                           {item.type !== 'dir' && item.pickcode && (
-                            <span className="hidden xl:inline-flex rounded px-1.5 py-0.5 text-[10px] font-mono text-[var(--fg-muted)] bg-[var(--surface-recessed)] shrink-0">
+                            <span className="hidden xl:inline-flex rounded px-1.5 py-0.5 text-[11px] font-mono text-[var(--fg-muted)] bg-[var(--surface-recessed)] shrink-0">
                               {item.pickcode}
                             </span>
                           )}
@@ -1580,101 +1673,57 @@ export default function FilesPage() {
                           {formatCompactDate(item.modify_time)}
                         </div>
 
-                        {/* 桌面行右操作图标（预览/下载/识别/原地刮削/重命名/手动整理/删除） */}
+                        {/* 桌面行右操作：手动整理 / 原地刮削 + 「更多」菜单（hover 或键盘聚焦时显示） */}
                         <div
                           onClick={e => e.stopPropagation()}
-                          className="hidden sm:flex w-[184px] items-center justify-end gap-0.5 shrink-0 opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100 transition-opacity"
+                          className={cn(
+                            'hidden sm:flex w-[100px] items-center justify-end gap-0.5 shrink-0 opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100 [@media(hover:hover)]:has-[[data-state=open]]:opacity-100 transition-opacity duration-150',
+                            infoActive && '[@media(hover:hover)]:opacity-100',
+                          )}
                         >
-                          {isImg && isLocalFile && (
-                            <button
-                              type="button"
-                              onClick={e => {
-                                e.stopPropagation()
-                                setImagePreviewTarget(item)
-                              }}
-                              title="预览图片"
-                              aria-label="预览图片"
-                              className="h-[26px] w-[26px] rounded-md inline-flex items-center justify-center text-[var(--status-ok)] hover:bg-[var(--status-ok-soft)] cursor-pointer"
-                            >
-                              <Eye className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-                          {isLocalFile && (
-                            <button
-                              type="button"
-                              disabled={downloadingPath === item.path}
-                              onClick={e => {
-                                e.stopPropagation()
-                                void handleDownloadFile(item)
-                              }}
-                              title="下载文件"
-                              aria-label="下载文件"
-                              className="h-[26px] w-[26px] rounded-md inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer disabled:opacity-45"
-                            >
-                              {downloadingPath === item.path ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              ) : (
-                                <Download className="h-3.5 w-3.5" />
-                              )}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={e => {
-                              e.stopPropagation()
-                              void handleRecognize(item)
-                            }}
-                            title="识别媒体"
-                            className="h-[26px] w-[26px] rounded-md inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer"
-                          >
-                            <ScanSearch className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={e => {
-                              e.stopPropagation()
-                              openScrapeDialog([item])
-                            }}
-                            title="原地刮削"
-                            aria-label="原地刮削"
-                            className="h-[26px] w-[26px] rounded-md inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer"
-                          >
-                            <Sparkles className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={e => {
-                              e.stopPropagation()
-                              setRenameTarget(item)
-                              setRenameDraft(item.name)
-                            }}
-                            title="重命名"
-                            className="h-[26px] w-[26px] rounded-md inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer"
-                          >
-                            <Pencil className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
                             onClick={e => {
                               e.stopPropagation()
                               openTransferDialog([item])
                             }}
-                            title="手动整理"
-                            className="h-[26px] w-[26px] rounded-md inline-flex items-center justify-center text-[var(--accent-primary)] hover:bg-[var(--accent-soft)] cursor-pointer"
+                            title={`手动整理 ${item.name}`}
+                            aria-label={`手动整理 ${item.name}`}
+                            className="text-[var(--accent-text)] hover:text-[var(--accent-text)] hover:bg-[var(--accent-soft)]"
                           >
                             <Wand2 className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
+                          </Button>
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
                             onClick={e => {
                               e.stopPropagation()
-                              setDeleteTargets([item])
+                              openScrapeDialog([item])
                             }}
-                            title="删除"
-                            className="h-[26px] w-[26px] rounded-md inline-flex items-center justify-center text-[var(--status-err)] hover:bg-[var(--status-err-soft)] cursor-pointer"
+                            title={`原地刮削 ${item.name}`}
+                            aria-label={`原地刮削 ${item.name}`}
                           >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
+                            <Sparkles className="h-3.5 w-3.5" />
+                          </Button>
+                          <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <Button
+                                size="icon-sm"
+                                variant="ghost"
+                                title="更多操作"
+                                aria-label={`更多操作：${item.name}`}
+                                className="data-[state=open]:bg-[var(--tile-hover-bg)] data-[state=open]:text-[var(--fg-primary)]"
+                              >
+                                <MoreVertical className="h-3.5 w-3.5" />
+                              </Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end">
+                              {renderActionItems(secondaryActions)}
+                              <DropdownMenuSeparator />
+                              {deleteMenuItem}
+                            </DropdownMenuContent>
+                          </DropdownMenu>
                         </div>
 
                         {/* 移动端三点操作菜单 */}
@@ -1683,50 +1732,26 @@ export default function FilesPage() {
                             <DropdownMenuTrigger asChild>
                               <button
                                 type="button"
-                                className="h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] cursor-pointer"
+                                title="更多操作"
+                                aria-label={`更多操作：${item.name}`}
+                                className="h-10 w-10 -mr-2 rounded-lg inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45 cursor-pointer"
                               >
                                 <MoreVertical className="h-4 w-4" />
                               </button>
                             </DropdownMenuTrigger>
                             <DropdownMenuContent align="end">
-                              {isImg && isLocalFile && (
-                                <DropdownMenuItem onSelect={() => setImagePreviewTarget(item)}>
-                                  <Eye className="h-3.5 w-3.5" />
-                                  预览图片
-                                </DropdownMenuItem>
-                              )}
-                              {isLocalFile && (
-                                <DropdownMenuItem onSelect={() => void handleDownloadFile(item)}>
-                                  <Download className="h-3.5 w-3.5" />
-                                  下载文件
-                                </DropdownMenuItem>
-                              )}
-                              <DropdownMenuItem onSelect={() => void handleRecognize(item)}>
-                                <ScanSearch className="h-3.5 w-3.5" />
-                                识别媒体
-                              </DropdownMenuItem>
-                              <DropdownMenuItem onSelect={() => openScrapeDialog([item])}>
-                                <Sparkles className="h-3.5 w-3.5" />
-                                原地刮削
-                              </DropdownMenuItem>
                               <DropdownMenuItem onSelect={() => openTransferDialog([item])}>
-                                <Wand2 className="h-3.5 w-3.5" />
+                                <Wand2 />
                                 手动整理
                               </DropdownMenuItem>
-                              <DropdownMenuItem
-                                onSelect={() => {
-                                  setRenameTarget(item)
-                                  setRenameDraft(item.name)
-                                }}
-                              >
-                                <Pencil className="h-3.5 w-3.5" />
-                                重命名
+                              <DropdownMenuItem onSelect={() => openScrapeDialog([item])}>
+                                <Sparkles />
+                                原地刮削
                               </DropdownMenuItem>
                               <DropdownMenuSeparator />
-                              <DropdownMenuItem danger onSelect={() => setDeleteTargets([item])}>
-                                <Trash2 className="h-3.5 w-3.5" />
-                                删除
-                              </DropdownMenuItem>
+                              {renderActionItems(secondaryActions)}
+                              <DropdownMenuSeparator />
+                              {deleteMenuItem}
                             </DropdownMenuContent>
                           </DropdownMenu>
                         </div>
@@ -1923,7 +1948,7 @@ export default function FilesPage() {
                     </div>
                     <div>
                       <span className="text-[var(--fg-muted)]">季集：</span>
-                      <span className="font-mono text-[var(--accent-primary)]">
+                      <span className="font-mono text-[var(--accent-text)]">
                         {recognizeData.meta_info.season_episode || '—'}
                       </span>
                     </div>
@@ -2037,6 +2062,44 @@ export default function FilesPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* 文件信息侧栏（名称/大小/完整路径/修改时间 + 常用操作） */}
+      <FileInfoDrawer
+        item={infoTarget}
+        storageName={
+          storageOptions.find(s => s.type === (infoTarget?.storage || storage).toLowerCase())?.name ||
+          currentStorageMeta.name
+        }
+        isLocalFile={
+          infoTarget?.type === 'file' && (infoTarget.storage || storage || 'local').toLowerCase() === 'local'
+        }
+        downloading={Boolean(infoTarget) && downloadingPath === infoTarget?.path}
+        onOpenChange={open => {
+          if (!open) setInfoTarget(null)
+        }}
+        onTransfer={it => {
+          setInfoTarget(null)
+          openTransferDialog([it])
+        }}
+        onScrape={it => {
+          setInfoTarget(null)
+          openScrapeDialog([it])
+        }}
+        onRecognize={it => {
+          setInfoTarget(null)
+          void handleRecognize(it)
+        }}
+        onRename={it => {
+          setInfoTarget(null)
+          setRenameTarget(it)
+          setRenameDraft(it.name)
+        }}
+        onDownload={it => void handleDownloadFile(it)}
+        onDelete={it => {
+          setInfoTarget(null)
+          setDeleteTargets([it])
+        }}
+      />
 
       {/* 通用全功能手动整理弹窗（含右侧实时重命名预览） */}
       <ReorganizeDialog

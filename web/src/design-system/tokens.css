@@ -29,6 +29,10 @@
   --color-warn-soft: var(--status-warn-soft);
   --color-err: var(--status-err);
   --color-err-soft: var(--status-err-soft);
+
+  /* 字号下限 Token：功能文字 ≥11px，正文 ≥12px */
+  --text-ui-min: 0.6875rem;
+  --text-body-min: 0.75rem;
 }
 
 /* Quiet Workbench 四层中性炭黑表面体系（1:1 复刻 MoviePilot-Neo 旧版色阶与鸢尾紫强调色） */
@@ -40,10 +44,12 @@ html.dark {
   --bg-surface: #17181c;
   --bg-elevated: #212329;
 
-  --accent-primary: #8B7CF6;
+  --accent-primary: #6C5AE0;
   --accent-hover: color-mix(in srgb, var(--accent-primary) 86%, white);
-  --accent-soft: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+  --accent-soft: color-mix(in srgb, var(--accent-primary) 16%, transparent);
   --accent-fg: #FFFFFF;
+  /* 紫色文本提示色（在深色表面保持 ≥5.5:1 可读性，区别于纯实底按钮用的深紫） */
+  --accent-text: #A78BFA;
 
   --surface-recessed: rgba(255, 255, 255, 0.03);
   --tile-bg: rgba(255, 255, 255, 0.035);
@@ -56,8 +62,10 @@ html.dark {
   --field-inset-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.22);
 
   --fg-primary: #F4F4F6;
-  --fg-secondary: #A6ABB8;
-  --fg-muted: #767B88;
+  --fg-secondary: #B2B7C4;
+  --fg-muted: #969CAA;
+  --fg-disabled: #969CAA;
+  --bg-disabled: #262830;
 
   --border-subtle: rgba(255, 255, 255, 0.07);
   --border-hairline: rgba(255, 255, 255, 0.09);
@@ -80,10 +88,10 @@ html.dark {
 
   --primary-btn-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.2),
-    0 1px 2px rgba(0, 0, 0, 0.18);
+    0 1px 2px rgba(0, 0, 0, 0.24);
   --primary-btn-hover-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.26),
-    0 2px 6px -1px color-mix(in srgb, var(--accent-primary) 34%, transparent);
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    0 3px 8px -2px rgba(0, 0, 0, 0.38);
 
   --mp-tab-groove-bg: rgba(0, 0, 0, 0.3);
   --mp-tab-active-bg: #24262d;
@@ -95,7 +103,7 @@ html.dark {
   --mp-nav-pill-active-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 1px 2px rgba(0, 0, 0, 0.26);
   --mp-switch-off-bg: #333640;
 
-  --status-info: #4DA3FF;
+  --status-info: #60AEFF;
   --status-info-soft: rgba(77, 163, 255, 0.14);
   --status-ok: #34D399;
   --status-ok-soft: rgba(52, 211, 153, 0.14);
@@ -103,6 +111,8 @@ html.dark {
   --status-warn-soft: rgba(245, 183, 79, 0.15);
   --status-err: #F87171;
   --status-err-soft: rgba(248, 113, 113, 0.14);
+  /* 实底白字警告/通知红点色（#DC2626 配白字 4.83:1） */
+  --status-err-solid: #DC2626;
 
   --tone-violet: #A78BFA;
   --tone-violet-soft: rgba(167, 139, 250, 0.14);
@@ -112,6 +122,35 @@ html.dark {
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
   --mp-motion-ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
   --mp-motion-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* 订阅剧照宽卡：暗色影院深炭黑体系 */
+  --sub-card-bg: #17181c;
+  --sub-card-fallback-bg: linear-gradient(135deg, #20232e 0%, #17181c 50%, #111217 100%);
+  --sub-card-scrim: linear-gradient(180deg, rgba(13, 14, 17, 0.48) 0%, rgba(13, 14, 17, 0.74) 55%, rgba(13, 14, 17, 0.95) 100%);
+  --sub-card-fg: #ffffff;
+  --sub-card-fg-secondary: rgba(255, 255, 255, 0.78);
+  --sub-card-fg-muted: rgba(255, 255, 255, 0.72);
+  --sub-card-icon-muted: rgba(255, 255, 255, 0.68);
+  --sub-card-btn-hover: rgba(255, 255, 255, 0.15);
+  --sub-card-poster-border: rgba(255, 255, 255, 0.14);
+  --sub-card-chip-bg: rgba(255, 255, 255, 0.11);
+  --sub-card-chip-hover-bg: rgba(255, 255, 255, 0.21);
+  --sub-card-chip-border: rgba(255, 255, 255, 0.15);
+  --sub-card-pill-bg: rgba(13, 14, 17, 0.72);
+  --sub-card-pill-border: rgba(255, 255, 255, 0.14);
+  --sub-card-info-bg: rgba(77, 163, 255, 0.2);
+  --sub-card-info-border: rgba(77, 163, 255, 0.35);
+  --sub-card-info-fg: #93c8ff;
+  --sub-card-warn-bg: rgba(245, 183, 79, 0.2);
+  --sub-card-warn-border: rgba(245, 183, 79, 0.35);
+  --sub-card-warn-fg: #fcd48b;
+  --sub-card-accent-bg: rgba(139, 124, 246, 0.24);
+  --sub-card-accent-border: rgba(139, 124, 246, 0.4);
+  --sub-card-accent-fg: #d0c9ff;
+  --sub-card-progress-fill: #34d399;
+  --sub-card-progress-buffer: rgba(52, 211, 153, 0.55);
+  --sub-card-progress-track: rgba(52, 211, 153, 0.22);
+  --sub-card-progress-track-paused: rgba(255, 255, 255, 0.15);
 
   /* 统一 z-index 语义层级（彻底消除魔数覆盖 Toast / 系统重启遮罩） */
   --z-dropdown: 40;
@@ -130,10 +169,11 @@ html.light {
   --bg-surface: #ffffff;
   --bg-elevated: #ffffff;
 
-  --accent-primary: #6E5DCF;
+  --accent-primary: #6450C8;
   --accent-hover: color-mix(in srgb, var(--accent-primary) 88%, black);
-  --accent-soft: color-mix(in srgb, var(--accent-primary) 10%, transparent);
+  --accent-soft: color-mix(in srgb, var(--accent-primary) 11%, transparent);
   --accent-fg: #FFFFFF;
+  --accent-text: #5B47C2;
 
   --surface-recessed: rgba(15, 23, 42, 0.035);
   --tile-bg: rgba(15, 23, 42, 0.035);
@@ -146,8 +186,10 @@ html.light {
   --field-inset-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.045);
 
   --fg-primary: #181A22;
-  --fg-secondary: #5A6072;
-  --fg-muted: #7B8296;
+  --fg-secondary: #4B5162;
+  --fg-muted: #585F70;
+  --fg-disabled: #4A5061;
+  --bg-disabled: #DCE0EA;
 
   --border-subtle: rgba(15, 23, 42, 0.08);
   --border-hairline: rgba(15, 23, 42, 0.095);
@@ -170,12 +212,12 @@ html.light {
 
   --primary-btn-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.22),
-    0 1px 2px rgba(15, 23, 42, 0.1),
-    0 4px 12px -2px color-mix(in srgb, var(--accent-primary) 32%, transparent);
+    0 1px 2px rgba(15, 23, 42, 0.12),
+    0 4px 10px -2px rgba(15, 23, 42, 0.1);
   --primary-btn-hover-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.28),
-    0 2px 4px rgba(15, 23, 42, 0.12),
-    0 8px 18px -4px color-mix(in srgb, var(--accent-primary) 42%, transparent);
+    0 2px 6px rgba(15, 23, 42, 0.14),
+    0 8px 16px -4px rgba(15, 23, 42, 0.12);
 
   --mp-tab-groove-bg: rgba(15, 23, 42, 0.055);
   --mp-tab-active-bg: #ffffff;
@@ -187,23 +229,53 @@ html.light {
   --mp-nav-pill-active-shadow: 0 1px 2px rgba(15, 23, 42, 0.06), 0 2px 6px -1px rgba(15, 23, 42, 0.04);
   --mp-switch-off-bg: #c6cddc;
 
-  --status-info: #2563EB;
-  --status-info-soft: rgba(37, 99, 235, 0.1);
-  --status-ok: #16A34A;
-  --status-ok-soft: rgba(22, 163, 74, 0.1);
-  --status-warn: #D97706;
-  --status-warn-soft: rgba(217, 119, 6, 0.11);
-  --status-err: #DC2626;
-  --status-err-soft: rgba(220, 38, 38, 0.1);
+  --status-info: #1D4ED8;
+  --status-info-soft: rgba(29, 78, 216, 0.1);
+  --status-ok: #147437;
+  --status-ok-soft: rgba(20, 116, 55, 0.1);
+  --status-warn: #A14A08;
+  --status-warn-soft: rgba(161, 74, 8, 0.11);
+  --status-err: #C81E1E;
+  --status-err-soft: rgba(200, 30, 30, 0.1);
+  --status-err-solid: #C81E1E;
 
-  --tone-violet: #6E5DCF;
-  --tone-violet-soft: rgba(110, 93, 207, 0.1);
+  --tone-violet: #5B47C2;
+  --tone-violet-soft: rgba(91, 71, 194, 0.1);
 
   --overlay-scrim: rgba(15, 23, 42, 0.42);
   --scrollbar-thumb: rgba(15, 23, 42, 0.16);
   --scrollbar-thumb-hover: rgba(15, 23, 42, 0.28);
   --mp-motion-ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
   --mp-motion-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* 订阅剧照宽卡：亮色柔雾磨砂玻璃体系（留出彩图氛围同时高对比清透融入素纸白界面） */
+  --sub-card-bg: #ffffff;
+  --sub-card-fallback-bg: linear-gradient(135deg, #f3f5fb 0%, #ffffff 55%, #eceff8 100%);
+  --sub-card-scrim: linear-gradient(108deg, rgba(255, 255, 255, 0.9) 0%, rgba(255, 255, 255, 0.8) 54%, rgba(255, 255, 255, 0.64) 100%), linear-gradient(180deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0.78) 100%);
+  --sub-card-fg: #181a22;
+  --sub-card-fg-secondary: #424B5E;
+  --sub-card-fg-muted: #545D70;
+  --sub-card-icon-muted: #586175;
+  --sub-card-btn-hover: rgba(15, 23, 42, 0.08);
+  --sub-card-poster-border: rgba(15, 23, 42, 0.12);
+  --sub-card-chip-bg: rgba(255, 255, 255, 0.78);
+  --sub-card-chip-hover-bg: rgba(255, 255, 255, 0.96);
+  --sub-card-chip-border: rgba(15, 23, 42, 0.12);
+  --sub-card-pill-bg: rgba(255, 255, 255, 0.84);
+  --sub-card-pill-border: rgba(15, 23, 42, 0.11);
+  --sub-card-info-bg: rgba(37, 99, 235, 0.12);
+  --sub-card-info-border: rgba(37, 99, 235, 0.24);
+  --sub-card-info-fg: #1d4ed8;
+  --sub-card-warn-bg: rgba(217, 119, 6, 0.12);
+  --sub-card-warn-border: rgba(217, 119, 6, 0.26);
+  --sub-card-warn-fg: #b45309;
+  --sub-card-accent-bg: rgba(110, 93, 207, 0.12);
+  --sub-card-accent-border: rgba(110, 93, 207, 0.26);
+  --sub-card-accent-fg: #5b47c2;
+  --sub-card-progress-fill: #16a34a;
+  --sub-card-progress-buffer: rgba(22, 163, 74, 0.45);
+  --sub-card-progress-track: rgba(22, 163, 74, 0.14);
+  --sub-card-progress-track-paused: rgba(15, 23, 42, 0.12);
 }
 
 @keyframes mp-fade-in {
@@ -214,7 +286,62 @@ html.light {
 @keyframes mp-dialog-in {
   from {
     opacity: 0;
-    transform: scale(0.985);
+    transform: translate3d(0, 6px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes mp-popover-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -3px, 0) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes mp-tooltip-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes mp-tab-panel-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 3px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes mp-page-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes mp-check-in {
+  from {
+    opacity: 0;
+    transform: scale(0.7);
   }
   to {
     opacity: 1;
@@ -280,15 +407,55 @@ html.light {
 }
 
 .mp-anim-dialog-in {
-  animation: mp-dialog-in 150ms var(--mp-motion-ease-out) backwards;
+  animation: mp-dialog-in 180ms cubic-bezier(0.2, 0, 0, 1) backwards;
+}
+
+.mp-anim-popover-in {
+  animation: mp-popover-in 140ms cubic-bezier(0.2, 0, 0, 1) backwards;
+}
+
+.mp-anim-tooltip-in {
+  animation: mp-tooltip-in 110ms cubic-bezier(0.2, 0, 0, 1) backwards;
+}
+
+.mp-anim-tab-in {
+  animation: mp-tab-panel-in 160ms cubic-bezier(0.2, 0, 0, 1) backwards;
+}
+
+.mp-anim-page-in {
+  animation: mp-page-in 180ms cubic-bezier(0.2, 0, 0, 1) backwards;
+}
+
+.mp-anim-check-in {
+  animation: mp-check-in 130ms cubic-bezier(0.2, 0, 0, 1) backwards;
 }
 
 .mp-anim-drawer-right {
-  animation: mp-drawer-right-in 180ms var(--mp-motion-ease-out) backwards;
+  animation: mp-drawer-right-in 190ms cubic-bezier(0.2, 0, 0, 1) backwards;
 }
 
 .mp-anim-drawer-bottom {
-  animation: mp-drawer-bottom-in 180ms var(--mp-motion-ease-out) backwards;
+  animation: mp-drawer-bottom-in 190ms cubic-bezier(0.2, 0, 0, 1) backwards;
+}
+
+/* CSS Grid 平滑垂直折叠/展开原语（零布局抖动） */
+.mp-collapsible {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 200ms cubic-bezier(0.2, 0, 0, 1),
+    opacity 160ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.mp-collapsible[data-open='true'] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.mp-collapsible-inner {
+  overflow: hidden;
+  min-height: 0;
 }
 
 .mp-anim-toast-in {
@@ -481,7 +648,7 @@ html.light {
     box-shadow: 0 0 0 0 transparent;
   }
   25%, 65% {
-    box-shadow: 0 0 0 2px var(--accent-primary), 0 0 18px color-mix(in srgb, var(--accent-primary) 28%, transparent);
+    box-shadow: 0 0 0 2px var(--accent-primary);
   }
 }
 
@@ -627,10 +794,54 @@ html[data-privacy="true"] .mp-privacy-block:focus-within {
   transition-delay: 0ms;
 }
 
+/* 最小字号工具类：功能标签 ≥11px、正文 ≥12px */
+.mp-text-ui {
+  font-size: max(11px, var(--text-ui-min));
+  line-height: 1.35;
+}
+
+.mp-text-body {
+  font-size: max(12px, var(--text-body-min));
+  line-height: 1.5;
+}
+
+/* 粗糙指针（触控屏）下将小尺寸图标按钮点击热区外扩到 ≥40px，视觉尺寸不变。
+   仅对非固定定位按钮设置 relative，避免覆盖 fixed/absolute 自身定位 */
+.mp-touch-target:not(.fixed):not(.absolute) {
+  position: relative;
+}
+
+@media (pointer: coarse) {
+  .mp-touch-target::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    min-width: 40px;
+    min-height: 40px;
+    width: max(100%, 40px);
+    height: max(100%, 40px);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .mp-privacy,
   .mp-privacy-block,
-  .mp-privacy-media {
-    transition: none;
+  .mp-privacy-media,
+  .mp-collapsible,
+  .mp-tab-indicator {
+    transition: none !important;
+  }
+  .mp-anim-fade-in,
+  .mp-anim-dialog-in,
+  .mp-anim-popover-in,
+  .mp-anim-tooltip-in,
+  .mp-anim-tab-in,
+  .mp-anim-page-in,
+  .mp-anim-check-in,
+  .mp-anim-drawer-right,
+  .mp-anim-drawer-bottom {
+    animation: none !important;
   }
 }

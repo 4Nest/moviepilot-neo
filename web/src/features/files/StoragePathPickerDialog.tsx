@@ -249,7 +249,7 @@ export function StoragePathPickerDialog({
       <DialogContent size="lg" className="max-w-2xl">
         <DialogHeader>
           <div className="flex items-center gap-2.5">
-            <span className="h-8 w-8 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-primary)] inline-flex items-center justify-center shrink-0">
+            <span className="h-8 w-8 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
               {activeStorage === 'u115' ? <Cloud className="h-4 w-4" /> : <FolderOpen className="h-4 w-4" />}
             </span>
             <div className="min-w-0">
@@ -292,7 +292,7 @@ export function StoragePathPickerDialog({
                     currentPath === '/' ? 'text-[var(--fg-primary)] font-medium' : 'text-[var(--fg-secondary)]',
                   )}
                 >
-                  <Home className="h-3 w-3 text-[var(--accent-primary)]" />
+                  <Home className="h-3 w-3 text-[var(--accent-text)]" />
                   <span>{activeStorageLabel}</span>
                 </button>
                 {breadcrumbs.map((crumb, idx) => {
@@ -351,19 +351,19 @@ export function StoragePathPickerDialog({
               </div>
             </div>
 
-            {/* 归属当前存储的系统快捷目录条（无匹配则自动隐藏，绝不混入其他存储路径） */}
+            {/* 归属当前存储的系统快捷目录条（单行横滑防多行杂乱堆叠，无匹配自动隐藏） */}
             {matchedPresets.length > 0 && (
-              <div className="px-3 py-1.5 border-b border-[var(--mp-hairline)] flex items-center gap-1.5 flex-wrap bg-[var(--bg-surface)]/25">
+              <div className="px-3 py-1.5 border-b border-[var(--mp-hairline)] flex items-center gap-1.5 overflow-x-auto mp-no-scrollbar bg-[var(--bg-surface)]/25">
                 <span className="text-[11px] text-[var(--fg-muted)] shrink-0">常用目录：</span>
-                {matchedPresets.slice(0, 5).map(preset => (
+                {matchedPresets.slice(0, 6).map(preset => (
                   <button
                     key={`${preset.storage || ''}-${preset.value}`}
                     type="button"
                     onClick={() => navigateInto(preset.value)}
                     className={cn(
-                      'px-2 py-0.5 rounded-md text-[11px] transition-colors cursor-pointer truncate max-w-[240px]',
+                      'px-2 py-0.5 rounded-md text-[11px] transition-colors cursor-pointer whitespace-nowrap shrink-0 max-w-[200px] truncate',
                       selectedPath === normalizeBrowsePath(preset.value)
-                        ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] font-medium'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
                         : 'bg-[var(--bg-surface)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
                     )}
                     title={preset.label}
@@ -403,7 +403,7 @@ export function StoragePathPickerDialog({
                   mkdirMut.mutate(trimmed)
                 }}
               >
-                <FolderPlus className="h-3.5 w-3.5 text-[var(--accent-primary)] shrink-0" />
+                <FolderPlus className="h-3.5 w-3.5 text-[var(--accent-text)] shrink-0" />
                 <Input
                   autoFocus
                   value={newDirName}
@@ -481,7 +481,7 @@ export function StoragePathPickerDialog({
                           <span className="truncate">{dir.name}</span>
                         </div>
                         <div className="flex items-center gap-1 shrink-0">
-                          {isSelected && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
+                          {isSelected && <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
                           <button
                             type="button"
                             title={`进入 ${dir.name}`}
@@ -507,9 +507,9 @@ export function StoragePathPickerDialog({
             <div className="px-3 py-2 border-t border-[var(--mp-hairline)] bg-[var(--bg-surface)]/45 flex items-center justify-between gap-2 text-xs">
               <div className="flex items-center gap-2 min-w-0">
                 {activeStorage === 'u115' ? (
-                  <Cloud className="h-3.5 w-3.5 text-[var(--accent-primary)] shrink-0" />
+                  <Cloud className="h-3.5 w-3.5 text-[var(--accent-text)] shrink-0" />
                 ) : (
-                  <HardDrive className="h-3.5 w-3.5 text-[var(--accent-primary)] shrink-0" />
+                  <HardDrive className="h-3.5 w-3.5 text-[var(--accent-text)] shrink-0" />
                 )}
                 <span className="text-[var(--fg-muted)] shrink-0">目标路径：</span>
                 <span className="font-mono text-[var(--fg-primary)] truncate" title={selectedPath}>

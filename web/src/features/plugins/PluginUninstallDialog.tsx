@@ -90,7 +90,7 @@ export function PluginUninstallDialog({
                   <li key={`${ref.workflow_id}-${ref.node_id || idx}`} className="text-[11.5px] leading-4">
                     <span className="font-medium">{ref.workflow_name}</span>
                     {ref.node_name ? ` · ${ref.node_name}` : ''}
-                    <code className="ml-1.5 px-1 py-0.5 rounded bg-black/20 font-mono text-[10.5px]">
+                    <code className="ml-1.5 px-1 py-0.5 rounded bg-black/20 font-mono text-[11px]">
                       {ref.action_type}
                     </code>
                   </li>

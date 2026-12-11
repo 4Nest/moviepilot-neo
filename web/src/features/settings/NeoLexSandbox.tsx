@@ -31,7 +31,7 @@ export function NeoLexSandbox() {
     <div className="space-y-3.5 rounded-[10px] bg-[var(--surface-recessed,color-mix(in_srgb,var(--fg-primary)_3.5%,transparent))] p-4">
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <Sparkles className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+          <Sparkles className="h-3.5 w-3.5 text-[var(--accent-text)]" />
           <span className="text-[13px] font-semibold text-[var(--fg-primary)]">识别测试</span>
         </div>
         <Button size="xs" variant="secondary" loading={testMut.isPending} onClick={() => testMut.mutate()}>
@@ -41,12 +41,12 @@ export function NeoLexSandbox() {
 
       <div className="grid grid-cols-1 gap-3">
         <div>
-          <Label className="text-[11px]">主标题</Label>
-          <Input value={title} onChange={e => setTitle(e.target.value)} className="h-8 text-xs font-mono" />
+          <Label htmlFor="neolex-sandbox-title" className="text-[11px]">主标题</Label>
+          <Input id="neolex-sandbox-title" value={title} onChange={e => setTitle(e.target.value)} className="h-8 text-xs font-mono" />
         </div>
         <div>
-          <Label className="text-[11px]">副标题</Label>
-          <Input value={subtitle} onChange={e => setSubtitle(e.target.value)} placeholder="可选" className="h-8 text-xs" />
+          <Label htmlFor="neolex-sandbox-subtitle" className="text-[11px]">副标题</Label>
+          <Input id="neolex-sandbox-subtitle" value={subtitle} onChange={e => setSubtitle(e.target.value)} placeholder="可选" className="h-8 text-xs" />
         </div>
       </div>
 
@@ -76,7 +76,7 @@ export function NeoLexSandbox() {
             </div>
             <div>
               <span className="text-[var(--fg-muted)]">季集：</span>
-              <span className="text-[var(--accent-primary)]">{result.meta.season_episode || '—'}</span>
+              <span className="text-[var(--accent-text)]">{result.meta.season_episode || '—'}</span>
             </div>
             <div>
               <span className="text-[var(--fg-muted)]">编码：</span>

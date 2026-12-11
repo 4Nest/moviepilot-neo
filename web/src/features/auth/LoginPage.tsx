@@ -6,14 +6,13 @@ import {
   Eye,
   EyeOff,
   KeyRound,
-  Loader2,
   Lock,
   Moon,
   ShieldCheck,
   Sun,
   User,
 } from 'lucide-react'
-import { Checkbox, NeoLogoMark, toast } from '@/design-system'
+import { Button, Checkbox, NeoLogoMark, PageTitle, toast } from '@/design-system'
 import { ApiError, api } from '@/lib/api/client'
 import { useAuthStore, type CurrentUser } from '@/stores/authStore'
 import { useUIStore } from '@/stores/uiStore'
@@ -241,30 +240,30 @@ export default function LoginPage() {
       data-login-visual-profile={theme}
       className="relative min-h-dvh flex flex-col items-center justify-center overflow-hidden isolate bg-[var(--bg-sidebar)] text-[var(--fg-primary)] py-[max(28px,env(safe-area-inset-top))] px-4"
     >
-      {/* 1. 环境天光径向渐变层 */}
+      {/* 1. 环境天光径向渐变层（低噪中性影院氛围光） */}
       <div
         aria-hidden="true"
         className="pointer-events-none absolute inset-0 z-0"
         style={{
           background: isDark
-            ? 'radial-gradient(ellipse 72% 48% at 50% -6%, color-mix(in srgb, var(--accent-primary) 16%, transparent) 0%, transparent 72%), radial-gradient(ellipse 56% 42% at 50% 108%, rgba(0, 0, 0, 0.36) 0%, transparent 70%)'
-            : 'radial-gradient(ellipse 76% 52% at 50% -8%, rgba(255, 255, 255, 0.92) 0%, transparent 68%), radial-gradient(ellipse 58% 42% at 50% 0%, color-mix(in srgb, var(--accent-primary) 9%, transparent) 0%, transparent 66%)',
+            ? 'radial-gradient(ellipse 72% 48% at 50% -6%, color-mix(in srgb, var(--accent-primary) 11%, transparent) 0%, transparent 72%), radial-gradient(ellipse 56% 42% at 50% 108%, rgba(0, 0, 0, 0.36) 0%, transparent 70%)'
+            : 'radial-gradient(ellipse 76% 52% at 50% -8%, rgba(255, 255, 255, 0.92) 0%, transparent 68%), radial-gradient(ellipse 58% 42% at 50% 0%, color-mix(in srgb, var(--accent-primary) 7%, transparent) 0%, transparent 66%)',
         }}
       />
 
-      {/* 2. 建筑感 36px 细密坐标网格 + 椭圆渐隐遮罩 */}
+      {/* 2. 极微纹理底噪（几乎不可察觉，替代通用 SaaS 网格） */}
       <div
         aria-hidden="true"
         className="pointer-events-none absolute inset-0 z-[1]"
         style={{
-          backgroundSize: '36px 36px',
+          backgroundSize: '48px 48px',
           backgroundPosition: 'center',
           backgroundImage: isDark
-            ? 'linear-gradient(to right, rgba(255, 255, 255, 0.06) 1px, transparent 1px), linear-gradient(to bottom, rgba(255, 255, 255, 0.06) 1px, transparent 1px)'
-            : 'linear-gradient(to right, rgba(15, 23, 42, 0.068) 1px, transparent 1px), linear-gradient(to bottom, rgba(15, 23, 42, 0.068) 1px, transparent 1px)',
-          maskImage: 'radial-gradient(ellipse 68% 62% at 50% 46%, #000 22%, rgba(0, 0, 0, 0.5) 58%, transparent 94%)',
+            ? 'radial-gradient(circle, rgba(255, 255, 255, 0.03) 1px, transparent 1px)'
+            : 'radial-gradient(circle, rgba(15, 23, 42, 0.025) 1px, transparent 1px)',
+          maskImage: 'radial-gradient(ellipse 68% 62% at 50% 46%, #000 20%, rgba(0, 0, 0, 0.4) 56%, transparent 92%)',
           WebkitMaskImage:
-            'radial-gradient(ellipse 68% 62% at 50% 46%, #000 22%, rgba(0, 0, 0, 0.5) 58%, transparent 94%)',
+            'radial-gradient(ellipse 68% 62% at 50% 46%, #000 20%, rgba(0, 0, 0, 0.4) 56%, transparent 92%)',
         }}
       />
 
@@ -274,13 +273,14 @@ export default function LoginPage() {
         onClick={toggleTheme}
         aria-label={isDark ? '切换亮色模式' : '切换暗色模式'}
         title={isDark ? '切换亮色模式' : '切换暗色模式'}
-        className="fixed top-4 right-4 z-10 h-9 w-9 rounded-[10px] flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+        className="fixed top-4 right-4 z-10 h-10 w-10 sm:h-9 sm:w-9 rounded-[10px] flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
       >
         {isDark ? <Sun className="h-[18px] w-[18px]" /> : <Moon className="h-[18px] w-[18px]" />}
       </button>
 
       {/* 3. 居中 400px 立体聚焦登录卡片 */}
       <main className="relative z-[2] w-full max-w-[400px]">
+        <PageTitle>登录 · MoviePilot Neo</PageTitle>
         <div
           className="rounded-[14px] sm:rounded-[16px] p-[24px_20px_22px] sm:p-[34px_30px_28px] overflow-hidden"
           style={
@@ -299,17 +299,17 @@ export default function LoginPage() {
                 }
           }
         >
-          {/* NEO 品牌徽章与字标 */}
+          {/* NEO 品牌徽章与字标（中性阴影，去暗黑发光） */}
           <div className="flex flex-col items-center gap-[13px] mb-7 text-center" aria-label="MoviePilot NEO">
             <span
               aria-hidden="true"
               className="h-[54px] w-[54px] rounded-[14px] inline-flex items-center justify-center"
               style={{
-                border: `1px solid color-mix(in srgb, var(--accent-primary) ${isDark ? '24%' : '20%'}, transparent)`,
-                background: `color-mix(in srgb, var(--accent-primary) ${isDark ? '11%' : '8%'}, transparent)`,
+                border: `1px solid ${isDark ? 'rgba(255, 255, 255, 0.1)' : 'rgba(15, 23, 42, 0.08)'}`,
+                background: isDark ? 'rgba(255, 255, 255, 0.04)' : 'rgba(15, 23, 42, 0.03)',
                 boxShadow: isDark
-                  ? 'inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 4px 12px -4px color-mix(in srgb, var(--accent-primary) 28%, transparent)'
-                  : 'inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 4px 12px -4px color-mix(in srgb, var(--accent-primary) 22%, transparent)',
+                  ? 'inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 4px 12px -4px rgba(0, 0, 0, 0.45)'
+                  : 'inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 4px 12px -4px rgba(15, 23, 42, 0.12)',
               }}
             >
               <NeoLogoMark className="h-[36px] w-[36px]" />
@@ -320,13 +320,11 @@ export default function LoginPage() {
                 MOVIEPILOT
               </span>
               <strong
-                className="inline-flex items-center justify-center rounded-[6px] px-[7px] py-[3px] text-[0.72rem] font-bold tracking-[0.12em]"
+                className="inline-flex items-center justify-center rounded-[6px] px-[7px] py-[3px] text-[0.75rem] font-bold tracking-[0.12em]"
                 style={{
-                  border: '1px solid color-mix(in srgb, var(--accent-primary) 30%, transparent)',
-                  background: 'color-mix(in srgb, var(--accent-primary) 14%, transparent)',
-                  color: isDark
-                    ? 'color-mix(in srgb, var(--accent-primary) 72%, #ffffff 28%)'
-                    : 'var(--accent-primary)',
+                  border: '1px solid color-mix(in srgb, var(--accent-text) 32%, transparent)',
+                  background: 'var(--accent-soft)',
+                  color: 'var(--accent-text)',
                 }}
               >
                 NEO
@@ -355,7 +353,7 @@ export default function LoginPage() {
                 <label htmlFor="login-otp" className="text-[12.5px] font-semibold text-[var(--fg-secondary)] pl-0.5">
                   动态验证码
                 </label>
-                <div className="group relative flex items-center h-[44px] rounded-[10px] border border-[var(--border-hairline)] bg-[var(--field-bg)] [box-shadow:var(--field-inset-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--field-hover-bg)] focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:[box-shadow:0_0_0_3px_color-mix(in_srgb,var(--accent-primary)_18%,transparent)] transition-all">
+                <div className="group relative flex items-center h-[44px] rounded-[10px] border border-[var(--border-hairline)] bg-[var(--field-bg)] [box-shadow:var(--field-inset-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--field-hover-bg)] focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:outline focus-within:outline-1 focus-within:outline-[var(--accent-primary)] transition-all">
                   <span className="pointer-events-none absolute left-3 inset-y-0 w-6 inline-flex items-center justify-center text-[var(--fg-muted)] group-focus-within:text-[var(--accent-primary)]">
                     <ShieldCheck className="h-[18px] w-[18px]" />
                   </span>
@@ -370,19 +368,19 @@ export default function LoginPage() {
                     placeholder="000000"
                     autoFocus
                     required
-                    className="h-[42px] w-full bg-transparent border-0 outline-none pl-[42px] pr-3.5 font-mono text-[15px] tracking-[0.26em] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)]/60"
+                    className="h-[42px] w-full bg-transparent border-0 outline-none pl-[42px] pr-3.5 font-mono text-[15px] tracking-[0.26em] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)]"
                   />
                 </div>
               </div>
 
-              <button
+              <Button
                 type="submit"
-                disabled={submitting}
-                className="h-[44px] w-full rounded-[10px] bg-[var(--accent-primary)] text-[var(--accent-fg)] [box-shadow:var(--primary-btn-shadow)] hover:[box-shadow:var(--primary-btn-hover-shadow)] hover:brightness-105 active:translate-y-px text-[14.5px] font-semibold tracking-[0.03em] inline-flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-60"
+                variant="primary"
+                loading={submitting}
+                className="h-[44px] w-full rounded-[10px] text-[14.5px] font-semibold tracking-[0.03em]"
               >
-                {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
-                <span>验证并登录</span>
-              </button>
+                验证并登录
+              </Button>
 
               <button
                 type="button"
@@ -425,7 +423,7 @@ export default function LoginPage() {
                   <label htmlFor="username" className="text-[12.5px] font-semibold text-[var(--fg-secondary)] pl-0.5">
                     账号
                   </label>
-                  <div className="group relative flex items-center h-[44px] rounded-[10px] border border-[var(--border-hairline)] bg-[var(--field-bg)] [box-shadow:var(--field-inset-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--field-hover-bg)] focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:[box-shadow:0_0_0_3px_color-mix(in_srgb,var(--accent-primary)_18%,transparent)] transition-all">
+                  <div className="group relative flex items-center h-[44px] rounded-[10px] border border-[var(--border-hairline)] bg-[var(--field-bg)] [box-shadow:var(--field-inset-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--field-hover-bg)] focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:outline focus-within:outline-1 focus-within:outline-[var(--accent-primary)] transition-all">
                     <span className="pointer-events-none absolute left-3 inset-y-0 w-6 inline-flex items-center justify-center text-[var(--fg-muted)] group-focus-within:text-[var(--accent-primary)] transition-colors">
                       <User className="h-[18px] w-[18px]" />
                     </span>
@@ -440,7 +438,7 @@ export default function LoginPage() {
                       onChange={e => setUsername(e.target.value)}
                       placeholder="用户名或媒体服务器账号"
                       required
-                      className="h-[42px] w-full bg-transparent border-0 outline-none pl-[42px] pr-[14px] text-[14.5px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)]/70"
+                      className="h-[42px] w-full bg-transparent border-0 outline-none pl-[42px] pr-[14px] text-[14.5px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)]"
                     />
                   </div>
                 </div>
@@ -450,7 +448,7 @@ export default function LoginPage() {
                   <label htmlFor="password" className="text-[12.5px] font-semibold text-[var(--fg-secondary)] pl-0.5">
                     密码
                   </label>
-                  <div className="group relative flex items-center h-[44px] rounded-[10px] border border-[var(--border-hairline)] bg-[var(--field-bg)] [box-shadow:var(--field-inset-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--field-hover-bg)] focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:[box-shadow:0_0_0_3px_color-mix(in_srgb,var(--accent-primary)_18%,transparent)] transition-all">
+                  <div className="group relative flex items-center h-[44px] rounded-[10px] border border-[var(--border-hairline)] bg-[var(--field-bg)] [box-shadow:var(--field-inset-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--field-hover-bg)] focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:outline focus-within:outline-1 focus-within:outline-[var(--accent-primary)] transition-all">
                     <span className="pointer-events-none absolute left-3 inset-y-0 w-6 inline-flex items-center justify-center text-[var(--fg-muted)] group-focus-within:text-[var(--accent-primary)] transition-colors">
                       <Lock className="h-[18px] w-[18px]" />
                     </span>
@@ -463,13 +461,13 @@ export default function LoginPage() {
                       onChange={e => setPassword(e.target.value)}
                       placeholder="输入登录密码"
                       required
-                      className="h-[42px] w-full bg-transparent border-0 outline-none pl-[42px] pr-[44px] text-[14.5px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)]/70"
+                      className="h-[42px] w-full bg-transparent border-0 outline-none pl-[42px] pr-[44px] text-[14.5px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)]"
                     />
                     <button
                       type="button"
                       onClick={() => setPasswordVisible(v => !v)}
                       aria-label={passwordVisible ? '隐藏密码' : '显示密码'}
-                      className="absolute right-[5px] top-[5px] h-[32px] w-[32px] rounded-[7px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+                      className="mp-touch-target absolute right-[5px] top-[5px] h-[32px] w-[32px] rounded-[7px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
                     >
                       {passwordVisible ? <EyeOff className="h-[17px] w-[17px]" /> : <Eye className="h-[17px] w-[17px]" />}
                     </button>
@@ -504,42 +502,44 @@ export default function LoginPage() {
                 <button
                   type="button"
                   onClick={() => setMfaStep(true)}
-                  className="text-[12px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+                  className="text-[12px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
                 >
                   动态验证码
                 </button>
               </div>
 
               {/* 全宽 44px 主色实心登录按钮 */}
-              <button
+              <Button
                 type="submit"
-                disabled={submitting}
-                className="h-[44px] w-full rounded-[10px] bg-[var(--accent-primary)] text-[var(--accent-fg)] [box-shadow:var(--primary-btn-shadow)] hover:[box-shadow:var(--primary-btn-hover-shadow)] hover:brightness-105 active:translate-y-px text-[14.5px] font-semibold tracking-[0.03em] inline-flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-60"
+                variant="primary"
+                loading={submitting}
+                className="h-[44px] w-full rounded-[10px] text-[14.5px] font-semibold tracking-[0.03em]"
               >
-                {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
-                <span>登录</span>
-              </button>
+                登录
+              </Button>
 
               {/* 「或」分隔线与通行密钥按钮（服务端启用 PassKey 或浏览器支持时显示） */}
               {(hasPasskeyProvider || (typeof window !== 'undefined' && Boolean(window.PublicKeyCredential))) && (
                 <>
                   <div className="my-[18px] mb-[16px] flex items-center text-center">
                     <span className="flex-1 h-px bg-[var(--mp-hairline)]" />
-                    <span className="px-3.5 text-[11.5px] font-medium text-[var(--fg-muted)]">
+                    <span className="px-3.5 text-[12px] font-medium text-[var(--fg-muted)]">
                       或
                     </span>
                     <span className="flex-1 h-px bg-[var(--mp-hairline)]" />
                   </div>
 
-                  <button
+                  <Button
                     type="button"
-                    disabled={passkeyBusy || submitting}
+                    variant="secondary"
+                    loading={passkeyBusy}
+                    disabled={submitting}
                     onClick={() => void handlePasskeyLogin()}
-                    className="h-[42px] w-full rounded-[10px] bg-[var(--status-ok-soft)] text-[var(--status-ok)] border border-[color-mix(in_srgb,var(--status-ok)_26%,transparent)] hover:border-[color-mix(in_srgb,var(--status-ok)_46%,transparent)] text-[14px] font-semibold inline-flex items-center justify-center gap-2 transition-all cursor-pointer disabled:opacity-55"
+                    className="h-[42px] w-full rounded-[10px] border border-[var(--border-hairline)] text-[14px] font-semibold"
                   >
-                    {passkeyBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <KeyRound className="h-4 w-4" />}
+                    {!passkeyBusy && <KeyRound className="h-4 w-4" />}
                     <span>使用通行密钥登录</span>
-                  </button>
+                  </Button>
                 </>
               )}
 

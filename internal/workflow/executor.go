@@ -1521,12 +1521,12 @@ func setContextField(ctx *ActionContext, field string, val any) {
 			ctx.Content = s
 		}
 	case "torrents":
-		if list, ok := convertSlice[TorrentContext](val); ok {
+		if list, ok := convertTorrentSliceCompat(val); ok {
 			ctx.Torrents = list
 		}
 	case "medias":
-		if list, ok := convertSliceFromJSON(val, &ctx.Medias); ok {
-			_ = list
+		if list, ok := convertMediaSliceCompat(val); ok {
+			ctx.Medias = list
 		}
 	case "fileitems":
 		if list, ok := convertSlice[FileItem](val); ok {

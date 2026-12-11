@@ -1622,18 +1622,35 @@ func LoadNeoLexOptions(ctx context.Context, database *db.DB) metainfo.ParseOptio
 	if database == nil {
 		return opts
 	}
-	readStrings := func(key string) []string {
+	readStrings := func(key string, preserveReplaceTrailingSpace bool) []string {
 		raw, ok, err := database.GetConfig(ctx, key)
 		if err != nil || !ok || raw == nil {
 			return nil
 		}
+		cleanLine := func(s string) (string, bool) {
+			noCR := strings.TrimRight(s, "\r\n")
+			trimmed := strings.TrimSpace(noCR)
+			if trimmed == "" {
+				return "", false
+			}
+			if preserveReplaceTrailingSpace && strings.Contains(noCR, "=>") {
+				return strings.TrimLeft(noCR, " \t"), true
+			}
+			return trimmed, true
+		}
 		switch v := raw.(type) {
 		case []string:
-			return v
+			out := make([]string, 0, len(v))
+			for _, it := range v {
+				if s, ok := cleanLine(it); ok {
+					out = append(out, s)
+				}
+			}
+			return out
 		case []any:
 			out := make([]string, 0, len(v))
 			for _, it := range v {
-				if s := strings.TrimSpace(fmt.Sprint(it)); s != "" {
+				if s, ok := cleanLine(fmt.Sprint(it)); ok {
 					out = append(out, s)
 				}
 			}
@@ -1642,7 +1659,7 @@ func LoadNeoLexOptions(ctx context.Context, database *db.DB) metainfo.ParseOptio
 			lines := strings.Split(v, "\n")
 			out := make([]string, 0, len(lines))
 			for _, ln := range lines {
-				if s := strings.TrimSpace(ln); s != "" {
+				if s, ok := cleanLine(ln); ok {
 					out = append(out, s)
 				}
 			}
@@ -1650,12 +1667,12 @@ func LoadNeoLexOptions(ctx context.Context, database *db.DB) metainfo.ParseOptio
 		}
 		return nil
 	}
-	opts.CustomIdentifiers = readStrings("CustomIdentifiers")
-	opts.CustomReleaseGroups = readStrings("CustomReleaseGroups")
-	opts.ContentVariantRules = readStrings("ContentVariantRules")
-	opts.CustomizationMarkers = readStrings("Customization")
+	opts.CustomIdentifiers = readStrings("CustomIdentifiers", true)
+	opts.CustomReleaseGroups = readStrings("CustomReleaseGroups", false)
+	opts.ContentVariantRules = readStrings("ContentVariantRules", false)
+	opts.CustomizationMarkers = readStrings("Customization", false)
 	if len(opts.CustomizationMarkers) == 0 {
-		opts.CustomizationMarkers = readStrings("CustomizationMarkers")
+		opts.CustomizationMarkers = readStrings("CustomizationMarkers", false)
 	}
 	if raw, ok, err := database.GetConfig(ctx, "EpisodeFormatRules"); err == nil && ok && raw != nil {
 		if b, err := json.Marshal(raw); err == nil {

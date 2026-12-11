@@ -3,21 +3,18 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowUpDown,
-  Calendar,
   Check,
   CheckSquare,
   ClipboardList,
-  Clock,
   Film,
   History,
-  Moon,
+  MoreHorizontal,
   Pause,
   Play,
   Plus,
   RefreshCw,
   Search,
   SlidersHorizontal,
-  Sparkles,
   Trash2,
   Tv,
   X,
@@ -25,6 +22,7 @@ import {
 import {
   Badge,
   Button,
+  DangerConfirmDialog,
   Dialog,
   DialogBody,
   DialogContent,
@@ -32,6 +30,11 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
   EmptyState,
   HeaderTab,
   Input,
@@ -40,7 +43,6 @@ import {
   PopoverTrigger,
   ProgressiveGrid,
   Skeleton,
-  StatusDot,
   Surface,
   cn,
   toast,
@@ -55,11 +57,8 @@ import { SubscribeFilesDialog } from './SubscribeFilesDialog'
 import { SubscribeFormDialog } from './SubscribeFormDialog'
 import { SubscribeVersionsDialog } from './SubscribeVersionsDialog'
 import {
-  formatCountdownLabel,
   getInFlightEpisodes,
-  getNextAirInfo,
   getNextToggleState,
-  getSubscribeStateMeta,
   normalizeDecisionHistory,
   type NormalizedDecisionCandidate,
 } from './normalizeSubscribe'
@@ -72,23 +71,6 @@ import {
 
 export interface SubscribePageProps {
   defaultMediaType?: 'movie' | 'tv'
-}
-
-interface CalendarEntry {
-  subscribeId: number
-  name: string
-  season?: number
-  state: string
-  subscribe?: SubscribeItem
-  calendar?: SubscribeCalendarItem
-  nextAirDate?: string
-  countdownDays?: number
-  unairedEpisodes: number[]
-  targetEpisodes: number[]
-  inFlightEpisodes: number[]
-  dormant: boolean
-  shouldSearch: boolean
-  reason?: string
 }
 
 interface SubscribeHistoryItem {
@@ -104,8 +86,6 @@ interface SubscribeHistoryItem {
   episode_group?: string
   total_episode?: number
 }
-
-const UNKNOWN_AIR_DATE_KEY = '待定 / 已完结洗版待机'
 
 const STATE_FILTER_OPTIONS: Array<{ value: SubscribeStateFilter; label: string }> = [
   { value: 'all', label: '全部状态' },
@@ -201,8 +181,6 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
   const openLogModal = useUIStore(s => s.openLogModal)
   const isMobile = useIsMobileViewport()
 
-  // 顶栏 Tab：我的订阅 / 播出日历
-  const [activeTab, setActiveTab] = useState<'mysub' | 'calendar'>('mysub')
   const [mediaTypeFilter, setMediaTypeFilter] = useState<SubscribeMediaTypeFilter>(() =>
     mapDefaultMediaType(defaultMediaType),
   )
@@ -211,6 +189,14 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
   useEffect(() => {
     setMediaTypeFilter(mapDefaultMediaType(defaultMediaType))
   }, [defaultMediaType])
+
+  // 兼容旧链接：若仍带 ?tab=calendar，自动重定向至独立「播出日历」页面
+  const queryTab = searchParams.get('tab')
+  useEffect(() => {
+    if (queryTab === 'calendar') {
+      navigate('/calendar', { replace: true })
+    }
+  }, [queryTab, navigate])
 
   // 筛选与排序（含原生 HTML5 Drag-and-Drop 自定义排序）
   const [searchKeyword, setSearchKeyword] = useState('')
@@ -240,6 +226,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
   const [confirmBusy, setConfirmBusy] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [historyType, setHistoryType] = useState<'all' | '电影' | '电视剧'>('all')
+  const [pendingDeleteHistory, setPendingDeleteHistory] = useState<SubscribeHistoryItem | null>(null)
   const [decisionSubRef, setDecisionSubRef] = useState<SubscribeItem | null>(null)
   const [releasingCandId, setReleasingCandId] = useState<string | null>(null)
   const handledQueryIdRef = useRef<string | null>(null)
@@ -278,6 +265,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
       const res = await api.get<SubscribeCalendarItem[] | { data?: SubscribeCalendarItem[] }>('subscribe/calendar')
       return Array.isArray(res) ? res : res?.data || []
     },
+    enabled: mediaTypeFilter !== '电影',
   })
 
   const historyQuery = useQuery({
@@ -395,6 +383,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         return
       }
       toast.success('已删除订阅历史记录')
+      setPendingDeleteHistory(null)
       void queryClient.invalidateQueries({ queryKey: ['subscribe', 'history'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '删除订阅历史失败'),
@@ -450,7 +439,6 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
     const matched = allSubs.find(s => String(s.id) === queryId)
     if (matched) {
       handledQueryIdRef.current = queryId
-      setActiveTab('mysub')
       setEditingSub(matched)
     }
   }, [queryId, allSubs])
@@ -584,83 +572,6 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
   const openDecisionDrawer = (sub: SubscribeItem) => {
     setDecisionSubRef(sub)
   }
-
-  // 融合 subscribe/list 与 subscribe/calendar，按播出日期分组（日历视图）
-  const calendarGroups = useMemo(() => {
-    const subById = new Map<number, SubscribeItem>()
-    for (const s of allSubs) {
-      subById.set(s.id, s)
-    }
-
-    const scopedSubs = mediaTypeFilter === 'all' ? allSubs : allSubs.filter(s => s.type === mediaTypeFilter)
-    const entries: CalendarEntry[] = []
-    const seenIds = new Set<number>()
-
-    for (const sub of scopedSubs) {
-      seenIds.add(sub.id)
-      const cal = calendarBySubId.get(sub.id)
-      const airInfo = getNextAirInfo(sub, cal)
-      const plan = cal?.plan
-      entries.push({
-        subscribeId: sub.id,
-        name: sub.name,
-        season: sub.season ?? cal?.season,
-        state: sub.state || cal?.state || 'R',
-        subscribe: sub,
-        calendar: cal,
-        nextAirDate: airInfo.nextAirDate,
-        countdownDays: airInfo.countdownDays,
-        unairedEpisodes: Array.isArray(plan?.unaired_episodes)
-          ? plan.unaired_episodes
-          : airInfo.nextAirEpisode
-            ? [airInfo.nextAirEpisode]
-            : [],
-        targetEpisodes: Array.isArray(plan?.target_episodes) ? plan.target_episodes : [],
-        inFlightEpisodes: getInFlightEpisodes(sub),
-        dormant: Boolean(plan?.dormant),
-        shouldSearch: Boolean(plan?.should_search),
-        reason: plan?.reason,
-      })
-    }
-
-    if (mediaTypeFilter === 'all') {
-      for (const cal of calendarQuery.data || []) {
-        if (seenIds.has(cal.subscribe_id)) continue
-        const sub = subById.get(cal.subscribe_id)
-        const plan = cal.plan
-        entries.push({
-          subscribeId: cal.subscribe_id,
-          name: cal.name,
-          season: cal.season,
-          state: cal.state || 'R',
-          subscribe: sub,
-          calendar: cal,
-          nextAirDate: plan?.next_air_date || undefined,
-          countdownDays: plan?.countdown_days,
-          unairedEpisodes: Array.isArray(plan?.unaired_episodes) ? plan.unaired_episodes : [],
-          targetEpisodes: Array.isArray(plan?.target_episodes) ? plan.target_episodes : [],
-          inFlightEpisodes: getInFlightEpisodes(sub),
-          dormant: Boolean(plan?.dormant),
-          shouldSearch: Boolean(plan?.should_search),
-          reason: plan?.reason,
-        })
-      }
-    }
-
-    const map = new Map<string, CalendarEntry[]>()
-    for (const entry of entries) {
-      const dateKey = entry.nextAirDate ? entry.nextAirDate.slice(0, 10) : UNKNOWN_AIR_DATE_KEY
-      const arr = map.get(dateKey) || []
-      arr.push(entry)
-      map.set(dateKey, arr)
-    }
-
-    return Array.from(map.entries()).sort(([a], [b]) => {
-      if (a === UNKNOWN_AIR_DATE_KEY) return 1
-      if (b === UNKNOWN_AIR_DATE_KEY) return -1
-      return a.localeCompare(b)
-    })
-  }, [allSubs, mediaTypeFilter, calendarBySubId, calendarQuery.data])
 
   const activeFilterCount =
     (searchKeyword.trim() ? 1 : 0) +
@@ -833,14 +744,8 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         icon: mediaTypeFilter === '电影' ? <Film /> : <Tv />,
         badge: filteredSubs.length,
       },
-      {
-        value: 'calendar',
-        label: '播出日历',
-        icon: <Calendar />,
-        badge: calendarGroups.reduce((sum, [, arr]) => sum + arr.length, 0) || undefined,
-      },
     ],
-    [mediaTypeFilter, filteredSubs.length, calendarGroups],
+    [mediaTypeFilter, filteredSubs.length],
   )
 
   const activeDecisionInFlight = activeDecisionSub ? getInFlightEpisodes(activeDecisionSub) : []
@@ -851,8 +756,8 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
       {/* 1:1 复刻旧版顶栏 HeaderTab（自动挂入吸顶第二行 Portal，测试环境自动内联） */}
       <HeaderTab
         items={headerTabItems}
-        value={activeTab}
-        onChange={v => setActiveTab(v as 'mysub' | 'calendar')}
+        value="mysub"
+        onChange={() => {}}
         append={
           <>
             <Button
@@ -867,37 +772,6 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
               <span className="hidden sm:inline">新建订阅</span>
             </Button>
 
-            <Button
-              variant="secondary"
-              size="sm"
-              loading={refreshMut.isPending}
-              onClick={() => refreshMut.mutate()}
-              title="刷新订阅与立即巡检补搜"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">刷新订阅</span>
-            </Button>
-
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => setDefaultRuleOpen(true)}
-              title="配置新建订阅时自动应用的默认规则模板"
-            >
-              <ClipboardList className="h-3.5 w-3.5" />
-              <span className="hidden lg:inline">默认订阅规则</span>
-            </Button>
-
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => setHistoryOpen(true)}
-              title="查看历史订阅记录"
-            >
-              <History className="h-3.5 w-3.5" />
-              <span className="hidden md:inline">订阅历史</span>
-            </Button>
-
             {/* 筛选与排序 Popover */}
             <Popover open={filterOpen} onOpenChange={setFilterOpen}>
               <PopoverTrigger asChild>
@@ -909,7 +783,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                   <SlidersHorizontal className="h-3.5 w-3.5" />
                   <span className="hidden md:inline">筛选</span>
                   {activeFilterCount > 0 && (
-                    <span className="h-4 min-w-4 px-1 rounded bg-[var(--accent-primary)] text-[var(--accent-fg)] text-[10px] font-semibold inline-flex items-center justify-center tabular-nums">
+                    <span className="h-4 min-w-4 px-1 rounded bg-[var(--accent-primary)] text-[var(--accent-fg)] text-[11px] font-semibold inline-flex items-center justify-center tabular-nums">
                       {activeFilterCount}
                     </span>
                   )}
@@ -922,6 +796,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                   <Input
                     value={searchKeyword}
                     onChange={e => setSearchKeyword(e.target.value)}
+                    aria-label="搜索订阅片名、备注或规则组"
                     placeholder="搜索片名 / 备注 / 规则组..."
                     className="pl-8 pr-7 h-8 text-xs"
                   />
@@ -954,7 +829,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                         onClick={() => setMediaTypeFilter(opt.value)}
                         className={cn(
                           'mp-tile h-7 rounded-[7px] text-xs cursor-pointer',
-                          mediaTypeFilter === opt.value && 'is-selected text-[var(--accent-primary)] font-medium',
+                          mediaTypeFilter === opt.value && 'is-selected text-[var(--accent-text)] font-medium',
                         )}
                       >
                         {opt.label}
@@ -974,7 +849,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                         onClick={() => setStateFilter(opt.value)}
                         className={cn(
                           'mp-tile h-7 px-2 rounded-[7px] text-xs flex items-center justify-between cursor-pointer',
-                          stateFilter === opt.value && 'is-selected text-[var(--accent-primary)] font-medium',
+                          stateFilter === opt.value && 'is-selected text-[var(--accent-text)] font-medium',
                         )}
                       >
                         <span className="truncate">{opt.label}</span>
@@ -995,7 +870,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                         onClick={() => setSortBy(opt.value)}
                         className={cn(
                           'mp-tile w-full h-7 px-2.5 rounded-[7px] text-xs flex items-center justify-between cursor-pointer',
-                          sortBy === opt.value && 'is-selected text-[var(--accent-primary)] font-medium',
+                          sortBy === opt.value && 'is-selected text-[var(--accent-text)] font-medium',
                         )}
                       >
                         <span>{opt.label}</span>
@@ -1024,54 +899,70 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
               </PopoverContent>
             </Popover>
 
-            {/* 拖拽自定义排序开关（与批量模式互斥） */}
-            {activeTab === 'mysub' && (
-              <Button
-                variant={sortMode ? 'primary' : 'secondary'}
-                size="sm"
-                title={sortMode ? '退出拖拽排序模式' : '开启自定义拖拽排序'}
-                onClick={() => {
-                  const next = !sortMode
-                  if (next) {
-                    if (batchMode) exitBatchMode()
-                    setSortBy('custom')
-                  }
-                  setSortMode(next)
-                }}
-              >
-                <ArrowUpDown className="h-3.5 w-3.5" />
-                <span className="hidden lg:inline">{sortMode ? '完成排序' : '排序'}</span>
-              </Button>
-            )}
-
-            {/* 批量管理开关 */}
-            {activeTab === 'mysub' && (
-              <Button
-                variant={batchMode ? 'primary' : 'secondary'}
-                size="sm"
-                title="批量管理"
-                onClick={() => {
-                  if (batchMode) {
-                    exitBatchMode()
-                  } else {
-                    setSortMode(false)
-                    setBatchMode(true)
-                  }
-                }}
-              >
-                <CheckSquare className="h-3.5 w-3.5" />
-                <span className="hidden md:inline">{batchMode ? '退出批量' : '批量'}</span>
-              </Button>
-            )}
+            {/* 更多操作菜单（收敛：默认规则 / 订阅历史 / 刷新 / 排序 / 批量管理） */}
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  variant={sortMode || batchMode ? 'primary' : 'secondary'}
+                  size="sm"
+                  aria-label="订阅工具菜单"
+                  title="更多操作"
+                >
+                  <MoreHorizontal className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">更多</span>
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem onSelect={() => refreshMut.mutate()} disabled={refreshMut.isPending}>
+                  <RefreshCw className={cn('h-3.5 w-3.5', refreshMut.isPending && 'animate-spin')} />
+                  刷新订阅
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => setDefaultRuleOpen(true)}>
+                  <ClipboardList className="h-3.5 w-3.5" />
+                  默认订阅规则
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => setHistoryOpen(true)}>
+                  <History className="h-3.5 w-3.5" />
+                  订阅历史
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  onSelect={() => {
+                    const next = !sortMode
+                    if (next) {
+                      if (batchMode) exitBatchMode()
+                      setSortBy('custom')
+                    }
+                    setSortMode(next)
+                  }}
+                >
+                  <ArrowUpDown className="h-3.5 w-3.5" />
+                  {sortMode ? '完成排序' : '排序'}
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  onSelect={() => {
+                    if (batchMode) {
+                      exitBatchMode()
+                    } else {
+                      setSortMode(false)
+                      setBatchMode(true)
+                    }
+                  }}
+                >
+                  <CheckSquare className="h-3.5 w-3.5" />
+                  {batchMode ? '退出批量管理' : '批量管理'}
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
           </>
         }
       />
 
       {/* 拖拽排序提示条 */}
-      {sortMode && activeTab === 'mysub' && (
+      {sortMode && (
         <div className="mp-well px-3.5 py-2 flex items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2 text-[var(--fg-secondary)]">
-            <ArrowUpDown className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+            <ArrowUpDown className="h-3.5 w-3.5 text-[var(--accent-text)]" />
             <span>拖动订阅卡片调整展示顺序，放手后自动同步至服务器</span>
           </div>
           <Button size="xs" variant="primary" onClick={() => setSortMode(false)}>
@@ -1081,7 +972,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
       )}
 
       {/* 批量管理动作条 (.mp-batch-bar) */}
-      {batchMode && activeTab === 'mysub' && (
+      {batchMode && (
         <div className="mp-batch-bar flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex items-center gap-2 text-xs text-[var(--fg-secondary)] tabular-nums">
             <Badge tone="accent">已选 {selectedIds.length} / {filteredSubs.length} 项</Badge>
@@ -1124,251 +1015,120 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         </div>
       )}
 
-      {/* ==================== Tab 1: 我的订阅 ==================== */}
-      {activeTab === 'mysub' && (
-        listQuery.isLoading ? (
-          <ProgressiveGrid minItemWidth={isMobile ? 148 : 240} gap={isMobile ? 10 : 16}>
-            {Array.from({ length: 8 }).map((_, i) => (
-              <Skeleton key={i} className="h-[150px] w-full rounded-xl" />
-            ))}
-          </ProgressiveGrid>
-        ) : filteredSubs.length === 0 ? (
-          <Surface>
-            <EmptyState
-              icon={<Film className="h-8 w-8" />}
-              title={allSubs.length > 0 ? '没有符合筛选条件的订阅' : '暂无订阅'}
-              description={
-                allSubs.length > 0
-                  ? '可尝试清空关键词或切换订阅状态筛选'
-                  : '前往发现页找片，或点击右上角新建订阅'
-              }
-              action={
-                allSubs.length > 0 ? (
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => {
-                      setSearchKeyword('')
-                      setStateFilter('all')
-                      setMediaTypeFilter('all')
-                    }}
-                  >
-                    清除全部筛选
-                  </Button>
-                ) : (
-                  <div className="flex items-center gap-2">
-                    <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
-                      <Plus className="h-3.5 w-3.5" />
-                      新建订阅
-                    </Button>
-                    <Button asChild variant="secondary" size="sm">
-                      <Link to="/discover">前往发现页</Link>
-                    </Button>
-                  </div>
-                )
-              }
-            />
-          </Surface>
-        ) : isMobile ? (
-          <div className="grid grid-cols-2 gap-2.5">
-            {filteredSubs.map(sub => (
-              <SubscribeCard
-                key={sub.id}
-                subscribe={sub}
-                calendarItem={calendarBySubId.get(sub.id)}
-                batchMode={batchMode}
-                selected={selectedIds.includes(sub.id)}
-                sortMode={sortMode}
-                isDragOver={dragOverSubId === sub.id}
-                isMobile
-                onSelectToggle={toggleSelectSub}
-                onOpenDecision={openDecisionDrawer}
-                onEdit={s => openEditWithVersion(s)}
-                onForceSearch={s => searchNowMut.mutate(s.id)}
-                onForceReSearch={s => forceReSearchMut.mutate(s.id)}
-                onViewFiles={setFilesSubRef}
-                onManageVersions={setVersionsSubRef}
-                onAddVersion={s => openEditWithVersion(s, undefined, true)}
-                onToggleState={s => toggleStateMut.mutate(s)}
-                onDelete={handleDeleteSub}
-                onRecomputeProgress={handleRecomputeProgress}
-                onClearProgress={handleClearProgress}
-                onOpenMediaDetail={route => navigate(route)}
-                onOpenLogs={traceId => openLogModal({ scope: 'subscribe', traceId })}
-                onDragStart={handleCardDragStart}
-                onDragOver={handleCardDragOver}
-                onDrop={handleCardDrop}
-                onDragEnd={handleCardDragEnd}
-              />
-            ))}
-          </div>
-        ) : (
-          <ProgressiveGrid minItemWidth={240} gap={16}>
-            {filteredSubs.map(sub => (
-              <SubscribeCard
-                key={sub.id}
-                subscribe={sub}
-                calendarItem={calendarBySubId.get(sub.id)}
-                batchMode={batchMode}
-                selected={selectedIds.includes(sub.id)}
-                sortMode={sortMode}
-                isDragOver={dragOverSubId === sub.id}
-                isMobile={false}
-                onSelectToggle={toggleSelectSub}
-                onOpenDecision={openDecisionDrawer}
-                onEdit={s => openEditWithVersion(s)}
-                onForceSearch={s => searchNowMut.mutate(s.id)}
-                onForceReSearch={s => forceReSearchMut.mutate(s.id)}
-                onViewFiles={setFilesSubRef}
-                onManageVersions={setVersionsSubRef}
-                onAddVersion={s => openEditWithVersion(s, undefined, true)}
-                onToggleState={s => toggleStateMut.mutate(s)}
-                onDelete={handleDeleteSub}
-                onRecomputeProgress={handleRecomputeProgress}
-                onClearProgress={handleClearProgress}
-                onOpenMediaDetail={route => navigate(route)}
-                onOpenLogs={traceId => openLogModal({ scope: 'subscribe', traceId })}
-                onDragStart={handleCardDragStart}
-                onDragOver={handleCardDragOver}
-                onDrop={handleCardDrop}
-                onDragEnd={handleCardDragEnd}
-              />
-            ))}
-          </ProgressiveGrid>
-        )
-      )}
-
-      {/* ==================== Tab 2: 播出日历 ==================== */}
-      {activeTab === 'calendar' && (
-        calendarQuery.isLoading && calendarGroups.length === 0 ? (
-          <div className="space-y-3">
-            <Skeleton className="h-32 w-full rounded-xl" />
-            <Skeleton className="h-32 w-full rounded-xl" />
-          </div>
-        ) : calendarGroups.length === 0 ? (
-          <Surface>
-            <EmptyState
-              icon={<Calendar className="h-8 w-8" />}
-              title="暂无播出排期"
-              description="添加剧集订阅后将按播出日历自动排期与休眠调度"
-              action={
-                <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
-                  新建订阅
+      {/* ==================== 我的订阅列表 ==================== */}
+      {listQuery.isLoading ? (
+        <ProgressiveGrid
+          minItemWidth={isMobile ? 148 : 240}
+          gap={isMobile ? 10 : 16}
+          className="auto-rows-fr items-stretch"
+        >
+          {Array.from({ length: 8 }).map((_, i) => (
+            <Skeleton key={i} className="h-[142px] w-full rounded-xl" />
+          ))}
+        </ProgressiveGrid>
+      ) : filteredSubs.length === 0 ? (
+        <Surface>
+          <EmptyState
+            icon={<Film className="h-8 w-8" />}
+            title={allSubs.length > 0 ? '没有符合筛选条件的订阅' : '暂无订阅'}
+            description={
+              allSubs.length > 0
+                ? '可尝试清空关键词或切换订阅状态筛选'
+                : '前往发现页找片，或点击右上角新建订阅'
+            }
+            action={
+              allSubs.length > 0 ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    setSearchKeyword('')
+                    setStateFilter('all')
+                    setMediaTypeFilter('all')
+                  }}
+                >
+                  清除全部筛选
                 </Button>
-              }
+              ) : (
+                <div className="flex items-center gap-2">
+                  <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
+                    <Plus className="h-3.5 w-3.5" />
+                    新建订阅
+                  </Button>
+                  <Button asChild variant="secondary" size="sm">
+                    <Link to="/discover">前往发现页</Link>
+                  </Button>
+                </div>
+              )
+            }
+          />
+        </Surface>
+      ) : isMobile ? (
+        <div className="grid grid-cols-2 gap-2.5 auto-rows-fr items-stretch">
+          {filteredSubs.map(sub => (
+            <SubscribeCard
+              key={sub.id}
+              subscribe={sub}
+              calendarItem={calendarBySubId.get(sub.id)}
+              batchMode={batchMode}
+              selected={selectedIds.includes(sub.id)}
+              sortMode={sortMode}
+              isDragOver={dragOverSubId === sub.id}
+              isMobile
+              onSelectToggle={toggleSelectSub}
+              onOpenDecision={openDecisionDrawer}
+              onEdit={s => openEditWithVersion(s)}
+              onForceSearch={s => searchNowMut.mutate(s.id)}
+              onForceReSearch={s => forceReSearchMut.mutate(s.id)}
+              onViewFiles={setFilesSubRef}
+              onManageVersions={setVersionsSubRef}
+              onAddVersion={s => openEditWithVersion(s, undefined, true)}
+              onToggleState={s => toggleStateMut.mutate(s)}
+              onDelete={handleDeleteSub}
+              onRecomputeProgress={handleRecomputeProgress}
+              onClearProgress={handleClearProgress}
+              onOpenMediaDetail={route => navigate(route)}
+              onOpenLogs={traceId => openLogModal({ scope: 'subscribe', traceId })}
+              onDragStart={handleCardDragStart}
+              onDragOver={handleCardDragOver}
+              onDrop={handleCardDrop}
+              onDragEnd={handleCardDragEnd}
             />
-          </Surface>
-        ) : (
-          <div className="space-y-3">
-            {calendarGroups.map(([dateKey, groupEntries]) => (
-              <Surface key={dateKey} padding="md" className="space-y-2.5">
-                <div className="flex items-center justify-between border-b border-[var(--border-hairline)] pb-2">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-semibold font-mono text-[var(--fg-primary)]">{dateKey}</span>
-                    {dateKey !== UNKNOWN_AIR_DATE_KEY && groupEntries[0]?.countdownDays !== undefined && (
-                      <Badge tone="accent">{formatCountdownLabel(groupEntries[0].countdownDays)}</Badge>
-                    )}
-                  </div>
-                  <Badge tone="neutral">{groupEntries.length} 部</Badge>
-                </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
-                  {groupEntries.map(entry => {
-                    const st = getSubscribeStateMeta(entry.state)
-                    const countdownText = formatCountdownLabel(entry.countdownDays)
-                    const unairedRange = formatEpisodeNumbersRange(entry.unairedEpisodes)
-                    const targetRange = formatEpisodeNumbersRange(entry.targetEpisodes)
-                    const inFlightRange = formatEpisodeNumbersRange(entry.inFlightEpisodes)
-                    return (
-                      <div
-                        key={entry.subscribeId}
-                        className="mp-tile p-3 flex flex-col justify-between gap-2.5 overflow-hidden min-w-0"
-                      >
-                        <div className="flex items-start justify-between gap-2 min-w-0">
-                          <div className="flex-1 min-w-0 space-y-1.5">
-                            <div className="flex items-center gap-1.5 min-w-0">
-                              <StatusDot status={st.dot} pulse={st.pulse} />
-                              <span className="text-[13px] font-medium text-[var(--fg-primary)] truncate">
-                                {entry.name}
-                              </span>
-                              {entry.season ? (
-                                <span className="font-mono text-xs text-[var(--accent-primary)] shrink-0">
-                                  S{String(entry.season).padStart(2, '0')}
-                                </span>
-                              ) : null}
-                            </div>
-                            <div className="flex items-center gap-1.5 flex-wrap min-w-0 max-w-full">
-                              {st.badgeText && (
-                                <Badge tone={st.badgeTone} className={st.isHold ? 'gap-1' : undefined}>
-                                  {st.isHold && <Sparkles className="h-2.5 w-2.5" />}
-                                  {st.badgeText}
-                                </Badge>
-                              )}
-                              {countdownText && (
-                                <Badge tone="neutral" className="gap-1">
-                                  <Clock className="h-2.5 w-2.5" />
-                                  {countdownText}
-                                </Badge>
-                              )}
-                              {unairedRange.short && (
-                                <Badge
-                                  tone="accent"
-                                  title={`待播 ${unairedRange.full}`}
-                                  className="min-w-0 max-w-full"
-                                >
-                                  <span className="truncate">待播 {unairedRange.short}</span>
-                                </Badge>
-                              )}
-                              {targetRange.short && (
-                                <Badge
-                                  tone="warn"
-                                  title={`待补 ${targetRange.full}`}
-                                  className="min-w-0 max-w-full"
-                                >
-                                  <span className="truncate">待补 {targetRange.short}</span>
-                                </Badge>
-                              )}
-                              {inFlightRange.short && (
-                                <Badge
-                                  tone="ok"
-                                  title={`在途 ${inFlightRange.full}`}
-                                  className="min-w-0 max-w-full"
-                                >
-                                  <span className="truncate">在途 {inFlightRange.short}</span>
-                                </Badge>
-                              )}
-                              {entry.dormant && (
-                                <Badge tone="neutral" className="gap-1">
-                                  <Moon className="h-2.5 w-2.5" />
-                                  休眠中
-                                </Badge>
-                              )}
-                              {!entry.dormant && entry.shouldSearch && <Badge tone="ok">待补搜</Badge>}
-                            </div>
-                          </div>
-                          {entry.subscribe && (
-                            <Button
-                              size="xs"
-                              variant="secondary"
-                              className="shrink-0"
-                              onClick={() => openDecisionDrawer(entry.subscribe!)}
-                            >
-                              决策卡
-                            </Button>
-                          )}
-                        </div>
-                        {entry.reason && (
-                          <div className="text-[11px] text-[var(--fg-secondary)] border-t border-[var(--mp-hairline)] pt-2 leading-4">
-                            {entry.reason}
-                          </div>
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
-              </Surface>
-            ))}
-          </div>
-        )
+          ))}
+        </div>
+      ) : (
+        <ProgressiveGrid minItemWidth={240} gap={16} className="auto-rows-fr items-stretch">
+          {filteredSubs.map(sub => (
+            <SubscribeCard
+              key={sub.id}
+              subscribe={sub}
+              calendarItem={calendarBySubId.get(sub.id)}
+              batchMode={batchMode}
+              selected={selectedIds.includes(sub.id)}
+              sortMode={sortMode}
+              isDragOver={dragOverSubId === sub.id}
+              isMobile={false}
+              onSelectToggle={toggleSelectSub}
+              onOpenDecision={openDecisionDrawer}
+              onEdit={s => openEditWithVersion(s)}
+              onForceSearch={s => searchNowMut.mutate(s.id)}
+              onForceReSearch={s => forceReSearchMut.mutate(s.id)}
+              onViewFiles={setFilesSubRef}
+              onManageVersions={setVersionsSubRef}
+              onAddVersion={s => openEditWithVersion(s, undefined, true)}
+              onToggleState={s => toggleStateMut.mutate(s)}
+              onDelete={handleDeleteSub}
+              onRecomputeProgress={handleRecomputeProgress}
+              onClearProgress={handleClearProgress}
+              onOpenMediaDetail={route => navigate(route)}
+              onOpenLogs={traceId => openLogModal({ scope: 'subscribe', traceId })}
+              onDragStart={handleCardDragStart}
+              onDragOver={handleCardDragOver}
+              onDrop={handleCardDrop}
+              onDragEnd={handleCardDragEnd}
+            />
+          ))}
+        </ProgressiveGrid>
       )}
 
       {/* ==================== 居中决策追踪弹窗 ==================== */}
@@ -1472,7 +1232,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                                   `/media/tmdb:${item.tmdbid}?type=${encodeURIComponent(item.type || '电视剧')}`,
                                 )
                               }}
-                              className="text-xs font-semibold text-[var(--fg-primary)] hover:text-[var(--accent-primary)] truncate cursor-pointer text-left"
+                              className="text-xs font-semibold text-[var(--fg-primary)] hover:text-[var(--accent-text)] truncate cursor-pointer text-left"
                             >
                               {item.name}
                             </button>
@@ -1505,7 +1265,8 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                       variant="ghost"
                       className="text-[var(--status-err)] hover:bg-[var(--status-err-soft)] shrink-0"
                       loading={deleteHistoryMut.isPending && deleteHistoryMut.variables === item.id}
-                      onClick={() => deleteHistoryMut.mutate(item.id)}
+                      onClick={() => setPendingDeleteHistory(item)}
+                      aria-label={`删除订阅历史 ${item.name}`}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                       删除
@@ -1564,6 +1325,25 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         open={Boolean(filesSubRef)}
         onOpenChange={open => (!open ? setFilesSubRef(null) : undefined)}
         subscribe={filesSubRef}
+      />
+
+      {/* 删除订阅历史危险确认弹窗 */}
+      <DangerConfirmDialog
+        open={Boolean(pendingDeleteHistory)}
+        onOpenChange={open => {
+          if (!open && !deleteHistoryMut.isPending) setPendingDeleteHistory(null)
+        }}
+        title={pendingDeleteHistory ? `删除订阅历史「${pendingDeleteHistory.name}」？` : '删除订阅历史？'}
+        impacts={[
+          '将从订阅历史中永久移除该条归档记录',
+          '删除后无法恢复历史归档条目',
+        ]}
+        confirmText="删除历史"
+        loading={deleteHistoryMut.isPending}
+        onConfirm={() => {
+          if (!pendingDeleteHistory) return
+          deleteHistoryMut.mutate(pendingDeleteHistory.id)
+        }}
       />
 
       {/* 统一应用内确认弹窗（彻底消除全部 window.confirm） */}

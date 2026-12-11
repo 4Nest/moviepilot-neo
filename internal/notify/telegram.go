@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -39,6 +40,7 @@ type TelegramConfig struct {
 	RichCooldown       time.Duration
 	PollTimeoutSec     int
 	HTTPClient         *http.Client
+	Logger             *slog.Logger
 }
 
 // IngestLink 表示从用户 Telegram 消息中自动识别出的磁力 / ed2k / 115 分享链接。
@@ -238,6 +240,7 @@ type TelegramClient struct {
 	richCooldown  time.Duration
 	pollTimeout   int
 	client        *http.Client
+	logger        *slog.Logger
 
 	mu                sync.RWMutex
 	richDisabledUntil time.Time
@@ -278,6 +281,7 @@ func NewTelegramClient(cfg TelegramConfig) *TelegramClient {
 		richCooldown:  cooldown,
 		pollTimeout:   pollSec,
 		client:        hc,
+		logger:        cfg.Logger,
 		nowFn:         time.Now,
 	}
 }
@@ -574,8 +578,8 @@ func (t *TelegramClient) Send(ctx context.Context, msg domain.NotificationMessag
 
 	var fallbackRichHTML string
 
-	// 1. 若未强制普通模式、已启用 Rich Message 且未触发旧网关熔断，优先尝试 sendRichMessage
-	if !msg.ForcePlain && t.richEnabled && !t.IsRichCircuitOpen() {
+	// 1. 若未强制普通模式、已启用 Rich Message（或显式 ForceRich）且未触发旧网关熔断，优先尝试 sendRichMessage
+	if !msg.ForcePlain && (t.richEnabled || msg.ForceRich) && !t.IsRichCircuitOpen() {
 		prepared := BuildRichMessageContent(msg, len(imgBytes) > 0, richButtons, true)
 		fallbackRichHTML = prepared.FallbackHTML
 
@@ -588,8 +592,18 @@ func (t *TelegramClient) Send(ctx context.Context, msg domain.NotificationMessag
 			return "", rerr
 		}
 		// 404/501/不支持 Rich -> 触发 10 分钟熔断冷却
+		tripped := false
 		if isRichUnsupportedErr(rerr) {
 			t.tripRichCircuit()
+			tripped = true
+		}
+		if t.logger != nil {
+			t.logger.WarnContext(ctx, "Telegram Rich Message 发送失败，自动降级为传统 HTML 消息",
+				"channel", t.name,
+				"circuit_tripped", tripped,
+				"sent_segments", sentCount,
+				"reason", rerr.Error(),
+			)
 		}
 		// 若首段已成功发出，不通过传统通道重发整条消息
 		if sentCount > 0 {

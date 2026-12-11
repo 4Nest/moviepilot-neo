@@ -72,9 +72,8 @@ func TestDBAdaptersRealSQLiteIntegration(t *testing.T) {
 		EpisodeGroup:       &emptyEG, // 显式清空态 ""
 		MissingEpisodes:    map[string][]int{"1": {1, 2, 3}},
 		DecisionSummary: &SubscribeDecisionHistory{
-			NextAirDate:   "2026-12-20",
-			CountdownDays: 10,
-			Rounds:        []DecisionRoundSummary{{RoundID: "r1", Trigger: "manual", TotalFound: 5}},
+			HoldMode: true,
+			Rounds:   []DecisionRoundSummary{{RoundID: "r1", Trigger: "manual", TotalFound: 5}},
 		},
 	})
 	if err != nil || subID <= 0 {
@@ -84,10 +83,10 @@ func TestDBAdaptersRealSQLiteIntegration(t *testing.T) {
 	if err != nil || loaded == nil {
 		t.Fatalf("GetSubscribe 失败: %v", err)
 	}
-	if loaded.Type != domain.MediaTypeTV || loaded.EpisodeGroup == nil || *loaded.EpisodeGroup != "" || !loaded.HoldForBestVersion {
+	if loaded.Type != domain.MediaTypeTV || loaded.EpisodeGroup == nil || *loaded.EpisodeGroup != "" || !loaded.HoldForBestVersion || loaded.Date == "" {
 		t.Fatalf("Subscribe 三态与字段回读不匹配: %+v", loaded)
 	}
-	if loaded.DecisionSummary == nil || len(loaded.DecisionSummary.Rounds) != 1 || loaded.DecisionSummary.NextAirDate != "2026-12-20" {
+	if loaded.DecisionSummary == nil || len(loaded.DecisionSummary.Rounds) != 1 || !loaded.DecisionSummary.HoldMode {
 		t.Fatalf("decision_summary 持久化回读不匹配: %+v", loaded.DecisionSummary)
 	}
 

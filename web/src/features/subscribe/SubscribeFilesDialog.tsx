@@ -203,7 +203,7 @@ export function SubscribeFilesDialog({ open, onOpenChange, subscribe }: Subscrib
                   className="w-9 aspect-[2/3] rounded object-cover border border-[var(--mp-hairline)] shrink-0"
                 />
               ) : (
-                <span className="h-9 w-9 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-primary)] inline-flex items-center justify-center shrink-0">
+                <span className="h-9 w-9 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
                   <FolderOpen className="h-4.5 w-4.5" />
                 </span>
               )}

@@ -4,6 +4,7 @@ import {
   ArrowDown,
   ArrowUp,
   Clock,
+  Copy,
   Download,
   Film,
   Folder,
@@ -23,6 +24,7 @@ import {
   Badge,
   Button,
   Checkbox,
+  DangerConfirmDialog,
   Dialog,
   DialogBody,
   DialogContent,
@@ -98,7 +100,18 @@ function getApiFailureMessage(res: unknown, fallback: string): string | null {
 
 function isTaskPaused(state?: string): boolean {
   const s = (state || '').toLowerCase()
-  return s.includes('pause') || s.includes('stop') || s.includes('queue') || s.includes('stalled') && s.includes('stop')
+  return s.includes('pause') || s.includes('stop') || s.includes('queue') || (s.includes('stalled') && s.includes('stop'))
+}
+
+function getTaskBucket(task: ExtendedDownloadingTask): 'paused' | 'seeding' | 'downloading' {
+  if (isTaskPaused(task.state)) return 'paused'
+  if (normalizeProgress(task.progress) >= 100) return 'seeding'
+  return 'downloading'
+}
+
+function copyText(text: string, label = '路径') {
+  void navigator.clipboard.writeText(text)
+  toast.success(`已复制${label}`)
 }
 
 function normalizeProgress(progress: unknown): number {
@@ -153,12 +166,16 @@ interface DownloadingCardProps {
 
 function DownloadingCard({ task, busy, deleting, onToggle, onRequestDelete }: DownloadingCardProps) {
   const [posterFailed, setPosterFailed] = useState(false)
+  const [pathExpanded, setPathExpanded] = useState(false)
 
   const posterUrl = !posterFailed ? task.media?.image || task.media?.poster || task.poster || task.image || '' : ''
   const pct = normalizeProgress(task.progress)
   const paused = isTaskPaused(task.state)
   const displayTitle = task.media?.title || task.title || task.name || '未命名任务'
   const rawTorrentName = task.name || task.title || ''
+  // 标题未识别出片名时与原始种子名重复，去重避免连续显示两行相同文件名
+  const showRawTorrentName =
+    Boolean(rawTorrentName.trim()) && rawTorrentName.trim().toLowerCase() !== displayTitle.trim().toLowerCase()
   const yearText = task.media?.year || task.year || ''
   const seText = task.season_episode || [task.media?.season, task.media?.episode].filter(Boolean).join(' ')
   const inlineMeta = [yearText, seText].filter(Boolean).join(' · ')
@@ -221,8 +238,8 @@ function DownloadingCard({ task, busy, deleting, onToggle, onRequestDelete }: Do
               </span>
             </div>
 
-            {/* 原始种子名 */}
-            {rawTorrentName && (
+            {/* 原始种子名（与标题不同才展示，防止无媒体名时重复两行） */}
+            {showRawTorrentName && (
               <p
                 className="text-[11.5px] text-[var(--fg-secondary)] leading-[1.45] line-clamp-2 break-all"
                 title={rawTorrentName}
@@ -252,14 +269,35 @@ function DownloadingCard({ task, busy, deleting, onToggle, onRequestDelete }: Do
               )}
             </div>
 
-            {/* 保存路径行 */}
+            {/* 保存路径行（title 悬停 + 点击切换完整展开 + 一键复制） */}
             {task.save_path && (
-              <div
-                className="flex items-center gap-1.5 text-[11.5px] text-[var(--fg-muted)] min-w-0"
-                title={task.save_path}
-              >
-                <Folder className="h-[13px] w-[13px] shrink-0" />
-                <span className="truncate font-mono">{task.save_path}</span>
+              <div className="flex items-start gap-1.5 text-[11.5px] text-[var(--fg-muted)] min-w-0">
+                <Folder className="h-[13px] w-[13px] shrink-0 mt-[3px]" />
+                <button
+                  type="button"
+                  onClick={() => setPathExpanded(prev => !prev)}
+                  title={`${task.save_path}（点击${pathExpanded ? '收起' : '展开'}）`}
+                  aria-label={pathExpanded ? '收起完整保存路径' : '展开完整保存路径'}
+                  aria-expanded={pathExpanded}
+                  className={cn(
+                    'flex-1 min-w-0 text-left font-mono hover:text-[var(--fg-secondary)] transition-colors cursor-pointer',
+                    pathExpanded ? 'break-all' : 'truncate',
+                  )}
+                >
+                  {task.save_path}
+                </button>
+                <button
+                  type="button"
+                  onClick={e => {
+                    e.stopPropagation()
+                    copyText(task.save_path || '', '保存路径')
+                  }}
+                  title="复制保存路径"
+                  aria-label="复制保存路径"
+                  className="h-6 w-6 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer shrink-0"
+                >
+                  <Copy className="h-3 w-3" />
+                </button>
               </div>
             )}
           </div>
@@ -306,7 +344,8 @@ function DownloadingCard({ task, busy, deleting, onToggle, onRequestDelete }: Do
               disabled={busy}
               onClick={() => onToggle(task, paused)}
               title={paused ? '继续下载' : '暂停下载'}
-              className="h-[30px] w-[30px] rounded-[8px] inline-flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent-primary)] hover:brightness-110 transition-all cursor-pointer disabled:opacity-45"
+              aria-label={`${paused ? '继续' : '暂停'} ${displayTitle}`}
+              className="h-10 w-10 md:h-[30px] md:w-[30px] rounded-[8px] inline-flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent-text)] hover:brightness-110 transition-all cursor-pointer disabled:opacity-45"
             >
               {paused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
             </button>
@@ -315,7 +354,8 @@ function DownloadingCard({ task, busy, deleting, onToggle, onRequestDelete }: Do
               disabled={busy}
               onClick={() => onRequestDelete(task)}
               title="删除任务"
-              className="h-[30px] w-[30px] rounded-[8px] inline-flex items-center justify-center bg-[var(--status-err-soft)] text-[var(--status-err)] hover:bg-[var(--status-err)] hover:text-white transition-all cursor-pointer disabled:opacity-45"
+              aria-label={`删除任务 ${displayTitle}`}
+              className="h-10 w-10 md:h-[30px] md:w-[30px] rounded-[8px] inline-flex items-center justify-center bg-[var(--status-err-soft)] text-[var(--status-err)] hover:bg-[var(--status-err)] hover:text-white transition-all cursor-pointer disabled:opacity-45"
             >
               <Trash2 className="h-3.5 w-3.5" />
             </button>
@@ -329,7 +369,7 @@ function DownloadingCard({ task, busy, deleting, onToggle, onRequestDelete }: Do
 export default function DownloadsPage() {
   const queryClient = useQueryClient()
   const [activeClient, setActiveClient] = useState<string>('')
-  const [stateFilter, setStateFilter] = useState<'all' | 'downloading' | 'paused'>('all')
+  const [stateFilter, setStateFilter] = useState<'all' | 'downloading' | 'seeding' | 'paused'>('all')
   const [filterText, setFilterText] = useState('')
   const [deletingHashes, setDeletingHashes] = useState<Record<string, boolean>>({})
   const [optimisticRemoved, setOptimisticRemoved] = useState<Record<string, number>>({})
@@ -338,6 +378,7 @@ export default function DownloadsPage() {
   // 删除确认弹窗
   const [deleteTarget, setDeleteTarget] = useState<ExtendedDownloadingTask | null>(null)
   const [deleteFiles, setDeleteFiles] = useState(false)
+  const [deleteHistoryTarget, setDeleteHistoryTarget] = useState<DownloadHistoryItem | null>(null)
 
   // 添加种子弹窗（复用升级后的 AddDownloadDialog）
   const [addOpen, setAddOpen] = useState(false)
@@ -476,6 +517,7 @@ export default function DownloadsPage() {
       }
       toast.success('已删除下载历史')
       setHistoryItems(prev => prev.filter(item => item.id !== id))
+      setDeleteHistoryTarget(null)
     },
     onError: err => toast.error(err instanceof Error ? err.message : '删除失败'),
   })
@@ -506,13 +548,19 @@ export default function DownloadsPage() {
   }, [tasksQ.data, optimisticRemoved])
 
   const counts = useMemo(() => {
+    let downloading = 0
+    let seeding = 0
     let paused = 0
     for (const t of rawTasks) {
-      if (isTaskPaused(t.state)) paused += 1
+      const bucket = getTaskBucket(t)
+      if (bucket === 'paused') paused += 1
+      else if (bucket === 'seeding') seeding += 1
+      else downloading += 1
     }
     return {
       all: rawTasks.length,
-      downloading: rawTasks.length - paused,
+      downloading,
+      seeding,
       paused,
     }
   }, [rawTasks])
@@ -520,9 +568,7 @@ export default function DownloadsPage() {
   const tasks = useMemo(() => {
     const q = filterText.trim().toLowerCase()
     return rawTasks.filter(t => {
-      const paused = isTaskPaused(t.state)
-      if (stateFilter === 'paused' && !paused) return false
-      if (stateFilter === 'downloading' && paused) return false
+      if (stateFilter !== 'all' && getTaskBucket(t) !== stateFilter) return false
       if (!q) return true
       return `${t.title} ${t.name || ''} ${t.save_path || ''} ${t.site_name || ''} ${(t.tags || []).join(' ')}`
         .toLowerCase()
@@ -547,6 +593,7 @@ export default function DownloadsPage() {
               variant="secondary"
               onClick={() => void tasksQ.refetch()}
               title="刷新下载列表"
+              aria-label="刷新下载列表"
             >
               <RefreshCw className={cn('h-3.5 w-3.5', tasksQ.isFetching && 'animate-spin')} />
             </Button>
@@ -570,6 +617,7 @@ export default function DownloadsPage() {
               [
                 { id: 'all', label: '全部', count: counts.all },
                 { id: 'downloading', label: '下载中', count: counts.downloading },
+                { id: 'seeding', label: '做种中', count: counts.seeding },
                 { id: 'paused', label: '已暂停', count: counts.paused },
               ] as const
             ).map(item => {
@@ -599,6 +647,7 @@ export default function DownloadsPage() {
               value={filterText}
               onChange={e => setFilterText(e.target.value)}
               placeholder="筛选种子名称、站点或路径..."
+              aria-label="筛选种子名称、站点或路径"
               className="pl-8 h-8 text-xs"
             />
           </div>
@@ -735,6 +784,10 @@ export default function DownloadsPage() {
                     const posterSrc = !failedHistoryPosters[item.id] ? item.poster || item.image || '' : ''
                     const seLabel = `${item.seasons || ''}${item.episodes || ''}`.trim()
                     const isTv = (item.type || '').includes('电视') || (item.type || '').includes('剧') || Boolean(seLabel)
+                    const historyTitle = item.title || item.torrent_name || '未命名'
+                    const showHistoryTorrentName =
+                      Boolean(item.torrent_name?.trim()) &&
+                      item.torrent_name!.trim().toLowerCase() !== historyTitle.trim().toLowerCase()
                     return (
                       <div
                         key={item.id}
@@ -760,7 +813,7 @@ export default function DownloadsPage() {
                         <div className="min-w-0 flex-1 space-y-1.5">
                           <div className="flex items-baseline gap-1.5 flex-wrap">
                             <span className="text-[14px] font-semibold text-[var(--fg-primary)] leading-snug">
-                              {item.title || item.torrent_name || '未命名'}
+                              {historyTitle}
                             </span>
                             {item.year && (
                               <span className="text-xs text-[var(--fg-muted)] tabular-nums">({item.year})</span>
@@ -772,14 +825,14 @@ export default function DownloadsPage() {
                               {seLabel && <Badge tone="accent" className="font-mono">{seLabel}</Badge>}
                               {item.torrent_site && <Badge tone="neutral">{item.torrent_site}</Badge>}
                               {item.downloader && (
-                                <Badge tone="neutral" className="text-[10.5px]">
+                                <Badge tone="neutral" className="text-[11px]">
                                   {item.downloader}
                                 </Badge>
                               )}
                             </div>
                           )}
 
-                          {item.torrent_name && (
+                          {showHistoryTorrentName && (
                             <div
                               className="text-[11.5px] font-mono text-[var(--fg-secondary)] line-clamp-2 break-all leading-relaxed"
                               title={item.torrent_name}
@@ -798,10 +851,10 @@ export default function DownloadsPage() {
                         <div className="shrink-0">
                           <button
                             type="button"
-                            onClick={() => deleteHistoryMut.mutate(item.id)}
+                            onClick={() => setDeleteHistoryTarget(item)}
                             title="删除记录"
-                            aria-label="删除记录"
-                            className="h-7 w-7 rounded-lg inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--status-err-soft)] hover:text-[var(--status-err)] transition-colors cursor-pointer"
+                            aria-label={`删除下载历史 ${historyTitle}`}
+                            className="h-10 w-10 md:h-7 md:w-7 rounded-lg inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--status-err-soft)] hover:text-[var(--status-err)] transition-colors cursor-pointer"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
@@ -832,6 +885,23 @@ export default function DownloadsPage() {
           </DialogBody>
         </DialogContent>
       </Dialog>
+
+      {/* 删除下载历史确认弹窗 */}
+      <DangerConfirmDialog
+        open={Boolean(deleteHistoryTarget)}
+        onOpenChange={open => {
+          if (!open && !deleteHistoryMut.isPending) setDeleteHistoryTarget(null)
+        }}
+        title="删除下载历史？"
+        description={deleteHistoryTarget?.title || deleteHistoryTarget?.torrent_name || '该条下载历史记录'}
+        impacts={['仅从下载历史列表中移除该条记录', '不会删除下载器中的任务或本地磁盘文件']}
+        confirmText="删除记录"
+        loading={deleteHistoryMut.isPending}
+        onConfirm={() => {
+          if (!deleteHistoryTarget) return
+          deleteHistoryMut.mutate(deleteHistoryTarget.id)
+        }}
+      />
     </div>
   )
 }

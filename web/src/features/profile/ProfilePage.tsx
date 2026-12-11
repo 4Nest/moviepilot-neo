@@ -1,10 +1,9 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
   Camera,
-  ChevronRight,
   Copy,
   Fingerprint,
   KeyRound,
@@ -24,6 +23,7 @@ import {
 import {
   Badge,
   Button,
+  DangerConfirmDialog,
   Dialog,
   DialogBody,
   DialogContent,
@@ -34,6 +34,7 @@ import {
   EmptyState,
   Input,
   Label,
+  PageTitle,
   formatRelativeTime,
   toast,
 } from '@/design-system'
@@ -88,6 +89,7 @@ type MfaPasswordAction =
   | { kind: 'delete-passkey'; passkey: PasskeyItem }
 
 export default function ProfilePage() {
+  const uid = useId()
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const user = useAuthStore(s => s.user)
@@ -533,7 +535,9 @@ export default function ProfilePage() {
   }
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+    <div>
+      <PageTitle>个人中心</PageTitle>
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
       {/* ==================== 左 4 列：用户资料卡 ==================== */}
       <div className="lg:col-span-4 mp-card overflow-hidden">
         <div className="p-5 flex flex-col items-center text-center">
@@ -548,7 +552,7 @@ export default function ProfilePage() {
                   className="h-full w-full object-cover"
                 />
               ) : (
-                <span className="text-[32px] font-semibold text-[var(--accent-primary)] select-none">
+                <span className="text-[32px] font-semibold text-[var(--accent-text)] select-none">
                   {avatarInitial}
                 </span>
               )}
@@ -557,6 +561,7 @@ export default function ProfilePage() {
               type="button"
               onClick={() => fileInputRef.current?.click()}
               title="上传新头像"
+              aria-label="上传新头像"
               className="absolute right-0 bottom-0 h-7 w-7 rounded-full bg-[var(--accent-primary)] text-white border-2 border-[var(--bg-surface)] inline-flex items-center justify-center hover:brightness-110 transition-all cursor-pointer"
             >
               <Camera className="h-3.5 w-3.5" />
@@ -564,6 +569,7 @@ export default function ProfilePage() {
             <input
               ref={fileInputRef}
               type="file"
+              aria-label="选择头像图片"
               accept="image/png,image/jpeg,image/webp,image/gif"
               onChange={handleAvatarFileChange}
               className="hidden"
@@ -608,77 +614,6 @@ export default function ProfilePage() {
           <p className="mt-2 text-[11px] text-[var(--fg-muted)]">支持 PNG / JPG / WebP，最大 2MB</p>
         </div>
 
-        {/* 账号安全概览 */}
-        <div className="px-4 py-3.5 border-t border-[var(--mp-hairline)] space-y-1.5">
-          <div className="text-[11.5px] font-medium text-[var(--fg-muted)] px-1 pb-1">账号安全与令牌</div>
-
-          <button
-            type="button"
-            onClick={() => (activeUser?.is_otp ? openDisableOtpConfirm() : generateOtpMut.mutate())}
-            className="mp-tile w-full px-3 py-2.5 flex items-center justify-between gap-2.5 text-left cursor-pointer"
-          >
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="h-[30px] w-[30px] rounded-lg bg-[var(--status-ok-soft)] text-[var(--status-ok)] inline-flex items-center justify-center shrink-0">
-                <Smartphone className="h-4 w-4" />
-              </span>
-              <div className="min-w-0">
-                <div className="text-[13px] font-medium text-[var(--fg-primary)]">身份验证器 (OTP)</div>
-                <div className="text-[11px] text-[var(--fg-muted)]">动态 6 位口令保护</div>
-              </div>
-            </div>
-            <div className="flex items-center gap-1 shrink-0">
-              <Badge tone={activeUser?.is_otp ? 'ok' : 'neutral'}>{activeUser?.is_otp ? '已开启' : '未开启'}</Badge>
-              <ChevronRight className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setPasskeyName('')
-              setPasskeyDialogOpen(true)
-            }}
-            className="mp-tile w-full px-3 py-2.5 flex items-center justify-between gap-2.5 text-left cursor-pointer"
-          >
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="h-[30px] w-[30px] rounded-lg bg-[var(--status-info-soft)] text-[var(--status-info)] inline-flex items-center justify-center shrink-0">
-                <Fingerprint className="h-4 w-4" />
-              </span>
-              <div className="min-w-0">
-                <div className="text-[13px] font-medium text-[var(--fg-primary)]">Passkey 无密码</div>
-                <div className="text-[11px] text-[var(--fg-muted)]">WebAuthn 硬件/生物识别</div>
-              </div>
-            </div>
-            <div className="flex items-center gap-1 shrink-0">
-              <Badge tone={passkeys.length > 0 ? 'ok' : 'neutral'}>{passkeys.length} 台</Badge>
-              <ChevronRight className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
-            </div>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setCreatedPlainKey(null)
-              setCreateKeyOpen(true)
-            }}
-            className="mp-tile w-full px-3 py-2.5 flex items-center justify-between gap-2.5 text-left cursor-pointer"
-          >
-            <div className="flex items-center gap-2.5 min-w-0">
-              <span className="h-[30px] w-[30px] rounded-lg bg-[var(--accent-soft)] text-[var(--accent-primary)] inline-flex items-center justify-center shrink-0">
-                <KeyRound className="h-4 w-4" />
-              </span>
-              <div className="min-w-0">
-                <div className="text-[13px] font-medium text-[var(--fg-primary)]">个人 MCP 令牌</div>
-                <div className="text-[11px] text-[var(--fg-muted)]">mpm_ 独立权限访问密钥</div>
-              </div>
-            </div>
-            <div className="flex items-center gap-1 shrink-0">
-              <Badge tone={mcpKeys.length > 0 ? 'accent' : 'neutral'}>{mcpKeys.length}</Badge>
-              <ChevronRight className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
-            </div>
-          </button>
-        </div>
-
         {/* 快捷外观与退出入口 */}
         <div className="px-4 py-3 border-t border-[var(--mp-hairline)] grid grid-cols-2 gap-2">
           <Button size="sm" variant="secondary" onClick={() => setCustomizerOpen(true)}>
@@ -698,7 +633,7 @@ export default function ProfilePage() {
         <div className="mp-setting-card overflow-hidden">
           <div className="px-[18px] py-[14px] border-b border-[var(--mp-hairline)] flex items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
-              <div className="h-[34px] w-[34px] rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent-primary)] inline-flex items-center justify-center shrink-0">
+              <div className="h-[34px] w-[34px] rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
                 <UserIcon className="h-4 w-4" />
               </div>
               <div className="min-w-0">
@@ -715,29 +650,40 @@ export default function ProfilePage() {
           <div className="p-[18px] space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               <div>
-                <Label>用户名</Label>
-                <Input value={activeUser?.name || 'admin'} disabled className="font-mono" />
+                <Label htmlFor={`${uid}-username`}>用户名</Label>
+                <Input id={`${uid}-username`} value={activeUser?.name || 'admin'} disabled className="font-mono" />
               </div>
               <div>
-                <Label>显示昵称</Label>
-                <Input value={nickname} onChange={e => setNickname(e.target.value)} placeholder="展示昵称" />
+                <Label htmlFor={`${uid}-nickname`}>显示昵称</Label>
+                <Input
+                  id={`${uid}-nickname`}
+                  value={nickname}
+                  onChange={e => setNickname(e.target.value)}
+                  placeholder="展示昵称"
+                />
               </div>
               <div className="sm:col-span-2">
-                <Label>联系邮箱</Label>
-                <Input value={email} onChange={e => setEmail(e.target.value)} placeholder="name@example.com" />
+                <Label htmlFor={`${uid}-email`}>联系邮箱</Label>
+                <Input
+                  id={`${uid}-email`}
+                  value={email}
+                  onChange={e => setEmail(e.target.value)}
+                  placeholder="name@example.com"
+                />
               </div>
             </div>
 
             {/* 通知账号绑定区 */}
             <div className="pt-3.5 border-t border-[var(--mp-hairline)] space-y-3">
               <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--fg-secondary)]">
-                <MessageSquare className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                <MessageSquare className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                 通知渠道账号绑定（用于精准定向推送）
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
-                  <Label>企业微信用户 ID (wechat_userid)</Label>
+                  <Label htmlFor={`${uid}-wechat-userid`}>企业微信用户 ID (wechat_userid)</Label>
                   <Input
+                    id={`${uid}-wechat-userid`}
                     value={wechatUserId}
                     onChange={e => setWechatUserId(e.target.value)}
                     placeholder="企业微信成员账号 ID"
@@ -745,8 +691,9 @@ export default function ProfilePage() {
                   />
                 </div>
                 <div>
-                  <Label>Telegram 用户 ID (telegram_userid)</Label>
+                  <Label htmlFor={`${uid}-telegram-userid`}>Telegram 用户 ID (telegram_userid)</Label>
                   <Input
+                    id={`${uid}-telegram-userid`}
                     value={telegramUserId}
                     onChange={e => setTelegramUserId(e.target.value)}
                     placeholder="Telegram 数字 UserID"
@@ -760,8 +707,9 @@ export default function ProfilePage() {
               <div className="text-xs font-medium text-[var(--fg-secondary)]">修改登录密码（留空则保持不变）</div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <Label>当前密码</Label>
+                  <Label htmlFor={`${uid}-current-password`}>当前密码</Label>
                   <Input
+                    id={`${uid}-current-password`}
                     type="password"
                     value={currentPassword}
                     onChange={e => setCurrentPassword(e.target.value)}
@@ -769,8 +717,9 @@ export default function ProfilePage() {
                   />
                 </div>
                 <div>
-                  <Label>新密码</Label>
+                  <Label htmlFor={`${uid}-new-password`}>新密码</Label>
                   <Input
+                    id={`${uid}-new-password`}
                     type="password"
                     value={newPassword}
                     onChange={e => setNewPassword(e.target.value)}
@@ -778,8 +727,9 @@ export default function ProfilePage() {
                   />
                 </div>
                 <div>
-                  <Label>确认新密码</Label>
+                  <Label htmlFor={`${uid}-confirm-password`}>确认新密码</Label>
                   <Input
+                    id={`${uid}-confirm-password`}
                     type="password"
                     value={confirmPassword}
                     onChange={e => setConfirmPassword(e.target.value)}
@@ -837,6 +787,7 @@ export default function ProfilePage() {
                       toast.success('已复制 MCP 端点地址')
                     }}
                     title="复制端点"
+                    aria-label="复制 MCP 端点地址"
                   >
                     <Copy className="h-3.5 w-3.5" />
                   </Button>
@@ -850,7 +801,7 @@ export default function ProfilePage() {
                     <button
                       type="button"
                       onClick={() => navigate('/settings')}
-                      className="text-[11px] text-[var(--accent-primary)] hover:underline cursor-pointer"
+                      className="text-[11px] text-[var(--accent-text)] hover:underline cursor-pointer"
                     >
                       去系统设置管理
                     </button>
@@ -869,6 +820,7 @@ export default function ProfilePage() {
                           toast.success('已复制 API Token')
                         }}
                         title="复制 API Token"
+                        aria-label="复制系统 API Token"
                       >
                         <Copy className="h-3.5 w-3.5" />
                       </Button>
@@ -917,7 +869,13 @@ export default function ProfilePage() {
                 <Shield className="h-4 w-4" />
               </div>
               <div className="min-w-0">
-                <h2 className="text-[14.5px] font-semibold text-[var(--fg-primary)]">双重认证与 Passkey 设备</h2>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h2 className="text-[14.5px] font-semibold text-[var(--fg-primary)]">双重认证与 Passkey 设备</h2>
+                  <Badge tone={activeUser?.is_otp ? 'ok' : 'neutral'}>
+                    {activeUser?.is_otp ? 'OTP 已开启' : 'OTP 未开启'}
+                  </Badge>
+                  <Badge tone={passkeys.length > 0 ? 'ok' : 'neutral'}>Passkey {passkeys.length} 台</Badge>
+                </div>
                 <p className="text-xs text-[var(--fg-muted)] mt-0.5">管理已绑定的 TOTP 验证器与 Passkey 凭证</p>
               </div>
             </div>
@@ -961,9 +919,10 @@ export default function ProfilePage() {
                     <Button
                       size="icon"
                       variant="ghost"
-                      className="h-7 w-7"
+                      className="h-10 w-10 sm:h-7 sm:w-7"
                       onClick={() => openDeletePasskeyConfirm(pk)}
                       title="移除 Passkey"
+                      aria-label={`移除 Passkey ${pk.name}`}
                     >
                       <Trash2 className="h-3.5 w-3.5 text-[var(--status-err)]" />
                     </Button>
@@ -989,10 +948,16 @@ export default function ProfilePage() {
                   请立即复制下方令牌，关闭窗口后将无法再次查看明文。
                 </div>
                 <div className="flex items-center gap-2">
-                  <Input readOnly value={createdPlainKey} className="font-mono text-xs" />
+                  <Input
+                    readOnly
+                    value={createdPlainKey}
+                    aria-label="新签发的个人 MCP 令牌"
+                    className="font-mono text-xs"
+                  />
                   <Button
                     size="sm"
                     variant="secondary"
+                    aria-label="复制新签发的个人 MCP 令牌"
                     onClick={() => {
                       void navigator.clipboard.writeText(createdPlainKey)
                       toast.success('已复制至剪贴板')
@@ -1005,16 +970,18 @@ export default function ProfilePage() {
             ) : (
               <>
                 <div>
-                  <Label>令牌名称</Label>
+                  <Label htmlFor={`${uid}-key-name`}>令牌名称</Label>
                   <Input
+                    id={`${uid}-key-name`}
                     value={keyName}
                     onChange={e => setKeyName(e.target.value)}
                     placeholder="例如 Claude Desktop / Cursor"
                   />
                 </div>
                 <div>
-                  <Label>有效期（天）</Label>
+                  <Label htmlFor={`${uid}-key-expires`}>有效期（天）</Label>
                   <Input
+                    id={`${uid}-key-expires`}
                     type="number"
                     value={expiresDays}
                     onChange={e => setExpiresDays(e.target.value)}
@@ -1051,27 +1018,20 @@ export default function ProfilePage() {
       </Dialog>
 
       {/* 吊销令牌确认弹窗 */}
-      <Dialog open={Boolean(revokeTarget)} onOpenChange={open => (!open ? setRevokeTarget(null) : undefined)}>
-        <DialogContent size="sm">
-          <DialogHeader>
-            <DialogTitle>吊销 MCP 令牌</DialogTitle>
-            <DialogDescription>确认吊销令牌「{revokeTarget?.name}」？使用该密钥的客户端将立即失效。</DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="ghost" size="sm" onClick={() => setRevokeTarget(null)}>
-              取消
-            </Button>
-            <Button
-              variant="danger"
-              size="sm"
-              loading={revokeMcpKeyMut.isPending}
-              onClick={() => revokeTarget && revokeMcpKeyMut.mutate(revokeTarget.key_id)}
-            >
-              确认吊销
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <DangerConfirmDialog
+        open={Boolean(revokeTarget)}
+        onOpenChange={open => {
+          if (!open) setRevokeTarget(null)
+        }}
+        title="吊销 MCP 令牌？"
+        description={revokeTarget ? `确认吊销令牌「${revokeTarget.name}」？` : undefined}
+        impacts={['使用该 mpm_ 密钥的外部客户端（如 Claude Desktop / Cursor）将立即失去访问权限', '该令牌无法恢复，如需继续使用需重新签发']}
+        confirmText="吊销令牌"
+        loading={revokeMcpKeyMut.isPending}
+        onConfirm={() => {
+          if (revokeTarget) revokeMcpKeyMut.mutate(revokeTarget.key_id)
+        }}
+      />
 
       {/* 配置 OTP 弹窗（内置标准 ISO/IEC 18004 真可扫描 SVG QRCode） */}
       <Dialog open={otpOpen} onOpenChange={setOtpOpen}>
@@ -1097,6 +1057,7 @@ export default function ProfilePage() {
                   <Button
                     size="icon"
                     variant="ghost"
+                    aria-label="复制 OTP 手动密钥"
                     className="h-7 w-7 shrink-0"
                     onClick={() => {
                       void navigator.clipboard.writeText(otpSecret)
@@ -1109,8 +1070,9 @@ export default function ProfilePage() {
               </div>
             )}
             <div>
-              <Label>6 位验证码</Label>
+              <Label htmlFor={`${uid}-otp-code`}>6 位验证码</Label>
               <Input
+                id={`${uid}-otp-code`}
                 value={otpCode}
                 onChange={e => setOtpCode(e.target.value)}
                 placeholder="输入验证器显示的 6 位数字"
@@ -1140,7 +1102,7 @@ export default function ProfilePage() {
         <DialogContent size="sm">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
-              <Fingerprint className="h-4 w-4 text-[var(--accent-primary)]" />
+              <Fingerprint className="h-4 w-4 text-[var(--accent-text)]" />
               注册 Passkey 通行密钥
             </DialogTitle>
             <DialogDescription>绑定本机 Touch ID / Face ID / Windows Hello 或硬件安全密钥实现无密码登录</DialogDescription>
@@ -1162,8 +1124,9 @@ export default function ProfilePage() {
             )}
 
             <div>
-              <Label>凭证设备名称</Label>
+              <Label htmlFor={`${uid}-passkey-name`}>凭证设备名称</Label>
               <Input
+                id={`${uid}-passkey-name`}
                 value={passkeyName}
                 onChange={e => setPasskeyName(e.target.value)}
                 placeholder="例如 MacBook Touch ID / iPhone / YubiKey"
@@ -1233,8 +1196,9 @@ export default function ProfilePage() {
           </DialogHeader>
           <DialogBody className="space-y-3">
             <div>
-              <Label>当前登录密码</Label>
+              <Label htmlFor={`${uid}-mfa-confirm-password`}>当前登录密码</Label>
               <Input
+                id={`${uid}-mfa-confirm-password`}
                 type="password"
                 autoFocus
                 value={mfaConfirmPassword}
@@ -1294,6 +1258,7 @@ export default function ProfilePage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      </div>
     </div>
   )
 }

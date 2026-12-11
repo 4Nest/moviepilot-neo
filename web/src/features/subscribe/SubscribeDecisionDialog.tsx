@@ -7,7 +7,6 @@ import {
   Edit3,
   Filter,
   Info,
-  Moon,
   Pause,
   Play,
   ScrollText,
@@ -37,7 +36,6 @@ import {
   type NormalizedDecisionCandidate,
   type NormalizedDecisionHistory,
   type NormalizedDecisionRound,
-  formatCountdownLabel,
   formatEpisodesLabel,
   getRoundStatBuckets,
   getSubscribeProgress,
@@ -50,15 +48,18 @@ function getTriggerLabel(trigger?: string): string {
   switch ((trigger || '').toLowerCase()) {
     case 'manual':
       return '手动搜索'
+    case 'schedule':
+    case 'scheduled':
     case 'calendar':
-      return '开播巡检'
+    case 'cron':
+      return '定时补搜'
+    case 'new_sub':
+    case 'immediate':
+      return '新建首搜'
     case 'rss':
       return 'RSS 命中'
     case 'hold_upgrade':
       return '洗版检查'
-    case 'scheduled':
-    case 'cron':
-      return '定时巡检'
     default:
       return trigger ? trigger : '自动巡检'
   }
@@ -164,7 +165,7 @@ function getFriendlyStageMeta(stage: string, passed?: boolean): {
  */
 function buildPlainRoundVerdict(
   round: NormalizedDecisionRound | null,
-  history: NormalizedDecisionHistory,
+  _history: NormalizedDecisionHistory,
   inFlightLabel: string,
 ): { tone: 'ok' | 'info' | 'warn' | 'neutral'; title: string; detail: string } {
   if (!round) {
@@ -174,14 +175,11 @@ function buildPlainRoundVerdict(
       detail: '点击上方「立即搜索」或等待定时巡检后，这里会直观告诉你系统搜到了哪些种子、为什么选它、以及为什么跳过其它种子。',
     }
   }
-  if (round.dormant_reason) {
-    const nextAir = history.nextAirDate
-      ? `（预计下集 ${history.nextAirDate}${history.countdownDays !== undefined ? `，${formatCountdownLabel(history.countdownDays)}` : ''}）`
-      : ''
+  if (round.skip_reason) {
     return {
       tone: 'info',
-      title: '本轮已触发播出日历休眠',
-      detail: `${round.dormant_reason}${nextAir}。无需无效刷站，想立刻测试可随时点击「立即搜索」。`,
+      title: '本轮已跳过搜索',
+      detail: `${round.skip_reason}。想立刻测试可随时点击「立即搜索」。`,
     }
   }
   const stats = getRoundStatBuckets(round)
@@ -444,7 +442,7 @@ export function SubscribeDecisionDialog({
                       className={cn(
                         'shrink-0 h-7 px-2.5 rounded-lg text-xs inline-flex items-center gap-1.5 cursor-pointer tabular-nums transition-colors',
                         active
-                          ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] font-semibold'
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
                           : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
                       )}
                     >
@@ -453,7 +451,7 @@ export function SubscribeDecisionDialog({
                           'h-1.5 w-1.5 rounded-full shrink-0',
                           hasHit
                             ? 'bg-[var(--status-ok)]'
-                            : r.dormant_reason
+                            : r.skip_reason
                               ? 'bg-[var(--accent-primary)]'
                               : 'bg-[var(--fg-muted)]/60',
                         )}
@@ -474,9 +472,7 @@ export function SubscribeDecisionDialog({
             <InlineNote
               tone={verdict.tone}
               icon={
-                currentRound?.dormant_reason ? (
-                  <Moon className="h-4 w-4 shrink-0 mt-0.5" />
-                ) : verdict.tone === 'ok' ? (
+                verdict.tone === 'ok' ? (
                   <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
                 ) : verdict.tone === 'warn' ? (
                   <Filter className="h-4 w-4 shrink-0 mt-0.5" />
@@ -587,10 +583,10 @@ export function SubscribeDecisionDialog({
 
               {!currentRound || sortedCandidates.length === 0 ? (
                 <EmptyState
-                  title={currentRound?.dormant_reason ? '本轮休眠未发起站点搜索' : '暂无本轮资源明细'}
+                  title={currentRound?.skip_reason ? '本轮已跳过站点搜索' : '暂无本轮资源明细'}
                   description={
-                    currentRound?.dormant_reason
-                      ? '距离下一集播出尚早，系统已自动暂停刷站；需要现在测试可点上方「立即搜索」。'
+                    currentRound?.skip_reason
+                      ? `${currentRound.skip_reason}；需要现在测试可点上方「立即搜索」。`
                       : '点击上方「立即搜索」或等待定时巡检，系统将保留最近 20 轮的选种与过滤明细。'
                   }
                   className="py-8"
@@ -600,7 +596,7 @@ export function SubscribeDecisionDialog({
                   当前分类下没有资源，可切换到「全部」查看本轮完整列表。
                 </div>
               ) : (
-                <div className="space-y-2">
+                <div key={`cand-list-${currentRound.round_id}-${filterTab}`} className="space-y-2 mp-anim-tab-in">
                   {visibleCandidates.map((cand, idx) => {
                     const meta = getFriendlyOutcomeMeta(cand.outcome)
                     const epLabel = formatEpisodesLabel(cand.episodes)

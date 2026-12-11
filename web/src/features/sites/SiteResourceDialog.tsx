@@ -68,7 +68,7 @@ function getPromoCls(kind: string): string {
     case 'bonus':
       return 'bg-[var(--status-info-soft)] text-[var(--status-info)]'
     default:
-      return 'bg-[var(--accent-soft)] text-[var(--accent-primary)]'
+      return 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
   }
 }
 
@@ -269,6 +269,7 @@ export function SiteResourceDialog({
                     if (e.key === 'Enter') void fetchSiteResources(site, keyword)
                   }}
                   placeholder={`在 ${site.name} 内检索种子资源...`}
+                  aria-label={`在 ${site.name} 内检索种子资源`}
                   className="flex-1"
                 />
                 <Button
@@ -314,7 +315,7 @@ export function SiteResourceDialog({
                 className={cn(
                   'h-8 px-2.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap',
                   excludeHR
-                    ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] border-[var(--accent-primary)]/35'
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--accent-primary)]/35'
                     : 'bg-[var(--bg-surface)] text-[var(--fg-secondary)] border-[var(--border-hairline)] hover:text-[var(--fg-primary)]',
                 )}
               >
@@ -444,7 +445,7 @@ export function SiteResourceDialog({
                                 {promo && (
                                   <span
                                     className={cn(
-                                      'inline-flex items-center h-5 px-1.5 rounded-[5px] text-[10.5px] font-semibold tabular-nums',
+                                      'inline-flex items-center h-5 px-1.5 rounded-[5px] text-[11px] font-semibold tabular-nums',
                                       getPromoCls(promo.kind),
                                     )}
                                   >
@@ -452,25 +453,25 @@ export function SiteResourceDialog({
                                   </span>
                                 )}
                                 {t.freedate_diff && (
-                                  <span className="inline-flex items-center gap-0.5 h-5 px-1.5 rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[10.5px] tabular-nums">
+                                  <span className="inline-flex items-center gap-0.5 h-5 px-1.5 rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] tabular-nums">
                                     <Timer className="h-2.5 w-2.5" />
                                     {t.freedate_diff}
                                   </span>
                                 )}
                                 {t.hit_and_run && (
-                                  <span className="inline-flex items-center gap-0.5 h-5 px-1.5 rounded-[5px] bg-[var(--status-err-soft)] text-[var(--status-err)] text-[10.5px] font-semibold">
+                                  <span className="inline-flex items-center gap-0.5 h-5 px-1.5 rounded-[5px] bg-[var(--status-err-soft)] text-[var(--status-err)] text-[11px] font-semibold">
                                     <ShieldAlert className="h-2.5 w-2.5" />
                                     H&amp;R
                                   </span>
                                 )}
                                 {downloaded && (
-                                  <span className="inline-flex items-center gap-0.5 h-5 px-1.5 rounded-[5px] bg-[var(--status-ok-soft)] text-[var(--status-ok)] text-[10.5px] font-medium">
+                                  <span className="inline-flex items-center gap-0.5 h-5 px-1.5 rounded-[5px] bg-[var(--status-ok-soft)] text-[var(--status-ok)] text-[11px] font-medium">
                                     <Check className="h-2.5 w-2.5" />
                                     已下载
                                   </span>
                                 )}
                                 {cat && (
-                                  <span className="inline-flex items-center h-5 px-1.5 rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[10.5px]">
+                                  <span className="inline-flex items-center h-5 px-1.5 rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px]">
                                     {cat}
                                   </span>
                                 )}
@@ -478,7 +479,7 @@ export function SiteResourceDialog({
                                   t.labels.slice(0, 5).map((lb, li) => (
                                     <span
                                       key={`${lb}-${li}`}
-                                      className="inline-flex items-center h-5 px-1.5 rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[10.5px]"
+                                      className="inline-flex items-center h-5 px-1.5 rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px]"
                                     >
                                       {lb}
                                     </span>
@@ -518,7 +519,7 @@ export function SiteResourceDialog({
                                 onClick={() => onDownloadItems([ctx])}
                                 aria-label="下载"
                                 title={downloaded ? '再次下载' : '下载'}
-                                className="hover:bg-[var(--accent-soft)] hover:text-[var(--accent-primary)]"
+                                className="hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)]"
                               >
                                 <Download className="h-3.5 w-3.5" />
                                 下载

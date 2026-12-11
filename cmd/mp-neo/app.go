@@ -3,16 +3,20 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/api"
@@ -77,11 +81,14 @@ type App struct {
 
 // AppOptions 允许测试与后续扩展（如 Phase 2 NeoLex v2 / Filter 引擎）注入自定义依赖。
 type AppOptions struct {
-	ConfigDir     string
-	EchoStderr    bool
-	DisablePlugins bool
-	Recognizer    domain.MediaRecognizer
-	Filter        domain.TorrentFilter
+	ConfigDir               string
+	EchoStderr              bool
+	DisablePlugins          bool
+	Recognizer              domain.MediaRecognizer
+	Filter                  domain.TorrentFilter
+	NowFunc                 func() time.Time
+	NewSubscribeCooldown    *time.Duration
+	ScheduleSearchDelayFunc func(ctx context.Context) error
 }
 
 // BuildApp 完成 Phase 1/3/4/5 全量底座与业务引擎装配（同时预留 L0 MediaRecognizer / TorrentFilter 挂点）。
@@ -228,11 +235,18 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	}
 
 	// 8. 初始化 L2 通知中心（1000 容量有界异步队列；必须使用独立长生命周期 ctx，避免启动 startupCtx 取消提前杀死异步发送 Worker）
+	notifLog := logMgr.Logger(domain.ScopeNotification)
 	notifier := notify.NewDispatcher(notify.QueueOptions{
 		Capacity: notify.DefaultQueueCapacity,
-		Logger:   logMgr.Logger(domain.ScopeNotification),
+		Logger:   notifLog,
 	})
-	tgClient := loadNotifiersFromDB(ctx, database, notifier, sysLog)
+	var notifReloadMu sync.Mutex
+	reloadNotifiersLocked := func(c context.Context) *notify.TelegramClient {
+		notifReloadMu.Lock()
+		defer notifReloadMu.Unlock()
+		return loadNotifiersFromDB(c, database, notifier, sysLog, notifLog)
+	}
+	tgClient := reloadNotifiersLocked(ctx)
 	notifier.Start(context.Background())
 	tplSandbox := notify.NewTemplateSandbox()
 
@@ -494,6 +508,32 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	if pluginMgr != nil {
 		pluginHooks = pluginMgr
 	}
+	subNowFunc := opts.NowFunc
+	if subNowFunc == nil {
+		subNowFunc = time.Now
+	}
+	newSubCooldown := chain.DefaultNewSubscribeCooldown
+	if opts.NewSubscribeCooldown != nil {
+		newSubCooldown = *opts.NewSubscribeCooldown
+	}
+	scheduleSearchDelay := opts.ScheduleSearchDelayFunc
+	if scheduleSearchDelay == nil {
+		scheduleSearchDelay = func(c context.Context) error {
+			delay := chain.RandomScheduleSearchDelay(chain.DefaultScheduleSearchMinDelay, chain.DefaultScheduleSearchMaxDelay)
+			if delay <= 0 {
+				return nil
+			}
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-c.Done():
+				return c.Err()
+			case <-timer.C:
+				return nil
+			}
+		}
+	}
+
 	subChain := chain.NewSubscribeChain(chain.SubscribeChainDeps{
 		Repo:        subRepo,
 		Dispatcher:  dlAdapter,
@@ -505,21 +545,13 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		PluginHooks: pluginHooks,
 		Events:      bus,
 		SubLock:     subLock,
+		NowFunc:     subNowFunc,
 		Logger:      logMgr.Logger(domain.ScopeSubscribe),
 		DefaultSiteIDs: func(c context.Context) []int64 {
 			if ids, _ := loadRssSiteIDsFromDB(c, database, siteChain); len(ids) > 0 {
 				return ids
 			}
 			return loadIndexerSiteIDsFromDB(c, database, siteChain)
-		},
-		CalendarEarlyDaysFunc: func(c context.Context) int {
-			if database == nil {
-				return 0
-			}
-			if raw, ok, err := database.GetConfig(c, "SubscribeCalendarEarlyDays"); err == nil && ok && raw != nil {
-				return parseFlexInt(raw)
-			}
-			return 0
 		},
 	})
 	api.BindPluginSubscribeChain(pluginCaps, subChain)
@@ -536,7 +568,41 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		EventPublisher: bus,
 		Notifier:       notifier,
 		Logger:         logMgr.Logger(domain.ScopeWorkflow),
-		Superuser:      boot.Superuser,
+		Media: &workflowMediaGateway{
+			mediaChain:  mediaChain,
+			metaAdapter: metaAdapter,
+			metaAgg:     metaAgg,
+			database:    database,
+			catMatcher:  catMatcher,
+		},
+		Search: &workflowSearchGateway{
+			searchChain: searchChain,
+			database:    database,
+			siteChain:   siteChain,
+		},
+		RSS: &workflowRSSGateway{
+			database: database,
+		},
+		Download: &workflowDownloadGateway{
+			dlMgr:     dlMgr,
+			dlAdapter: dlAdapter,
+		},
+		Subscribe: &workflowSubscribeGateway{
+			subChain: subChain,
+			subRepo:  subRepo,
+		},
+		Storage: &workflowStorageGateway{
+			cloudClient: cloudClient,
+		},
+		Transfer: &workflowTransferGateway{
+			database:         database,
+			transferChain:    transferChain,
+			mediaChain:       mediaChain,
+			recognizer:       recognizer,
+			catMatcher:       catMatcher,
+			defaultMediaRoot: defaultMediaRoot,
+		},
+		Superuser: boot.Superuser,
 	}
 	wfEngine := workflow.NewEngine(wfReg, wfDeps)
 	wfSim := workflow.NewSimulator(wfReg, wfDeps)
@@ -561,7 +627,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		DefaultMediaRoot: defaultMediaRoot,
 		Logger:           logMgr.Logger(domain.ScopeTransfer),
 	}
-	registerBuiltinSchedulerJobs(sched, siteChain, subChain, subRepo, mediaChain, treeSync, strmWriter, strmAuditor, strmProber, cloudClient, transferChain, defaultMediaRoot, defaultStrmRoot, defaultRedirectBaseURL, cfgMgr, lruCache, bus, lexEngine, database, tfJobDeps, cloud115Log)
+	registerBuiltinSchedulerJobs(sched, siteChain, subChain, subRepo, mediaChain, treeSync, strmWriter, strmAuditor, strmProber, cloudClient, transferChain, defaultMediaRoot, defaultStrmRoot, defaultRedirectBaseURL, cfgMgr, lruCache, bus, lexEngine, database, tfJobDeps, cloud115Log, subNowFunc, newSubCooldown, scheduleSearchDelay)
 	wfTriggerUnsub := api.BootstrapWorkflowTriggers(ctx, database, sched, wfEngine, bus, logMgr.Logger(domain.ScopeWorkflow))
 	sched.Start()
 
@@ -637,6 +703,14 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	}
 
 	apiServer := api.NewServer(baseDeps)
+	// 通知渠道与代理配置保存后同步原子刷新驱动，彻底消除刚点保存立刻推消息或点测试命中旧客户端的竞态
+	apiServer.SetOnConfigSaved(func(c context.Context, key string) {
+		switch key {
+		case "Notifications", "NotificationSwitchs", "PROXY_HOST", "Env:PROXY_HOST":
+			tgCli := reloadNotifiersLocked(c)
+			apiServer.SetTelegramClient(tgCli)
+		}
+	})
 
 	// 18. 绑定业务事件自动推送（订阅新增/完成、整理完成/失败、下载开始）、115 LifeEvent 增量 STRM 同步与配置变更零重启热更新监听
 	var eventUnsubs []func()
@@ -664,6 +738,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		defaultStrmRoot,
 		defaultRedirectBaseURL,
 		sysLog,
+		reloadNotifiersLocked,
 	))
 
 	return &App{
@@ -796,6 +871,9 @@ func registerBuiltinSchedulerJobs(
 	database *db.DB,
 	tfDeps transferJobDeps,
 	cloudLog *slog.Logger,
+	subNowFunc func() time.Time,
+	newSubCooldown time.Duration,
+	scheduleSearchDelay func(context.Context) error,
 ) {
 	handlers := map[string]scheduler.JobFunc{
 		scheduler.JobCookieCloud: func(ctx context.Context, _ scheduler.ProgressReporter) error {
@@ -884,7 +962,7 @@ func registerBuiltinSchedulerJobs(
 			}
 			// 1. 巡检回收停滞 0 进度死种并拉黑换源
 			reaped, reapErr := subChain.ReapStalledDownloads(ctx)
-			// 2. 存在活跃订阅时抓取站点 RSS 并执行增量去重匹配推送
+			// 2. 按活跃非暂停订阅实际用到的站点并集抓取 RSS（对齐老 Neo，避免无订阅站点空刷 429）
 			var (
 				activeSubs int
 				rssFetched int
@@ -899,17 +977,20 @@ func registerBuiltinSchedulerJobs(
 				if err == nil && len(subs) > 0 {
 					rssSiteIDs, explicitEmpty := loadRssSiteIDsFromDB(ctx, database, siteChain)
 					if !explicitEmpty || len(rssSiteIDs) > 0 {
-						if report != nil {
-							report(30, "正在抓取订阅站点 RSS 增量源", nil)
-						}
-						torrents, ferr := siteChain.FetchRSSFeeds(ctx, rssSiteIDs, 4)
-						if ferr == nil && len(torrents) > 0 {
-							rssFetched = len(torrents)
+						targetSiteIDs, hasActive := chain.CollectSubscribedRSSSiteIDs(subs, rssSiteIDs)
+						if hasActive {
 							if report != nil {
-								report(70, fmt.Sprintf("正在匹配 %d 条 RSS 种子", len(torrents)), nil)
+								report(30, "正在抓取订阅站点 RSS 增量源", nil)
 							}
-							if matched, perr := subChain.ProcessRSSBatch(ctx, torrents); perr == nil {
-								dispatched = matched
+							torrents, ferr := siteChain.FetchRSSFeeds(ctx, targetSiteIDs, 4)
+							if ferr == nil && len(torrents) > 0 {
+								rssFetched = len(torrents)
+								if report != nil {
+									report(70, fmt.Sprintf("正在匹配 %d 条 RSS 种子", len(torrents)), nil)
+								}
+								if matched, perr := subChain.ProcessRSSBatch(ctx, torrents); perr == nil {
+									dispatched = matched
+								}
 							}
 						}
 					}
@@ -932,7 +1013,7 @@ func registerBuiltinSchedulerJobs(
 			})
 			return reapErr
 		},
-		scheduler.JobSubscribeSearch: func(ctx context.Context, _ scheduler.ProgressReporter) error {
+		scheduler.JobSubscribeSearch: func(ctx context.Context, report scheduler.ProgressReporter) error {
 			if subChain == nil || subRepo == nil {
 				return nil
 			}
@@ -948,15 +1029,27 @@ func registerBuiltinSchedulerJobs(
 			if err != nil {
 				return err
 			}
-			var checked, selected, found int
+			eligible := make([]*chain.SubscribeRecord, 0, len(subs))
 			for _, sub := range subs {
-				// 同时遍历 Running('R') 与完结洗版待机 Hold('H')，以 trigger="calendar" 激活播出日历防空刷与洗版待机
+				// 遍历 Running('R') 与完结洗版待机 Hold('H')，统一走纯定时补搜（trigger="schedule"）
 				if sub.State == chain.SubscribeStateRunning || sub.State == chain.SubscribeStateHold {
-					checked++
-					if round, rerr := subChain.ExecuteSubscribeSearch(ctx, sub.ID, "calendar", nil); rerr == nil && round != nil {
-						found += round.TotalFound
-						selected += round.SelectedCount
+					eligible = append(eligible, sub)
+				}
+			}
+			var checked, selected, found int
+			for i, sub := range eligible {
+				if i > 0 {
+					if derr := scheduleSearchDelay(ctx); derr != nil {
+						return derr
 					}
+				}
+				checked++
+				if round, rerr := subChain.ExecuteSubscribeSearch(ctx, sub.ID, "schedule", nil); rerr == nil && round != nil {
+					found += round.TotalFound
+					selected += round.SelectedCount
+				}
+				if report != nil && len(eligible) > 0 {
+					report(float64(i+1)*100/float64(len(eligible)), fmt.Sprintf("已补搜 %d/%d 个订阅", i+1, len(eligible)), nil)
 				}
 			}
 			summary := fmt.Sprintf("巡检 %d 个订阅，无新增推送", checked)
@@ -978,24 +1071,33 @@ func registerBuiltinSchedulerJobs(
 			if err != nil {
 				return err
 			}
-			var newCount, selected, found int
+			now := subNowFunc()
+			var newCount, delayedCount, selected, found int
 			for _, sub := range subs {
-				if sub.State == chain.SubscribeStateNew {
-					newCount++
-					if round, rerr := subChain.ExecuteSubscribeSearch(ctx, sub.ID, "new_sub", nil); rerr == nil && round != nil {
-						found += round.TotalFound
-						selected += round.SelectedCount
-					}
+				if sub.State != chain.SubscribeStateNew {
+					continue
+				}
+				// 新建订阅 1 分钟编辑冷静期：留出修改规则/站点/起播集时间，避免误下
+				if chain.ShouldDelayNewSubscribe(sub, now, newSubCooldown) {
+					delayedCount++
+					continue
+				}
+				newCount++
+				if round, rerr := subChain.ExecuteSubscribeSearch(ctx, sub.ID, "new_sub", nil); rerr == nil && round != nil {
+					found += round.TotalFound
+					selected += round.SelectedCount
 				}
 			}
 			summary := "无待首搜的新建订阅"
 			if newCount > 0 {
 				summary = fmt.Sprintf("首搜 %d 个新建订阅，命中 %d 条，推送 %d 个任务", newCount, found, selected)
+			} else if delayedCount > 0 {
+				summary = fmt.Sprintf("%d 个新建订阅处于 1 分钟编辑冷静期，下轮首搜", delayedCount)
 			}
 			scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
 				Changed: newCount > 0,
 				Summary: summary,
-				Metrics: map[string]any{"count": newCount, "found": found, "selected": selected},
+				Metrics: map[string]any{"count": newCount, "delayed": delayedCount, "found": found, "selected": selected},
 			})
 			return nil
 		},
@@ -1594,7 +1696,7 @@ func loadGlobalDisabledSwitches(ctx context.Context, database *db.DB) map[string
 
 // loadNotifiersFromDB 从 systemconfig("Notifications") 加载全部已启用通知渠道并原子替换至 Dispatcher，
 // 同时同步渠道 switchs、NotificationSwitchs 与官方直连代理，返回首个已启用 TelegramClient 供 /api/v1/webhook/telegram 使用。
-func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notify.Dispatcher, sysLog interface{ WarnContext(context.Context, string, ...any) }) *notify.TelegramClient {
+func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notify.Dispatcher, sysLog interface{ WarnContext(context.Context, string, ...any) }, notifLog *slog.Logger) *notify.TelegramClient {
 	if database == nil || dispatcher == nil {
 		return nil
 	}
@@ -1628,12 +1730,14 @@ func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notif
 					chatID := firstMapString(cfgMap, "TELEGRAM_CHAT_ID", "chat_id")
 					apiURL := resolveTelegramAPIURL(cfgMap)
 					webhookSecret := firstMapString(cfgMap, "TELEGRAM_WEBHOOK_SECRET", "webhook_secret")
-					rich := false
-					if rv, exists := cfgMap["TELEGRAM_RICH_MESSAGE"]; exists {
+					// 对齐老 Neo（TelegramNotificationConfig.TELEGRAM_RICH_MESSAGE 默认 True）及前端开关缺省展示：
+					// 未显式配置时默认启用 Rich Message（旧网关 404/501 自动无缝熔断降级），仅显式配置 false 时关闭。
+					rich := true
+					if rv, exists := cfgMap["TELEGRAM_RICH_MESSAGE"]; exists && rv != nil {
 						if b, ok := parseFlexBool(rv); ok {
 							rich = b
 						}
-					} else if rv, exists := cfgMap["rich_message"]; exists {
+					} else if rv, exists := cfgMap["rich_message"]; exists && rv != nil {
 						if b, ok := parseFlexBool(rv); ok {
 							rich = b
 						}
@@ -1653,6 +1757,7 @@ func loadNotifiersFromDB(ctx context.Context, database *db.DB, dispatcher *notif
 						WebhookSecret:      webhookSecret,
 						RichMessageEnabled: rich,
 						HTTPClient:         buildTelegramHTTPClient(ctx, database, apiURL),
+						Logger:             notifLog,
 					})
 					regs = append(regs, notify.ChannelRegistration{
 						Driver:   cli,
@@ -2127,6 +2232,7 @@ func bindConfigHotReload(
 		InfoContext(context.Context, string, ...any)
 		WarnContext(context.Context, string, ...any)
 	},
+	reloadNotifiersFn func(context.Context) *notify.TelegramClient,
 ) func() {
 	if bus == nil {
 		return func() {}
@@ -2186,7 +2292,12 @@ func bindConfigHotReload(
 			}
 		}
 		if reloadNotifiers {
-			tgCli := loadNotifiersFromDB(ctx, database, notifier, sysLog)
+			var tgCli *notify.TelegramClient
+			if reloadNotifiersFn != nil {
+				tgCli = reloadNotifiersFn(ctx)
+			} else {
+				tgCli = loadNotifiersFromDB(ctx, database, notifier, sysLog, nil)
+			}
 			if apiServer != nil {
 				apiServer.SetTelegramClient(tgCli)
 			}
@@ -2633,4 +2744,717 @@ func isSubscribeRSSDisabled(ctx context.Context, cfgMgr *config.Manager, databas
 func isSubscribeSearchDisabled(ctx context.Context, cfgMgr *config.Manager, database *db.DB) bool {
 	_, disabled, _ := resolveBuiltinIntervalSetting(ctx, cfgMgr, database, "SUBSCRIBE_SEARCH_INTERVAL", "subscribe_search_schedule", "subscribe_search_interval")
 	return disabled
+}
+
+// ==================== 工作流 L4 Gateway 业务适配器 ====================
+
+type workflowSearchGateway struct {
+	searchChain *chain.SearchChain
+	database    *db.DB
+	siteChain   *chain.SiteChain
+}
+
+var _ workflow.SearchGateway = (*workflowSearchGateway)(nil)
+
+func (g *workflowSearchGateway) resolveSites(ctx context.Context, sites []int64) []int64 {
+	if len(sites) > 0 {
+		return sites
+	}
+	return loadIndexerSiteIDsFromDB(ctx, g.database, g.siteChain)
+}
+
+func convertSearchItemsToWorkflowTorrents(items []indexer.SearchResultItem) []workflow.TorrentContext {
+	out := make([]workflow.TorrentContext, 0, len(items))
+	for _, it := range items {
+		tor := it.Torrent
+		out = append(out, workflow.TorrentContext{
+			MetaInfo:       it.Parsed,
+			MediaInfo:      it.Media,
+			TorrentInfo:    &tor,
+			FilterDecision: it.Decision,
+		})
+	}
+	return out
+}
+
+func (g *workflowSearchGateway) SearchByTitle(ctx context.Context, title string, sites []int64) ([]workflow.TorrentContext, error) {
+	if g.searchChain == nil {
+		return nil, errors.New("站源搜索链未初始化")
+	}
+	targetSites := g.resolveSites(ctx, sites)
+	items, err := g.searchChain.SearchStream(ctx, chain.SearchChainParams{
+		Keywords:      []string{strings.TrimSpace(title)},
+		SiteIDs:       targetSites,
+		DisableFilter: true,
+	}, nil)
+	if err != nil {
+		return nil, err
+	}
+	return convertSearchItemsToWorkflowTorrents(items), nil
+}
+
+func (g *workflowSearchGateway) SearchByMedia(ctx context.Context, media domain.MediaInfo, sites []int64) ([]workflow.TorrentContext, error) {
+	if g.searchChain == nil {
+		return nil, errors.New("站源搜索链未初始化")
+	}
+	targetSites := g.resolveSites(ctx, sites)
+	m := media
+	items, err := g.searchChain.SearchStream(ctx, chain.SearchChainParams{
+		Media:         &m,
+		MediaType:     m.Type,
+		Season:        m.Season,
+		SiteIDs:       targetSites,
+		DisableFilter: true,
+	}, nil)
+	if err != nil {
+		return nil, err
+	}
+	return convertSearchItemsToWorkflowTorrents(items), nil
+}
+
+type workflowRSSGateway struct {
+	database *db.DB
+}
+
+var _ workflow.RSSGateway = (*workflowRSSGateway)(nil)
+
+func (g *workflowRSSGateway) FetchRSS(ctx context.Context, req workflow.RSSRequest) ([]workflow.RSSItem, error) {
+	rssURL := strings.TrimSpace(req.URL)
+	if rssURL == "" {
+		return nil, errors.New("RSS 地址为空")
+	}
+	timeout := time.Duration(req.Timeout) * time.Second
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if req.Proxy {
+		proxyStr := resolveProxyHostFromDB(ctx, g.database)
+		if proxyStr != "" {
+			cand := proxyStr
+			if !strings.Contains(cand, "://") {
+				cand = "http://" + cand
+			}
+			if pu, err := url.Parse(cand); err == nil && pu.Host != "" {
+				tr.Proxy = http.ProxyURL(pu)
+			}
+		} else {
+			tr.Proxy = http.ProxyFromEnvironment
+		}
+	} else {
+		tr.Proxy = nil
+	}
+	cli := &http.Client{Timeout: timeout, Transport: tr}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, rssURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+	for k, v := range req.Headers {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			httpReq.Header.Set(k, v)
+		}
+	}
+	resp, err := cli.Do(httpReq)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	torrents, err := indexer.ParseRSSStreamWithURL(io.LimitReader(resp.Body, 8<<20), nil, rssURL)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]workflow.RSSItem, 0, len(torrents))
+	for _, t := range torrents {
+		var pubPtr *time.Time
+		if dt, ok := workflow.ParseTorrentPubDate(t.PubDate); ok {
+			dtCopy := dt
+			pubPtr = &dtCopy
+		}
+		out = append(out, workflow.RSSItem{
+			Title:       t.Title,
+			Description: t.Description,
+			Enclosure:   t.Enclosure,
+			Link:        t.PageURL,
+			Size:        t.Size,
+			Labels:      append([]string(nil), t.Labels...),
+			PubDate:     pubPtr,
+		})
+	}
+	return out, nil
+}
+
+type workflowDownloadGateway struct {
+	dlMgr     *downloader.MultiManager
+	dlAdapter *chain.DownloaderDispatcherAdapter
+}
+
+var _ workflow.DownloadGateway = (*workflowDownloadGateway)(nil)
+
+func (g *workflowDownloadGateway) DownloadSingle(ctx context.Context, req workflow.DownloadAddRequest) (string, error) {
+	if g.dlAdapter == nil || req.Torrent.TorrentInfo == nil {
+		return "", errors.New("下载分发服务不可用或种子为空")
+	}
+	sub := &chain.SubscribeRecord{
+		Downloader: strings.TrimSpace(req.Downloader),
+		SavePath:   strings.TrimSpace(req.SavePath),
+	}
+	if req.Torrent.MediaInfo != nil {
+		m := req.Torrent.MediaInfo
+		sub.Name = m.Title
+		sub.Year = m.Year
+		sub.Type = m.Type
+		sub.TMDBID = m.TMDBID
+		sub.Poster = m.PosterPath
+		sub.Backdrop = m.BackdropPath
+		if m.Season != nil {
+			sub.Season = *m.Season
+		}
+	}
+	hash, err := g.dlAdapter.DispatchDownload(ctx, sub, *req.Torrent.TorrentInfo, "")
+	if err != nil {
+		return "", err
+	}
+	if hash != "" && strings.TrimSpace(req.Labels) != "" && g.dlMgr != nil {
+		tags := downloader.NormalizeTags([]string{req.Labels})
+		if len(tags) > 0 {
+			dlName, _ := g.dlMgr.ResolveTarget(sub.Downloader, req.Torrent.TorrentInfo.SiteDownloader, req.Torrent.TorrentInfo.SitePublic)
+			if drv, derr := g.dlMgr.Get(dlName); derr == nil && drv != nil {
+				_ = drv.SetTorrentTags(ctx, []string{hash}, tags, true)
+			}
+		}
+	}
+	return hash, nil
+}
+
+func (g *workflowDownloadGateway) ListTorrents(ctx context.Context, hashes []string, downloaderName string) ([]workflow.DownloadTask, error) {
+	if g.dlMgr == nil {
+		return nil, errors.New("下载器管理器未初始化")
+	}
+	items, err := g.dlMgr.ListTorrents(ctx, strings.TrimSpace(downloaderName), downloader.ListFilter{Hashes: hashes})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]workflow.DownloadTask, 0, len(items))
+	for _, it := range items {
+		dlPath := strings.TrimSpace(it.MappedContentPath)
+		if dlPath == "" {
+			dlPath = strings.TrimSpace(it.ContentPath)
+		}
+		if dlPath == "" {
+			dlPath = strings.TrimSpace(it.MappedSavePath)
+		}
+		if dlPath == "" {
+			dlPath = strings.TrimSpace(it.SavePath)
+		}
+		out = append(out, workflow.DownloadTask{
+			DownloadID: it.Hash,
+			Downloader: it.Downloader,
+			Path:       dlPath,
+			Title:      it.Name,
+			Completed:  it.IsCompleted || it.Progress >= 100,
+			Progress:   it.Progress,
+		})
+	}
+	return out, nil
+}
+
+type workflowSubscribeGateway struct {
+	subChain *chain.SubscribeChain
+	subRepo  *chain.DBSubscribeRepository
+}
+
+var _ workflow.SubscribeGateway = (*workflowSubscribeGateway)(nil)
+
+func (g *workflowSubscribeGateway) Exists(ctx context.Context, media domain.MediaInfo) (bool, error) {
+	if g.subRepo == nil {
+		return false, nil
+	}
+	subs, err := g.subRepo.ListAllSubscribes(ctx)
+	if err != nil {
+		return false, err
+	}
+	wantSeason := 0
+	if media.Type == domain.MediaTypeTV {
+		wantSeason = 1
+		if media.Season != nil && *media.Season > 0 {
+			wantSeason = *media.Season
+		}
+	}
+	for _, sub := range subs {
+		if sub == nil {
+			continue
+		}
+		if media.TMDBID > 0 && sub.TMDBID == media.TMDBID {
+			if media.Type != domain.MediaTypeTV || sub.Season == wantSeason || sub.Season == 0 {
+				return true, nil
+			}
+		}
+		if media.DoubanID != "" && sub.DoubanID == media.DoubanID {
+			return true, nil
+		}
+		if media.BangumiID > 0 && sub.BangumiID == media.BangumiID {
+			return true, nil
+		}
+		if media.Title != "" && strings.EqualFold(strings.TrimSpace(sub.Name), strings.TrimSpace(media.Title)) &&
+			(media.Year == "" || sub.Year == media.Year) &&
+			(media.Type == "" || sub.Type == media.Type) {
+			if media.Type != domain.MediaTypeTV || sub.Season == wantSeason {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func (g *workflowSubscribeGateway) Add(ctx context.Context, req workflow.SubscribeAddRequest) (*workflow.SubscribeItem, error) {
+	if g.subChain == nil {
+		return nil, errors.New("订阅链未初始化")
+	}
+	m := req.Media
+	rec := &chain.SubscribeRecord{
+		Name:          m.Title,
+		Year:          m.Year,
+		Type:          domain.NormalizeMediaType(string(m.Type)),
+		TMDBID:        m.TMDBID,
+		IMDBID:        m.IMDBID,
+		DoubanID:      m.DoubanID,
+		BangumiID:     m.BangumiID,
+		Poster:        m.PosterPath,
+		Backdrop:      m.BackdropPath,
+		Description:   m.Overview,
+		Vote:          m.VoteAverage,
+		MediaCategory: m.Category,
+		Username:      req.Username,
+		State:         chain.SubscribeStateNew,
+	}
+	if m.Season != nil {
+		rec.Season = *m.Season
+	} else if rec.Type == domain.MediaTypeTV {
+		rec.Season = 1
+	}
+	if strings.TrimSpace(m.EpisodeGroup) != "" {
+		eg := strings.TrimSpace(m.EpisodeGroup)
+		rec.EpisodeGroup = &eg
+	}
+	id, err := g.subChain.AddSubscribe(ctx, rec, true, false)
+	if err != nil {
+		return nil, err
+	}
+	return &workflow.SubscribeItem{
+		ID:     id,
+		Name:   rec.Name,
+		Year:   rec.Year,
+		Type:   rec.Type,
+		Season: m.Season,
+		TMDBID: rec.TMDBID,
+		State:  rec.State,
+	}, nil
+}
+
+type workflowMediaGateway struct {
+	mediaChain  *chain.MediaChain
+	metaAdapter *chain.MetadataAggregatorAdapter
+	metaAgg     *metadata.Aggregator
+	database    *db.DB
+	catMatcher  *metainfo.CategoryMatcher
+}
+
+var _ workflow.MediaGateway = (*workflowMediaGateway)(nil)
+
+func (g *workflowMediaGateway) RecognizeByMeta(ctx context.Context, meta *domain.ParsedMedia) (*domain.MediaInfo, error) {
+	if g.metaAdapter == nil || meta == nil {
+		return nil, nil
+	}
+	info, err := g.metaAdapter.RecognizeMedia(ctx, meta)
+	if err == nil && info != nil && info.Category == "" && g.catMatcher != nil {
+		info.Category = g.catMatcher.MatchMediaInfo(info)
+	}
+	return info, err
+}
+
+func (g *workflowMediaGateway) RecognizeByPath(ctx context.Context, filePath string) (*domain.ParsedMedia, *domain.MediaInfo, error) {
+	if g.mediaChain == nil {
+		return nil, nil, errors.New("媒体识别链未初始化")
+	}
+	return g.mediaChain.Recognize(ctx, filepath.Base(filePath), "", buildDirChainForFile(filePath, ""), true)
+}
+
+func (g *workflowMediaGateway) ScrapeMetadata(_ context.Context, _ workflow.FileItem, _ *domain.ParsedMedia, _ *domain.MediaInfo) error {
+	return nil
+}
+
+func (g *workflowMediaGateway) MediaExists(ctx context.Context, media *domain.MediaInfo) (*workflow.ExistMediaInfo, error) {
+	if g.database == nil || media == nil {
+		return &workflow.ExistMediaInfo{Exists: false}, nil
+	}
+	if media.TMDBID > 0 {
+		var server, itemID string
+		err := g.database.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,'') FROM mediaserveritem WHERE tmdbid = ? LIMIT 1`, media.TMDBID).Scan(&server, &itemID)
+		if err == nil && itemID != "" {
+			return &workflow.ExistMediaInfo{Exists: true, Server: server, ItemID: itemID}, nil
+		}
+	}
+	if strings.TrimSpace(media.Title) != "" {
+		var server, itemID string
+		err := g.database.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,'') FROM mediaserveritem WHERE title = ? LIMIT 1`, strings.TrimSpace(media.Title)).Scan(&server, &itemID)
+		if err == nil && itemID != "" {
+			return &workflow.ExistMediaInfo{Exists: true, Server: server, ItemID: itemID}, nil
+		}
+	}
+	return &workflow.ExistMediaInfo{Exists: false}, nil
+}
+
+func (g *workflowMediaGateway) FetchRanking(ctx context.Context, apiPath string) ([]domain.MediaInfo, error) {
+	cleaned := strings.TrimSpace(apiPath)
+	if !strings.HasPrefix(cleaned, "/api/v1/") {
+		cleaned = "/api/v1/" + strings.TrimLeft(cleaned, "/")
+	}
+	return g.fetchMediaByCatalogPath(ctx, cleaned)
+}
+
+func (g *workflowMediaGateway) FetchCustomAPI(ctx context.Context, safeAPIPath string) ([]domain.MediaInfo, error) {
+	return g.fetchMediaByCatalogPath(ctx, safeAPIPath)
+}
+
+func (g *workflowMediaGateway) fetchMediaByCatalogPath(ctx context.Context, rawPath string) ([]domain.MediaInfo, error) {
+	if g.metaAgg == nil {
+		return nil, errors.New("元数据聚合器未初始化")
+	}
+	u, err := url.Parse(strings.TrimSpace(rawPath))
+	if err != nil {
+		return nil, err
+	}
+	p := strings.TrimLeft(u.Path, "/")
+	p = strings.TrimPrefix(p, "api/v1/")
+	isRecommend := strings.HasPrefix(p, "recommend/")
+	source := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(p, "recommend/"), "discover/")))
+	q := u.Query()
+	page, _ := strconv.Atoi(q.Get("page"))
+	if page <= 0 {
+		page = 1
+	}
+	year, _ := strconv.Atoi(q.Get("year"))
+	req := metadata.DiscoverRequest{
+		Page:         page,
+		Category:     source,
+		SortBy:       firstNonEmptyStr(q.Get("sort_by"), q.Get("sort")),
+		Genre:        q.Get("with_genres"),
+		Networks:     strings.TrimSpace(q.Get("with_networks")),
+		Tags:         strings.TrimSpace(q.Get("tags")),
+		Language:     q.Get("with_original_language"),
+		Year:         year,
+		DateGte:      firstNonEmptyStr(q.Get("date_gte"), q.Get("primary_release_date.gte"), q.Get("first_air_date.gte")),
+		DateLte:      firstNonEmptyStr(q.Get("date_lte"), q.Get("primary_release_date.lte"), q.Get("first_air_date.lte")),
+		VoteAvgGte:   strings.TrimSpace(q.Get("vote_average.gte")),
+		VoteCountGte: firstNonEmptyStr(q.Get("vote_count.gte"), q.Get("vote_count")),
+		AnimeSeason:  strings.TrimSpace(q.Get("season")),
+	}
+	switch {
+	case strings.HasPrefix(source, "tmdb"):
+		req.Sources = []string{metadata.SourceTMDB}
+		if strings.Contains(source, "tv") {
+			req.MediaType = domain.MediaTypeTV
+		} else if strings.Contains(source, "movie") {
+			req.MediaType = domain.MediaTypeMovie
+		}
+		if strings.Contains(source, "trending") {
+			req.Category = "trending"
+		} else if !isRecommend {
+			req.Category = "discover"
+		} else {
+			req.Category = "popular"
+		}
+	case strings.HasPrefix(source, "douban"):
+		req.Sources = []string{metadata.SourceDouban}
+		if strings.Contains(source, "tv") {
+			req.MediaType = domain.MediaTypeTV
+		} else if strings.Contains(source, "movie") {
+			req.MediaType = domain.MediaTypeMovie
+		}
+		switch source {
+		case "douban_showing", "douban_movie_showing":
+			req.MediaType = domain.MediaTypeMovie
+			req.Category = "movie_showing"
+		case "douban_movie_hot":
+			req.MediaType = domain.MediaTypeMovie
+			req.Category = "movie_hot"
+		case "douban_tv_hot":
+			req.MediaType = domain.MediaTypeTV
+			req.Category = "tv_hot"
+		case "douban_tv_animation":
+			req.MediaType = domain.MediaTypeTV
+			req.Category = "tv_animation"
+		case "douban_movie_top250":
+			req.MediaType = domain.MediaTypeMovie
+			req.Category = "movie_top250"
+		default:
+			if !isRecommend {
+				req.Category = "discover"
+			} else {
+				req.Category = "popular"
+			}
+		}
+	case strings.HasPrefix(source, "bangumi"):
+		req.Sources = []string{metadata.SourceBangumi}
+		req.Category = "calendar"
+	case strings.HasPrefix(source, "anilist"):
+		req.Sources = []string{metadata.SourceAniList}
+		req.Category = "trending"
+	default:
+		if source != "" {
+			req.Sources = []string{source}
+		}
+	}
+	var items []metadata.DiscoverItem
+	if isRecommend {
+		items, err = g.metaAgg.Recommend(ctx, req)
+	} else {
+		items, err = g.metaAgg.Discover(ctx, req)
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]domain.MediaInfo, 0, len(items))
+	for _, it := range items {
+		out = append(out, it.ToMediaInfo())
+	}
+	return out, nil
+}
+
+type workflowStorageGateway struct {
+	cloudClient *cloud115.Client
+}
+
+var _ workflow.StorageGateway = (*workflowStorageGateway)(nil)
+
+func (g *workflowStorageGateway) GetFileItem(ctx context.Context, storage, dirPath string) (*workflow.FileItem, error) {
+	st := strings.ToLower(strings.TrimSpace(storage))
+	if st == "" || st == "local" {
+		info, err := os.Stat(dirPath)
+		if err != nil {
+			return nil, err
+		}
+		typ := "file"
+		if info.IsDir() {
+			typ = "dir"
+		}
+		name := info.Name()
+		ext := strings.TrimPrefix(filepath.Ext(name), ".")
+		return &workflow.FileItem{
+			Storage:   "local",
+			Type:      typ,
+			Path:      dirPath,
+			Name:      name,
+			Basename:  strings.TrimSuffix(name, filepath.Ext(name)),
+			Extension: ext,
+			Size:      info.Size(),
+		}, nil
+	}
+	if (st == "u115" || st == "115") && g.cloudClient != nil {
+		it, err := g.cloudClient.GetItemStrict(ctx, dirPath)
+		if err != nil || it == nil {
+			return nil, err
+		}
+		typ := "file"
+		if it.IsDir {
+			typ = "dir"
+		}
+		return &workflow.FileItem{
+			Storage:   "u115",
+			Type:      typ,
+			Path:      it.Path,
+			Name:      it.Name,
+			Basename:  strings.TrimSuffix(it.Name, path.Ext(it.Name)),
+			Extension: strings.TrimPrefix(it.Extension, "."),
+			Size:      it.Size,
+			FileID:    it.FileID,
+			PickCode:  it.PickCode,
+		}, nil
+	}
+	return nil, fmt.Errorf("不支持的存储域: %s", storage)
+}
+
+func (g *workflowStorageGateway) ListFiles(ctx context.Context, item workflow.FileItem, recursive bool) ([]workflow.FileItem, error) {
+	st := strings.ToLower(strings.TrimSpace(item.Storage))
+	if st == "" || st == "local" {
+		var out []workflow.FileItem
+		err := filepath.WalkDir(item.Path, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if p == item.Path {
+				return nil
+			}
+			if d.IsDir() {
+				if !recursive {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			info, _ := d.Info()
+			var sz int64
+			if info != nil {
+				sz = info.Size()
+			}
+			name := d.Name()
+			out = append(out, workflow.FileItem{
+				Storage:   "local",
+				Type:      "file",
+				Path:      p,
+				Name:      name,
+				Basename:  strings.TrimSuffix(name, filepath.Ext(name)),
+				Extension: strings.TrimPrefix(filepath.Ext(name), "."),
+				Size:      sz,
+			})
+			return nil
+		})
+		return out, err
+	}
+	if (st == "u115" || st == "115") && g.cloudClient != nil {
+		var out []workflow.FileItem
+		var walkCloud func(cid, dirPath string, depth int) error
+		walkCloud = func(cid, dirPath string, depth int) error {
+			if depth > 8 || ctx.Err() != nil {
+				return ctx.Err()
+			}
+			entries, err := g.cloudClient.ListDir(ctx, domain.QoSP1Transfer, cid, dirPath)
+			if err != nil {
+				return err
+			}
+			for _, e := range entries {
+				if e.IsDir {
+					if recursive {
+						_ = walkCloud(e.FileID, e.Path, depth+1)
+					}
+					continue
+				}
+				out = append(out, workflow.FileItem{
+					Storage:   "u115",
+					Type:      "file",
+					Path:      e.Path,
+					Name:      e.Name,
+					Basename:  strings.TrimSuffix(e.Name, path.Ext(e.Name)),
+					Extension: strings.TrimPrefix(e.Extension, "."),
+					Size:      e.Size,
+					FileID:    e.FileID,
+					PickCode:  e.PickCode,
+				})
+			}
+			return nil
+		}
+		if err := walkCloud(item.FileID, item.Path, 0); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	return nil, fmt.Errorf("不支持的存储域: %s", item.Storage)
+}
+
+func (g *workflowStorageGateway) Exists(ctx context.Context, item workflow.FileItem) (bool, error) {
+	st := strings.ToLower(strings.TrimSpace(item.Storage))
+	if st == "" || st == "local" {
+		_, err := os.Stat(item.Path)
+		if err == nil {
+			return true, nil
+		}
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if (st == "u115" || st == "115") && g.cloudClient != nil {
+		it, err := g.cloudClient.GetItemStrict(ctx, item.Path)
+		return err == nil && it != nil, nil
+	}
+	return false, nil
+}
+
+type workflowTransferGateway struct {
+	database         *db.DB
+	transferChain    *chain.TransferChain
+	mediaChain       *chain.MediaChain
+	recognizer       domain.MediaRecognizer
+	catMatcher       *metainfo.CategoryMatcher
+	defaultMediaRoot string
+}
+
+var _ workflow.TransferGateway = (*workflowTransferGateway)(nil)
+
+func (g *workflowTransferGateway) IsTransferred(ctx context.Context, filePath, _ string) (bool, error) {
+	if g.database == nil || strings.TrimSpace(filePath) == "" {
+		return false, nil
+	}
+	var cnt int
+	err := g.database.QueryRow(ctx, `SELECT COUNT(1) FROM transferhistory WHERE src = ? AND status = ?`, filePath, true).Scan(&cnt)
+	if err != nil {
+		return false, nil
+	}
+	return cnt > 0, nil
+}
+
+func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.FileItem) error {
+	if g.transferChain == nil || g.mediaChain == nil {
+		return errors.New("整理链未初始化")
+	}
+	srcStorage := strings.ToLower(strings.TrimSpace(item.Storage))
+	if srcStorage == "" {
+		srcStorage = "local"
+	}
+	parsed, media, err := g.mediaChain.Recognize(ctx, filepath.Base(item.Path), "", buildDirChainForFile(item.Path, ""), true)
+	if err != nil && media == nil {
+		return err
+	}
+	if media == nil {
+		return fmt.Errorf("无法识别媒体信息: %s", item.Path)
+	}
+	if media.Category == "" && g.catMatcher != nil {
+		media.Category = g.catMatcher.MatchMediaInfo(media)
+	}
+	dirPol := resolveDirectoryRuleForMediaSource(ctx, g.database, item.Path, media.Type, media.Category, g.defaultMediaRoot)
+	rel, relErr := buildStandardMediaRelPath(ctx, g.database, g.catMatcher, parsed, media, item.Path)
+	if relErr != nil {
+		return relErr
+	}
+	season := 0
+	hasSeason := false
+	if parsed != nil && parsed.BeginSeason != nil {
+		season = *parsed.BeginSeason
+		hasSeason = true
+	}
+	_, err = g.transferChain.Execute(ctx, chain.TransferTask{
+		SrcStorage:      srcStorage,
+		SrcPath:         item.Path,
+		SrcRemoteFileID: item.FileID,
+		SrcPickCode:     item.PickCode,
+		DestStorage:     dirPol.DestStorage,
+		DestRoot:        dirPol.DestRoot,
+		StorageSlug:     "u115",
+		MediaRelPath:    rel,
+		Mode:            dirPol.Mode,
+		OverwriteMode:   dirPol.OverwriteMode,
+		Media:           media,
+		Parsed:          parsed,
+		Season:          season,
+		HasSeason:       hasSeason,
+		Episodes:        extractEpisodesFromParsed(parsed),
+		FileSize:        item.Size,
+		TransferSource:  "organize",
+	})
+	return err
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }

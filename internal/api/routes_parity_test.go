@@ -522,6 +522,12 @@ func TestSubscribeDeleteLeaseCleanupAndFastCalendar(t *testing.T) {
 	if err := json.Unmarshal(calBody, &calItems); err != nil || len(calItems) != 16 {
 		t.Fatalf("calendar 应返回保序 16 条，实际 len=%d err=%v", len(calItems), err)
 	}
+	if _, hasPlan := calItems[0]["plan"]; hasPlan {
+		t.Fatalf("极简播出日历不应再返回旧 plan 字段: %+v", calItems[0])
+	}
+	if _, hasEpisodes := calItems[0]["episodes"]; !hasEpisodes {
+		t.Fatalf("极简播出日历必须返回 episodes 字段: %+v", calItems[0])
+	}
 	if elapsed >= 1200*time.Millisecond {
 		t.Fatalf("calendar 16 条并发延迟过高（疑似串行退化）: elapsed=%v", elapsed)
 	}

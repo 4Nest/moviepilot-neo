@@ -189,6 +189,172 @@ export function DashboardCard({
   )
 }
 
+/* ==================== 0. 顶部运行态势带 (OpsStatusStrip) ==================== */
+export interface OpsStatusStripProps {
+  dl?: DownloaderInfo
+  activeSubCount: number
+  totalSubCount: number
+  activeDownloadCount: number
+  failedSiteCount: number
+  cloud115IssueLabel?: string | null
+  storage?: StorageStat
+  cloud115?: { total?: number; available?: number; used?: number } | null
+  loading?: boolean
+}
+
+/** 仪表板首屏顶部的单行紧凑运行态势带：速率 · 活跃任务 · 异常告警 · 存储水位 */
+export function OpsStatusStrip({
+  dl,
+  activeSubCount,
+  totalSubCount,
+  activeDownloadCount,
+  failedSiteCount,
+  cloud115IssueLabel,
+  storage,
+  cloud115,
+  loading = false,
+}: OpsStatusStripProps) {
+  const upSpeed = dl?.upload_speed ?? 0
+  const downSpeed = dl?.download_speed ?? 0
+  const cloudAlertCount = cloud115IssueLabel ? 1 : 0
+  const alertCount = failedSiteCount + cloudAlertCount
+  const alertTarget = failedSiteCount > 0 ? '/sites' : cloudAlertCount > 0 ? '/cloud' : '/sites'
+
+  const localTotal = storage?.total_storage || 0
+  const localUsed = storage?.used_storage || 0
+  const localPct = localTotal > 0 ? Math.min(100, Math.max(0, (localUsed / localTotal) * 100)) : null
+
+  const cTotal = storage?.cloud115_total || cloud115?.total || 0
+  const cUsed =
+    storage?.cloud115_used !== undefined
+      ? storage.cloud115_used
+      : cTotal > 0 && typeof cloud115?.used === 'number'
+        ? cloud115.used
+        : cTotal > 0 && typeof cloud115?.available === 'number'
+          ? Math.max(0, cTotal - cloud115.available)
+          : 0
+  const cPct = cTotal > 0 ? Math.min(100, Math.max(0, (cUsed / cTotal) * 100)) : null
+
+  const alertSummary = useMemo(() => {
+    if (alertCount === 0) return '站点与 115 通道正常'
+    const parts: string[] = []
+    if (failedSiteCount > 0) parts.push(`${failedSiteCount} 站点异常`)
+    if (cloud115IssueLabel) parts.push(cloud115IssueLabel)
+    return parts.join(' · ')
+  }, [alertCount, failedSiteCount, cloud115IssueLabel])
+
+  return (
+    <section
+      aria-label="运行态势"
+      className="mp-card px-3 py-2 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-1.5 sm:gap-2 lg:gap-0 lg:divide-x lg:divide-[var(--mp-hairline)]"
+    >
+      {/* 1. 实时上下行速率 */}
+      <Link
+        to="/downloads"
+        className="group flex items-center gap-2.5 px-1.5 lg:pr-3 py-1 rounded-[8px] lg:rounded-none hover:bg-[var(--tile-hover-bg)] lg:hover:bg-transparent transition-colors min-w-0"
+      >
+        <span className="h-8 w-8 rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent-text)] flex items-center justify-center shrink-0">
+          <Activity className="h-4 w-4" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="text-[11px] font-medium text-[var(--fg-muted)] leading-tight">实时速率</div>
+          <div className="mt-0.5 flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[12.5px] font-semibold font-mono tabular-nums text-[var(--fg-primary)]">
+            <span className="inline-flex items-center gap-0.5 text-[var(--status-info)] whitespace-nowrap">
+              <ArrowUp className="h-3 w-3 shrink-0" />
+              {formatSpeed(upSpeed)}
+            </span>
+            <span className="text-[var(--fg-muted)]">/</span>
+            <span className="inline-flex items-center gap-0.5 whitespace-nowrap">
+              <ArrowDown className="h-3 w-3 shrink-0 text-[var(--accent-text)]" />
+              {formatSpeed(downSpeed)}
+            </span>
+          </div>
+        </div>
+      </Link>
+
+      {/* 2. 活跃订阅 / 在途下载 */}
+      <div className="flex items-center gap-2.5 px-1.5 lg:px-3 py-1 rounded-[8px] lg:rounded-none min-w-0">
+        <span className="h-8 w-8 rounded-[8px] bg-[var(--status-info-soft)] text-[var(--status-info)] flex items-center justify-center shrink-0">
+          <Download className="h-4 w-4" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="text-[11px] font-medium text-[var(--fg-muted)] leading-tight">活跃任务</div>
+          <div className="mt-0.5 flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[12.5px] font-semibold tabular-nums text-[var(--fg-primary)]">
+            <Link
+              to="/subscribe"
+              className="hover:text-[var(--accent-text)] transition-colors whitespace-nowrap"
+              title={`共 ${totalSubCount} 条订阅`}
+            >
+              {loading ? '—' : `${activeSubCount} 活跃订阅`}
+            </Link>
+            <span className="text-[var(--fg-muted)]">·</span>
+            <Link to="/downloads" className="hover:text-[var(--accent-text)] transition-colors whitespace-nowrap">
+              {loading ? '—' : `${activeDownloadCount} 在途下载`}
+            </Link>
+          </div>
+        </div>
+      </div>
+
+      {/* 3. 异常告警计数 */}
+      <Link
+        to={alertTarget}
+        className="group flex items-center gap-2.5 px-1.5 lg:px-3 py-1 rounded-[8px] lg:rounded-none hover:bg-[var(--tile-hover-bg)] lg:hover:bg-transparent transition-colors min-w-0"
+      >
+        <span
+          className={cn(
+            'h-8 w-8 rounded-[8px] flex items-center justify-center shrink-0',
+            alertCount > 0
+              ? 'bg-[var(--status-err-soft)] text-[var(--status-err)]'
+              : 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]',
+          )}
+        >
+          {alertCount > 0 ? <AlertTriangle className="h-4 w-4" /> : <ShieldCheck className="h-4 w-4" />}
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="text-[11px] font-medium text-[var(--fg-muted)] leading-tight">异常告警</div>
+          <div className="mt-0.5 flex items-center gap-1.5 text-[12.5px] font-semibold tabular-nums truncate">
+            <span className={alertCount > 0 ? 'text-[var(--status-err)] shrink-0' : 'text-[var(--status-ok)] shrink-0'}>
+              {alertCount} 项
+            </span>
+            <span className="text-[12px] font-normal text-[var(--fg-secondary)] truncate">{alertSummary}</span>
+          </div>
+        </div>
+      </Link>
+
+      {/* 4. 存储水位 */}
+      <Link
+        to="/files"
+        className="group flex items-center gap-2.5 px-1.5 lg:pl-3 py-1 rounded-[8px] lg:rounded-none hover:bg-[var(--tile-hover-bg)] lg:hover:bg-transparent transition-colors min-w-0"
+      >
+        <span
+          className={cn(
+            'h-8 w-8 rounded-[8px] flex items-center justify-center shrink-0',
+            localPct !== null && localPct > 90
+              ? 'bg-[var(--status-err-soft)] text-[var(--status-err)]'
+              : localPct !== null && localPct > 80
+                ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
+                : 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]',
+          )}
+        >
+          <HardDrive className="h-4 w-4" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="text-[11px] font-medium text-[var(--fg-muted)] leading-tight">存储水位</div>
+          <div className="mt-0.5 flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[12.5px] font-semibold font-mono tabular-nums text-[var(--fg-primary)]">
+            <span className="whitespace-nowrap">本地 {localPct !== null ? `${localPct.toFixed(1)}%` : '—'}</span>
+            {cPct !== null && (
+              <>
+                <span className="text-[var(--fg-muted)] font-sans">·</span>
+                <span className="text-[var(--fg-secondary)] whitespace-nowrap">115 {cPct.toFixed(1)}%</span>
+              </>
+            )}
+          </div>
+        </div>
+      </Link>
+    </section>
+  )
+}
+
 /* ==================== 1. 存储空间 (storage) ==================== */
 export function StorageWidget({
   storage,
@@ -267,7 +433,7 @@ export function StorageWidget({
             <div className="pt-2.5 border-t border-[var(--mp-hairline)] space-y-1.5">
               <div className="flex items-center justify-between text-[12px] tabular-nums">
                 <span className="inline-flex items-center gap-1.5 text-[var(--fg-secondary)] font-medium">
-                  <Cloud className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                  <Cloud className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                   115 云盘
                 </span>
                 <span className="text-[var(--fg-muted)] font-mono">
@@ -372,7 +538,7 @@ export function Cloud115Widget({
           <div className="text-xs font-medium text-[var(--fg-secondary)]">尚未连接 115 网盘</div>
           <Link
             to="/settings?tab=directory"
-            className="text-[11.5px] font-medium text-[var(--accent-primary)] hover:underline"
+            className="text-[12px] font-medium text-[var(--accent-text)] hover:underline"
           >
             前往存储实例扫码授权
           </Link>
@@ -424,7 +590,7 @@ export function Cloud115Widget({
                 <div className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-tight">
                   {effectiveAccount?.total_format || formatBytes(total)}
                 </div>
-                <span className="text-[11.5px] font-mono text-[var(--fg-muted)]">
+                <span className="text-[12px] font-mono text-[var(--fg-muted)]">
                   剩余 {effectiveAccount?.remain_format || formatBytes(available)}
                 </span>
               </div>
@@ -441,7 +607,7 @@ export function Cloud115Widget({
                   style={{ width: `${pct}%` }}
                 />
               </div>
-              <div className="flex items-center justify-between text-[11.5px] text-[var(--fg-secondary)] tabular-nums">
+              <div className="flex items-center justify-between text-[12px] text-[var(--fg-secondary)] tabular-nums">
                 <span>已用 {effectiveAccount?.used_format || formatBytes(used)}</span>
                 <span className="font-mono font-medium">{pct.toFixed(1)}%</span>
               </div>
@@ -477,7 +643,7 @@ export function MediaStatisticWidget({ stat, loading }: { stat?: MediaStatistic;
       value: stat?.movie_count ?? 0,
       monthDelta: stat?.movie_count_month,
       icon: Film,
-      iconBox: 'bg-[var(--accent-soft)] text-[var(--accent-primary)]',
+      iconBox: 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
     },
     {
       label: '剧集',
@@ -530,8 +696,10 @@ export function MediaStatisticWidget({ stat, loading }: { stat?: MediaStatistic;
                   <div className="mt-0.5 text-[22px] font-semibold tracking-[-0.02em] tabular-nums text-[var(--fg-primary)] leading-7">
                     {cell.value === null ? '—' : cell.value.toLocaleString()}
                   </div>
-                  <div className="text-[11.5px] tabular-nums leading-4 min-h-[16px]">
-                    {typeof cell.monthDelta === 'number' && cell.monthDelta > 0 ? (
+                  <div className="text-[12px] tabular-nums leading-4 min-h-[16px]">
+                    {cell.value === null ? (
+                      <span className="text-[var(--fg-muted)]">暂未统计</span>
+                    ) : typeof cell.monthDelta === 'number' && cell.monthDelta > 0 ? (
                       <span className="text-[var(--status-ok)]">+{cell.monthDelta} 本月</span>
                     ) : (
                       <span className="text-[var(--fg-muted)]">&nbsp;</span>
@@ -657,14 +825,16 @@ export function MediaRecommendHeroWidget({
         setActiveIndex(prev => (dx > 0 ? (prev - 1 + slides.length) % slides.length : (prev + 1) % slides.length))
       }}
       className={cn(
-        'group/hero mp-card w-full min-w-0 relative overflow-hidden h-full bg-[#10121a] isolate',
-        hasCustomHeight ? 'min-h-[160px]' : 'min-h-[300px] sm:min-h-[340px] lg:min-h-[372px]',
+        'group/hero mp-card w-full min-w-0 relative overflow-hidden bg-[#10121a] isolate',
+        hasCustomHeight
+          ? 'h-full min-h-[160px]'
+          : 'h-[208px] sm:h-[214px] lg:h-[218px] min-h-[208px]',
       )}
     >
       {/* 顶部悬浮栏：常驻柔和可见，避免打开 Radix 下拉菜单时失去 hover 导致消失 */}
-      <div className="absolute top-3.5 inset-x-4 z-[4] flex items-center justify-between gap-3">
-        <span className="inline-flex items-center gap-1.5 h-[30px] px-3 rounded-full bg-[#0b101b]/72 backdrop-blur-md border border-white/10 text-[#f8fafc] text-[12px] font-semibold">
-          <Sparkles className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+      <div className="absolute top-2.5 inset-x-3.5 z-[4] flex items-center justify-between gap-3">
+        <span className="inline-flex items-center gap-1.5 h-[28px] px-2.5 rounded-full bg-[#0b101b]/72 backdrop-blur-md border border-white/10 text-[#f8fafc] text-[12px] font-semibold">
+          <Sparkles className="h-3.5 w-3.5 text-[var(--accent-text)]" />
           <span>推荐媒体</span>
         </span>
 
@@ -673,9 +843,9 @@ export function MediaRecommendHeroWidget({
             <button
               type="button"
               onClick={e => e.stopPropagation()}
-              className="ml-auto h-[30px] px-3 rounded-full bg-[#0b101b]/72 hover:bg-[#0b101b]/90 backdrop-blur-md border border-white/10 text-[#f8fafc] text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              className="ml-auto h-[28px] px-2.5 rounded-full bg-[#0b101b]/72 hover:bg-[#0b101b]/90 backdrop-blur-md border border-white/10 text-[#f8fafc] text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
             >
-              {fetching && <Loader2 className="h-3 w-3 animate-spin text-[var(--accent-primary)]" />}
+              {fetching && <Loader2 className="h-3 w-3 animate-spin text-[var(--accent-text)]" />}
               <span>{currentSource.label}</span>
               <ChevronDown className="h-3.5 w-3.5 opacity-80" />
             </button>
@@ -752,18 +922,18 @@ export function MediaRecommendHeroWidget({
             }}
           />
 
-          {/* 左下标题 + 元信息 + 2 行简介 */}
+          {/* 左下标题 + 元信息 + 紧凑简介 */}
           <div
             role="button"
             tabIndex={0}
             onClick={goDetail}
             onKeyDown={e => e.key === 'Enter' && goDetail()}
-            className="absolute left-4 sm:left-[21px] bottom-11 sm:bottom-[52px] z-[2] max-w-[calc(100%-32px)] sm:max-w-[min(560px,66%)] cursor-pointer outline-none"
+            className="absolute left-4 sm:left-[20px] bottom-8 sm:bottom-9 z-[2] max-w-[calc(100%-32px)] sm:max-w-[min(640px,68%)] cursor-pointer outline-none"
           >
-            <h3 className="text-[20px] sm:text-[clamp(21px,2vw,26px)] font-semibold tracking-[-0.02em] leading-[1.2] text-white [text-shadow:0_2px_16px_rgba(0,0,0,0.82)] line-clamp-1">
+            <h3 className="text-[18px] sm:text-[21px] font-semibold tracking-[-0.02em] leading-[1.2] text-white [text-shadow:0_2px_16px_rgba(0,0,0,0.82)] line-clamp-1">
               {active?.title}
             </h3>
-            <div className="mt-1.5 text-[12px] font-medium text-white/82 tabular-nums">
+            <div className="mt-1 text-[12px] font-medium text-white/82 tabular-nums line-clamp-1">
               {[
                 active?.year,
                 active?.type ? formatMediaTypeLabel(active.type) : '',
@@ -773,7 +943,7 @@ export function MediaRecommendHeroWidget({
                 .join(' · ')}
             </div>
             {active?.overview && (
-              <p className="mt-2 text-[12.5px] sm:text-[13px] leading-[1.52] text-white/78 line-clamp-2">
+              <p className="mt-1 text-[12px] leading-[1.45] text-white/78 line-clamp-1 sm:line-clamp-2">
                 {active.overview}
               </p>
             )}
@@ -786,7 +956,7 @@ export function MediaRecommendHeroWidget({
               e.stopPropagation()
               goDetail()
             }}
-            className="hidden sm:inline-flex items-center justify-center gap-1 absolute right-[21px] bottom-[52px] z-[3] h-8 px-3.5 rounded-full bg-white/16 hover:bg-white/26 backdrop-blur-md border border-white/12 text-[#f8fafc] text-[12.5px] font-medium transition-colors cursor-pointer"
+            className="hidden sm:inline-flex items-center justify-center gap-1 absolute right-[20px] bottom-9 z-[3] h-8 px-3.5 rounded-full bg-white/16 hover:bg-white/26 backdrop-blur-md border border-white/12 text-[#f8fafc] text-[12.5px] font-medium transition-colors cursor-pointer"
           >
             <span>查看详情</span>
             <ChevronRight className="h-3.5 w-3.5" />
@@ -802,12 +972,12 @@ export function MediaRecommendHeroWidget({
                   e.stopPropagation()
                   setActiveIndex(prev => (prev - 1 + slides.length) % slides.length)
                 }}
-                className="hidden sm:inline-flex items-center justify-center absolute left-[18px] bottom-[12px] z-[3] h-8 w-8 rounded-full bg-[#0b101b]/70 hover:bg-[#0b101b]/92 border border-white/10 text-white md:opacity-0 md:group-hover/hero:opacity-100 transition-opacity cursor-pointer"
+                className="hidden sm:inline-flex items-center justify-center absolute left-[16px] bottom-[8px] z-[3] h-7 w-7 rounded-full bg-[#0b101b]/70 hover:bg-[#0b101b]/92 border border-white/10 text-white md:opacity-0 md:group-hover/hero:opacity-100 transition-opacity cursor-pointer"
               >
                 <ChevronLeft className="h-4 w-4" />
               </button>
 
-              <div className="absolute bottom-[10px] sm:bottom-[16px] inset-x-[16%] sm:inset-x-[25%] z-[3] flex items-center justify-center gap-1.5 sm:gap-2">
+              <div className="absolute bottom-[4px] sm:bottom-[6px] inset-x-[16%] sm:inset-x-[25%] z-[3] flex items-center justify-center gap-1.5 sm:gap-2">
                 {slides.map((_, idx) => {
                   const isActive = idx === safeIndex
                   return (
@@ -841,7 +1011,7 @@ export function MediaRecommendHeroWidget({
                   e.stopPropagation()
                   setActiveIndex(prev => (prev + 1) % slides.length)
                 }}
-                className="hidden sm:inline-flex items-center justify-center absolute right-[18px] bottom-[12px] z-[3] h-8 w-8 rounded-full bg-[#0b101b]/70 hover:bg-[#0b101b]/92 border border-white/10 text-white md:opacity-0 md:group-hover/hero:opacity-100 transition-opacity cursor-pointer"
+                className="hidden sm:inline-flex items-center justify-center absolute right-[16px] bottom-[8px] z-[3] h-7 w-7 rounded-full bg-[#0b101b]/70 hover:bg-[#0b101b]/92 border border-white/10 text-white md:opacity-0 md:group-hover/hero:opacity-100 transition-opacity cursor-pointer"
               >
                 <ChevronRight className="h-4 w-4" />
               </button>
@@ -854,6 +1024,93 @@ export function MediaRecommendHeroWidget({
 }
 
 /* ==================== 4. 近期入库 (recentImports) ==================== */
+function parseImportQualityTags(item: TransferHistoryItem): { resolution: string; range: string } {
+  const hay = [item.dest, item.src, item.dest_fileitem?.name, item.src_fileitem?.name]
+    .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    .join(' ')
+  if (!hay) return { resolution: '', range: '' }
+  let resolution = ''
+  if (/(?:^|[^a-z0-9])(?:2160p|4k|uhd)(?:[^a-z0-9]|$)/i.test(hay)) resolution = '2160p'
+  else if (/1080[pi]/i.test(hay)) resolution = '1080p'
+  else if (/720p/i.test(hay)) resolution = '720p'
+  else if (/(?:480|576)p/i.test(hay)) resolution = 'SD'
+
+  let range = ''
+  if (/(?:^|[^a-z0-9])(?:dv|dovi|dolby[ ._-]?vision)(?:[^a-z0-9]|$)/i.test(hay)) range = 'DV'
+  else if (/hdr10\+|hdr10plus/i.test(hay)) range = 'HDR10+'
+  else if (/(?:^|[^a-z0-9])hdr(?:10)?(?:[^a-z0-9]|$)/i.test(hay)) range = 'HDR'
+  else if (/(?:^|[^a-z0-9])hlg(?:[^a-z0-9]|$)/i.test(hay)) range = 'HLG'
+
+  return { resolution, range }
+}
+
+function RecentImportRow({ item }: { item: TransferHistoryItem }) {
+  const [imgFailed, setImgFailed] = useState(false)
+  const posterUrl = !imgFailed ? resolveMediaImageUrl(item.image, 'w185') || item.image || '' : ''
+  const epText = item.type === '电影' || (item.episodes || '').toUpperCase() === 'E00' ? '' : item.episodes
+  const metaText = [
+    item.type ? formatMediaTypeLabel(item.type) : '',
+    item.seasons,
+    epText,
+    item.cloud_uploaded ? '115' : undefined,
+  ]
+    .filter(Boolean)
+    .join(' · ')
+  const { resolution, range } = parseImportQualityTags(item)
+  const isTv = item.type === '电视剧' || item.type?.toLowerCase() === 'tv'
+
+  return (
+    <div className="grid grid-cols-[42px_minmax(0,1fr)_auto] items-center gap-3 min-h-[70px] py-[7px]">
+      <div className="w-[42px] aspect-[2/3] rounded-[7px] border border-[var(--mp-hairline)] overflow-hidden bg-[var(--surface-recessed)] flex items-center justify-center shrink-0">
+        {posterUrl ? (
+          <img
+            src={posterUrl}
+            alt={item.title || ''}
+            loading="lazy"
+            onError={() => setImgFailed(true)}
+            className="w-full h-full object-cover"
+          />
+        ) : isTv ? (
+          <Tv className="h-4 w-4 text-[var(--fg-muted)]" />
+        ) : (
+          <Film className="h-4 w-4 text-[var(--fg-muted)]" />
+        )}
+      </div>
+
+      <div className="min-w-0">
+        <div className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate leading-[1.35]">
+          {item.title || '未命名条目'}
+          {item.year ? <span className="font-normal text-[var(--fg-muted)] tabular-nums"> ({item.year})</span> : null}
+        </div>
+        <div className="mt-1 flex items-center gap-1.5 min-w-0 flex-wrap">
+          <span className="text-[12px] text-[var(--fg-muted)] truncate tabular-nums">
+            {metaText || (item.dest ? <span className="mp-privacy">{item.dest}</span> : '—')}
+          </span>
+          {resolution && (
+            <span className="inline-flex items-center h-[18px] px-1.5 rounded-[5px] bg-[var(--tile-bg)] border border-[var(--mp-hairline)] text-[11px] font-mono font-semibold text-[var(--fg-secondary)] tabular-nums shrink-0">
+              {resolution}
+            </span>
+          )}
+          {range && (
+            <span className="inline-flex items-center h-[18px] px-1.5 rounded-[5px] bg-[var(--accent-soft)] text-[11px] font-mono font-semibold text-[var(--accent-text)] tabular-nums shrink-0">
+              {range}
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div className="flex items-center gap-1.5 text-[12px] text-[var(--fg-muted)] tabular-nums shrink-0">
+        <span className="hidden sm:inline">{formatRelativeTime(item.date)}</span>
+        {item.status === false ? (
+          <XCircle className="h-4 w-4 text-[var(--status-err)]" />
+        ) : (
+          <CheckCircle2 className="h-4 w-4 text-[var(--status-ok)]" />
+        )}
+      </div>
+    </div>
+  )
+}
+
 export function RecentImportsWidget({ items, loading }: { items: TransferHistoryItem[]; loading: boolean }) {
   return (
     <DashboardCard
@@ -881,56 +1138,9 @@ export function RecentImportsWidget({ items, loading }: { items: TransferHistory
         </div>
       ) : (
         <div className="divide-y divide-[var(--mp-hairline)]">
-          {items.slice(0, 5).map(item => {
-            const epText =
-              item.type === '电影' || (item.episodes || '').toUpperCase() === 'E00' ? '' : item.episodes
-            const metaText = [
-              item.type ? formatMediaTypeLabel(item.type) : '',
-              item.seasons,
-              epText,
-              item.cloud_uploaded ? '115' : undefined,
-            ]
-              .filter(Boolean)
-              .join(' · ')
-            return (
-              <div
-                key={item.id}
-                className="grid grid-cols-[42px_minmax(0,1fr)_auto] items-center gap-3 min-h-[64px] py-[7px]"
-              >
-                <div className="w-[42px] h-[58px] rounded-[8px] overflow-hidden bg-[var(--surface-recessed)] flex items-center justify-center shrink-0">
-                  {item.image ? (
-                    <img
-                      src={item.image}
-                      alt={item.title || ''}
-                      loading="lazy"
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <Film className="h-4 w-4 text-[var(--fg-muted)]" />
-                  )}
-                </div>
-
-                <div className="min-w-0">
-                  <div className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate leading-[1.35]">
-                    {item.title || '未命名条目'}
-                    {item.year ? <span className="font-normal text-[var(--fg-muted)]"> ({item.year})</span> : null}
-                  </div>
-                  <div className="mt-1 text-[12px] text-[var(--fg-muted)] truncate tabular-nums">
-                    {metaText || (item.dest ? <span className="mp-privacy">{item.dest}</span> : '—')}
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-1.5 text-[12px] text-[var(--fg-muted)] tabular-nums shrink-0">
-                  <span className="hidden sm:inline">{formatRelativeTime(item.date)}</span>
-                  {item.status === false ? (
-                    <XCircle className="h-4 w-4 text-[var(--status-err)]" />
-                  ) : (
-                    <CheckCircle2 className="h-4 w-4 text-[var(--status-ok)]" />
-                  )}
-                </div>
-              </div>
-            )
-          })}
+          {items.slice(0, 5).map(item => (
+            <RecentImportRow key={item.id} item={item} />
+          ))}
         </div>
       )}
     </DashboardCard>
@@ -973,7 +1183,7 @@ export function SpeedWidget({ dl, loading }: { dl?: DownloaderInfo; loading: boo
             </div>
 
             <div className="grid grid-cols-[34px_1fr_auto] items-center gap-3">
-              <span className="h-[34px] w-[34px] rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent-primary)] flex items-center justify-center">
+              <span className="h-[34px] w-[34px] rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent-text)] flex items-center justify-center">
                 <Download className="h-4 w-4" />
               </span>
               <span className="text-[21px] font-semibold font-mono tracking-[-0.02em] tabular-nums text-[var(--fg-primary)] truncate">
@@ -987,7 +1197,7 @@ export function SpeedWidget({ dl, loading }: { dl?: DownloaderInfo; loading: boo
           <div className="pt-3.5 border-t border-[var(--mp-hairline)] space-y-2.5">
             {[
               { label: '总上传', value: formatBytes(dl?.upload_size), icon: ArrowUp, color: 'text-[var(--status-info)]' },
-              { label: '总下载', value: formatBytes(dl?.download_size), icon: ArrowDown, color: 'text-[var(--accent-primary)]' },
+              { label: '总下载', value: formatBytes(dl?.download_size), icon: ArrowDown, color: 'text-[var(--accent-text)]' },
               { label: '剩余空间', value: formatBytes(dl?.free_space), icon: HardDrive, color: 'text-[var(--status-ok)]' },
             ].map(row => {
               const Icon = row.icon
@@ -1064,7 +1274,7 @@ export function SchedulerWidget({
                     className={cn(
                       'h-[34px] w-[34px] rounded-[8px] flex items-center justify-center shrink-0',
                       isRunning
-                        ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)]'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
                         : 'bg-[var(--tile-bg)] text-[var(--fg-muted)]',
                     )}
                   >
@@ -1072,7 +1282,7 @@ export function SchedulerWidget({
                   </span>
                   <div className="min-w-0">
                     <div className="text-[13px] font-semibold text-[var(--fg-primary)] truncate">{job.name}</div>
-                    <div className="mt-0.5 text-[11.5px] text-[var(--fg-muted)] truncate tabular-nums">
+                    <div className="mt-0.5 text-[12px] text-[var(--fg-muted)] truncate tabular-nums">
                       {[job.provider, job.next_run].filter(Boolean).join(' · ') || job.id}
                     </div>
                   </div>
@@ -1080,12 +1290,12 @@ export function SchedulerWidget({
 
                 <div className="flex items-center gap-2 shrink-0">
                   {isRunning ? (
-                    <span className="inline-flex items-center gap-1.5 h-6 px-2 rounded-full bg-[var(--accent-soft)] text-[var(--accent-primary)] text-[11.5px] font-medium">
+                    <span className="inline-flex items-center gap-1.5 h-6 px-2 rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] text-[12px] font-medium">
                       <Loader2 className="h-3 w-3 animate-spin" />
                       <span>运行中</span>
                     </span>
                   ) : (
-                    <span className="inline-flex items-center gap-1.5 h-6 px-2 rounded-full bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11.5px]">
+                    <span className="inline-flex items-center gap-1.5 h-6 px-2 rounded-full bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[12px]">
                       <span className="h-1.5 w-1.5 rounded-full bg-[var(--fg-muted)]" />
                       <span>等待</span>
                     </span>
@@ -1152,7 +1362,7 @@ export function NeoWarpWidget({
               sub: `${warp?.requests_today ?? 0} 次起播`,
               tone: 'text-[var(--fg-primary)]',
               icon: Zap,
-              iconBg: 'bg-[var(--accent-soft)] text-[var(--accent-primary)]',
+              iconBg: 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
             },
             {
               label: '预热命中',
@@ -1166,7 +1376,7 @@ export function NeoWarpWidget({
               label: '平均响应',
               value: warp && warp.avg_latency_ms !== null ? formatTimeMs(warp.avg_latency_ms) : '—',
               sub: `拦截探针 ${warp?.ffprobe_blocked_today ?? 0}`,
-              tone: 'text-[var(--accent-primary)]',
+              tone: 'text-[var(--accent-text)]',
               icon: Clock,
               iconBg: 'bg-[var(--status-info-soft)] text-[var(--status-info)]',
             },
@@ -1265,7 +1475,7 @@ function LibraryCoverTile({ item }: { item: MediaServerLibraryItem }) {
         />
       ) : (
         <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-[#1d2029] via-[#15171e] to-[#0f1116]">
-          <span className="h-11 w-11 rounded-xl bg-[var(--accent-soft)] text-[var(--accent-primary)] flex items-center justify-center">
+          <span className="h-11 w-11 rounded-xl bg-[var(--accent-soft)] text-[var(--accent-text)] flex items-center justify-center">
             {isTV ? <Tv className="h-5 w-5" /> : <FolderOpen className="h-5 w-5" />}
           </span>
         </div>
@@ -1285,7 +1495,7 @@ function LibraryCoverTile({ item }: { item: MediaServerLibraryItem }) {
       {showCountCorner && (
         <div
           aria-label={`数量 ${item.item_count}`}
-          className="pointer-events-none absolute top-0 right-0 h-[52px] w-[52px] overflow-hidden"
+          className="pointer-events-none absolute top-0 right-0 h-[56px] w-[56px] overflow-hidden"
         >
           <span
             className="absolute inset-0 bg-[#080d16]/85"
@@ -1295,7 +1505,7 @@ function LibraryCoverTile({ item }: { item: MediaServerLibraryItem }) {
             className="absolute inset-0 bg-[var(--accent-primary)]/80"
             style={{ clipPath: 'polygon(100% 0, 100% 100%, 0 0)' }}
           />
-          <span className="absolute top-[10px] right-[3px] z-[1] text-[10px] font-extrabold leading-none text-white tabular-nums rotate-45 origin-center whitespace-nowrap">
+          <span className="absolute top-[11px] right-[3px] z-[1] text-[11px] font-extrabold leading-none text-white tabular-nums rotate-45 origin-center whitespace-nowrap">
             {formatLibraryCount(item.item_count!)}
           </span>
         </div>
@@ -1307,7 +1517,7 @@ function LibraryCoverTile({ item }: { item: MediaServerLibraryItem }) {
           {label}
         </span>
         {item.server && (
-          <span className="text-[10.5px] font-medium text-white/75 truncate shrink-0 mp-privacy">{item.server}</span>
+          <span className="text-[11px] font-medium text-white/80 truncate shrink-0 mp-privacy">{item.server}</span>
         )}
       </div>
     </div>
@@ -1368,7 +1578,7 @@ export function MediaServerLibraryWidget({
             <FolderOpen className="h-5 w-5" />
           </span>
           <div className="text-xs font-medium text-[var(--fg-secondary)]">暂无已连接的媒体库</div>
-          <Link to="/settings?tab=system" className="text-[11.5px] text-[var(--accent-primary)] hover:underline">
+          <Link to="/settings?tab=system" className="text-[12px] text-[var(--accent-text)] hover:underline">
             前往设定添加 Emby / Jellyfin / Plex
           </Link>
         </div>
@@ -1408,7 +1618,7 @@ function ServerPosterCard({ item }: { item: MediaServerLatestItem }) {
       ) : (
         <div className="w-full h-full flex flex-col items-center justify-center p-3 text-center bg-gradient-to-br from-[#1d2029] via-[#15171e] to-[#0f1116]">
           {mtype === '剧集' ? (
-            <Tv className="h-6 w-6 text-[var(--accent-primary)]/75 mb-1.5" />
+            <Tv className="h-6 w-6 text-[var(--accent-text)]/75 mb-1.5" />
           ) : (
             <Film className="h-6 w-6 text-[var(--status-info)]/75 mb-1.5" />
           )}
@@ -1417,7 +1627,7 @@ function ServerPosterCard({ item }: { item: MediaServerLatestItem }) {
       )}
 
       {/* 左上类型微圆点胶囊 */}
-      <span className="pointer-events-none absolute top-[7px] left-[7px] h-[20px] px-[6px] rounded-[6px] bg-[rgba(12,15,24,0.88)] border border-white/12 inline-flex items-center gap-1 text-[10.5px] font-semibold text-white/95">
+      <span className="pointer-events-none absolute top-[7px] left-[7px] h-[20px] px-[6px] rounded-[6px] bg-[rgba(12,15,24,0.88)] border border-white/12 inline-flex items-center gap-1 text-[11px] font-semibold text-white/95">
         <span className={cn('h-[5px] w-[5px] rounded-full', dotColor)} />
         <span>{mtype === '其他' ? '影视' : mtype}</span>
       </span>
@@ -1556,11 +1766,11 @@ export function MediaServerLatestWidget({
           {activeGroups.map(group => (
             <div key={group.server} className="space-y-2">
               <div className="flex items-center gap-2 text-xs font-semibold text-[var(--fg-secondary)]">
-                <Server className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                <Server className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                 <span>{group.server}</span>
                 <Badge tone="neutral">{group.items.length}</Badge>
               </div>
-              <div className="flex gap-3.5 overflow-x-auto mp-no-scrollbar snap-x pb-0.5">
+              <div className="flex gap-3.5 overflow-x-auto mp-no-scrollbar snap-x pt-1 -mt-1 pb-1.5">
                 {group.items.map((item, idx) => (
                   <ServerPosterCard key={`${group.server}-${item.id || item.tmdbid || idx}`} item={item} />
                 ))}
@@ -1569,7 +1779,7 @@ export function MediaServerLatestWidget({
           ))}
         </div>
       ) : (
-        <div ref={scrollerRef} className="flex gap-3.5 overflow-x-auto mp-no-scrollbar snap-x pb-0.5">
+        <div ref={scrollerRef} className="flex gap-3.5 overflow-x-auto mp-no-scrollbar snap-x pt-1 -mt-1 pb-1.5">
           {(activeGroups[0]?.items || items).map((item, idx) => (
             <ServerPosterCard key={`${item.server || 'srv'}-${item.id || item.tmdbid || idx}`} item={item} />
           ))}
@@ -1617,7 +1827,7 @@ export function PlayingWidget({ items }: { items: MediaServerPlayingItem[] }) {
                   }}
                 />
                 {/* 右上进度药丸 */}
-                <span className="absolute top-2.5 right-2.5 h-[26px] min-w-[52px] px-2 rounded-full bg-black/65 border border-white/16 text-white text-[11.5px] font-mono font-semibold tabular-nums inline-flex items-center justify-center">
+                <span className="absolute top-2.5 right-2.5 h-[26px] min-w-[52px] px-2 rounded-full bg-black/65 border border-white/16 text-white text-[12px] font-mono font-semibold tabular-nums inline-flex items-center justify-center">
                   {pct > 0 ? `${Math.round(pct)}%` : '未看'}
                 </span>
                 {/* 右下 40px 白色圆形播放键 */}
@@ -1714,7 +1924,7 @@ export function WeeklyOverviewWidget({
         <div className="flex-1 flex flex-col justify-end pt-3">
           <div className="flex items-stretch gap-2">
             {/* 左 Y 轴刻度 */}
-            <div className="w-7 pb-2 flex flex-col justify-between text-right text-[10px] font-mono tabular-nums text-[var(--fg-muted)] select-none shrink-0">
+            <div className="w-7 pb-2 flex flex-col justify-between text-right text-[11px] font-mono tabular-nums text-[var(--fg-muted)] select-none shrink-0">
               <span>{niceMax}</span>
               <span>{midTick}</span>
               <span>0</span>
@@ -1736,7 +1946,7 @@ export function WeeklyOverviewWidget({
                       title={`${dayLabels[idx]}：入库 ${val} 项`}
                       className="group h-full flex flex-col items-center justify-end gap-1"
                     >
-                      <span className="text-[10.5px] font-mono tabular-nums text-[var(--fg-muted)] group-hover:text-[var(--fg-primary)] transition-colors">
+                      <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)] group-hover:text-[var(--fg-primary)] transition-colors">
                         {val > 0 ? val : ''}
                       </span>
                       <div
@@ -1837,7 +2047,7 @@ function InteractiveSvgAreaChart({
   return (
     <div className="flex items-stretch gap-2 select-none">
       {/* 左侧 Y 轴 3 档刻度 */}
-      <div className="w-11 py-1 flex flex-col justify-between text-right text-[10px] font-mono tabular-nums text-[var(--fg-muted)] shrink-0 leading-none">
+      <div className="w-11 py-1 flex flex-col justify-between text-right text-[11px] font-mono tabular-nums text-[var(--fg-muted)] shrink-0 leading-none">
         <span className="truncate">{formatY(effectiveMax)}</span>
         <span className="truncate">{formatY(effectiveMax / 2)}</span>
         <span className="truncate">{formatY(0)}</span>
@@ -1915,7 +2125,7 @@ function InteractiveSvgAreaChart({
             style={{
               left: `${Math.min(Math.max(tooltipLeftPct, 16), 84)}%`,
             }}
-            className="pointer-events-none absolute top-1 -translate-x-1/2 z-10 rounded-[7px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] px-2 py-1 text-[10.5px] font-mono tabular-nums whitespace-nowrap space-y-0.5"
+            className="pointer-events-none absolute top-1 -translate-x-1/2 z-10 rounded-[7px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] px-2 py-1 text-[11px] font-mono tabular-nums whitespace-nowrap space-y-0.5"
           >
             {normalizedSeries.map((s, idx) => {
               const pt = s.coords[hoverIdx]
@@ -1968,7 +2178,7 @@ export function CpuWidget({ history, className }: { history: number[]; className
           formatY={v => `${Math.round(v)}%`}
           series={[{ label: 'CPU', points: history, stroke: 'var(--status-ok)', fillOpacity: 0.24 }]}
         />
-        <div className="pt-2.5 border-t border-[var(--mp-hairline)] flex items-center justify-between gap-2 text-[11.5px] text-[var(--fg-secondary)] tabular-nums flex-wrap">
+        <div className="pt-2.5 border-t border-[var(--mp-hairline)] flex items-center justify-between gap-2 text-[12px] text-[var(--fg-secondary)] tabular-nums flex-wrap">
           <span className="inline-flex items-center gap-1 text-[var(--fg-muted)]">
             <Cpu className="h-3.5 w-3.5 text-[var(--status-ok)]" />
             <span>均值</span>
@@ -1977,7 +2187,7 @@ export function CpuWidget({ history, className }: { history: number[]; className
             {averages.map(avg => (
               <span key={avg.label} className="inline-flex items-baseline gap-1">
                 <strong className="font-semibold text-[var(--fg-primary)]">{avg.value}%</strong>
-                <span className="text-[10.5px] text-[var(--fg-muted)]">{avg.label}</span>
+                <span className="text-[11px] text-[var(--fg-muted)]">{avg.label}</span>
               </span>
             ))}
           </div>
@@ -2016,7 +2226,7 @@ export function MemoryWidget({
           formatY={v => `${Math.round(v)}%`}
           series={[{ label: '内存', points: history, stroke: 'var(--accent-primary)', fillOpacity: 0.24 }]}
         />
-        <div className="pt-2.5 border-t border-[var(--mp-hairline)] flex items-center justify-between gap-2 text-[11.5px] text-[var(--fg-secondary)] tabular-nums">
+        <div className="pt-2.5 border-t border-[var(--mp-hairline)] flex items-center justify-between gap-2 text-[12px] text-[var(--fg-secondary)] tabular-nums">
           <span className="inline-flex items-center gap-1">
             <span className="h-2 w-2 rounded-full bg-[var(--accent-primary)]" />
             进程 {formatBytes(latest?.process_memory)}
@@ -2072,7 +2282,7 @@ export function NetworkWidget({
             { label: '下行', points: downHistory, stroke: 'var(--status-info)', fillOpacity: 0.16 },
           ]}
         />
-        <div className="pt-2.5 border-t border-[var(--mp-hairline)] flex items-center justify-between gap-2 text-[11.5px] text-[var(--fg-secondary)] tabular-nums font-mono">
+        <div className="pt-2.5 border-t border-[var(--mp-hairline)] flex items-center justify-between gap-2 text-[12px] text-[var(--fg-secondary)] tabular-nums font-mono">
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full bg-[var(--status-warn)]" />
             上行 {formatSpeed(upNow)}
@@ -2130,7 +2340,7 @@ export function QuickActionsWidget({
               onClick={t.action}
               className="mp-tile h-[38px] px-3 rounded-[8px] flex items-center gap-2 text-[13px] font-medium text-[var(--fg-primary)] cursor-pointer"
             >
-              <Icon className="h-4 w-4 text-[var(--accent-primary)] shrink-0" />
+              <Icon className="h-4 w-4 text-[var(--accent-text)] shrink-0" />
               <span className="truncate">{t.label}</span>
             </button>
           )
@@ -2150,19 +2360,19 @@ export function SystemInfoWidget({ sys, loading }: { sys?: DashboardSystemPayloa
         <div className="flex-1 flex flex-col justify-between gap-3">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-0 sm:divide-x sm:divide-[var(--mp-hairline)]">
             <div className="sm:pr-3 min-w-0">
-              <div className="text-[11.5px] text-[var(--fg-muted)]">主机名</div>
+              <div className="text-[12px] text-[var(--fg-muted)]">主机名</div>
               <div className="mt-1 text-[13px] font-semibold text-[var(--fg-primary)] truncate mp-privacy">
                 {sys?.hostname || '—'}
               </div>
             </div>
             <div className="sm:px-3 min-w-0">
-              <div className="text-[11.5px] text-[var(--fg-muted)]">操作系统</div>
+              <div className="text-[12px] text-[var(--fg-muted)]">操作系统</div>
               <div className="mt-1 text-[13px] font-semibold font-mono text-[var(--fg-primary)] truncate">
                 {[sys?.os, sys?.arch].filter(Boolean).join('/') || '—'}
               </div>
             </div>
             <div className="sm:pl-3 min-w-0">
-              <div className="text-[11.5px] text-[var(--fg-muted)]">运行时间</div>
+              <div className="text-[12px] text-[var(--fg-muted)]">运行时间</div>
               <div className="mt-1 text-[13px] font-semibold font-mono tabular-nums text-[var(--fg-primary)] truncate">
                 {formatDuration(sys?.uptime_seconds)}
               </div>
@@ -2171,7 +2381,7 @@ export function SystemInfoWidget({ sys, loading }: { sys?: DashboardSystemPayloa
 
           <div className="pt-2.5 border-t border-[var(--mp-hairline)] flex items-center justify-between gap-2 text-xs">
             <span className="inline-flex items-center gap-1.5 text-[var(--fg-muted)]">
-              <Server className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+              <Server className="h-3.5 w-3.5 text-[var(--accent-text)]" />
               <span>版本</span>
               <span className="font-mono font-semibold text-[var(--fg-primary)]">{sys?.version || 'Neo-Go'}</span>
             </span>

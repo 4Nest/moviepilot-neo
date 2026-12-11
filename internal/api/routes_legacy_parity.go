@@ -2764,12 +2764,13 @@ func (s *Server) fetchSiteRSSResources(ctx context.Context, site *db.SiteRow, ke
 			Name:   site.Name,
 			Domain: site.Domain,
 			URL:    site.URL,
+			RSS:    site.RSS,
 			Pri:    site.Pri,
 			UA:     site.UA,
 			Proxy:  site.Proxy > 0,
 		},
 	}
-	items, err := indexer.ParseRSSStream(io.LimitReader(resp.Body, 8<<20), resolved)
+	items, err := indexer.ParseRSSStreamWithURL(io.LimitReader(resp.Body, 8<<20), resolved, rssURL)
 	if err != nil {
 		return nil, err
 	}

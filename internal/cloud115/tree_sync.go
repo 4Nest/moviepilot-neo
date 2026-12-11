@@ -7,7 +7,9 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -58,6 +60,10 @@ type TreeSynchronizer struct {
 	watchRoots      []WatchRoot // OpenAPI 降级模式下巡检的指定监控根目录
 	maxCursorGapSec int64       // 超过该断层秒数视为游标断层并做受影响 cid 局部自愈
 	logger          *slog.Logger
+
+	seenMu       sync.Mutex
+	seenCursorTS int64
+	seenEventIDs map[string]struct{}
 }
 
 // SetWatchRoots 线程安全更新监控同步的 115 云端根目录列表（供 OpenAPI 降级巡检及热重载使用）。
@@ -271,9 +277,48 @@ func errorsIsGuard(err error) bool {
 	return err == ErrCloudGuardFrozen || err == ErrCloudGuardTripped
 }
 
+// 115 生活事件（/behavior/detail）真实操作类型码，对齐 115 服务端协议与 p115client。
+const (
+	lifeTypeUploadImage  = 1  // upload_image_file: 上传图片
+	lifeTypeUploadFile   = 2  // upload_file: 上传文件或目录
+	lifeTypeStarImage    = 3  // star_image: 图片星标（非目录树变更，忽略）
+	lifeTypeStarFile     = 4  // star_file: 文件星标（非目录树变更，忽略）
+	lifeTypeMoveImage    = 5  // move_image_file: 移动图片
+	lifeTypeMoveFile     = 6  // move_file: 移动文件或目录
+	lifeTypeBrowseImage  = 7  // browse_image: 浏览图片（非目录树变更，忽略）
+	lifeTypeBrowseVideo  = 8  // browse_video: 浏览视频（非目录树变更，忽略）
+	lifeTypeBrowseAudio  = 9  // browse_audio: 浏览音频（非目录树变更，忽略）
+	lifeTypeBrowseDoc    = 10 // browse_document: 浏览文档（非目录树变更，忽略）
+	lifeTypeReceiveFiles = 14 // receive_files: 接收文件（分享转存等）
+	lifeTypeNewFolder    = 17 // new_folder: 新增目录
+	lifeTypeCopyFolder   = 18 // copy_folder: 复制目录
+	lifeTypeFolderLabel  = 19 // folder_label: 目录标签（非目录树变更，忽略）
+	lifeTypeFolderRename = 20 // folder_rename: 目录改名
+	lifeTypeDeleteFile   = 22 // delete_file: 删除文件或目录
+	lifeTypeCopyFile     = 23 // copy_file: 复制文件
+	lifeTypeFileRename   = 24 // file_rename: 文件改名
+
+	lifeEventFirstPageSize = 64
+	lifeEventNextPageSize  = 200
+	lifeEventMaxPages      = 10
+)
+
+var cloud115CST = time.FixedZone("CST", 8*3600)
+
+func isIgnoredLifeEventType(t int) bool {
+	switch t {
+	case lifeTypeStarImage, lifeTypeStarFile,
+		lifeTypeBrowseImage, lifeTypeBrowseVideo, lifeTypeBrowseAudio, lifeTypeBrowseDoc,
+		lifeTypeFolderLabel:
+		return true
+	default:
+		return false
+	}
+}
+
 type lifeEventItem struct {
 	ID         flexString `json:"id"`
-	Type       int        `json:"type"` // 1=upload/add, 2=receive, 5=move, 14=rename, 17=delete, 22=new_dir
+	Type       int        `json:"type"`
 	FileID     flexString `json:"file_id"`
 	ParentID   flexString `json:"parent_id"`
 	FileName   string     `json:"file_name"`
@@ -282,6 +327,132 @@ type lifeEventItem struct {
 	FileSize   any        `json:"file_size"`
 	IsDir      int        `json:"file_category"` // 0=dir, 1=file
 	UpdateTime int64      `json:"update_time"`
+}
+
+type lifeBehaviorDetailResp struct {
+	State   bool   `json:"state"`
+	Code    any    `json:"code"`
+	Errno   any    `json:"errno"`
+	ErrNo   any    `json:"errNo"`
+	Error   string `json:"error"`
+	Message string `json:"message"`
+	Data    struct {
+		Count    int             `json:"count"`
+		NextPage bool            `json:"next_page"`
+		List     []lifeEventItem `json:"list"`
+	} `json:"data"`
+}
+
+func (r *lifeBehaviorDetailResp) errorCode() string {
+	for _, v := range []any{r.Errno, r.ErrNo, r.Code} {
+		if v == nil {
+			continue
+		}
+		s := strings.TrimSpace(fmt.Sprintf("%v", v))
+		if s != "" && s != "0" && s != "<nil>" {
+			return s
+		}
+	}
+	return "0"
+}
+
+func (r *lifeBehaviorDetailResp) errorMessage() string {
+	if msg := strings.TrimSpace(r.Error); msg != "" {
+		return msg
+	}
+	if msg := strings.TrimSpace(r.Message); msg != "" {
+		return msg
+	}
+	return "接口未返回成功状态"
+}
+
+func (s *TreeSynchronizer) fetchBehaviorDetailPage(ctx context.Context, ck *CookieCredential, offset, limit int, dateStr string) (*lifeBehaviorDetailResp, error) {
+	doFetch := func(endpoint string) (*lifeBehaviorDetailResp, int, error) {
+		q := url.Values{}
+		q.Set("limit", strconv.Itoa(limit))
+		q.Set("offset", strconv.Itoa(offset))
+		if dateStr != "" {
+			q.Set("date", dateStr)
+		}
+		u := endpoint + "?" + q.Encode()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, 0, err
+		}
+		ua := strings.TrimSpace(ck.UserAgent)
+		if ua == "" {
+			ua = DefaultOpenAPIUA
+		}
+		req.Header.Set("Cookie", ck.Cookie)
+		req.Header.Set("User-Agent", ua)
+
+		resp, err := s.client.httpClient.Do(req)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == http.StatusTooManyRequests {
+			s.client.qos.CoolChannel("cookie:"+ck.ID, s.client.cfg.GuardCooldown)
+			return nil, resp.StatusCode, ErrCloudGuardTripped
+		}
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		if err != nil {
+			return nil, resp.StatusCode, err
+		}
+		var parsed lifeBehaviorDetailResp
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return nil, resp.StatusCode, fmt.Errorf("cloud115 LifeEvent 响应解析失败 (http=%d): %w", resp.StatusCode, err)
+		}
+		return &parsed, resp.StatusCode, nil
+	}
+
+	webEndpoint := strings.TrimRight(s.client.cfg.WebAPIBaseURL, "/") + "/behavior/detail"
+	parsed, statusCode, err := doFetch(webEndpoint)
+	if err != nil {
+		return nil, err
+	}
+	// 非 web 端 Cookie 若在 webapi 上返回 errno=99，自动回退到对应 proapi/{app}/behavior/detail
+	if !parsed.State && parsed.errorCode() == "99" && ck.App != "" && ck.App != AppWeb {
+		appEndpoint := fmt.Sprintf("%s/%s/behavior/detail", strings.TrimRight(s.client.cfg.OpenAPIBaseURL, "/"), url.PathEscape(string(ck.App)))
+		if alt, altStatus, altErr := doFetch(appEndpoint); altErr == nil && alt.State {
+			return alt, nil
+		} else if altErr == nil {
+			parsed, statusCode = alt, altStatus
+		}
+	}
+	if statusCode != http.StatusOK || !parsed.State {
+		return nil, fmt.Errorf("cloud115 LifeEvent 接口失败 (http=%d, errno=%s): %s", statusCode, parsed.errorCode(), parsed.errorMessage())
+	}
+	return parsed, nil
+}
+
+func (s *TreeSynchronizer) isEventSeen(cursorTS int64, eventID string) bool {
+	if eventID == "" {
+		return false
+	}
+	s.seenMu.Lock()
+	defer s.seenMu.Unlock()
+	if s.seenCursorTS != cursorTS || len(s.seenEventIDs) == 0 {
+		return false
+	}
+	_, ok := s.seenEventIDs[eventID]
+	return ok
+}
+
+func (s *TreeSynchronizer) recordSeenAtCursor(ts int64, ids []string) {
+	s.seenMu.Lock()
+	defer s.seenMu.Unlock()
+	if ts != s.seenCursorTS {
+		s.seenCursorTS = ts
+		s.seenEventIDs = make(map[string]struct{}, len(ids))
+	} else if s.seenEventIDs == nil {
+		s.seenEventIDs = make(map[string]struct{}, len(ids))
+	}
+	for _, id := range ids {
+		if id != "" {
+			s.seenEventIDs[id] = struct{}{}
+		}
+	}
 }
 
 func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCredential) (*SyncResult, error) {
@@ -297,7 +468,7 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 	var healed []string
 	if cursor > 0 && now-cursor > s.maxCursorGapSec {
 		var changes []TreeChangeEvent
-		for _, wr := range s.watchRoots {
+		for _, wr := range s.WatchRoots() {
 			evs, err := s.HealSingleCID(ctx, wr.CID, wr.CloudPath)
 			if err != nil {
 				return nil, err
@@ -314,57 +485,90 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 		}, nil
 	}
 
-	u := fmt.Sprintf("%s/user/life_list?start_time=%d&end_time=%d&limit=200",
-		strings.TrimRight(s.client.cfg.WebAPIBaseURL, "/"), cursor, now)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Cookie", ck.Cookie)
-	req.Header.Set("User-Agent", DefaultOpenAPIUA)
-
-	resp, err := s.client.httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusTooManyRequests {
-		s.client.qos.CoolChannel("cookie:"+ck.ID, s.client.cfg.GuardCooldown)
-		return nil, ErrCloudGuardTripped
+	// 当 cursor 与当前时间在 115 服务端（东八区）属于同一天时，携带 date=YYYY-MM-DD 走当日分表极速查询
+	dateFilter := ""
+	if cursor > 0 {
+		cursorDay := time.Unix(cursor, 0).In(cloud115CST).Format("2006-01-02")
+		nowDay := time.Unix(now, 0).In(cloud115CST).Format("2006-01-02")
+		if cursorDay == nowDay {
+			dateFilter = nowDay
+		}
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return nil, err
+	// /behavior/detail 按 update_time 严格倒序分页返回：收集所有 >= cursor 且未处理的新事件，随后反转按正序重放
+	var collected []lifeEventItem
+	pageSeenID := make(map[string]struct{})
+	offset := 0
+	limit := lifeEventFirstPageSize
+
+	for page := 0; page < lifeEventMaxPages; page++ {
+		if page > 0 {
+			if err := s.client.qos.Acquire(ctx, domain.QoSP2Backfill, BucketAPI); err != nil {
+				return nil, err
+			}
+		}
+		parsed, err := s.fetchBehaviorDetailPage(ctx, ck, offset, limit, dateFilter)
+		if err != nil {
+			return nil, err
+		}
+		list := parsed.Data.List
+		if len(list) == 0 {
+			break
+		}
+
+		reachedCursor := false
+		for _, item := range list {
+			if cursor > 0 && item.UpdateTime > 0 && item.UpdateTime < cursor {
+				reachedCursor = true
+				break
+			}
+			eid := item.ID.String()
+			if eid != "" {
+				if _, dup := pageSeenID[eid]; dup {
+					continue
+				}
+				pageSeenID[eid] = struct{}{}
+				if cursor > 0 && item.UpdateTime == cursor && s.isEventSeen(cursor, eid) {
+					continue
+				}
+			}
+			collected = append(collected, item)
+		}
+		if reachedCursor || !parsed.Data.NextPage {
+			break
+		}
+		offset += len(list)
+		if parsed.Data.Count > 0 && offset >= parsed.Data.Count {
+			break
+		}
+		limit = lifeEventNextPageSize
 	}
-	var parsed struct {
-		State bool `json:"state"`
-		Data  struct {
-			List       []lifeEventItem `json:"list"`
-			NextCursor int64           `json:"next_cursor"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, err
-	}
-	if !parsed.State {
-		return nil, fmt.Errorf("cloud115 LifeEvent 接口未返回成功状态")
+
+	// 反转成时间正序（旧 -> 新），确保先建父目录再传子文件、先上传后删除的顺序严格一致
+	for i, j := 0, len(collected)-1; i < j; i, j = i+1, j-1 {
+		collected[i], collected[j] = collected[j], collected[i]
 	}
 
 	maxTS := cursor
 	var changes []TreeChangeEvent
 	healedSet := make(map[string]bool)
 
-	for _, item := range parsed.Data.List {
+	for _, item := range collected {
 		if item.UpdateTime > maxTS {
 			maxTS = item.UpdateTime
 		}
+		if isIgnoredLifeEventType(item.Type) {
+			continue
+		}
 		fid := item.FileID.String()
+		if fid == "" {
+			continue
+		}
 		pid := item.ParentID.String()
 		isDir := item.IsDir == 0
 
 		switch item.Type {
-		case 17: // delete
+		case lifeTypeDeleteFile:
 			oldNode, _ := store.GetByFileID(ctx, slug, fid)
 			oldPath := ""
 			if oldNode != nil {
@@ -392,14 +596,31 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 			if oldNode != nil {
 				oldPath = oldNode.CloudPath
 			}
+			fileSize := parseAnyInt64(item.FileSize)
+
 			kind := TreeChangeAdd
-			if item.Type == 5 {
+			switch item.Type {
+			case lifeTypeMoveImage, lifeTypeMoveFile:
 				kind = TreeChangeMove
-			} else if item.Type == 14 {
+			case lifeTypeFolderRename, lifeTypeFileRename:
 				kind = TreeChangeRename
-			} else if oldNode != nil && oldPath != newPath {
-				kind = TreeChangeMove
+			default:
+				if oldNode != nil && oldPath != "" && oldPath != newPath {
+					if oldNode.ParentCID == pid {
+						kind = TreeChangeRename
+					} else {
+						kind = TreeChangeMove
+					}
+				}
 			}
+
+			unchanged := oldNode != nil &&
+				oldNode.CloudPath == newPath &&
+				oldNode.ParentCID == pid &&
+				oldNode.PickCode == item.PickCode &&
+				oldNode.FileSize == fileSize &&
+				oldNode.IsDir == isDir &&
+				kind == TreeChangeAdd
 
 			_ = store.UpsertNode(ctx, CloudTreeNode{
 				StorageSlug:  slug,
@@ -408,10 +629,13 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 				PickCode:     item.PickCode,
 				CloudPath:    newPath,
 				SHA1:         item.SHA1,
-				FileSize:     parseAnyInt64(item.FileSize),
+				FileSize:     fileSize,
 				IsDir:        isDir,
 				UpdatedAt:    time.Now(),
 			})
+			if unchanged {
+				continue
+			}
 			changes = append(changes, TreeChangeEvent{
 				Kind:         kind,
 				StorageSlug:  slug,
@@ -420,7 +644,7 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 				PickCode:     item.PickCode,
 				CloudPath:    newPath,
 				OldCloudPath: oldPath,
-				FileSize:     parseAnyInt64(item.FileSize),
+				FileSize:     fileSize,
 				SHA1:         item.SHA1,
 				IsDir:        isDir,
 				EventTime:    item.UpdateTime,
@@ -428,11 +652,26 @@ func (s *TreeSynchronizer) syncViaLifeEvent(ctx context.Context, ck *CookieCrede
 		}
 	}
 
-	if parsed.Data.NextCursor > maxTS {
-		maxTS = parsed.Data.NextCursor
+	// 记录 maxTS 同秒内已消费事件 ID，防止下一轮重复处理同秒事件
+	if maxTS > 0 {
+		var boundaryIDs []string
+		for _, item := range collected {
+			if item.UpdateTime == maxTS {
+				if eid := item.ID.String(); eid != "" {
+					boundaryIDs = append(boundaryIDs, eid)
+				}
+			}
+		}
+		if len(boundaryIDs) > 0 {
+			s.recordSeenAtCursor(maxTS, boundaryIDs)
+		}
 	}
+
+	// 若长时间无新事件，安全推进游标至 now-60（留出 60s 服务端写入/时钟余量），避免闲置多天后误触断层自愈
 	if maxTS == 0 {
 		maxTS = now
+	} else if safeAdvance := now - 60; safeAdvance > maxTS {
+		maxTS = safeAdvance
 	}
 	_ = store.SetCursor(ctx, slug, maxTS)
 	return &SyncResult{

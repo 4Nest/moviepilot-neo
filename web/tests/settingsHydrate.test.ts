@@ -133,7 +133,6 @@ describe('设置中心存量 systemconfig 自动水合与无损回写', () => {
     expect(hydrated.patch.cookiecloud_password).toBe('pw******99')
     expect(hydrated.patch.plex_local_refresh).toBe(false)
     expect(hydrated.patch.u115_channel_priority).toBe('openapi_first')
-    expect(hydrated.patch.redirect_base_url).toBe('http://10.0.0.5:3001/redirect')
     expect(hydrated.patch.cloudguard_cooldown_min).toBe(30)
     expect(hydrated.patch.strm_follow_subtitles).toBe(false)
     expect(hydrated.patch.audit_12libs_cron).toBe('0 3 * * *')

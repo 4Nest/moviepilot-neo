@@ -93,6 +93,7 @@ interface SetupWizardSummary {
 
 interface SetupWizardPayloadResponse {
   completed?: boolean
+  needs_setup?: boolean
   auto_detected?: boolean
   skipped?: boolean
   summary?: SetupWizardSummary
@@ -112,9 +113,9 @@ const STEPS = [
 ] as const
 
 const FILTER_PRESET_OPTIONS = [
-  { value: '4k_collect', label: '4K 影音收藏（REMUX / WEB-DL 逐级洗版）' },
+  { value: '4k_collect', label: '4K 影音收藏（REMUX / WEB-DL，有更好版本自动升级）' },
   { value: 'jp_kr_drama', label: '日韩剧追更（4K/1080p WEB-DL · 中字优先）' },
-  { value: 'anime', label: '动漫番剧（BD 洗版 + 1080p 新番字幕组）' },
+  { value: 'anime', label: '动漫番剧（BD 原盘自动升级 + 1080p 新番字幕组）' },
   { value: 'slim_1080p', label: '省流 1080P（屏蔽 4K · 限制单集体积）' },
   { value: 'skip', label: '暂不创建默认规则组' },
 ]
@@ -235,6 +236,14 @@ export default function SetupWizardPage() {
       .then(raw => {
         if (!active || !raw || typeof raw !== 'object' || Array.isArray(raw)) return
         const payload = ('data' in raw && raw.data && typeof raw.data === 'object' ? raw.data : raw) as SetupWizardPayloadResponse
+        // 已完成初始化或非首次未配置态时直接跳转回仪表板，确保装机向导仅在初次部署时出现
+        const alreadySetup =
+          payload.needs_setup === false ||
+          (payload.completed === true && payload.needs_setup !== true)
+        if (alreadySetup) {
+          navigate('/', { replace: true })
+          return
+        }
         const summary = payload.summary
         if (!summary || typeof summary !== 'object') return
 
@@ -288,7 +297,7 @@ export default function SetupWizardPage() {
     return () => {
       active = false
     }
-  }, [])
+  }, [navigate])
 
   const applyDownloaderToForm = (item: WizardDownloaderSummary) => {
     setDlMode('edit')
@@ -510,7 +519,7 @@ export default function SetupWizardPage() {
             <div>
               <div className="flex items-center gap-2">
                 <h1 className="text-[18px] font-semibold tracking-[-0.015em]">初始化设置</h1>
-                {meta.completed && (
+                {(meta.completed || meta.autoDetected) && (
                   <Badge tone="ok" className="text-[11px]">
                     {meta.autoDetected ? '已识别存量配置' : '已完成初始化'}
                   </Badge>
@@ -593,7 +602,7 @@ export default function SetupWizardPage() {
                 <div className="flex items-center justify-between gap-2">
                   <Label htmlFor="wizard-tmdb-key">TMDB API Key（可选）</Label>
                   {meta.tmdbConfigured && (
-                    <Badge tone="ok" className="text-[10.5px]">
+                    <Badge tone="ok" className="text-[11px]">
                       已配置 <span className="ml-1 font-mono mp-privacy">{meta.tmdbMasked}</span>
                     </Badge>
                   )}
@@ -611,7 +620,7 @@ export default function SetupWizardPage() {
 
               <Well padding="sm" className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <Globe className="h-4 w-4 text-[var(--accent-primary)] shrink-0" />
+                  <Globe className="h-4 w-4 text-[var(--accent-text)] shrink-0" />
                   <div className="min-w-0">
                     <div className="text-xs font-medium text-[var(--fg-primary)]">索引站点状态</div>
                     <div className="text-[11px] text-[var(--fg-muted)] truncate">
@@ -684,8 +693,8 @@ export default function SetupWizardPage() {
                         <div className="min-w-0">
                           <div className="flex items-center gap-2">
                             <span className="text-xs font-medium text-[var(--fg-primary)] truncate mp-privacy">{item.name}</span>
-                            <Badge tone="neutral" className="text-[10.5px] uppercase">{item.type || 'qbittorrent'}</Badge>
-                            {item.default && <Badge tone="accent" className="text-[10.5px]">默认</Badge>}
+                            <Badge tone="neutral" className="text-[11px] uppercase">{item.type || 'qbittorrent'}</Badge>
+                            {item.default && <Badge tone="accent" className="text-[11px]">默认</Badge>}
                           </div>
                           <div className="text-[11px] font-mono text-[var(--fg-muted)] truncate mp-privacy">
                             {item.host || '未填地址'}
@@ -956,7 +965,7 @@ export default function SetupWizardPage() {
                         <div className="min-w-0">
                           <div className="flex items-center gap-2">
                             <span className="text-xs font-medium text-[var(--fg-primary)] truncate mp-privacy">{item.name}</span>
-                            <Badge tone="neutral" className="text-[10.5px] uppercase">{item.type || 'emby'}</Badge>
+                            <Badge tone="neutral" className="text-[11px] uppercase">{item.type || 'emby'}</Badge>
                           </div>
                           <div className="text-[11px] font-mono text-[var(--fg-muted)] truncate mp-privacy">
                             {item.host || '未填地址'}
@@ -995,7 +1004,7 @@ export default function SetupWizardPage() {
                           options={[
                             { value: 'emby', label: 'Emby' },
                             { value: 'jellyfin', label: 'Jellyfin' },
-                            { value: 'plex', label: 'Plex（仅局部刷新，不走 302 反代）' },
+                            { value: 'plex', label: 'Plex（只刷新新入库目录，不支持播放加速）' },
                           ]}
                         />
                       </div>
@@ -1048,18 +1057,27 @@ export default function SetupWizardPage() {
                 )}
               </div>
 
-              {/* Neo-Warp 302 反代区块 */}
+              {/* 播放加速（Neo-Warp 302 直链反代）区块 */}
               <div className="pt-4 border-t border-[var(--border-hairline)] space-y-3">
-                <h2 className="text-[14px] font-semibold">Neo-Warp 302 直链反代</h2>
+                <h2 className="text-[14px] font-semibold">
+                  播放加速 <span className="font-normal text-[var(--fg-muted)]">（Neo-Warp 302 直链反代）</span>
+                </h2>
                 <Well padding="sm" className="flex items-center justify-between gap-3">
                   <div>
-                    <div className="text-xs font-medium text-[var(--fg-primary)]">启用 302 直链反代</div>
-                    <div className="text-[11px] text-[var(--fg-muted)]">仅加速 Emby / Jellyfin 起播与预热（Plex 仅局部刷新）</div>
+                    <label htmlFor="wizard-neowarp-switch" className="text-xs font-medium text-[var(--fg-primary)]">
+                      启用播放加速
+                    </label>
+                    <div className="text-[11px] text-[var(--fg-muted)]">
+                      Emby / Jellyfin 播放网盘文件时直接走云端直链，起播更快。推荐：用 115 网盘时开启，纯本地媒体库可关闭。
+                    </div>
                   </div>
-                  <Switch checked={neoWarpEnabled} onCheckedChange={setNeoWarpEnabled} />
+                  <Switch id="wizard-neowarp-switch" checked={neoWarpEnabled} onCheckedChange={setNeoWarpEnabled} />
                 </Well>
                 <div>
                   <Label htmlFor="wizard-neowarp-port">反代监听端口</Label>
+                  <p className="mb-1.5 text-[11px] text-[var(--fg-muted)]">
+                    播放器改连此端口即可加速，默认 8097，不与 Emby 自身端口相同即可。
+                  </p>
                   <Input
                     id="wizard-neowarp-port"
                     value={neoWarpPort}
@@ -1078,20 +1096,20 @@ export default function SetupWizardPage() {
               <h2 className="text-[14px] font-semibold">过滤预设与确认完成</h2>
 
               <div className="space-y-1.5">
-                <Label>默认过滤洗版预设</Label>
+                <Label>默认资源筛选方案（过滤规则组）</Label>
                 <Select
                   value={filterPreset}
                   onValueChange={setFilterPreset}
                   options={presetOptions}
                 />
                 <p className="text-[11px] text-[var(--fg-muted)]">
-                  选择预设将无损追加至三层过滤规则组，绝不覆盖现有自定义规则。
+                  决定自动下载时挑哪个版本（画质、字幕、体积）。推荐：已有规则组选「保留现有」，新装按主要片源选一个预设；只会新增，不覆盖已有规则。
                 </p>
               </div>
 
               <Well padding="sm" className="space-y-2">
                 <div className="flex items-center gap-2 text-xs font-medium text-[var(--fg-primary)]">
-                  <HardDrive className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                  <HardDrive className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                   <span>即将应用的变更摘要</span>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11.5px] text-[var(--fg-secondary)]">
@@ -1100,7 +1118,7 @@ export default function SetupWizardPage() {
                   <div>• 下载器：{dlMode === 'edit' && dlHost.trim() ? `合并 ${dlName.trim() || dlType}` : '保留现状'}</div>
                   <div>• 整理目录：{dirMode === 'edit' && (dirDownloadPath.trim() || dirLibraryPath.trim()) ? `${dirStorage} → ${dirLibraryStorage}` : '保留现状'}</div>
                   <div>• 媒体服务器：{msMode === 'edit' && msHost.trim() ? `合并 ${msName.trim() || msType}` : '保留现状'}</div>
-                  <div>• 302 反代：{neoWarpEnabled ? `开启 (:${neoWarpPort || '8097'})` : `关闭 (:${neoWarpPort || '8097'})`}</div>
+                  <div>• 播放加速：{neoWarpEnabled ? `开启 (:${neoWarpPort || '8097'})` : `关闭 (:${neoWarpPort || '8097'})`}</div>
                 </div>
               </Well>
 

@@ -8,6 +8,7 @@ import { RouteErrorElement } from './RouteErrorBoundary'
 const DashboardPage = lazy(() => import('@/features/dashboard/DashboardPage'))
 const RecommendPage = lazy(() => import('@/features/discover/RecommendPage'))
 const DiscoverPage = lazy(() => import('@/features/discover/DiscoverPage'))
+const BroadcastCalendarPage = lazy(() => import('@/features/calendar/BroadcastCalendarPage'))
 const MediaBrowsePage = lazy(() => import('@/features/discover/MediaBrowsePage'))
 const MediaDetailPage = lazy(() => import('@/features/media/MediaDetailPage'))
 const PersonDetailPage = lazy(() => import('@/features/media/PersonDetailPage'))
@@ -87,6 +88,7 @@ export const routes = [
           { index: true, element: withSuspense(<DashboardPage />) },
           { path: 'recommend', element: withSuspense(<RecommendPage />) },
           { path: 'discover', element: withSuspense(<DiscoverPage />) },
+          { path: 'calendar', element: withSuspense(<BroadcastCalendarPage />) },
           { path: 'browse/*', element: withSuspense(<MediaBrowsePage />) },
           { path: 'media/:id', element: withSuspense(<MediaDetailPage />) },
           { path: 'person/:id', element: withSuspense(<PersonDetailPage />) },

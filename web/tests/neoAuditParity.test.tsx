@@ -107,7 +107,8 @@ describe('老 Neo 逐页对标审计 P0 + P1 清零回归验证', () => {
     fireEvent.click(screen.getByRole('tab', { name: /高级/ }))
     // 普通剧集/番剧不应显示「包含衍生内容变体」
     expect(screen.queryByText('包含衍生内容变体')).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: '番剧优选' }))
+    // 优先级过滤规则组已升级为紧凑多选 Combobox，支持点击芯片内移除按钮直接清空
+    fireEvent.click(await screen.findByRole('button', { name: '移除 番剧优选' }))
     fireEvent.change(screen.getByDisplayValue('ANi|LoliHouse'), { target: { value: '' } })
     fireEvent.change(screen.getByDisplayValue('ANi'), { target: { value: '' } })
     fireEvent.change(screen.getByDisplayValue('CAM'), { target: { value: '' } })
@@ -133,9 +134,11 @@ describe('老 Neo 逐页对标审计 P0 + P1 清零回归验证', () => {
     fireEvent.click(screen.getByRole('button', { name: '取消' }))
     await waitFor(() => expect(screen.queryByRole('heading', { name: '编辑订阅' })).not.toBeInTheDocument())
 
-    fireEvent.click(screen.getByRole('button', { name: /订阅历史/ }))
+    fireEvent.keyDown(screen.getByRole('button', { name: '订阅工具菜单' }), { key: 'Enter' })
+    fireEvent.click(await screen.findByRole('menuitem', { name: /订阅历史/ }))
     expect(await screen.findByText('进击的巨人')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: /删除/ }))
+    fireEvent.click(screen.getByRole('button', { name: /删除订阅历史 进击的巨人/ }))
+    fireEvent.click(await screen.findByRole('button', { name: '删除历史' }))
     await waitFor(() => expect(delSpy).toHaveBeenCalledWith('subscribe/history/88'))
     fireEvent.click(screen.getAllByRole('button', { name: '关闭' })[0])
 
@@ -172,6 +175,7 @@ describe('老 Neo 逐页对标审计 P0 + P1 清零回归验证', () => {
     const { unmount } = renderWithRouter(<DiscoverPage />, ['/discover'])
     fireEvent.click(screen.getByRole('button', { name: '电视剧' }))
     fireEvent.click(screen.getByRole('button', { name: '首播时间' }))
+    fireEvent.click(screen.getByRole('button', { name: /^筛选/ }))
     fireEvent.click(screen.getByRole('button', { name: '动作冒险' }))
     fireEvent.click(screen.getByRole('button', { name: '2010s' }))
     fireEvent.change(screen.getByLabelText('最低评分'), { target: { value: '7.5' } })
@@ -253,6 +257,8 @@ describe('老 Neo 逐页对标审计 P0 + P1 清零回归验证', () => {
 
     const fileBtn = await screen.findByRole('button', { name: 'ep01.mkv' })
     fireEvent.click(fileBtn)
+    expect(await screen.findByText('/动漫/ep01.mkv')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /^整理$/ }))
     expect(await screen.findByRole('heading', { name: '手动整理' })).toBeInTheDocument()
     // 单文件模式已去除重复的「预览重命名」按钮，点击「执行整理」验证 dest_root 与无 target_path 契约
     expect(screen.queryByRole('button', { name: '预览重命名' })).not.toBeInTheDocument()
@@ -384,17 +390,12 @@ describe('老 Neo 逐页对标审计 P0 + P1 清零回归验证', () => {
     })
 
     renderWithRouter(<CloudWorkbenchPage />, ['/cloud'])
-    expect(await screen.findByText('已熔断 / 冷却中')).toBeInTheDocument()
+    expect(await screen.findByText('冷却保护中')).toBeInTheDocument()
     expect(screen.getByText(/触发 429 频率保护/)).toBeInTheDocument()
-    expect(screen.getByText('P1/P2 已冻结')).toBeInTheDocument()
-    expect(screen.getByText('42')).toBeInTheDocument()
 
-    fireEvent.mouseDown(screen.getByRole('tab', { name: /STRM 生成与维护/ }))
-    fireEvent.click(screen.getByRole('tab', { name: /STRM 生成与维护/ }))
-    expect(await screen.findByText('日番动漫')).toBeInTheDocument()
-    expect(screen.getByText('总计 120')).toBeInTheDocument()
-    expect(screen.getByText('死链 2')).toBeInTheDocument()
-    expect(screen.getByText('孤立 1')).toBeInTheDocument()
+    fireEvent.mouseDown(screen.getByRole('tab', { name: /STRM 维护/ }))
+    fireEvent.click(screen.getByRole('tab', { name: /STRM 维护/ }))
+    expect(await screen.findByText('2 / 1')).toBeInTheDocument()
   })
 
   it('6. 个人中心 MFA 载荷与密码确认、日志导出 ?format=log、下载管理多行批量与 0% 进度条、整理历史 ?search= 筛选', async () => {
@@ -439,7 +440,8 @@ describe('老 Neo 逐页对标审计 P0 + P1 清零回归验证', () => {
     Object.defineProperty(URL, 'createObjectURL', { value: vi.fn(() => 'blob:mock'), configurable: true })
     Object.defineProperty(URL, 'revokeObjectURL', { value: vi.fn(), configurable: true })
     const u2 = renderWithRouter(<LogConsolePanel initialScope="subscribe" initialTraceId="tr-1" />)
-    fireEvent.click(screen.getByTitle('下载 subscribe.log'))
+    fireEvent.keyDown(screen.getByRole('button', { name: '更多日志操作' }), { key: 'Enter' })
+    fireEvent.click(await screen.findByRole('menuitem', { name: /下载当前板块日志/ }))
     await waitFor(() => {
       expect(reqSpy).toHaveBeenCalledWith('system/logging/download/subscribe.log?format=log', expect.anything())
     })

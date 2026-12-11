@@ -210,7 +210,7 @@ export const DEFAULT_NOTIFICATION_SCENARIOS: NotificationSwitchItem[] = [
   { mtype: '整理入库', label: '整理入库', desc: '文件转移、STRM 生成与刮削完成', action: 'all' },
   { mtype: '订阅', label: '订阅动态', desc: '新增订阅、追更命中与洗版升级', action: 'all' },
   { mtype: '站点', label: '站点与签到', desc: '站点同步、熔断告警与 Cookie 过期', action: 'admin' },
-  { mtype: '115风控', label: '115 与 CloudGuard', desc: '429 冷却、凭据失效与 LifeEvent 异常', action: 'admin' },
+  { mtype: '115风控', label: '115 风控保护（CloudGuard）', desc: '限流冷却、凭据失效与云端变更同步（LifeEvent）异常', action: 'admin' },
   { mtype: '媒体服务器', label: '媒体服务器', desc: 'Emby 删片二次确认与刷新失败', action: 'admin' },
   { mtype: '系统', label: '系统与插件', desc: '任务异常、版本更新与定时维护报告', action: 'admin' },
 ]
@@ -219,14 +219,14 @@ export const DOWNLOADER_TYPE_META: Record<string, { label: string; short: string
   qbittorrent: { label: 'qBittorrent', short: 'qB', toneClass: 'bg-sky-500/15 text-sky-400' },
   transmission: { label: 'Transmission', short: 'TR', toneClass: 'bg-rose-500/15 text-rose-400' },
   rtorrent: { label: 'rTorrent', short: 'rT', toneClass: 'bg-amber-500/15 text-amber-400' },
-  custom: { label: '自定义下载器', short: 'DL', toneClass: 'bg-[var(--accent-soft)] text-[var(--accent-primary)]' },
+  custom: { label: '自定义下载器', short: 'DL', toneClass: 'bg-[var(--accent-soft)] text-[var(--accent-text)]' },
 }
 
 export const MEDIASERVER_TYPE_META: Record<string, { label: string; short: string; toneClass: string }> = {
   emby: { label: 'Emby', short: 'EM', toneClass: 'bg-emerald-500/15 text-emerald-400' },
   jellyfin: { label: 'Jellyfin', short: 'JF', toneClass: 'bg-violet-500/15 text-violet-400' },
   plex: { label: 'Plex', short: 'PX', toneClass: 'bg-amber-500/15 text-amber-400' },
-  custom: { label: '自定义媒体服', short: 'MS', toneClass: 'bg-[var(--accent-soft)] text-[var(--accent-primary)]' },
+  custom: { label: '自定义媒体服', short: 'MS', toneClass: 'bg-[var(--accent-soft)] text-[var(--accent-text)]' },
 }
 
 export const STORAGE_TYPE_META: Record<string, { label: string; short: string; toneClass: string }> = {
@@ -237,7 +237,7 @@ export const STORAGE_TYPE_META: Record<string, { label: string; short: string; t
   alist: { label: 'Alist / WebDAV', short: 'AL', toneClass: 'bg-teal-500/15 text-teal-400' },
   rclone: { label: 'Rclone', short: 'RC', toneClass: 'bg-emerald-500/15 text-emerald-400' },
   smb: { label: 'SMB / NAS', short: 'SMB', toneClass: 'bg-amber-500/15 text-amber-400' },
-  custom: { label: '自定义存储', short: '盘', toneClass: 'bg-[var(--accent-soft)] text-[var(--accent-primary)]' },
+  custom: { label: '自定义存储', short: '盘', toneClass: 'bg-[var(--accent-soft)] text-[var(--accent-text)]' },
 }
 
 export const NOTIFICATION_TYPE_META: Record<string, { label: string; short: string; toneClass: string }> = {

@@ -367,3 +367,34 @@ func mustNewReq(t *testing.T, method, urlStr string, body io.Reader, headers map
 	}
 	return req
 }
+
+func TestBuildImageProxyCandidatesDoubanFallback(t *testing.T) {
+	cands9 := api.BuildImageProxyCandidates("https://img9.doubanio.com/view/photo/m_ratio_poster/public/p2934074566.jpg")
+	want9 := []string{
+		"https://img3.doubanio.com/view/photo/m_ratio_poster/public/p2934074566.jpg",
+		"https://img1.doubanio.com/view/photo/m_ratio_poster/public/p2934074566.jpg",
+		"https://img2.doubanio.com/view/photo/m_ratio_poster/public/p2934074566.jpg",
+		"https://img9.doubanio.com/view/photo/m_ratio_poster/public/p2934074566.jpg",
+	}
+	if len(cands9) != len(want9) {
+		t.Fatalf("img9 候选长度异常: got=%v want=%v", cands9, want9)
+	}
+	for i := range want9 {
+		if cands9[i] != want9[i] {
+			t.Fatalf("img9 候选[%d] 不匹配: got=%q want=%q", i, cands9[i], want9[i])
+		}
+	}
+
+	cands2 := api.BuildImageProxyCandidates("https://img2.doubanio.com/view/photo/m_ratio_poster/public/p2937582871.jpg")
+	if len(cands2) != 3 || cands2[0] != "https://img2.doubanio.com/view/photo/m_ratio_poster/public/p2937582871.jpg" ||
+		cands2[1] != "https://img3.doubanio.com/view/photo/m_ratio_poster/public/p2937582871.jpg" ||
+		cands2[2] != "https://img1.doubanio.com/view/photo/m_ratio_poster/public/p2937582871.jpg" {
+		t.Fatalf("img2 候选序列异常: %v", cands2)
+	}
+
+	tmdb := api.BuildImageProxyCandidates("https://image.tmdb.org/t/p/w500/abc.jpg")
+	if len(tmdb) != 1 || tmdb[0] != "https://image.tmdb.org/t/p/w500/abc.jpg" {
+		t.Fatalf("非豆瓣域名不应改写: %v", tmdb)
+	}
+}
+

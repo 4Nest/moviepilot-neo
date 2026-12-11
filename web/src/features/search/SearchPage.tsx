@@ -746,7 +746,7 @@ export default function SearchPage() {
                     isNoFilterRule(activeRuleGroups)
                       ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)] hover:bg-[var(--status-warn-soft)]'
                       : activeRuleGroups
-                        ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] hover:bg-[var(--accent-soft)]'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] hover:bg-[var(--accent-soft)]'
                         : '',
                   )}
                 >
@@ -759,7 +759,7 @@ export default function SearchPage() {
                 <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--fg-muted)]">过滤规则快切重搜</div>
                 <DropdownMenuItem onSelect={() => handleRuleSwitch('')} className="justify-between">
                   <span>按默认规则重搜</span>
-                  {activeRuleGroups === '' && <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
+                  {activeRuleGroups === '' && <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
                 </DropdownMenuItem>
                 <DropdownMenuItem
                   onSelect={() => handleRuleSwitch(SEARCH_RULE_NONE_TOKEN)}
@@ -771,7 +771,7 @@ export default function SearchPage() {
                 {ruleProfiles.length > 0 && (
                   <>
                     <DropdownMenuSeparator />
-                    <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--fg-muted)]">L1-L3 规则组</div>
+                    <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--fg-muted)]">过滤规则组（L1-L3）</div>
                     {ruleProfiles.map(group => (
                       <DropdownMenuItem
                         key={group.name}
@@ -780,7 +780,7 @@ export default function SearchPage() {
                       >
                         <span className="truncate">{group.name}</span>
                         {activeRuleGroups === group.name && (
-                          <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                          <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                         )}
                       </DropdownMenuItem>
                     ))}
@@ -826,7 +826,7 @@ export default function SearchPage() {
                 className={cn(
                   'h-7 w-7 rounded-[6px] inline-flex items-center justify-center transition-colors cursor-pointer',
                   viewType === 'card'
-                    ? 'bg-[var(--mp-tab-active-bg)] text-[var(--accent-primary)] [box-shadow:var(--mp-tab-active-shadow)]'
+                    ? 'bg-[var(--mp-tab-active-bg)] text-[var(--accent-text)] [box-shadow:var(--mp-tab-active-shadow)]'
                     : 'text-[var(--fg-muted)] hover:text-[var(--fg-primary)]',
                 )}
               >
@@ -840,7 +840,7 @@ export default function SearchPage() {
                 className={cn(
                   'h-7 w-7 rounded-[6px] inline-flex items-center justify-center transition-colors cursor-pointer',
                   viewType === 'row'
-                    ? 'bg-[var(--mp-tab-active-bg)] text-[var(--accent-primary)] [box-shadow:var(--mp-tab-active-shadow)]'
+                    ? 'bg-[var(--mp-tab-active-bg)] text-[var(--accent-text)] [box-shadow:var(--mp-tab-active-shadow)]'
                     : 'text-[var(--fg-muted)] hover:text-[var(--fg-primary)]',
                 )}
               >
@@ -868,7 +868,7 @@ export default function SearchPage() {
         <div className="mp-well px-3.5 py-2.5 space-y-2">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 min-w-0">
-              <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-primary)] shrink-0" />
+              <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-text)] shrink-0" />
               <span className="text-xs font-medium text-[var(--fg-primary)] truncate">
                 {progress.text || '正在检索站点...'}
               </span>
@@ -892,7 +892,7 @@ export default function SearchPage() {
             </div>
             <div className="flex items-center gap-2 shrink-0 font-mono text-xs tabular-nums">
               <span className="text-[var(--fg-muted)]">{results.length} 条</span>
-              <span className="font-semibold text-[var(--accent-primary)]">{Math.round(progress.percent)}%</span>
+              <span className="font-semibold text-[var(--accent-text)]">{Math.round(progress.percent)}%</span>
             </div>
           </div>
 
@@ -940,9 +940,9 @@ export default function SearchPage() {
       {/* ==================== 主搜索结果区（双视图 + 骨架屏 + 空态） ==================== */}
       {(searching || cacheLoading) && filteredSorted.length === 0 ? (
         viewType === 'card' ? (
-          <ProgressiveGrid minItemWidth={300} gap={16}>
+          <ProgressiveGrid minItemWidth={300} gap={16} className="items-stretch">
             {Array.from({ length: 6 }).map((_, i) => (
-              <Skeleton key={i} className="h-[172px] w-full rounded-xl" />
+              <Skeleton key={i} className="h-[188px] w-full rounded-xl" />
             ))}
           </ProgressiveGrid>
         ) : (
@@ -1006,9 +1006,17 @@ export default function SearchPage() {
                       value={quickQuery}
                       onValueChange={setQuickQuery}
                       placeholder="输入关键词直搜站点资源..."
+                      aria-label="站点资源关键词"
                       className="flex-1"
                     />
-                    <Button type="submit" variant="primary" size="sm" disabled={!quickQuery.trim()}>
+                    {/* 空输入禁用态改为中性次级底 + 次要文字，避免主色 45% 透明在亮色下塌成 1.36:1 */}
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      size="sm"
+                      disabled={!quickQuery.trim()}
+                      className="disabled:opacity-100 disabled:bg-[var(--tile-bg)] disabled:text-[var(--fg-secondary)] disabled:[box-shadow:none]"
+                    >
                       检索
                     </Button>
                   </form>
@@ -1027,7 +1035,7 @@ export default function SearchPage() {
           />
         </Surface>
       ) : viewType === 'card' ? (
-        <ProgressiveGrid minItemWidth={300} gap={16}>
+        <ProgressiveGrid minItemWidth={300} gap={16} className="items-stretch">
           {groupedCards.map((group, idx) => {
             const key = getTorrentUniqueKey(group.primary, idx)
             const isDownloaded = Boolean(
@@ -1087,7 +1095,7 @@ export default function SearchPage() {
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-semibold text-[var(--fg-secondary)]">
               <ShieldAlert className="h-4 w-4 text-[var(--status-warn)]" />
-              <span>已过滤资源（L1 门槛拦截）</span>
+              <span>已过滤资源 · 硬门槛拦截（L1）</span>
               <Badge tone="warn">{rejectedResults.length}</Badge>
             </div>
             <Button size="xs" variant="ghost" onClick={() => setShowRejected(false)}>
@@ -1096,7 +1104,7 @@ export default function SearchPage() {
           </div>
 
           {viewType === 'card' ? (
-            <ProgressiveGrid minItemWidth={260} gap={14}>
+            <ProgressiveGrid minItemWidth={300} gap={14} className="items-stretch">
               {visibleRejected.map((ctx, idx) => {
                 const key = `rej-${getTorrentUniqueKey(ctx, idx)}`
                 const isDownloaded = Boolean(
@@ -1211,7 +1219,7 @@ export default function SearchPage() {
             </div>
 
             <div className="space-y-2">
-              <div className="text-[11px] font-semibold text-[var(--fg-muted)]">L1 过滤原因汇总</div>
+              <div className="text-[11px] font-semibold text-[var(--fg-muted)]">硬门槛拦截原因（L1）</div>
               {diagnosticsSummary.reasons.length === 0 ? (
                 <div className="text-[var(--fg-muted)]">无拦截记录</div>
               ) : (

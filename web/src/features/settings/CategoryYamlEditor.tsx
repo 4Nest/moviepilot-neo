@@ -74,10 +74,11 @@ function parseYamlSafe(raw: string): { ok: true; data: ParsedCategoryYaml } | { 
   }
 }
 
-export function CategoryYamlEditor() {
+export function CategoryYamlEditor({ onDirtyChange }: { onDirtyChange?: (dirty: boolean) => void } = {}) {
   const [mode, setMode] = useState<'visual' | 'yaml'>('visual')
   const [section, setSection] = useState<'tv' | 'movie'>('tv')
   const [yamlText, setYamlText] = useState(DEFAULT_YAML)
+  const [savedYamlText, setSavedYamlText] = useState(DEFAULT_YAML)
   const [newCatName, setNewCatName] = useState('')
   const [parseError, setParseError] = useState<string | null>(null)
 
@@ -93,8 +94,14 @@ export function CategoryYamlEditor() {
   useEffect(() => {
     if (rawQ.data && typeof rawQ.data === 'string' && rawQ.data.trim()) {
       setYamlText(rawQ.data)
+      setSavedYamlText(rawQ.data)
     }
   }, [rawQ.data])
+
+  const isDirty = yamlText !== savedYamlText
+  useEffect(() => {
+    onDirtyChange?.(isDirty)
+  }, [isDirty, onDirtyChange])
 
   const parsed = parseYamlSafe(yamlText)
   const currentData: ParsedCategoryYaml = parsed.ok ? parsed.data : { movie: {}, tv: {} }
@@ -132,7 +139,10 @@ export function CategoryYamlEditor() {
 
   const saveMut = useMutation({
     mutationFn: () => api.put('media/category/config/raw', { content: yamlText }),
-    onSuccess: () => toast.success('二级分类已保存'),
+    onSuccess: () => {
+      setSavedYamlText(yamlText)
+      toast.success('二级分类已保存')
+    },
     onError: err => toast.error(err instanceof Error ? err.message : '保存失败'),
   })
 
@@ -165,6 +175,7 @@ export function CategoryYamlEditor() {
       {mode === 'yaml' ? (
         <div className="space-y-1.5">
           <Textarea
+            aria-label="二级分类 YAML 配置"
             rows={12}
             value={yamlText}
             onChange={e => {
@@ -192,6 +203,7 @@ export function CategoryYamlEditor() {
             </Tabs>
             <div className="flex items-center gap-1.5">
               <Input
+                aria-label="新增二级分类名称"
                 value={newCatName}
                 onChange={e => setNewCatName(e.target.value)}
                 placeholder="新增分类名..."
@@ -208,16 +220,17 @@ export function CategoryYamlEditor() {
               <div key={catName} className="rounded-lg bg-[var(--bg-surface)]/85 p-3 space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-[var(--fg-primary)]">{catName}</span>
-                  <Button size="icon" variant="ghost" onClick={() => removeCategory(catName)} title="移除分类" className="h-6 w-6">
+                  <Button size="icon" variant="ghost" onClick={() => removeCategory(catName)} title="移除分类" aria-label={`移除分类 ${catName}`} className="h-6 w-6">
                     <Trash2 className="h-3.5 w-3.5 text-[var(--status-err)]" />
                   </Button>
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <div>
-                    <Label className="text-[11px] mb-1" title="TMDB genre_ids">
+                    <Label htmlFor={`cat-${section}-${catName}-genre`} className="text-[11px] mb-1" title="TMDB genre_ids">
                       类型 ID
                     </Label>
                     <Input
+                      id={`cat-${section}-${catName}-genre`}
                       value={rule.genre_ids || ''}
                       onChange={e => updateRuleField(catName, 'genre_ids', e.target.value)}
                       placeholder="16,10765"
@@ -226,12 +239,14 @@ export function CategoryYamlEditor() {
                   </div>
                   <div>
                     <Label
+                      htmlFor={`cat-${section}-${catName}-country`}
                       className="text-[11px] mb-1"
                       title={section === 'tv' ? 'TMDB origin_country' : 'TMDB production_countries'}
                     >
                       出品国家
                     </Label>
                     <Input
+                      id={`cat-${section}-${catName}-country`}
                       value={(section === 'tv' ? rule.origin_country : rule.production_countries) || ''}
                       onChange={e => updateRuleField(catName, section === 'tv' ? 'origin_country' : 'production_countries', e.target.value)}
                       placeholder="CN,JP,US"
@@ -239,10 +254,11 @@ export function CategoryYamlEditor() {
                     />
                   </div>
                   <div>
-                    <Label className="text-[11px] mb-1" title="TMDB original_language">
+                    <Label htmlFor={`cat-${section}-${catName}-lang`} className="text-[11px] mb-1" title="TMDB original_language">
                       原始语言
                     </Label>
                     <Input
+                      id={`cat-${section}-${catName}-lang`}
                       value={rule.original_language || ''}
                       onChange={e => updateRuleField(catName, 'original_language', e.target.value)}
                       placeholder="zh,en,ja"
