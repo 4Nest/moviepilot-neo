@@ -30,10 +30,7 @@ func TestDeterministicSixStepShutdownOrderAndWALTruncate(t *testing.T) {
 		DrainLogsAndBus:  func(context.Context) error { order = append(order, 5); return nil },
 		TruncateAndClose: func(c context.Context) error {
 			order = append(order, 6)
-			if err := database.WALTruncate(c); err != nil {
-				return err
-			}
-			return database.Close()
+			return database.TruncateAndClose(c)
 		},
 	})
 	if len(errs) != 0 {

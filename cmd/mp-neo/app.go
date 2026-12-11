@@ -837,11 +837,7 @@ func (a *App) ShutdownStepsFor(httpServer *http.Server) ShutdownSteps {
 			if a.DB == nil {
 				return nil
 			}
-			if err := a.DB.WALTruncate(ctx); err != nil {
-				_ = a.DB.Close()
-				return err
-			}
-			return a.DB.Close()
+			return a.DB.TruncateAndClose(ctx)
 		},
 		OnStep: func(step int, name string, err error) {
 			if err != nil {
