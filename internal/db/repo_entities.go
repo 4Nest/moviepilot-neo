@@ -543,7 +543,7 @@ func (d *DB) ListTransferHistory(ctx context.Context, title string, statusFilter
 		COALESCE(t.mode,''), COALESCE(t.type,''), COALESCE(t.category,''), COALESCE(t.title,''), COALESCE(t.year,''),
 		COALESCE(t.tmdbid,0), COALESCE(t.imdbid,''), COALESCE(t.seasons,''), COALESCE(t.episodes,''), COALESCE(t.image,''),
 		COALESCE(t.downloader,''), COALESCE(t.download_hash,''), t.status, COALESCE(t.errmsg,''), COALESCE(t.date,''),
-		t.files, COALESCE(t.episode_group,''), COALESCE(s.cloud_uploaded, 0), COALESCE(s.cloud_path,''), COALESCE(s.strm_path,''),
+		t.files, COALESCE(t.episode_group,''), s.cloud_uploaded, COALESCE(s.cloud_path,''), COALESCE(s.strm_path,''),
 		COALESCE(s.file_size, 0)
 		FROM transferhistory t
 		LEFT JOIN strm_record s ON s.transfer_id = t.id
@@ -1093,7 +1093,7 @@ func (d *DB) SummarizeStrmPartitions(ctx context.Context, partitions []string) (
 
 	rows, err := d.Query(ctx,
 		`SELECT COALESCE(strm_path,''), COALESCE(media_rel_path,''), COALESCE(cloud_path,''),
-		        COALESCE(play_fail_count,0), COALESCE(cloud_uploaded,0), transfer_id
+		        COALESCE(play_fail_count,0), cloud_uploaded, transfer_id
 		 FROM strm_record`)
 	if err != nil {
 		return stats, err
@@ -1103,7 +1103,7 @@ func (d *DB) SummarizeStrmPartitions(ctx context.Context, partitions []string) (
 	for rows.Next() {
 		var strmPath, relPath, cloudPath string
 		var failCnt int64
-		var uploaded bool
+		var uploaded sql.NullBool
 		var transferID sql.NullInt64
 		if err := rows.Scan(&strmPath, &relPath, &cloudPath, &failCnt, &uploaded, &transferID); err != nil {
 			return stats, err
@@ -1138,7 +1138,7 @@ func (d *DB) SummarizeStrmPartitions(ctx context.Context, partitions []string) (
 		if isDead {
 			stats[matchIdx].Dead++
 		}
-		if !uploaded && !transferID.Valid {
+		if !(uploaded.Valid && uploaded.Bool) && !transferID.Valid {
 			stats[matchIdx].Orphaned++
 		}
 	}

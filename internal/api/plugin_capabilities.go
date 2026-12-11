@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -793,13 +794,13 @@ func (a *pluginTransferHistoryAdapter) ListTransferHistorySince(ctx context.Cont
 		COALESCE(t.imdbid, ''),
 		COALESCE(t.seasons, ''),
 		COALESCE(t.episodes, ''),
-		COALESCE(t.status, 0),
+		t.status,
 		COALESCE(t.errmsg, ''),
 		COALESCE(t.date, ''),
 		COALESCE(t.download_hash, ''),
 		COALESCE((SELECT s.strm_path FROM strm_record s WHERE s.transfer_id = t.id ORDER BY s.id ASC LIMIT 1), ''),
 		COALESCE((SELECT s.cloud_path FROM strm_record s WHERE s.transfer_id = t.id ORDER BY s.id ASC LIMIT 1), ''),
-		COALESCE((SELECT s.cloud_uploaded FROM strm_record s WHERE s.transfer_id = t.id ORDER BY s.id ASC LIMIT 1), 0)
+		(SELECT s.cloud_uploaded FROM strm_record s WHERE s.transfer_id = t.id ORDER BY s.id ASC LIMIT 1)
 	FROM transferhistory t
 	WHERE t.id > ?
 	ORDER BY t.id ASC
@@ -815,7 +816,7 @@ func (a *pluginTransferHistoryAdapter) ListTransferHistorySince(ctx context.Cont
 	hasMore := false
 	for rows.Next() {
 		var it pluginsdk.TransferHistoryEntry
-		var statusInt, uploadedInt int
+		var statusBool, uploadedBool sql.NullBool
 		if err := rows.Scan(
 			&it.ID,
 			&it.SrcPath,
@@ -830,18 +831,18 @@ func (a *pluginTransferHistoryAdapter) ListTransferHistorySince(ctx context.Cont
 			&it.IMDBID,
 			&it.Season,
 			&it.Episode,
-			&statusInt,
+			&statusBool,
 			&it.ErrMsg,
 			&it.Date,
 			&it.DownloadHash,
 			&it.StrmPath,
 			&it.CloudPath,
-			&uploadedInt,
+			&uploadedBool,
 		); err != nil {
 			return nil, false, err
 		}
-		it.Status = statusInt != 0
-		it.CloudUploaded = uploadedInt != 0
+		it.Status = statusBool.Valid && statusBool.Bool
+		it.CloudUploaded = uploadedBool.Valid && uploadedBool.Bool
 		if len(items) == limit {
 			hasMore = true
 			break

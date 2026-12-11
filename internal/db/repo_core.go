@@ -626,7 +626,7 @@ func (d *DB) ListSafeTransferredItems(ctx context.Context) ([]domain.TransferSaf
 			COALESCE(t.dest, ''),
 			COALESCE(t.dest_storage, ''),
 			t.status,
-			COALESCE(s.cloud_uploaded, 0),
+			s.cloud_uploaded,
 			COALESCE(s.cloud_path, ''),
 			COALESCE(s.strm_path, '')
 		FROM transferhistory t

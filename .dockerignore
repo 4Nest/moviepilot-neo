@@ -1,0 +1,15 @@
+.git
+.DS_Store
+tmp/
+bin/
+mp-neo
+*.db
+*.db-wal
+*.db-shm
+*.log
+web/node_modules
+web/dist
+plugins/*/ui/node_modules
+plugins/*/ui/dist
+docs/
+testdata/

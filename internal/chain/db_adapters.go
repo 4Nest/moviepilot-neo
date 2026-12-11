@@ -586,15 +586,15 @@ func (s *DBTransferHistoryStore) InsertTransferHistory(ctx context.Context, rec 
 			srcTrim, normSrcStorage,
 		)
 	}
-	var srcItemJSON, destItemJSON string
+	var srcItemJSON, destItemJSON sql.NullString
 	if len(rec.SrcFileItem) > 0 {
 		if b, err := json.Marshal(rec.SrcFileItem); err == nil {
-			srcItemJSON = string(b)
+			srcItemJSON = sql.NullString{String: string(b), Valid: true}
 		}
 	}
 	if len(rec.DestFileItem) > 0 {
 		if b, err := json.Marshal(rec.DestFileItem); err == nil {
-			destItemJSON = string(b)
+			destItemJSON = sql.NullString{String: string(b), Valid: true}
 		}
 	}
 	q := `INSERT INTO transferhistory (
@@ -691,12 +691,15 @@ func encodeSubscribeNote(sub *SubscribeRecord) string {
 	return string(raw)
 }
 
-func marshalJSONStr(v any) string {
+func marshalJSONStr(v any) sql.NullString {
 	if v == nil {
-		return ""
+		return sql.NullString{Valid: false}
 	}
-	raw, _ := json.Marshal(v)
-	return string(raw)
+	raw, err := json.Marshal(v)
+	if err != nil || len(raw) == 0 {
+		return sql.NullString{Valid: false}
+	}
+	return sql.NullString{String: string(raw), Valid: true}
 }
 
 func unmarshalNullJSON(ns sql.NullString, dst any) {
