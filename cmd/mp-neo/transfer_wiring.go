@@ -681,6 +681,38 @@ func toIntDirectoryPriority(v any) int {
 
 // resolveDirectoryRuleForSource 根据下载源路径按最长 download_path 前缀优先匹配 Directories 规则（精确子目录优先于父目录）。
 func resolveDirectoryRuleForSource(ctx context.Context, database *db.DB, srcPath, fallbackLocalRoot string) resolvedDirectoryPolicy {
+	return resolveDirectoryRuleForMediaSource(ctx, database, srcPath, "", "", fallbackLocalRoot)
+}
+
+func directoryRuleMatchesMedia(m map[string]any, mediaType domain.MediaType, mediaCategory string) (ok bool, specScore int) {
+	ruleType := strings.TrimSpace(firstMapString(m, "media_type"))
+	ruleCat := strings.TrimSpace(firstMapString(m, "media_category"))
+	mt := strings.TrimSpace(string(mediaType))
+	mc := strings.TrimSpace(mediaCategory)
+
+	if ruleType != "" {
+		if mt != "" && !strings.EqualFold(ruleType, mt) {
+			return false, 0
+		}
+		if mt != "" {
+			specScore += 2
+		}
+	}
+	if ruleCat != "" {
+		if mc != "" && !strings.EqualFold(ruleCat, mc) {
+			return false, 0
+		}
+		if mc != "" {
+			specScore += 4
+		}
+	}
+	return true, specScore
+}
+
+// resolveDirectoryRuleForMediaSource 综合 download_path 最长前缀与 media_type / media_category 精确匹配 Directories 规则。
+// 当多条规则共享同一 download_path（如日番/国漫/欧美漫共用 /media/Raw/Anime，或 BT-Anime/BT-Movie 共用 /Seed/BT）时，
+// 优先命中媒体类型与二级分类匹配的规则，杜绝全落入 priority=0 第一条目录。
+func resolveDirectoryRuleForMediaSource(ctx context.Context, database *db.DB, srcPath string, mediaType domain.MediaType, mediaCategory, fallbackLocalRoot string) resolvedDirectoryPolicy {
 	defaultMode, defaultStorage, defaultOverwrite := resolveTransferPolicyForDest(ctx, database, fallbackLocalRoot)
 	useType, useCat := resolveDirFolderFlagsFromDB(ctx, database)
 	fallback := resolvedDirectoryPolicy{
@@ -709,9 +741,14 @@ func resolveDirectoryRuleForSource(ctx context.Context, database *db.DB, srcPath
 	}
 
 	var (
-		bestEntry   map[string]any
-		bestLen     = -1
-		bestPrio    = 0
+		bestEntry map[string]any
+		bestLen   = -1
+		bestSpec  = -1
+		bestPrio  = 0
+
+		mediaFallbackEntry map[string]any
+		mediaFallbackSpec  = -1
+		mediaFallbackPrio  = 0
 	)
 	for _, item := range arr {
 		m, ok := item.(map[string]any)
@@ -727,6 +764,19 @@ func resolveDirectoryRuleForSource(ctx context.Context, database *db.DB, srcPath
 		if monType != "" && monType != "downloader" && monType != "all" {
 			continue
 		}
+		mediaOK, spec := directoryRuleMatchesMedia(m, mediaType, mediaCategory)
+		if !mediaOK {
+			continue
+		}
+		prio := toIntDirectoryPriority(m["priority"])
+		if spec > 0 {
+			if mediaFallbackEntry == nil || spec > mediaFallbackSpec || (spec == mediaFallbackSpec && prio < mediaFallbackPrio) {
+				mediaFallbackEntry = m
+				mediaFallbackSpec = spec
+				mediaFallbackPrio = prio
+			}
+		}
+
 		dlRaw := strings.TrimSpace(firstMapString(m, "download_path", "dir_src_path"))
 		if dlRaw == "" {
 			continue
@@ -739,12 +789,17 @@ func resolveDirectoryRuleForSource(ctx context.Context, database *db.DB, srcPath
 		if !matched {
 			continue
 		}
-		prio := toIntDirectoryPriority(m["priority"])
-		if len(cleanDL) > bestLen || (len(cleanDL) == bestLen && prio < bestPrio) {
+		if len(cleanDL) > bestLen ||
+			(len(cleanDL) == bestLen && spec > bestSpec) ||
+			(len(cleanDL) == bestLen && spec == bestSpec && prio < bestPrio) {
 			bestEntry = m
 			bestLen = len(cleanDL)
+			bestSpec = spec
 			bestPrio = prio
 		}
+	}
+	if bestEntry == nil {
+		bestEntry = mediaFallbackEntry
 	}
 	if bestEntry == nil {
 		return fallback
@@ -756,6 +811,56 @@ func resolveDirectoryRuleForSource(ctx context.Context, database *db.DB, srcPath
 		pol.HasFolderFlags = true
 	}
 	return pol
+}
+
+// resolveDownloadDirForMedia 按媒体类型与二级分类从 Directories 中解析最匹配的 download_path（供订阅/搜索未指定 save_path 时回填）。
+func resolveDownloadDirForMedia(ctx context.Context, database *db.DB, mediaType domain.MediaType, mediaCategory string) string {
+	if database == nil {
+		return ""
+	}
+	raw, ok, err := database.GetConfig(ctx, "Directories")
+	if err != nil || !ok || raw == nil {
+		return ""
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		return ""
+	}
+	var (
+		bestPath string
+		bestSpec = -1
+		bestPrio = 0
+	)
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if en, exists := m["enabled"]; exists {
+			if b, isB := en.(bool); isB && !b {
+				continue
+			}
+		}
+		monType := strings.ToLower(strings.TrimSpace(firstMapString(m, "monitor_type")))
+		if monType == "manual" {
+			continue
+		}
+		dlPath := strings.TrimSpace(firstMapString(m, "download_path", "dir_src_path"))
+		if dlPath == "" {
+			continue
+		}
+		mediaOK, spec := directoryRuleMatchesMedia(m, mediaType, mediaCategory)
+		if !mediaOK {
+			continue
+		}
+		prio := toIntDirectoryPriority(m["priority"])
+		if bestPath == "" || spec > bestSpec || (spec == bestSpec && prio < bestPrio) {
+			bestPath = dlPath
+			bestSpec = spec
+			bestPrio = prio
+		}
+	}
+	return bestPath
 }
 
 // resolveLocalLibraryRoot 动态读取 systemconfig("Directories") 解析默认本地媒体库 LocalRoot，
@@ -1271,7 +1376,14 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				parsed.BeginSeason = &sn
 			}
 
-			dirRule := resolveDirectoryRuleForSource(ctx, deps.DB, vf, localRoot)
+			mediaCat := ""
+			if media != nil {
+				mediaCat = strings.TrimSpace(media.Category)
+				if mediaCat == "" && deps.CategoryMatcher != nil {
+					mediaCat = strings.TrimSpace(deps.CategoryMatcher.MatchMediaInfo(media))
+				}
+			}
+			dirRule := resolveDirectoryRuleForMediaSource(ctx, deps.DB, vf, media.Type, mediaCat, localRoot)
 			relPath, rerr := buildStandardMediaRelPathWithFlags(ctx, deps.DB, deps.CategoryMatcher, parsed, media, vf, dirRule.HasFolderFlags, dirRule.UseTypeFolder, dirRule.UseCatFolder)
 			if rerr != nil {
 				if deps.Logger != nil {

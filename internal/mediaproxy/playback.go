@@ -675,7 +675,11 @@ func (p *Proxy) resolveStrmFromHTTPURL(ctx context.Context, rawURL string) (*dom
 	if storage == "" {
 		storage = p.cfg.DefaultStorage
 	}
-	if pc := strings.TrimSpace(queryGetFold(q, "pick_code")); pc != "" {
+	pc := strings.TrimSpace(queryGetFold(q, "pick_code"))
+	if pc == "" {
+		pc = strings.TrimSpace(queryGetFold(q, "pickcode"))
+	}
+	if pc != "" {
 		if rec, _ := p.cfg.StrmStore.GetStrmByPickCode(ctx, storage, pc); rec != nil {
 			return rec, p.lookupMediaInfoForRecord(ctx, rec)
 		}

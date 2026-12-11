@@ -203,10 +203,11 @@ func (a *MetadataAggregatorAdapter) Discover(ctx context.Context, provider strin
 // DownloaderDispatcherAdapter 将 L2 downloader.MultiManager 适配为 L3 chain.SubscribeDownloadDispatcher，
 // 支持带站点 Cookie/UA 预拉取私有 PT .torrent 字节并自动落盘 downloadhistory 供下载管理与整理回消。
 type DownloaderDispatcherAdapter struct {
-	mgr        *downloader.MultiManager
-	db         *db.DB
-	httpClient *http.Client
-	logger     *slog.Logger
+	mgr                 *downloader.MultiManager
+	db                  *db.DB
+	httpClient          *http.Client
+	logger              *slog.Logger
+	downloadDirResolver func(ctx context.Context, sub *SubscribeRecord, tor domain.TorrentInfo) string
 }
 
 // NewDownloaderDispatcherAdapter 创建下载器多实例分发适配器。
@@ -229,6 +230,12 @@ func (d *DownloaderDispatcherAdapter) WithHistoryDB(database *db.DB) *Downloader
 // WithHTTPClient 自定义用于预拉取 .torrent 的 HTTP 客户端（便于代理注入或单测）。
 func (d *DownloaderDispatcherAdapter) WithHTTPClient(cli *http.Client) *DownloaderDispatcherAdapter {
 	d.httpClient = cli
+	return d
+}
+
+// WithDownloadDirResolver 注入基于 Directories 规则的下载目录解析器（当订阅未显式配置 save_path 且未命中 BT 默认路径时自动匹配 download_path）。
+func (d *DownloaderDispatcherAdapter) WithDownloadDirResolver(fn func(ctx context.Context, sub *SubscribeRecord, tor domain.TorrentInfo) string) *DownloaderDispatcherAdapter {
+	d.downloadDirResolver = fn
 	return d
 }
 
@@ -336,6 +343,9 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 	dlName, btSavePath := d.mgr.ResolveTarget(explicitDL, tor.SiteDownloader, tor.SitePublic)
 	if savePath == "" && btSavePath != "" {
 		savePath = btSavePath
+	}
+	if savePath == "" && d.downloadDirResolver != nil {
+		savePath = strings.TrimSpace(d.downloadDirResolver(ctx, sub, tor))
 	}
 	drv, err := d.mgr.Get(dlName)
 	if err != nil {

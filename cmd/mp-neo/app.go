@@ -396,11 +396,31 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	siteChain := chain.NewSiteChain(siteReg, siteAuthMgr, siteSentinel, userDataEng, siteRepo)
 	siteChain.SetLogger(logMgr.Logger(domain.ScopeSearch))
 	metaAdapter := chain.NewMetadataAggregatorAdapter(metaAgg, tmdbCli)
-	dlAdapter := chain.NewDownloaderDispatcherAdapter(dlMgr).WithHistoryDB(database).WithLogger(logMgr.Logger(domain.ScopeDownload))
 	mediaChain := chain.NewMediaChain(recognizer, metaAdapter)
 	if catMatcher != nil {
 		mediaChain.SetCategorizer(catMatcher.MatchMediaInfo)
 	}
+	dlAdapter := chain.NewDownloaderDispatcherAdapter(dlMgr).
+		WithHistoryDB(database).
+		WithLogger(logMgr.Logger(domain.ScopeDownload)).
+		WithDownloadDirResolver(func(rctx context.Context, sub *chain.SubscribeRecord, _ domain.TorrentInfo) string {
+			if sub == nil {
+				return ""
+			}
+			cat := ""
+			if sub.TMDBID > 0 && mediaChain != nil {
+				dctx, cancel := context.WithTimeout(rctx, 3*time.Second)
+				detail, err := mediaChain.GetDetail(dctx, "tmdb", strconv.Itoa(sub.TMDBID), sub.Type)
+				cancel()
+				if err == nil && detail != nil {
+					cat = strings.TrimSpace(detail.Category)
+					if cat == "" && catMatcher != nil {
+						cat = strings.TrimSpace(catMatcher.MatchMediaInfo(detail))
+					}
+				}
+			}
+			return resolveDownloadDirForMedia(rctx, database, sub.Type, cat)
+		})
 	searchChain := chain.NewSearchChain(siteChain, searchEng, recognizer, torrentFilter)
 	searchChain.SetLogger(logMgr.Logger(domain.ScopeSearch))
 	uploadPol := api.LoadCloud115UploadPolicy(ctx, database)

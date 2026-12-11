@@ -127,6 +127,9 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		storage = h.DefaultSlug
 	}
 	pickCode := firstOrEmpty("pick_code")
+	if pickCode == "" {
+		pickCode = firstOrEmpty("pickcode")
+	}
 	shareCode := firstOrEmpty("share_code")
 	receiveCode := firstOrEmpty("receive_code")
 	fileID := firstOrEmpty("file_id")
