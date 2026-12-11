@@ -15,19 +15,24 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/pkg/pluginsdk"
 )
 
-// 插件进程状态常量（严格对齐 domain.PluginInfo.State）。
+// 插件进程状态常量（对齐 domain.PluginInfo.State，新增 missing_deps）。
 const (
 	StateRunning     = "running"
 	StateStopped     = "stopped"
 	StateCrashed     = "crashed"
 	StateCircuitOpen = "circuit_open"
+	StateMissingDeps = "missing_deps"
 )
+
+// ErrMissingDependencies 标识插件缺少 manifest.requires.binaries 中声明的外部可执行依赖。
+var ErrMissingDependencies = errors.New("缺少外部二进制依赖")
 
 type managedPlugin struct {
 	mu                 sync.RWMutex
@@ -35,10 +40,7 @@ type managedPlugin struct {
 	manifest           pluginsdk.Manifest
 	state              string
 	enabled            bool
-	token              string
-	socketPath         string
-	client             *http.Client
-	cmd                *exec.Cmd
+	runtime            pluginRuntime
 	startedAt          time.Time
 	consecutiveCrashes int
 	lastError          string
@@ -47,6 +49,16 @@ type managedPlugin struct {
 	wantRunning        bool
 	watchdogCancel     context.CancelFunc
 	watchdogDone       chan struct{}
+
+	// 阶段 A/B/C 新增状态字段
+	grants          *PluginGrantRecord
+	meta            InstalledPluginMeta
+	missingBinaries []string
+	resolvedBins    map[string]string
+	proxySem        chan struct{}
+	eventCh         chan pluginsdk.PluginEvent
+	eventCancel     context.CancelFunc
+	eventDone       chan struct{}
 }
 
 func newManagedPlugin(dir string, m pluginsdk.Manifest) *managedPlugin {
@@ -56,6 +68,7 @@ func newManagedPlugin(dir string, m pluginsdk.Manifest) *managedPlugin {
 		state:      StateStopped,
 		sidebarNav: append([]pluginsdk.SidebarNavItem(nil), m.SidebarNav...),
 		cronJobs:   append([]pluginsdk.CronJobSpec(nil), m.CronJobs...),
+		proxySem:   make(chan struct{}, m.EffectiveMaxConcurrency()),
 	}
 }
 
@@ -73,7 +86,7 @@ func generateScopedToken() (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-func makeUnixHTTPClient(socketPath string, timeout time.Duration) *http.Client {
+func makeUnixHTTPClientAndTransport(socketPath string, timeout time.Duration) (*http.Client, *http.Transport) {
 	dialer := &net.Dialer{Timeout: 3 * time.Second}
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -86,7 +99,7 @@ func makeUnixHTTPClient(socketPath string, timeout time.Duration) *http.Client {
 	return &http.Client{
 		Transport: tr,
 		Timeout:   timeout,
-	}
+	}, tr
 }
 
 func resolvePluginSocketPath(runDir, pluginID string) string {
@@ -96,20 +109,46 @@ func resolvePluginSocketPath(runDir, pluginID string) string {
 	return filepath.Join(runDir, "p-"+short+".sock")
 }
 
-// launchOnce 启动单次子进程并完成健康握手与 Init 下发。
+// launchOnce 探测外部二进制依赖、准备私有目录、写入 pidfile、拉起单次子进程并完成健康握手与 Init 下发。
 func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error, error) {
 	mp.mu.RLock()
 	manifest := mp.manifest
 	pluginDir := mp.dir
 	mp.mu.RUnlock()
 
-	binPath := filepath.Join(pluginDir, manifest.Binary)
+	// B2：探测外部二进制依赖（优先插件 bin/，其次 PATH）
+	resolvedBins, missingBins := probeRequiredBinaries(pluginDir, manifest.Requires.Binaries)
+	mp.mu.Lock()
+	mp.resolvedBins = resolvedBins
+	mp.missingBinaries = missingBins
+	mp.mu.Unlock()
+	if len(missingBins) > 0 {
+		msg := "依赖缺失：" + strings.Join(missingBins, ", ")
+		mp.mu.Lock()
+		mp.state = StateMissingDeps
+		mp.lastError = msg
+		mp.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", ErrMissingDependencies, msg)
+	}
+
+	// 检查核心版本兼容性
+	if ok, reason := pluginsdk.IsCoreVersionCompatible(m.cfg.CoreVersion, manifest.MinCoreVersion, manifest.MaxCoreVersion); !ok {
+		return nil, fmt.Errorf("插件 %s 版本不兼容: %s", manifest.ID, reason)
+	}
+
+	binPath := filepath.Join(pluginDir, filepath.FromSlash(manifest.Binary))
 	info, err := os.Stat(binPath)
 	if err != nil {
 		return nil, fmt.Errorf("插件二进制不存在 (%s): %w", binPath, err)
 	}
 	if info.IsDir() {
 		return nil, fmt.Errorf("插件二进制路径是目录: %s", binPath)
+	}
+
+	// B3：准备插件持久化数据目录与临时目录
+	dataDir, tempDir, err := ensurePluginPrivateDirs(m.configDir(), manifest.ID)
+	if err != nil {
+		return nil, fmt.Errorf("准备插件私有目录失败: %w", err)
 	}
 
 	token, err := generateScopedToken()
@@ -122,20 +161,36 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 	cmd := exec.Command(binPath)
 	cmd.Dir = pluginDir
 	configureCmdProcessGroup(cmd)
-	cmd.Env = append(os.Environ(),
+
+	env := append(os.Environ(),
 		pluginsdk.EnvPluginID+"="+manifest.ID,
 		pluginsdk.EnvPluginSocket+"="+sockPath,
 		pluginsdk.EnvHostSocket+"="+m.hostSocketPath,
 		pluginsdk.EnvHostToken+"="+token,
 		pluginsdk.EnvPluginDir+"="+pluginDir,
+		pluginsdk.EnvParentWatch+"=stdin",
+		pluginsdk.EnvPluginDataDir+"="+dataDir,
+		pluginsdk.EnvPluginTempDir+"="+tempDir,
+		pluginsdk.EnvCoreVersion+"="+m.cfg.CoreVersion,
 	)
+	for binName, absBin := range resolvedBins {
+		env = append(env, formatBinaryEnvVar(pluginsdk.EnvPluginBinPref, binName)+"="+absBin)
+	}
+	cmd.Env = env
 
+	// A5 孤儿进程第一层保险：宿主持有 StdinPipe 写端，宿主被 kill -9 时内核自动关闭写端触发子进程 EOF 退出
+	stdinPipe, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("创建 stdin 管道失败: %w", err)
+	}
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdinPipe.Close()
 		return nil, fmt.Errorf("创建 stdout 管道失败: %w", err)
 	}
 	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
+		_ = stdinPipe.Close()
 		return nil, fmt.Errorf("创建 stderr 管道失败: %w", err)
 	}
 
@@ -143,9 +198,20 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 	m.registerPluginToken(mp, token)
 
 	if err := cmd.Start(); err != nil {
+		_ = stdinPipe.Close()
 		m.unregisterPluginToken(token)
 		return nil, fmt.Errorf("拉起插件子进程失败: %w", err)
 	}
+
+	pid := cmd.Process.Pid
+	// A5 孤儿进程第二层保险：写 <pidDir>/<id>.json 供宿主崩溃重启安全回收进程组
+	_ = writePIDRecord(m.pidDir, pidRecord{
+		PluginID:  manifest.ID,
+		PID:       pid,
+		PGID:      pid,
+		ExePath:   binPath,
+		StartedAt: time.Now().UTC(),
+	})
 
 	// 管道异步汇入 NeoLog v2 专属板块 plugin:<id>
 	go pipePluginOutput(manifest.ID, "stdout", "INFO", stdoutPipe, m.caps.LogSink)
@@ -156,7 +222,16 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 		waitCh <- cmd.Wait()
 	}()
 
-	client := makeUnixHTTPClient(sockPath, 30*time.Second)
+	client, transport := makeUnixHTTPClientAndTransport(sockPath, 35*time.Second)
+
+	cleanupFailedLaunch := func() {
+		_ = stdinPipe.Close()
+		killProcessGroup(cmd)
+		<-waitCh
+		removePIDRecord(m.pidDir, manifest.ID)
+		m.unregisterPluginToken(token)
+		_ = os.Remove(sockPath)
+	}
 
 	// 等待插件 socket 就绪并发起 /_internal/health 握手
 	readyDeadline := time.NewTimer(m.cfg.StartTimeout)
@@ -169,20 +244,16 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 	for !handshakeOK {
 		select {
 		case exitErr := <-waitCh:
+			_ = stdinPipe.Close()
+			removePIDRecord(m.pidDir, manifest.ID)
 			m.unregisterPluginToken(token)
 			_ = os.Remove(sockPath)
 			return nil, fmt.Errorf("插件在握手就绪前提前退出: %v", exitErr)
 		case <-ctx.Done():
-			killProcessGroup(cmd)
-			<-waitCh
-			m.unregisterPluginToken(token)
-			_ = os.Remove(sockPath)
+			cleanupFailedLaunch()
 			return nil, ctx.Err()
 		case <-readyDeadline.C:
-			killProcessGroup(cmd)
-			<-waitCh
-			m.unregisterPluginToken(token)
-			_ = os.Remove(sockPath)
+			cleanupFailedLaunch()
 			return nil, fmt.Errorf("等待插件 %s 握手超时 (%s)", manifest.ID, m.cfg.StartTimeout)
 		case <-ticker.C:
 			hCtx, hCancel := context.WithTimeout(ctx, 500*time.Millisecond)
@@ -205,26 +276,42 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 		PluginID:         manifest.ID,
 		StorageNamespace: manifest.StorageNamespace,
 		Superuser:        m.cfg.Superuser,
+		CoreVersion:      m.cfg.CoreVersion,
+		DataDir:          dataDir,
+		TempDir:          tempDir,
 		Config:           storedCfg,
 	}, &initResp)
 	initCancel()
 	if initErr != nil {
-		killProcessGroup(cmd)
-		<-waitCh
-		m.unregisterPluginToken(token)
-		_ = os.Remove(sockPath)
+		cleanupFailedLaunch()
 		return nil, fmt.Errorf("插件 %s 初始化失败: %w", manifest.ID, initErr)
 	}
 
+	rt := &binaryRuntime{
+		cmd:        cmd,
+		stdinPipe:  stdinPipe,
+		socketPath: sockPath,
+		token:      token,
+		client:     client,
+		transport:  transport,
+		pid:        pid,
+		pgid:       pid,
+	}
+
+	evCh, evCancel, evDone := m.startPluginEventWorker(mp)
+
 	mp.mu.Lock()
-	mp.cmd = cmd
-	mp.token = token
-	mp.socketPath = sockPath
-	mp.client = client
+	oldEvCancel := mp.eventCancel
+	oldEvDone := mp.eventDone
+	mp.runtime = rt
 	mp.startedAt = time.Now()
 	mp.state = StateRunning
 	mp.enabled = initResp.Enabled
 	mp.lastError = ""
+	mp.proxySem = make(chan struct{}, manifest.EffectiveMaxConcurrency())
+	mp.eventCh = evCh
+	mp.eventCancel = evCancel
+	mp.eventDone = evDone
 	if initResp.SidebarNav != nil {
 		mp.sidebarNav = initResp.SidebarNav
 	}
@@ -233,22 +320,28 @@ func (m *Manager) launchOnce(ctx context.Context, mp *managedPlugin) (chan error
 	}
 	mp.mu.Unlock()
 
+	if oldEvCancel != nil {
+		oldEvCancel()
+		if oldEvDone != nil {
+			<-oldEvDone
+		}
+	}
+
 	m.logHost("INFO", "plugin:"+manifest.ID, "插件子进程已就绪", map[string]any{
-		"pid":     cmd.Process.Pid,
+		"pid":     pid,
 		"version": manifest.Version,
 		"enabled": initResp.Enabled,
 	})
 	return waitCh, nil
 }
 
-// runWatchdog 监控单个插件的运行态、周期健康检查、崩溃指数退避重启与连崩 3 次熔断。
+// runWatchdog 监控单个插件的运行态、周期健康检查、进程组内存看门狗（A7）、崩溃指数退避重启与连崩 3 次熔断。
 func (m *Manager) runWatchdog(wdCtx context.Context, mp *managedPlugin, initialWait chan error, wdDone chan struct{}) {
 	defer close(wdDone)
 	waitCh := initialWait
 
 	for {
 		if waitCh == nil {
-			// 计算退避时间后重新拉起
 			mp.mu.RLock()
 			crashes := mp.consecutiveCrashes
 			pid := mp.manifest.ID
@@ -265,6 +358,7 @@ func (m *Manager) runWatchdog(wdCtx context.Context, mp *managedPlugin, initialW
 				m.logHost("ERROR", "plugin:"+pid, "插件连续崩溃触发熔断标红", map[string]any{
 					"consecutive_crashes": crashes,
 				})
+				m.notifyLifecycle(pid, "circuit_open")
 				return
 			}
 
@@ -295,6 +389,9 @@ func (m *Manager) runWatchdog(wdCtx context.Context, mp *managedPlugin, initialW
 				if wdCtx.Err() != nil {
 					return
 				}
+				if errors.Is(err, ErrMissingDependencies) {
+					return
+				}
 				mp.mu.Lock()
 				mp.consecutiveCrashes++
 				mp.state = StateCrashed
@@ -309,34 +406,76 @@ func (m *Manager) runWatchdog(wdCtx context.Context, mp *managedPlugin, initialW
 			}
 		}
 
-		// 运行期健康心跳循环
+		// 运行期健康心跳 + 进程组内存配额巡检
 		healthTicker := time.NewTicker(m.cfg.HealthInterval)
+		resTicker := time.NewTicker(m.cfg.ResourceCheckInterval)
 		healthFails := 0
+		rssExceedCount := 0
 	monitorLoop:
 		for {
 			select {
 			case <-wdCtx.Done():
 				healthTicker.Stop()
+				resTicker.Stop()
 				m.stopChildProcess(mp, waitCh)
 				return
 
 			case exitErr := <-waitCh:
 				healthTicker.Stop()
+				resTicker.Stop()
 				m.cleanupAfterExit(mp, exitErr)
 				waitCh = nil
 				break monitorLoop
 
+			case <-resTicker.C:
+				mp.mu.RLock()
+				rt := mp.runtime
+				manifest := mp.manifest
+				mp.mu.RUnlock()
+				if rt == nil || rt.PGID() <= 1 {
+					continue
+				}
+				maxMB := manifest.EffectiveMaxMemoryMB()
+				rssBytes, nextCnt, exceeded, sampleErr := checkMemoryQuota(rt.PGID(), maxMB, rssExceedCount)
+				if sampleErr != nil {
+					continue
+				}
+				rssExceedCount = nextCnt
+				if rssExceedCount > 0 {
+					m.logHost("WARN", "plugin:"+manifest.ID, "检测到插件进程组内存超过配额", map[string]any{
+						"rss_mb":          fmt.Sprintf("%.1f", float64(rssBytes)/(1024*1024)),
+						"limit_mb":        maxMB,
+						"consecutive_hit": rssExceedCount,
+					})
+				}
+				if exceeded {
+					memErr := formatMemoryExceededError(rssBytes, maxMB)
+					m.logHost("ERROR", "plugin:"+manifest.ID, memErr.Error(), map[string]any{
+						"pgid":     rt.PGID(),
+						"limit_mb": maxMB,
+					})
+					rt.Kill()
+					<-waitCh
+					healthTicker.Stop()
+					resTicker.Stop()
+					m.cleanupAfterExit(mp, memErr)
+					waitCh = nil
+					break monitorLoop
+				}
+
 			case <-healthTicker.C:
 				mp.mu.RLock()
-				client := mp.client
-				tok := mp.token
+				rt := mp.runtime
 				started := mp.startedAt
 				pid := mp.manifest.ID
 				mp.mu.RUnlock()
+				if rt == nil {
+					continue
+				}
 
 				hCtx, hCancel := context.WithTimeout(wdCtx, 2*time.Second)
 				var hResp pluginsdk.HealthResponse
-				err := callPluginJSON(hCtx, client, tok, http.MethodGet, "/_internal/health", nil, &hResp)
+				err := callPluginJSON(hCtx, rt.Client(), rt.Token(), http.MethodGet, "/_internal/health", nil, &hResp)
 				hCancel()
 				if err != nil || !hResp.OK {
 					healthFails++
@@ -346,12 +485,10 @@ func (m *Manager) runWatchdog(wdCtx context.Context, mp *managedPlugin, initialW
 					})
 					if healthFails >= m.cfg.HealthFailThreshold {
 						m.logHost("ERROR", "plugin:"+pid, "插件心跳连续超时，强杀并触发重启", nil)
-						mp.mu.RLock()
-						cmd := mp.cmd
-						mp.mu.RUnlock()
-						killProcessGroup(cmd)
+						rt.Kill()
 						exitErr := <-waitCh
 						healthTicker.Stop()
+						resTicker.Stop()
 						m.cleanupAfterExit(mp, fmt.Errorf("健康心跳连续失败: %v", exitErr))
 						waitCh = nil
 						break monitorLoop
@@ -378,14 +515,16 @@ func (m *Manager) runWatchdog(wdCtx context.Context, mp *managedPlugin, initialW
 
 func (m *Manager) cleanupAfterExit(mp *managedPlugin, exitErr error) {
 	mp.mu.Lock()
-	tok := mp.token
-	sock := mp.socketPath
+	rt := mp.runtime
 	started := mp.startedAt
 	wantRunning := mp.wantRunning
-	mp.cmd = nil
-	mp.client = nil
-	mp.token = ""
-	mp.socketPath = ""
+	pluginID := mp.manifest.ID
+	evCancel := mp.eventCancel
+	evDone := mp.eventDone
+	mp.runtime = nil
+	mp.eventCh = nil
+	mp.eventCancel = nil
+	mp.eventDone = nil
 	if !wantRunning {
 		mp.state = StateStopped
 	} else {
@@ -407,55 +546,60 @@ func (m *Manager) cleanupAfterExit(mp *managedPlugin, exitErr error) {
 	}
 	mp.mu.Unlock()
 
-	if tok != "" {
-		m.unregisterPluginToken(tok)
+	if evCancel != nil {
+		evCancel()
+		if evDone != nil {
+			<-evDone
+		}
 	}
-	if sock != "" {
-		_ = os.Remove(sock)
+	if rt != nil {
+		rt.CloseStdin()
+		if tok := rt.Token(); tok != "" {
+			m.unregisterPluginToken(tok)
+		}
+		if sock := rt.SocketPath(); sock != "" {
+			_ = os.Remove(sock)
+		}
 	}
+	removePIDRecord(m.pidDir, pluginID)
 }
 
 func (m *Manager) stopChildProcess(mp *managedPlugin, waitCh chan error) {
 	mp.mu.RLock()
-	cmd := mp.cmd
-	client := mp.client
-	tok := mp.token
-	sock := mp.socketPath
+	rt := mp.runtime
+	pluginID := mp.manifest.ID
+	evCancel := mp.eventCancel
+	evDone := mp.eventDone
 	mp.mu.RUnlock()
 
-	if client != nil && tok != "" {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-		_ = callPluginJSON(stopCtx, client, tok, http.MethodPost, "/_internal/stop", nil, nil)
-		cancel()
-		client.CloseIdleConnections()
-	}
-
-	if cmd != nil {
-		terminateProcessGroup(cmd)
-		if waitCh != nil {
-			select {
-			case <-waitCh:
-			case <-time.After(m.cfg.StopTimeout):
-				killProcessGroup(cmd)
-				<-waitCh
-			}
+	if evCancel != nil {
+		evCancel()
+		if evDone != nil {
+			<-evDone
 		}
 	}
 
+	if rt != nil {
+		rt.Stop(context.Background(), m.cfg.StopTimeout, waitCh)
+	}
+
 	mp.mu.Lock()
-	mp.cmd = nil
-	mp.client = nil
-	mp.token = ""
-	mp.socketPath = ""
+	mp.runtime = nil
+	mp.eventCh = nil
+	mp.eventCancel = nil
+	mp.eventDone = nil
 	mp.state = StateStopped
 	mp.mu.Unlock()
 
-	if tok != "" {
-		m.unregisterPluginToken(tok)
+	if rt != nil {
+		if tok := rt.Token(); tok != "" {
+			m.unregisterPluginToken(tok)
+		}
+		if sock := rt.SocketPath(); sock != "" {
+			_ = os.Remove(sock)
+		}
 	}
-	if sock != "" {
-		_ = os.Remove(sock)
-	}
+	removePIDRecord(m.pidDir, pluginID)
 }
 
 func callPluginJSON(ctx context.Context, client *http.Client, token, method, path string, reqBody any, respOut any) error {
@@ -475,6 +619,7 @@ func callPluginJSON(ctx context.Context, client *http.Client, token, method, pat
 		return err
 	}
 	req.Header.Set(pluginsdk.HeaderPluginToken, token)
+	req.Header.Set(pluginsdk.HeaderMPPluginToken, token)
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

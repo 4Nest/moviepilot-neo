@@ -1,0 +1,176 @@
+/* 海拉鲁参考模板 Shadow DOM / iframe 共享样式（遵循 :host 与 data-theme 约定） */
+:host,
+:root {
+  --hy-bg: #111317;
+  --hy-card: #181b21;
+  --hy-border: rgba(255, 255, 255, 0.08);
+  --hy-fg: #f1f5f9;
+  --hy-muted: #94a3b8;
+  --hy-accent: #38bdf8;
+  --hy-accent-fg: #082f49;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+.hyrule-root[data-theme="light"] {
+  --hy-bg: #f8fafc;
+  --hy-card: #ffffff;
+  --hy-border: rgba(15, 23, 42, 0.12);
+  --hy-fg: #0f172a;
+  --hy-muted: #64748b;
+  --hy-accent: #0284c7;
+  --hy-accent-fg: #ffffff;
+}
+
+.hyrule-root {
+  color: var(--hy-fg);
+  background: var(--hy-bg);
+  border-radius: 12px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  box-sizing: border-box;
+}
+
+.hyrule-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.hyrule-header h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.hyrule-sub {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--hy-muted);
+}
+
+.hyrule-actions,
+.hyrule-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.hyrule-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px;
+}
+
+.hyrule-card {
+  background: var(--hy-card);
+  border: 1px solid var(--hy-border);
+  border-radius: 10px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hyrule-card h3 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.hyrule-input {
+  flex: 1;
+  min-width: 120px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--hy-border);
+  background: transparent;
+  color: var(--hy-fg);
+  font-size: 12.5px;
+}
+
+.hyrule-btn {
+  padding: 7px 12px;
+  border-radius: 7px;
+  border: 1px solid var(--hy-border);
+  background: transparent;
+  color: var(--hy-fg);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.hyrule-btn-primary {
+  background: var(--hy-accent);
+  color: var(--hy-accent-fg);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.hyrule-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hyrule-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(148, 163, 184, 0.08);
+}
+
+.hyrule-empty {
+  margin: 0;
+  font-size: 12px;
+  color: var(--hy-muted);
+}
+
+.hyrule-link {
+  font-size: 12px;
+  color: var(--hy-accent);
+}
+
+.hyrule-modal-mask {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.6);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 50;
+}
+
+.hyrule-modal {
+  width: min(560px, 92vw);
+  max-height: 80vh;
+  overflow: auto;
+  background: var(--hy-card);
+  color: var(--hy-fg);
+  border: 1px solid var(--hy-border);
+  border-radius: 10px;
+  padding: 14px;
+}
+
+.hyrule-modal-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.hyrule-pre {
+  margin: 0;
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}

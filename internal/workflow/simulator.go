@@ -49,7 +49,36 @@ func NewSimulator(registry *Registry, deps *ActionDeps) *Simulator {
 	if registry == nil {
 		registry = NewRegistry()
 	}
+	if deps != nil && deps.PluginActions != nil && registry.PluginActionGateway() == nil {
+		registry.SetPluginActionGateway(deps.PluginActions)
+	}
 	return &Simulator{Registry: registry, Deps: deps}
+}
+
+func isDynamicContextAction(actionType string) bool {
+	if _, ok := dynamicContextActions[actionType]; ok {
+		return true
+	}
+	_, _, isPlugin := ParsePluginActionType(actionType)
+	return isPlugin
+}
+
+func isWriteSideEffectAction(actionType string) bool {
+	if _, ok := writeSideEffectActions[actionType]; ok {
+		return true
+	}
+	_, _, isPlugin := ParsePluginActionType(actionType)
+	return isPlugin
+}
+
+func (s *Simulator) pluginActionGateway() PluginActionGateway {
+	if s.Deps != nil && s.Deps.PluginActions != nil {
+		return s.Deps.PluginActions
+	}
+	if s.Registry != nil {
+		return s.Registry.PluginActionGateway()
+	}
+	return nil
 }
 
 // Simulate 执行无副作用模拟推演，返回完整的节点状态、边评估结果、产出预览与静态/动态诊断报告。
@@ -314,7 +343,7 @@ func (s *Simulator) diagnoseInputContracts(
 			if !ok {
 				continue
 			}
-			if _, ok := dynamicContextActions[anc.Type]; ok {
+			if isDynamicContextAction(anc.Type) {
 				hasDynamic = true
 				break
 			}
@@ -810,10 +839,24 @@ func (s *Simulator) simulateSingleAction(
 	if scenario == "live_dry_run" {
 		return s.liveDryRunAction(ctx, act, hasIncoming, ac, execState, diags)
 	}
+	if pid, aid, isPlugin := ParsePluginActionType(act.Type); isPlugin {
+		if okAvail, errMsg := checkPluginActionAvailable(s.pluginActionGateway(), pid, aid); !okAvail {
+			if diags != nil {
+				nid := act.ID
+				*diags = append(*diags, WorkflowSimulateDiagnostic{
+					Level:   "error",
+					NodeID:  &nid,
+					Message: errMsg,
+				})
+			}
+			return false, errMsg, map[string]any{}, []PreviewItem{}, false
+		}
+		return true, fmt.Sprintf("[模拟] 预计调用插件「%s」动作「%s」（未实际执行插件代码）", pid, aid), map[string]any{}, []PreviewItem{}, true
+	}
 	ok, msg, outputs = s.offlineSimulateAction(act, hasIncoming, ac, scenario)
 	previews = extractPreviewItems(outputs)
 	if ok {
-		if _, isWrite := writeSideEffectActions[act.Type]; isWrite {
+		if isWriteSideEffectAction(act.Type) {
 			switch act.Type {
 			case "SendMessageAction", "SendEventAction", "InvokePluginAction":
 				intercepted = true
@@ -839,8 +882,22 @@ func (s *Simulator) liveDryRunAction(
 	diags *[]WorkflowSimulateDiagnostic,
 ) (bool, string, map[string]any, []PreviewItem, bool) {
 	data := act.Data
+	if pid, aid, isPlugin := ParsePluginActionType(act.Type); isPlugin {
+		if okAvail, errMsg := checkPluginActionAvailable(s.pluginActionGateway(), pid, aid); !okAvail {
+			if diags != nil {
+				nid := act.ID
+				*diags = append(*diags, WorkflowSimulateDiagnostic{
+					Level:   "error",
+					NodeID:  &nid,
+					Message: errMsg,
+				})
+			}
+			return false, errMsg, map[string]any{}, []PreviewItem{}, false
+		}
+		return true, fmt.Sprintf("[演练拦截] 预计调用插件「%s」动作「%s」（已安全拦截，未实际执行插件）", pid, aid), map[string]any{}, []PreviewItem{}, true
+	}
 	// 写动作 100% 拦截，严禁发起任何真实写入、下载、订阅、整理、通知或插件调用
-	if _, isWrite := writeSideEffectActions[act.Type]; isWrite {
+	if isWriteSideEffectAction(act.Type) {
 		switch act.Type {
 		case "AddDownloadAction":
 			upstream := readUpstreamSlice("torrents", act, ac)

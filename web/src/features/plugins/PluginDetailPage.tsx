@@ -1,13 +1,27 @@
+import { useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowLeft, MoreHorizontal, RefreshCw, RotateCw, ScrollText } from 'lucide-react'
+import {
+  ArrowLeft,
+  History,
+  MoreHorizontal,
+  RefreshCw,
+  RotateCw,
+  ScrollText,
+  ShieldAlert,
+  Terminal,
+  Trash2,
+} from 'lucide-react'
 import {
   Button,
+  ConfirmDialog,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
   EmptyState,
+  InlineNote,
   Skeleton,
   StatusDot,
   Switch,
@@ -15,11 +29,13 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
-import type { PluginInfo } from '@/lib/api/types'
+import { getInstalledPlugin, isPluginPendingGrant, rollbackPlugin } from '@/api/plugins'
 import { DeclarativeRenderer, type DeclarativeSchema } from '@/plugin-runtime/DeclarativeRenderer'
 import { EsmPluginMount } from '@/plugin-runtime/EsmPluginMount'
-import { resolvePluginEsmUrl } from '@/plugin-runtime/resolvePluginUrl'
 import { useUIStore } from '@/stores/uiStore'
+import { PluginPermissionDialog } from './PluginPermissionDialog'
+import { PluginTrustBadge } from './PluginTrustBadge'
+import { PluginUninstallDialog } from './PluginUninstallDialog'
 
 export default function PluginDetailPage() {
   const { id = '' } = useParams()
@@ -28,9 +44,13 @@ export default function PluginDetailPage() {
   const openLogModal = useUIStore(s => s.openLogModal)
   const pluginId = decodeURIComponent(id)
 
+  const [grantDialogOpen, setGrantDialogOpen] = useState(false)
+  const [rollbackOpen, setRollbackOpen] = useState(false)
+  const [uninstallOpen, setUninstallOpen] = useState(false)
+
   const metaQ = useQuery({
     queryKey: ['plugin', 'detail', pluginId],
-    queryFn: () => api.get<PluginInfo>(`plugin/${encodeURIComponent(pluginId)}`),
+    queryFn: () => getInstalledPlugin(pluginId),
     enabled: Boolean(pluginId),
   })
 
@@ -62,6 +82,16 @@ export default function PluginDetailPage() {
     onError: err => toast.error(err instanceof Error ? err.message : '切换失败'),
   })
 
+  const rollbackMut = useMutation({
+    mutationFn: () => rollbackPlugin(pluginId, plugin?.backup_versions[0]),
+    onSuccess: () => {
+      toast.success('已回滚至上一版本')
+      setRollbackOpen(false)
+      void queryClient.invalidateQueries({ queryKey: ['plugin'] })
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '回滚失败'),
+  })
+
   const plugin = metaQ.data
   const rawSchema = pageSchemaQ.data
   const schema: DeclarativeSchema | null =
@@ -71,10 +101,18 @@ export default function PluginDetailPage() {
         ? rawSchema.data
         : null
 
-  const esmUrl = resolvePluginEsmUrl(pluginId, schema?.esm_entry || plugin?.esm_url)
+  const rawEsmEntry = schema?.esm_entry || plugin?.esm_entry
+  const rawEsmCss = schema?.esm_css || plugin?.esm_css
+  const rawIframeEntry = schema?.iframe_entry || plugin?.iframe_entry
+  const mountProtocol = schema?.mount_protocol || plugin?.mount_protocol
   const renderMode = schema?.render_mode || plugin?.render_mode || 'hybrid'
-  const useEsm = Boolean(esmUrl) && renderMode !== 'json_schema' && renderMode !== 'declarative'
-  const title = schema?.title || plugin?.plugin_name || pluginId
+  const isOfficialBuiltin = pluginId === 'SeedCleaner' || pluginId === 'EmbyUserManager'
+  const hasCustomUiEntry = Boolean(rawEsmEntry || rawIframeEntry || isOfficialBuiltin || renderMode === 'esm')
+  const useCustomMount = hasCustomUiEntry && renderMode !== 'json_schema' && renderMode !== 'declarative'
+
+  const title = schema?.title || plugin?.name || pluginId
+  const isActive = Boolean(plugin?.enabled || plugin?.running)
+  const pendingGrant = Boolean(plugin && isPluginPendingGrant(plugin))
 
   return (
     <div className="space-y-4">
@@ -85,14 +123,14 @@ export default function PluginDetailPage() {
             <ArrowLeft className="h-4 w-4" />
           </Button>
           <div className="min-w-0">
-            <div className="flex items-center gap-2 min-w-0">
+            <div className="flex items-center gap-2 min-w-0 flex-wrap">
               <StatusDot
                 status={
-                  plugin?.health === 'circuit_open'
+                  plugin?.missing_binaries.length || plugin?.health === 'circuit_open'
                     ? 'err'
-                    : plugin?.health === 'degraded'
+                    : pendingGrant || plugin?.health === 'degraded'
                       ? 'warn'
-                      : plugin?.state
+                      : isActive
                         ? 'ok'
                         : 'idle'
                 }
@@ -100,11 +138,12 @@ export default function PluginDetailPage() {
               <h1 className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] truncate">
                 {title}
               </h1>
-              {plugin?.plugin_version && (
+              {plugin?.version && (
                 <span className="text-xs font-mono tabular-nums text-[var(--fg-muted)] shrink-0">
-                  v{plugin.plugin_version}
+                  v{plugin.version}
                 </span>
               )}
+              {plugin && <PluginTrustBadge level={plugin.trust_level} author={plugin.publisher || plugin.author} />}
             </div>
           </div>
         </div>
@@ -112,12 +151,12 @@ export default function PluginDetailPage() {
         <div className="flex items-center gap-2 shrink-0">
           {plugin && (
             <label className="inline-flex items-center gap-2 h-8 px-2.5 rounded-lg bg-[var(--tile-bg)] text-xs text-[var(--fg-secondary)] cursor-pointer select-none">
-              <span>{plugin.state ? '已启用' : '已停用'}</span>
+              <span>{isActive ? '已启用' : '已停用'}</span>
               <Switch
                 aria-label={`切换 ${title} 状态`}
-                checked={Boolean(plugin.state)}
+                checked={isActive}
                 disabled={toggleMut.isPending}
-                onCheckedChange={() => toggleMut.mutate(Boolean(plugin.state))}
+                onCheckedChange={() => toggleMut.mutate(isActive)}
               />
             </label>
           )}
@@ -134,6 +173,12 @@ export default function PluginDetailPage() {
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
+              {plugin && (
+                <DropdownMenuItem onSelect={() => setGrantDialogOpen(true)}>
+                  <ShieldAlert className="h-3.5 w-3.5" />
+                  {pendingGrant ? '待授权：审批权限' : '查看与管理权限'}
+                </DropdownMenuItem>
+              )}
               <DropdownMenuItem
                 disabled={reloadMut.isPending}
                 onSelect={() => reloadMut.mutate()}
@@ -150,19 +195,58 @@ export default function PluginDetailPage() {
                 <RefreshCw className={cn('h-3.5 w-3.5', (metaQ.isFetching || pageSchemaQ.isFetching) && 'animate-spin')} />
                 刷新界面
               </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                disabled={!plugin || (!plugin.can_rollback && plugin.backup_versions.length === 0)}
+                onSelect={() => setRollbackOpen(true)}
+              >
+                <History className="h-3.5 w-3.5" />
+                回滚上一版本
+              </DropdownMenuItem>
+              <DropdownMenuItem danger disabled={!plugin} onSelect={() => setUninstallOpen(true)}>
+                <Trash2 className="h-3.5 w-3.5" />
+                卸载插件
+              </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
       </div>
 
+      {/* 待授权 / 依赖缺失横幅提醒 */}
+      {pendingGrant && plugin && (
+        <InlineNote tone="warn" icon={<ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>
+              当前插件有 {plugin.pending_permissions.length || plugin.permissions.length} 项权限待授权，未授权能力调用将被宿主拒绝（403）。
+            </span>
+            <Button size="xs" variant="primary" onClick={() => setGrantDialogOpen(true)}>
+              立即授权
+            </Button>
+          </div>
+        </InlineNote>
+      )}
+
+      {plugin && plugin.missing_binaries.length > 0 && (
+        <InlineNote tone="err" icon={<Terminal className="h-4 w-4 shrink-0 mt-0.5" />}>
+          宿主机缺少该插件声明的外部二进制依赖：
+          <span className="font-mono font-semibold ml-1">{plugin.missing_binaries.join(', ')}</span>
+          ，请在运行环境安装后重载插件。
+        </InlineNote>
+      )}
+
       {/* 纯净插件内容画布 */}
       <div className="w-full min-w-0">
         {metaQ.isLoading ? (
           <Skeleton className="h-64 w-full rounded-xl" />
-        ) : useEsm && esmUrl ? (
+        ) : useCustomMount ? (
           <EsmPluginMount
             pluginId={pluginId}
-            esmUrl={esmUrl}
+            esmUrl={rawEsmEntry}
+            esmCss={rawEsmCss}
+            iframeUrl={rawIframeEntry}
+            trustLevel={plugin?.trust_level}
+            mountProtocol={mountProtocol}
+            assetsVersion={plugin?.assets_version || plugin?.version}
             fallback={
               schema ? (
                 <DeclarativeRenderer pluginId={pluginId} schema={schema} onRefresh={() => void pageSchemaQ.refetch()} />
@@ -177,6 +261,38 @@ export default function PluginDetailPage() {
           </div>
         )}
       </div>
+
+      <PluginPermissionDialog
+        open={grantDialogOpen}
+        onOpenChange={setGrantDialogOpen}
+        grantPlugin={plugin || null}
+        onCompleted={() => void queryClient.invalidateQueries({ queryKey: ['plugin'] })}
+      />
+
+      <ConfirmDialog
+        open={rollbackOpen}
+        onOpenChange={setRollbackOpen}
+        title="回滚至上一版本"
+        description={
+          plugin
+            ? `确认将插件「${plugin.name}」回滚至上一版本${plugin.backup_versions[0] ? ` (v${plugin.backup_versions[0]})` : ''}？`
+            : undefined
+        }
+        confirmText="确认回滚"
+        tone="primary"
+        loading={rollbackMut.isPending}
+        onConfirm={() => rollbackMut.mutate()}
+      />
+
+      <PluginUninstallDialog
+        plugin={plugin || null}
+        open={uninstallOpen}
+        onOpenChange={setUninstallOpen}
+        onUninstalled={() => {
+          void queryClient.invalidateQueries({ queryKey: ['plugin'] })
+          navigate('/plugins')
+        }}
+      />
     </div>
   )
 }

@@ -41,7 +41,9 @@ func (s *Server) registerWorkflowPluginMCPRoutes() {
 	s.mux.HandleFunc("POST /api/v1/plugin/{id}/start", s.RequireInteractiveAdmin(s.handleStartPlugin))
 	s.mux.HandleFunc("POST /api/v1/plugin/{id}/stop", s.RequireInteractiveAdmin(s.handleStopPlugin))
 	s.mux.HandleFunc("POST /api/v1/plugin/{id}/reset", s.RequireInteractiveAdmin(s.handleResetPlugin))
-	// 统一分发深层插件路径：/plugin/assets/{id}/{filepath...} 与 /plugin/{id}/action/{action...}
+	// 阶段 A6 透明代理 / 签名、Stage B 短时流端点、阶段 C3 去中心化源与安装治理路由
+	s.registerPluginEcosystemRoutes()
+	// 统一分发深层插件路径：/plugin/assets/{id}/{filepath...} 与 /plugin/{id}/action/{action...}（GET 自动涵盖 HEAD）
 	for _, m := range []string{"GET", "POST", "PUT", "PATCH", "DELETE"} {
 		s.mux.HandleFunc(m+" /api/v1/plugin/{seg1}/{seg2}/{rest...}", s.handlePluginDeepRoute)
 	}
@@ -200,6 +202,10 @@ func (s *Server) handleSimulateWorkflow(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleWorkflowActions(w http.ResponseWriter, _ *http.Request) {
+	if s.deps.WorkflowEngine != nil && s.deps.WorkflowEngine.Registry != nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: s.deps.WorkflowEngine.Registry.ListActions()})
+		return
+	}
 	reg := workflow.NewRegistry()
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: reg.ListActions()})
 }
@@ -231,11 +237,9 @@ func (s *Server) handlePluginSidebarNav(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleGetPluginDetail(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if s.deps.PluginManager != nil {
-		for _, d := range s.deps.PluginManager.ListPluginDetails() {
-			if d.ID == id {
-				writeJSON(w, http.StatusOK, d)
-				return
-			}
+		if d := s.deps.PluginManager.GetPluginDetail(id); d != nil {
+			writeJSON(w, http.StatusOK, d)
+			return
 		}
 	}
 	writeDetailError(w, http.StatusNotFound, "插件不存在")
@@ -329,7 +333,7 @@ func (s *Server) handlePluginDeepRoute(w http.ResponseWriter, r *http.Request) {
 	seg1 := strings.TrimSpace(r.PathValue("seg1"))
 	seg2 := strings.TrimSpace(r.PathValue("seg2"))
 	rest := strings.TrimSpace(r.PathValue("rest"))
-	if seg1 == "assets" && r.Method == http.MethodGet {
+	if seg1 == "assets" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 		if s.deps.PluginManager == nil {
 			writeDetailError(w, http.StatusNotFound, "插件资产不可用")
 			return

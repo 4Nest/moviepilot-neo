@@ -108,12 +108,52 @@ type TransferGateway interface {
 	Transfer(ctx context.Context, item FileItem) error
 }
 
-// ActionDeps 集中注入工作流 15 个内置 Action 所需的全部外部窄接口（允许单测自由 mock 与 L4 统一装配）。
+// PluginActionSpec 描述由运行中或已安装插件声明的工作流自定义节点（类型名：plugin.<ID>.<ActionID>）。
+type PluginActionSpec struct {
+	Type        string         `json:"type"`
+	PluginID    string         `json:"plugin_id"`
+	ActionID    string         `json:"action_id"`
+	PluginName  string         `json:"plugin_name,omitempty"`
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	Running     bool           `json:"running"`
+	Enabled     bool           `json:"enabled"`
+	DefaultData map[string]any `json:"default_data,omitempty"`
+	InputSchema map[string]any `json:"input_schema,omitempty"`
+}
+
+// PluginActionGateway 是 L3 面向插件自定义工作流节点的窄接口（严禁直接导入 internal/pluginhost，由 L4 装配）。
+type PluginActionGateway interface {
+	ListPluginActions() []PluginActionSpec
+	InvokePluginAction(ctx context.Context, pluginID, actionID string, params map[string]any, wfCtx map[string]any) (map[string]any, error)
+}
+
+// ParsePluginActionType 解析插件工作流节点类型（格式：plugin.<ID>.<ActionID>）。
+func ParsePluginActionType(actionType string) (pluginID, actionID string, ok bool) {
+	trimmed := strings.TrimSpace(actionType)
+	if !strings.HasPrefix(trimmed, "plugin.") {
+		return "", "", false
+	}
+	rest := strings.TrimPrefix(trimmed, "plugin.")
+	parts := strings.SplitN(rest, ".", 2)
+	if len(parts) != 2 {
+		return "", "", false
+	}
+	pid := strings.TrimSpace(parts[0])
+	aid := strings.TrimSpace(parts[1])
+	if pid == "" || aid == "" {
+		return "", "", false
+	}
+	return pid, aid, true
+}
+
+// ActionDeps 集中注入工作流 15 个内置 Action 与插件自定义节点所需的全部外部窄接口（允许单测自由 mock 与 L4 统一装配）。
 type ActionDeps struct {
 	ConfigStore    domain.SystemConfigStore
 	Recognizer     domain.MediaRecognizer
 	TorrentFilter  domain.TorrentFilter
 	PluginGateway  domain.PluginHostGateway
+	PluginActions  PluginActionGateway
 	EventPublisher domain.EventPublisher
 	Notifier       domain.NotificationSender
 	Logger         *slog.Logger
@@ -297,11 +337,32 @@ type ActionHandler interface {
 	Execute(ctx context.Context, req ActionRequest) ActionResult
 }
 
-// Registry 管理所有已注册工作流动作定义（默认包含全部 15 个内置 Action）。
+// Registry 管理所有已注册工作流动作定义（默认包含全部 15 个内置 Action，并动态合并 plugin.<ID>.<ActionID>）。
 type Registry struct {
 	mu       sync.RWMutex
 	handlers map[string]ActionHandler
 	order    []string
+	pluginGW PluginActionGateway
+}
+
+// SetPluginActionGateway 绑定 L3 插件动作窄接口，使 Registry 自动发现与分发 plugin.<ID>.<ActionID> 节点。
+func (r *Registry) SetPluginActionGateway(gw PluginActionGateway) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.pluginGW = gw
+	r.mu.Unlock()
+}
+
+// PluginActionGateway 返回当前绑定的插件动作窄接口。
+func (r *Registry) PluginActionGateway() PluginActionGateway {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.pluginGW
 }
 
 // BuiltinActionTypes 全部 15 个内置 Action 类型名称（按字母顺序）。
@@ -364,12 +425,33 @@ func (r *Registry) Register(h ActionHandler) {
 	r.handlers[h.Type()] = h
 }
 
-// Get 按动作类型查询处理器。
+// Get 按动作类型查询处理器（优先匹配静态注册表，其次动态解析 plugin.<ID>.<ActionID>）。
 func (r *Registry) Get(actionType string) (ActionHandler, bool) {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
 	h, ok := r.handlers[actionType]
-	return h, ok
+	gw := r.pluginGW
+	r.mu.RUnlock()
+	if ok {
+		return h, true
+	}
+	if pid, aid, isPlugin := ParsePluginActionType(actionType); isPlugin {
+		spec := PluginActionSpec{
+			Type:     "plugin." + pid + "." + aid,
+			PluginID: pid,
+			ActionID: aid,
+			Name:     pid + "." + aid,
+		}
+		if gw != nil {
+			for _, item := range gw.ListPluginActions() {
+				if item.PluginID == pid && item.ActionID == aid {
+					spec = item
+					break
+				}
+			}
+		}
+		return &pluginDynamicAction{spec: spec, gw: gw}, true
+	}
+	return nil, false
 }
 
 // Contract 返回指定动作类型的标准输入输出契约。
@@ -381,10 +463,9 @@ func (r *Registry) Contract(actionType string) ActionContract {
 	return h.Contract()
 }
 
-// ListActions 返回所有已注册动作的元数据列表（供前端画布展示）。
+// ListActions 返回所有已注册动作（内置 15 项 + 插件动态注册的 plugin.<ID>.<ActionID>）的元数据列表（供前端画布展示）。
 func (r *Registry) ListActions() []ActionMeta {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
 	out := make([]ActionMeta, 0, len(r.order))
 	for _, typ := range r.order {
 		h := r.handlers[typ]
@@ -401,7 +482,201 @@ func (r *Registry) ListActions() []ActionMeta {
 			Data:        data,
 		})
 	}
+	gw := r.pluginGW
+	r.mu.RUnlock()
+
+	if gw != nil {
+		seen := make(map[string]struct{}, len(out))
+		for _, m := range out {
+			seen[m.Type] = struct{}{}
+		}
+		for _, spec := range gw.ListPluginActions() {
+			typ := strings.TrimSpace(spec.Type)
+			if typ == "" && spec.PluginID != "" && spec.ActionID != "" {
+				typ = "plugin." + spec.PluginID + "." + spec.ActionID
+			}
+			if typ == "" {
+				continue
+			}
+			if _, dup := seen[typ]; dup {
+				continue
+			}
+			seen[typ] = struct{}{}
+			name := strings.TrimSpace(spec.Name)
+			if name == "" {
+				name = spec.ActionID
+			}
+			data := deepCloneMap(spec.DefaultData)
+			if data == nil {
+				data = make(map[string]any)
+			}
+			data["label"] = name
+			data["plugin_id"] = spec.PluginID
+			data["action_id"] = spec.ActionID
+			if spec.PluginName != "" {
+				data["plugin_name"] = spec.PluginName
+			}
+			data["plugin_enabled"] = spec.Enabled && spec.Running
+			if len(spec.InputSchema) > 0 {
+				data["input_schema"] = deepCloneMap(spec.InputSchema)
+			}
+			out = append(out, ActionMeta{
+				Type:        typ,
+				Name:        name,
+				Description: spec.Description,
+				Contract:    ActionContract{},
+				Data:        data,
+			})
+		}
+	}
 	return out
+}
+
+// pluginDynamicAction 将插件通过 manifest.workflow_actions 注册的 plugin.<ID>.<ActionID> 包装为标准 ActionHandler。
+type pluginDynamicAction struct {
+	spec PluginActionSpec
+	gw   PluginActionGateway
+}
+
+func (a *pluginDynamicAction) Type() string {
+	if a.spec.Type != "" {
+		return a.spec.Type
+	}
+	return "plugin." + a.spec.PluginID + "." + a.spec.ActionID
+}
+
+func (a *pluginDynamicAction) Name() string {
+	if strings.TrimSpace(a.spec.Name) != "" {
+		return a.spec.Name
+	}
+	return a.Type()
+}
+
+func (a *pluginDynamicAction) Description() string {
+	if strings.TrimSpace(a.spec.Description) != "" {
+		return a.spec.Description
+	}
+	return fmt.Sprintf("执行插件 %s 提供的动作 %s", a.spec.PluginID, a.spec.ActionID)
+}
+
+func (a *pluginDynamicAction) Contract() ActionContract {
+	return ActionContract{}
+}
+
+func (a *pluginDynamicAction) DefaultData() map[string]any {
+	d := deepCloneMap(a.spec.DefaultData)
+	if d == nil {
+		d = make(map[string]any)
+	}
+	d["plugin_id"] = a.spec.PluginID
+	d["action_id"] = a.spec.ActionID
+	return d
+}
+
+func (a *pluginDynamicAction) Execute(ctx context.Context, req ActionRequest) ActionResult {
+	ac := ensureActionCtx(req.Context)
+	gw := a.gw
+	if req.Deps != nil && req.Deps.PluginActions != nil {
+		gw = req.Deps.PluginActions
+	}
+	if gw == nil {
+		return ActionResult{
+			Success: false,
+			Done:    true,
+			Message: fmt.Sprintf("插件 %s 未启用", a.spec.PluginID),
+			Context: ac,
+		}
+	}
+
+	// 检查插件当前安装与启用状态，未安装或未启用统一返回明确错误「插件 X 未启用」
+	if ok, errMsg := checkPluginActionAvailable(gw, a.spec.PluginID, a.spec.ActionID); !ok {
+		return ActionResult{
+			Success: false,
+			Done:    true,
+			Message: errMsg,
+			Context: ac,
+		}
+	}
+
+	params := deepCloneMap(req.Action.Data)
+	if params == nil {
+		params = map[string]any{}
+	}
+	var wfCtxMap map[string]any
+	if raw, err := json.Marshal(ac); err == nil {
+		_ = json.Unmarshal(raw, &wfCtxMap)
+	}
+	if wfCtxMap == nil {
+		wfCtxMap = map[string]any{}
+	}
+	wfCtxMap["workflow_id"] = req.WorkflowID
+
+	respMap, err := gw.InvokePluginAction(ctx, a.spec.PluginID, a.spec.ActionID, params, wfCtxMap)
+	if err != nil {
+		return ActionResult{
+			Success: false,
+			Done:    true,
+			Message: err.Error(),
+			Context: ac,
+		}
+	}
+
+	outputs := respMap
+	if respMap != nil {
+		if rawCtx, ok := respMap["context"]; ok && rawCtx != nil {
+			if cb, mErr := json.Marshal(rawCtx); mErr == nil {
+				var updated ActionContext
+				if json.Unmarshal(cb, &updated) == nil {
+					updated.EnsurePartitions()
+					ac = &updated
+				}
+			}
+		}
+		if rawOut, ok := respMap["outputs"].(map[string]any); ok {
+			outputs = rawOut
+		}
+	}
+	msg := fmt.Sprintf("插件 %s 动作 %s 执行成功", a.spec.PluginID, a.spec.ActionID)
+	if respMap != nil {
+		if m, ok := respMap["message"].(string); ok && strings.TrimSpace(m) != "" {
+			msg = m
+		}
+	}
+	return ActionResult{
+		Success: true,
+		Done:    true,
+		Message: msg,
+		Context: ac,
+		Outputs: outputs,
+	}
+}
+
+func checkPluginActionAvailable(gw PluginActionGateway, pluginID, actionID string) (bool, string) {
+	if gw == nil {
+		return false, fmt.Sprintf("插件 %s 未启用", pluginID)
+	}
+	specs := gw.ListPluginActions()
+	pluginFound := false
+	pluginEnabled := false
+	actionFound := false
+	for _, sp := range specs {
+		if strings.EqualFold(sp.PluginID, pluginID) {
+			pluginFound = true
+			if sp.Running && sp.Enabled {
+				pluginEnabled = true
+			}
+			if sp.ActionID == actionID || sp.Type == "plugin."+sp.PluginID+"."+actionID {
+				actionFound = true
+			}
+		}
+	}
+	if !pluginFound || !pluginEnabled {
+		return false, fmt.Sprintf("插件 %s 未启用", pluginID)
+	}
+	if !actionFound {
+		return false, fmt.Sprintf("插件 %s 未注册动作 %s", pluginID, actionID)
+	}
+	return true, ""
 }
 
 // ==================== 1. AddDownloadAction ====================

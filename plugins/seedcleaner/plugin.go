@@ -31,10 +31,13 @@ func NewPlugin() *SeedCleanerPlugin {
 
 func (p *SeedCleanerPlugin) Manifest() pluginsdk.Manifest {
 	return pluginsdk.Manifest{
+		APIVersion:       pluginsdk.CurrentAPIVersion,
+		Runtime:          pluginsdk.RuntimeBinary,
 		ID:               "SeedCleaner",
 		StorageNamespace: "SeedCleaner",
 		Name:             "保种删种管家",
 		Version:          "2.0.0",
+		MinCoreVersion:   "2.0.0",
 		Description:      "多维条件与 10 维正则清理规则、已上 115 云端安全锁、Dry-Run 模拟预演与磁盘低水位贪心应急保盘。",
 		Author:           "4Nest",
 		AuthorURL:        "https://github.com/4Nest",
@@ -52,10 +55,13 @@ func (p *SeedCleanerPlugin) Manifest() pluginsdk.Manifest {
 			pluginsdk.PermDownloaderWrite,
 			pluginsdk.PermTransferRead,
 			pluginsdk.PermNotifySend,
+			pluginsdk.PermUIESM,
 		},
+		Resources: pluginsdk.ResourcesSpec{MaxMemoryMB: 512},
 		UI: pluginsdk.UISpec{
-			Mode:     pluginsdk.RenderModeHybrid,
-			ESMEntry: "ui/dist/index.mjs",
+			Mode:          pluginsdk.RenderModeHybrid,
+			ESMEntry:      "ui/dist/index.mjs",
+			MountProtocol: pluginsdk.MountProtocolLegacyReact,
 		},
 	}
 }

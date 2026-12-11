@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -40,7 +41,7 @@ type SubscribeInterceptPlugin interface {
 	OnSubscribeIntercept(ctx context.Context, req SubscribeInterceptRequest) (HookResponse, error)
 }
 
-// EventPlugin 可选实现：处理宿主派发的异步事件（如 message.action）。
+// EventPlugin 可选实现：处理宿主派发的异步事件（如 transfer.complete、message.action）。
 type EventPlugin interface {
 	OnEvent(ctx context.Context, ev PluginEvent) error
 }
@@ -55,15 +56,42 @@ type RuntimeStatusPlugin interface {
 	RuntimeStatus(ctx context.Context) (enabled bool, nav []SidebarNavItem, crons []CronJobSpec)
 }
 
-// ActionRequest 封装从宿主 /api/v1/plugin/{id}/action/{path} 透传过来的业务动作请求。
+// HTTPProxyPlugin 可选实现：接管宿主 UDS 透明代理透传的原始 HTTP 请求（支持 Multipart 流式上传、二进制下载等）。
+// 宿主已剥离 /_proxy 前缀并完成身份头清洗与响应安全头加固。
+type HTTPProxyPlugin interface {
+	ServeProxyHTTP(w http.ResponseWriter, r *http.Request)
+}
+
+type callDepthCtxKey struct{}
+
+// WithCallDepth 在 ctx 中附带当前跨插件调用深度（供插件内部继续调用 HostClient.CallPlugin 时自动透传）。
+func WithCallDepth(ctx context.Context, depth int) context.Context {
+	return context.WithValue(ctx, callDepthCtxKey{}, depth)
+}
+
+// CallDepthFromContext 提取 ctx 中的跨插件调用深度。
+func CallDepthFromContext(ctx context.Context) int {
+	if ctx == nil {
+		return 0
+	}
+	if v, ok := ctx.Value(callDepthCtxKey{}).(int); ok && v > 0 {
+		return v
+	}
+	return 0
+}
+
+// ActionRequest 封装从宿主 /api/v1/plugin/{id}/action/{path} 或跨插件 RPC 透传过来的业务动作请求。
 type ActionRequest struct {
-	Method      string
-	Action      string // 规范化后的子路径，始终以 "/" 开头，如 "/overview"、"/dry-run"
-	Query       map[string]string
-	Body        []byte
-	Actor       string
-	IsSuperuser bool
-	TraceID     string
+	Method       string
+	Action       string // 规范化后的子路径，始终以 "/" 开头，如 "/overview"、"/dry-run"
+	Query        map[string]string
+	Body         []byte
+	Actor        string
+	Role         string // admin | user
+	IsSuperuser  bool
+	TraceID      string
+	CallerPlugin string // 跨插件 RPC 调用时由宿主注入的调用方插件 ID
+	CallDepth    int    // 跨插件调用深度（1~4）
 }
 
 // DecodeJSON 将请求体解码为目标 Go 结构体或 map。
@@ -130,6 +158,8 @@ type ServeOptions struct {
 	PluginSocket string
 	HostSocket   string
 	HostToken    string
+	ParentWatch  string    // 仅当值为 "stdin" 时监听 Stdin EOF 自动优雅退出
+	Stdin        io.Reader // 测试可注入自定义 reader；为空时使用 os.Stdin
 }
 
 // Serve 是插件 main() 的一行启动入口：读取宿主注入的环境变量，在 Unix Socket 上提供双向服务。
@@ -139,13 +169,14 @@ func Serve(p Plugin) error {
 		PluginSocket: strings.TrimSpace(os.Getenv(EnvPluginSocket)),
 		HostSocket:   strings.TrimSpace(os.Getenv(EnvHostSocket)),
 		HostToken:    strings.TrimSpace(os.Getenv(EnvHostToken)),
+		ParentWatch:  strings.TrimSpace(os.Getenv(EnvParentWatch)),
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	return ServeWithOptions(ctx, opts, p)
 }
 
-// ServeWithOptions 启动插件 Unix Socket 服务端，直到 ctx 被取消或收到 /_internal/stop。
+// ServeWithOptions 启动插件 Unix Socket 服务端，直到 ctx 被取消、收到 /_internal/stop 或父进程 stdin 关闭（需启用 MP_PARENT_WATCH=stdin）。
 func ServeWithOptions(parentCtx context.Context, opts ServeOptions, p Plugin) error {
 	if p == nil {
 		return errors.New("插件实例不能为空")
@@ -171,6 +202,25 @@ func ServeWithOptions(parentCtx context.Context, opts ServeOptions, p Plugin) er
 	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
 
+	// 孤儿进程第一层保险：仅当显式注入 MP_PARENT_WATCH=stdin 时监听 stdin EOF，宿主被 kill -9 后 ≤1s 优雅退出。
+	// 未设置开关时绝不监听 stdin，避免手工调试或 stdin=/dev/null 时插件自杀。
+	if strings.EqualFold(strings.TrimSpace(opts.ParentWatch), "stdin") {
+		stdinReader := opts.Stdin
+		if stdinReader == nil {
+			stdinReader = os.Stdin
+		}
+		go func() {
+			buf := make([]byte, 256)
+			for {
+				_, readErr := stdinReader.Read(buf)
+				if readErr != nil {
+					cancel()
+					return
+				}
+			}
+		}()
+	}
+
 	var stopOnce sync.Once
 	callStopOnce := func(stopCtx context.Context) {
 		stopOnce.Do(func() {
@@ -185,12 +235,18 @@ func ServeWithOptions(parentCtx context.Context, opts ServeOptions, p Plugin) er
 
 	mux := http.NewServeMux()
 
-	// 宿主内部控制端点校验 Scoped Token（防本机其他进程误调用）
+	// 宿主内部控制与代理端点校验 Scoped Token（兼容 X-Plugin-Token 与 X-MP-Plugin-Token）
 	requireToken := func(next http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
-			if opts.HostToken != "" && r.Header.Get(HeaderPluginToken) != opts.HostToken {
-				writeJSON(w, http.StatusUnauthorized, APIResponse{Success: false, Message: "无效的插件访问令牌"})
-				return
+			if opts.HostToken != "" {
+				tok := r.Header.Get(HeaderPluginToken)
+				if tok == "" {
+					tok = r.Header.Get(HeaderMPPluginToken)
+				}
+				if tok != opts.HostToken {
+					writeJSON(w, http.StatusUnauthorized, APIResponse{Success: false, Message: "无效的插件访问令牌"})
+					return
+				}
 			}
 			next(w, r)
 		}
@@ -218,10 +274,15 @@ func ServeWithOptions(parentCtx context.Context, opts ServeOptions, p Plugin) er
 	}))
 
 	mux.HandleFunc("/_internal/health", requireToken(func(w http.ResponseWriter, r *http.Request) {
+		apiVer := manifest.APIVersion
+		if apiVer == 0 {
+			apiVer = CurrentAPIVersion
+		}
 		resp := HealthResponse{
 			OK:         true,
 			PluginID:   manifest.ID,
 			Version:    manifest.Version,
+			APIVersion: apiVer,
 			Enabled:    true,
 			UptimeSec:  int64(time.Since(startedAt).Seconds()),
 			SidebarNav: manifest.SidebarNav,
@@ -333,6 +394,31 @@ func ServeWithOptions(parentCtx context.Context, opts ServeOptions, p Plugin) er
 		writeJSON(w, http.StatusOK, APIResponse{Success: true})
 	}))
 
+	// 插件透明 HTTP 代理入口（/_proxy/*，流式支持 Multipart 上传与二进制下载）
+	proxyHandler := requireToken(func(w http.ResponseWriter, r *http.Request) {
+		hp, ok := p.(HTTPProxyPlugin)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, APIResponse{Success: false, Message: "插件未实现 HTTP 透明代理处理器"})
+			return
+		}
+		reqCopy := r.Clone(r.Context())
+		trimmed := strings.TrimPrefix(r.URL.Path, "/_proxy")
+		if trimmed == "" || !strings.HasPrefix(trimmed, "/") {
+			trimmed = "/" + strings.TrimPrefix(trimmed, "/")
+		}
+		reqCopy.URL.Path = trimmed
+		if reqCopy.URL.RawPath != "" {
+			rawTrimmed := strings.TrimPrefix(reqCopy.URL.RawPath, "/_proxy")
+			if rawTrimmed == "" || !strings.HasPrefix(rawTrimmed, "/") {
+				rawTrimmed = "/" + strings.TrimPrefix(rawTrimmed, "/")
+			}
+			reqCopy.URL.RawPath = rawTrimmed
+		}
+		hp.ServeProxyHTTP(w, reqCopy)
+	})
+	mux.HandleFunc("/_proxy", proxyHandler)
+	mux.HandleFunc("/_proxy/", proxyHandler)
+
 	mux.HandleFunc("/action/", requireToken(func(w http.ResponseWriter, r *http.Request) {
 		actionPath := "/" + strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/action"), "/")
 		body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
@@ -346,16 +432,29 @@ func ServeWithOptions(parentCtx context.Context, opts ServeOptions, p Plugin) er
 				q[k] = vals[0]
 			}
 		}
-		areq := &ActionRequest{
-			Method:      r.Method,
-			Action:      actionPath,
-			Query:       q,
-			Body:        body,
-			Actor:       r.Header.Get(HeaderActor),
-			IsSuperuser: strings.EqualFold(r.Header.Get(HeaderIsSuperuser), "true"),
-			TraceID:     r.Header.Get(HeaderTraceID),
+		callDepth := 0
+		if rawDepth := strings.TrimSpace(r.Header.Get(HeaderCallDepth)); rawDepth != "" {
+			if d, convErr := strconv.Atoi(rawDepth); convErr == nil && d > 0 {
+				callDepth = d
+			}
 		}
-		aresp := p.HandleAction(r.Context(), areq)
+		areq := &ActionRequest{
+			Method:       r.Method,
+			Action:       actionPath,
+			Query:        q,
+			Body:         body,
+			Actor:        r.Header.Get(HeaderActor),
+			Role:         r.Header.Get(HeaderRole),
+			IsSuperuser:  strings.EqualFold(r.Header.Get(HeaderIsSuperuser), "true"),
+			TraceID:      r.Header.Get(HeaderTraceID),
+			CallerPlugin: r.Header.Get(HeaderCallerPlugin),
+			CallDepth:    callDepth,
+		}
+		actCtx := r.Context()
+		if callDepth > 0 {
+			actCtx = WithCallDepth(actCtx, callDepth)
+		}
+		aresp := p.HandleAction(actCtx, areq)
 		if aresp == nil {
 			writeJSON(w, http.StatusNotFound, APIResponse{Success: false, Message: "未找到对应的插件动作: " + actionPath})
 			return
@@ -389,7 +488,7 @@ func ServeWithOptions(parentCtx context.Context, opts ServeOptions, p Plugin) er
 
 	select {
 	case <-ctx.Done():
-		shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 800*time.Millisecond)
 		defer shutCancel()
 		srv.SetKeepAlivesEnabled(false)
 		callStopOnce(shutCtx)

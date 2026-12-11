@@ -101,6 +101,9 @@ export interface DeclarativeSchema {
   subtitle?: string
   render_mode?: 'json_schema' | 'esm' | 'hybrid' | string
   esm_entry?: string
+  esm_css?: string | string[]
+  iframe_entry?: string
+  mount_protocol?: string
   kpis?: PluginKPICard[]
   header_actions?: PluginActionButton[]
   tabs?: PluginUITab[]

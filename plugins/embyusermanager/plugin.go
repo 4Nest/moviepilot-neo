@@ -64,10 +64,13 @@ func NewPlugin() *EmbyUserManagerPlugin {
 
 func (p *EmbyUserManagerPlugin) Manifest() pluginsdk.Manifest {
 	return pluginsdk.Manifest{
+		APIVersion:       pluginsdk.CurrentAPIVersion,
+		Runtime:          pluginsdk.RuntimeBinary,
 		ID:               "EmbyUserManager",
 		StorageNamespace: "EmbyUserManager",
 		Name:             "Emby用户管理",
 		Version:          "2.0.0",
+		MinCoreVersion:   "2.0.0",
 		Description:      "多实例 Emby 用户与 Policy CRUD、复制模板建号、改名全表级联迁移、登录准入黑白名单与 Telegram 三按钮订阅审批闭环。",
 		Author:           "4Nest",
 		AuthorURL:        "https://github.com/4Nest",
@@ -89,15 +92,21 @@ func (p *EmbyUserManagerPlugin) Manifest() pluginsdk.Manifest {
 			pluginsdk.PermSubscribeWrite,
 			pluginsdk.PermNotifySend,
 			pluginsdk.PermEventEmit,
+			pluginsdk.PermUIESM,
 		},
 		Hooks: []string{
 			pluginsdk.HookAuthIntercept,
 			pluginsdk.HookSubscribeIntercept,
 			pluginsdk.HookMessageAction,
 		},
+		Events: []string{
+			pluginsdk.EventMessageAction,
+		},
+		Resources: pluginsdk.ResourcesSpec{MaxMemoryMB: 512},
 		UI: pluginsdk.UISpec{
-			Mode:     pluginsdk.RenderModeHybrid,
-			ESMEntry: "ui/dist/index.mjs",
+			Mode:          pluginsdk.RenderModeHybrid,
+			ESMEntry:      "ui/dist/index.mjs",
+			MountProtocol: pluginsdk.MountProtocolLegacyReact,
 		},
 	}
 }

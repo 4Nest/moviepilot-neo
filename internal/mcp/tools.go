@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -464,11 +465,117 @@ func (s *Server) registerAllTools() {
 	}
 }
 
+var (
+	validMCPToolNameRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+	invalidMCPCharRe   = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
+)
+
+// FormatPluginToolName 将插件 ID 与工具名格式化为合法的 MCP 工具名：plugin_<id>_<tool>（仅含 [a-zA-Z0-9_-]，≤ 64 字符）。
+func FormatPluginToolName(pluginID, toolName string) string {
+	cleanID := invalidMCPCharRe.ReplaceAllString(strings.TrimSpace(pluginID), "_")
+	cleanTool := invalidMCPCharRe.ReplaceAllString(strings.TrimSpace(toolName), "_")
+	full := "plugin_" + cleanID + "_" + cleanTool
+	if len(full) > 64 {
+		full = full[:64]
+	}
+	return full
+}
+
+// IsValidMCPToolName 校验工具名是否符合 MCP 客户端通用命名规则（[a-zA-Z0-9_-]，1~64 字符）。
+func IsValidMCPToolName(name string) bool {
+	return validMCPToolNameRe.MatchString(name)
+}
+
+func (s *Server) dynamicPluginTools() []*registeredTool {
+	if s.backend == nil || s.backend.Plugins == nil {
+		return nil
+	}
+	specs := s.backend.Plugins.ListTools()
+	if len(specs) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(specs))
+	out := make([]*registeredTool, 0, len(specs))
+	for _, raw := range specs {
+		spec := raw
+		fullName := strings.TrimSpace(spec.FullName)
+		if fullName == "" || !IsValidMCPToolName(fullName) {
+			fullName = FormatPluginToolName(spec.PluginID, spec.ToolName)
+		}
+		if !IsValidMCPToolName(fullName) {
+			continue
+		}
+		if _, isBuiltin := s.toolMap[fullName]; isBuiltin {
+			continue
+		}
+		if _, isAlias := s.toolAliasMap[fullName]; isAlias {
+			continue
+		}
+		if _, dup := seen[fullName]; dup {
+			continue
+		}
+		seen[fullName] = struct{}{}
+
+		schema := spec.InputSchema
+		if schema == nil {
+			schema = map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			}
+		}
+		desc := strings.TrimSpace(spec.Description)
+		if desc == "" {
+			desc = fmt.Sprintf("插件 %s 提供的工具 %s", spec.PluginID, spec.ToolName)
+		}
+		// 安全铁律：插件工具默认 adminOnly，仅当显式声明 read_only 且获用户授权后才对普通 MCP 用户开放
+		adminOnly := !(spec.ReadOnly && spec.AllowedForUser)
+		pluginID := spec.PluginID
+		toolName := spec.ToolName
+		out = append(out, &registeredTool{
+			name:        fullName,
+			description: desc,
+			inputSchema: schema,
+			annotations: ToolAnnotations{
+				Title:           fmt.Sprintf("%s / %s", pluginID, toolName),
+				ReadOnlyHint:    spec.ReadOnly,
+				DestructiveHint: !spec.ReadOnly,
+			},
+			adminOnly: adminOnly,
+			handler: func(ctx context.Context, args map[string]any, principal *Principal) (string, error) {
+				if s.backend == nil || s.backend.Plugins == nil {
+					return "", errors.New("插件后端未装配")
+				}
+				res, err := s.backend.Plugins.InvokeTool(ctx, pluginID, toolName, args, principal)
+				if err != nil {
+					return "", err
+				}
+				switch v := res.(type) {
+				case string:
+					return v, nil
+				case []byte:
+					return string(v), nil
+				default:
+					return mustJSON(v), nil
+				}
+			},
+		})
+	}
+	return out
+}
+
 func (s *Server) resolveTool(name string) *registeredTool {
 	if t, ok := s.toolMap[name]; ok {
 		return t
 	}
-	return s.toolAliasMap[name]
+	if t, ok := s.toolAliasMap[name]; ok {
+		return t
+	}
+	for _, dt := range s.dynamicPluginTools() {
+		if dt.name == name {
+			return dt
+		}
+	}
+	return nil
 }
 
 // ==================== 22 个工具处理器实现 ====================

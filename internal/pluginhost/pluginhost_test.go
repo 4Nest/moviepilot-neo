@@ -764,6 +764,8 @@ type testBehaviorPlugin struct {
 
 func (p *testBehaviorPlugin) Manifest() pluginsdk.Manifest {
 	return pluginsdk.Manifest{
+		APIVersion:  1,
+		Runtime:     "binary",
 		ID:          "FaultyPlugin",
 		Name:        "故障与超时测试插件",
 		Version:     "1.0.0",
@@ -824,7 +826,9 @@ func main() {
 	if err := os.MkdirAll(plugDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	manifest := `id: FaultyPlugin
+	manifest := `api_version: 1
+runtime: binary
+id: FaultyPlugin
 name: 故障与超时测试插件
 version: 1.0.0
 binary: faulty

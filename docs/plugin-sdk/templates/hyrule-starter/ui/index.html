@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>海拉鲁字幕工坊（Community Sandbox iframe）</title>
+    <link rel="stylesheet" href="./dist/style.css" />
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        background: transparent;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app" class="hyrule-root" data-theme="dark">
+      <header class="hyrule-header">
+        <div>
+          <h2>海拉鲁字幕工坊（Community iframe 沙箱模式）</h2>
+          <p class="hyrule-sub">
+            挂载协议：<strong>iframe</strong>（无 allow-same-origin）· 游标 ID：
+            <code id="cursor">0</code>
+          </p>
+        </div>
+        <div class="hyrule-actions">
+          <button type="button" class="hyrule-btn" id="btn-refresh">刷新状态</button>
+          <button type="button" class="hyrule-btn hyrule-btn-primary" id="btn-catchup">游标补拉整理历史</button>
+        </div>
+      </header>
+      <section class="hyrule-grid">
+        <div class="hyrule-card">
+          <h3>1. Multipart 字幕上传与写回</h3>
+          <input type="file" id="file-input" accept=".srt,.ass,.ssa,.vtt,.sup,.zip" />
+          <div class="hyrule-row">
+            <select class="hyrule-input" id="upload-target">
+              <option value="library_local">本地媒体库 (library_local)</option>
+              <option value="strm_dir">STRM 目录 (strm_dir)</option>
+              <option value="cloud">115 云盘限速队列 (cloud)</option>
+            </select>
+            <input class="hyrule-input" id="dest-dir" value="/media" placeholder="目标目录" />
+          </div>
+          <button type="button" class="hyrule-btn hyrule-btn-primary" id="btn-upload">上传并落地字幕</button>
+          <a id="signed-link" class="hyrule-link" style="display:none" target="_blank" rel="noreferrer">
+            下载已上传文件（60s 短时签名链接）
+          </a>
+        </div>
+        <div class="hyrule-card">
+          <h3>2. NeoLex 识别 / TMDB 查询 & Emby 局部刷新</h3>
+          <div class="hyrule-row">
+            <input class="hyrule-input" id="rec-title" value="Interstellar.2014.1080p.BluRay.H264-Test.mkv" />
+            <button type="button" class="hyrule-btn" id="btn-rec">识别</button>
+          </div>
+          <div class="hyrule-row">
+            <input class="hyrule-input" id="emby-path" value="/media/外语电影/星际穿越 (2014)" />
+            <button type="button" class="hyrule-btn" id="btn-emby">按路径刷新 Emby</button>
+          </div>
+        </div>
+      </section>
+      <section class="hyrule-card">
+        <h3>3. 自动入库字幕队列</h3>
+        <ul class="hyrule-list" id="queue-list"></ul>
+        <p class="hyrule-empty" id="queue-empty">暂无队列记录</p>
+      </section>
+      <pre class="hyrule-pre" id="output-box" style="display:none"></pre>
+    </div>
+
+    <script type="module">
+      const CHANNEL = 'mp-plugin-bridge'
+      const VERSION = 1
+      let seq = 1
+      const pending = new Map()
+      const root = document.getElementById('app')
+
+      const callHost = (method, payload = {}) =>
+        new Promise((resolve, reject) => {
+          const id = `if-${Date.now()}-${seq++}`
+          pending.set(id, { resolve, reject })
+          window.parent.postMessage({ channel: CHANNEL, version: VERSION, type: 'request', id, method, payload }, '*')
+        })
+
+      const notifyToast = (level, title) => {
+        void callHost('toast', { level, title }).catch(() => {})
+      }
+
+      window.addEventListener('message', ev => {
+        const msg = ev.data
+        if (!msg || typeof msg !== 'object' || msg.channel !== CHANNEL) return
+        if (msg.type === 'theme' && (msg.theme === 'light' || msg.theme === 'dark')) {
+          root.setAttribute('data-theme', msg.theme)
+          return
+        }
+        if (msg.type === 'response' && typeof msg.id === 'string' && pending.has(msg.id)) {
+          const slot = pending.get(msg.id)
+          pending.delete(msg.id)
+          if (msg.ok) slot.resolve(msg.data)
+          else slot.reject(new Error(msg.error || '宿主桥调用失败'))
+        }
+      })
+
+      const reportHeight = () => {
+        const height = Math.max(240, Math.ceil(root.scrollHeight + 16))
+        window.parent.postMessage({ channel: CHANNEL, version: VERSION, type: 'resize', height }, '*')
+      }
+      if (typeof ResizeObserver !== 'undefined') {
+        new ResizeObserver(reportHeight).observe(root)
+      }
+      window.parent.postMessage({ channel: CHANNEL, version: VERSION, type: 'ready' }, '*')
+
+      const parseSerializedJSON = res => {
+        const text = typeof res?.body === 'string' ? res.body : ''
+        let parsed = {}
+        if (text) {
+          try {
+            parsed = JSON.parse(text)
+          } catch {
+            parsed = { raw: text }
+          }
+        }
+        if (!res?.ok || (typeof res?.status === 'number' && res.status >= 400)) {
+          throw new Error(parsed?.message || parsed?.detail || `HTTP ${res?.status ?? 500}`)
+        }
+        return parsed
+      }
+
+      const fetchJSON = async (path, opts = {}) => {
+        const res = await callHost('fetch', {
+          path,
+          method: opts.method || 'GET',
+          headers: opts.body !== undefined ? { 'Content-Type': 'application/json' } : {},
+          body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+        })
+        return parseSerializedJSON(res)
+      }
+
+      const encodeBytesToBase64 = bytes => {
+        let bin = ''
+        const chunk = 0x8000
+        for (let i = 0; i < bytes.length; i += chunk) {
+          bin += String.fromCharCode(...bytes.subarray(i, i + chunk))
+        }
+        return btoa(bin)
+      }
+
+      const buildMultipart = async (file, fields) => {
+        const boundary = `----HyruleFormBoundary${Date.now().toString(16)}`
+        const enc = new TextEncoder()
+        const parts = []
+        for (const [k, v] of Object.entries(fields || {})) {
+          parts.push(enc.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`))
+        }
+        const safeName = file.name.replace(/["\r\n]/g, '_')
+        parts.push(
+          enc.encode(
+            `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${safeName}"\r\nContent-Type: ${
+              file.type || 'application/octet-stream'
+            }\r\n\r\n`,
+          ),
+        )
+        parts.push(new Uint8Array(await file.arrayBuffer()))
+        parts.push(enc.encode(`\r\n--${boundary}--\r\n`))
+        const total = parts.reduce((acc, p) => acc + p.byteLength, 0)
+        const merged = new Uint8Array(total)
+        let offset = 0
+        for (const p of parts) {
+          merged.set(p, offset)
+          offset += p.byteLength
+        }
+        return { contentType: `multipart/form-data; boundary=${boundary}`, bodyBase64: encodeBytesToBase64(merged) }
+      }
+
+      const refresh = async () => {
+        try {
+          const res = await fetchJSON('/status')
+          const data = res?.data || res || {}
+          document.getElementById('cursor').textContent = String(data.last_transfer_id ?? 0)
+          const list = Array.isArray(data.queue) ? data.queue : []
+          const ul = document.getElementById('queue-list')
+          ul.innerHTML = ''
+          document.getElementById('queue-empty').style.display = list.length ? 'none' : 'block'
+          for (const item of list) {
+            const li = document.createElement('li')
+            const s = document.createElement('span')
+            s.textContent = `#${item.transfer_id} ${item.title || ''}`
+            const c = document.createElement('code')
+            c.textContent = item.dest || item.strm_path || item.cloud_path || ''
+            li.append(s, c)
+            ul.appendChild(li)
+          }
+          reportHeight()
+        } catch (err) {
+          notifyToast('error', err?.message || '获取状态失败')
+        }
+      }
+
+      document.getElementById('btn-refresh').onclick = () => void refresh()
+      document.getElementById('btn-catchup').onclick = async () => {
+        try {
+          const res = await fetchJSON('/catchup', { method: 'POST', body: {} })
+          notifyToast('success', res?.message || '补拉完成')
+          await refresh()
+        } catch (err) {
+          notifyToast('error', err?.message || '补拉失败')
+        }
+      }
+      document.getElementById('btn-upload').onclick = async () => {
+        const file = document.getElementById('file-input').files?.[0]
+        if (!file) {
+          notifyToast('info', '请先选择字幕或 zip 文件')
+          return
+        }
+        try {
+          const mp = await buildMultipart(file, {
+            target: document.getElementById('upload-target').value,
+            dest_dir: document.getElementById('dest-dir').value,
+          })
+          const res = await callHost('fetch', {
+            path: '/upload',
+            method: 'POST',
+            headers: { 'Content-Type': mp.contentType },
+            body: mp.bodyBase64,
+            bodyEncoding: 'base64',
+          })
+          const payload = parseSerializedJSON(res)
+          notifyToast('success', payload?.message || '上传成功')
+          if (payload?.data?.download_path) {
+            const signed = await callHost('signUrl', { path: payload.data.download_path })
+            const a = document.getElementById('signed-link')
+            a.href = typeof signed === 'string' ? signed : signed?.url || ''
+            a.style.display = 'inline'
+          }
+          await refresh()
+        } catch (err) {
+          notifyToast('error', err?.message || '上传失败')
+        }
+      }
+      document.getElementById('btn-rec').onclick = async () => {
+        try {
+          const res = await fetchJSON('/recognize', {
+            method: 'POST',
+            body: { title: document.getElementById('rec-title').value },
+          })
+          const out = document.getElementById('output-box')
+          out.style.display = 'block'
+          out.textContent = JSON.stringify(res?.data || res, null, 2)
+          reportHeight()
+        } catch (err) {
+          notifyToast('error', err?.message || '识别失败')
+        }
+      }
+      document.getElementById('btn-emby').onclick = async () => {
+        try {
+          const res = await fetchJSON('/refresh-emby', {
+            method: 'POST',
+            body: { path: document.getElementById('emby-path').value, mode: 'by_path' },
+          })
+          notifyToast('success', res?.message || '已触发 Emby 刷新')
+        } catch (err) {
+          notifyToast('error', err?.message || '刷新失败')
+        }
+      }
+      reportHeight()
+    </script>
+  </body>
+</html>

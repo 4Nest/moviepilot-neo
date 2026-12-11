@@ -3,15 +3,22 @@ import { useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowRight,
+  History,
   MoreHorizontal,
+  PackagePlus,
   Puzzle,
   RefreshCw,
   RotateCcw,
   ScrollText,
+  ShieldAlert,
+  Terminal,
+  Trash2,
   User,
 } from 'lucide-react'
 import {
+  Badge,
   Button,
+  ConfirmDialog,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -26,8 +33,18 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
-import type { PluginInfo } from '@/lib/api/types'
+import {
+  isPluginPendingGrant,
+  listInstalledPlugins,
+  rollbackPlugin,
+  type InstalledPlugin,
+} from '@/api/plugins'
+import { resolvePluginAssetUrl } from '@/plugin-runtime/resolvePluginUrl'
 import { useUIStore } from '@/stores/uiStore'
+import { PluginPermissionDialog } from './PluginPermissionDialog'
+import { PluginRegistryDrawer } from './PluginRegistryDrawer'
+import { PluginTrustBadge } from './PluginTrustBadge'
+import { PluginUninstallDialog } from './PluginUninstallDialog'
 
 const ICON_TONE_PALETTE = [
   'bg-sky-500/12 text-sky-400',
@@ -47,37 +64,79 @@ function hashString(input: string): number {
   return Math.abs(h)
 }
 
-function getPluginHealthMeta(plugin: PluginInfo): {
+function isPendingGrant(plugin: InstalledPlugin): boolean {
+  return isPluginPendingGrant(plugin)
+}
+
+function getPluginHealthMeta(plugin: InstalledPlugin): {
   dotClass: string
   statusText: string
   textClass: string
 } {
+  if (plugin.missing_binaries.length > 0) {
+    return {
+      dotClass: 'bg-[var(--status-err)]',
+      statusText: '依赖缺失',
+      textClass: 'text-[var(--status-err)]',
+    }
+  }
+  if (isPendingGrant(plugin)) {
+    return {
+      dotClass: 'bg-[var(--status-warn)]',
+      statusText: '待授权',
+      textClass: 'text-[var(--status-warn)]',
+    }
+  }
   if (plugin.health === 'circuit_open') {
-    return { dotClass: 'bg-[var(--status-err)] mp-dot-pulse', statusText: '已熔断', textClass: 'text-[var(--status-err)]' }
+    return {
+      dotClass: 'bg-[var(--status-err)] mp-dot-pulse',
+      statusText: '已熔断',
+      textClass: 'text-[var(--status-err)]',
+    }
   }
   if (plugin.health === 'degraded') {
-    return { dotClass: 'bg-[var(--status-warn)]', statusText: '降级', textClass: 'text-[var(--status-warn)]' }
+    return {
+      dotClass: 'bg-[var(--status-warn)]',
+      statusText: '降级',
+      textClass: 'text-[var(--status-warn)]',
+    }
   }
-  if (plugin.state) {
-    return { dotClass: 'bg-[var(--status-ok)]', statusText: '运行中', textClass: 'text-[var(--status-ok)]' }
+  if (plugin.enabled || plugin.running) {
+    return {
+      dotClass: 'bg-[var(--status-ok)]',
+      statusText: '运行中',
+      textClass: 'text-[var(--status-ok)]',
+    }
   }
-  return { dotClass: 'bg-[var(--fg-muted)]', statusText: '已停用', textClass: 'text-[var(--fg-muted)]' }
+  return {
+    dotClass: 'bg-[var(--fg-muted)]',
+    statusText: '已停用',
+    textClass: 'text-[var(--fg-muted)]',
+  }
 }
 
-function resolvePluginIconUrl(id: string, rawIcon?: string): string {
+function resolvePluginIconUrl(id: string, rawIcon?: string, assetsVersion?: string): string {
   const trimmed = (rawIcon || '').trim()
-  if (trimmed.startsWith('http://') || trimmed.startsWith('https://') || trimmed.startsWith('data:')) {
+  if (trimmed.startsWith('data:image/')) {
     return trimmed
   }
-  if (trimmed && !trimmed.includes('..')) {
-    return `/api/v1/plugin/assets/${encodeURIComponent(id)}/${trimmed.replace(/^\/+/, '')}`
-  }
-  return `/api/v1/plugin/assets/${encodeURIComponent(id)}/icon.png`
+  const safeAsset = resolvePluginAssetUrl(id, trimmed || 'icon.png', assetsVersion)
+  return safeAsset || `/api/v1/plugin/assets/${encodeURIComponent(id)}/icon.png`
 }
 
-function PluginIcon({ id, name, icon }: { id: string; name?: string; icon?: string }) {
+function PluginIcon({
+  id,
+  name,
+  icon,
+  assetsVersion,
+}: {
+  id: string
+  name?: string
+  icon?: string
+  assetsVersion?: string
+}) {
   const [imgFailed, setImgFailed] = useState(false)
-  const src = useMemo(() => resolvePluginIconUrl(id, icon), [id, icon])
+  const src = useMemo(() => resolvePluginIconUrl(id, icon, assetsVersion), [id, icon, assetsVersion])
 
   useEffect(() => {
     setImgFailed(false)
@@ -119,15 +178,21 @@ export default function PluginsPage() {
   const openLogModal = useUIStore(s => s.openLogModal)
 
   const [search, setSearch] = useState('')
-  const [stateFilter, setStateFilter] = useState<'all' | 'enabled' | 'disabled'>('all')
+  const [stateFilter, setStateFilter] = useState<'all' | 'enabled' | 'disabled' | 'attention'>('all')
   const [togglingId, setTogglingId] = useState<string | null>(null)
+
+  // 插件源与安装抽屉
+  const [registryDrawerOpen, setRegistryDrawerOpen] = useState(false)
+  // 待授权弹窗
+  const [grantTarget, setGrantTarget] = useState<InstalledPlugin | null>(null)
+  // 回滚二次确认
+  const [rollbackTarget, setRollbackTarget] = useState<InstalledPlugin | null>(null)
+  // 卸载弹窗
+  const [uninstallTarget, setUninstallTarget] = useState<InstalledPlugin | null>(null)
 
   const listQ = useQuery({
     queryKey: ['plugin', 'installed'],
-    queryFn: async () => {
-      const res = await api.get<PluginInfo[]>('plugin/installed')
-      return Array.isArray(res) ? res : []
-    },
+    queryFn: listInstalledPlugins,
   })
 
   const reloadMut = useMutation({
@@ -140,14 +205,16 @@ export default function PluginsPage() {
   })
 
   const toggleMut = useMutation({
-    mutationFn: async (plugin: PluginInfo) => {
+    mutationFn: async (plugin: InstalledPlugin) => {
       setTogglingId(plugin.id)
-      return api.post(`plugin/${encodeURIComponent(plugin.id)}/${plugin.state ? 'stop' : 'start'}`).catch(() =>
-        api.put(`plugin/${encodeURIComponent(plugin.id)}`, { state: !plugin.state }),
+      const isRunning = plugin.enabled || plugin.running
+      return api.post(`plugin/${encodeURIComponent(plugin.id)}/${isRunning ? 'stop' : 'start'}`).catch(() =>
+        api.put(`plugin/${encodeURIComponent(plugin.id)}`, { state: !isRunning }),
       )
     },
     onSuccess: (_, plugin) => {
-      toast.success(plugin.state ? `已停用 ${plugin.plugin_name || plugin.id}` : `已启用 ${plugin.plugin_name || plugin.id}`)
+      const wasRunning = plugin.enabled || plugin.running
+      toast.success(wasRunning ? `已停用 ${plugin.name || plugin.id}` : `已启用 ${plugin.name || plugin.id}`)
       void queryClient.invalidateQueries({ queryKey: ['plugin'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '切换状态失败'),
@@ -163,16 +230,34 @@ export default function PluginsPage() {
     onError: err => toast.error(err instanceof Error ? err.message : '重置失败'),
   })
 
+  const rollbackMut = useMutation({
+    mutationFn: (plugin: InstalledPlugin) => rollbackPlugin(plugin.id, plugin.backup_versions[0]),
+    onSuccess: (_, plugin) => {
+      toast.success(`已将 ${plugin.name} 回滚至上一版本`)
+      setRollbackTarget(null)
+      void queryClient.invalidateQueries({ queryKey: ['plugin'] })
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '回滚失败'),
+  })
+
   const plugins = listQ.data || []
-  const enabledCount = useMemo(() => plugins.filter(p => p.state).length, [plugins])
+  const enabledCount = useMemo(() => plugins.filter(p => p.enabled || p.running).length, [plugins])
+  const attentionCount = useMemo(
+    () => plugins.filter(p => isPendingGrant(p) || p.missing_binaries.length > 0 || p.health === 'circuit_open').length,
+    [plugins],
+  )
 
   const filteredPlugins = useMemo(() => {
     const q = search.trim().toLowerCase()
     return plugins.filter(p => {
-      if (stateFilter === 'enabled' && !p.state) return false
-      if (stateFilter === 'disabled' && p.state) return false
+      const active = p.enabled || p.running
+      if (stateFilter === 'enabled' && !active) return false
+      if (stateFilter === 'disabled' && active) return false
+      if (stateFilter === 'attention' && !isPendingGrant(p) && p.missing_binaries.length === 0 && p.health !== 'circuit_open') {
+        return false
+      }
       if (!q) return true
-      return `${p.plugin_name || ''} ${p.id} ${p.plugin_desc || ''} ${p.plugin_author || ''}`.toLowerCase().includes(q)
+      return `${p.name} ${p.id} ${p.description} ${p.author}`.toLowerCase().includes(q)
     })
   }, [plugins, search, stateFilter])
 
@@ -197,7 +282,8 @@ export default function PluginsPage() {
                   { id: 'all', label: '全部' },
                   { id: 'enabled', label: '运行中' },
                   { id: 'disabled', label: '已停用' },
-                ] as const
+                  ...(attentionCount > 0 ? [{ id: 'attention', label: `待处理 (${attentionCount})` }] : []),
+                ] as Array<{ id: 'all' | 'enabled' | 'disabled' | 'attention'; label: string }>
               ).map(item => (
                 <button
                   key={item.id}
@@ -227,6 +313,15 @@ export default function PluginsPage() {
           )}
 
           <Button
+            size="sm"
+            variant="primary"
+            onClick={() => setRegistryDrawerOpen(true)}
+          >
+            <PackagePlus className="h-3.5 w-3.5" />
+            插件源与安装
+          </Button>
+
+          <Button
             size="icon"
             variant="secondary"
             onClick={() => void listQ.refetch()}
@@ -241,7 +336,7 @@ export default function PluginsPage() {
       {listQ.isLoading ? (
         <ProgressiveGrid minItemWidth={300} gap={14}>
           {Array.from({ length: 4 }).map((_, i) => (
-            <Skeleton key={i} className="h-[132px] w-full rounded-xl" />
+            <Skeleton key={i} className="h-[144px] w-full rounded-xl" />
           ))}
         </ProgressiveGrid>
       ) : filteredPlugins.length === 0 ? (
@@ -249,15 +344,30 @@ export default function PluginsPage() {
           <EmptyState
             icon={<Puzzle className="h-8 w-8" />}
             title={plugins.length === 0 ? '暂无已安装插件' : '没有匹配的插件'}
-            description={plugins.length === 0 ? '将外置插件放入配置目录 plugins 文件夹后刷新即可加载' : undefined}
+            description={
+              plugins.length === 0
+                ? '点击右上角「插件源与安装」从官方源、认证源、GitHub 源或本地归档安装插件'
+                : undefined
+            }
+            action={
+              plugins.length === 0 ? (
+                <Button size="sm" variant="primary" onClick={() => setRegistryDrawerOpen(true)}>
+                  <PackagePlus className="h-3.5 w-3.5" />
+                  插件源与安装
+                </Button>
+              ) : undefined
+            }
           />
         </div>
       ) : (
-        <ProgressiveGrid minItemWidth={300} gap={14}>
+        <ProgressiveGrid minItemWidth={310} gap={14}>
           {filteredPlugins.map(plugin => {
             const health = getPluginHealthMeta(plugin)
             const detailPath = `/plugins/${encodeURIComponent(plugin.id)}`
-            const displayName = plugin.plugin_name || plugin.id
+            const displayName = plugin.name || plugin.id
+            const pendingGrant = isPendingGrant(plugin)
+            const hasMissingBins = plugin.missing_binaries.length > 0
+            const isActive = plugin.enabled || plugin.running
 
             return (
               <div
@@ -272,38 +382,40 @@ export default function PluginsPage() {
                   }
                 }}
                 className={cn(
-                  'group mp-card mp-hover-lift p-4 flex flex-col justify-between gap-3.5 cursor-pointer transition-all',
-                  !plugin.state && 'opacity-75 hover:opacity-100',
+                  'group mp-card mp-hover-lift p-4 flex flex-col justify-between gap-3 cursor-pointer transition-all',
+                  !isActive && !pendingGrant && !hasMissingBins && 'opacity-75 hover:opacity-100',
                 )}
               >
-                {/* 头部：图标 + 名称/版本 + 启停开关 & 更多 */}
+                {/* 头部：图标 + 名称/版本/信任徽章 + 启停开关 & 更多 */}
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-center gap-3 min-w-0">
                     <PluginIcon
                       id={plugin.id}
                       name={displayName}
-                      icon={(plugin as PluginInfo & { plugin_icon?: string }).plugin_icon}
+                      icon={plugin.icon}
+                      assetsVersion={plugin.assets_version || plugin.version}
                     />
                     <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                         <h3 className="text-[14.5px] font-semibold text-[var(--fg-primary)] truncate leading-snug">
                           {displayName}
                         </h3>
-                        {plugin.plugin_version && (
+                        {plugin.version && (
                           <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)] shrink-0">
-                            v{plugin.plugin_version}
+                            v{plugin.version}
                           </span>
                         )}
+                        <PluginTrustBadge level={plugin.trust_level} author={plugin.publisher || plugin.author} />
                       </div>
                       <div className="mt-0.5 flex items-center gap-1.5 text-[11.5px]">
                         <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', health.dotClass)} />
                         <span className={cn('font-medium', health.textClass)}>{health.statusText}</span>
-                        {plugin.plugin_author && (
+                        {plugin.author && (
                           <>
                             <span className="text-[var(--border-strong)]">·</span>
                             <span className="inline-flex items-center gap-1 text-[var(--fg-muted)] truncate">
                               <User className="h-3 w-3 shrink-0" />
-                              <span className="truncate">{plugin.plugin_author}</span>
+                              <span className="truncate">{plugin.author}</span>
                             </span>
                           </>
                         )}
@@ -318,7 +430,7 @@ export default function PluginsPage() {
                   >
                     <Switch
                       aria-label={`切换 ${displayName} 启用状态`}
-                      checked={Boolean(plugin.state)}
+                      checked={isActive}
                       disabled={togglingId === plugin.id}
                       onCheckedChange={() => toggleMut.mutate(plugin)}
                     />
@@ -333,6 +445,15 @@ export default function PluginsPage() {
                         </button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
+                        {pendingGrant && (
+                          <>
+                            <DropdownMenuItem onSelect={() => setGrantTarget(plugin)}>
+                              <ShieldAlert className="h-3.5 w-3.5 text-[var(--status-warn)]" />
+                              去授权 ({plugin.pending_permissions.length || plugin.permissions.length})
+                            </DropdownMenuItem>
+                            <DropdownMenuSeparator />
+                          </>
+                        )}
                         <DropdownMenuItem onSelect={() => reloadMut.mutate(plugin.id)}>
                           <RefreshCw className="h-3.5 w-3.5" />
                           热重载
@@ -341,31 +462,136 @@ export default function PluginsPage() {
                           <ScrollText className="h-3.5 w-3.5" />
                           查看日志
                         </DropdownMenuItem>
+                        <DropdownMenuItem
+                          disabled={!plugin.can_rollback && plugin.backup_versions.length === 0}
+                          onSelect={() => setRollbackTarget(plugin)}
+                        >
+                          <History className="h-3.5 w-3.5" />
+                          回滚上一版本
+                          {plugin.backup_versions[0] ? ` (v${plugin.backup_versions[0]})` : ''}
+                        </DropdownMenuItem>
                         <DropdownMenuSeparator />
-                        <DropdownMenuItem danger onSelect={() => resetMut.mutate(plugin.id)}>
+                        <DropdownMenuItem onSelect={() => resetMut.mutate(plugin.id)}>
                           <RotateCcw className="h-3.5 w-3.5" />
                           重置状态
+                        </DropdownMenuItem>
+                        <DropdownMenuItem danger onSelect={() => setUninstallTarget(plugin)}>
+                          <Trash2 className="h-3.5 w-3.5" />
+                          卸载插件
                         </DropdownMenuItem>
                       </DropdownMenuContent>
                     </DropdownMenu>
                   </div>
                 </div>
 
+                {/* 待授权 / 依赖缺失内联提示条（无硬边框反套娃风格） */}
+                {(pendingGrant || hasMissingBins) && (
+                  <div
+                    className="space-y-1.5"
+                    onClick={e => e.stopPropagation()}
+                    onKeyDown={e => e.stopPropagation()}
+                  >
+                    {pendingGrant && (
+                      <div className="flex items-center justify-between gap-2 rounded-lg bg-[var(--status-warn-soft)] px-2.5 py-1.5 text-[11.5px] text-[var(--status-warn)]">
+                        <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                          <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">
+                            待授权：{plugin.pending_permissions.length || plugin.permissions.length} 项权限未确认
+                          </span>
+                        </span>
+                        <Button
+                          size="xs"
+                          variant="tonal"
+                          onClick={() => setGrantTarget(plugin)}
+                          className="shrink-0 h-6 px-2 text-[11px]"
+                        >
+                          去授权
+                        </Button>
+                      </div>
+                    )}
+                    {hasMissingBins && (
+                      <div className="flex items-center gap-1.5 rounded-lg bg-[var(--status-err-soft)] px-2.5 py-1.5 text-[11.5px] text-[var(--status-err)]">
+                        <Terminal className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate">
+                          依赖缺失：<span className="font-mono">{plugin.missing_binaries.join(', ')}</span>
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {/* 简介与进入引导 */}
                 <div className="flex items-end justify-between gap-3">
                   <p className="text-xs text-[var(--fg-secondary)] leading-[1.55] line-clamp-2 flex-1 min-w-0">
-                    {plugin.plugin_desc || '点击进入插件面板与设置'}
+                    {plugin.description || '点击进入插件面板与设置'}
                   </p>
-                  <span className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-[var(--fg-muted)] group-hover:text-[var(--accent-primary)] transition-colors shrink-0">
-                    进入
-                    <ArrowRight className="h-3.5 w-3.5 transition-transform duration-150 group-hover:translate-x-0.5" />
-                  </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {plugin.can_rollback && (
+                      <Badge tone="neutral" className="text-[10px]">
+                        可回滚
+                      </Badge>
+                    )}
+                    <span className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-[var(--fg-muted)] group-hover:text-[var(--accent-primary)] transition-colors">
+                      进入
+                      <ArrowRight className="h-3.5 w-3.5 transition-transform duration-150 group-hover:translate-x-0.5" />
+                    </span>
+                  </div>
                 </div>
               </div>
             )
           })}
         </ProgressiveGrid>
       )}
+
+      {/* 插件源与安装抽屉 */}
+      <PluginRegistryDrawer
+        open={registryDrawerOpen}
+        onOpenChange={setRegistryDrawerOpen}
+        installedPlugins={plugins}
+        onInstalledChange={() => void queryClient.invalidateQueries({ queryKey: ['plugin'] })}
+      />
+
+      {/* 已装插件待授权弹窗 */}
+      <PluginPermissionDialog
+        open={Boolean(grantTarget)}
+        onOpenChange={open => {
+          if (!open) setGrantTarget(null)
+        }}
+        grantPlugin={grantTarget}
+        onCompleted={() => void queryClient.invalidateQueries({ queryKey: ['plugin'] })}
+      />
+
+      {/* 回滚上一版本二次确认 */}
+      <ConfirmDialog
+        open={Boolean(rollbackTarget)}
+        onOpenChange={open => {
+          if (!open) setRollbackTarget(null)
+        }}
+        title="回滚至上一版本"
+        description={
+          rollbackTarget
+            ? `确认将插件「${rollbackTarget.name}」回滚至备份版本${rollbackTarget.backup_versions[0] ? ` v${rollbackTarget.backup_versions[0]}` : ''}？回滚后宿主将重启该插件进程。`
+            : undefined
+        }
+        confirmText="确认回滚"
+        tone="primary"
+        loading={rollbackMut.isPending}
+        onConfirm={() => {
+          if (rollbackTarget) {
+            rollbackMut.mutate(rollbackTarget)
+          }
+        }}
+      />
+
+      {/* 卸载确认弹窗（含工作流引用检查与可选清除数据） */}
+      <PluginUninstallDialog
+        plugin={uninstallTarget}
+        open={Boolean(uninstallTarget)}
+        onOpenChange={open => {
+          if (!open) setUninstallTarget(null)
+        }}
+        onUninstalled={() => void queryClient.invalidateQueries({ queryKey: ['plugin'] })}
+      />
     </div>
   )
 }

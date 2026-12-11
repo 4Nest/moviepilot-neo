@@ -1,7 +1,10 @@
+api_version: 1
+runtime: binary
 id: SeedCleaner
 storage_namespace: SeedCleaner
 name: 保种删种管家
 version: 2.0.0
+min_core_version: 2.0.0
 description: 多维条件与 10 维正则清理规则、已上 115 云端安全锁、Dry-Run 模拟预演与磁盘低水位贪心应急保盘，支持 qBittorrent 与 Transmission。
 author: 4Nest
 author_url: https://github.com/4Nest
@@ -19,6 +22,9 @@ permissions:
   - downloader:write
   - transfer:read
   - notify:send
+  - ui:esm
+resources:
+  max_memory_mb: 512
 cron_jobs:
   - id: SeedCleanerInspect
     name: 保种删种管家定时巡检
@@ -35,3 +41,4 @@ sidebar_nav:
 ui:
   mode: hybrid
   esm_entry: ui/dist/index.mjs
+  mount_protocol: legacy_react

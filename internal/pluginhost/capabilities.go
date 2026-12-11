@@ -2,6 +2,8 @@ package pluginhost
 
 import (
 	"context"
+	"io"
+	"net/http"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -74,6 +76,92 @@ type NotifyGateway interface {
 type LogSink interface {
 	WritePluginLog(scope string, level string, msg string, fields map[string]any)
 }
+
+// ---------------- 阶段 B：海拉鲁级能力桥窄接口 ----------------
+
+// DirectoryGateway 提供宿主已配置的下载/媒体库/STRM 目录映射（仅路径与存储类型，无凭据）。
+type DirectoryGateway interface {
+	ListDirectories(ctx context.Context) ([]pluginsdk.DirectoryMapping, error)
+}
+
+// StorageReadRequest 描述宿主代读文件或签发 115 短时 Range 流 URL 的入参。
+type StorageReadRequest struct {
+	Storage     string // local | u115 | ...
+	Path        string
+	PickCode    string
+	Mode        string // stream | url
+	RangeHeader string
+}
+
+// StorageReadResult 描述读取结果：
+// - 若 Stream != nil，宿主直接流式透传（支持本地 ReadSeekCloser 自动 Range 处理）；
+// - 若 ShortURL != nil，宿主返回 5 分钟短时 Range 流 URL（经 Neo-Warp 转发，不含 115 Cookie）。
+type StorageReadResult struct {
+	Stream      io.ReadCloser // 若同时实现 io.ReadSeeker，host_bridge 自动用 http.ServeContent 支持 Range
+	Name        string
+	Size        int64
+	ModTime     time.Time
+	ContentType string
+	StatusCode  int    // 可选：透传远端 Range 206 状态码
+	ContentRange string // 可选：透传远端 Content-Range
+	ShortURL    *pluginsdk.StorageReadURLResponse
+}
+
+// StorageWriteFileRequest 描述校验通过后的文件写入请求（宿主已完成扩展名白名单、≤20MB 与媒体库根校验）。
+type StorageWriteFileRequest struct {
+	Target    string // library_local | strm_dir | cloud
+	Storage   string // cloud 写入时可选存储 slug（如 u115）
+	Path      string // 已规范化的目标绝对路径
+	Size      int64
+	Overwrite bool
+}
+
+// StorageGateway 为插件提供受控的媒体库目录列举、流式 Range 读取、115 短时流与附属文件写回能力。
+type StorageGateway interface {
+	ListFiles(ctx context.Context, storage, dirPath string) ([]pluginsdk.StorageEntry, error)
+	OpenRead(ctx context.Context, req StorageReadRequest) (*StorageReadResult, error)
+	WriteFile(ctx context.Context, req StorageWriteFileRequest, content io.Reader) (*pluginsdk.StorageWriteResponse, error)
+}
+
+// MediaRecognizeGateway 封装 NeoLex v2 媒体名称识别能力。
+type MediaRecognizeGateway interface {
+	Recognize(ctx context.Context, req pluginsdk.MediaRecognizeRequest) (*pluginsdk.MediaRecognizeResponse, error)
+}
+
+// MetadataGateway 复用宿主 TMDB 缓存与代理（API Key 永不出宿主）。
+type MetadataGateway interface {
+	GetTMDB(ctx context.Context, mediaType string, tmdbID int, language string) (*pluginsdk.TMDBMetadataResponse, error)
+}
+
+// TransferHistoryGateway 为插件提供按 id 递增游标分页的整理历史查询（用于事件丢失补偿）。
+type TransferHistoryGateway interface {
+	ListTransferHistorySince(ctx context.Context, sinceID int64, limit int) ([]pluginsdk.TransferHistoryEntry, bool, error)
+}
+
+// SiteGateway 提供脱敏后的站点摘要列表（结构层面不含 Cookie/UA/Token/代理凭据）。
+type SiteGateway interface {
+	ListSites(ctx context.Context) ([]pluginsdk.SiteSummary, error)
+}
+
+// MediaServerRefreshGateway 封装 Emby / Jellyfin / Plex 刷新能力（API Key 永不出宿主）。
+type MediaServerRefreshGateway interface {
+	Refresh(ctx context.Context, req pluginsdk.MediaServerRefreshRequest) (*pluginsdk.MediaServerRefreshResponse, error)
+}
+
+// WorkflowReference 表示引用某个插件节点的工作流摘要（卸载前展示预警）。
+type WorkflowReference struct {
+	WorkflowID   int64  `json:"workflow_id"`
+	WorkflowName string `json:"workflow_name"`
+	NodeID       string `json:"node_id,omitempty"`
+	ActionType   string `json:"action_type"`
+}
+
+// WorkflowRefFinder 供卸载插件前查询哪些工作流引用了该插件的自定义节点。
+type WorkflowRefFinder interface {
+	FindPluginWorkflowRefs(ctx context.Context, pluginID string) ([]WorkflowReference, error)
+}
+
+// ---------------- L0 领域接口适配器 ----------------
 
 // DomainTransferSafetyAdapter 将 L0 domain.TransferSafetyChecker 适配为 pluginhost.TransferSafetyProvider。
 type DomainTransferSafetyAdapter struct {
@@ -176,25 +264,38 @@ func (a DomainNotifyAdapter) CheckTGApprover(ctx context.Context, req pluginsdk.
 
 // Capabilities 聚合宿主注入给插件内核的全部受权能力（均通过 L0/L2 窄接口解耦）。
 type Capabilities struct {
-	KV             KVStore
-	Config         ConfigStore
-	Downloader     DownloaderGateway
-	TransferSafety TransferSafetyProvider
-	EmbyUsers      EmbyUserGateway
-	LocalUsers     LocalUserGateway
-	Subscribes     SubscribeGateway
-	Notify         NotifyGateway
-	Events         domain.EventPublisher
-	LogSink        LogSink
+	KV                 KVStore
+	Config             ConfigStore
+	SystemConfig       domain.SystemConfigStore // 存取 PluginGrants:<id>、PluginRegistries、PluginDownloadProxy、PluginMeta:<id>
+	Downloader         DownloaderGateway
+	TransferSafety     TransferSafetyProvider
+	TransferHistory    TransferHistoryGateway
+	EmbyUsers          EmbyUserGateway
+	MediaServerRefresh MediaServerRefreshGateway
+	LocalUsers         LocalUserGateway
+	Subscribes         SubscribeGateway
+	Notify             NotifyGateway
+	Directories        DirectoryGateway
+	Storage            StorageGateway
+	MediaRecognize     MediaRecognizeGateway
+	Metadata           MetadataGateway
+	Sites              SiteGateway
+	WorkflowRefs       WorkflowRefFinder
+	Events             domain.EventPublisher
+	EventBus           domain.EventBus // 若为空且 Events 实现了 domain.EventBus，则自动复用
+	LogSink            LogSink
 }
 
 // Config 定义插件宿主运行期参数。
 type Config struct {
 	PluginsDir            string        // 扫描目录：<CONFIG_DIR>/plugins
-	RunDir                string        // Unix Socket 存放目录（过长自动回退到 /tmp 短路径）
+	ConfigDir             string        // <CONFIG_DIR>，用于 plugin_data/、plugin_tmp/、plugin_backups/（空则取 PluginsDir 父目录）
+	RunDir                string        // Unix Socket 与 pids 存放目录（Socket 路径过长自动回退到 /tmp 短路径）
+	CoreVersion           string        // 当前核心版本号（注入 MP_CORE_VERSION，默认 "v2.0.0-go"）
 	Superuser             string        // 本地超级管理员用户名（默认 "admin"）
 	HookTimeout           time.Duration // 同步拦截 Hook 硬超时上限（默认 800ms）
 	HealthInterval        time.Duration // Watchdog 心跳间隔（默认 10s）
+	ResourceCheckInterval time.Duration // 进程组 RSS 资源看门狗采样间隔（默认 15s）
 	HealthFailThreshold   int           // 连续健康检查失败触发重启次数（默认 3）
 	RestartBaseBackoff    time.Duration // 崩溃指数退避初始时长（默认 500ms）
 	RestartMaxBackoff     time.Duration // 崩溃退避上限（默认 10s）
@@ -202,18 +303,28 @@ type Config struct {
 	CrashResetWindow      time.Duration // 稳定运行超过该时长后重置崩溃计数（默认 30s）
 	StartTimeout          time.Duration // 子进程启动就绪等待超时（默认 8s）
 	StopTimeout           time.Duration // 子进程优雅退出等待超时（默认 3s）
-	EnableInternalCron    bool          // 是否启用内置轻量 5 段 Cron 触发器（默认 true）
+	EnableInternalCron    bool          // 是否启用内置轻量 5 段 Cron 触发器
+	OfficialRegistryURL   string        // 内置官方源 registry.json URL（空则使用默认内置地址）
+	OfficialPublicKey     string        // 内置官方源 ed25519 公钥 hex（空则使用内置常量）
+	ProxySignSecret       []byte        // 短时代理 URL 签名 HMAC 密钥（空则每次启动随机生成 32 字节）
+	HTTPClient            *http.Client  // 拉取插件源与下载安装包的 HTTP 客户端（可选，供测试覆盖）
 }
 
 func (c *Config) applyDefaults() {
 	if c.Superuser == "" {
 		c.Superuser = "admin"
 	}
+	if c.CoreVersion == "" {
+		c.CoreVersion = "v2.0.0-go"
+	}
 	if c.HookTimeout <= 0 {
 		c.HookTimeout = DefaultHookTimeout
 	}
 	if c.HealthInterval <= 0 {
 		c.HealthInterval = 10 * time.Second
+	}
+	if c.ResourceCheckInterval <= 0 {
+		c.ResourceCheckInterval = 15 * time.Second
 	}
 	if c.HealthFailThreshold <= 0 {
 		c.HealthFailThreshold = 3
@@ -235,5 +346,11 @@ func (c *Config) applyDefaults() {
 	}
 	if c.StopTimeout <= 0 {
 		c.StopTimeout = 3 * time.Second
+	}
+	if c.OfficialRegistryURL == "" {
+		c.OfficialRegistryURL = DefaultOfficialRegistryURL
+	}
+	if c.OfficialPublicKey == "" {
+		c.OfficialPublicKey = OfficialRegistryPublicKeyHex
 	}
 }

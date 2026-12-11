@@ -316,6 +316,23 @@ type LogBackend interface {
 	Query(ctx context.Context, params domain.LogQueryParams) (*LogQueryResult, error)
 }
 
+// PluginToolSpec 描述由已运行插件动态挂载的 MCP 工具。
+type PluginToolSpec struct {
+	FullName       string         `json:"full_name"` // plugin_<id>_<tool>（仅 [a-zA-Z0-9_-]，≤ 64 字符）
+	PluginID       string         `json:"plugin_id"`
+	ToolName       string         `json:"tool_name"`
+	Description    string         `json:"description,omitempty"`
+	InputSchema    map[string]any `json:"input_schema,omitempty"`
+	ReadOnly       bool           `json:"read_only"`
+	AllowedForUser bool           `json:"allowed_for_user"` // 仅声明 read_only 且获用户授权快照后对普通 MCP 用户开放
+}
+
+// PluginToolBackend 抽象插件动态 MCP 工具发现与调用能力（由 L4 装配 pluginhost.Manager 适配）。
+type PluginToolBackend interface {
+	ListTools() []PluginToolSpec
+	InvokeTool(ctx context.Context, pluginID, toolName string, args map[string]any, principal *Principal) (any, error)
+}
+
 // Backend 汇总 MCP Server 所需的全部业务窄接口。
 type Backend struct {
 	Version                  string
@@ -330,6 +347,7 @@ type Backend struct {
 	Site      SiteBackend
 	Workflow  WorkflowBackend
 	Logs      LogBackend
+	Plugins   PluginToolBackend
 	Events    domain.EventPublisher
 
 	Clock func() time.Time

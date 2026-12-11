@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // Server 是完整的 MCP 2.0 Streamable HTTP 服务端，实现 http.Handler 供 L4 internal/api 挂载至 /api/v1/mcp。
@@ -25,9 +27,14 @@ type Server struct {
 
 	prompts   []*registeredPrompt
 	promptMap map[string]*registeredPrompt
+
+	notifyMu         sync.RWMutex
+	notifySubs       map[chan string]struct{}
+	notifyHooks      []func(payload string)
+	toolsListVersion atomic.Uint64
 }
 
-// NewServer 构建 MCP 2.0 Streamable HTTP 服务实例，自动注册全部 22 工具、4 资源与 3 提示词。
+// NewServer 构建 MCP 2.0 Streamable HTTP 服务实例，自动注册全部 22 内建工具、动态插件工具、4 资源与 3 提示词。
 func NewServer(auth *Authenticator, backend *Backend) *Server {
 	if backend == nil {
 		backend = &Backend{}
@@ -36,12 +43,69 @@ func NewServer(auth *Authenticator, backend *Backend) *Server {
 		auth = NewAuthenticator(AuthConfig{Superuser: backend.superuser()})
 	}
 	s := &Server{
-		auth:    auth,
-		backend: backend,
+		auth:       auth,
+		backend:    backend,
+		notifySubs: make(map[chan string]struct{}),
 	}
 	s.registerAllTools()
 	s.registerAllResourcesAndPrompts()
 	return s
+}
+
+// SubscribeNotifications 订阅 MCP 服务端推送的 JSON-RPC 2.0 通知帧（如 notifications/tools/list_changed）。
+func (s *Server) SubscribeNotifications() (<-chan string, func()) {
+	ch := make(chan string, 16)
+	s.notifyMu.Lock()
+	s.notifySubs[ch] = struct{}{}
+	s.notifyMu.Unlock()
+	unsub := func() {
+		s.notifyMu.Lock()
+		if _, ok := s.notifySubs[ch]; ok {
+			delete(s.notifySubs, ch)
+			close(ch)
+		}
+		s.notifyMu.Unlock()
+	}
+	return ch, unsub
+}
+
+// OnNotification 注册轻量回调钩子以观察服务端发出的 JSON-RPC 通知帧（供监控与单测使用）。
+func (s *Server) OnNotification(fn func(payload string)) {
+	if fn == nil {
+		return
+	}
+	s.notifyMu.Lock()
+	s.notifyHooks = append(s.notifyHooks, fn)
+	s.notifyMu.Unlock()
+}
+
+// ToolsListVersion 返回工具列表动态变更递增版本号。
+func (s *Server) ToolsListVersion() uint64 {
+	return s.toolsListVersion.Load()
+}
+
+// NotifyToolsListChanged 在插件启停、安装、卸载或权限变更后广播 notifications/tools/list_changed。
+func (s *Server) NotifyToolsListChanged() {
+	s.toolsListVersion.Add(1)
+	const frame = `{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}`
+
+	s.notifyMu.RLock()
+	subs := make([]chan string, 0, len(s.notifySubs))
+	for ch := range s.notifySubs {
+		subs = append(subs, ch)
+	}
+	hooks := append([]func(string){}, s.notifyHooks...)
+	s.notifyMu.RUnlock()
+
+	for _, ch := range subs {
+		select {
+		case ch <- frame:
+		default:
+		}
+	}
+	for _, fn := range hooks {
+		fn(frame)
+	}
 }
 
 // ServeHTTP 实现 http.Handler；支持直接挂载到 /api/v1/mcp 或通过 http.StripPrefix("/api/v1/mcp", srv) 挂载。
@@ -63,7 +127,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case http.MethodPost:
 			s.handleJSONRPC(w, r, principal)
 		case http.MethodGet:
-			// 按 MCP Streamable HTTP 规范对无状态服务端返回 405，引导使用 POST JSON-RPC 2.0
+			if clientWantsSSE(r) {
+				s.handleNotificationSSE(w, r)
+				return
+			}
+			// 非 SSE 协商的普通 GET 维持 405，引导使用 POST JSON-RPC 2.0 或 Accept: text/event-stream
 			w.Header().Set("Allow", "POST, DELETE")
 			w.WriteHeader(http.StatusMethodNotAllowed)
 		case http.MethodDelete:
@@ -235,7 +303,7 @@ func (s *Server) handleInitialize(params map[string]any) (map[string]any, error)
 	return map[string]any{
 		"protocolVersion": negotiated,
 		"capabilities": map[string]any{
-			"tools":     map[string]any{"listChanged": false},
+			"tools":     map[string]any{"listChanged": true},
 			"resources": map[string]any{"subscribe": false, "listChanged": false},
 			"prompts":   map[string]any{"listChanged": false},
 		},
@@ -407,7 +475,8 @@ func (s *Server) handleRESTGetTool(w http.ResponseWriter, principal *Principal, 
 // ==================== 实时权限裁剪清单 ====================
 
 func (s *Server) visibleToolInfos(principal *Principal) []ToolInfo {
-	out := make([]ToolInfo, 0, len(s.tools))
+	dynamic := s.dynamicPluginTools()
+	out := make([]ToolInfo, 0, len(s.tools)+len(dynamic))
 	for _, t := range s.tools {
 		if t.adminOnly && !principal.IsAdmin {
 			continue
@@ -419,7 +488,47 @@ func (s *Server) visibleToolInfos(principal *Principal) []ToolInfo {
 			Annotations: t.annotations,
 		})
 	}
+	for _, t := range dynamic {
+		if t.adminOnly && !principal.IsAdmin {
+			continue
+		}
+		out = append(out, ToolInfo{
+			Name:        t.name,
+			Description: t.description,
+			InputSchema: t.inputSchema,
+			Annotations: t.annotations,
+		})
+	}
 	return out
+}
+
+func (s *Server) handleNotificationSSE(w http.ResponseWriter, r *http.Request) {
+	ch, unsub := s.SubscribeNotifications()
+	defer unsub()
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case msg, ok := <-ch:
+			if !ok {
+				return
+			}
+			_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", msg)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}
 }
 
 func (s *Server) visibleResourceInfos(principal *Principal) []ResourceInfo {

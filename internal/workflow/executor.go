@@ -260,6 +260,9 @@ func NewEngine(registry *Registry, deps *ActionDeps) *Engine {
 	if deps == nil {
 		deps = &ActionDeps{}
 	}
+	if deps.PluginActions != nil && registry.PluginActionGateway() == nil {
+		registry.SetPluginActionGateway(deps.PluginActions)
+	}
 	return &Engine{
 		Registry: registry,
 		Deps:     deps,
@@ -315,6 +318,9 @@ func ExecuteWorkflow(ctx context.Context, wf *Workflow, opts ExecuteOptions) Exe
 	}
 	if opts.Deps == nil {
 		opts.Deps = &ActionDeps{}
+	}
+	if opts.Deps.PluginActions != nil && opts.Registry.PluginActionGateway() == nil {
+		opts.Registry.SetPluginActionGateway(opts.Deps.PluginActions)
 	}
 	if opts.CancelToken == nil {
 		opts.CancelToken = NewCancelToken(ctx)
@@ -919,7 +925,11 @@ func (e *dagExecutor) onNodeComplete(action Action, res ActionResult, nodeElapse
 		logFailPolicy = failPolicy
 		if failPolicy != "ignore" {
 			e.hasFailure = true
-			e.errMsg = fmt.Sprintf("%s 失败", action.Name)
+			if strings.TrimSpace(res.Message) != "" {
+				e.errMsg = fmt.Sprintf("%s 失败：%s", action.Name, strings.TrimSpace(res.Message))
+			} else {
+				e.errMsg = fmt.Sprintf("%s 失败", action.Name)
+			}
 		}
 		switch failPolicy {
 		case "stop":

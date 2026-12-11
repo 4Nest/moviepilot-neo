@@ -14,6 +14,7 @@ RUN if [ -f package.json ]; then \
 FROM golang:1.27-alpine AS go-builder
 WORKDIR /src
 COPY go.mod go.sum ./
+COPY pkg/pluginsdk/go.mod pkg/pluginsdk/go.sum ./pkg/pluginsdk/
 RUN go mod download
 COPY . .
 COPY --from=web-builder /src/web/dist ./web/dist
