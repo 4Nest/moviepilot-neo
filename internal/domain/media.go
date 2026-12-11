@@ -262,6 +262,8 @@ type TorrentInfo struct {
 	SiteCookie           string   `json:"-"` // 严禁序列化输出
 	SiteUA               string   `json:"site_ua,omitempty"`
 	SiteProxy            bool     `json:"site_proxy,omitempty"`
+	SitePublic           bool     `json:"site_public,omitempty"`
+	SiteDownloader       string   `json:"site_downloader,omitempty"`
 	SiteOrder            int      `json:"site_order,omitempty"`
 	Title                string   `json:"title"`
 	Description          string   `json:"description,omitempty"`

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -29,7 +30,10 @@ func FetchSiteRSS(ctx context.Context, client *http.Client, site *ResolvedSite) 
 	}
 	lowerURL := strings.ToLower(rssURL)
 	if !strings.HasPrefix(lowerURL, "http://") && !strings.HasPrefix(lowerURL, "https://") {
-		return nil, fmt.Errorf("站点 %s RSS 地址协议无效", site.Runtime.Name)
+		return nil, fmt.Errorf("站点 %s RSS 地址配置无效(%q)，请在站点编辑中填写完整 http(s):// RSS 链接或清空", site.Runtime.Name, rssURL)
+	}
+	if parsedURL, perr := url.Parse(rssURL); perr != nil || strings.TrimSpace(parsedURL.Host) == "" {
+		return nil, fmt.Errorf("站点 %s RSS 地址配置无效(%q)，请在站点编辑中填写完整 http(s):// RSS 链接或清空", site.Runtime.Name, rssURL)
 	}
 	if client == nil {
 		timeout := time.Duration(site.Runtime.Timeout) * time.Second

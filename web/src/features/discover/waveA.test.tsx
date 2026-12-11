@@ -864,6 +864,166 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
     rWizard.unmount()
   })
 
+  it('SetupWizardPage v2：真实回显系统配置、无假默认值、支持 qB 5.x 测试连通性、去掉废弃开关、支持跳过与无损提交', async () => {
+    // 场景 A：存量系统回显真实摘要，已配置徽标展示且无废弃 Emby 删片开关
+    mockedGet.mockImplementation(async (path: string) => {
+      if (path === 'system/setup-wizard') {
+        return {
+          success: true,
+          data: {
+            completed: true,
+            auto_detected: true,
+            skipped: false,
+            summary: {
+              proxy_host: 'http://10.0.0.2:7890',
+              tmdb_api_key_configured: true,
+              tmdb_api_key_masked: 'tk******88',
+              site_count: 5,
+              active_site_count: 4,
+              downloaders: [
+                { name: 'qB-Main', type: 'qbittorrent', host: 'http://10.0.0.5:8080', default: true },
+                { name: 'TR-Seed', type: 'transmission', host: 'http://10.0.0.6:9091' },
+              ],
+              media_servers: [
+                { name: 'Emby-Home', type: 'emby', host: 'http://10.0.0.7:8096' },
+              ],
+              directories: [
+                { name: '目录1', storage: 'local', download_path: '/dl', library_storage: 'local', library_path: '/media', transfer_type: 'link' },
+              ],
+              neowarp: { enabled: true, listen_port: 8197 },
+              filter_profiles: [{ name: '我的自定义规则', enabled: true }],
+            },
+          },
+        }
+      }
+      return []
+    })
+
+    const rExisting = render(
+      <MemoryRouter initialEntries={['/setup']}>
+        <Routes>
+          <Route path="/setup" element={<SetupWizardPage />} />
+          <Route path="/" element={<div>进入首页</div>} />
+        </Routes>
+      </MemoryRouter>,
+    )
+
+    expect(await screen.findByText('已识别存量配置')).toBeInTheDocument()
+    const proxyInput = screen.getByLabelText('HTTP / SOCKS 代理地址') as HTMLInputElement
+    expect(proxyInput.value).toBe('http://10.0.0.2:7890')
+    expect(proxyInput.className).toContain('mp-privacy')
+    expect(screen.getByText(/已接入 5 个站点/)).toBeInTheDocument()
+    expect(screen.getByText('tk******88')).toBeInTheDocument()
+
+    // 切到 Step 2 验证下载器与目录已有徽标
+    fireEvent.click(screen.getByText('下载器与目录'))
+    expect(await screen.findByText('已配置 2 个，可保留跳过')).toBeInTheDocument()
+    expect(screen.getByText('已配置 1 个目录')).toBeInTheDocument()
+
+    // 切到 Step 3 验证媒体服徽标与废弃开关已被彻底清除
+    fireEvent.click(screen.getByText('媒体服与反代'))
+    expect(await screen.findByText('已配置 1 个，可保留跳过')).toBeInTheDocument()
+    expect(screen.queryByText('Emby 删片二次确认')).not.toBeInTheDocument()
+    expect((screen.getByLabelText('反代监听端口') as HTMLInputElement).value).toBe('8197')
+
+    // 点击「跳过引导，直接进入」调用 POST system/setup-wizard { skip: true }
+    mockedPost.mockResolvedValueOnce({ success: true })
+    const skipButtons = screen.getAllByRole('button', { name: /跳过引导，直接进入/ })
+    fireEvent.click(skipButtons[0])
+    await waitFor(() => {
+      expect(mockedPost).toHaveBeenCalledWith('system/setup-wizard', { skip: true })
+    })
+    expect(await screen.findByText('进入首页')).toBeInTheDocument()
+    rExisting.unmount()
+
+    // 场景 B：全新空库无硬编码假地址，填写 qB 5.x API Key 测试连通性并提交完成
+    mockedGet.mockImplementation(async (path: string) => {
+      if (path === 'system/setup-wizard') {
+        return {
+          success: true,
+          data: {
+            completed: false,
+            auto_detected: false,
+            summary: {
+              proxy_host: '',
+              tmdb_api_key_configured: false,
+              site_count: 0,
+              active_site_count: 0,
+              downloaders: [],
+              media_servers: [],
+              directories: [],
+              neowarp: { enabled: false, listen_port: 8097 },
+              filter_profiles: [],
+            },
+          },
+        }
+      }
+      return []
+    })
+
+    const rFresh = render(
+      <MemoryRouter initialEntries={['/setup']}>
+        <Routes>
+          <Route path="/setup" element={<SetupWizardPage />} />
+          <Route path="/" element={<div>全新初始化完成进入首页</div>} />
+        </Routes>
+      </MemoryRouter>,
+    )
+
+    fireEvent.click(screen.getByText('下载器与目录'))
+    const dlHostInput = await screen.findByLabelText('访问地址') as HTMLInputElement
+    expect(dlHostInput.value).toBe('')
+    expect(dlHostInput.className).toContain('mp-privacy')
+    fireEvent.change(dlHostInput, { target: { value: 'http://192.168.50.10:8080' } })
+    const dlApiKeyInput = screen.getByLabelText(/qBittorrent 5\.x API Key/) as HTMLInputElement
+    expect(dlApiKeyInput.className).toContain('mp-privacy')
+    fireEvent.change(dlApiKeyInput, { target: { value: 'qb5-secret-key' } })
+
+    mockedPost.mockResolvedValueOnce({
+      success: true,
+      message: '下载器连接与认证正常 (v5.0.3)',
+      data: { ok: true, latency_ms: 8 },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /测试连通性/ }))
+    await waitFor(() => {
+      expect(mockedPost).toHaveBeenCalledWith(
+        'system/setup-wizard/test',
+        expect.objectContaining({
+          kind: 'downloader',
+          type: 'qbittorrent',
+          host: 'http://192.168.50.10:8080',
+          apikey: 'qb5-secret-key',
+        }),
+      )
+    })
+    expect(await screen.findByText(/下载器连接与认证正常/)).toBeInTheDocument()
+
+    // 切到 Step 3 校验媒体服无假默认值
+    fireEvent.click(screen.getByText('媒体服与反代'))
+    const msHostInput = (await screen.findByLabelText('服务器地址')) as HTMLInputElement
+    expect(msHostInput.value).toBe('')
+
+    // Step 4 提交完成
+    fireEvent.click(screen.getByText('规则与完成'))
+    mockedPost.mockResolvedValueOnce({ success: true })
+    fireEvent.click(screen.getByRole('button', { name: '完成并进入系统' }))
+    await waitFor(() => {
+      expect(mockedPost).toHaveBeenCalledWith(
+        'system/setup-wizard',
+        expect.objectContaining({
+          skip: false,
+          filter_preset: '4k_collect',
+          downloader: expect.objectContaining({
+            host: 'http://192.168.50.10:8080',
+            apikey: 'qb5-secret-key',
+          }),
+        }),
+      )
+    })
+    expect(await screen.findByText('全新初始化完成进入首页')).toBeInTheDocument()
+    rFresh.unmount()
+  })
+
   it('仪表盘媒体库点击打开媒体服务器外链而非 /files，且 AppErrorBoundary 展示中文恢复卡片', () => {
     const rLib = render(
       <MemoryRouter>

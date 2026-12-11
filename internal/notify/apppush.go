@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -33,6 +35,129 @@ var (
 )
 
 var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+
+var (
+	allowedPrivateRangesMu       sync.RWMutex
+	allowedPrivateRangesResolver func(context.Context) []string
+)
+
+// SetAllowedPrivateRangesResolver 注入运行期私网/FakeIP 白名单读取器（例如读取 systemconfig / app.env 中的 IMAGE_PROXY_ALLOWED_PRIVATE_RANGES）。
+func SetAllowedPrivateRangesResolver(fn func(context.Context) []string) {
+	allowedPrivateRangesMu.Lock()
+	allowedPrivateRangesResolver = fn
+	allowedPrivateRangesMu.Unlock()
+}
+
+// ExtractAllowedPrivateRangeTokens 解析 IMAGE_PROXY_ALLOWED_PRIVATE_RANGES（支持 JSON 数组、逗号/空白分隔 CIDR 或字符串切片）。
+func ExtractAllowedPrivateRangeTokens(raw any) []string {
+	switch v := raw.(type) {
+	case nil:
+		return nil
+	case []string:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s := strings.TrimSpace(item); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		}
+		return out
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return nil
+		}
+		if strings.HasPrefix(trimmed, "[") {
+			var arr []string
+			if err := json.Unmarshal([]byte(trimmed), &arr); err == nil {
+				return ExtractAllowedPrivateRangeTokens(arr)
+			}
+		}
+		fields := strings.FieldsFunc(trimmed, func(r rune) bool {
+			return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+		})
+		out := make([]string, 0, len(fields))
+		for _, f := range fields {
+			if s := strings.TrimSpace(strings.Trim(f, `"'`)); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func parseAllowedPrivatePrefixes(tokens []string) []netip.Prefix {
+	if len(tokens) == 0 {
+		return nil
+	}
+	prefixes := make([]netip.Prefix, 0, len(tokens))
+	for _, tok := range tokens {
+		s := strings.TrimSpace(tok)
+		if s == "" {
+			continue
+		}
+		if p, err := netip.ParsePrefix(s); err == nil {
+			unmapped := netip.PrefixFrom(p.Addr().Unmap(), p.Bits())
+			if unmapped.IsValid() && unmapped.Bits() > 0 {
+				prefixes = append(prefixes, unmapped)
+			}
+			continue
+		}
+		if addr, err := netip.ParseAddr(s); err == nil {
+			u := addr.Unmap()
+			if u.IsValid() {
+				prefixes = append(prefixes, netip.PrefixFrom(u, u.BitLen()))
+			}
+		}
+	}
+	return prefixes
+}
+
+func allowedPrivatePrefixes(ctx context.Context) []netip.Prefix {
+	var tokens []string
+	if rawEnv := strings.TrimSpace(os.Getenv("IMAGE_PROXY_ALLOWED_PRIVATE_RANGES")); rawEnv != "" {
+		tokens = append(tokens, ExtractAllowedPrivateRangeTokens(rawEnv)...)
+	}
+	allowedPrivateRangesMu.RLock()
+	resolver := allowedPrivateRangesResolver
+	allowedPrivateRangesMu.RUnlock()
+	if resolver != nil {
+		tokens = append(tokens, resolver(ctx)...)
+	}
+	return parseAllowedPrivatePrefixes(tokens)
+}
+
+func isAllowedPrivateIP(ctx context.Context, ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, p := range allowedPrivatePrefixes(ctx) {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBlockedExternalIP(ctx context.Context, ip net.IP) bool {
+	return IsRestrictedIP(ip) && !isAllowedPrivateIP(ctx, ip)
+}
 
 // IsRestrictedIP 判断 IP 是否属于回环、内网私网、链路本地、云元数据、CGNAT 或未指定地址。
 func IsRestrictedIP(ip net.IP) bool {
@@ -88,7 +213,7 @@ func ValidateExternalURL(ctx context.Context, rawURL string, allowPrivate bool) 
 	}
 
 	if ip := net.ParseIP(host); ip != nil {
-		if IsRestrictedIP(ip) {
+		if isBlockedExternalIP(ctx, ip) {
 			return fmt.Errorf("%w: 禁止访问受限 IP %s", ErrSSRFBlocked, ip.String())
 		}
 		return nil
@@ -104,7 +229,7 @@ func ValidateExternalURL(ctx context.Context, rawURL string, allowPrivate bool) 
 		return fmt.Errorf("%w: 域名 %q 无可用解析记录", ErrSSRFBlocked, host)
 	}
 	for _, a := range addrs {
-		if IsRestrictedIP(a.IP) {
+		if isBlockedExternalIP(ctx, a.IP) {
 			return fmt.Errorf("%w: 域名 %q 解析到受限 IP", ErrSSRFBlocked, host)
 		}
 	}
@@ -126,7 +251,7 @@ func NewSSRFSafeHTTPClient(timeout time.Duration, allowPrivate bool) *http.Clien
 			}
 			if !allowPrivate {
 				if ip := net.ParseIP(host); ip != nil {
-					if IsRestrictedIP(ip) {
+					if isBlockedExternalIP(ctx, ip) {
 						return nil, fmt.Errorf("%w: 拒绝连接受限 IP %s", ErrSSRFBlocked, ip.String())
 					}
 					return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
@@ -137,7 +262,7 @@ func NewSSRFSafeHTTPClient(timeout time.Duration, allowPrivate bool) *http.Clien
 				}
 				var safeIP net.IP
 				for _, item := range ips {
-					if IsRestrictedIP(item.IP) {
+					if isBlockedExternalIP(ctx, item.IP) {
 						return nil, fmt.Errorf("%w: 域名解析包含受限地址", ErrSSRFBlocked)
 					}
 					if safeIP == nil {

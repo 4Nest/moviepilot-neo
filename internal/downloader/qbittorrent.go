@@ -73,6 +73,14 @@ func isQBLoginSuccess(statusCode int, bodyText string) bool {
 	return false
 }
 
+func (q *QBittorrentClient) useAPIKey() bool {
+	return strings.TrimSpace(q.cfg.APIKey) != ""
+}
+
+func (q *QBittorrentClient) hasCredentials() bool {
+	return strings.TrimSpace(q.cfg.Username) != "" || strings.TrimSpace(q.cfg.Password) != ""
+}
+
 func (q *QBittorrentClient) ensureSessionUnlocked(ctx context.Context, forceLogin bool) (*http.Client, error) {
 	if q.client == nil {
 		jar, err := cookiejar.New(nil)
@@ -86,8 +94,13 @@ func (q *QBittorrentClient) ensureSessionUnlocked(ctx context.Context, forceLogi
 		}
 		q.loggedIn = false
 	}
+	// API Key 认证模式（qBittorrent 5.x 原生 Authorization: Bearer）：绝不调用 /api/v2/auth/login，避免 403 时误触发 IP 封禁
+	if q.useAPIKey() {
+		q.loggedIn = true
+		return q.client, nil
+	}
 	// 未配置账密时（如本地白名单免认证）直接放行
-	if strings.TrimSpace(q.cfg.Username) == "" && strings.TrimSpace(q.cfg.Password) == "" {
+	if !q.hasCredentials() {
 		q.loggedIn = true
 		return q.client, nil
 	}
@@ -169,6 +182,9 @@ func (q *QBittorrentClient) requestUnlocked(
 			return qbResponse{}, &DriverError{Driver: TypeQBittorrent, Message: "构造请求失败"}
 		}
 		req.Header.Set("Referer", q.baseURL+"/")
+		if q.useAPIKey() {
+			req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(q.cfg.APIKey))
+		}
 		if contentType != "" {
 			req.Header.Set("Content-Type", contentType)
 		}
@@ -183,7 +199,7 @@ func (q *QBittorrentClient) requestUnlocked(
 			return qbResponse{}, &DriverError{Driver: TypeQBittorrent, Message: "读取响应失败"}
 		}
 
-		if (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized) && !didRelogin {
+		if (resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized) && !didRelogin && !q.useAPIKey() && q.hasCredentials() {
 			didRelogin = true
 			q.loggedIn = false
 			continue

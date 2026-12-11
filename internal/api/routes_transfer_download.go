@@ -392,10 +392,7 @@ func (s *Server) handleTestDownloadClient(w http.ResponseWriter, r *http.Request
 	}
 	name := strings.TrimSpace(r.URL.Query().Get("name"))
 	if name == "" {
-		names := s.deps.Downloader.ListNames()
-		if len(names) > 0 {
-			name = names[0]
-		}
+		name = s.deps.Downloader.DefaultName()
 	}
 	if name == "" {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "未配置可用下载器"})
@@ -461,6 +458,8 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		SiteCookie     string   `json:"site_cookie"`
 		SiteUA         string   `json:"site_ua"`
 		SiteProxy      bool     `json:"site_proxy"`
+		SitePublic     bool     `json:"site_public"`
+		SiteDownloader string   `json:"site_downloader"`
 		Size           float64  `json:"size"`
 		Seeders        int      `json:"seeders"`
 		VolumeFactor   string   `json:"volume_factor"`
@@ -616,26 +615,23 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	siteRow := s.matchSiteForDownload(r.Context(), uri, siteIDRaw, siteNameHint)
 
-	// 3. 解析目标下载器：显式指定 > 站点绑定下载器 > 系统首个可用下载器
-	dlName := strings.TrimSpace(req.Downloader)
-	if dlName == "" && siteRow != nil && strings.TrimSpace(siteRow.Downloader) != "" {
-		dlName = strings.TrimSpace(siteRow.Downloader)
+	// 3. 解析目标下载器：显式指定 > 站点绑定下载器 > 公开 BT 站 bt_default (+bt_save_path) > 系统默认(default=true) > 首个可用
+	siteDownloader := ""
+	sitePublic := false
+	if siteRow != nil {
+		siteDownloader = strings.TrimSpace(siteRow.Downloader)
+		sitePublic = siteRow.Public != 0
 	}
-	if dlName == "" {
-		names := s.deps.Downloader.ListNames()
-		if len(names) > 0 {
-			dlName = names[0]
+	if req.TorrentIn != nil {
+		if siteDownloader == "" {
+			siteDownloader = strings.TrimSpace(req.TorrentIn.SiteDownloader)
+		}
+		if req.TorrentIn.SitePublic {
+			sitePublic = true
 		}
 	}
+	dlName, btSavePath := s.deps.Downloader.ResolveTarget(req.Downloader, siteDownloader, sitePublic)
 	drv, err := s.deps.Downloader.Get(dlName)
-	if err != nil || drv == nil {
-		// 站点指定的下载器若已删改，兜底到首个可用实例
-		names := s.deps.Downloader.ListNames()
-		if len(names) > 0 {
-			dlName = names[0]
-			drv, err = s.deps.Downloader.Get(dlName)
-		}
-	}
 	if err != nil || drv == nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "未找到可用下载器实例"})
 		return
@@ -651,8 +647,12 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	// 自动合并系统 TORRENT_TAG（默认 MOVIEPILOT），确保手动添加的任务也能被自动整理与下载管理正确识别
 	tags = s.deps.Downloader.MergeTorrentTags(tags)
+	savePath := strings.TrimSpace(req.SavePath)
+	if savePath == "" && btSavePath != "" {
+		savePath = btSavePath
+	}
 	opts := downloader.AddOptions{
-		SavePath: strings.TrimSpace(req.SavePath),
+		SavePath: savePath,
 		Category: strings.TrimSpace(req.Category),
 		Tags:     tags,
 	}

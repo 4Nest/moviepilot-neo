@@ -1,15 +1,25 @@
 package api
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
+	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/internal/eventbus"
 	"github.com/4Nest/moviepilot-neo-go/internal/mcp"
 	"github.com/4Nest/moviepilot-neo-go/internal/pluginhost"
+	"github.com/4Nest/moviepilot-neo-go/internal/scheduler"
 	"github.com/4Nest/moviepilot-neo-go/internal/workflow"
 )
 
@@ -58,6 +68,558 @@ func (s *Server) registerWorkflowPluginMCPRoutes() {
 	}
 }
 
+// ==================== 工作流载荷脱敏与执行器/调度器/EventBus 生命周期联动 ====================
+
+const workflowSensitiveMask = "******"
+
+var reWorkflowURLSensitiveParam = regexp.MustCompile(`(?i)([?&](?:passkey|authkey|apikey|api_key|token|sign|cookie|secret)=)([^&#\s]+)`)
+
+func isWorkflowSensitiveKey(key string) bool {
+	lk := strings.ToLower(strings.TrimSpace(key))
+	if lk == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"site_cookie",
+		"cookie",
+		"apikey",
+		"api_key",
+		"token",
+		"password",
+		"passwd",
+		"passkey",
+		"authkey",
+		"secret",
+	} {
+		if strings.Contains(lk, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWorkflowURLKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "enclosure", "page_url", "url", "link", "download_url":
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeWorkflowURLString(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	return reWorkflowURLSensitiveParam.ReplaceAllString(raw, "${1}"+workflowSensitiveMask)
+}
+
+func sanitizeWorkflowValue(val any) any {
+	switch v := val.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, item := range v {
+			if isWorkflowSensitiveKey(k) {
+				if item == nil {
+					out[k] = nil
+				} else if s, ok := item.(string); ok && strings.TrimSpace(s) == "" {
+					out[k] = ""
+				} else {
+					out[k] = workflowSensitiveMask
+				}
+				continue
+			}
+			if isWorkflowURLKey(k) {
+				if s, ok := item.(string); ok {
+					out[k] = sanitizeWorkflowURLString(s)
+					continue
+				}
+			}
+			out[k] = sanitizeWorkflowValue(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = sanitizeWorkflowValue(item)
+		}
+		return out
+	case []map[string]any:
+		out := make([]map[string]any, len(v))
+		for i, item := range v {
+			if m, ok := sanitizeWorkflowValue(item).(map[string]any); ok {
+				out[i] = m
+			}
+		}
+		return out
+	default:
+		return val
+	}
+}
+
+func sanitizeWorkflowMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	if out, ok := sanitizeWorkflowValue(m).(map[string]any); ok {
+		return out
+	}
+	return m
+}
+
+func trimAndSanitizeListWorkflowContext(ctxMap map[string]any) map[string]any {
+	if len(ctxMap) == 0 {
+		return nil
+	}
+	out := make(map[string]any)
+	for k, v := range ctxMap {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "torrents", "medias", "fileitems", "downloads", "sites", "subscribes", "node_outputs", "artifacts", "execute_history":
+			// 列表视图裁剪重型上下文载荷，避免大包与冗余数据拖垮列表接口
+			continue
+		}
+		if isWorkflowSensitiveKey(k) {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) == "" {
+				out[k] = ""
+			} else if v != nil {
+				out[k] = workflowSensitiveMask
+			}
+			continue
+		}
+		out[k] = sanitizeWorkflowValue(v)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func sanitizeWorkflowRow(row *db.WorkflowRow) {
+	if row == nil {
+		return
+	}
+	row.ExecutionState = sanitizeWorkflowMap(row.ExecutionState)
+	row.Context = sanitizeWorkflowMap(row.Context)
+	row.EventConditions = sanitizeWorkflowMap(row.EventConditions)
+	row.ExecutionConfig = sanitizeWorkflowMap(row.ExecutionConfig)
+}
+
+func sanitizeExecuteResult(res *workflow.ExecuteResult) {
+	if res == nil {
+		return
+	}
+	if res.Context != nil {
+		if m, err := structToMapAny(res.Context); err == nil {
+			if sm := sanitizeWorkflowMap(m); sm != nil {
+				if b, merr := json.Marshal(sm); merr == nil {
+					var cleanCtx workflow.ActionContext
+					if json.Unmarshal(b, &cleanCtx) == nil {
+						res.Context = &cleanCtx
+					}
+				}
+			}
+		}
+		for i := range res.Context.Torrents {
+			if res.Context.Torrents[i].TorrentInfo != nil {
+				res.Context.Torrents[i].TorrentInfo.SiteCookie = ""
+				res.Context.Torrents[i].TorrentInfo.Enclosure = sanitizeWorkflowURLString(res.Context.Torrents[i].TorrentInfo.Enclosure)
+				res.Context.Torrents[i].TorrentInfo.PageURL = sanitizeWorkflowURLString(res.Context.Torrents[i].TorrentInfo.PageURL)
+			}
+		}
+	}
+	if res.ExecutionState != nil {
+		if m, err := structToMapAny(res.ExecutionState); err == nil {
+			if sm := sanitizeWorkflowMap(m); sm != nil {
+				if b, merr := json.Marshal(sm); merr == nil {
+					var cleanState workflow.ExecutionState
+					if json.Unmarshal(b, &cleanState) == nil {
+						res.ExecutionState = &cleanState
+					}
+				}
+			}
+		}
+	}
+}
+
+func structToMapAny(v any) (map[string]any, error) {
+	if v == nil {
+		return nil, nil
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func eventPayloadToMap(payload any) map[string]any {
+	if payload == nil {
+		return map[string]any{}
+	}
+	if m, ok := payload.(map[string]any); ok {
+		return m
+	}
+	if m, err := structToMapAny(payload); err == nil && m != nil {
+		return m
+	}
+	return map[string]any{"value": payload}
+}
+
+// ExecuteAndPersistWorkflow 执行工作流并将脱敏后的最新 Context / ExecutionState / RunCount 写回数据库。
+func ExecuteAndPersistWorkflow(
+	ctx context.Context,
+	database *db.DB,
+	engine *workflow.Engine,
+	row *db.WorkflowRow,
+	fromBegin bool,
+	eventType string,
+	eventPayload map[string]any,
+) (workflow.ExecuteResult, error) {
+	if engine == nil {
+		return workflow.ExecuteResult{Success: false, ErrMsg: "工作流引擎不可用"}, errors.New("工作流引擎不可用")
+	}
+	if row == nil {
+		return workflow.ExecuteResult{Success: false, ErrMsg: "工作流不存在"}, errors.New("工作流不存在")
+	}
+	wf, err := decodeWorkflowFromRow(row)
+	if err != nil {
+		return workflow.ExecuteResult{Success: false, ErrMsg: err.Error(), Err: err}, err
+	}
+	if eventType != "" {
+		if wf.Context == nil {
+			wf.Context = workflow.NewActionContext()
+		}
+		wf.Context.EnsurePartitions()
+		wf.Context.WorkflowContext["event_type"] = eventType
+		if eventPayload != nil {
+			wf.Context.WorkflowContext["event_data"] = sanitizeWorkflowMap(eventPayload)
+		}
+	}
+
+	res := engine.Execute(ctx, wf, fromBegin, nil)
+	if errors.Is(res.Err, workflow.ErrWorkflowAlreadyRunning) {
+		return res, res.Err
+	}
+
+	finalState := "S"
+	curAction := ""
+	if !res.Success {
+		finalState = "F"
+		if res.ExecutionState != nil {
+			for nodeID := range res.ExecutionState.Errors {
+				curAction = nodeID
+				break
+			}
+		}
+	}
+
+	ctxMap := row.Context
+	if res.Context != nil {
+		if m, merr := structToMapAny(res.Context); merr == nil {
+			ctxMap = sanitizeWorkflowMap(m)
+		}
+	}
+	stateMap := row.ExecutionState
+	if res.ExecutionState != nil {
+		if m, merr := structToMapAny(res.ExecutionState); merr == nil {
+			stateMap = sanitizeWorkflowMap(m)
+		}
+	}
+	if database != nil {
+		_ = database.UpdateWorkflowRuntimeState(ctx, row.ID, finalState, curAction, res.ErrMsg, row.RunCount+1, ctxMap, stateMap)
+	}
+	sanitizeExecuteResult(&res)
+	return res, nil
+}
+
+type workflowEventEntry struct {
+	eventType string
+	unsub     func()
+}
+
+type workflowEventHub struct {
+	mu      sync.Mutex
+	gen     map[int64]uint64
+	entries map[int64]workflowEventEntry
+}
+
+var (
+	wfEventHubsMu sync.Mutex
+	wfEventHubs   = make(map[*eventbus.Bus]*workflowEventHub)
+)
+
+func getOrCreateWorkflowEventHub(bus *eventbus.Bus, create bool) *workflowEventHub {
+	if bus == nil {
+		return nil
+	}
+	wfEventHubsMu.Lock()
+	defer wfEventHubsMu.Unlock()
+	hub := wfEventHubs[bus]
+	if hub == nil && create {
+		hub = &workflowEventHub{
+			gen:     make(map[int64]uint64),
+			entries: make(map[int64]workflowEventEntry),
+		}
+		wfEventHubs[bus] = hub
+	}
+	return hub
+}
+
+func makeWorkflowSchedulerJob(database *db.DB, engine *workflow.Engine, workflowID int64) scheduler.JobFunc {
+	return func(jobCtx context.Context, _ scheduler.ProgressReporter) error {
+		if database == nil || engine == nil {
+			return nil
+		}
+		cur, err := database.GetWorkflowByID(jobCtx, workflowID)
+		if err != nil {
+			return err
+		}
+		if cur == nil || strings.ToUpper(strings.TrimSpace(cur.State)) == "P" {
+			scheduler.SetJobOutcome(jobCtx, scheduler.JobOutcome{
+				Changed: false,
+				Summary: "工作流已暂停或不存在，跳过执行",
+			})
+			return nil
+		}
+		res, execErr := ExecuteAndPersistWorkflow(jobCtx, database, engine, cur, true, "", nil)
+		if errors.Is(execErr, workflow.ErrWorkflowAlreadyRunning) {
+			scheduler.SetJobOutcome(jobCtx, scheduler.JobOutcome{
+				Changed: false,
+				Summary: "工作流正在执行中，跳过重叠触发",
+			})
+			return nil
+		}
+		if execErr != nil {
+			return execErr
+		}
+		if !res.Success {
+			msg := strings.TrimSpace(res.ErrMsg)
+			if msg == "" {
+				msg = "工作流执行失败"
+			}
+			return errors.New(msg)
+		}
+		scheduler.SetJobOutcome(jobCtx, scheduler.JobOutcome{
+			Changed: true,
+			Summary: fmt.Sprintf("工作流[%s]执行完成", cur.Name),
+		})
+		return nil
+	}
+}
+
+func syncWorkflowEventSubscription(database *db.DB, engine *workflow.Engine, bus *eventbus.Bus, row *db.WorkflowRow, active bool) {
+	if bus == nil || row == nil || row.ID <= 0 {
+		return
+	}
+	targetEv := strings.TrimSpace(row.EventType)
+	hub := getOrCreateWorkflowEventHub(bus, active)
+	if hub == nil {
+		return
+	}
+
+	if !active || targetEv == "" {
+		hub.mu.Lock()
+		hub.gen[row.ID]++
+		prev, exists := hub.entries[row.ID]
+		if exists {
+			delete(hub.entries, row.ID)
+		}
+		hub.mu.Unlock()
+		if exists && prev.unsub != nil {
+			prev.unsub()
+		}
+		return
+	}
+
+	hub.mu.Lock()
+	if cur, exists := hub.entries[row.ID]; exists && cur.eventType == targetEv {
+		// 相同事件类型已订阅，直接复用，防止重复订阅
+		hub.mu.Unlock()
+		return
+	}
+	hub.gen[row.ID]++
+	expectedGen := hub.gen[row.ID]
+	prev, hadPrev := hub.entries[row.ID]
+	if hadPrev {
+		delete(hub.entries, row.ID)
+	}
+	hub.mu.Unlock()
+
+	if hadPrev && prev.unsub != nil {
+		prev.unsub()
+	}
+
+	if database == nil || engine == nil {
+		return
+	}
+	wfID := row.ID
+	unsub := bus.Subscribe(domain.EventType(targetEv), func(evCtx context.Context, ev domain.Event) {
+		cur, err := database.GetWorkflowByID(evCtx, wfID)
+		if err != nil || cur == nil || strings.ToUpper(strings.TrimSpace(cur.State)) == "P" {
+			return
+		}
+		if !strings.EqualFold(strings.TrimSpace(cur.TriggerType), "event") || strings.TrimSpace(cur.EventType) != targetEv {
+			return
+		}
+		evMap := eventPayloadToMap(ev.Payload)
+		if len(cur.EventConditions) > 0 && !workflow.MatchEventConditions(cur.EventConditions, evMap) {
+			return
+		}
+		_, _ = ExecuteAndPersistWorkflow(evCtx, database, engine, cur, true, targetEv, evMap)
+	})
+
+	hub.mu.Lock()
+	if hub.gen[wfID] != expectedGen {
+		// 并发期间状态已再次变更，立即撤销本次过期订阅
+		hub.mu.Unlock()
+		unsub()
+		return
+	}
+	hub.entries[wfID] = workflowEventEntry{eventType: targetEv, unsub: unsub}
+	hub.mu.Unlock()
+}
+
+// SyncWorkflowTrigger 根据工作流最新状态同步调度器 Cron 任务与 EventBus 订阅（暂停 "P" 时自动移除，活跃 timer/event 自动热更新）。
+func SyncWorkflowTrigger(
+	_ context.Context,
+	database *db.DB,
+	sched *scheduler.Scheduler,
+	engine *workflow.Engine,
+	bus *eventbus.Bus,
+	row *db.WorkflowRow,
+	logger *slog.Logger,
+) {
+	if row == nil || row.ID <= 0 {
+		return
+	}
+	state := strings.ToUpper(strings.TrimSpace(row.State))
+	trigType := strings.ToLower(strings.TrimSpace(row.TriggerType))
+	if trigType == "" {
+		trigType = "timer"
+	}
+
+	if state == "P" {
+		UnsyncWorkflowTrigger(sched, bus, row.ID)
+		return
+	}
+
+	switch trigType {
+	case "timer":
+		syncWorkflowEventSubscription(database, engine, bus, row, false)
+		timerExpr := strings.TrimSpace(row.Timer)
+		if timerExpr == "" || sched == nil {
+			if sched != nil {
+				sched.RemoveWorkflowJob(row.ID)
+			}
+			return
+		}
+		if err := sched.UpsertWorkflowJob(row.ID, row.Name, timerExpr, makeWorkflowSchedulerJob(database, engine, row.ID)); err != nil && logger != nil {
+			logger.Warn("注册定时工作流失败", "wf_id", row.ID, "name", row.Name, "timer", timerExpr, "error", err.Error())
+		}
+	case "event":
+		if sched != nil {
+			sched.RemoveWorkflowJob(row.ID)
+		}
+		syncWorkflowEventSubscription(database, engine, bus, row, strings.TrimSpace(row.EventType) != "")
+	default:
+		UnsyncWorkflowTrigger(sched, bus, row.ID)
+	}
+}
+
+// UnsyncWorkflowTrigger 从调度器与 EventBus 同时摘除指定工作流。
+func UnsyncWorkflowTrigger(sched *scheduler.Scheduler, bus *eventbus.Bus, workflowID int64) {
+	if workflowID <= 0 {
+		return
+	}
+	if sched != nil {
+		sched.RemoveWorkflowJob(workflowID)
+	}
+	if bus != nil {
+		if hub := getOrCreateWorkflowEventHub(bus, false); hub != nil {
+			hub.mu.Lock()
+			prev, exists := hub.entries[workflowID]
+			if exists {
+				delete(hub.entries, workflowID)
+			}
+			hub.mu.Unlock()
+			if exists && prev.unsub != nil {
+				prev.unsub()
+			}
+		}
+	}
+}
+
+// BootstrapWorkflowTriggers 启动时加载所有非暂停（state != "P"）的 timer/event 工作流注册到调度器与事件总线，返回停机清理函数。
+func BootstrapWorkflowTriggers(
+	ctx context.Context,
+	database *db.DB,
+	sched *scheduler.Scheduler,
+	engine *workflow.Engine,
+	bus *eventbus.Bus,
+	logger *slog.Logger,
+) func() {
+	if database != nil {
+		rows, err := database.ListWorkflows(ctx)
+		if err != nil {
+			if logger != nil {
+				logger.WarnContext(ctx, "启动加载工作流列表失败", "error", err.Error())
+			}
+		} else {
+			for i := range rows {
+				SyncWorkflowTrigger(ctx, database, sched, engine, bus, &rows[i], logger)
+			}
+		}
+	}
+	return func() {
+		if bus == nil {
+			return
+		}
+		wfEventHubsMu.Lock()
+		hub := wfEventHubs[bus]
+		if hub != nil {
+			delete(wfEventHubs, bus)
+		}
+		wfEventHubsMu.Unlock()
+		if hub != nil {
+			hub.mu.Lock()
+			unsubs := make([]func(), 0, len(hub.entries))
+			for id, ent := range hub.entries {
+				if ent.unsub != nil {
+					unsubs = append(unsubs, ent.unsub)
+				}
+				delete(hub.entries, id)
+				delete(hub.gen, id)
+			}
+			hub.mu.Unlock()
+			for _, u := range unsubs {
+				u()
+			}
+		}
+	}
+}
+
+func (s *Server) workflowLogger() *slog.Logger {
+	if s.deps.Logs != nil {
+		return s.deps.Logs.Logger(domain.ScopeWorkflow)
+	}
+	return nil
+}
+
+func (s *Server) syncWorkflowTriggerByID(ctx context.Context, id int64) {
+	if id <= 0 || s.deps.DB == nil {
+		return
+	}
+	row, err := s.deps.DB.GetWorkflowByID(ctx, id)
+	if err != nil || row == nil {
+		return
+	}
+	SyncWorkflowTrigger(ctx, s.deps.DB, s.deps.Scheduler, s.deps.WorkflowEngine, s.deps.Bus, row, s.workflowLogger())
+}
+
 // ==================== /api/v1/workflow/* ====================
 
 func (s *Server) handleListWorkflows(w http.ResponseWriter, r *http.Request) {
@@ -65,6 +627,13 @@ func (s *Server) handleListWorkflows(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "查询工作流列表失败")
 		return
+	}
+	for i := range list {
+		// 列表视图裁剪 execution_state 大字段（规避 25MB+ 载荷），并清理脱敏运行上下文
+		list[i].ExecutionState = nil
+		list[i].Context = trimAndSanitizeListWorkflowContext(list[i].Context)
+		list[i].EventConditions = sanitizeWorkflowMap(list[i].EventConditions)
+		list[i].ExecutionConfig = sanitizeWorkflowMap(list[i].ExecutionConfig)
 	}
 	writeJSON(w, http.StatusOK, list)
 }
@@ -80,6 +649,7 @@ func (s *Server) handleGetWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusNotFound, "工作流不存在")
 		return
 	}
+	sanitizeWorkflowRow(row)
 	writeJSON(w, http.StatusOK, row)
 }
 
@@ -89,11 +659,15 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, "工作流参数无效")
 		return
 	}
+	row.ExecutionState = sanitizeWorkflowMap(row.ExecutionState)
+	row.Context = sanitizeWorkflowMap(row.Context)
 	saved, err := s.deps.DB.CreateWorkflow(r.Context(), &row)
 	if err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "创建工作流失败")
 		return
 	}
+	SyncWorkflowTrigger(r.Context(), s.deps.DB, s.deps.Scheduler, s.deps.WorkflowEngine, s.deps.Bus, saved, s.workflowLogger())
+	sanitizeWorkflowRow(saved)
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: saved})
 }
 
@@ -114,6 +688,7 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusInternalServerError, "保存工作流画布失败")
 		return
 	}
+	s.syncWorkflowTriggerByID(r.Context(), id)
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "工作流画布已保存（运行态已保留）"})
 }
 
@@ -123,9 +698,7 @@ func (s *Server) handleDeleteWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, "工作流 ID 无效")
 		return
 	}
-	if s.deps.Scheduler != nil {
-		s.deps.Scheduler.RemoveWorkflowJob(id)
-	}
+	UnsyncWorkflowTrigger(s.deps.Scheduler, s.deps.Bus, id)
 	if err := s.deps.DB.DeleteWorkflow(r.Context(), id); err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "删除工作流失败")
 		return
@@ -134,29 +707,44 @@ func (s *Server) handleDeleteWorkflow(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStartWorkflow(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeDetailError(w, http.StatusBadRequest, "工作流 ID 无效")
+		return
+	}
 	if err := s.deps.DB.UpdateWorkflowStateOnly(r.Context(), id, "W"); err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "启用工作流失败")
 		return
 	}
+	s.syncWorkflowTriggerByID(r.Context(), id)
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }
 
 func (s *Server) handlePauseWorkflow(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeDetailError(w, http.StatusBadRequest, "工作流 ID 无效")
+		return
+	}
 	if err := s.deps.DB.UpdateWorkflowStateOnly(r.Context(), id, "P"); err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "暂停工作流失败")
 		return
 	}
+	UnsyncWorkflowTrigger(s.deps.Scheduler, s.deps.Bus, id)
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }
 
 func (s *Server) handleResetWorkflow(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeDetailError(w, http.StatusBadRequest, "工作流 ID 无效")
+		return
+	}
 	if err := s.deps.DB.UpdateWorkflowRuntimeState(r.Context(), id, "W", "", "", 0, map[string]any{}, map[string]any{}); err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "重置工作流状态失败")
 		return
 	}
+	s.syncWorkflowTriggerByID(r.Context(), id)
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }
 
@@ -172,18 +760,12 @@ func (s *Server) handleRunWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusNotFound, "工作流不存在")
 		return
 	}
-	wf, err := decodeWorkflowFromRow(row)
-	if err != nil {
-		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
+	fromBegin := r.URL.Query().Get("from_begin") != "false"
+	res, execErr := ExecuteAndPersistWorkflow(ctx, s.deps.DB, s.deps.WorkflowEngine, row, fromBegin, "", nil)
+	if execErr != nil && !errors.Is(execErr, workflow.ErrWorkflowAlreadyRunning) {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: execErr.Error()})
 		return
 	}
-	fromBegin := r.URL.Query().Get("from_begin") != "false"
-	res := s.deps.WorkflowEngine.Execute(ctx, wf, fromBegin, nil)
-	finalState := "S"
-	if !res.Success {
-		finalState = "F"
-	}
-	_ = s.deps.DB.UpdateWorkflowRuntimeState(ctx, id, finalState, "", res.ErrMsg, row.RunCount+1, row.Context, row.ExecutionState)
 	writeJSON(w, http.StatusOK, APIResponse{Success: res.Success, Message: res.ErrMsg, Data: res})
 }
 

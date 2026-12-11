@@ -457,13 +457,57 @@ func (a *pluginKVAdapter) DeleteAllPluginData(ctx context.Context, pluginID stri
 
 type pluginConfigAdapter struct{ db *db.DB }
 
+func parsePluginConfigMap(v any) (map[string]any, bool) {
+	if v == nil {
+		return nil, false
+	}
+	switch raw := v.(type) {
+	case map[string]any:
+		return raw, true
+	case string:
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+			return nil, false
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(trimmed), &m); err == nil && m != nil {
+			return m, true
+		}
+	}
+	return nil, false
+}
+
 func (a *pluginConfigAdapter) GetPluginConfig(ctx context.Context, pluginID string) (map[string]any, error) {
-	v, ok, err := a.db.GetConfig(ctx, "PluginConfig:"+pluginID)
-	if err != nil || !ok || v == nil {
+	if a.db == nil || strings.TrimSpace(pluginID) == "" {
+		return map[string]any{}, nil
+	}
+	newKey := "PluginConfig:" + pluginID
+	v, ok, err := a.db.GetConfig(ctx, newKey)
+	if err != nil {
 		return map[string]any{}, err
 	}
-	if m, ok := v.(map[string]any); ok {
-		return m, nil
+	if ok {
+		if m, isMap := parsePluginConfigMap(v); isMap && len(m) > 0 {
+			return m, nil
+		}
+	}
+	// 回退兼容 Python 老版 MoviePilot 插件配置键（如 plugin.SeedCleaner / plugin.EmbyUserManager）
+	legacyKey := "plugin." + pluginID
+	lv, lok, lerr := a.db.GetConfig(ctx, legacyKey)
+	if lerr != nil {
+		return map[string]any{}, lerr
+	}
+	if lok {
+		if m, isMap := parsePluginConfigMap(lv); isMap && len(m) > 0 {
+			// 热迁移同步一份至新键 PluginConfig:<ID>，同时完整保留旧键 plugin.<ID> 不破坏原配置
+			_ = a.db.SetConfig(ctx, newKey, m)
+			return m, nil
+		}
+	}
+	if ok {
+		if m, isMap := parsePluginConfigMap(v); isMap {
+			return m, nil
+		}
 	}
 	return map[string]any{}, nil
 }

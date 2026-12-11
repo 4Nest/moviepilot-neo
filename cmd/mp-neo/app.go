@@ -542,6 +542,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Logger:           logMgr.Logger(domain.ScopeTransfer),
 	}
 	registerBuiltinSchedulerJobs(sched, siteChain, subChain, subRepo, mediaChain, treeSync, strmWriter, strmAuditor, strmProber, cloudClient, transferChain, defaultMediaRoot, defaultStrmRoot, defaultRedirectBaseURL, cfgMgr, lruCache, bus, lexEngine, database, tfJobDeps, cloud115Log)
+	wfTriggerUnsub := api.BootstrapWorkflowTriggers(ctx, database, sched, wfEngine, bus, logMgr.Logger(domain.ScopeWorkflow))
 	sched.Start()
 
 	// 16. 初始化 Telegram 统一交互回调分发器（#34/#35：删片三按钮 + EmbyUserManager 审批三按钮 + 入库链接）
@@ -619,6 +620,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 
 	// 18. 绑定业务事件自动推送（订阅新增/完成、整理完成/失败、下载开始）、115 LifeEvent 增量 STRM 同步与配置变更零重启热更新监听
 	var eventUnsubs []func()
+	eventUnsubs = append(eventUnsubs, wfTriggerUnsub)
 	eventUnsubs = append(eventUnsubs, bindNotificationEvents(bus, database, notifier, catMatcher))
 	eventUnsubs = append(eventUnsubs, bindCloudLifeEventToStrm(bus, database, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, cloud115Log))
 	eventUnsubs = append(eventUnsubs, bindConfigHotReload(
@@ -1036,6 +1038,18 @@ func registerBuiltinSchedulerJobs(
 			return runTransferJob(ctx, tfDeps, report)
 		},
 		scheduler.JobStrmAuditAndLifeSync: func(ctx context.Context, _ scheduler.ProgressReporter) error {
+			hasCreds, hasU115Storage := check115AuditAvailability(ctx, database, cloudClient)
+			if !hasCreds {
+				summary := "未配置 115 存储，已安静跳过本次 STRM 与目录树巡检"
+				if hasU115Storage {
+					summary = "115 存储未登录或缺少有效凭证，已安静跳过本次云盘巡检"
+				}
+				scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
+					Changed: false,
+					Summary: summary,
+				})
+				return nil
+			}
 			localRoot := resolveLocalLibraryRoot(ctx, database, defaultMediaRoot)
 			applyStrmRuntimeConfig(ctx, database, defaultStrmRoot, defaultRedirectBaseURL, localRoot, strmWriter, auditor, treeSync, transferChain)
 
@@ -1107,6 +1121,53 @@ func registerBuiltinSchedulerJobs(
 		}
 	}
 	_ = sched.RegisterBuiltins(handlers, overrides)
+}
+
+func hasEnabledU115Storage(ctx context.Context, database *db.DB) bool {
+	if database == nil {
+		return false
+	}
+	raw, ok, err := database.GetConfig(ctx, "Storages")
+	if err != nil || !ok || raw == nil {
+		return false
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		return false
+	}
+	for _, it := range arr {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		if enRaw, has := m["enabled"]; has {
+			if b, ok := parseFlexBool(enRaw); ok && !b {
+				continue
+			}
+		}
+		tp := strings.ToLower(strings.TrimSpace(firstMapString(m, "type")))
+		if tp == "u115" || tp == "115" {
+			return true
+		}
+	}
+	return false
+}
+
+func check115AuditAvailability(ctx context.Context, database *db.DB, cloudClient *cloud115.Client) (hasCreds bool, hasStorage bool) {
+	hasStorage = hasEnabledU115Storage(ctx, database)
+	if cloudClient == nil {
+		return false, hasStorage
+	}
+	if cloudClient.HasOpenAPIChannel() || cloudClient.HasCookieChannel() {
+		return true, hasStorage
+	}
+	if hasStorage && database != nil {
+		api.LoadCloud115CredentialsFromDB(ctx, database, cloudClient)
+		if cloudClient.HasOpenAPIChannel() || cloudClient.HasCookieChannel() {
+			return true, true
+		}
+	}
+	return false, hasStorage
 }
 
 func parsePositiveSiteIDs(raw any) []int64 {
@@ -1224,7 +1285,21 @@ func loadDownloadersFromDB(ctx context.Context, database *db.DB, mgr *downloader
 				}
 				user := firstMapString(cfgMap, "username", "user")
 				pwd := firstMapString(cfgMap, "password")
+				apiKey := firstMapString(cfgMap, "apikey", "api_key", "token")
+				if apiKey == "" {
+					apiKey = firstMapString(m, "apikey", "api_key")
+				}
 				isDef, _ := m["default"].(bool)
+				btDef, _ := m["bt_default"].(bool)
+				if !btDef {
+					btDef, _ = cfgMap["bt_default"].(bool)
+				}
+				btSavePath := firstMapString(m, "bt_save_path")
+				if btSavePath == "" {
+					btSavePath = firstMapString(cfgMap, "bt_save_path")
+				}
+				renamePartial, _ := cfgMap["incomplete_files_ext"].(bool)
+				sequential, _ := cfgMap["sequential"].(bool)
 				savePath := firstMapString(cfgMap, "save_path")
 				category := firstMapString(cfgMap, "category")
 				mappings := parseDownloaderPathMappings(m["path_mapping"])
@@ -1244,12 +1319,17 @@ func loadDownloadersFromDB(ctx context.Context, database *db.DB, mgr *downloader
 					Host:                host,
 					Username:            user,
 					Password:            pwd,
+					APIKey:              apiKey,
 					Default:             isDef,
+					BTDefault:           btDef,
+					BTSavePath:          btSavePath,
 					Enabled:             true,
 					SavePath:            savePath,
 					Category:            category,
 					PathMappings:        mappings,
 					TransferExcludeTags: excludeTags,
+					RenamePartialFiles:  renamePartial,
+					Sequential:          sequential,
 				}); err != nil {
 					if sysLog != nil {
 						sysLog.WarnContext(ctx, "注册下载器实例跳过", "name", name, "type", tp, "error", err.Error())

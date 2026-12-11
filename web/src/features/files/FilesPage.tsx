@@ -1563,7 +1563,7 @@ export default function FilesPage() {
                             {item.name}
                           </button>
 
-                          {item.pickcode && (
+                          {item.type !== 'dir' && item.pickcode && (
                             <span className="hidden xl:inline-flex rounded px-1.5 py-0.5 text-[10px] font-mono text-[var(--fg-muted)] bg-[var(--surface-recessed)] shrink-0">
                               {item.pickcode}
                             </span>

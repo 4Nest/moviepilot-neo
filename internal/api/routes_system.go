@@ -14,8 +14,11 @@ import (
 
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
 	"github.com/4Nest/moviepilot-neo-go/internal/filter"
 	"github.com/4Nest/moviepilot-neo-go/internal/logging"
+	"github.com/4Nest/moviepilot-neo-go/internal/mediaproxy"
+	"github.com/4Nest/moviepilot-neo-go/internal/mediaserver"
 	"github.com/4Nest/moviepilot-neo-go/internal/metainfo"
 	"github.com/4Nest/moviepilot-neo-go/internal/metainfo/extmodel"
 	"github.com/4Nest/moviepilot-neo-go/internal/notify"
@@ -41,6 +44,11 @@ func (s *Server) registerSystemRoutes() {
 	s.mux.HandleFunc("GET /api/v1/system/setting/public/{key}", s.RequireUser(s.handleGetPublicSetting))
 	s.mux.HandleFunc("GET /api/v1/system/setting/{key}", s.RequireInteractiveAdmin(s.handleGetSetting))
 	s.mux.HandleFunc("POST /api/v1/system/setting/{key}", s.RequireInteractiveAdmin(s.handleSetSetting))
+
+	// 初始化向导（Setup Wizard v2：真实状态回显、跳过持久化、无损合并与连通性自检）
+	s.mux.HandleFunc("GET /api/v1/system/setup-wizard", s.RequireInteractiveAdmin(s.handleGetSetupWizard))
+	s.mux.HandleFunc("POST /api/v1/system/setup-wizard", s.RequireInteractiveAdmin(s.handleSaveSetupWizard))
+	s.mux.HandleFunc("POST /api/v1/system/setup-wizard/test", s.RequireInteractiveAdmin(s.handleTestSetupWizardTarget))
 
 	// NeoLog v2 全量端点（Fetch-SSE Bearer + Resource Cookie 双鉴权）
 	s.mux.HandleFunc("GET /api/v1/system/logging", s.RequireResourceAdmin(s.handleLegacyLogging))
@@ -277,6 +285,16 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 	}
 	// 配置写回后按需热更新 Phase 2 NeoLex v2 词表与三层过滤规则组
 	s.reloadPhase2OnConfigChange(ctx, key)
+	// 兼容旧版前端仍写入 SetupWizard 的场景：同步持久化 SetupWizardState，杜绝新设备反复弹出向导
+	if key == "SetupWizard" && !isExplicitSetupIncomplete(val) {
+		_ = s.deps.DB.SetConfig(ctx, "SetupWizardState", map[string]any{
+			"completed":    true,
+			"skipped":      false,
+			"version":      2,
+			"legacy_sync":  true,
+			"completed_at": time.Now().UTC().Format(time.RFC3339),
+		})
+	}
 	if s.deps.Bus != nil {
 		s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{"key": key})
 	}
@@ -936,4 +954,1170 @@ func (s *Server) handleSystemImageProxy(w http.ResponseWriter, r *http.Request) 
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, io.LimitReader(resp.Body, 15*1024*1024))
+}
+
+// ==================== Setup Wizard v2（状态智能判定 / 回显 / 无损落盘 / 连通性测活） ====================
+
+type setupWizardDownloaderInput struct {
+	Skip     bool   `json:"skip"`
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Host     string `json:"host"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+	APIKey   string `json:"apikey"`
+}
+
+type setupWizardMediaServerInput struct {
+	Skip     bool   `json:"skip"`
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Host     string `json:"host"`
+	PlayHost string `json:"play_host"`
+	APIKey   string `json:"apikey"`
+	Username string `json:"username"`
+}
+
+type setupWizardDirectoryInput struct {
+	Skip           bool   `json:"skip"`
+	Name           string `json:"name"`
+	Storage        string `json:"storage"`
+	DownloadPath   string `json:"download_path"`
+	LibraryStorage string `json:"library_storage"`
+	LibraryPath    string `json:"library_path"`
+	TransferType   string `json:"transfer_type"`
+}
+
+type setupWizardNeoWarpInput struct {
+	Enabled     *bool  `json:"enabled,omitempty"`
+	Port        *int   `json:"port,omitempty"`
+	ServerType  string `json:"server_type,omitempty"`
+	UpstreamURL string `json:"upstream_url,omitempty"`
+}
+
+type setupWizardSaveRequest struct {
+	Skip         bool                         `json:"skip"`
+	ProxyHost    *string                      `json:"proxy_host,omitempty"`
+	TMDBAPIKey   string                       `json:"tmdb_api_key,omitempty"`
+	Downloader   *setupWizardDownloaderInput  `json:"downloader,omitempty"`
+	Directory    *setupWizardDirectoryInput   `json:"directory,omitempty"`
+	MediaServer  *setupWizardMediaServerInput `json:"media_server,omitempty"`
+	NeoWarp      *setupWizardNeoWarpInput     `json:"neowarp,omitempty"`
+	FilterPreset string                       `json:"filter_preset,omitempty"`
+}
+
+type setupWizardTestRequest struct {
+	Kind     string `json:"kind"` // downloader | mediaserver
+	Name     string `json:"name"`
+	Type     string `json:"type"`
+	Host     string `json:"host"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+	APIKey   string `json:"apikey"`
+}
+
+func asBoolValue(v any) bool {
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		s := strings.ToLower(strings.TrimSpace(x))
+		return s == "true" || s == "1" || s == "yes" || s == "on"
+	case float64:
+		return x != 0
+	case int:
+		return x != 0
+	case int64:
+		return x != 0
+	default:
+		return false
+	}
+}
+
+func isExplicitSetupIncomplete(val any) bool {
+	if b, ok := val.(bool); ok {
+		return !b
+	}
+	if m, ok := val.(map[string]any); ok {
+		if c, has := m["completed"]; has && !asBoolValue(c) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonEmptySlice(raw any) bool {
+	switch s := raw.(type) {
+	case []any:
+		return len(s) > 0
+	case []map[string]any:
+		return len(s) > 0
+	default:
+		return false
+	}
+}
+
+func isMaskedInputPlaceholder(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	return strings.Contains(s, "******") || strings.Contains(s, "***")
+}
+
+// isSetupWizardCompleted 统一判定当前系统是否已完成初始化向导：
+// ① SetupWizardState 为 true 或 map 中 completed == true；
+// ② 兼容历史 SetupWizard 非空 map 且未显式 completed: false；
+// ③ 存量自动判定：已有下载器/媒体服务器/整理目录、或已有站点/整理记录、或开启 ADVANCED_MODE。
+func (s *Server) isSetupWizardCompleted(ctx context.Context) (completed bool, autoDetected bool) {
+	if s.deps.DB != nil {
+		if raw, found, err := s.deps.DB.GetConfig(ctx, "SetupWizardState"); err == nil && found && raw != nil {
+			switch v := raw.(type) {
+			case bool:
+				if v {
+					return true, false
+				}
+			case map[string]any:
+				if c, ok := v["completed"]; ok && asBoolValue(c) {
+					return true, false
+				}
+			}
+		}
+		if rawLegacy, found, err := s.deps.DB.GetConfig(ctx, "SetupWizard"); err == nil && found && rawLegacy != nil {
+			switch v := rawLegacy.(type) {
+			case bool:
+				if v {
+					return true, false
+				}
+			case map[string]any:
+				if len(v) > 0 {
+					c, has := v["completed"]
+					if !has || asBoolValue(c) {
+						return true, false
+					}
+				}
+			}
+		}
+	}
+
+	if s.deps.Config != nil && s.deps.Config.GetBool(ctx, "ADVANCED_MODE", false) {
+		return true, true
+	}
+
+	if s.deps.DB != nil {
+		for _, key := range []string{"Downloaders", "MediaServers", "Directories"} {
+			if raw, found, err := s.deps.DB.GetConfig(ctx, key); err == nil && found && hasNonEmptySlice(raw) {
+				return true, true
+			}
+		}
+		var siteCount int64
+		if err := s.deps.DB.QueryRow(ctx, `SELECT COUNT(*) FROM site`).Scan(&siteCount); err == nil && siteCount > 0 {
+			return true, true
+		}
+		var transferCount int64
+		if err := s.deps.DB.QueryRow(ctx, `SELECT COUNT(*) FROM transferhistory`).Scan(&transferCount); err == nil && transferCount > 0 {
+			return true, true
+		}
+	}
+
+	return false, false
+}
+
+func (s *Server) loadConfigMapSlice(ctx context.Context, key string) []map[string]any {
+	if s.deps.DB == nil {
+		return nil
+	}
+	raw, ok, err := s.deps.DB.GetConfig(ctx, key)
+	if err != nil || !ok || raw == nil {
+		return nil
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var out []map[string]any
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+func cloneStringAnyMap(src map[string]any) map[string]any {
+	if src == nil {
+		return map[string]any{}
+	}
+	b, err := json.Marshal(src)
+	if err != nil {
+		out := make(map[string]any, len(src))
+		for k, v := range src {
+			out[k] = v
+		}
+		return out
+	}
+	var out map[string]any
+	if err := json.Unmarshal(b, &out); err != nil || out == nil {
+		return map[string]any{}
+	}
+	return out
+}
+
+func mapNestedString(item map[string]any, key string) string {
+	if cfg, ok := item["config"].(map[string]any); ok && cfg != nil {
+		if v, ok2 := cfg[key].(string); ok2 && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	if v, ok := item[key].(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+// handleGetSetupWizard 返回初始化向导完成状态与脱敏后的真实系统配置摘要。
+func (s *Server) handleGetSetupWizard(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	completed, autoDetected := s.isSetupWizardCompleted(ctx)
+
+	var (
+		skipped     bool
+		version     int
+		completedAt string
+		stateObj    any
+	)
+	if s.deps.DB != nil {
+		if raw, found, err := s.deps.DB.GetConfig(ctx, "SetupWizardState"); err == nil && found && raw != nil {
+			stateObj = raw
+			if m, ok := raw.(map[string]any); ok {
+				skipped = asBoolValue(m["skipped"])
+				if ver, ok := m["version"].(float64); ok {
+					version = int(ver)
+				}
+				if ts, ok := m["completed_at"].(string); ok {
+					completedAt = ts
+				}
+			}
+		}
+	}
+
+	rawProxy := ""
+	rawTMDBKey := ""
+	if s.deps.Config != nil {
+		rawProxy = strings.TrimSpace(s.deps.Config.GetString(ctx, "PROXY_HOST", ""))
+		rawTMDBKey = strings.TrimSpace(s.deps.Config.GetString(ctx, "TMDB_API_KEY", ""))
+	}
+
+	siteCount := 0
+	activeSiteCount := 0
+	if s.deps.DB != nil {
+		if sites, err := s.deps.DB.ListSites(ctx); err == nil {
+			siteCount = len(sites)
+			for _, st := range sites {
+				if st.IsActive {
+					activeSiteCount++
+				}
+			}
+		}
+	}
+
+	rawDownloaders := s.loadConfigMapSlice(ctx, "Downloaders")
+	dlSummaries := make([]map[string]any, 0, len(rawDownloaders))
+	for _, item := range rawDownloaders {
+		dlSummaries = append(dlSummaries, map[string]any{
+			"name":         stringVal(item, "name", ""),
+			"type":         strings.ToLower(stringVal(item, "type", "")),
+			"host":         mapNestedString(item, "host"),
+			"username":     mapNestedString(item, "username"),
+			"default":      asBoolValue(item["default"]),
+			"enabled":      item["enabled"] == nil || asBoolValue(item["enabled"]),
+			"has_password": mapNestedString(item, "password") != "",
+			"has_apikey":   mapNestedString(item, "apikey") != "" || mapNestedString(item, "api_key") != "",
+		})
+	}
+
+	rawMediaServers := s.loadConfigMapSlice(ctx, "MediaServers")
+	msSummaries := make([]map[string]any, 0, len(rawMediaServers))
+	for _, item := range rawMediaServers {
+		hasKey := mapNestedString(item, "apikey") != "" ||
+			mapNestedString(item, "api_key") != "" ||
+			mapNestedString(item, "token") != ""
+		msSummaries = append(msSummaries, map[string]any{
+			"name":       stringVal(item, "name", ""),
+			"type":       strings.ToLower(stringVal(item, "type", "")),
+			"host":       mapNestedString(item, "host"),
+			"play_host":  mapNestedString(item, "play_host"),
+			"username":   mapNestedString(item, "username"),
+			"enabled":    item["enabled"] == nil || asBoolValue(item["enabled"]),
+			"has_apikey": hasKey,
+		})
+	}
+
+	rawDirs := s.loadConfigMapSlice(ctx, "Directories")
+	dirSummaries := make([]map[string]any, 0, len(rawDirs))
+	for _, item := range rawDirs {
+		dirSummaries = append(dirSummaries, map[string]any{
+			"name":            stringVal(item, "name", ""),
+			"storage":         stringVal(item, "storage", "local"),
+			"download_path":   stringVal(item, "download_path", ""),
+			"library_storage": stringVal(item, "library_storage", "local"),
+			"library_path":    stringVal(item, "library_path", ""),
+			"transfer_type":   stringVal(item, "transfer_type", "link"),
+			"monitor_type":    stringVal(item, "monitor_type", "downloader"),
+		})
+	}
+
+	neoWarpCfg := DefaultMediaProxyConfig()
+	neoWarpPort := 8097
+	if s.deps.DB != nil {
+		if rawNW, ok, _ := s.deps.DB.GetConfig(ctx, "NeoWarpConfig"); ok && rawNW != nil {
+			if b, err := json.Marshal(rawNW); err == nil {
+				_ = json.Unmarshal(b, &neoWarpCfg)
+			}
+		}
+	}
+	if p := parsePortFromListenAddr(neoWarpCfg.ListenAddr); p > 0 {
+		neoWarpPort = p
+	} else if s.deps.Config != nil {
+		if rawPort, ok := s.deps.Config.GetRuntimeEnv(ctx, "NEOWARP_PORT"); ok {
+			if p := asIntValue(rawPort); p > 0 {
+				neoWarpPort = p
+			}
+		}
+	}
+
+	profiles := LoadStructuredFilterProfiles(ctx, s.deps.DB)
+	profileSummaries := make([]map[string]any, 0, len(profiles))
+	activeProfile := ""
+	for _, p := range profiles {
+		profileSummaries = append(profileSummaries, map[string]any{
+			"name":        p.Name,
+			"description": p.Description,
+			"enabled":     p.Enabled,
+			"media_type":  p.MediaType,
+		})
+		if activeProfile == "" && p.Enabled {
+			activeProfile = p.Name
+		}
+	}
+	if activeProfile == "" && len(profiles) > 0 {
+		activeProfile = profiles[0].Name
+	}
+
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Data: map[string]any{
+			"completed":     completed,
+			"auto_detected": autoDetected,
+			"skipped":       skipped,
+			"version":       version,
+			"completed_at":  completedAt,
+			"state":         stateObj,
+			"summary": map[string]any{
+				"proxy_host":              config.MaskProxyURL(rawProxy),
+				"tmdb_api_key_configured": rawTMDBKey != "",
+				"tmdb_api_key_masked":     config.MaskSecretValue(rawTMDBKey),
+				"site_count":              siteCount,
+				"active_site_count":       activeSiteCount,
+				"downloaders":             dlSummaries,
+				"media_servers":           msSummaries,
+				"directories":             dirSummaries,
+				"directory_count":         len(dirSummaries),
+				"neowarp": map[string]any{
+					"enabled":      neoWarpCfg.Enabled,
+					"listen_port":  neoWarpPort,
+					"server_type":  neoWarpCfg.ServerType,
+					"server_name":  neoWarpCfg.ServerName,
+					"upstream_url": neoWarpCfg.UpstreamURL,
+				},
+				"filter_profiles":       profileSummaries,
+				"active_filter_profile": activeProfile,
+			},
+		},
+	})
+}
+
+func stringVal(m map[string]any, key, def string) string {
+	if m == nil {
+		return def
+	}
+	if v, ok := m[key].(string); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return def
+}
+
+func asIntValue(v any) int {
+	switch x := v.(type) {
+	case int:
+		return x
+	case int64:
+		return int(x)
+	case float64:
+		return int(x)
+	case string:
+		n, _ := strconv.Atoi(strings.TrimSpace(x))
+		return n
+	default:
+		return 0
+	}
+}
+
+// handleSaveSetupWizard 持久化初始化状态，支持一键跳过或将用户配置无损合并到真实设置项并广播热重载。
+func (s *Server) handleSaveSetupWizard(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if s.deps.DB == nil {
+		writeDetailError(w, http.StatusInternalServerError, "数据库未初始化")
+		return
+	}
+	var req setupWizardSaveRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeDetailError(w, http.StatusBadRequest, "初始化请求体格式无效")
+		return
+	}
+
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	if req.Skip {
+		state := map[string]any{
+			"completed":    true,
+			"skipped":      true,
+			"version":      2,
+			"completed_at": nowStr,
+		}
+		if err := s.deps.DB.SetConfig(ctx, "SetupWizardState", state); err != nil {
+			writeDetailError(w, http.StatusInternalServerError, "写入初始化状态失败")
+			return
+		}
+		if s.deps.Bus != nil {
+			s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{
+				"keys":   []string{"SetupWizardState"},
+				"source": "setup_wizard_skip",
+			})
+		}
+		writeJSON(w, http.StatusOK, APIResponse{
+			Success: true,
+			Message: "已跳过初始化向导",
+			Data:    state,
+		})
+		return
+	}
+
+	// 校验关键参数红线与范围
+	if req.NeoWarp != nil {
+		if strings.EqualFold(strings.TrimSpace(req.NeoWarp.ServerType), "plex") {
+			writeDetailError(w, http.StatusBadRequest, mediaproxy.ErrPlexProxyForbidden.Error())
+			return
+		}
+		if req.NeoWarp.Port != nil && (*req.NeoWarp.Port < 1 || *req.NeoWarp.Port > 65535) {
+			writeDetailError(w, http.StatusBadRequest, "Neo-Warp 反代端口必须在 1-65535 之间")
+			return
+		}
+	}
+
+	updatedKeys := make([]string, 0, 8)
+	appendKey := func(k string) {
+		for _, existing := range updatedKeys {
+			if existing == k {
+				return
+			}
+		}
+		updatedKeys = append(updatedKeys, k)
+	}
+
+	// 1. 代理与 TMDB API Key（仅当真正改动或非空非掩码时落盘 Env:*）
+	if s.deps.Config != nil {
+		if req.ProxyHost != nil {
+			incomingProxy := strings.TrimSpace(*req.ProxyHost)
+			currProxy := strings.TrimSpace(s.deps.Config.GetString(ctx, "PROXY_HOST", ""))
+			maskedCurr := config.MaskProxyURL(currProxy)
+			if incomingProxy != currProxy && incomingProxy != maskedCurr && !isMaskedInputPlaceholder(incomingProxy) {
+				if _, blocked, _, err := s.deps.Config.UpdateEnv(ctx, map[string]any{"PROXY_HOST": incomingProxy}); err != nil || len(blocked) > 0 {
+					writeDetailError(w, http.StatusInternalServerError, "保存代理设置失败")
+					return
+				}
+				appendKey("PROXY_HOST")
+				appendKey("Env:PROXY_HOST")
+			}
+		}
+
+		tmdbTrim := strings.TrimSpace(req.TMDBAPIKey)
+		if tmdbTrim != "" && !isMaskedInputPlaceholder(tmdbTrim) {
+			currTMDB := strings.TrimSpace(s.deps.Config.GetString(ctx, "TMDB_API_KEY", ""))
+			if tmdbTrim != currTMDB && tmdbTrim != config.MaskSecretValue(currTMDB) {
+				if _, blocked, _, err := s.deps.Config.UpdateEnv(ctx, map[string]any{"TMDB_API_KEY": tmdbTrim}); err != nil || len(blocked) > 0 {
+					writeDetailError(w, http.StatusInternalServerError, "保存 TMDB API Key 失败")
+					return
+				}
+				appendKey("TMDB_API_KEY")
+				appendKey("Env:TMDB_API_KEY")
+			}
+		}
+	}
+
+	// 2. 下载器无损合并（按 name 匹配更新非空字段，掩码/空密钥保留原值；新名称则追加且不破坏存量多实例）
+	if req.Downloader != nil && !req.Downloader.Skip && strings.TrimSpace(req.Downloader.Host) != "" {
+		existing := s.loadConfigMapSlice(ctx, "Downloaders")
+		merged, changed := mergeSetupDownloader(existing, *req.Downloader)
+		if changed {
+			if err := s.deps.DB.SetConfig(ctx, "Downloaders", merged); err != nil {
+				writeDetailError(w, http.StatusInternalServerError, "保存下载器配置失败")
+				return
+			}
+			appendKey("Downloaders")
+		}
+	}
+
+	// 3. 整理目录无损合并
+	if req.Directory != nil && !req.Directory.Skip &&
+		(strings.TrimSpace(req.Directory.DownloadPath) != "" || strings.TrimSpace(req.Directory.LibraryPath) != "") {
+		existing := s.loadConfigMapSlice(ctx, "Directories")
+		merged, changed := mergeSetupDirectory(existing, *req.Directory)
+		if changed {
+			if err := s.deps.DB.SetConfig(ctx, "Directories", merged); err != nil {
+				writeDetailError(w, http.StatusInternalServerError, "保存整理目录失败")
+				return
+			}
+			appendKey("Directories")
+		}
+	}
+
+	// 4. 媒体服务器无损合并
+	var savedPrimaryMS struct {
+		name string
+		tp   string
+		host string
+	}
+	if req.MediaServer != nil && !req.MediaServer.Skip && strings.TrimSpace(req.MediaServer.Host) != "" {
+		existing := s.loadConfigMapSlice(ctx, "MediaServers")
+		merged, changed, msName, msType, msHost := mergeSetupMediaServer(existing, *req.MediaServer)
+		savedPrimaryMS.name = msName
+		savedPrimaryMS.tp = msType
+		savedPrimaryMS.host = msHost
+		if changed {
+			if err := s.deps.DB.SetConfig(ctx, "MediaServers", merged); err != nil {
+				writeDetailError(w, http.StatusInternalServerError, "保存媒体服务器配置失败")
+				return
+			}
+			appendKey("MediaServers")
+		}
+	}
+
+	// 5. Neo-Warp 302 反代无损合并（保留其余高阶字段，严禁 Plex 反代）
+	if req.NeoWarp != nil && (req.NeoWarp.Enabled != nil || req.NeoWarp.Port != nil) {
+		nwMap := s.loadNeoWarpRawMap(ctx)
+		if req.NeoWarp.Enabled != nil {
+			nwMap["enabled"] = *req.NeoWarp.Enabled
+		}
+		if req.NeoWarp.Port != nil && *req.NeoWarp.Port > 0 {
+			nwMap["listen_addr"] = fmt.Sprintf(":%d", *req.NeoWarp.Port)
+		}
+		if up := strings.TrimSpace(req.NeoWarp.UpstreamURL); up != "" {
+			nwMap["upstream_url"] = up
+		} else if stringVal(nwMap, "upstream_url", "") == "" {
+			if savedPrimaryMS.host != "" && (savedPrimaryMS.tp == "emby" || savedPrimaryMS.tp == "jellyfin") {
+				nwMap["server_type"] = savedPrimaryMS.tp
+				nwMap["server_name"] = savedPrimaryMS.name
+				nwMap["upstream_url"] = savedPrimaryMS.host
+			}
+		}
+		if st := strings.ToLower(strings.TrimSpace(req.NeoWarp.ServerType)); st == "emby" || st == "jellyfin" {
+			nwMap["server_type"] = st
+		}
+		if err := s.deps.DB.SetConfig(ctx, "NeoWarpConfig", nwMap); err != nil {
+			writeDetailError(w, http.StatusInternalServerError, "保存 Neo-Warp 配置失败")
+			return
+		}
+		appendKey("NeoWarpConfig")
+	}
+
+	// 6. 过滤规则预设（无损启用/追加，绝不覆盖已有自定义规则组）
+	presetID := strings.TrimSpace(req.FilterPreset)
+	if presetID != "" && presetID != "keep_existing" && presetID != "skip" {
+		if tpl, ok := buildSetupFilterPreset(presetID); ok {
+			existingProfiles := LoadStructuredFilterProfiles(ctx, s.deps.DB)
+			mergedProfiles, changed := mergeSetupFilterProfile(existingProfiles, tpl)
+			if changed {
+				if err := s.deps.DB.SetConfig(ctx, "StructuredFilterProfiles", mergedProfiles); err != nil {
+					writeDetailError(w, http.StatusInternalServerError, "保存过滤规则预设失败")
+					return
+				}
+				s.reloadPhase2OnConfigChange(ctx, "StructuredFilterProfiles")
+				appendKey("StructuredFilterProfiles")
+			}
+		}
+	}
+
+	// 7. 持久化 SetupWizardState
+	state := map[string]any{
+		"completed":    true,
+		"skipped":      false,
+		"version":      2,
+		"completed_at": nowStr,
+	}
+	if err := s.deps.DB.SetConfig(ctx, "SetupWizardState", state); err != nil {
+		writeDetailError(w, http.StatusInternalServerError, "写入初始化完成状态失败")
+		return
+	}
+
+	if s.deps.Bus != nil {
+		keysToPublish := append([]string(nil), updatedKeys...)
+		keysToPublish = append(keysToPublish, "SetupWizardState")
+		s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{
+			"keys":   keysToPublish,
+			"source": "setup_wizard",
+		})
+	}
+
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: "初始化配置已保存并生效",
+		Data: map[string]any{
+			"state":        state,
+			"updated_keys": updatedKeys,
+		},
+	})
+}
+
+func mergeSetupDownloader(existing []map[string]any, in setupWizardDownloaderInput) ([]map[string]any, bool) {
+	host := strings.TrimSpace(in.Host)
+	if host == "" {
+		return existing, false
+	}
+	tp := strings.ToLower(strings.TrimSpace(in.Type))
+	if tp == "" {
+		tp = downloader.TypeQBittorrent
+	}
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		switch tp {
+		case downloader.TypeTransmission:
+			name = "Transmission"
+		case downloader.TypeRTorrent:
+			name = "rTorrent"
+		default:
+			name = "qBittorrent"
+		}
+	}
+
+	out := make([]map[string]any, 0, len(existing)+1)
+	matchedIdx := -1
+	hasDefault := false
+	for i, item := range existing {
+		cp := cloneStringAnyMap(item)
+		if asBoolValue(cp["default"]) {
+			hasDefault = true
+		}
+		itemName := stringVal(cp, "name", "")
+		if matchedIdx < 0 && strings.EqualFold(itemName, name) {
+			matchedIdx = i
+		}
+		out = append(out, cp)
+	}
+
+	if matchedIdx >= 0 {
+		target := out[matchedIdx]
+		target["type"] = tp
+		if target["enabled"] == nil {
+			target["enabled"] = true
+		}
+		cfg := cloneStringAnyMap(asStringAnyMap(target["config"]))
+		cfg["host"] = host
+		if u := strings.TrimSpace(in.Username); u != "" {
+			cfg["username"] = u
+		}
+		if p := strings.TrimSpace(in.Password); p != "" && !isMaskedInputPlaceholder(p) {
+			cfg["password"] = p
+		}
+		if k := strings.TrimSpace(in.APIKey); k != "" && !isMaskedInputPlaceholder(k) {
+			cfg["apikey"] = k
+		}
+		target["config"] = cfg
+		out[matchedIdx] = target
+		return out, true
+	}
+
+	cfg := map[string]any{
+		"host":     host,
+		"category": true,
+	}
+	if u := strings.TrimSpace(in.Username); u != "" {
+		cfg["username"] = u
+	}
+	if p := strings.TrimSpace(in.Password); p != "" && !isMaskedInputPlaceholder(p) {
+		cfg["password"] = p
+	}
+	if k := strings.TrimSpace(in.APIKey); k != "" && !isMaskedInputPlaceholder(k) {
+		cfg["apikey"] = k
+	}
+	out = append(out, map[string]any{
+		"name":         name,
+		"type":         tp,
+		"default":      !hasDefault,
+		"enabled":      true,
+		"path_mapping": []any{},
+		"config":       cfg,
+	})
+	return out, true
+}
+
+func mergeSetupMediaServer(existing []map[string]any, in setupWizardMediaServerInput) ([]map[string]any, bool, string, string, string) {
+	host := strings.TrimSpace(in.Host)
+	if host == "" {
+		return existing, false, "", "", ""
+	}
+	tp := strings.ToLower(strings.TrimSpace(in.Type))
+	if tp == "" {
+		tp = mediaserver.ServerTypeEmby
+	}
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		switch tp {
+		case mediaserver.ServerTypeJellyfin:
+			name = "Jellyfin"
+		case mediaserver.ServerTypePlex:
+			name = "Plex"
+		default:
+			name = "Emby"
+		}
+	}
+
+	out := make([]map[string]any, 0, len(existing)+1)
+	matchedIdx := -1
+	for i, item := range existing {
+		cp := cloneStringAnyMap(item)
+		itemName := stringVal(cp, "name", "")
+		if matchedIdx < 0 && strings.EqualFold(itemName, name) {
+			matchedIdx = i
+		}
+		out = append(out, cp)
+	}
+
+	secretField := "apikey"
+	if tp == mediaserver.ServerTypePlex {
+		secretField = "token"
+	}
+
+	if matchedIdx >= 0 {
+		target := out[matchedIdx]
+		target["type"] = tp
+		if target["enabled"] == nil {
+			target["enabled"] = true
+		}
+		cfg := cloneStringAnyMap(asStringAnyMap(target["config"]))
+		cfg["host"] = host
+		if ph := strings.TrimSpace(in.PlayHost); ph != "" {
+			cfg["play_host"] = ph
+		}
+		if u := strings.TrimSpace(in.Username); u != "" {
+			cfg["username"] = u
+		}
+		if k := strings.TrimSpace(in.APIKey); k != "" && !isMaskedInputPlaceholder(k) {
+			cfg[secretField] = k
+		}
+		target["config"] = cfg
+		out[matchedIdx] = target
+		return out, true, name, tp, host
+	}
+
+	cfg := map[string]any{
+		"host": host,
+	}
+	if ph := strings.TrimSpace(in.PlayHost); ph != "" {
+		cfg["play_host"] = ph
+	}
+	if u := strings.TrimSpace(in.Username); u != "" {
+		cfg["username"] = u
+	}
+	if k := strings.TrimSpace(in.APIKey); k != "" && !isMaskedInputPlaceholder(k) {
+		cfg[secretField] = k
+	}
+	out = append(out, map[string]any{
+		"name":           name,
+		"type":           tp,
+		"enabled":        true,
+		"sync_libraries": []string{"all"},
+		"config":         cfg,
+	})
+	return out, true, name, tp, host
+}
+
+func mergeSetupDirectory(existing []map[string]any, in setupWizardDirectoryInput) ([]map[string]any, bool) {
+	dlPath := strings.TrimSpace(in.DownloadPath)
+	libPath := strings.TrimSpace(in.LibraryPath)
+	if dlPath == "" && libPath == "" {
+		return existing, false
+	}
+	storage := strings.TrimSpace(in.Storage)
+	if storage == "" {
+		storage = "local"
+	}
+	libStorage := strings.TrimSpace(in.LibraryStorage)
+	if libStorage == "" {
+		libStorage = storage
+	}
+	transferType := strings.TrimSpace(in.TransferType)
+	if transferType == "" {
+		if storage == "local" && libStorage == "local" {
+			transferType = "link"
+		} else {
+			transferType = "copy"
+		}
+	}
+	name := strings.TrimSpace(in.Name)
+
+	out := make([]map[string]any, 0, len(existing)+1)
+	matchedIdx := -1
+	for i, item := range existing {
+		cp := cloneStringAnyMap(item)
+		itemName := stringVal(cp, "name", "")
+		if name != "" && strings.EqualFold(itemName, name) {
+			matchedIdx = i
+		} else if name == "" &&
+			stringVal(cp, "storage", "local") == storage &&
+			stringVal(cp, "download_path", "") == dlPath &&
+			stringVal(cp, "library_storage", "local") == libStorage &&
+			stringVal(cp, "library_path", "") == libPath {
+			matchedIdx = i
+		}
+		out = append(out, cp)
+	}
+
+	if matchedIdx >= 0 {
+		target := out[matchedIdx]
+		target["storage"] = storage
+		if dlPath != "" {
+			target["download_path"] = dlPath
+		}
+		target["library_storage"] = libStorage
+		if libPath != "" {
+			target["library_path"] = libPath
+		}
+		target["transfer_type"] = transferType
+		out[matchedIdx] = target
+		return out, true
+	}
+
+	if name == "" {
+		name = fmt.Sprintf("目录配置 %d", len(out)+1)
+	}
+	entry := map[string]any{
+		"name":                    name,
+		"storage":                 storage,
+		"download_path":           dlPath,
+		"priority":                len(out),
+		"monitor_type":            "downloader",
+		"monitor_mode":            "fast",
+		"media_type":              "",
+		"media_category":          "",
+		"transfer_type":           transferType,
+		"library_storage":         libStorage,
+		"library_path":            libPath,
+		"library_type_folder":     true,
+		"library_category_folder": true,
+		"renaming":                true,
+		"scraping":                true,
+		"notify":                  true,
+		"overwrite_mode":          "size",
+	}
+	out = append(out, entry)
+	return out, true
+}
+
+func (s *Server) loadNeoWarpRawMap(ctx context.Context) map[string]any {
+	defBytes, _ := json.Marshal(DefaultMediaProxyConfig())
+	out := map[string]any{}
+	_ = json.Unmarshal(defBytes, &out)
+	if s.deps.DB != nil {
+		if raw, ok, _ := s.deps.DB.GetConfig(ctx, "NeoWarpConfig"); ok && raw != nil {
+			if m, ok2 := raw.(map[string]any); ok2 {
+				for k, v := range m {
+					out[k] = v
+				}
+			}
+		}
+	}
+	return out
+}
+
+func asStringAnyMap(v any) map[string]any {
+	if m, ok := v.(map[string]any); ok {
+		return m
+	}
+	return nil
+}
+
+func buildSetupFilterPreset(presetID string) (domain.StructuredFilterProfile, bool) {
+	switch strings.ToLower(strings.TrimSpace(presetID)) {
+	case "4k_collect", "4k_dv_remux":
+		return domain.StructuredFilterProfile{
+			Name:        "4K 影音收藏",
+			Description: "4K REMUX / BluRay / WEB-DL 逐级洗版，偏好杜比视界、中字与全景声",
+			Enabled:     true,
+			L1: domain.L1HardGates{
+				BlockedResolutions: []string{"480p"},
+				BlockedSources:     []string{"CAM"},
+				MinSeeders:         1,
+			},
+			L2Tiers: []domain.L2QualityTier{
+				{Name: "4K REMUX / 蓝光", Resolutions: []string{"2160p"}, Sources: []string{"Remux", "BluRay"}, VideoCodecs: []string{"HEVC"}},
+				{Name: "4K WEB-DL", Resolutions: []string{"2160p"}, Sources: []string{"WEB-DL"}, VideoCodecs: []string{"HEVC"}},
+				{Name: "1080p 蓝光 / WEB", Resolutions: []string{"1080p"}, Sources: []string{"Remux", "BluRay", "WEB-DL"}},
+			},
+			L3Weights: []domain.L3WeightRule{
+				{ID: "w-dvp8", Label: "杜比视界 P8", Feature: "dvp8", Weight: 40},
+				{ID: "w-zhsub", Label: "中文字幕", Feature: "chinese_sub", Weight: 35},
+				{ID: "w-atmos", Label: "杜比全景声", Feature: "atmos", Weight: 20},
+				{ID: "w-free", Label: "免费种", Feature: "freeleech", Weight: 15},
+			},
+			UpgradeMinDelta: 25,
+		}, true
+	case "jp_kr_drama", "webdl_fast":
+		return domain.StructuredFilterProfile{
+			Name:        "日韩剧追更",
+			Description: "适合日剧/韩剧/美剧追更，优先熟肉中字、特效字幕与一线官组",
+			Enabled:     true,
+			MediaType:   "电视剧",
+			L1: domain.L1HardGates{
+				BlockedResolutions: []string{"480p"},
+				BlockedSources:     []string{"CAM", "DVDRip"},
+				RequireChineseSub:  true,
+				MinSeeders:         1,
+			},
+			L2Tiers: []domain.L2QualityTier{
+				{Name: "4K WEB-DL", Resolutions: []string{"2160p"}, Sources: []string{"WEB-DL"}},
+				{Name: "1080p WEB-DL / 蓝光", Resolutions: []string{"1080p"}, Sources: []string{"WEB-DL", "BluRay"}},
+				{Name: "1080p 通用兜底", Resolutions: []string{"1080p"}},
+			},
+			L3Weights: []domain.L3WeightRule{
+				{ID: "w-effect", Label: "特效字幕", Feature: "effect_sub", Weight: 30},
+				{ID: "w-zhsub", Label: "中文字幕", Feature: "chinese_sub", Weight: 25},
+				{ID: "w-official", Label: "官组/官种", Feature: "official", Weight: 20},
+				{ID: "w-free", Label: "免费种", Feature: "freeleech", Weight: 10},
+			},
+			UpgradeMinDelta: 20,
+		}, true
+	case "anime":
+		return domain.StructuredFilterProfile{
+			Name:        "动漫番剧",
+			Description: "适合日漫番剧追更与 BD 洗版，优先简繁特效字幕与知名字幕组",
+			Enabled:     true,
+			MediaType:   "电视剧",
+			L1: domain.L1HardGates{
+				BlockedResolutions: []string{"480p"},
+				BlockedSources:     []string{"CAM"},
+				MinSeeders:         1,
+			},
+			L2Tiers: []domain.L2QualityTier{
+				{Name: "BD 蓝光洗版档", Resolutions: []string{"2160p", "1080p"}, Sources: []string{"BluRay", "Remux"}},
+				{Name: "1080p WEB 新番档", Resolutions: []string{"1080p"}, Sources: []string{"WEB-DL"}},
+				{Name: "番剧通用兜底"},
+			},
+			L3Weights: []domain.L3WeightRule{
+				{ID: "w-effect", Label: "特效字幕", Feature: "effect_sub", Weight: 35},
+				{ID: "w-zhsub", Label: "中文字幕", Feature: "chinese_sub", Weight: 30},
+				{ID: "w-team", Label: "知名番剧字幕组", Feature: "team:LoliHouse|VCB-Studio|Nekomoe|ANi|Sakurato|Snow-Raws", Weight: 25},
+				{ID: "w-flac", Label: "FLAC 无损音轨", Feature: "flac", Weight: 15},
+			},
+			UpgradeMinDelta: 20,
+		}, true
+	case "slim_1080p", "compact_1080p":
+		return domain.StructuredFilterProfile{
+			Name:        "省流 1080P",
+			Description: "控制硬盘空间占用，仅收 1080p 资源并限制单集最大体积",
+			Enabled:     true,
+			L1: domain.L1HardGates{
+				BlockedResolutions:  []string{"2160p", "480p"},
+				BlockedSources:      []string{"CAM", "Remux"},
+				MinSeeders:          1,
+				MaxSizeGBPerEpisode: 5,
+			},
+			L2Tiers: []domain.L2QualityTier{
+				{Name: "1080p HEVC 优选", Resolutions: []string{"1080p"}, Sources: []string{"WEB-DL", "BluRay"}, VideoCodecs: []string{"HEVC"}},
+				{Name: "1080p 通用档", Resolutions: []string{"1080p"}},
+			},
+			L3Weights: []domain.L3WeightRule{
+				{ID: "w-zhsub", Label: "中文字幕", Feature: "chinese_sub", Weight: 35},
+				{ID: "w-hevc", Label: "HEVC", Feature: "hevc", Weight: 15},
+				{ID: "w-free", Label: "免费种", Feature: "freeleech", Weight: 15},
+			},
+			UpgradeMinDelta: 20,
+		}, true
+	default:
+		return domain.StructuredFilterProfile{}, false
+	}
+}
+
+func mergeSetupFilterProfile(existing []domain.StructuredFilterProfile, tpl domain.StructuredFilterProfile) ([]domain.StructuredFilterProfile, bool) {
+	out := make([]domain.StructuredFilterProfile, len(existing))
+	copy(out, existing)
+	for i := range out {
+		if strings.EqualFold(strings.TrimSpace(out[i].Name), strings.TrimSpace(tpl.Name)) {
+			if out[i].Enabled {
+				return out, false
+			}
+			out[i].Enabled = true
+			return out, true
+		}
+	}
+	out = append(out, tpl)
+	return out, true
+}
+
+// handleTestSetupWizardTarget 支持在向导保存前即时检测下载器或媒体服务器连通性与认证状态。
+func (s *Server) handleTestSetupWizardTarget(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var req setupWizardTestRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeDetailError(w, http.StatusBadRequest, "测试请求格式无效")
+		return
+	}
+	kind := strings.ToLower(strings.TrimSpace(req.Kind))
+	host := strings.TrimSpace(req.Host)
+	name := strings.TrimSpace(req.Name)
+	tp := strings.ToLower(strings.TrimSpace(req.Type))
+	username := strings.TrimSpace(req.Username)
+	password := strings.TrimSpace(req.Password)
+	apiKey := strings.TrimSpace(req.APIKey)
+
+	switch kind {
+	case "downloader":
+		// 若凭证未填或为掩码占位符，从库中同名既有实例无损补齐真实凭据再探测
+		if name != "" {
+			for _, item := range s.loadConfigMapSlice(ctx, "Downloaders") {
+				if strings.EqualFold(stringVal(item, "name", ""), name) {
+					if host == "" {
+						host = mapNestedString(item, "host")
+					}
+					if tp == "" {
+						tp = strings.ToLower(stringVal(item, "type", ""))
+					}
+					if username == "" {
+						username = mapNestedString(item, "username")
+					}
+					if password == "" || isMaskedInputPlaceholder(password) {
+						password = mapNestedString(item, "password")
+					}
+					if apiKey == "" || isMaskedInputPlaceholder(apiKey) {
+						apiKey = mapNestedString(item, "apikey")
+						if apiKey == "" {
+							apiKey = mapNestedString(item, "api_key")
+						}
+					}
+					break
+				}
+			}
+		}
+		if tp == "" {
+			tp = downloader.TypeQBittorrent
+		}
+		if host == "" || (!strings.HasPrefix(host, "http://") && !strings.HasPrefix(host, "https://")) {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "请填写以 http:// 或 https:// 开头的下载器访问地址"})
+			return
+		}
+		drv, err := downloader.NewDriver(downloader.InstanceConfig{
+			Name:     name,
+			Type:     tp,
+			Host:     host,
+			Username: username,
+			Password: password,
+			APIKey:   apiKey,
+			Enabled:  true,
+			Timeout:  6 * time.Second,
+		}, nil)
+		if err != nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "初始化下载器驱动失败: " + err.Error()})
+			return
+		}
+		start := time.Now()
+		testCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		defer cancel()
+		ver, err := drv.Ping(testCtx)
+		if err != nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "连接下载器失败: " + err.Error()})
+			return
+		}
+		msg := "下载器连接与认证正常"
+		if strings.TrimSpace(ver) != "" {
+			msg += " (" + strings.TrimSpace(ver) + ")"
+		}
+		writeJSON(w, http.StatusOK, APIResponse{
+			Success: true,
+			Message: msg,
+			Data: map[string]any{
+				"ok":         true,
+				"version":    ver,
+				"latency_ms": time.Since(start).Milliseconds(),
+			},
+		})
+
+	case "mediaserver":
+		if name != "" {
+			for _, item := range s.loadConfigMapSlice(ctx, "MediaServers") {
+				if strings.EqualFold(stringVal(item, "name", ""), name) {
+					if host == "" {
+						host = mapNestedString(item, "host")
+					}
+					if tp == "" {
+						tp = strings.ToLower(stringVal(item, "type", ""))
+					}
+					if username == "" {
+						username = mapNestedString(item, "username")
+					}
+					if apiKey == "" || isMaskedInputPlaceholder(apiKey) {
+						apiKey = mapNestedString(item, "apikey")
+						if apiKey == "" {
+							apiKey = mapNestedString(item, "token")
+						}
+					}
+					break
+				}
+			}
+		}
+		if tp == "" {
+			tp = mediaserver.ServerTypeEmby
+		}
+		if host == "" || (!strings.HasPrefix(host, "http://") && !strings.HasPrefix(host, "https://")) {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "请填写以 http:// 或 https:// 开头的媒体服务器地址"})
+			return
+		}
+		scfg := mediaserver.ServerConfig{
+			Name:           name,
+			Type:           tp,
+			Host:           host,
+			APIKey:         apiKey,
+			Username:       username,
+			Enabled:        true,
+			RequestTimeout: 6 * time.Second,
+		}
+		var cli mediaserver.ServerClient
+		switch tp {
+		case mediaserver.ServerTypeEmby:
+			cli = mediaserver.NewEmbyClient(scfg)
+		case mediaserver.ServerTypeJellyfin:
+			cli = mediaserver.NewJellyfinClient(scfg)
+		case mediaserver.ServerTypePlex:
+			cli = mediaserver.NewPlexClient(scfg)
+		default:
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "不支持的媒体服务器类型: " + tp})
+			return
+		}
+		start := time.Now()
+		testCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		defer cancel()
+		libs, err := cli.GetLibraries(testCtx)
+		if err != nil {
+			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "连接媒体服务器失败: " + err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, APIResponse{
+			Success: true,
+			Message: fmt.Sprintf("媒体服务器连接正常（共 %d 个媒体库）", len(libs)),
+			Data: map[string]any{
+				"ok":         true,
+				"libraries":  len(libs),
+				"latency_ms": time.Since(start).Milliseconds(),
+			},
+		})
+
+	default:
+		writeDetailError(w, http.StatusBadRequest, "不支持的测试目标类型")
+	}
 }

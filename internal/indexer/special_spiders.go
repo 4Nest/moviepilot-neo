@@ -198,6 +198,8 @@ func baseTorrentMeta(site *ResolvedSite) domain.TorrentInfo {
 		SiteCookie:           site.Runtime.Cookie,
 		SiteUA:               site.Runtime.UA,
 		SiteProxy:            site.Runtime.Proxy,
+		SitePublic:           site.Runtime.Public || site.Def.Public,
+		SiteDownloader:       site.Runtime.Downloader,
 		SiteOrder:            site.Runtime.Pri,
 		DownloadVolumeFactor: 1.0,
 		UploadVolumeFactor:   1.0,
