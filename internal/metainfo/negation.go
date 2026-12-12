@@ -27,6 +27,22 @@ var (
 	reTagInfoCutoff = regexp.MustCompile(
 		`(?i)(?:剧情简介|劇情簡介|简介|簡介|备注|備註|官组招人|官組招人|转发求种|轉發求種|招募)\s*[:：]?|(?:剧情|劇情)\s*[:：]`,
 	)
+	// 结构化元数据字段（类型/类别/主演/导演/编剧）：其后可能跟随 `/` 分隔的独立结构化季集声明（如 `类型: 动画 / 古装 / 第1季 完结 全24集`），
+	// 可按斜杠安全抢救纯季集片段，绝不放行自由叙述的「剧情简介/简介/备注/豆瓣」内容，也绝不污染中文片名！
+	reStructuredMetaCutoff = regexp.MustCompile(
+		`^(?:类型|類型|类别|類別|主演|演员|演員|导演|導演|编剧|編劇)\s*[:：]?`,
+	)
+	reStructuredTailSeasonEp = regexp.MustCompile(
+		`(?i)^(?:` +
+			`(?:第\s*[0-9一二三四五六七八九十百零两兩〇]+(?:\s*[-~～–—至]\s*第?\s*[0-9一二三四五六七八九十百零两兩〇]+)?\s*[季期]\s*)?` +
+			`(?:(?:完结|完結|全集|合集|已完结|已完結|更新完毕|更新完畢)\s*)*` +
+			`(?:(?:全|共)\s*[0-9一二三四五六七八九十百零两兩〇]+\s*[集话話期幕]|[0-9一二三四五六七八九十百零两兩〇]+\s*[集话話]\s*全)` +
+			`|` +
+			`(?:第\s*[0-9一二三四五六七八九十百零两兩〇]+(?:\s*[-~～–—至]\s*第?\s*[0-9一二三四五六七八九十百零两兩〇]+)?\s*[季集话話期幕](?:\s*(?:完结|完結|全集|合集|更新完毕|更新完畢))?)+` +
+			`|` +
+			`(?:S\d{1,2}\s*)?(?:EP?\d{1,4}(?:\s*[-~～–—]\s*EP?\d{1,4})?)` +
+			`)$`,
+	)
 	reDescNoiseSegment = regexp.MustCompile(
 		`(?i)预计|預計|计划|計劃|每周|每週|将于|將於|下周|下週|预告|預告|另见|另見|另附|附赠|附贈|前情|回顾|回顧|播出进度|更新至|更新到|招人|招募`,
 	)
@@ -263,21 +279,42 @@ func isolateSubtitleHeaderAndTags(subtitle string) (cleanSub string, tagSub stri
 			keptTag = append(keptTag, tSec)
 		}
 
-		// cleanSub 分支：遇到类型/类别/主演/导演/简介/豆瓣等说明前缀，直接截断其后长尾
+		// cleanSub 分支：遇到类型/类别/主演/导演/简介/豆瓣等说明前缀，先在前缀处截断保护片名零污染；
+		// 若命中的是「类型/类别/主演/导演/编剧」等斜杠分隔元数据段（非剧情简介/备注叙述长尾），
+		// 仅抢救后续以 `/` 分隔的严格独立结构化季集片段（如 `类型: 动画 / 古装 / 第1季 完结 全24集`），
+		// 并作为独立 `|` 段追加，既保住 `TotalEpisode`/`BeginSeason`/`BeginEpisode` 又绝不污染中文片名。
 		cSec := sec
+		var rescuedTail []string
 		if hasCutoff {
 			if loc := reDescInfoCutoff.FindStringIndex(cSec); loc != nil {
+				matchedHead := cSec[loc[0]:loc[1]]
+				tail := cSec[loc[1]:]
 				cSec = strings.TrimSpace(cSec[:loc[0]])
+				if reStructuredMetaCutoff.MatchString(matchedHead) && tail != "" {
+					if tloc := reTagInfoCutoff.FindStringIndex(tail); tloc != nil {
+						tail = tail[:tloc[0]]
+					}
+					for _, seg := range strings.Split(tail, "/") {
+						seg = strings.TrimSpace(strings.Trim(seg, "[]【】()（）* "))
+						if seg == "" || len([]rune(seg)) > 40 {
+							continue
+						}
+						if descNoiseAC.ContainsAny(seg) || reNegatedSeasonEp.MatchString(seg) {
+							continue
+						}
+						if reStructuredTailSeasonEp.MatchString(seg) {
+							rescuedTail = append(rescuedTail, seg)
+						}
+					}
+				}
 			}
 		}
-		if cSec == "" {
-			continue
+		if cSec != "" && !(hasNoise && strings.IndexByte(cSec, '/') < 0 && descNoiseAC.ContainsAny(cSec)) {
+			keptClean = append(keptClean, cSec)
 		}
-		// 若整段都是说明性噪声（如 "预计每周五更新" / "另附第一季"），跳过
-		if hasNoise && strings.IndexByte(cSec, '/') < 0 && descNoiseAC.ContainsAny(cSec) {
-			continue
+		if len(rescuedTail) > 0 {
+			keptClean = append(keptClean, strings.Join(rescuedTail, " / "))
 		}
-		keptClean = append(keptClean, cSec)
 	}
 	return strings.Join(keptClean, " | "), strings.Join(keptTag, " | ")
 }

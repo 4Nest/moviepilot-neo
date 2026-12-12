@@ -44,8 +44,8 @@ func (s *Server) registerSystemRoutes() {
 	s.mux.HandleFunc("GET /api/v1/system/settings/domains", s.RequireInteractiveAdmin(s.handleSettingsDomains))
 
 	s.mux.HandleFunc("GET /api/v1/system/setting/public/{key}", s.RequireUser(s.handleGetPublicSetting))
-	s.mux.HandleFunc("GET /api/v1/system/setting/{key}", s.RequireInteractiveAdmin(s.handleGetSetting))
-	s.mux.HandleFunc("POST /api/v1/system/setting/{key}", s.RequireInteractiveAdmin(s.handleSetSetting))
+	s.mux.HandleFunc("GET /api/v1/system/setting/{key}", s.RequireAdmin(s.handleGetSetting))
+	s.mux.HandleFunc("POST /api/v1/system/setting/{key}", s.RequireAdmin(s.handleSetSetting))
 
 	// 初始化向导（Setup Wizard v2：真实状态回显、跳过持久化、无损合并与连通性自检）
 	s.mux.HandleFunc("GET /api/v1/system/setup-wizard", s.RequireInteractiveAdmin(s.handleGetSetupWizard))
@@ -231,10 +231,44 @@ func sanitizePublicStorages(raw any) []map[string]any {
 	return out
 }
 
+// apiTokenAccessibleSettingKeys 定义允许管理员全局 API_TOKEN 读写的非凭证业务规则与词表配置白名单。
+// 凭证类、存储/下载器/媒体服/用户安全类及未知系统配置键仍严格要求交互式管理员 JWT 会话（Principal.Interactive == true）。
+var apiTokenAccessibleSettingKeys = map[string]bool{
+	"CUSTOMIDENTIFIERS":           true, // 自定义识别词
+	"CUSTOMRELEASEGROUPS":         true, // 自定义制作组
+	"CONTENTVARIANTRULES":         true, // 内容变体词表
+	"EPISODEFORMATRULES":          true, // 集数格式词表
+	"WORDSSYNCSOURCES":            true, // 远程词表同步源
+	"CUSTOMIZATION":               true, // 自定义占位符
+	"CUSTOMIZATIONMARKERS":        true, // 自定义标记词
+	"DEFAULTFILTERRULES":          true, // 默认过滤规则
+	"CUSTOMFILTERRULES":           true, // 自定义过滤规则
+	"STRUCTUREDFILTERPROFILES":    true, // 结构化过滤策略组
+	"SEARCHFILTERRULEGROUPS":      true, // 搜索过滤规则组
+	"SUBSCRIBEFILTERRULEGROUPS":   true, // 订阅过滤规则组
+	"BESTVERSIONFILTERRULEGROUPS": true, // 洗版过滤规则组
+	"USERFILTERRULEGROUPS":        true, // 用户过滤规则组
+	"TORRENTPRIORITY":             true, // 种子优先级
+	"SUBSCRIBECATEGORYRULES":      true, // 二级分类自动填充规则
+	"SUBSCRIBEDOWNLOADBACKFILL":   true, // 订阅下载后自动回填字段
+	"SUBSCRIBEDEFAULTSITES":       true, // 订阅默认站点
+	"RSSSITES":                    true, // RSS 站点列表
+	"SEARCHSITES":                 true, // 搜索站点列表
+}
+
+func isAPITokenAllowedSettingKey(key string) bool {
+	return apiTokenAccessibleSettingKeys[strings.ToUpper(strings.TrimSpace(key))]
+}
+
 func (s *Server) handleGetSetting(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	key := strings.TrimSpace(r.PathValue("key"))
 	upper := strings.ToUpper(key)
+	p, _ := PrincipalFromContext(ctx)
+	if p == nil || (!p.Interactive && !isAPITokenAllowedSettingKey(key)) {
+		writeDetailError(w, http.StatusForbidden, "该系统配置仅允许交互式管理员会话访问，API 令牌仅可读写识别词与过滤/订阅规则配置")
+		return
+	}
 	if config.SensitiveReadBlocklist[upper] || key == "AppPushCredentials" {
 		writeDetailError(w, http.StatusForbidden, "敏感安全配置不支持直接读取")
 		return
@@ -249,8 +283,8 @@ func (s *Server) handleGetSetting(w http.ResponseWriter, r *http.Request) {
 	} else if envVal, ok := s.deps.Config.GetRuntimeEnv(ctx, key); ok {
 		val = envVal
 	}
-	// 默认对任意嵌套结构化配置执行递归脱敏；仅交互式超管前端显式请求 ?reveal=1/all 时返回原文（仍严格拦截敏感黑名单）
-	if val != nil && !isRevealParam(r.URL.Query().Get("reveal")) {
+	// 默认对任意嵌套结构化配置执行递归脱敏；仅交互式超管前端显式请求 ?reveal=1/all 时返回原文（API 令牌永不解掩码）
+	if val != nil && (!p.Interactive || !isRevealParam(r.URL.Query().Get("reveal"))) {
 		val = config.MaskStructuredValue(key, val)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: map[string]any{"value": val}})
@@ -260,6 +294,11 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	key := strings.TrimSpace(r.PathValue("key"))
 	upper := strings.ToUpper(key)
+	p, _ := PrincipalFromContext(ctx)
+	if p == nil || (!p.Interactive && !isAPITokenAllowedSettingKey(key)) {
+		writeDetailError(w, http.StatusForbidden, "该系统配置仅允许交互式管理员会话修改，API 令牌仅可读写识别词与过滤/订阅规则配置")
+		return
+	}
 	if config.SensitiveWriteBlocklist[upper] {
 		writeDetailError(w, http.StatusForbidden, "安全配置项禁止通过接口修改")
 		return

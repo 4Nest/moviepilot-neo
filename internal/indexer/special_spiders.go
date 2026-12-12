@@ -39,6 +39,14 @@ type SpiderRegistry struct {
 
 	csrfMu    sync.RWMutex
 	csrfCache map[string]string // 按 domain 隔离 TNode CSRF Token 防串站
+
+	detailSubMu    sync.RWMutex
+	detailSubCache map[string]detailSubCacheEntry // 按 PageURL 缓存详情页完整副标题（防重复抓站）
+}
+
+type detailSubCacheEntry struct {
+	subtitle  string
+	expiresAt time.Time
 }
 
 // NewSpiderRegistry 注册全部 14 套专站 JSON/API 适配器 + Mikan/AniBT/Unit3D/Gazelle。
@@ -49,8 +57,9 @@ func NewSpiderRegistry(cli *http.Client, fs *FlareSolverrClient) *SpiderRegistry
 	r := &SpiderRegistry{
 		httpClient:   cli,
 		flareSolverr: fs,
-		adapters:     make(map[string]SiteSpiderAdapter),
-		csrfCache:    make(map[string]string),
+		adapters:       make(map[string]SiteSpiderAdapter),
+		csrfCache:      make(map[string]string),
+		detailSubCache: make(map[string]detailSubCacheEntry),
 	}
 	// 14 套专站适配器（严格对齐 moviepilot-neo SPIDER_PARSER_CLASSES）
 	r.register(&mtorrentAdapter{cli: cli})
@@ -87,6 +96,82 @@ func (r *SpiderRegistry) SupportedSpecialSpiders() []string {
 		out = append(out, a.Name())
 	}
 	return out
+}
+
+// FetchDetailSubtitle 按需抓取 PT 站点种子详情页（如 NexusPHP details.php）的完整副标题，
+// 用于解决彩虹岛等站点在 torrents.php 列表页服务端硬截断副标题（末尾 `..`）丢失 `| 第18集 |` 的问题。
+// 内置按 PageURL 1 小时缓存与 5 秒单次超时，避免对站点产生冗余请求。
+func (r *SpiderRegistry) FetchDetailSubtitle(ctx context.Context, tor domain.TorrentInfo) (string, error) {
+	if r == nil {
+		return "", nil
+	}
+	pageURL := strings.TrimSpace(tor.PageURL)
+	if pageURL == "" || (!strings.HasPrefix(pageURL, "http://") && !strings.HasPrefix(pageURL, "https://")) {
+		return "", nil
+	}
+	now := time.Now()
+	r.detailSubMu.RLock()
+	if ent, ok := r.detailSubCache[pageURL]; ok && now.Before(ent.expiresAt) {
+		r.detailSubMu.RUnlock()
+		return ent.subtitle, nil
+	}
+	r.detailSubMu.RUnlock()
+
+	qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(qCtx, http.MethodGet, pageURL, nil)
+	if err != nil {
+		return "", err
+	}
+	ua := strings.TrimSpace(tor.SiteUA)
+	if ua == "" {
+		ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	}
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+	if ck := strings.TrimSpace(tor.SiteCookie); ck != "" {
+		req.Header.Set("Cookie", ck)
+	}
+	cli := r.httpClient
+	if cli == nil {
+		cli = &http.Client{Timeout: 6 * time.Second}
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("详情页 HTTP %d", resp.StatusCode)
+	}
+	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if rerr != nil {
+		return "", rerr
+	}
+	body := string(raw)
+	if looksLikeLoginRedirect(body) {
+		return "", fmt.Errorf("详情页返回登录页")
+	}
+	sub := ExtractDetailPageSubtitle(body)
+	r.detailSubMu.Lock()
+	if len(r.detailSubCache) > 2048 {
+		for k, v := range r.detailSubCache {
+			if now.After(v.expiresAt) {
+				delete(r.detailSubCache, k)
+			}
+		}
+	}
+	ttl := time.Hour
+	if sub == "" {
+		ttl = 10 * time.Minute
+	}
+	r.detailSubCache[pageURL] = detailSubCacheEntry{
+		subtitle:  sub,
+		expiresAt: now.Add(ttl),
+	}
+	r.detailSubMu.Unlock()
+	return sub, nil
 }
 
 // SearchSite 自动按站点 parser/schema 路由至对应专站 JSON/API、公开 RSS 或通用 HTML CSS 爬虫。

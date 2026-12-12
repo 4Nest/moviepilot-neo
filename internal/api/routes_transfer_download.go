@@ -96,7 +96,7 @@ type downloadMediaOverlay struct {
 	SiteName      string
 }
 
-func (s *Server) resolveDownloadMediaOverlay(ctx context.Context, hash, torrentName string, histMap map[string]db.DownloadHistoryRow) *downloadMediaOverlay {
+func (s *Server) resolveDownloadMediaOverlay(ctx context.Context, dlName, hash, torrentName string, histMap map[string]db.DownloadHistoryRow) *downloadMediaOverlay {
 	normHash := strings.ToLower(strings.TrimSpace(hash))
 
 	// 1. 优先复用 downloadhistory 真实记录（1:1 对齐老 Neo _attach_download_history）
@@ -141,14 +141,51 @@ func (s *Server) resolveDownloadMediaOverlay(ctx context.Context, hash, torrentN
 				}
 			}
 		}
-		se := strings.TrimSpace(strings.TrimSpace(h.Seasons) + " " + strings.TrimSpace(h.Episodes))
+
+		seasonStr := strings.TrimSpace(h.Seasons)
+		epStr := strings.TrimSpace(h.Episodes)
+		isTV := domain.NormalizeMediaType(h.Type) == domain.MediaTypeTV || seasonStr != ""
+		if isTV && epStr == "" {
+			// 回退 1：从存量历史的种子名+副标题重新词法解析集号（修复历史订阅漏落盘 episodes）
+			candTitle := strings.TrimSpace(h.TorrentName)
+			if candTitle == "" {
+				candTitle = strings.TrimSpace(torrentName)
+			}
+			if candTitle != "" && s.deps.Recognizer != nil {
+				if pm, perr := s.deps.Recognizer.Parse(ctx, candTitle, h.TorrentDescription, nil, false); perr == nil && pm != nil {
+					pS, pE := formatParsedSeasonEpisodes(pm)
+					if seasonStr == "" && pS != "" {
+						seasonStr = pS
+					}
+					if pE != "" {
+						epStr = pE
+					}
+				}
+			}
+			// 回退 2：对裸季号（如 `S01`）活跃下载任务，查询下载器内选中的视频文件清单实时推导精确集号（带 5 分钟缓存）
+			if epStr == "" && dlName != "" && normHash != "" {
+				fS, fE := s.inferSeasonEpisodesFromDownloaderFiles(ctx, dlName, normHash, seasonStr)
+				if seasonStr == "" && fS != "" {
+					seasonStr = fS
+				}
+				if fE != "" {
+					epStr = fE
+				}
+			}
+			// 补全成功后回写 downloadhistory，后续刷新零额外开销
+			if epStr != "" && s.deps.DB != nil && h.ID > 0 {
+				_ = s.deps.DB.UpdateDownloadHistorySeasonEpisodes(ctx, h.ID, seasonStr, epStr)
+			}
+		}
+
+		se := strings.TrimSpace(seasonStr + " " + epStr)
 		return &downloadMediaOverlay{
 			TMDBID:        h.TMDBID,
 			Type:          h.Type,
 			Title:         h.Title,
 			Year:          h.Year,
-			Season:        h.Seasons,
-			Episode:       h.Episodes,
+			Season:        seasonStr,
+			Episode:       epStr,
 			SeasonEpisode: se,
 			Poster:        poster,
 			Backdrop:      backdrop,
@@ -161,6 +198,18 @@ func (s *Server) resolveDownloadMediaOverlay(ctx context.Context, hash, torrentN
 	if normHash != "" && s.deps.Cache != nil {
 		if cached, hit := s.deps.Cache.Get(cacheKey); hit {
 			if ov, ok := cached.(*downloadMediaOverlay); ok {
+				if ov != nil && domain.NormalizeMediaType(ov.Type) == domain.MediaTypeTV && ov.Episode == "" && dlName != "" && normHash != "" {
+					if fS, fE := s.inferSeasonEpisodesFromDownloaderFiles(ctx, dlName, normHash, ov.Season); fE != "" {
+						cp := *ov
+						if cp.Season == "" && fS != "" {
+							cp.Season = fS
+						}
+						cp.Episode = fE
+						cp.SeasonEpisode = strings.TrimSpace(cp.Season + " " + cp.Episode)
+						s.deps.Cache.Set(cacheKey, &cp, 30*time.Minute)
+						return &cp
+					}
+				}
 				return ov
 			}
 		}
@@ -177,20 +226,15 @@ func (s *Server) resolveDownloadMediaOverlay(ctx context.Context, hash, torrentN
 	} else if s.deps.Recognizer != nil {
 		parsed, _ = s.deps.Recognizer.Parse(ctx, torrentName, "", nil, false)
 	}
+	seasonStr, epStr := formatParsedSeasonEpisodes(parsed)
 	var ov *downloadMediaOverlay
 	if media != nil && strings.TrimSpace(media.Title) != "" {
-		seasonStr := ""
-		epStr := ""
-		if parsed != nil {
-			if parsed.BeginSeason != nil && *parsed.BeginSeason > 0 {
-				seasonStr = fmt.Sprintf("S%02d", *parsed.BeginSeason)
-			}
-			if parsed.BeginEpisode != nil && *parsed.BeginEpisode > 0 {
-				if parsed.EndEpisode != nil && *parsed.EndEpisode > *parsed.BeginEpisode {
-					epStr = fmt.Sprintf("E%02d-E%02d", *parsed.BeginEpisode, *parsed.EndEpisode)
-				} else {
-					epStr = fmt.Sprintf("E%02d", *parsed.BeginEpisode)
+		if media.Type == domain.MediaTypeTV && epStr == "" && dlName != "" && normHash != "" {
+			if fS, fE := s.inferSeasonEpisodesFromDownloaderFiles(ctx, dlName, normHash, seasonStr); fE != "" {
+				if seasonStr == "" && fS != "" {
+					seasonStr = fS
 				}
+				epStr = fE
 			}
 		}
 		ov = &downloadMediaOverlay{
@@ -205,13 +249,13 @@ func (s *Server) resolveDownloadMediaOverlay(ctx context.Context, hash, torrentN
 			Backdrop:      strings.TrimSpace(media.BackdropPath),
 		}
 	} else if parsed != nil && strings.TrimSpace(parsed.Title) != "" {
-		seasonStr := ""
-		epStr := ""
-		if parsed.BeginSeason != nil && *parsed.BeginSeason > 0 {
-			seasonStr = fmt.Sprintf("S%02d", *parsed.BeginSeason)
-		}
-		if parsed.BeginEpisode != nil && *parsed.BeginEpisode > 0 {
-			epStr = fmt.Sprintf("E%02d", *parsed.BeginEpisode)
+		if parsed.Type == domain.MediaTypeTV && epStr == "" && dlName != "" && normHash != "" {
+			if fS, fE := s.inferSeasonEpisodesFromDownloaderFiles(ctx, dlName, normHash, seasonStr); fE != "" {
+				if seasonStr == "" && fS != "" {
+					seasonStr = fS
+				}
+				epStr = fE
+			}
 		}
 		ov = &downloadMediaOverlay{
 			Type:          string(parsed.Type),
@@ -230,6 +274,137 @@ func (s *Server) resolveDownloadMediaOverlay(ctx context.Context, hash, torrentN
 		s.deps.Cache.Set(cacheKey, ov, ttl)
 	}
 	return ov
+}
+
+var downloadOverlayVideoExts = map[string]bool{
+	".mkv": true, ".mp4": true, ".ts": true, ".m2ts": true, ".avi": true,
+	".mov": true, ".wmv": true, ".flv": true, ".webm": true, ".rmvb": true, ".m4v": true,
+}
+
+func formatParsedSeasonEpisodes(pm *domain.ParsedMedia) (string, string) {
+	if pm == nil {
+		return "", ""
+	}
+	seasonStr := ""
+	if pm.BeginSeason != nil && *pm.BeginSeason > 0 {
+		seasonStr = fmt.Sprintf("S%02d", *pm.BeginSeason)
+	}
+	var eps []int
+	if len(pm.EpisodeList) > 0 {
+		eps = pm.EpisodeList
+	} else if pm.BeginEpisode != nil && *pm.BeginEpisode > 0 {
+		b := *pm.BeginEpisode
+		e := b
+		if pm.EndEpisode != nil && *pm.EndEpisode >= b && *pm.EndEpisode-b <= 500 {
+			e = *pm.EndEpisode
+		}
+		eps = make([]int, 0, e-b+1)
+		for i := b; i <= e; i++ {
+			eps = append(eps, i)
+		}
+	} else if pm.TotalEpisode > 0 && pm.TotalEpisode <= 500 {
+		eps = make([]int, 0, pm.TotalEpisode)
+		for i := 1; i <= pm.TotalEpisode; i++ {
+			eps = append(eps, i)
+		}
+	}
+	return seasonStr, chain.FormatEpisodesRange(eps)
+}
+
+func (s *Server) inferSeasonEpisodesFromDownloaderFiles(ctx context.Context, dlName, hash, knownSeason string) (string, string) {
+	if s.deps.Downloader == nil || s.deps.Recognizer == nil || dlName == "" || hash == "" {
+		return "", ""
+	}
+	cacheKey := "dl_files_se:" + dlName + ":" + strings.ToLower(strings.TrimSpace(hash))
+	if s.deps.Cache != nil {
+		if cached, hit := s.deps.Cache.Get(cacheKey); hit {
+			if pair, ok := cached.([2]string); ok {
+				return pair[0], pair[1]
+			}
+		}
+	}
+	drv, err := s.deps.Downloader.Get(dlName)
+	if err != nil || drv == nil {
+		return "", ""
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	files, ferr := drv.GetTorrentFiles(qCtx, hash)
+	cancel()
+	if ferr != nil || len(files) == 0 {
+		if s.deps.Cache != nil {
+			s.deps.Cache.Set(cacheKey, [2]string{"", ""}, 2*time.Minute)
+		}
+		return "", ""
+	}
+
+	var wantedVideos []downloader.TorrentFile
+	var allVideos []downloader.TorrentFile
+	for _, f := range files {
+		ext := strings.ToLower(path.Ext(f.Name))
+		if !downloadOverlayVideoExts[ext] {
+			continue
+		}
+		low := strings.ToLower(f.Name)
+		if strings.Contains(low, "/sample/") || strings.HasPrefix(strings.ToLower(path.Base(f.Name)), "sample") {
+			continue
+		}
+		allVideos = append(allVideos, f)
+		if f.Wanted {
+			wantedVideos = append(wantedVideos, f)
+		}
+	}
+	scanList := wantedVideos
+	if len(scanList) == 0 {
+		scanList = allVideos
+	}
+	if len(scanList) == 0 {
+		if s.deps.Cache != nil {
+			s.deps.Cache.Set(cacheKey, [2]string{"", ""}, 5*time.Minute)
+		}
+		return "", ""
+	}
+
+	wantSeasonNum := 0
+	if ks := strings.TrimPrefix(strings.ToUpper(strings.TrimSpace(knownSeason)), "S"); ks != "" {
+		wantSeasonNum, _ = strconv.Atoi(ks)
+	}
+	detectedSeasons := make(map[int]struct{})
+	var eps []int
+	for _, f := range scanList {
+		pm, perr := s.deps.Recognizer.Parse(ctx, f.Name, "", nil, true)
+		if perr != nil || pm == nil {
+			continue
+		}
+		if pm.BeginSeason != nil && *pm.BeginSeason > 0 {
+			if wantSeasonNum > 0 && *pm.BeginSeason != wantSeasonNum {
+				continue
+			}
+			detectedSeasons[*pm.BeginSeason] = struct{}{}
+		}
+		if len(pm.EpisodeList) > 0 {
+			eps = append(eps, pm.EpisodeList...)
+		} else if pm.BeginEpisode != nil && *pm.BeginEpisode > 0 {
+			b := *pm.BeginEpisode
+			e := b
+			if pm.EndEpisode != nil && *pm.EndEpisode >= b && *pm.EndEpisode-b <= 200 {
+				e = *pm.EndEpisode
+			}
+			for i := b; i <= e; i++ {
+				eps = append(eps, i)
+			}
+		}
+	}
+	outSeason := ""
+	if len(detectedSeasons) == 1 {
+		for sn := range detectedSeasons {
+			outSeason = fmt.Sprintf("S%02d", sn)
+		}
+	}
+	outEp := chain.FormatEpisodesRange(eps)
+	if s.deps.Cache != nil {
+		s.deps.Cache.Set(cacheKey, [2]string{outSeason, outEp}, 5*time.Minute)
+	}
+	return outSeason, outEp
 }
 
 func (s *Server) handleListDownloads(w http.ResponseWriter, r *http.Request) {
@@ -314,7 +489,7 @@ func (s *Server) handleListDownloads(w http.ResponseWriter, r *http.Request) {
 			"content_path": t.ContentPath,
 			"ratio":        t.Ratio,
 		}
-		if ov := s.resolveDownloadMediaOverlay(r.Context(), t.Hash, t.Name, histMap); ov != nil {
+		if ov := s.resolveDownloadMediaOverlay(r.Context(), e.dlName, t.Hash, t.Name, histMap); ov != nil {
 			mediaMap := map[string]any{
 				"tmdbid":    ov.TMDBID,
 				"type":      ov.Type,
@@ -922,6 +1097,23 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			}
 			if backdropURL == "" {
 				backdropURL = posterURL
+			}
+		}
+		// 若手动下单未提供完整季/集号，自动基于种子标题+副标题词法补齐 seasons 与 episodes
+		if (seasons == "" || episodes == "" || mediaType == "未知") && s.deps.Recognizer != nil && torrentName != "" {
+			if pm, perr := s.deps.Recognizer.Parse(r.Context(), torrentName, torrentDesc, nil, false); perr == nil && pm != nil {
+				if mediaType == "未知" && pm.Type != "" && pm.Type != domain.MediaTypeUnknown {
+					mediaType = string(pm.Type)
+				}
+				if domain.NormalizeMediaType(mediaType) == domain.MediaTypeTV || seasons != "" {
+					pS, pE := formatParsedSeasonEpisodes(pm)
+					if seasons == "" && pS != "" {
+						seasons = pS
+					}
+					if episodes == "" && pE != "" {
+						episodes = pE
+					}
+				}
 			}
 		}
 		if posterURL == "" && tmdbID > 0 && s.deps.Metadata != nil {

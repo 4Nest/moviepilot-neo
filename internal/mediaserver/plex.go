@@ -8,6 +8,9 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,9 +32,15 @@ type PlexClient struct {
 	baseURL    string
 	httpClient *http.Client
 
-	mu        sync.RWMutex
-	sections  []PlexSection
-	machineID string
+	mu            sync.RWMutex
+	sections      []PlexSection
+	machineID     string
+	sectionCache  map[string]plexSectionCacheEntry
+}
+
+type plexSectionCacheEntry struct {
+	items     []MediaItem
+	expiresAt time.Time
 }
 
 func NewPlexClient(cfg ServerConfig) *PlexClient {
@@ -465,4 +474,338 @@ func (c *PlexClient) RefreshByPaths(ctx context.Context, paths []string) error {
 // RefreshRoot 兜底刷新所有 Plex 媒体库。
 func (c *PlexClient) RefreshRoot(ctx context.Context) error {
 	return c.doRequest(ctx, http.MethodGet, "/library/sections/all/refresh", nil)
+}
+
+var (
+	rePlexGUIDTMDB = regexp.MustCompile(`(?i)(?:tmdb|themoviedb)://(\d+)`)
+	rePlexGUIDIMDB = regexp.MustCompile(`(?i)imdb://(tt\d+)`)
+	rePlexGUIDTVDB = regexp.MustCompile(`(?i)(?:tvdb|thetvdb)://(\d+)`)
+)
+
+func parsePlexProviderIDs(primaryGUID string, guids []struct {
+	ID string `json:"id"`
+}) (tmdbID int, imdbID string, tvdbID string) {
+	scan := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		if tmdbID == 0 {
+			if m := rePlexGUIDTMDB.FindStringSubmatch(raw); len(m) >= 2 {
+				tmdbID, _ = strconv.Atoi(m[1])
+			}
+		}
+		if imdbID == "" {
+			if m := rePlexGUIDIMDB.FindStringSubmatch(raw); len(m) >= 2 {
+				imdbID = m[1]
+			}
+		}
+		if tvdbID == "" {
+			if m := rePlexGUIDTVDB.FindStringSubmatch(raw); len(m) >= 2 {
+				tvdbID = m[1]
+			}
+		}
+	}
+	for _, g := range guids {
+		scan(g.ID)
+	}
+	scan(primaryGUID)
+	return tmdbID, imdbID, tvdbID
+}
+
+// listSectionItems 拉取单个 Plex 分区的全部顶级条目（带 includeGuids=1 以识别 TMDB/IMDb/TVDB）。
+func (c *PlexClient) listSectionItems(ctx context.Context, sec PlexSection, useCache bool) ([]MediaItem, error) {
+	now := time.Now()
+	if useCache {
+		c.mu.RLock()
+		if ent, ok := c.sectionCache[sec.Key]; ok && now.Before(ent.expiresAt) {
+			cp := make([]MediaItem, len(ent.items))
+			copy(cp, ent.items)
+			c.mu.RUnlock()
+			return cp, nil
+		}
+		c.mu.RUnlock()
+	}
+
+	const pageSize = 200
+	var all []MediaItem
+	for start := 0; ; start += pageSize {
+		if ctx.Err() != nil {
+			return all, ctx.Err()
+		}
+		var resp struct {
+			MediaContainer struct {
+				TotalSize int `json:"totalSize"`
+				Size      int `json:"size"`
+				Metadata  []struct {
+					RatingKey     string `json:"ratingKey"`
+					Type          string `json:"type"`
+					Title         string `json:"title"`
+					OriginalTitle string `json:"originalTitle"`
+					Year          int    `json:"year"`
+					GUID          string `json:"guid"`
+					Guid          []struct {
+						ID string `json:"id"`
+					} `json:"Guid"`
+					Media []struct {
+						Part []struct {
+							File string `json:"file"`
+						} `json:"Part"`
+					} `json:"Media"`
+					Location []struct {
+						Path string `json:"path"`
+					} `json:"Location"`
+				} `json:"Metadata"`
+			} `json:"MediaContainer"`
+		}
+		q := fmt.Sprintf("/library/sections/%s/all?includeGuids=1&X-Plex-Container-Start=%d&X-Plex-Container-Size=%d",
+			url.PathEscape(sec.Key), start, pageSize)
+		if err := c.doRequest(ctx, http.MethodGet, q, &resp); err != nil {
+			return nil, err
+		}
+		for _, md := range resp.MediaContainer.Metadata {
+			if strings.TrimSpace(md.RatingKey) == "" {
+				continue
+			}
+			tmdbID, imdbID, tvdbID := parsePlexProviderIDs(md.GUID, md.Guid)
+			yr := ""
+			if md.Year > 0 {
+				yr = strconv.Itoa(md.Year)
+			}
+			itemPath := ""
+			if len(md.Media) > 0 && len(md.Media[0].Part) > 0 {
+				itemPath = md.Media[0].Part[0].File
+			} else if len(md.Location) > 0 {
+				itemPath = md.Location[0].Path
+			}
+			fallbackType := domain.MediaTypeMovie
+			if sec.Type == "show" || strings.EqualFold(md.Type, "show") {
+				fallbackType = domain.MediaTypeTV
+			}
+			libName := strings.TrimSpace(sec.Title)
+			if libName == "" {
+				libName = sec.Key
+			}
+			all = append(all, MediaItem{
+				Server:        c.cfg.Name,
+				LibraryID:     libName,
+				ItemID:        md.RatingKey,
+				ItemType:      normalizeCanonicalMediaItemType(md.Type, fallbackType),
+				Title:         md.Title,
+				OriginalTitle: md.OriginalTitle,
+				Year:          yr,
+				TMDBID:        tmdbID,
+				IMDBID:        imdbID,
+				TVDBID:        tvdbID,
+				Path:          itemPath,
+			})
+		}
+		got := len(resp.MediaContainer.Metadata)
+		if got < pageSize || (resp.MediaContainer.TotalSize > 0 && start+got >= resp.MediaContainer.TotalSize) {
+			break
+		}
+	}
+
+	c.mu.Lock()
+	if c.sectionCache == nil {
+		c.sectionCache = make(map[string]plexSectionCacheEntry)
+	}
+	cp := make([]MediaItem, len(all))
+	copy(cp, all)
+	c.sectionCache[sec.Key] = plexSectionCacheEntry{
+		items:     cp,
+		expiresAt: now.Add(60 * time.Second),
+	}
+	c.mu.Unlock()
+	return all, nil
+}
+
+// GetShowSeasonEpisodes 实时拉取 Plex 指定剧集的全部已入库单集，返回季号 -> 升序去重集号映射。
+func (c *PlexClient) GetShowSeasonEpisodes(ctx context.Context, ratingKey string) (map[int][]int, error) {
+	key := PlexRatingKey(ratingKey)
+	if key == "" {
+		safeID, err := SanitizeItemID(ratingKey)
+		if err != nil {
+			return nil, err
+		}
+		key = safeID
+	}
+	var resp struct {
+		MediaContainer struct {
+			Metadata []struct {
+				Type        string `json:"type"`
+				ParentIndex *int   `json:"parentIndex"`
+				Index       *int   `json:"index"`
+			} `json:"Metadata"`
+		} `json:"MediaContainer"`
+	}
+	if err := c.doRequest(ctx, http.MethodGet, "/library/metadata/"+key+"/allLeaves", &resp); err != nil {
+		return nil, err
+	}
+	seasonSets := make(map[int]map[int]struct{})
+	for _, ep := range resp.MediaContainer.Metadata {
+		if ep.Index == nil || *ep.Index <= 0 {
+			continue
+		}
+		season := 1
+		if ep.ParentIndex != nil && *ep.ParentIndex >= 0 {
+			season = *ep.ParentIndex
+		}
+		set := seasonSets[season]
+		if set == nil {
+			set = make(map[int]struct{})
+			seasonSets[season] = set
+		}
+		set[*ep.Index] = struct{}{}
+	}
+	out := make(map[int][]int, len(seasonSets))
+	for s, set := range seasonSets {
+		list := make([]int, 0, len(set))
+		for e := range set {
+			list = append(list, e)
+		}
+		sort.Ints(list)
+		out[s] = list
+	}
+	return out, nil
+}
+
+func (c *PlexClient) allowedSyncSections(secs []PlexSection) []PlexSection {
+	if len(c.cfg.SyncLibraries) == 0 {
+		return secs
+	}
+	allowed := make(map[string]struct{}, len(c.cfg.SyncLibraries))
+	for _, id := range c.cfg.SyncLibraries {
+		if t := strings.TrimSpace(id); t != "" {
+			allowed[t] = struct{}{}
+		}
+	}
+	if len(allowed) == 0 {
+		return secs
+	}
+	out := make([]PlexSection, 0, len(secs))
+	for _, sec := range secs {
+		if _, okKey := allowed[sec.Key]; okKey {
+			out = append(out, sec)
+			continue
+		}
+		if _, okTitle := allowed[sec.Title]; okTitle {
+			out = append(out, sec)
+		}
+	}
+	return out
+}
+
+// FindMediaPresence 按 TMDBID / IMDbID（无外部 ID 时回退精确标题+年份）实时查询 Plex 媒体库存在状态。
+func (c *PlexClient) FindMediaPresence(
+	ctx context.Context,
+	mtype domain.MediaType,
+	tmdbID int,
+	imdbID string,
+	title string,
+	year string,
+) (MediaPresence, error) {
+	secs, err := c.FetchSections(ctx)
+	if err != nil {
+		return MediaPresence{}, err
+	}
+	wantSecType := "movie"
+	if mtype == domain.MediaTypeTV {
+		wantSecType = "show"
+	}
+	wantIMDB := strings.TrimSpace(imdbID)
+	wantTitle := strings.ToLower(strings.TrimSpace(title))
+	wantYear := strings.TrimSpace(year)
+	if len(wantYear) > 4 {
+		wantYear = wantYear[:4]
+	}
+
+	res := MediaPresence{
+		QueriedAny:     true,
+		SeasonEpisodes: make(map[int][]int),
+	}
+	var matched []MediaItem
+	seen := make(map[string]struct{})
+	for _, sec := range c.allowedSyncSections(secs) {
+		if sec.Type != wantSecType {
+			continue
+		}
+		items, lerr := c.listSectionItems(ctx, sec, true)
+		if lerr != nil {
+			continue
+		}
+		for _, it := range items {
+			hit := false
+			if tmdbID > 0 && it.TMDBID == tmdbID {
+				hit = true
+			} else if wantIMDB != "" && strings.EqualFold(it.IMDBID, wantIMDB) {
+				hit = true
+			} else if tmdbID <= 0 && wantTitle != "" {
+				if (strings.EqualFold(strings.TrimSpace(it.Title), wantTitle) ||
+					strings.EqualFold(strings.TrimSpace(it.OriginalTitle), wantTitle)) &&
+					(wantYear == "" || it.Year == "" || it.Year == wantYear) {
+					hit = true
+				}
+			}
+			if !hit {
+				continue
+			}
+			if _, dup := seen[it.ItemID]; dup {
+				continue
+			}
+			seen[it.ItemID] = struct{}{}
+			matched = append(matched, it)
+		}
+	}
+	if len(matched) == 0 {
+		return res, nil
+	}
+	if mtype == domain.MediaTypeMovie {
+		res.MovieExists = true
+		res.MatchedItems = matched
+		return res, nil
+	}
+	for i := range matched {
+		if eps, eerr := c.GetShowSeasonEpisodes(ctx, matched[i].ItemID); eerr == nil {
+			matched[i].SeasonInfo = eps
+			mergeSeasonEpisodesMap(res.SeasonEpisodes, eps)
+		}
+	}
+	res.MatchedItems = matched
+	return res, nil
+}
+
+// ListAllMediaItemsWithSeasons 拉取 Plex 全部启用同步库的电影与剧集季集快照，写入 mediaserveritem。
+func (c *PlexClient) ListAllMediaItemsWithSeasons(ctx context.Context) ([]MediaItem, error) {
+	secs, err := c.FetchSections(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var all []MediaItem
+	seen := make(map[string]struct{})
+	for _, sec := range c.allowedSyncSections(secs) {
+		if sec.Type != "movie" && sec.Type != "show" {
+			continue
+		}
+		items, lerr := c.listSectionItems(ctx, sec, false)
+		if lerr != nil {
+			return all, lerr
+		}
+		for _, it := range items {
+			if _, dup := seen[it.ItemID]; dup {
+				continue
+			}
+			seen[it.ItemID] = struct{}{}
+			if sec.Type == "show" || it.ItemType == string(domain.MediaTypeTV) {
+				it.ItemType = string(domain.MediaTypeTV)
+				if eps, eerr := c.GetShowSeasonEpisodes(ctx, it.ItemID); eerr == nil {
+					it.SeasonInfo = eps
+				}
+			} else {
+				it.ItemType = string(domain.MediaTypeMovie)
+			}
+			all = append(all, it)
+		}
+	}
+	return all, nil
 }

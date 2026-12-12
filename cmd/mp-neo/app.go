@@ -449,6 +449,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	}
 	dlAdapter := chain.NewDownloaderDispatcherAdapter(dlMgr).
 		WithHistoryDB(database).
+		WithRecognizer(recognizer).
 		WithLogger(logMgr.Logger(domain.ScopeDownload)).
 		WithDownloadDirResolver(func(rctx context.Context, sub *chain.SubscribeRecord, _ domain.TorrentInfo) string {
 			if sub == nil {
@@ -582,9 +583,10 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		Filter:      torrentFilter,
 		StrmStore:   database,
 		PluginHooks: pluginHooks,
-		Events:      bus,
-		SubLock:     subLock,
-		NowFunc:     subNowFunc,
+		Events:                bus,
+		SubLock:               subLock,
+		DetailSubtitleFetcher: spiderReg.FetchDetailSubtitle,
+		NowFunc:               subNowFunc,
 		Logger:      logMgr.Logger(domain.ScopeSubscribe),
 		DefaultSiteIDs: func(c context.Context) []int64 {
 			if ids, _ := loadRssSiteIDsFromDB(c, database, siteChain); len(ids) > 0 {

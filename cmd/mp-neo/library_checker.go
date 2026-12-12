@@ -75,7 +75,7 @@ func (c *dbAndMediaServerLibraryChecker) CheckLibraryPresence(ctx context.Contex
 	return out, nil
 }
 
-// syncAllMediaServersToDB 全量同步已启用 Emby/Jellyfin 媒体服务器的电影与剧集季集快照至 mediaserveritem。
+// syncAllMediaServersToDB 全量同步已启用 Emby/Jellyfin/Plex 媒体服务器的电影与剧集季集快照至 mediaserveritem。
 func syncAllMediaServersToDB(
 	ctx context.Context,
 	msMgr *mediaserver.Manager,
@@ -90,14 +90,14 @@ func syncAllMediaServersToDB(
 	}
 	totalSynced := 0
 	for _, cli := range msMgr.ListClients() {
-		ec, ok := cli.(*mediaserver.EmbyJellyfinClient)
+		syncer, ok := cli.(mediaserver.MediaLibrarySyncer)
 		if !ok {
 			continue
 		}
-		items, err := ec.ListAllMediaItemsWithSeasons(ctx)
+		items, err := syncer.ListAllMediaItemsWithSeasons(ctx)
 		if err != nil {
 			if sysLog != nil {
-				sysLog.WarnContext(ctx, "同步媒体服务器条目失败", "server", ec.Config().Name, "error", err.Error())
+				sysLog.WarnContext(ctx, "同步媒体服务器条目失败", "server", cli.Config().Name, "error", err.Error())
 			}
 			continue
 		}
@@ -107,7 +107,7 @@ func syncAllMediaServersToDB(
 		rows := convertMediaItemsToDBRows(items)
 		if uerr := database.UpsertMediaServerItems(ctx, rows); uerr != nil {
 			if sysLog != nil {
-				sysLog.WarnContext(ctx, "写入 mediaserveritem 失败", "server", ec.Config().Name, "error", uerr.Error())
+				sysLog.WarnContext(ctx, "写入 mediaserveritem 失败", "server", cli.Config().Name, "error", uerr.Error())
 			}
 			continue
 		}

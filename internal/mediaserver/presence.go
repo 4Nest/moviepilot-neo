@@ -311,14 +311,14 @@ func (m *Manager) FindMediaPresence(
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, cli := range clients {
-		ec, ok := cli.(*EmbyJellyfinClient)
+		finder, ok := cli.(MediaPresenceFinder)
 		if !ok {
 			continue
 		}
 		wg.Add(1)
-		go func(c *EmbyJellyfinClient) {
+		go func(f MediaPresenceFinder) {
 			defer wg.Done()
-			p, err := c.FindMediaPresence(ctx, mtype, tmdbID, imdbID, title, year)
+			p, err := f.FindMediaPresence(ctx, mtype, tmdbID, imdbID, title, year)
 			if err != nil {
 				return
 			}
@@ -332,7 +332,7 @@ func (m *Manager) FindMediaPresence(
 			mergeSeasonEpisodesMap(out.SeasonEpisodes, p.SeasonEpisodes)
 			out.MatchedItems = append(out.MatchedItems, p.MatchedItems...)
 			mu.Unlock()
-		}(ec)
+		}(finder)
 	}
 	wg.Wait()
 	return out
