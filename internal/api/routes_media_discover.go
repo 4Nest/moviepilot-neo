@@ -570,7 +570,15 @@ func (s *Server) handleCatalogQuery(w http.ResponseWriter, r *http.Request, isRe
 	} else {
 		items, err = s.deps.Metadata.Discover(r.Context(), req)
 	}
-	if err != nil || items == nil {
+	if err != nil {
+		if !isRecommend {
+			writeDetailError(w, http.StatusBadGateway, "上游数据源暂时不可用: "+err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+	if items == nil {
 		writeJSON(w, http.StatusOK, []any{})
 		return
 	}
@@ -586,7 +594,11 @@ func (s *Server) handleBangumiCalendar(w http.ResponseWriter, r *http.Request) {
 		Sources:  []string{metadata.SourceBangumi},
 		Category: "calendar",
 	})
-	if err != nil || items == nil {
+	if err != nil {
+		writeDetailError(w, http.StatusBadGateway, "Bangumi 每日放送数据源暂时不可用: "+err.Error())
+		return
+	}
+	if items == nil {
 		writeJSON(w, http.StatusOK, []any{})
 		return
 	}

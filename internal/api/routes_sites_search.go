@@ -122,6 +122,24 @@ func decodeSiteRowFlexible(r *http.Request) (db.SiteRow, error) {
 			raw["is_active"] = x == "1" || strings.EqualFold(x, "true")
 		}
 	}
+	if v, ok := raw["note"]; ok {
+		switch x := v.(type) {
+		case string:
+			trimmed := strings.TrimSpace(x)
+			if trimmed == "" || trimmed == "{}" {
+				raw["note"] = map[string]any{}
+			} else {
+				var parsed map[string]any
+				if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil && parsed != nil {
+					raw["note"] = parsed
+				} else {
+					raw["note"] = map[string]any{"raw": trimmed}
+				}
+			}
+		case nil:
+			delete(raw, "note")
+		}
+	}
 	b, err := json.Marshal(raw)
 	if err != nil {
 		return db.SiteRow{}, err
@@ -135,8 +153,12 @@ func decodeSiteRowFlexible(r *http.Request) (db.SiteRow, error) {
 
 func (s *Server) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 	row, err := decodeSiteRowFlexible(r)
-	if err != nil || strings.TrimSpace(row.Name) == "" {
-		writeDetailError(w, http.StatusBadRequest, "站点参数无效")
+	if err != nil {
+		writeDetailError(w, http.StatusBadRequest, "站点参数无效: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(row.Name) == "" {
+		writeDetailError(w, http.StatusBadRequest, "站点名称不能为空")
 		return
 	}
 	row.ID = 0
@@ -153,8 +175,12 @@ func (s *Server) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateSite(w http.ResponseWriter, r *http.Request) {
 	row, err := decodeSiteRowFlexible(r)
-	if err != nil || row.ID <= 0 {
-		writeDetailError(w, http.StatusBadRequest, "站点更新参数无效")
+	if err != nil {
+		writeDetailError(w, http.StatusBadRequest, "站点更新参数无效: "+err.Error())
+		return
+	}
+	if row.ID <= 0 {
+		writeDetailError(w, http.StatusBadRequest, "站点 ID 无效")
 		return
 	}
 	// 保留掩码凭据原值，防止前端编辑其他字段时把 Cookie/APIKey/Token 覆盖成星号

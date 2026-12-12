@@ -1006,7 +1006,7 @@ func (e *CleanEngine) Execute(plan CleanPlan, deleter func(downloader, hash stri
 		res.Errors = []string{}
 	}
 	if dryRun {
-		res.Message = fmt.Sprintf("干跑预览：命中 %d 个种子", len(res.Candidates))
+		res.Message = fmt.Sprintf("Dry-Run 模拟预演：命中 %d 个种子", len(res.Candidates))
 		return res
 	}
 	for _, cand := range plan.Candidates {

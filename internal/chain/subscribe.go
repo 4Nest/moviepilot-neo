@@ -3387,6 +3387,26 @@ func normalizeSubscribeSeasonForDedup(s *SubscribeRecord) int {
 	return s.Season
 }
 
+func sameInt64Set(a, b []int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	m := make(map[int64]int, len(a))
+	for _, v := range a {
+		m[v]++
+	}
+	for _, v := range b {
+		if m[v] <= 0 {
+			return false
+		}
+		m[v]--
+	}
+	return true
+}
+
 func normalizeSubscribeEpisodeGroup(eg *string) string {
 	if eg == nil {
 		return ""
@@ -3399,7 +3419,10 @@ func (c *SubscribeChain) findDuplicateSubscribe(ctx context.Context, sub *Subscr
 		return nil, nil
 	}
 	doubanID := strings.TrimSpace(sub.DoubanID)
-	if sub.TMDBID <= 0 && doubanID == "" && sub.BangumiID <= 0 {
+	hasExternalID := sub.TMDBID > 0 || doubanID != "" || sub.BangumiID > 0
+	wantName := strings.TrimSpace(sub.Name)
+	wantYear := strings.TrimSpace(sub.Year)
+	if !hasExternalID && wantName == "" {
 		return nil, nil
 	}
 	var (
@@ -3424,11 +3447,27 @@ func (c *SubscribeChain) findDuplicateSubscribe(ctx context.Context, sub *Subscr
 		if domain.NormalizeMediaType(string(ex.Type)) != wantType {
 			continue
 		}
-		sameID := (sub.TMDBID > 0 && ex.TMDBID == sub.TMDBID) ||
-			(doubanID != "" && strings.EqualFold(strings.TrimSpace(ex.DoubanID), doubanID)) ||
-			(sub.BangumiID > 0 && ex.BangumiID == sub.BangumiID)
-		if !sameID {
-			continue
+		if hasExternalID {
+			sameID := (sub.TMDBID > 0 && ex.TMDBID == sub.TMDBID) ||
+				(doubanID != "" && strings.EqualFold(strings.TrimSpace(ex.DoubanID), doubanID)) ||
+				(sub.BangumiID > 0 && ex.BangumiID == sub.BangumiID)
+			if !sameID {
+				continue
+			}
+		} else {
+			// 手填新建（无外部媒体 ID）时回退按「规范化片名 + 年份」兜底防重；
+			// 若两者均无外部 ID 且显式绑定了不同站点集合，则允许分站并行订阅。
+			if !strings.EqualFold(strings.TrimSpace(ex.Name), wantName) {
+				continue
+			}
+			exYear := strings.TrimSpace(ex.Year)
+			if wantYear != "" && exYear != "" && wantYear != exYear {
+				continue
+			}
+			exHasExternalID := ex.TMDBID > 0 || strings.TrimSpace(ex.DoubanID) != "" || ex.BangumiID > 0
+			if !exHasExternalID && !sameInt64Set(sub.Sites, ex.Sites) {
+				continue
+			}
 		}
 		if normalizeSubscribeSeasonForDedup(ex) != wantSeason {
 			continue

@@ -343,6 +343,7 @@ func NewManager(cfg Config) (*Manager, error) {
 	}
 
 	m.loadAckState()
+	m.seedNextSeqFromDisk()
 
 	for _, sc := range domain.CoreLogScopes() {
 		m.rings[sc] = newScopeRing(cfg.RingCapacity)

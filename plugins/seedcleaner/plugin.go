@@ -16,10 +16,11 @@ import (
 
 // SeedCleanerPlugin 实现 SeedCleaner 保种删种管家 Go 外挂插件。
 type SeedCleanerPlugin struct {
-	mu      sync.RWMutex
-	cfg     Config
-	host    *pluginsdk.HostClient
-	runLock sync.Mutex
+	mu         sync.RWMutex
+	cfg        Config
+	host       *pluginsdk.HostClient
+	runLock    sync.Mutex
+	lastDryRun *CleanRunResult
 }
 
 // NewPlugin 创建默认未启用自动清理的 SeedCleaner 插件实例。
@@ -159,8 +160,29 @@ func (p *SeedCleanerPlugin) HandleAction(ctx context.Context, req *pluginsdk.Act
 		return p.apiImportTemplates(ctx, req)
 	case req.Action == "/regex/test" && req.Method == http.MethodPost:
 		return p.apiRegexTest(req)
+	case req.Action == "/dry-run" && req.Method == http.MethodGet:
+		p.mu.RLock()
+		last := p.lastDryRun
+		p.mu.RUnlock()
+		if last != nil {
+			return pluginsdk.JSON(http.StatusOK, pluginsdk.APIResponse{Success: last.Success, Message: last.Message, Data: last})
+		}
+		empty := CleanRunResult{
+			Success:    true,
+			DryRun:     true,
+			Message:    "尚未执行 Dry-Run 模拟预演",
+			Candidates: []CleanCandidate{},
+			Deleted:    []CleanCandidate{},
+			Failed:     []CleanCandidate{},
+			Errors:     []string{},
+		}
+		return pluginsdk.JSON(http.StatusOK, pluginsdk.APIResponse{Success: true, Message: empty.Message, Data: empty})
 	case req.Action == "/dry-run" && req.Method == http.MethodPost:
 		res := p.RunCleanup(ctx, true)
+		p.mu.Lock()
+		cp := res
+		p.lastDryRun = &cp
+		p.mu.Unlock()
 		return pluginsdk.JSON(http.StatusOK, pluginsdk.APIResponse{Success: res.Success, Message: res.Message, Data: res})
 	case req.Action == "/run" && req.Method == http.MethodPost:
 		res := p.RunCleanup(ctx, false)

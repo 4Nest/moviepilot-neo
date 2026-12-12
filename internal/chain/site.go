@@ -422,7 +422,15 @@ func (c *SiteChain) FetchRSSFeeds(ctx context.Context, siteIDs []int64, maxConcu
 	}
 	if len(targets) == 0 {
 		if c.logger != nil {
-			c.logger.DebugContext(ctx, "无可用的 RSS 订阅站点，跳过抓取")
+			skippedPrivate := c.countAuthSkippedRSSSites(ctx, siteIDs)
+			if skippedPrivate > 0 {
+				c.logger.WarnContext(ctx,
+					fmt.Sprintf("已配置 %d 个 RSS 私有站点，因尚未完成站点认证被跳过（若为公开 BT/RSS 站点，请在站点编辑中开启「公开站点」）", skippedPrivate),
+					"skipped_private_sites", skippedPrivate,
+				)
+			} else {
+				c.logger.DebugContext(ctx, "无可用的 RSS 订阅站点，跳过抓取")
+			}
 		}
 		return nil, nil
 	}
@@ -495,6 +503,41 @@ func (c *SiteChain) FetchRSSFeeds(ctx context.Context, siteIDs []int64, maxConcu
 		}
 	}
 	return all, nil
+}
+
+// countAuthSkippedRSSSites 统计因 authLevel < 2 未通过认证而被跳过、但实际已启用且配置了 RSS 的私有站点数量。
+func (c *SiteChain) countAuthSkippedRSSSites(ctx context.Context, filterSiteIDs []int64) int {
+	if c.repo == nil {
+		return 0
+	}
+	authLevel := 1
+	if c.auth != nil {
+		authLevel = c.auth.AuthLevel(ctx)
+	}
+	if authLevel >= 2 {
+		return 0
+	}
+	sites, err := c.repo.ListActiveSites(ctx)
+	if err != nil {
+		return 0
+	}
+	allowSet := make(map[int64]struct{}, len(filterSiteIDs))
+	for _, id := range filterSiteIDs {
+		allowSet[id] = struct{}{}
+	}
+	skipped := 0
+	for _, st := range sites {
+		if !st.IsActive || st.Public || strings.TrimSpace(st.RSS) == "" {
+			continue
+		}
+		if len(allowSet) > 0 {
+			if _, ok := allowSet[st.ID]; !ok {
+				continue
+			}
+		}
+		skipped++
+	}
+	return skipped
 }
 
 // defaultPublicSiteRSS 为未手工填写 Runtime.RSS 的已知公开 BT 站返回默认公共 RSS 订阅源，

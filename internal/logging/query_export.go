@@ -195,12 +195,17 @@ func (m *Manager) Query(params domain.LogQueryParams) (QueryResult, error) {
 	ring := m.getOrCreateRing(normScope)
 	memDesc := ring.snapshotDesc()
 
-	seenSeq := make(map[int64]bool, limit+16)
+	type recDedupKey struct {
+		tsMs int64
+		seq  int64
+	}
+	seenKey := make(map[recDedupKey]bool, limit+16)
 	results := make([]domain.LogRecord, 0, limit+1)
 
 	collect := func(recs []domain.LogRecord) bool {
 		for _, rec := range recs {
-			if seenSeq[rec.Seq] {
+			dk := recDedupKey{tsMs: rec.TimestampMs, seq: rec.Seq}
+			if seenKey[dk] {
 				continue
 			}
 			if params.BeforeSeq > 0 && rec.Seq >= params.BeforeSeq {
@@ -212,7 +217,7 @@ func (m *Manager) Query(params domain.LogQueryParams) (QueryResult, error) {
 			if !MatchRecord(rec, params) {
 				continue
 			}
-			seenSeq[rec.Seq] = true
+			seenKey[dk] = true
 			results = append(results, rec)
 			if len(results) > limit {
 				return true
@@ -235,6 +240,14 @@ func (m *Manager) Query(params domain.LogQueryParams) (QueryResult, error) {
 			}
 		}
 	}
+
+	// 严格按时间戳倒序（同毫秒按 Seq 倒序）排列，彻底消除跨重启或多文件段拼接造成的时间倒挂
+	sort.SliceStable(results, func(i, j int) bool {
+		if results[i].TimestampMs != results[j].TimestampMs {
+			return results[i].TimestampMs > results[j].TimestampMs
+		}
+		return results[i].Seq > results[j].Seq
+	})
 
 	hasMore := false
 	if len(results) > limit {
@@ -577,6 +590,35 @@ func (m *Manager) listScopeFilesNewestFirst(scope string) []string {
 		out[i] = item.path
 	}
 	return out
+}
+
+// seedNextSeqFromDisk 启动时从现有活跃日志文件末尾恢复最大 Seq，确保进程重启后 Seq 持续单调递增不撞车。
+func (m *Manager) seedNextSeqFromDisk() {
+	if m.scopesDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(m.scopesDir)
+	if err != nil {
+		return
+	}
+	var maxSeq int64
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+			continue
+		}
+		recs, rerr := readLogFileDesc(filepath.Join(m.scopesDir, e.Name()))
+		if rerr != nil {
+			continue
+		}
+		for _, rec := range recs {
+			if rec.Seq > maxSeq {
+				maxSeq = rec.Seq
+			}
+		}
+	}
+	if maxSeq > m.nextSeq.Load() {
+		m.nextSeq.Store(maxSeq)
+	}
 }
 
 func readLogFileDesc(path string) ([]domain.LogRecord, error) {
