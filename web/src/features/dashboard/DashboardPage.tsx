@@ -609,6 +609,13 @@ export default function DashboardPage() {
   const startHeightResize = (id: BentoWidgetId, e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault()
     e.stopPropagation()
+    const handleEl = e.currentTarget
+    const pointerId = e.pointerId
+    try {
+      handleEl.setPointerCapture?.(pointerId)
+    } catch {
+      // 合成事件或不支持 pointer capture 时安全降级为 window 监听
+    }
     const startY = e.clientY
     const measured = cardBodyRefs.current[id]?.getBoundingClientRect().height
     const initialH = layoutHeights[id] ?? (measured && measured > 80 ? Math.round(measured) : 320)
@@ -616,20 +623,30 @@ export default function DashboardPage() {
     setResizingState({ id, height: latestH })
 
     const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== pointerId) return
       latestH = clampWidgetHeight(initialH + (ev.clientY - startY), false)
       setResizingState({ id, height: latestH })
     }
-    const onUp = () => {
+    const finish = () => {
       window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-      window.removeEventListener('pointercancel', onUp)
+      window.removeEventListener('pointerup', finish)
+      window.removeEventListener('pointercancel', finish)
+      window.removeEventListener('blur', finish)
+      try {
+        if (handleEl.hasPointerCapture?.(pointerId)) {
+          handleEl.releasePointerCapture(pointerId)
+        }
+      } catch {
+        // ignore
+      }
       const snapped = clampWidgetHeight(latestH, true)
       setResizingState(null)
       updateWidgetHeight(id, snapped)
     }
     window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
-    window.addEventListener('pointercancel', onUp)
+    window.addEventListener('pointerup', finish)
+    window.addEventListener('pointercancel', finish)
+    window.addEventListener('blur', finish)
   }
 
   const handleToggleVisible = (id: BentoWidgetId, insertPosition?: 'start' | 'end') => {
@@ -1289,7 +1306,10 @@ export default function DashboardPage() {
                   }}
                   style={hasCustomHeight ? { height: `${explicitHeight}px` } : undefined}
                   className={cn(
-                    'flex-1 min-h-0 flex flex-col relative',
+                    'min-h-0 flex flex-col relative',
+                    hasCustomHeight
+                      ? 'flex-none overflow-hidden [&>*]:!h-full [&>*]:!min-h-0 [&>*]:!max-h-none'
+                      : 'flex-1',
                     editLayout && 'pointer-events-none select-none opacity-92',
                   )}
                 >
@@ -1304,6 +1324,11 @@ export default function DashboardPage() {
                 {/* 编辑态底部高度调节条：按住上下拖拉自由调高 + ±32px 快捷步进 + 一键恢复自动 */}
                 {editLayout && (
                   <div
+                    draggable={false}
+                    onDragStart={e => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                    }}
                     onPointerDown={e => startHeightResize(w.id, e)}
                     onDoubleClick={e => {
                       e.stopPropagation()

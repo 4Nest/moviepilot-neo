@@ -179,7 +179,7 @@ export function DashboardCard({
   children: React.ReactNode
 }) {
   return (
-    <section className={cn('mp-card flex flex-col overflow-hidden', className)}>
+    <section className={cn('mp-card flex flex-col overflow-hidden h-full min-h-0', className)}>
       <header className="px-4 pt-[14px] pb-[8px] flex items-center justify-between gap-2 shrink-0">
         <h2 className="text-[13.5px] font-semibold leading-[1.35] text-[var(--fg-primary)] truncate">{title}</h2>
         {append && <div className="flex items-center gap-1.5 shrink-0">{append}</div>}
@@ -832,7 +832,7 @@ export function MediaRecommendHeroWidget({
       className={cn(
         'group/hero mp-card w-full min-w-0 relative overflow-hidden bg-[var(--media-stage-bg)] isolate',
         hasCustomHeight
-          ? 'h-full min-h-[160px]'
+          ? 'h-full min-h-0 flex-1'
           : 'h-[208px] sm:h-[214px] lg:h-[218px] min-h-[208px]',
       )}
     >

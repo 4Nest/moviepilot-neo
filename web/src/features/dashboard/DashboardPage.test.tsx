@@ -180,4 +180,36 @@ describe('Dashboard 仪表板首屏与数据一致性', () => {
       expect(headings[0]).toBe('存储空间')
     })
   })
+
+  it('编辑态调节「推荐媒体」卡片高度时，容器改用 flex-none 落实显式像素高度且高度把手禁用原生拖拽', async () => {
+    vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+      if (url === 'dashboard/downloader') return { download_speed: 1024, upload_speed: 512, download_size: 0, upload_size: 0, free_space: 0 }
+      if (url === 'dashboard/storage') return { total_storage: 1000, used_storage: 400 }
+      if (url === 'cloud/guard') return { state: 'healthy' }
+      return []
+    }) as any)
+    vi.spyOn(api, 'post').mockResolvedValue({ success: true } as any)
+
+    const { container } = render(wrapQuery(<DashboardPage />))
+    expect(await screen.findByLabelText('运行态势')).toBeInTheDocument()
+
+    // 进入编辑态
+    fireEvent.click(screen.getByRole('button', { name: /自定义/ }))
+    const incBtn = await screen.findByRole('button', { name: '增加 推荐媒体 高度' })
+    const resizeBar = incBtn.closest('[title*="拖拽调节高度"]') as HTMLElement
+    expect(resizeBar).toBeTruthy()
+    expect(resizeBar.getAttribute('draggable')).toBe('false')
+
+    // 点 + 增加高度后，推荐媒体外层 body 脱离 flex-1 改用 flex-none 并写入显式 height
+    fireEvent.click(incBtn)
+    const hero = container.querySelector('section.group\\/hero') as HTMLElement
+    const bodyBox = hero.parentElement as HTMLElement
+    expect(bodyBox.style.height).toBe('352px')
+    expect(bodyBox.className).toContain('flex-none')
+    expect(bodyBox.className).not.toContain('flex-1')
+
+    // 点 - 降低高度同步更新
+    fireEvent.click(screen.getByRole('button', { name: '降低 推荐媒体 高度' }))
+    expect(bodyBox.style.height).toBe('320px')
+  })
 })
