@@ -200,6 +200,8 @@ export function SubscribeFilesDialog({ open, onOpenChange, subscribe }: Subscrib
                 <img
                   src={detailSub.poster}
                   alt={detailSub.name}
+                  loading="lazy"
+                  decoding="async"
                   className="w-9 aspect-[2/3] rounded object-cover border border-[var(--mp-hairline)] shrink-0"
                 />
               ) : (

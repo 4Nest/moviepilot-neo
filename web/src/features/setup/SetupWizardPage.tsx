@@ -509,7 +509,7 @@ export default function SetupWizardPage() {
 
   return (
     <div className="min-h-dvh bg-[var(--bg-canvas)] text-[var(--fg-primary)] pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px)+2rem)] pb-[calc(var(--safe-bottom)+2rem)] pl-[calc(var(--safe-left)+1rem)] pr-[calc(var(--safe-right)+1rem)] sm:py-10">
-      <div className="max-w-2xl mx-auto space-y-5">
+      <main className="max-w-2xl mx-auto space-y-5">
         {/* 顶栏 */}
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-2.5">
@@ -1165,7 +1165,7 @@ export default function SetupWizardPage() {
             </div>
           </div>
         </Surface>
-      </div>
+      </main>
     </div>
   )
 }

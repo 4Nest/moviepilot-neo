@@ -282,13 +282,16 @@ export function OpsStatusStrip({
           <div className="mt-0.5 flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[12.5px] font-semibold tabular-nums text-[var(--fg-primary)]">
             <Link
               to="/subscribe"
-              className="hover:text-[var(--accent-text)] transition-colors whitespace-nowrap"
+              className="mp-touch-target inline-flex items-center hover:text-[var(--accent-text)] transition-colors whitespace-nowrap"
               title={`共 ${totalSubCount} 条订阅`}
             >
               {loading ? '—' : `${activeSubCount} 活跃订阅`}
             </Link>
             <span className="text-[var(--fg-muted)]">·</span>
-            <Link to="/downloads" className="hover:text-[var(--accent-text)] transition-colors whitespace-nowrap">
+            <Link
+              to="/downloads"
+              className="mp-touch-target inline-flex items-center hover:text-[var(--accent-text)] transition-colors whitespace-nowrap"
+            >
               {loading ? '—' : `${activeDownloadCount} 在途下载`}
             </Link>
           </div>
@@ -387,7 +390,7 @@ export function StorageWidget({
       append={
         <Link
           to="/files"
-          className="text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] inline-flex items-center gap-0.5 transition-colors"
+          className="mp-touch-target text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] inline-flex items-center gap-0.5 transition-colors"
         >
           文件 <ArrowUpRight className="h-3 w-3" />
         </Link>
@@ -517,7 +520,7 @@ export function Cloud115Widget({
           <StatusDot status={guardDotStatus} pulse={guardState === 'cooldown'} label={guardLabel} />
           <Link
             to="/cloud"
-            className="text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] inline-flex items-center gap-0.5 transition-colors"
+            className="mp-touch-target text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] inline-flex items-center gap-0.5 transition-colors"
           >
             工作台 <ArrowUpRight className="h-3 w-3" />
           </Link>
@@ -538,7 +541,7 @@ export function Cloud115Widget({
           <div className="text-xs font-medium text-[var(--fg-secondary)]">尚未连接 115 网盘</div>
           <Link
             to="/settings?tab=directory"
-            className="text-[12px] font-medium text-[var(--accent-text)] hover:underline"
+            className="mp-touch-target inline-flex items-center text-[12px] font-medium text-[var(--accent-text)] hover:underline"
           >
             前往存储实例扫码授权
           </Link>
@@ -553,6 +556,8 @@ export function Cloud115Widget({
                   <img
                     src={effectiveAccount.avatar}
                     alt={effectiveAccount.user_name || '115'}
+                    loading="lazy"
+                    decoding="async"
                     referrerPolicy="no-referrer"
                     onError={() => setAvatarErr(true)}
                     className="h-full w-full object-cover mp-privacy-media"
@@ -825,7 +830,7 @@ export function MediaRecommendHeroWidget({
         setActiveIndex(prev => (dx > 0 ? (prev - 1 + slides.length) % slides.length : (prev + 1) % slides.length))
       }}
       className={cn(
-        'group/hero mp-card w-full min-w-0 relative overflow-hidden bg-[#10121a] isolate',
+        'group/hero mp-card w-full min-w-0 relative overflow-hidden bg-[var(--media-stage-bg)] isolate',
         hasCustomHeight
           ? 'h-full min-h-[160px]'
           : 'h-[208px] sm:h-[214px] lg:h-[218px] min-h-[208px]',
@@ -833,7 +838,7 @@ export function MediaRecommendHeroWidget({
     >
       {/* 顶部悬浮栏：常驻柔和可见，避免打开 Radix 下拉菜单时失去 hover 导致消失 */}
       <div className="absolute top-2.5 inset-x-3.5 z-[4] flex items-center justify-between gap-3">
-        <span className="inline-flex items-center gap-1.5 h-[28px] px-2.5 rounded-full bg-[#0b101b]/72 backdrop-blur-md border border-white/10 text-[#f8fafc] text-[12px] font-semibold">
+        <span className="inline-flex items-center gap-1.5 h-[28px] px-2.5 rounded-full bg-[var(--media-pill-bg)] border border-white/12 text-[var(--media-stage-fg)] text-[12px] font-semibold">
           <Sparkles className="h-3.5 w-3.5 text-[var(--accent-text)]" />
           <span>推荐媒体</span>
         </span>
@@ -843,7 +848,7 @@ export function MediaRecommendHeroWidget({
             <button
               type="button"
               onClick={e => e.stopPropagation()}
-              className="ml-auto h-[28px] px-2.5 rounded-full bg-[#0b101b]/72 hover:bg-[#0b101b]/90 backdrop-blur-md border border-white/10 text-[#f8fafc] text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              className="ml-auto h-[28px] px-2.5 rounded-full bg-[var(--media-pill-bg)] hover:bg-[var(--media-pill-hover-bg)] border border-white/12 text-[var(--media-stage-fg)] text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors"
             >
               {fetching && <Loader2 className="h-3 w-3 animate-spin text-[var(--accent-text)]" />}
               <span>{currentSource.label}</span>
@@ -906,7 +911,7 @@ export function MediaRecommendHeroWidget({
                     )}
                   />
                 ) : (
-                  <div className="w-full h-full bg-gradient-to-br from-[#1d2030] via-[#131622] to-[#0c0e16]" />
+                  <div className="w-full h-full [background:var(--media-stage-fallback)]" />
                 )}
               </div>
             )
@@ -956,7 +961,7 @@ export function MediaRecommendHeroWidget({
               e.stopPropagation()
               goDetail()
             }}
-            className="hidden sm:inline-flex items-center justify-center gap-1 absolute right-[20px] bottom-9 z-[3] h-8 px-3.5 rounded-full bg-white/16 hover:bg-white/26 backdrop-blur-md border border-white/12 text-[#f8fafc] text-[12.5px] font-medium transition-colors cursor-pointer"
+            className="hidden sm:inline-flex items-center justify-center gap-1 absolute right-[20px] bottom-9 z-[3] h-8 px-3.5 rounded-full bg-[var(--media-pill-bg)] hover:bg-[var(--media-pill-hover-bg)] border border-white/16 text-[var(--media-stage-fg)] text-[12.5px] font-medium transition-colors cursor-pointer"
           >
             <span>查看详情</span>
             <ChevronRight className="h-3.5 w-3.5" />
@@ -972,7 +977,7 @@ export function MediaRecommendHeroWidget({
                   e.stopPropagation()
                   setActiveIndex(prev => (prev - 1 + slides.length) % slides.length)
                 }}
-                className="hidden sm:inline-flex items-center justify-center absolute left-[16px] bottom-[8px] z-[3] h-7 w-7 rounded-full bg-[#0b101b]/70 hover:bg-[#0b101b]/92 border border-white/10 text-white md:opacity-0 md:group-hover/hero:opacity-100 transition-opacity cursor-pointer"
+                className="hidden sm:inline-flex items-center justify-center absolute left-[16px] bottom-[8px] z-[3] h-7 w-7 rounded-full bg-[var(--media-pill-bg)] hover:bg-[var(--media-pill-hover-bg)] border border-white/12 text-[var(--media-stage-fg)] md:opacity-0 md:group-hover/hero:opacity-100 transition-opacity cursor-pointer"
               >
                 <ChevronLeft className="h-4 w-4" />
               </button>
@@ -1011,7 +1016,7 @@ export function MediaRecommendHeroWidget({
                   e.stopPropagation()
                   setActiveIndex(prev => (prev + 1) % slides.length)
                 }}
-                className="hidden sm:inline-flex items-center justify-center absolute right-[16px] bottom-[8px] z-[3] h-7 w-7 rounded-full bg-[#0b101b]/70 hover:bg-[#0b101b]/92 border border-white/10 text-white md:opacity-0 md:group-hover/hero:opacity-100 transition-opacity cursor-pointer"
+                className="hidden sm:inline-flex items-center justify-center absolute right-[16px] bottom-[8px] z-[3] h-7 w-7 rounded-full bg-[var(--media-pill-bg)] hover:bg-[var(--media-pill-hover-bg)] border border-white/12 text-[var(--media-stage-fg)] md:opacity-0 md:group-hover/hero:opacity-100 transition-opacity cursor-pointer"
               >
                 <ChevronRight className="h-4 w-4" />
               </button>
@@ -1119,7 +1124,7 @@ export function RecentImportsWidget({ items, loading }: { items: TransferHistory
       append={
         <Link
           to="/history"
-          className="text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] inline-flex items-center gap-0.5 transition-colors"
+          className="mp-touch-target text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] inline-flex items-center gap-0.5 transition-colors"
         >
           查看全部 <ArrowUpRight className="h-3 w-3" />
         </Link>
@@ -1156,7 +1161,7 @@ export function SpeedWidget({ dl, loading }: { dl?: DownloaderInfo; loading: boo
       append={
         <Link
           to="/downloads"
-          className="text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] inline-flex items-center gap-0.5 transition-colors"
+          className="mp-touch-target text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] inline-flex items-center gap-0.5 transition-colors"
         >
           下载 <ArrowUpRight className="h-3 w-3" />
         </Link>
@@ -1304,7 +1309,8 @@ export function SchedulerWidget({
                     type="button"
                     onClick={() => onTrigger(job.id)}
                     title={`立即执行 ${job.name}`}
-                    className="h-7 w-7 rounded-[7px] bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] inline-flex items-center justify-center transition-colors cursor-pointer"
+                    aria-label={`立即执行 ${job.name}`}
+                    className="mp-touch-target h-7 w-7 rounded-[7px] bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] inline-flex items-center justify-center transition-colors cursor-pointer"
                   >
                     <Play className="h-3 w-3" />
                   </button>
@@ -1340,7 +1346,7 @@ export function NeoWarpWidget({
           />
           <Link
             to="/cloud"
-            className="text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] inline-flex items-center gap-0.5 transition-colors"
+            className="mp-touch-target text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] inline-flex items-center gap-0.5 transition-colors"
           >
             云盘 <ArrowUpRight className="h-3 w-3" />
           </Link>
@@ -1445,7 +1451,7 @@ function LibraryCoverTile({ item }: { item: MediaServerLibraryItem }) {
       {validCollage.length > 1 ? (
         <div
           className={cn(
-            'w-full h-full grid gap-[2px] bg-[#0b0d14]',
+            'w-full h-full grid gap-[2px] bg-[var(--media-stage-bg)]',
             validCollage.length === 2
               ? 'grid-cols-2'
               : validCollage.length === 3
@@ -1474,7 +1480,7 @@ function LibraryCoverTile({ item }: { item: MediaServerLibraryItem }) {
           className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.035]"
         />
       ) : (
-        <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-[#1d2029] via-[#15171e] to-[#0f1116]">
+        <div className="w-full h-full flex items-center justify-center [background:var(--media-stage-fallback)]">
           <span className="h-11 w-11 rounded-xl bg-[var(--accent-soft)] text-[var(--accent-text)] flex items-center justify-center">
             {isTV ? <Tv className="h-5 w-5" /> : <FolderOpen className="h-5 w-5" />}
           </span>
@@ -1498,7 +1504,7 @@ function LibraryCoverTile({ item }: { item: MediaServerLibraryItem }) {
           className="pointer-events-none absolute top-0 right-0 h-[56px] w-[56px] overflow-hidden"
         >
           <span
-            className="absolute inset-0 bg-[#080d16]/85"
+            className="absolute inset-0 bg-[var(--media-pill-bg)]"
             style={{ clipPath: 'polygon(100% 0, 100% 100%, 0 0)' }}
           />
           <span
@@ -1560,7 +1566,7 @@ export function MediaServerLibraryWidget({
         items.length > 0 ? (
           <Badge tone="neutral">{items.length} 个库</Badge>
         ) : (
-          <Link to="/settings?tab=system" className="text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)]">
+          <Link to="/settings?tab=system" className="mp-touch-target inline-flex items-center text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)]">
             配置媒体服务器
           </Link>
         )
@@ -1578,7 +1584,7 @@ export function MediaServerLibraryWidget({
             <FolderOpen className="h-5 w-5" />
           </span>
           <div className="text-xs font-medium text-[var(--fg-secondary)]">暂无已连接的媒体库</div>
-          <Link to="/settings?tab=system" className="text-[12px] text-[var(--accent-text)] hover:underline">
+          <Link to="/settings?tab=system" className="mp-touch-target inline-flex items-center text-[12px] text-[var(--accent-text)] hover:underline">
             前往设定添加 Emby / Jellyfin / Plex
           </Link>
         </div>
@@ -1599,7 +1605,7 @@ function ServerPosterCard({ item }: { item: MediaServerLatestItem }) {
   const posterUrl = !imgFailed ? item.poster_path || item.poster || item.image || '' : ''
   const title = item.title || item.name || '未命名'
   const mtype = normalizeServerMediaType(item.type)
-  const dotColor = mtype === '电影' ? 'bg-[#60a5fa]' : mtype === '剧集' ? 'bg-[#818cf8]' : 'bg-[#c084fc]'
+  const dotColor = mtype === '电影' ? 'bg-[var(--status-info)]' : mtype === '剧集' ? 'bg-[var(--accent-primary)]' : 'bg-[var(--tone-violet)]'
   const subText = item.subtitle || [item.year, item.server].filter(Boolean).join(' · ')
   const externalLink = getSafeExternalLink(item.link)
   const tileClass =
@@ -1616,7 +1622,7 @@ function ServerPosterCard({ item }: { item: MediaServerLatestItem }) {
           className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.035]"
         />
       ) : (
-        <div className="w-full h-full flex flex-col items-center justify-center p-3 text-center bg-gradient-to-br from-[#1d2029] via-[#15171e] to-[#0f1116]">
+        <div className="w-full h-full flex flex-col items-center justify-center p-3 text-center [background:var(--media-stage-fallback)]">
           {mtype === '剧集' ? (
             <Tv className="h-6 w-6 text-[var(--accent-text)]/75 mb-1.5" />
           ) : (
@@ -1808,7 +1814,7 @@ export function PlayingWidget({ items }: { items: MediaServerPlayingItem[] }) {
             const title = item.title || item.name || '继续观看'
             const externalLink = getSafeExternalLink(item.link)
             const cardClass =
-              'group mp-tile relative h-[174px] rounded-[11px] overflow-hidden bg-[#12141b] hover:-translate-y-0.5 transition-all duration-200 block'
+              'group mp-tile relative h-[174px] rounded-[11px] overflow-hidden bg-[var(--media-stage-bg)] hover:-translate-y-0.5 transition-all duration-200 block'
             const inner = (
               <>
                 {bg && (
@@ -1831,7 +1837,7 @@ export function PlayingWidget({ items }: { items: MediaServerPlayingItem[] }) {
                   {pct > 0 ? `${Math.round(pct)}%` : '未看'}
                 </span>
                 {/* 右下 40px 白色圆形播放键 */}
-                <span className="absolute right-3.5 bottom-6 h-10 w-10 rounded-full bg-white/90 group-hover:bg-white group-hover:scale-105 text-[#11131a] inline-flex items-center justify-center shadow-lg transition-all">
+                <span className="absolute right-3.5 bottom-6 h-10 w-10 rounded-full bg-white/90 group-hover:bg-white group-hover:scale-105 text-[var(--media-stage-bg)] inline-flex items-center justify-center shadow-lg transition-all">
                   <Play className="h-4 w-4 fill-current ml-0.5" />
                 </span>
                 {/* 左下标题 + 底部 5px 绿白渐变进度条 */}
@@ -1844,7 +1850,7 @@ export function PlayingWidget({ items }: { items: MediaServerPlayingItem[] }) {
                     className="h-full rounded-full"
                     style={{
                       width: `${pct}%`,
-                      background: 'linear-gradient(90deg, #34d399 0%, #d1fae5 100%)',
+                      background: 'linear-gradient(90deg, var(--status-ok) 0%, color-mix(in srgb, var(--status-ok) 35%, white) 100%)',
                     }}
                   />
                 </div>
@@ -1912,7 +1918,7 @@ export function WeeklyOverviewWidget({
       append={
         <div className="flex items-center gap-2">
           <span className="text-[18px] font-semibold tabular-nums text-[var(--fg-primary)]">{total}</span>
-          <Link to="/history" className="text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)]">
+          <Link to="/history" className="mp-touch-target inline-flex items-center text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)]">
             详情
           </Link>
         </div>

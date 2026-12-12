@@ -1,9 +1,10 @@
 import React, { Suspense, lazy, useEffect, useState } from 'react'
 import { Navigate, createBrowserRouter } from 'react-router-dom'
 import { Skeleton } from '@/design-system'
-import LoginPage from '@/features/auth/LoginPage'
 import { AppShell } from './AppShell'
 import { RouteErrorElement } from './RouteErrorBoundary'
+
+const LoginPage = lazy(() => import('@/features/auth/LoginPage'))
 
 const DashboardPage = lazy(() => import('@/features/dashboard/DashboardPage'))
 const RecommendPage = lazy(() => import('@/features/discover/RecommendPage'))
@@ -38,7 +39,7 @@ function PageFallback({ fullScreen = false }: { fullScreen?: boolean }) {
   }, [])
   if (!visible) return null
   return (
-    <div className={fullScreen ? 'min-h-screen bg-[var(--bg-canvas)] p-6 space-y-4 animate-in fade-in duration-150' : 'space-y-4 animate-in fade-in duration-150'}>
+    <div className={fullScreen ? 'min-h-dvh bg-[var(--bg-canvas)] p-6 space-y-4 animate-in fade-in duration-150' : 'space-y-4 animate-in fade-in duration-150'}>
       <Skeleton className="h-9 w-56" />
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <Skeleton className="h-36 w-full" />
@@ -69,7 +70,7 @@ export const LEGACY_REDIRECTS: Array<{ from: string; to: string }> = [
 export const routes = [
   {
     path: '/login',
-    element: <LoginPage />,
+    element: withSuspense(<LoginPage />, true),
     errorElement: <RouteErrorElement fullScreen />,
   },
   {

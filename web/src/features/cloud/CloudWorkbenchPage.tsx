@@ -1068,6 +1068,8 @@ export default function CloudWorkbenchPage() {
                       <img
                         src={account.avatar}
                         alt={account.user_name || '115 账号'}
+                        loading="lazy"
+                        decoding="async"
                         referrerPolicy="no-referrer"
                         className="h-full w-full object-cover mp-privacy-media"
                       />

@@ -65,6 +65,8 @@ export function MediaSourceBadge({
         <img
           src={meta.img}
           alt={meta.label}
+          loading="lazy"
+          decoding="async"
           className="h-[14px] w-[14px] rounded-[3px] object-contain"
           draggable={false}
         />

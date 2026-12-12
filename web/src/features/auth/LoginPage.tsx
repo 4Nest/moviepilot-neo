@@ -283,21 +283,13 @@ export default function LoginPage() {
         <PageTitle>登录 · MoviePilot Neo</PageTitle>
         <div
           className="rounded-[14px] sm:rounded-[16px] p-[24px_20px_22px] sm:p-[34px_30px_28px] overflow-hidden"
-          style={
-            isDark
-              ? {
-                  border: '1px solid rgba(255, 255, 255, 0.11)',
-                  background: 'linear-gradient(180deg, #242836 0%, #1d202b 100%)',
-                  boxShadow:
-                    'inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 1px 2px rgba(0, 0, 0, 0.48), 0 14px 32px -8px rgba(0, 0, 0, 0.54), 0 36px 72px -18px rgba(0, 0, 0, 0.44)',
-                }
-              : {
-                  border: '1px solid rgba(15, 23, 42, 0.095)',
-                  background: '#ffffff',
-                  boxShadow:
-                    'inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 1px 2px rgba(15, 23, 42, 0.05), 0 14px 32px -8px rgba(15, 23, 42, 0.1), 0 32px 64px -16px rgba(15, 23, 42, 0.08)',
-                }
-          }
+          style={{
+            border: '1px solid var(--border-hairline)',
+            background: 'var(--login-card-bg)',
+            boxShadow: isDark
+              ? 'inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 1px 2px rgba(0, 0, 0, 0.48), 0 14px 32px -8px rgba(0, 0, 0, 0.54), 0 36px 72px -18px rgba(0, 0, 0, 0.44)'
+              : 'inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 1px 2px rgba(15, 23, 42, 0.05), 0 14px 32px -8px rgba(15, 23, 42, 0.1), 0 32px 64px -16px rgba(15, 23, 42, 0.08)',
+          }}
         >
           {/* NEO 品牌徽章与字标（中性阴影，去暗黑发光） */}
           <div className="flex flex-col items-center gap-[13px] mb-7 text-center" aria-label="MoviePilot NEO">

@@ -1433,6 +1433,8 @@ export function SubscribeFormDialog({
                           <img
                             src={pickedMedia.poster_path}
                             alt={pickedMedia.title || ''}
+                            loading="lazy"
+                            decoding="async"
                             className="w-7 h-10 rounded object-cover border border-[var(--border-hairline)] shrink-0"
                           />
                         )}

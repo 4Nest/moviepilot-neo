@@ -1909,6 +1909,8 @@ export default function FilesPage() {
                       <img
                         src={recognizeData.media_info.poster_path}
                         alt={recognizeData.media_info.title || ''}
+                        loading="lazy"
+                        decoding="async"
                         className="w-16 aspect-[2/3] rounded-lg object-cover shrink-0 border border-[var(--mp-hairline)]"
                       />
                     )}

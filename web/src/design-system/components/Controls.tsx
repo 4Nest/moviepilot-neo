@@ -546,7 +546,7 @@ export function NumberInput({
     <div
       title={title}
       className={cn(
-        'group flex w-full items-center overflow-hidden rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/30 transition-colors duration-150',
+        'mp-number-input group flex w-full items-center overflow-hidden rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/30 transition-colors duration-150',
         size === 'sm' ? 'h-8' : 'h-8.5',
         disabled && 'opacity-50 pointer-events-none',
         className,
@@ -559,7 +559,7 @@ export function NumberInput({
           aria-label="减少"
           disabled={!canDec}
           onClick={() => nudge(-1)}
-          className="h-full w-7 shrink-0 inline-flex items-center justify-center border-r border-[var(--mp-hairline)] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] disabled:opacity-30 transition-colors cursor-pointer"
+          className="mp-number-input-step h-full w-7 shrink-0 inline-flex items-center justify-center border-r border-[var(--mp-hairline)] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] disabled:opacity-30 transition-colors cursor-pointer"
         >
           <Minus className="h-3 w-3" />
         </button>
@@ -630,7 +630,7 @@ export function NumberInput({
       )}
 
       {controls === 'stacked' && (
-        <div className="flex flex-col h-full w-6 shrink-0 border-l border-[var(--mp-hairline)]">
+        <div className="mp-number-input-stack flex flex-col h-full w-6 shrink-0 border-l border-[var(--mp-hairline)]">
           <button
             type="button"
             tabIndex={-1}
@@ -663,7 +663,7 @@ export function NumberInput({
           aria-label="增加"
           disabled={!canInc}
           onClick={() => nudge(1)}
-          className="h-full w-7 shrink-0 inline-flex items-center justify-center border-l border-[var(--mp-hairline)] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] disabled:opacity-30 transition-colors cursor-pointer"
+          className="mp-number-input-step h-full w-7 shrink-0 inline-flex items-center justify-center border-l border-[var(--mp-hairline)] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] disabled:opacity-30 transition-colors cursor-pointer"
         >
           <Plus className="h-3 w-3" />
         </button>
