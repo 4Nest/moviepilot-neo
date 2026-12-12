@@ -4127,9 +4127,30 @@ func buildEffectiveVersionPlans(sub *SubscribeRecord, targetEpisodes []int) []ef
 			vp = sub.VersionProgress[vid]
 		}
 		vCompletedSet := intSliceToSet(vp.CompletedEpisodes)
-		// 兼容旧版/迁移数据：version_progress 仅有 episode_priority 而缺少 completed_episodes 时，
-		// 将已有优先级的集号与父行已完成集取交集（视作该版本已完成），避免重复下载。
-		if len(vCompletedSet) == 0 && len(vp.EpisodePriority) > 0 && len(sub.CompletedEpisodes) > 0 {
+		// 兼容旧版/迁移数据与 skip_library_check=1 场景：
+		// 非洗版模式下，若 version_progress.episode_priority（或单版本时的父行 episode_priority）
+		// 已记录历史下过的集号，但 completed_episodes 未补齐，视作该版本已完成，彻底防止历史已下集反复重下；
+		// 失败/死种场景会通过 HandleTransferFailed 主动清理对应 episode_priority，不影响换源重试。
+		if !eff.BestVersion {
+			for epStr, prio := range vp.EpisodePriority {
+				if prio <= 0 {
+					continue
+				}
+				if ep, err := strconv.Atoi(strings.TrimSpace(epStr)); err == nil && ep > 0 {
+					vCompletedSet[ep] = true
+				}
+			}
+			if enabledCount == 1 {
+				for epStr, prio := range sub.EpisodePriority {
+					if prio <= 0 {
+						continue
+					}
+					if ep, err := strconv.Atoi(strings.TrimSpace(epStr)); err == nil && ep > 0 {
+						vCompletedSet[ep] = true
+					}
+				}
+			}
+		} else if len(vCompletedSet) == 0 && len(vp.EpisodePriority) > 0 && len(sub.CompletedEpisodes) > 0 {
 			parentDone := intSliceToSet(sub.CompletedEpisodes)
 			for epStr, prio := range vp.EpisodePriority {
 				if prio <= 0 {

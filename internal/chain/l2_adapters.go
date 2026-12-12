@@ -511,9 +511,31 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 		}
 	}
 
-	// 推送下载器前的 .torrent 真实视频文件集数核验（终极防误下护栏）：
-	// 对剧集订阅解析 .torrent 内真实视频文件清单，防止裸季号种子（如 `S01` 实为单集 `S01E18.mkv`）绕过媒体库已入库查重。
+	// 推送下载器前的历史成功整理查重 + .torrent 真实视频文件集数核验（终极防误下护栏）：
+	// 1. 非洗版订阅若 info_hash 已存在成功整理记录（与 transfer_wiring.HasHandledTransferByHash 对齐），
+	//    直接拦截重复推送与「开始下载」通知，杜绝“推完下完却被整理静默跳过”的死循环。
+	// 2. 对剧集订阅解析 .torrent 内真实视频文件清单，防止裸季号种子（如 `S01` 实为单集 `S01E18.mkv`）绕过媒体库已入库查重。
 	dispatchMeta := SubscribeDispatchMetaFromContext(ctx)
+	if d.db != nil && preHash != "" && (dispatchMeta == nil || !dispatchMeta.BestVersion) {
+		if done, herr := d.db.HasSuccessfulTransferByHash(ctx, preHash); herr == nil && done {
+			if d.logger != nil {
+				var subID int64
+				var subName string
+				if sub != nil {
+					subID = sub.ID
+					subName = sub.Name
+				}
+				d.logger.InfoContext(ctx, "预拉取种子 info_hash 已存在成功整理历史，拦截重复下载与通知",
+					"sub_id", subID,
+					"name", subName,
+					"hash", preHash,
+					"site", tor.SiteName,
+					"title", tor.Title,
+				)
+			}
+			return "", fmt.Errorf("%w: info_hash %s 已整理入库", ErrTorrentEpisodesAlreadyCovered, preHash)
+		}
+	}
 	var torrentFileEpisodes []int
 	if sub != nil && sub.Type == domain.MediaTypeTV && len(opts.TorrentBytes) > 0 {
 		torrentFileEpisodes = extractTVEpisodesFromTorrentBytes(ctx, opts.TorrentBytes, sub, d.recognizer)

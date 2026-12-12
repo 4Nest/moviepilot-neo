@@ -1077,8 +1077,48 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		torHash := strings.ToLower(strings.TrimSpace(item.tor.Hash))
 
 		// Step 3: 按 download_hash 查重跳过已成功或已处理失败的种子（防已整理或已失败种子每 5 分钟死循环自动重试；仅上下文取消允许重新整理）
+		// 若历史上已整理成功，同时给下载器种子补打「已整理」标签、释放残余在途租约并同步回填订阅已完成集，彻底阻断状态脱节死循环。
 		if torHash != "" && deps.DB != nil {
 			if handled, herr := deps.DB.HasHandledTransferByHash(ctx, torHash); herr == nil && handled {
+				if succeeded, serr := deps.DB.HasSuccessfulTransferByHash(ctx, torHash); serr == nil && succeeded {
+					if drv, derr := deps.Downloader.Get(item.dlName); derr == nil && drv != nil {
+						_ = drv.SetTorrentTags(ctx, []string{torHash}, []string{"已整理"}, true)
+					}
+					if deps.SubscribeChain != nil {
+						if matched := leasesByHash[torHash]; len(matched) > 0 {
+							type subVerKey struct {
+								subID     int64
+								season    int
+								versionID string
+							}
+							grouped := make(map[subVerKey][]int)
+							for _, ml := range matched {
+								k := subVerKey{subID: ml.Key.SubscribeID, season: ml.Key.Season, versionID: ml.Key.VersionID}
+								if ml.Key.Episode > 0 {
+									grouped[k] = append(grouped[k], ml.Key.Episode)
+								}
+							}
+							for k, eps := range grouped {
+								_ = deps.SubscribeChain.HandleIngestEvent(ctx, chain.TransferCompleteEventPayload{
+									SubscribeID: k.subID,
+									Season:      k.season,
+									Episodes:    eps,
+									VersionID:   k.versionID,
+								})
+							}
+						}
+						deps.SubscribeChain.ReleaseLeasesByHash(torHash)
+					}
+					if deps.Logger != nil {
+						deps.Logger.InfoContext(ctx, "种子已存在成功整理历史，已补打「已整理」标签并跳过重复整理",
+							"downloader", item.dlName,
+							"hash", torHash,
+							"name", item.tor.Name,
+						)
+					}
+				} else if deps.SubscribeChain != nil {
+					deps.SubscribeChain.ReleaseLeasesByHash(torHash)
+				}
 				continue
 			}
 		}

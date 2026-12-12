@@ -518,3 +518,138 @@ func TestSubscribeAlreadyInDownloaderSkipsNotificationAndLeases(t *testing.T) {
 		t.Fatalf("AlreadyExists 时仍应返回有效 hash 供上层建立租约")
 	}
 }
+
+func TestSubscribeDedup_SkipLibraryCheckLegacyEpisodePriority(t *testing.T) {
+	ctx := context.Background()
+	repo := newMockSubRepo()
+	rec := metainfo.NewEngine(metainfo.ParseOptions{})
+	dl := &captureSubscribeDispatcher{}
+	evBus := &dedupTestEventBus{}
+
+	vid := "v-mvvowktn-tqbxtibk"
+	subID, err := repo.CreateSubscribe(ctx, &SubscribeRecord{
+		Name:              "药屋少女的呢喃",
+		Year:              "2023",
+		Type:              domain.MediaTypeTV,
+		TMDBID:            220542,
+		Season:            1,
+		StartEpisode:      49,
+		TotalEpisode:      60,
+		LackEpisode:       11,
+		CompletedEpisodes: []int{59},
+		MissingEpisodes:   map[string][]int{"1": {49, 50, 58, 60}},
+		SkipLibraryCheck:  true,
+		State:             SubscribeStateRunning,
+		VersionMode:       "all",
+		VersionRules: []VersionRule{
+			{ID: vid, Name: "默认版本", Enabled: dedupBoolPtr(true), ReleaseGroup: "喵萌奶茶屋&LoliHouse"},
+		},
+		VersionProgress: map[string]VersionProgress{
+			vid: {
+				CompletedEpisodes: []int{59},
+				EpisodePriority:   map[string]int{"49": 4590, "50": 4590, "59": 4550},
+				CurrentPriority:   4590,
+				LackEpisode:       11,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateSubscribe 失败: %v", err)
+	}
+
+	sc := NewSubscribeChain(SubscribeChainDeps{
+		Repo:       repo,
+		Recognizer: rec,
+		Dispatcher: dl,
+		Events:     evBus,
+	})
+
+	round, err := sc.ExecuteSubscribeSearch(ctx, subID, "schedule", []indexer.SearchResultItem{
+		{Torrent: domain.TorrentInfo{
+			SiteName: "MiKan",
+			Title:    "[喵萌奶茶屋&LoliHouse] 药师少女的独语 / 药屋少女的呢喃 / Kusuriya no Hitorigoto - 49 [WebRip 1080p HEVC-10bit AAC][简繁日内封字幕]",
+			InfoHash: "ccf2ba69dce88049ccd30595769993d6fed99f82",
+			Size:     385 * 1024 * 1024,
+		}},
+		{Torrent: domain.TorrentInfo{
+			SiteName: "MiKan",
+			Title:    "[喵萌奶茶屋&LoliHouse] 药师少女的独语 / 药屋少女的呢喃 / Kusuriya no Hitorigoto - 50 [WebRip 1080p HEVC-10bit AAC][简繁日内封字幕]",
+			InfoHash: "9471b996dc493ae76c3011deed17cdbc438c82db",
+			Size:     405 * 1024 * 1024,
+		}},
+		{Torrent: domain.TorrentInfo{
+			SiteName: "MiKan",
+			Title:    "[喵萌奶茶屋&LoliHouse] 药师少女的独语 / 药屋少女的呢喃 / Kusuriya no Hitorigoto - 58 [WebRip 1080p HEVC-10bit AAC][简繁日内封字幕]",
+			InfoHash: "1111111111111111111111111111111111111158",
+			Size:     390 * 1024 * 1024,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ExecuteSubscribeSearch 失败: %v", err)
+	}
+	if round.SelectedCount != 1 || len(dl.dispatched) != 1 || dl.dispatched[0].InfoHash != "1111111111111111111111111111111111111158" {
+		t.Fatalf("skip_library_check=true 且已有 episode_priority 的 49/50 不应重下，应仅下缺失 E58: selected=%d dispatched=%+v", round.SelectedCount, dl.dispatched)
+	}
+	if evBus.count() != 1 {
+		t.Fatalf("期望仅发送 1 条新集开始下载通知，实际=%d", evBus.count())
+	}
+}
+
+func TestDownloaderDispatcher_InterceptsAlreadyTransferredHash(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "transferred_hash_guard.db")
+	database, err := db.Open(ctx, db.Config{Type: "sqlite", SQLitePath: dbPath})
+	if err != nil {
+		t.Fatalf("打开测试 DB 失败: %v", err)
+	}
+	defer database.Close()
+
+	const doneHash = "ccf2ba69dce88049ccd30595769993d6fed99f82"
+	if _, err := NewDBTransferHistoryStore(database).InsertTransferHistory(ctx, &TransferHistoryRecord{
+		Src:          "/media/Raw/AnimeBT/Kusuriya - 49.mkv",
+		Dest:         "/media/Anime/日番/药屋少女的呢喃/Season 01/S01E49.mkv",
+		SrcStorage:   "local",
+		DestStorage:  "u115",
+		Mode:         "copy",
+		Type:         "电视剧",
+		Title:        "药屋少女的呢喃",
+		TMDBID:       220542,
+		Seasons:      "S01",
+		Episodes:     "E49",
+		DownloadHash: doneHash,
+		Status:       true,
+		Date:         "2026-10-31 09:01:52",
+	}); err != nil {
+		t.Fatalf("插入成功整理历史失败: %v", err)
+	}
+
+	mgr := downloader.NewMultiManager(nil)
+	drv := &captureDownloaderDriver{name: "BT"}
+	mgr.RegisterDriver(downloader.InstanceConfig{Name: "BT", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
+
+	adapter := NewDownloaderDispatcherAdapter(mgr).WithHistoryDB(database)
+	sub := &SubscribeRecord{ID: 489, Name: "药屋少女的呢喃", Type: domain.MediaTypeTV, TMDBID: 220542, Season: 1, SkipLibraryCheck: true}
+	tor := domain.TorrentInfo{
+		Title:     "[喵萌奶茶屋&LoliHouse] Kusuriya no Hitorigoto - 49",
+		Enclosure: "magnet:?xt=urn:btih:" + doneHash,
+		InfoHash:  doneHash,
+	}
+
+	// 1. 非洗版模式：必须拦截，禁止推送到下载器
+	nonBestCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{Episodes: []int{49}, BestVersion: false})
+	if _, derr := adapter.DispatchDownload(nonBestCtx, sub, tor, "v-mvvowktn-tqbxtibk"); !errors.Is(derr, ErrTorrentEpisodesAlreadyCovered) {
+		t.Fatalf("非洗版模式遇到已成功整理 hash 应返回 ErrTorrentEpisodesAlreadyCovered，实际 err=%v", derr)
+	}
+	if len(drv.opts) != 0 {
+		t.Fatalf("已成功整理 hash 不得推入下载器，实际 added=%d", len(drv.opts))
+	}
+
+	// 2. 洗版模式：允许继续按原有流程推进
+	bestCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{Episodes: []int{49}, BestVersion: true})
+	if _, derr := adapter.DispatchDownload(bestCtx, sub, tor, "v-mvvowktn-tqbxtibk"); derr != nil {
+		t.Fatalf("洗版模式不应被同 hash 非洗版护栏拦截，实际 err=%v", derr)
+	}
+	if len(drv.opts) != 1 {
+		t.Fatalf("洗版模式应正常推送下载器 1 次，实际 added=%d", len(drv.opts))
+	}
+}
