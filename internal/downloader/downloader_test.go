@@ -738,3 +738,104 @@ func TestQBittorrent5_409ConflictAlreadyExists(t *testing.T) {
 		t.Fatalf("非已存在引起的 409 应继续返回 HTTP 409 错误，实际=%v", errFail)
 	}
 }
+
+func TestQBittorrentAndTransmissionGetTransferStatsFreeSpace(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. qBittorrent: /api/v2/transfer/info + /api/v2/sync/maindata?rid=0 (带 15s 缓存)
+	var maindataHits atomic.Int32
+	qbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/transfer/info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"dl_info_speed":     1024,
+				"up_info_speed":     2048,
+				"dl_info_data":      10000,
+				"up_info_data":      20000,
+				"connection_status": "connected",
+			})
+		case "/api/v2/sync/maindata":
+			maindataHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"server_state": map[string]any{
+					"free_space_on_disk": int64(570572591104),
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer qbSrv.Close()
+
+	qb, err := NewQBittorrentClient(InstanceConfig{Name: "Main", Type: TypeQBittorrent, Host: qbSrv.URL, Enabled: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st1, err := qb.GetTransferStats(ctx)
+	if err != nil || !st1.HasFreeSpace || st1.FreeSpace != 570572591104 || st1.UploadSpeed != 2048 {
+		t.Fatalf("qB GetTransferStats 应返回真实 free_space_on_disk，实际 st=%+v err=%v", st1, err)
+	}
+	// 第二次在 15s TTL 内命中缓存，不重复请求 sync/maindata
+	st2, err := qb.GetTransferStats(ctx)
+	if err != nil || !st2.HasFreeSpace || st2.FreeSpace != 570572591104 || maindataHits.Load() != 1 {
+		t.Fatalf("qB free_space 缓存未生效: st=%+v hits=%d err=%v", st2, maindataHits.Load(), err)
+	}
+
+	// 2. qBittorrent 无 maindata 时应标记 HasFreeSpace=false（防下游误判 0G 删种）
+	qbNoMain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v2/transfer/info" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"dl_info_speed": 100})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer qbNoMain.Close()
+	qb2, err := NewQBittorrentClient(InstanceConfig{Name: "Fallback", Type: TypeQBittorrent, Host: qbNoMain.URL, Enabled: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stFallback, err := qb2.GetTransferStats(ctx)
+	if err != nil || stFallback.HasFreeSpace || stFallback.FreeSpace != 0 {
+		t.Fatalf("qB 缺失 maindata 时应回退 HasFreeSpace=false，实际 st=%+v err=%v", stFallback, err)
+	}
+
+	// 3. Transmission: session-stats + session-get + free-space
+	trSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "session-stats":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result": "success",
+				"arguments": map[string]any{
+					"downloadSpeed":    512,
+					"uploadSpeed":      1024,
+					"cumulative-stats": map[string]any{"downloadedBytes": 100, "uploadedBytes": 200},
+				},
+			})
+		case "session-get":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result":    "success",
+				"arguments": map[string]any{"download-dir": "/media"},
+			})
+		case "free-space":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"result":    "success",
+				"arguments": map[string]any{"size-bytes": int64(4000000000000)},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"result": "success"})
+		}
+	}))
+	defer trSrv.Close()
+	tr, err := NewTransmissionClient(InstanceConfig{Name: "TR", Type: TypeTransmission, Host: trSrv.URL, Enabled: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trSt, err := tr.GetTransferStats(ctx)
+	if err != nil || !trSt.HasFreeSpace || trSt.FreeSpace != 4000000000000 {
+		t.Fatalf("Transmission GetTransferStats 应返回真实 free-space，实际 st=%+v err=%v", trSt, err)
+	}
+}

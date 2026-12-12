@@ -30,8 +30,11 @@ type TransmissionClient struct {
 	endpoint string
 	client   *http.Client
 
-	mu        sync.RWMutex
-	sessionID string
+	mu                sync.RWMutex
+	sessionID         string
+	freeSpaceCached   int64
+	freeSpaceKnown    bool
+	freeSpaceCachedAt time.Time
 }
 
 // NewTransmissionClient 构造 Transmission JSON-RPC 客户端。
@@ -508,7 +511,7 @@ func (t *TransmissionClient) SetSpeedLimit(ctx context.Context, limit SpeedLimit
 	return t.callRPC(ctx, "session-set", args, nil)
 }
 
-// GetTransferStats 调用 session-stats 获取全局传输速率与累计统计。
+// GetTransferStats 调用 session-stats 获取全局传输速率与累计统计，并附加 15s 缓存的 free-space 探测。
 func (t *TransmissionClient) GetTransferStats(ctx context.Context) (*TransferStats, error) {
 	var resp struct {
 		DownloadSpeed   int64 `json:"downloadSpeed"`
@@ -521,12 +524,51 @@ func (t *TransmissionClient) GetTransferStats(ctx context.Context) (*TransferSta
 	if err := t.callRPC(ctx, "session-stats", nil, &resp); err != nil {
 		return nil, err
 	}
+	freeSpace, hasFreeSpace := t.fetchFreeSpace(ctx)
 	return &TransferStats{
 		DownloadSpeed: resp.DownloadSpeed,
 		UploadSpeed:   resp.UploadSpeed,
 		DownloadData:  resp.CumulativeStats.DownloadedBytes,
 		UploadData:    resp.CumulativeStats.UploadedBytes,
+		FreeSpace:     freeSpace,
+		HasFreeSpace:  hasFreeSpace,
 	}, nil
+}
+
+const transmissionFreeSpaceCacheTTL = 15 * time.Second
+
+func (t *TransmissionClient) fetchFreeSpace(ctx context.Context) (int64, bool) {
+	t.mu.RLock()
+	cached, known, cachedAt := t.freeSpaceCached, t.freeSpaceKnown, t.freeSpaceCachedAt
+	t.mu.RUnlock()
+	if known && time.Since(cachedAt) < transmissionFreeSpaceCacheTTL {
+		return cached, true
+	}
+
+	var sess struct {
+		DownloadDir string `json:"download-dir"`
+	}
+	if err := t.callRPC(ctx, "session-get", map[string]any{"fields": []string{"download-dir"}}, &sess); err != nil || strings.TrimSpace(sess.DownloadDir) == "" {
+		if known {
+			return cached, true
+		}
+		return 0, false
+	}
+	var fs struct {
+		SizeBytes *int64 `json:"size-bytes"`
+	}
+	if err := t.callRPC(ctx, "free-space", map[string]any{"path": strings.TrimSpace(sess.DownloadDir)}, &fs); err != nil || fs.SizeBytes == nil || *fs.SizeBytes < 0 {
+		if known {
+			return cached, true
+		}
+		return 0, false
+	}
+	t.mu.Lock()
+	t.freeSpaceCached = *fs.SizeBytes
+	t.freeSpaceKnown = true
+	t.freeSpaceCachedAt = time.Now()
+	t.mu.Unlock()
+	return *fs.SizeBytes, true
 }
 
 // GetTorrentFiles 获取指定种子文件列表。

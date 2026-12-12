@@ -378,6 +378,7 @@ func (p *runtimeDashboardProvider) DownloaderSummary(ctx context.Context, name s
 	if name != "" {
 		names = []string{name}
 	}
+	var seenFreeSpaces []int64
 	for _, n := range names {
 		drv, err := p.dl.Get(n)
 		if err != nil || drv == nil {
@@ -391,7 +392,24 @@ func (p *runtimeDashboardProvider) DownloaderSummary(ctx context.Context, name s
 		ulSpeed += st.UploadSpeed
 		dlSize += st.DownloadData
 		ulSize += st.UploadData
-		freeSpace += st.FreeSpace
+		if (st.HasFreeSpace || st.FreeSpace > 0) && st.FreeSpace > 0 {
+			// 多下载器共享同一物理盘时（差值 < 64 MiB）避免重复累加虚高剩余空间
+			dup := false
+			for _, prev := range seenFreeSpaces {
+				diff := prev - st.FreeSpace
+				if diff < 0 {
+					diff = -diff
+				}
+				if diff < 64<<20 {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				seenFreeSpaces = append(seenFreeSpaces, st.FreeSpace)
+				freeSpace += st.FreeSpace
+			}
+		}
 	}
 	return
 }
@@ -534,8 +552,10 @@ func (a *pluginDownloaderAdapter) ListDownloaders(ctx context.Context) ([]plugin
 		}
 		snap := pluginsdk.DownloaderSnapshot{Name: name, Type: drv.Type()}
 		if st, err := drv.GetTransferStats(ctx); err == nil && st != nil {
-			fs := float64(st.FreeSpace)
-			snap.FreeSpace = &fs
+			if st.HasFreeSpace || st.FreeSpace > 0 {
+				fs := float64(st.FreeSpace)
+				snap.FreeSpace = &fs
+			}
 			snap.DownloadSpeed = float64(st.DownloadSpeed)
 			snap.UploadSpeed = float64(st.UploadSpeed)
 		}

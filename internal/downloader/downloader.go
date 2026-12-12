@@ -179,6 +179,7 @@ type TransferStats struct {
 	DownloadData     int64  `json:"download_data"`
 	UploadData       int64  `json:"upload_data"`
 	FreeSpace        int64  `json:"free_space,omitempty"`
+	HasFreeSpace     bool   `json:"has_free_space,omitempty"`
 	ConnectionStatus string `json:"connection_status,omitempty"`
 }
 
