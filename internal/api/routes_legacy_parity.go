@@ -196,21 +196,27 @@ func (s *Server) newConfiguredHTTPClient(ctx context.Context, timeout time.Durat
 }
 
 func (s *Server) resolveProxyURL(ctx context.Context) string {
+	raw := ""
 	if s.deps.Config != nil {
-		if v := strings.TrimSpace(s.deps.Config.GetString(ctx, "PROXY_HOST", "")); v != "" {
-			return v
-		}
+		raw = strings.TrimSpace(s.deps.Config.GetString(ctx, "PROXY_HOST", ""))
 	}
-	if s.deps.DB != nil {
+	if raw == "" && s.deps.Config == nil && s.deps.DB != nil {
 		for _, k := range []string{"Env:PROXY_HOST", "PROXY_HOST"} {
-			if raw, ok, _ := s.deps.DB.GetConfig(ctx, k); ok {
-				if ps, ok := raw.(string); ok && strings.TrimSpace(ps) != "" {
-					return strings.TrimSpace(ps)
+			if v, ok, _ := s.deps.DB.GetConfig(ctx, k); ok {
+				if ps, ok := v.(string); ok {
+					raw = strings.TrimSpace(ps)
+					break
 				}
 			}
 		}
 	}
-	return ""
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	return raw
 }
 
 func airInfoToEpisodeView(ep metadata.EpisodeAirInfo) tmdbSeasonEpisodeView {
@@ -811,7 +817,7 @@ func (s *Server) collectExistingLibraryState(ctx context.Context, q mediaServerC
 		}
 	}
 	if msWhere != "" {
-		if rows, err := s.deps.DB.Query(ctx, `SELECT COALESCE(item_type,''), COALESCE(seasoninfo,'') FROM mediaserveritem WHERE `+msWhere, msArgs...); err == nil {
+		if rows, err := s.deps.DB.Query(ctx, `SELECT COALESCE(item_type,''), COALESCE(CAST(seasoninfo AS TEXT),'') FROM mediaserveritem WHERE `+msWhere, msArgs...); err == nil {
 			defer rows.Close()
 			for rows.Next() {
 				var itemType, seasonInfo string
@@ -3053,7 +3059,7 @@ func (s *Server) handleSubscribeFiles(w http.ResponseWriter, r *http.Request) {
 			msWhere = `title = ?`
 			msArgs = []any{sub.Name}
 		}
-		if rows, qerr := s.deps.DB.Query(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,''), COALESCE(seasoninfo,'') FROM mediaserveritem WHERE `+msWhere, msArgs...); qerr == nil {
+		if rows, qerr := s.deps.DB.Query(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,''), COALESCE(CAST(seasoninfo AS TEXT),'') FROM mediaserveritem WHERE `+msWhere, msArgs...); qerr == nil {
 			defer rows.Close()
 			for rows.Next() {
 				var srv, itemID, itemPath, seasonInfo string

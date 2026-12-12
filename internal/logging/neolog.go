@@ -115,14 +115,19 @@ func safeScopeFileStem(scope string) string {
 	return strings.ReplaceAll(scope, ":", "_")
 }
 
+type levelEvent struct {
+	tsMs int64
+	seq  int64
+}
+
 type scopeRing struct {
 	mu      sync.RWMutex
 	cap     int
 	items   []domain.LogRecord
 	head    int
 	size    int
-	warnTS  []int64 // 1 小时滑动窗口内 WARN 时间戳(ms)
-	errorTS []int64 // 1 小时滑动窗口内 ERROR 时间戳(ms)
+	warnEv  []levelEvent // 1 小时滑动窗口内 WARN 事件(tsMs, seq)
+	errorEv []levelEvent // 1 小时滑动窗口内 ERROR 事件(tsMs, seq)
 }
 
 func newScopeRing(capacity int) *scopeRing {
@@ -143,37 +148,50 @@ func (r *scopeRing) push(rec domain.LogRecord) {
 		r.size++
 	}
 	cutoff := rec.TimestampMs - int64(time.Hour/time.Millisecond)
+	ev := levelEvent{tsMs: rec.TimestampMs, seq: rec.Seq}
 	switch rec.Level {
 	case "WARN":
-		r.warnTS = appendPruned(r.warnTS, rec.TimestampMs, cutoff)
+		r.warnEv = appendPruned(r.warnEv, ev, cutoff)
 	case "ERROR":
-		r.errorTS = appendPruned(r.errorTS, rec.TimestampMs, cutoff)
+		r.errorEv = appendPruned(r.errorEv, ev, cutoff)
 	}
 }
 
-func appendPruned(ts []int64, now, cutoff int64) []int64 {
-	ts = append(ts, now)
+func appendPruned(evs []levelEvent, ev levelEvent, cutoff int64) []levelEvent {
+	evs = append(evs, ev)
 	i := 0
-	for i < len(ts) && ts[i] < cutoff {
+	for i < len(evs) && evs[i].tsMs < cutoff {
 		i++
 	}
 	if i > 0 {
-		ts = append(ts[:0], ts[i:]...)
+		evs = append(evs[:0], evs[i:]...)
 	}
-	return ts
+	return evs
 }
 
-func (r *scopeRing) counts1h(nowMs int64) (warnCnt, errCnt, total int) {
+func (r *scopeRing) counts1h(nowMs, ackSeq, ackMs int64) (warnCnt, errCnt, total int) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	cutoff := nowMs - int64(time.Hour/time.Millisecond)
-	for _, t := range r.warnTS {
-		if t >= cutoff {
+	unacked := func(ev levelEvent) bool {
+		if ev.tsMs < cutoff {
+			return false
+		}
+		if ackSeq > 0 {
+			return ev.seq > ackSeq
+		}
+		if ackMs > 0 {
+			return ev.tsMs > ackMs
+		}
+		return true
+	}
+	for _, ev := range r.warnEv {
+		if unacked(ev) {
 			warnCnt++
 		}
 	}
-	for _, t := range r.errorTS {
-		if t >= cutoff {
+	for _, ev := range r.errorEv {
+		if unacked(ev) {
 			errCnt++
 		}
 	}
@@ -194,7 +212,7 @@ func (r *scopeRing) snapshotDesc() []domain.LogRecord {
 func (r *scopeRing) clearAndCollectSeqs() []int64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.size == 0 && len(r.warnTS) == 0 && len(r.errorTS) == 0 {
+	if r.size == 0 && len(r.warnEv) == 0 && len(r.errorEv) == 0 {
 		return nil
 	}
 	seqs := make([]int64, 0, r.size)
@@ -205,8 +223,8 @@ func (r *scopeRing) clearAndCollectSeqs() []int64 {
 	}
 	r.head = 0
 	r.size = 0
-	r.warnTS = nil
-	r.errorTS = nil
+	r.warnEv = nil
+	r.errorEv = nil
 	return seqs
 }
 
@@ -261,6 +279,12 @@ type Manager struct {
 	levelMu        sync.RWMutex
 	levelOverrides map[string]levelOverride
 
+	ackMu        sync.RWMutex
+	globalAckSeq int64
+	globalAckMs  int64
+	ackSeqByScope map[string]int64
+	ackMsByScope  map[string]int64
+
 	burstMu sync.Mutex
 	bursts  map[burstKey]*burstBucket
 
@@ -311,10 +335,14 @@ func NewManager(cfg Config) (*Manager, error) {
 		rings:          make(map[string]*scopeRing, 16),
 		files:          make(map[string]*scopeFileWriter, 16),
 		levelOverrides: make(map[string]levelOverride),
+		ackSeqByScope:  make(map[string]int64),
+		ackMsByScope:   make(map[string]int64),
 		bursts:         make(map[burstKey]*burstBucket),
 		subs:           make(map[uint64]*logSubscriber),
 		stopCh:         make(chan struct{}),
 	}
+
+	m.loadAckState()
 
 	for _, sc := range domain.CoreLogScopes() {
 		m.rings[sc] = newScopeRing(cfg.RingCapacity)
@@ -890,7 +918,134 @@ func (m *Manager) ClearScope(scope string) (int, error) {
 		}
 	}
 
+	if m.ackUntil(normScope) == (ackWatermark{}) {
+		// 仅确保触发确认位点并清空红黄告警计数（保留日志内容）
+	}
+	_ = clearAll
+	m.markAcked(normScope)
 	return cleared, errors.Join(errs...)
+}
+
+type ackWatermark struct {
+	seq int64
+	ms  int64
+}
+
+type persistedAckState struct {
+	GlobalMs int64            `json:"global_ms"`
+	ScopesMs map[string]int64 `json:"scopes_ms,omitempty"`
+}
+
+func (m *Manager) ackStateFilePath() string {
+	if m == nil || m.scopesDir == "" {
+		return ""
+	}
+	return filepath.Join(m.scopesDir, "ack_state.json")
+}
+
+func (m *Manager) loadAckState() {
+	p := m.ackStateFilePath()
+	if p == "" {
+		return
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	var st persistedAckState
+	if json.Unmarshal(raw, &st) != nil {
+		return
+	}
+	m.ackMu.Lock()
+	m.globalAckMs = st.GlobalMs
+	for sc, ms := range st.ScopesMs {
+		if ms > 0 {
+			m.ackMsByScope[sc] = ms
+		}
+	}
+	m.ackMu.Unlock()
+}
+
+func (m *Manager) saveAckStateLocked() {
+	p := m.ackStateFilePath()
+	if p == "" {
+		return
+	}
+	st := persistedAckState{
+		GlobalMs: m.globalAckMs,
+		ScopesMs: make(map[string]int64, len(m.ackMsByScope)),
+	}
+	for k, v := range m.ackMsByScope {
+		if v > 0 {
+			st.ScopesMs[k] = v
+		}
+	}
+	if b, err := json.Marshal(st); err == nil {
+		_ = os.WriteFile(p, b, 0o644)
+	}
+}
+
+func (m *Manager) ackUntil(scope string) ackWatermark {
+	if m == nil {
+		return ackWatermark{}
+	}
+	m.ackMu.RLock()
+	defer m.ackMu.RUnlock()
+	w := ackWatermark{
+		seq: m.globalAckSeq,
+		ms:  m.globalAckMs,
+	}
+	if sSeq := m.ackSeqByScope[scope]; sSeq > w.seq {
+		w.seq = sSeq
+	}
+	if sMs := m.ackMsByScope[scope]; sMs > w.ms {
+		w.ms = sMs
+	}
+	return w
+}
+
+func (m *Manager) markAcked(normScope string) int64 {
+	ackSeq := m.nextSeq.Load()
+	ackMs := time.Now().UTC().UnixMilli()
+	m.ackMu.Lock()
+	if normScope == domain.ScopeAll {
+		if ackSeq > m.globalAckSeq {
+			m.globalAckSeq = ackSeq
+		}
+		if ackMs > m.globalAckMs {
+			m.globalAckMs = ackMs
+		}
+		for sc := range m.rings {
+			if ackSeq > m.ackSeqByScope[sc] {
+				m.ackSeqByScope[sc] = ackSeq
+			}
+			if ackMs > m.ackMsByScope[sc] {
+				m.ackMsByScope[sc] = ackMs
+			}
+		}
+	} else {
+		if ackSeq > m.ackSeqByScope[normScope] {
+			m.ackSeqByScope[normScope] = ackSeq
+		}
+		if ackMs > m.ackMsByScope[normScope] {
+			m.ackMsByScope[normScope] = ackMs
+		}
+	}
+	m.saveAckStateLocked()
+	m.ackMu.Unlock()
+	return ackMs
+}
+
+// AckScope 将指定板块（或 scope=="all" 时全部板块）的近期 1h 红黄告警标为已读（消除角标红点），完整保留历史日志记录。
+func (m *Manager) AckScope(scope string) (int64, error) {
+	if m == nil {
+		return 0, nil
+	}
+	normScope, err := NormalizeScope(scope)
+	if err != nil {
+		return 0, err
+	}
+	return m.markAcked(normScope), nil
 }
 
 func (m *Manager) rotateLocked(scope string, w *scopeFileWriter) {

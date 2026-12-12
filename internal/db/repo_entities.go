@@ -640,6 +640,27 @@ func (d *DB) HasSuccessfulTransferByHash(ctx context.Context, downloadHash strin
 	return true, nil
 }
 
+// HasHandledTransferByHash 检查指定种子 download_hash 是否已产生过整理记录（成功或非取消类失败），
+// 防止定时整理巡检对已整理失败的种子每隔几分钟死循环自动重试；人工删除失败历史或手动点击「重新整理」可重新触发。
+func (d *DB) HasHandledTransferByHash(ctx context.Context, downloadHash string) (bool, error) {
+	norm := strings.ToLower(strings.TrimSpace(downloadHash))
+	if norm == "" {
+		return false, nil
+	}
+	var exists int
+	err := d.QueryRow(ctx, `SELECT 1 FROM transferhistory
+		WHERE LOWER(download_hash) = ?
+		  AND (status = ? OR (LOWER(COALESCE(errmsg, '')) NOT LIKE '%context canceled%' AND LOWER(COALESCE(errmsg, '')) NOT LIKE '%context deadline exceeded%'))
+		LIMIT 1`, norm, true).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // ==================== DownloadHistory ====================
 
 // DownloadHistoryRow 对应 downloadhistory 表。
@@ -1066,6 +1087,28 @@ func (d *DB) ListStrmRecords(ctx context.Context, keyword string, limit, offset 
 	}
 	defer rows.Close()
 	out := make([]domain.StrmRecord, 0)
+	for rows.Next() {
+		r, err := scanStrmRecord(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
+// ListStrmRecordsAfterID 按主键升序游标分批读取 strm_record（适合全库格式迁移，零偏移漂移）。
+func (d *DB) ListStrmRecordsAfterID(ctx context.Context, afterID int64, limit int) ([]domain.StrmRecord, error) {
+	if limit <= 0 || limit > 2000 {
+		limit = 1000
+	}
+	q := `SELECT ` + strmRecordCols + ` FROM strm_record WHERE id > ? ORDER BY id ASC LIMIT ?`
+	rows, err := d.Query(ctx, q, afterID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.StrmRecord, 0, limit)
 	for rows.Next() {
 		r, err := scanStrmRecord(rows)
 		if err != nil {

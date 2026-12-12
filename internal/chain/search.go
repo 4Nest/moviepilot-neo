@@ -18,9 +18,11 @@ type SearchChainParams struct {
 	Season            *int
 	Episode           *int
 	Category          string
-	SiteIDs           []int64
-	FilterProfileName string
-	DisableFilter     bool
+	SiteIDs            []int64
+	FilterProfileName  string
+	FilterProfileNames []string
+	MediaCategory      string
+	DisableFilter      bool
 	MaxPagesPerSite   int
 	MaxConcurrency    int
 	SearchIMDBID      bool
@@ -101,15 +103,21 @@ func (c *SearchChain) SearchStream(ctx context.Context, params SearchChainParams
 		)
 	}
 
+	mediaCat := strings.TrimSpace(params.MediaCategory)
+	if mediaCat == "" && params.Media != nil {
+		mediaCat = strings.TrimSpace(params.Media.Category)
+	}
 	req := indexer.SearchRequest{
-		Keywords:          keywords,
-		MediaType:         mtype,
-		Category:          params.Category,
-		Sites:             sites,
-		MaxPagesPerSite:   params.MaxPagesPerSite,
-		MaxConcurrency:    params.MaxConcurrency,
-		FilterProfileName: params.FilterProfileName,
-		DisableFilter:     params.DisableFilter,
+		Keywords:           keywords,
+		MediaType:          mtype,
+		Category:           params.Category,
+		MediaCategory:      mediaCat,
+		Sites:              sites,
+		MaxPagesPerSite:    params.MaxPagesPerSite,
+		MaxConcurrency:     params.MaxConcurrency,
+		FilterProfileName:  params.FilterProfileName,
+		FilterProfileNames: params.FilterProfileNames,
+		DisableFilter:      params.DisableFilter,
 		RequireSeason:     params.Season,
 		RequireEpisode:    params.Episode,
 		ExpectedTMDBID:    expectedTMDB,

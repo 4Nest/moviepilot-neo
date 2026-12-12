@@ -312,19 +312,35 @@ type DownloadFailureRecord struct {
 }
 
 // SubscribeCategoryRule 表示二级分类自动填充的订阅默认规则（SubscribeCategoryRules）。
+// 与原版 MoviePilot-Neo schema 100% 对齐，同时向下兼容旧 media_type / category 字段。
 type SubscribeCategoryRule struct {
-	Category     string   `json:"category"`
+	ID           string   `json:"id,omitempty"`
+	Enabled      *bool    `json:"enabled,omitempty"`
+	Type         string   `json:"type,omitempty"`
+	MediaType    string   `json:"media_type,omitempty"`
+	Categories   []string `json:"categories,omitempty"`
+	Category     string   `json:"category,omitempty"`
+	Resolution   string   `json:"resolution,omitempty"`
+	Quality      string   `json:"quality,omitempty"`
+	Effect       string   `json:"effect,omitempty"`
+	Include      string   `json:"include,omitempty"`
+	Exclude      string   `json:"exclude,omitempty"`
+	Sites        []int64  `json:"sites,omitempty"`
 	FilterGroups []string `json:"filter_groups,omitempty"`
-	SavePath     string   `json:"save_path,omitempty"`
 	Downloader   string   `json:"downloader,omitempty"`
+	SavePath     string   `json:"save_path,omitempty"`
 	BestVersion  bool     `json:"best_version,omitempty"`
 	HoldForBest  bool     `json:"hold_for_best_version,omitempty"`
-	Sites        []int64  `json:"sites,omitempty"`
 }
 
 // SubscribeFormPreset 为前端「5 项极简首屏表单 + 番剧剧集组智能提示」提供预填数据。
 type SubscribeFormPreset struct {
 	Season             int              `json:"season"`
+	Resolution         string           `json:"resolution,omitempty"`
+	Quality            string           `json:"quality,omitempty"`
+	Effect             string           `json:"effect,omitempty"`
+	Include            string           `json:"include,omitempty"`
+	Exclude            string           `json:"exclude,omitempty"`
 	Sites              []int64          `json:"sites,omitempty"`
 	FilterGroups       []string         `json:"filter_groups"`
 	BestVersion        bool             `json:"best_version"`
@@ -366,12 +382,24 @@ type SubscribeDownloadDispatcher interface {
 // ExternalSubtitleChecker 检测同目录是否存在外挂 .ass/.srt 中字或特效字幕（增强真实 MediaInfo 洗版）。
 type ExternalSubtitleChecker func(ctx context.Context, mediaRelPath string) (hasChineseSub bool, hasEffectSub bool)
 
+// LibraryPresence 描述目标作品在媒体库（实时 Emby/Jellyfin + mediaserveritem + 近期整理记录）中的真实存在状态。
+type LibraryPresence struct {
+	MovieExists    bool          // 电影已存在
+	SeasonEpisodes map[int][]int // 剧集各季已存在的集号列表（season -> sorted unique episodes）
+}
+
+// LibraryChecker 抽象媒体库存在性查询窄接口（由 L4 装配实时媒体服务器与 mediaserveritem 表实现）。
+type LibraryChecker interface {
+	CheckLibraryPresence(ctx context.Context, sub *SubscribeRecord) (LibraryPresence, error)
+}
+
 // SubscribeChainDeps 汇总订阅闭环全部注入依赖。
 type SubscribeChainDeps struct {
 	Repo                  SubscribeRepository
 	Dispatcher            SubscribeDownloadDispatcher
 	SearchChain           *SearchChain
 	MediaChain            *MediaChain
+	LibraryChecker        LibraryChecker
 	Recognizer            domain.MediaRecognizer
 	Filter                domain.TorrentFilter
 	StrmStore             domain.StrmMetaStore
@@ -379,9 +407,11 @@ type SubscribeChainDeps struct {
 	Events                domain.EventPublisher
 	SubLock               *keylock.SubscribeLock
 	SubChecker            ExternalSubtitleChecker
-	DefaultSiteIDs        func(ctx context.Context) []int64
-	CategoryRules    []SubscribeCategoryRule
-	StalledThreshold time.Duration
+	DefaultSiteIDs         func(ctx context.Context) []int64
+	CategoryRules          []SubscribeCategoryRule
+	CategoryRulesProvider  func(ctx context.Context) []SubscribeCategoryRule
+	BackfillFieldsProvider func(ctx context.Context) []string
+	StalledThreshold       time.Duration
 	Location         *time.Location // 播出日历所用本地时区（默认 time.Local，消除 UTC 8 小时错位）
 	NowFunc          func() time.Time
 	Logger           *slog.Logger
@@ -592,6 +622,15 @@ func decodeIngestMapPayload(m map[string]any) TransferCompleteEventPayload {
 	return out
 }
 
+func (c *SubscribeChain) resolveCategoryRules(ctx context.Context) []SubscribeCategoryRule {
+	if c.deps.CategoryRulesProvider != nil {
+		if rules := c.deps.CategoryRulesProvider(ctx); len(rules) > 0 {
+			return rules
+		}
+	}
+	return c.deps.CategoryRules
+}
+
 // BuildSubscribeFormPreset 升级 7：生成极简 5 项首屏预填表单（含二级分类规则填充 + 番剧多剧集组提示）。
 func (c *SubscribeChain) BuildSubscribeFormPreset(ctx context.Context, media *domain.MediaInfo, season int) SubscribeFormPreset {
 	if season <= 0 {
@@ -599,15 +638,26 @@ func (c *SubscribeChain) BuildSubscribeFormPreset(ctx context.Context, media *do
 	}
 	preset := SubscribeFormPreset{Season: season}
 	if media != nil {
-		for _, rule := range c.deps.CategoryRules {
-			if strings.EqualFold(strings.TrimSpace(rule.Category), strings.TrimSpace(media.Category)) {
-				preset.FilterGroups = append([]string(nil), rule.FilterGroups...)
-				preset.SavePath = rule.SavePath
-				preset.Downloader = rule.Downloader
-				preset.BestVersion = rule.BestVersion
-				preset.HoldForBestVersion = rule.HoldForBest
-				break
+		cat := strings.TrimSpace(media.Category)
+		if cat == "" && media.TMDBID > 0 && c.deps.MediaChain != nil {
+			detailCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			if detail, derr := c.deps.MediaChain.GetDetail(detailCtx, "tmdb", strconv.Itoa(media.TMDBID), media.Type); derr == nil && detail != nil {
+				cat = strings.TrimSpace(detail.Category)
 			}
+			cancel()
+		}
+		if rule := MatchSubscribeCategoryRule(media.Type, cat, c.resolveCategoryRules(ctx)); rule != nil {
+			preset.Resolution = strings.TrimSpace(rule.Resolution)
+			preset.Quality = strings.TrimSpace(rule.Quality)
+			preset.Effect = strings.TrimSpace(rule.Effect)
+			preset.Include = strings.TrimSpace(rule.Include)
+			preset.Exclude = strings.TrimSpace(rule.Exclude)
+			preset.Sites = append([]int64(nil), rule.Sites...)
+			preset.FilterGroups = append([]string(nil), rule.FilterGroups...)
+			preset.SavePath = ExpandSubscribeSavePath(rule.SavePath, media.Title, media.Year)
+			preset.Downloader = strings.TrimSpace(rule.Downloader)
+			preset.BestVersion = rule.BestVersion
+			preset.HoldForBestVersion = rule.HoldForBest
 		}
 		if c.deps.MediaChain != nil {
 			preset.EpisodeGroupHint = c.deps.MediaChain.BuildEpisodeGroupHint(ctx, media)
@@ -651,9 +701,12 @@ func (c *SubscribeChain) AddSubscribe(ctx context.Context, sub *SubscribeRecord,
 		}
 	}
 
-	// 若提供 TMDBID 但缺少海报/总集数/年份等基础字段，自动向 MediaChain 拉取详情回填（带短超时，失败不阻断新建）
-	if sub.TMDBID > 0 && c.deps.MediaChain != nil &&
-		(sub.Poster == "" || sub.Year == "" || (sub.Type == domain.MediaTypeTV && sub.TotalEpisode <= 0)) {
+	// 若提供 TMDBID 且缺少基础详情或二级分类（且存在分类自动填充规则），自动向 MediaChain 拉取详情补全（带短超时，失败不阻断新建）
+	categoryRules := c.resolveCategoryRules(ctx)
+	effectiveCategory := strings.TrimSpace(sub.MediaCategory)
+	needDetail := sub.Poster == "" || sub.Year == "" || (sub.Type == domain.MediaTypeTV && sub.TotalEpisode <= 0) ||
+		(effectiveCategory == "" && len(categoryRules) > 0)
+	if sub.TMDBID > 0 && c.deps.MediaChain != nil && needDetail {
 		detailCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		detail, derr := c.deps.MediaChain.GetDetail(detailCtx, "tmdb", strconv.Itoa(sub.TMDBID), sub.Type)
 		cancel()
@@ -682,6 +735,9 @@ func (c *SubscribeChain) AddSubscribe(ctx context.Context, sub *SubscribeRecord,
 			if sub.DoubanID == "" && detail.DoubanID != "" {
 				sub.DoubanID = detail.DoubanID
 			}
+			if effectiveCategory == "" && strings.TrimSpace(detail.Category) != "" {
+				effectiveCategory = strings.TrimSpace(detail.Category)
+			}
 			if sub.Type == domain.MediaTypeTV && sub.TotalEpisode <= 0 {
 				targetSeason := sub.Season
 				if !isExplicitSpecialSeason(sub) && targetSeason <= 0 {
@@ -696,19 +752,15 @@ func (c *SubscribeChain) AddSubscribe(ctx context.Context, sub *SubscribeRecord,
 		}
 	}
 
-	// 若未手动填过滤规则组，按二级分类自动填充
-	if len(sub.FilterGroups) == 0 && sub.MediaCategory != "" {
-		for _, rule := range c.deps.CategoryRules {
-			if strings.EqualFold(rule.Category, sub.MediaCategory) {
-				sub.FilterGroups = append([]string(nil), rule.FilterGroups...)
-				if sub.SavePath == "" {
-					sub.SavePath = rule.SavePath
-				}
-				if sub.Downloader == "" {
-					sub.Downloader = rule.Downloader
-				}
-				break
-			}
+	// 按二级分类自动填充（只填订阅中原本为空的字段，不覆盖用户显式配置）
+	if matchedRule := MatchSubscribeCategoryRule(sub.Type, effectiveCategory, categoryRules); matchedRule != nil {
+		if ApplySubscribeCategoryRule(sub, matchedRule) && c.deps.Logger != nil {
+			c.deps.Logger.InfoContext(ctx, "新增订阅命中二级分类自动填充规则",
+				"name", sub.Name,
+				"type", string(sub.Type),
+				"category", effectiveCategory,
+				"rule_id", matchedRule.ID,
+			)
 		}
 	}
 
@@ -728,6 +780,10 @@ func (c *SubscribeChain) AddSubscribe(ctx context.Context, sub *SubscribeRecord,
 		}
 		sub.MissingEpisodes = map[string][]int{strconv.Itoa(season): missing}
 		sub.LackEpisode = len(missing)
+	}
+	// 新建订阅时立即对照媒体库（Emby/Plex/mediaserveritem）扣减已入库集数，避免对库里已有老集重复下单
+	if !sub.SkipLibraryCheck && c.deps.LibraryChecker != nil {
+		_, _ = c.applyLibraryPresenceToSub(ctx, sub)
 	}
 	if sub.UpgradeMinDelta <= 0 {
 		sub.UpgradeMinDelta = 10
@@ -1125,11 +1181,50 @@ func (c *SubscribeChain) EvaluateExistingMediaBaselineForVersion(
 		DownloadVolumeFactor: 0,
 		HitAndRun:            false,
 	}
-	dec, err := c.deps.Filter.Evaluate(ctx, profileName, realParsed, syntheticTor)
+	dec, err := c.evaluateSubFilter(ctx, sub, sub, profileName, sub.BestVersion, realParsed, syntheticTor)
 	if err != nil || dec == nil || !dec.Passed {
 		return fallback, 0, false
 	}
 	return dec.EncodedPriority, dec.L3Score, true
+}
+
+// evaluateSubFilter 统一订阅链路与基线评估的 L1-L3 过滤入口：
+// 优先通过 MediaAwareTorrentFilter 携带媒体类型、二级分类与全局/版本规则组列表，实现前置门禁自动串联与多分类路由。
+func (c *SubscribeChain) evaluateSubFilter(
+	ctx context.Context,
+	sub *SubscribeRecord,
+	effSub *SubscribeRecord,
+	profileName string,
+	bestVersion bool,
+	parsed *domain.ParsedMedia,
+	tor *domain.TorrentInfo,
+) (*domain.FilterDecision, error) {
+	if c == nil || c.deps.Filter == nil {
+		return nil, nil
+	}
+	if ma, ok := c.deps.Filter.(domain.MediaAwareTorrentFilter); ok && sub != nil {
+		var ordered []string
+		if effSub != nil && len(effSub.FilterGroups) > 0 {
+			ordered = append([]string(nil), effSub.FilterGroups...)
+		} else if len(sub.FilterGroups) > 0 {
+			ordered = append([]string(nil), sub.FilterGroups...)
+		}
+		targetProfile := strings.TrimSpace(profileName)
+		if len(ordered) > 1 {
+			targetProfile = ""
+		}
+		scene := "subscribe"
+		if bestVersion {
+			scene = "best_version"
+		}
+		return ma.EvaluateForMedia(ctx, targetProfile, domain.FilterMediaContext{
+			MediaType:        sub.Type,
+			Category:         strings.TrimSpace(sub.MediaCategory),
+			OrderedRuleNames: ordered,
+			Scene:            scene,
+		}, parsed, tor)
+	}
+	return c.deps.Filter.Evaluate(ctx, profileName, parsed, tor)
 }
 
 func synthesizeParsedFromRealMediaInfo(mi *domain.StrmMediaInfo, relPath string) *domain.ParsedMedia {
@@ -1322,12 +1417,57 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 		Timestamp: now,
 	}
 
+	// 0. 媒体库实时查重与缺集对齐（严格遵守 SkipLibraryCheck 开关，彻底杜绝库里已有电影/集数被重复下载）
+	if !sub.SkipLibraryCheck && c.deps.LibraryChecker != nil {
+		changed, alreadyComplete := c.applyLibraryPresenceToSub(ctx, sub)
+		if alreadyComplete {
+			allCollected, wantHold, wantKeepBest, topTierReached := c.evaluateCollectionCompletion(ctx, sub)
+			if allCollected && !wantHold && (!wantKeepBest || topTierReached) {
+				_ = c.deps.Repo.ArchiveSubscribe(ctx, sub)
+				if c.deps.Events != nil {
+					c.deps.Events.Publish(ctx, domain.EventSubscribeComplete, sub)
+				}
+				if c.deps.Logger != nil {
+					c.deps.Logger.InfoContext(ctx, "媒体库已存在完整资源，订阅自动归档并跳过重复下载",
+						"sub_id", sub.ID,
+						"name", sub.Name,
+						"type", string(sub.Type),
+						"season", sub.Season,
+						"trigger", trigger,
+					)
+				}
+				round.SkipReason = "媒体库中已存在完整电影或全季剧集，已自动完成归档"
+				return round, nil
+			}
+			if changed {
+				_ = c.rebaseAndSaveWithSnapshotLocked(ctx, sub, initSnap, nil)
+			}
+			// 非洗版且已无缺集（无版本规则或单条启用非洗版规则均已集齐），跳过本轮搜索与下载
+			_, _, isSingleNonBest := singleEnabledNonBestVersionRule(sub)
+			if !sub.BestVersion && sub.State != SubscribeStateHold && !hasEnabledBestVersionRule(sub) && (len(sub.VersionRules) == 0 || isSingleNonBest) {
+				round.SkipReason = "媒体库已覆盖全部订阅集数，跳过重复搜索与下载"
+				return round, nil
+			}
+		} else if changed {
+			_ = c.rebaseAndSaveWithSnapshotLocked(ctx, sub, initSnap, nil)
+			if c.deps.Logger != nil {
+				c.deps.Logger.InfoContext(ctx, "已对照媒体库同步订阅缺集状态",
+					"sub_id", sub.ID,
+					"name", sub.Name,
+					"season", sub.Season,
+					"completed_count", len(sub.CompletedEpisodes),
+					"lack_episode", sub.LackEpisode,
+				)
+			}
+		}
+	}
+
 	targetEpisodes := getEffectiveMissingEpisodes(sub)
 	versionPlans := buildEffectiveVersionPlans(sub, targetEpisodes)
 	isMultiVersion := len(sub.VersionRules) > 0
 
 	profileName := ""
-	if len(sub.FilterGroups) > 0 {
+	if len(sub.FilterGroups) == 1 {
 		profileName = sub.FilterGroups[0]
 	}
 
@@ -1342,13 +1482,14 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 		}
 		siteIDs := collectEffectiveSearchSiteIDs(ctx, sub, versionPlans, c.deps.DefaultSiteIDs)
 		searchMedia := &domain.MediaInfo{
-			Type:   sub.Type,
-			Title:  sub.Name,
-			Year:   sub.Year,
-			TMDBID: sub.TMDBID,
-			IMDBID: sub.IMDBID,
+			Type:     sub.Type,
+			Category: strings.TrimSpace(sub.MediaCategory),
+			Title:    sub.Name,
+			Year:     sub.Year,
+			TMDBID:   sub.TMDBID,
+			IMDBID:   sub.IMDBID,
 		}
-		// 补全英文名 / 原名 / IMDbID，确保 PT 站英文种子标题能准确检索与通过相关性匹配
+		// 补全英文名 / 原名 / IMDbID / 二级分类，确保 PT 站英文种子标题能准确检索并自动路由分类规则组
 		if c.deps.MediaChain != nil && sub.TMDBID > 0 {
 			dCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 			if detail, derr := c.deps.MediaChain.GetDetail(dCtx, "tmdb", strconv.Itoa(sub.TMDBID), sub.Type); derr == nil && detail != nil {
@@ -1359,6 +1500,12 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 				if detail.OriginalTitle != "" {
 					searchMedia.OriginalTitle = detail.OriginalTitle
 					extraTitleAliases = append(extraTitleAliases, detail.OriginalTitle)
+				}
+				if searchMedia.Category == "" && strings.TrimSpace(detail.Category) != "" {
+					searchMedia.Category = strings.TrimSpace(detail.Category)
+					if strings.TrimSpace(sub.MediaCategory) == "" {
+						sub.MediaCategory = searchMedia.Category
+					}
 				}
 				if searchMedia.IMDBID == "" && detail.IMDBID != "" {
 					searchMedia.IMDBID = detail.IMDBID
@@ -1373,14 +1520,16 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			cancel()
 		}
 		searchParams := SearchChainParams{
-			Keywords:          buildSubscribeKeywords(sub),
-			MediaType:         sub.Type,
-			Season:            seasonPtr,
-			SiteIDs:           siteIDs,
-			FilterProfileName: profileName,
-			DisableFilter:     isMultiVersion, // 多版本订阅由各版本规则独立执行 L1-L3 过滤
-			SearchIMDBID:      sub.SearchIMDBID,
-			Media:             searchMedia,
+			Keywords:           buildSubscribeKeywords(sub),
+			MediaType:          sub.Type,
+			MediaCategory:      searchMedia.Category,
+			Season:             seasonPtr,
+			SiteIDs:            siteIDs,
+			FilterProfileName:  profileName,
+			FilterProfileNames: sub.FilterGroups,
+			DisableFilter:      isMultiVersion, // 多版本订阅由各版本规则独立执行 L1-L3 过滤
+			SearchIMDBID:       sub.SearchIMDBID,
+			Media:              searchMedia,
 		}
 		candidates, err = c.deps.SearchChain.SearchStream(ctx, searchParams, nil)
 		if err != nil {
@@ -1472,6 +1621,8 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 
 	// 同轮跨版本物理同种防重：同一物理种子对同一 (downloader + save_path) 绝不重复推送给下载器
 	dispatchedDest := make(map[string]bool)
+	// 本轮二次同作品身份消歧缓存：按 (cn, en, year, type, season) 去重，避免同名多清晰度重复调用 TMDB
+	disambigCache := make(map[string]*domain.MediaInfo)
 
 	for _, vp := range versionPlans {
 		effSub := vp.EffectiveSub
@@ -1529,8 +1680,18 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 				continue
 			}
 
-			// 3. 订阅/版本级季号校验与过滤正则（排除 / 制作组 / 包含 / 质量 / 分辨率 / 特效）
+			// 3. 订阅/版本级季号校验、非视频/跨类型/电影年份拦截与过滤正则（排除 / 制作组 / 包含 / 质量 / 分辨率 / 特效）
 			if okSub, rejectMsg := matchSubscribeFilters(effSub, cand.Torrent, parsed); !okSub {
+				rec.Outcome = "rejected_l1"
+				rec.Reason = rejectMsg
+				recordCandOutcome(pc.idx, rec.Outcome)
+				round.Candidates = append(round.Candidates, rec)
+				continue
+			}
+
+			// 3.5 原版 Neo 同款「二次识别同作品身份消歧」：当候选仅靠副标题/别名/英文短词命中或一侧缺年份时，
+			//     调用 MediaChain 核对真实作品身份，明确识别为另一部作品（不同 TMDBID/类型/年份）立即拦截。
+			if okSame, rejectMsg := c.verifyCandidateSameWork(ctx, effSub, cand.Torrent, parsed, extraTitleAliases, disambigCache); !okSame {
 				rec.Outcome = "rejected_l1"
 				rec.Reason = rejectMsg
 				recordCandOutcome(pc.idx, rec.Outcome)
@@ -1557,7 +1718,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 					cp.ContentVariant = domain.VariantMain
 					evalParsed = &cp
 				}
-				dec, _ = c.deps.Filter.Evaluate(ctx, vp.ProfileName, evalParsed, &cand.Torrent)
+				dec, _ = c.evaluateSubFilter(ctx, sub, effSub, vp.ProfileName, vp.BestVersion, evalParsed, &cand.Torrent)
 			}
 			if dec != nil {
 				rec.TierName = dec.TierName
@@ -1877,6 +2038,46 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			if c.deps.Dispatcher != nil {
 				dispatchedHash, derr := c.deps.Dispatcher.DispatchDownload(ctx, dispatchSub, sel.item.Torrent, vp.VersionID)
 				if derr != nil {
+					if errors.Is(derr, ErrTorrentAlreadyInDownloader) {
+						if dispatchedHash != "" {
+							dlHash = strings.ToLower(strings.TrimSpace(dispatchedHash))
+							roundDispatchedHashes[dlHash] = true
+						}
+						dispatchedDest[destKey] = true
+						for _, ep := range sel.episodes {
+							c.putLease(InFlightEpisodeLease{
+								Key:             EpisodeLeaseKey{SubscribeID: sub.ID, Season: sub.Season, Episode: ep, VersionID: vp.VersionID},
+								TMDBID:          sub.TMDBID,
+								DownloadHash:    dlHash,
+								Downloader:      vp.Downloader,
+								TorrentTitle:    sel.item.Torrent.Title,
+								Fingerprint:     sel.fingerprint,
+								EncodedPriority: sel.decision.EncodedPriority,
+								TierCount:       sel.decision.TierCount,
+								CreatedAt:       now,
+								ExpiresAt:       now.Add(DefaultLeaseTTL),
+							})
+						}
+						if c.deps.Logger != nil {
+							c.deps.Logger.InfoContext(ctx, "种子已存在于下载器，补建在途租约并跳过重复推送与通知",
+								"sub_id", sub.ID,
+								"name", sub.Name,
+								"season", sub.Season,
+								"version_id", vp.VersionID,
+								"site", sel.item.Torrent.SiteName,
+								"downloader", vp.Downloader,
+								"title", sel.item.Torrent.Title,
+								"hash", dlHash,
+							)
+						}
+						existRec := buildCandidateDecisionRecord(
+							sel.candidateID, vp, sel.item.Torrent, sel.episodes, sel.isSeasonPack,
+							"rejected_inflight", "种子已存在于下载器，跳过重复推送与通知", sel.decision, sel.existingEncoded,
+						)
+						recordCandOutcome(sel.candIdx, existRec.Outcome)
+						round.Candidates = append(round.Candidates, existRec)
+						continue
+					}
 					if c.deps.Logger != nil {
 						c.deps.Logger.WarnContext(ctx, "订阅推送下载器失败",
 							"sub_id", sub.ID,
@@ -1922,9 +2123,25 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 				})
 			}
 
-			// 存量成熟特性：首次下载自动回填 压制者@官组 及规格偏好（单版本模式启用）
-			if !vp.MultiVersion && sub.BackfillOnFirstDL && sel.parsed != nil {
-				BackfillSubscribeFromParsed(sub, sel.parsed)
+			// 下载后自动回填（对齐原版 SubscribeDownloadBackfill：仅对非洗版单版本剧集生效，只填原本为空的字段）
+			if !vp.MultiVersion && sel.parsed != nil {
+				if c.deps.BackfillFieldsProvider != nil {
+					if fields := c.deps.BackfillFieldsProvider(ctx); len(fields) > 0 {
+						var rssSites []int64
+						if c.deps.DefaultSiteIDs != nil {
+							rssSites = c.deps.DefaultSiteIDs(ctx)
+						}
+						if updatedFields := BackfillSubscribeFromDownload(sub, sel.item.Torrent, sel.parsed, fields, rssSites); len(updatedFields) > 0 && c.deps.Logger != nil {
+							c.deps.Logger.InfoContext(ctx, "订阅已根据下载资源自动回填",
+								"sub_id", sub.ID,
+								"name", sub.Name,
+								"fields", strings.Join(updatedFields, ","),
+							)
+						}
+					}
+				} else if sub.BackfillOnFirstDL {
+					BackfillSubscribeFromParsed(sub, sel.parsed)
+				}
 			}
 
 			// 记录下载优先级状态
@@ -2026,16 +2243,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 						variant = string(sel.parsed.ContentVariant)
 					}
 				}
-				sizeText := ""
-				if sel.item.Torrent.Size > 0 {
-					const gb = 1024.0 * 1024.0 * 1024.0
-					const mb = 1024.0 * 1024.0
-					if float64(sel.item.Torrent.Size) >= gb {
-						sizeText = fmt.Sprintf("%.2f GB", float64(sel.item.Torrent.Size)/gb)
-					} else {
-						sizeText = fmt.Sprintf("%.1f MB", float64(sel.item.Torrent.Size)/mb)
-					}
-				}
+				sizeText := indexer.FormatTorrentSizeForDisplay(sel.item.Torrent.Size)
 				hrText := ""
 				if sel.item.Torrent.HitAndRun {
 					hrText = "是"
@@ -2045,6 +2253,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 					imgURL = strings.TrimSpace(sub.Poster)
 				}
 				cleanTitle := strings.TrimSpace(sel.item.Torrent.Title)
+				cleanDesc := indexer.CleanTorrentDescriptionForDisplay(sel.item.Torrent.Description, cleanTitle, sub.Name)
 				categoryText := firstNonEmptyStr(strings.TrimSpace(sub.MediaCategory), strings.TrimSpace(sel.item.Torrent.Category))
 				payload := map[string]any{
 					"title_year":        titleYear,
@@ -2061,7 +2270,7 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 					"original_name":     cleanTitle,
 					"torrent_title":     cleanTitle,
 					"page_url":          strings.TrimSpace(sel.item.Torrent.PageURL),
-					"description":       strings.TrimSpace(sel.item.Torrent.Description),
+					"description":       cleanDesc,
 					"seeders":           sel.item.Torrent.Seeders,
 					"volume_factor":     strings.TrimSpace(sel.item.Torrent.Freeleech),
 					"hit_and_run":       hrText,
@@ -2248,7 +2457,7 @@ func (c *SubscribeChain) ForceApproveCandidate(ctx context.Context, subID int64,
 	dlHash := strings.ToLower(strings.TrimSpace(found.InfoHash))
 	if c.deps.Dispatcher != nil {
 		h, derr := c.deps.Dispatcher.DispatchDownload(ctx, sub, tor, versionID)
-		if derr != nil {
+		if derr != nil && !errors.Is(derr, ErrTorrentAlreadyInDownloader) {
 			if c.deps.Logger != nil {
 				c.deps.Logger.WarnContext(ctx, "订阅强制放行推送下载失败",
 					"sub_id", sub.ID,
@@ -2743,8 +2952,9 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 		fp = shortHash(payload.SrcPath)
 	}
 	reason := firstNonEmptyStr(payload.Reason, "整理失败")
+	transientCancel := isTransientCancellationFailure(ctx, reason)
 	recordFailureFP := func(targetFP string) {
-		if targetFP == "" {
+		if targetFP == "" || transientCancel {
 			return
 		}
 		_ = c.deps.Repo.RecordDownloadFailure(ctx, DownloadFailureRecord{
@@ -2772,21 +2982,34 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 
 	if payload.SubscribeID <= 0 {
 		if c.deps.Logger != nil {
-			c.deps.Logger.WarnContext(ctx, "整理失败已拉黑坏种",
-				"title", payload.SrcPath,
-				"hash", fp,
-				"reason", reason,
-			)
+			if transientCancel {
+				c.deps.Logger.InfoContext(ctx, "整理因上下文取消中断（不拉黑坏种）",
+					"title", payload.SrcPath,
+					"hash", fp,
+					"reason", reason,
+				)
+			} else {
+				c.deps.Logger.WarnContext(ctx, "整理失败已拉黑坏种",
+					"title", payload.SrcPath,
+					"hash", fp,
+					"reason", reason,
+				)
+			}
 		}
 		return nil
 	}
-	unlock, err := c.deps.SubLock.Acquire(ctx, payload.SubscribeID)
+	// 当上下文因服务重启/任务中断而取消时，使用 WithoutCancel 确保已完成集数能撤回并释放占坑租约
+	opCtx := ctx
+	if ctx != nil && ctx.Err() != nil {
+		opCtx = context.WithoutCancel(ctx)
+	}
+	unlock, err := c.deps.SubLock.Acquire(opCtx, payload.SubscribeID)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 
-	sub, err := c.deps.Repo.GetSubscribe(ctx, payload.SubscribeID)
+	sub, err := c.deps.Repo.GetSubscribe(opCtx, payload.SubscribeID)
 	if err != nil || sub == nil {
 		return err
 	}
@@ -2845,17 +3068,42 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 		sub.State = SubscribeStateRunning
 	}
 	if c.deps.Logger != nil {
-		c.deps.Logger.WarnContext(ctx, "整理失败撤回完成集并拉黑坏种",
-			"sub_id", sub.ID,
-			"name", sub.Name,
-			"season", sub.Season,
-			"version_id", versionID,
-			"episodes", eps,
-			"hash", fp,
-			"reason", reason,
-		)
+		if transientCancel {
+			c.deps.Logger.InfoContext(opCtx, "整理因上下文取消撤回完成集（不拉黑坏种）",
+				"sub_id", sub.ID,
+				"name", sub.Name,
+				"season", sub.Season,
+				"version_id", versionID,
+				"episodes", eps,
+				"hash", fp,
+				"reason", reason,
+			)
+		} else {
+			c.deps.Logger.WarnContext(opCtx, "整理失败撤回完成集并拉黑坏种",
+				"sub_id", sub.ID,
+				"name", sub.Name,
+				"season", sub.Season,
+				"version_id", versionID,
+				"episodes", eps,
+				"hash", fp,
+				"reason", reason,
+			)
+		}
 	}
-	return c.rebaseAndSaveWithSnapshotLocked(ctx, sub, initSnap, nil)
+	return c.rebaseAndSaveWithSnapshotLocked(opCtx, sub, initSnap, nil)
+}
+
+func isTransientCancellationFailure(ctx context.Context, reason string) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(reason))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "context canceled") ||
+		strings.Contains(low, "context deadline exceeded") ||
+		strings.Contains(low, "operation was canceled")
 }
 
 // ReapStalledDownloads 升级 5：巡检下载器连续停滞超阈值（默认 6h 且 0 进度）的死种，
@@ -3694,6 +3942,32 @@ func hasEnabledBestVersionRule(sub *SubscribeRecord) bool {
 	return false
 }
 
+// singleEnabledNonBestVersionRule 判断订阅是否处于「仅 1 条启用中的非洗版版本规则」模式（允许带字幕组/站点等过滤条件）。
+// 该模式下 Emby/本地媒体库已有集数应同步回写至该版本进度，避免已入库集数被反复重下。
+func singleEnabledNonBestVersionRule(sub *SubscribeRecord) (int, *VersionRule, bool) {
+	if sub == nil || sub.BestVersion || len(sub.VersionRules) == 0 {
+		return -1, nil, false
+	}
+	foundIdx := -1
+	for idx := range sub.VersionRules {
+		if !sub.VersionRules[idx].IsEnabled() {
+			continue
+		}
+		if foundIdx >= 0 {
+			return -1, nil, false
+		}
+		foundIdx = idx
+	}
+	if foundIdx < 0 {
+		return -1, nil, false
+	}
+	rule := &sub.VersionRules[foundIdx]
+	if rule.resolvedBestVersion() {
+		return -1, nil, false
+	}
+	return foundIdx, rule, true
+}
+
 func hasAnyCompletedEpisode(sub *SubscribeRecord) bool {
 	if sub == nil {
 		return false
@@ -3715,7 +3989,7 @@ func buildEffectiveVersionPlans(sub *SubscribeRecord, targetEpisodes []int) []ef
 	}
 	if len(sub.VersionRules) == 0 {
 		profileName := ""
-		if len(sub.FilterGroups) > 0 {
+		if len(sub.FilterGroups) == 1 {
 			profileName = sub.FilterGroups[0]
 		}
 		return []effectiveVersionPlan{
@@ -3740,6 +4014,7 @@ func buildEffectiveVersionPlans(sub *SubscribeRecord, targetEpisodes []int) []ef
 
 	targetSet := intSliceToSet(targetEpisodes)
 	allExpected := expectedEpisodeRange(sub)
+	enabledCount := len(enabledVersionRules(sub))
 	plans := make([]effectiveVersionPlan, 0, len(sub.VersionRules))
 
 	for idx, rule := range sub.VersionRules {
@@ -3786,15 +4061,36 @@ func buildEffectiveVersionPlans(sub *SubscribeRecord, targetEpisodes []int) []ef
 		}
 
 		profileName := ""
-		if len(eff.FilterGroups) > 0 {
+		if len(eff.FilterGroups) == 1 {
 			profileName = eff.FilterGroups[0]
 		}
 
-		var vCompleted []int
+		var vp VersionProgress
 		if sub.VersionProgress != nil {
-			vCompleted = sub.VersionProgress[vid].CompletedEpisodes
+			vp = sub.VersionProgress[vid]
 		}
-		vCompletedSet := intSliceToSet(vCompleted)
+		vCompletedSet := intSliceToSet(vp.CompletedEpisodes)
+		// 兼容旧版/迁移数据：version_progress 仅有 episode_priority 而缺少 completed_episodes 时，
+		// 将已有优先级的集号与父行已完成集取交集（视作该版本已完成），避免重复下载。
+		if len(vCompletedSet) == 0 && len(vp.EpisodePriority) > 0 && len(sub.CompletedEpisodes) > 0 {
+			parentDone := intSliceToSet(sub.CompletedEpisodes)
+			for epStr, prio := range vp.EpisodePriority {
+				if prio <= 0 {
+					continue
+				}
+				if ep, err := strconv.Atoi(strings.TrimSpace(epStr)); err == nil && ep > 0 && parentDone[ep] {
+					vCompletedSet[ep] = true
+				}
+			}
+		}
+		// 单条启用非洗版版本规则：兜底合并父行已完成集（覆盖指定字幕组的单版本订阅，防止已入库集被再次判为缺集）
+		if enabledCount == 1 && !eff.BestVersion && len(sub.CompletedEpisodes) > 0 {
+			for _, ep := range sub.CompletedEpisodes {
+				if sub.Type == domain.MediaTypeMovie || ep > 0 {
+					vCompletedSet[ep] = true
+				}
+			}
+		}
 
 		// 计算该版本本轮独立缺失集
 		vMissingSet := make(map[int]bool)
@@ -4010,7 +4306,10 @@ func (c *SubscribeChain) evaluateCollectionCompletion(ctx context.Context, sub *
 	}
 	mode := strings.ToLower(strings.TrimSpace(sub.VersionMode))
 	if mode == "any" {
-		for idx, rule := range enabled {
+		for idx, rule := range sub.VersionRules {
+			if !rule.IsEnabled() {
+				continue
+			}
 			vid := rule.ResolvedID(idx)
 			vp := sub.VersionProgress[vid]
 			if !vp.Completed {
@@ -4038,7 +4337,10 @@ func (c *SubscribeChain) evaluateCollectionCompletion(ctx context.Context, sub *
 	allTop := true
 	anyHold := false
 	anyBest := false
-	for idx, rule := range enabled {
+	for idx, rule := range sub.VersionRules {
+		if !rule.IsEnabled() {
+			continue
+		}
 		vid := rule.ResolvedID(idx)
 		vp := sub.VersionProgress[vid]
 		if !vp.Completed {
@@ -4399,7 +4701,20 @@ func extractCandidateEpisodesForTorrent(sub *SubscribeRecord, tor domain.Torrent
 		return nil, false
 	}
 
-	// 无明确单集编号但带有季号或明确整季合集标记：视为全季完整包
+	// 无明确单集编号但带有季号或明确整季合集标记：视为整季包。
+	// 关键护栏：若种子主/副标题明确标注了真实集数上限（如 "全26集" / "共26集" / "更新至第26集"）且小于订阅总集数（如长番 300 集），
+	// 必须严格按种子实际覆盖范围 [1..packCount] 展开，绝不可用 sub.TotalEpisode 虚胖展开导致已入库老季包被误当成补全最新集重复下载！
+	if packCount := extractExplicitPackEpisodeCount(fullHint); packCount > 0 && (sub.TotalEpisode <= 0 || packCount < sub.TotalEpisode) {
+		out := make([]int, 0, packCount)
+		for ep := 1; ep <= packCount; ep++ {
+			out = append(out, ep)
+		}
+		if strings.TrimSpace(sub.EpisodeOffset) != "" {
+			out = applyEpisodeOffset(sub.EpisodeOffset, out)
+		}
+		return out, false
+	}
+
 	total := sub.TotalEpisode
 	if total <= 0 {
 		missing := getEffectiveMissingEpisodes(sub)
@@ -4417,6 +4732,27 @@ func extractCandidateEpisodesForTorrent(sub *SubscribeRecord, tor domain.Torrent
 		out = append(out, ep)
 	}
 	return out, true
+}
+
+var rePackExplicitEpisodeCount = regexp.MustCompile(`(?:(?:全|共)\s*(\d{1,4})\s*[集话話期]|(\d{1,4})\s*[集话話]全|更新至(?:第)?\s*(\d{1,4})\s*[集话話期])`)
+
+// extractExplicitPackEpisodeCount 从种子主/副标题提取明确标注的合集总集数上限（如 "全26集" -> 26），防止长番旧季合集包被盲目展开成 300 集。
+func extractExplicitPackEpisodeCount(text string) int {
+	if strings.TrimSpace(text) == "" {
+		return 0
+	}
+	m := rePackExplicitEpisodeCount.FindStringSubmatch(text)
+	if len(m) == 0 {
+		return 0
+	}
+	for i := 1; i < len(m); i++ {
+		if m[i] != "" {
+			if n, err := strconv.Atoi(m[i]); err == nil && n > 0 && n <= 3000 {
+				return n
+			}
+		}
+	}
+	return 0
 }
 
 func isVariantAllowed(sub *SubscribeRecord, variant domain.ContentVariant) bool {
@@ -4577,12 +4913,20 @@ func matchSubscribeRegex(pattern string, targets ...string) bool {
 	return false
 }
 
-// matchSubscribeFilters 校验剧集季号（含 S00 特别篇正反向隔离）与订阅自身定制的排除/制作组/包含/质量/分辨率/特效正则。
+// matchSubscribeFilters 校验非视频拦截、电影跨类型与年份护栏、剧集季号（含 S00 特别篇正反向隔离）与订阅自身定制过滤正则。
 func matchSubscribeFilters(sub *SubscribeRecord, tor domain.TorrentInfo, parsed *domain.ParsedMedia) (bool, string) {
 	if sub == nil {
 		return true, ""
 	}
-	// 0. 跨年同名翻拍与超纲全集老番防护（例如 2024 新番误下 1989 老版合集或 1999+2011 混合包）
+	// 0a. 纯音频/有声读物/原声大碟/电子书等非视频资源一票否决（含任意视频特征绝不误杀）
+	if indexer.IsNonVideoTorrent(tor.Title, tor.Description, tor.SiteDomain, tor.Category) {
+		return false, "非影视/纯音频资源（有声读物/原声大碟/音乐/电子书），已自动拦截"
+	}
+	// 0b. 电影订阅跨类型与年份硬护栏（对齐原版 Neo TorrentHelper.match_torrent）
+	if okMovie, msg := checkMovieTypeAndYear(sub, tor, parsed); !okMovie {
+		return false, msg
+	}
+	// 0c. 跨年同名翻拍与超纲全集老番防护（例如 2024 新番误下 1989 老版合集或 1999+2011 混合包）
 	if okRemake, msg := checkRemakeYearAndMegaPack(sub, tor, parsed); !okRemake {
 		return false, msg
 	}
@@ -4793,24 +5137,7 @@ func matchRSSTitleWithBoundary(title, kw string) bool {
 }
 
 func rssItemIsSeriesForMovie(item indexer.SearchResultItem) bool {
-	if item.Parsed != nil {
-		if item.Parsed.Type == domain.MediaTypeTV {
-			return true
-		}
-		if (item.Parsed.BeginSeason != nil && *item.Parsed.BeginSeason > 0) ||
-			(item.Parsed.EndSeason != nil && *item.Parsed.EndSeason > 0) ||
-			item.Parsed.TotalSeason > 0 {
-			return true
-		}
-		if len(item.Parsed.EpisodeList) > 0 ||
-			item.Parsed.BeginEpisode != nil ||
-			item.Parsed.EndEpisode != nil ||
-			item.Parsed.TotalEpisode > 0 ||
-			strings.TrimSpace(item.Parsed.SeasonEpisode) != "" {
-			return true
-		}
-	}
-	return reMovieRejectSeriesTitle.MatchString(item.Torrent.Title)
+	return indexer.IsSeriesTorrentForMovie(item.Torrent, item.Parsed)
 }
 
 // extractSubtitleTitleAliasSegments 从 PT 副标题（按 `|` / `/` 分隔）提取独立短片名段（严禁把长剧情简介纳入），
@@ -4882,6 +5209,10 @@ func rssItemMatchesSubscribeWithAliases(sub *SubscribeRecord, item indexer.Searc
 	if sub == nil {
 		return false
 	}
+	// 0. 非视频/纯音频/有声读物/原声大碟一票否决
+	if indexer.IsNonVideoTorrent(item.Torrent.Title, item.Torrent.Description, item.Torrent.SiteDomain, item.Torrent.Category) {
+		return false
+	}
 	// 1. 订阅若限定了站点列表（含多版本各自站点白名单），过滤掉非白名单站点的 RSS 条目
 	if item.Torrent.SiteID > 0 {
 		if len(sub.VersionRules) > 0 {
@@ -4903,27 +5234,36 @@ func rssItemMatchesSubscribeWithAliases(sub *SubscribeRecord, item indexer.Searc
 			return false
 		}
 	}
-	// 2. 电影订阅强拦截明确属于剧集/短剧的种子；剧集订阅强拦截跨季/S00 串季
-	if sub.Type == domain.MediaTypeMovie {
-		if rssItemIsSeriesForMovie(item) {
-			return false
-		}
-	}
-	if item.Parsed != nil && sub.Type == domain.MediaTypeTV {
-		if okSeason, _ := checkSeasonOnly(sub, item.Torrent, item.Parsed); !okSeason {
-			return false
-		}
-	}
-	// 3. 强外部 ID 匹配
+	// 2. 强外部 ID 匹配优先（IMDb 精确匹配；TMDB 电影/剧集 ID 空间独立，不可跨类型命中）
 	if sub.IMDBID != "" && item.Torrent.IMDBID != "" {
 		return strings.EqualFold(strings.TrimSpace(sub.IMDBID), strings.TrimSpace(item.Torrent.IMDBID))
 	}
 	if item.Parsed != nil && sub.TMDBID > 0 && item.Parsed.ExplicitTMDBID != nil && *item.Parsed.ExplicitTMDBID > 0 {
-		return *item.Parsed.ExplicitTMDBID == sub.TMDBID
+		if *item.Parsed.ExplicitTMDBID != sub.TMDBID {
+			return false
+		}
+		if (item.Parsed.Type == domain.MediaTypeMovie || item.Parsed.Type == domain.MediaTypeTV) &&
+			(sub.Type == domain.MediaTypeMovie || sub.Type == domain.MediaTypeTV) &&
+			item.Parsed.Type != sub.Type {
+			return false
+		}
+		return true
 	}
-	// 4. 基于种子标题、解析片名与副标题独立片名别名段匹配（严禁把长剧情简介拼入做裸子串匹配，防止短片名撞词误下单）
-	rawTitle := strings.ToLower(item.Torrent.Title)
-	normTitle := normalizeRSSMatchText(rawTitle)
+	// 3. 电影订阅强拦截剧集/短剧/异年及缺年份种子；剧集订阅强拦截电影及跨季/S00 串季
+	if sub.Type == domain.MediaTypeMovie {
+		if okMovie, _ := checkMovieTypeAndYear(sub, item.Torrent, item.Parsed); !okMovie {
+			return false
+		}
+	}
+	if item.Parsed != nil && sub.Type == domain.MediaTypeTV {
+		if item.Parsed.Type == domain.MediaTypeMovie {
+			return false
+		}
+		if okSeason, _ := checkSeasonOnly(sub, item.Torrent, item.Parsed); !okSeason {
+			return false
+		}
+	}
+	// 4. 基于解析片名、主标题词边界与副标题独立片名别名段匹配（严禁续集编号双向吞并，如 复仇者联盟5 <-> 复仇者联盟）
 	var parsedNames []string
 	if item.Parsed != nil {
 		for _, cand := range []string{item.Parsed.Title, item.Parsed.CNName, item.Parsed.ENName, item.Parsed.JPName, item.Parsed.SubtitleCNName} {
@@ -4943,30 +5283,36 @@ func rssItemMatchesSubscribeWithAliases(sub *SubscribeRecord, item indexer.Searc
 		if len([]rune(nk)) < 2 {
 			return false
 		}
-		// 副标题中 `|` / `/` 切分出的独立短片名段，仅允许整段完全相等匹配（免疫剧情简介撞词）
-		for _, seg := range subAliasSegs {
-			if seg == nk {
-				return true
-			}
-		}
-		if isShortRSSKeyword(nk) {
-			for _, pn := range parsedNames {
-				if pn == nk {
+		// 副标题中 `|` / `/` 切分出的独立短片名段，仅允许续集安全的精确匹配，且禁止短 ASCII 词（<=5字母如 Hope）靠副标题撞词
+		if !(isRSSASCIIOnly(nk) && len(nk) <= 5) {
+			for _, seg := range subAliasSegs {
+				if indexer.IsMediaNameMatch(seg, nk, sub.Type) {
 					return true
 				}
 			}
-			return matchRSSTitleWithBoundary(item.Torrent.Title, kw)
 		}
-		if strings.Contains(rawTitle, strings.ToLower(kw)) {
-			return true
-		}
-		if strings.Contains(normTitle, nk) {
-			return true
-		}
+		// 优先使用词法解析出的干净片名执行续集安全、类型感知的匹配（彻底杜绝 复仇者联盟5 误匹配 复仇者联盟）
 		for _, pn := range parsedNames {
-			if pn == nk || strings.HasPrefix(pn, nk) || strings.HasPrefix(nk, pn) {
+			if indexer.IsMediaNameMatch(pn, nk, sub.Type) {
 				return true
 			}
+		}
+		// 若词法未能解析出独立片名，或短关键词兜底：严格使用带续集数字护栏的词边界匹配
+		if len(parsedNames) == 0 || isShortRSSKeyword(nk) {
+			if matchRSSTitleWithBoundary(item.Torrent.Title, kw) {
+				// 电影/带续集号检查：若命中了边界但解析出了不同主名且存在续集号冲突，禁止回退放行
+				for _, pn := range parsedNames {
+					if pn != nk && !indexer.IsMediaNameMatch(pn, nk, sub.Type) {
+						// 只要主片名明显存在且完全不匹配（例如 牙狼~照耀黑暗之人 中单集名夹带 Hope），拒绝主标题词边界误放行
+						return false
+					}
+				}
+				return true
+			}
+		}
+		// 仅当词法未解析出片名时，对长关键词允许严格词边界匹配（严禁裸 strings.Contains 撞续集）
+		if len(parsedNames) == 0 && matchRSSTitleWithBoundary(item.Torrent.Title, kw) {
+			return true
 		}
 		return false
 	}
@@ -5486,4 +5832,440 @@ func checkRemakeYearAndMegaPack(sub *SubscribeRecord, tor domain.TorrentInfo, pa
 	}
 	_ = minDiffFromSub
 	return true, ""
+}
+
+// checkMovieTypeAndYear 对电影订阅执行硬类型互斥与年份校验（对齐原版 Neo TorrentHelper.match_torrent）。
+// 1) 命中强外部 ID（IMDb 一致，或显式 TMDBID 一致且类型不冲突）时直接放行；
+// 2) 否则拦截任何剧集/番剧/连续剧特征（S01/E19/全18集/TVRip/剧集分类）；
+// 3) 若订阅有 4 位年份，候选必须含年份且落在 [subYear-1, subYear+1] 内，杜绝无年份老片与未上映新片错配。
+func checkMovieTypeAndYear(sub *SubscribeRecord, tor domain.TorrentInfo, parsed *domain.ParsedMedia) (bool, string) {
+	if sub == nil || sub.Type != domain.MediaTypeMovie {
+		return true, ""
+	}
+	if sub.IMDBID != "" && tor.IMDBID != "" {
+		if strings.EqualFold(strings.TrimSpace(sub.IMDBID), strings.TrimSpace(tor.IMDBID)) {
+			return true, ""
+		}
+		return false, fmt.Sprintf("候选 IMDb (%s) 与电影订阅 (%s) 不符", tor.IMDBID, sub.IMDBID)
+	}
+	if parsed != nil && sub.TMDBID > 0 && parsed.ExplicitTMDBID != nil && *parsed.ExplicitTMDBID > 0 {
+		if *parsed.ExplicitTMDBID != sub.TMDBID {
+			return false, fmt.Sprintf("候选显式 TMDB#%d 与订阅 TMDB#%d 不符", *parsed.ExplicitTMDBID, sub.TMDBID)
+		}
+		if parsed.Type == domain.MediaTypeTV {
+			return false, "候选显式标注为电视剧，与电影订阅类型冲突"
+		}
+		return true, ""
+	}
+	if indexer.IsSeriesTorrentForMovie(tor, parsed) {
+		return false, "候选属于剧集/番剧资源（含季集或 TVRip 特征），电影订阅已拦截"
+	}
+	subYear := parseValidMediaYear(sub.Year)
+	if subYear > 0 {
+		// 仅从 parsed.Year 与主标题提取电影年份，避免副标题演员/导演历史说明年份混入
+		years := extractCandidateYears(tor.Title, parsed)
+		if len(years) == 0 {
+			return false, fmt.Sprintf("电影候选未标注年份，拒绝与订阅《%s》(%d) 模糊匹配", sub.Name, subYear)
+		}
+		matchedYear := false
+		for _, y := range years {
+			diff := y - subYear
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff <= 1 {
+				matchedYear = true
+				break
+			}
+		}
+		if !matchedYear {
+			return false, fmt.Sprintf("电影候选年份 (%v) 与订阅《%s》(%d) 不符（仅允许 ±1 年容差）", years, sub.Name, subYear)
+		}
+	}
+	return true, ""
+}
+
+// verifyCandidateSameWork 复刻原版 Neo SearchChain._same_work_matched + TorrentHelper.match_same_work_evidence：
+// 当候选未通过强外部 ID 命中，且解析主片名未直接命中订阅主标题（例如靠英文短词/副标题别名命中，或一侧缺年份）时，
+// 调用 MediaChain.Recognize 做二次同作品身份消歧，一旦明确识别为另一部作品（TMDBID/类型/年份不符）立即拦截。
+func (c *SubscribeChain) verifyCandidateSameWork(
+	ctx context.Context,
+	sub *SubscribeRecord,
+	tor domain.TorrentInfo,
+	parsed *domain.ParsedMedia,
+	extraAliases []string,
+	cache map[string]*domain.MediaInfo,
+) (bool, string) {
+	if c == nil || c.deps.MediaChain == nil || sub == nil || sub.TMDBID <= 0 || parsed == nil {
+		return true, ""
+	}
+	// 强外部 ID 命中免二次消歧
+	if sub.IMDBID != "" && tor.IMDBID != "" && strings.EqualFold(strings.TrimSpace(sub.IMDBID), strings.TrimSpace(tor.IMDBID)) {
+		return true, ""
+	}
+	if parsed.ExplicitTMDBID != nil && *parsed.ExplicitTMDBID == sub.TMDBID {
+		return true, ""
+	}
+
+	// 判断解析出的主片名（CNName/ENName/Title）是否已经精确命中订阅主名（仅比较订阅名，不含模糊副标题别名）
+	normSubName := normalizeRSSMatchText(sub.Name)
+	primaryMatchedSubName := false
+	for _, raw := range []string{parsed.CNName, parsed.Title, parsed.ENName} {
+		pn := normalizeRSSMatchText(raw)
+		if len([]rune(pn)) < 2 {
+			continue
+		}
+		if normSubName != "" && indexer.IsMediaNameMatch(pn, normSubName, sub.Type) {
+			primaryMatchedSubName = true
+			break
+		}
+	}
+
+	// 若主片名已直接命中订阅主名且两侧年份均存在且不冲突，无需额外网络调用
+	subYear := parseValidMediaYear(sub.Year)
+	candYear := parseValidMediaYear(parsed.Year)
+	needDisambig := !primaryMatchedSubName
+	if !needDisambig && ((subYear > 0) != (candYear > 0)) {
+		// 仅一侧缺年份且订阅有明确英文别名差异时也允许触发消歧
+		if len(extraAliases) > 0 && sub.Type == domain.MediaTypeTV {
+			needDisambig = true
+		}
+	}
+	if !needDisambig {
+		return true, ""
+	}
+
+	seasonKey := 0
+	if parsed.BeginSeason != nil {
+		seasonKey = *parsed.BeginSeason
+	}
+	cacheKey := strings.Join([]string{
+		strings.ToLower(strings.TrimSpace(parsed.CNName)),
+		strings.ToLower(strings.TrimSpace(parsed.ENName)),
+		strings.TrimSpace(parsed.Year),
+		string(parsed.Type),
+		strconv.Itoa(seasonKey),
+	}, "|")
+	if cacheKey == "||||0" {
+		return true, ""
+	}
+
+	candMedia, cached := cache[cacheKey]
+	if !cached {
+		dCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_, info, err := c.deps.MediaChain.Recognize(dCtx, tor.Title, tor.Description, nil, false)
+		cancel()
+		if err == nil {
+			candMedia = info
+		}
+		cache[cacheKey] = candMedia
+	}
+	if candMedia == nil || candMedia.TMDBID <= 0 {
+		// 识别无结果或超时时保守放行（对齐原版 Neo：未识别到明确异作品不误杀）
+		return true, ""
+	}
+
+	// 1. 同一类型且同 TMDBID -> 确认同一作品
+	if candMedia.Type == sub.Type && candMedia.TMDBID == sub.TMDBID {
+		return true, ""
+	}
+	// 2. 同 IMDbID -> 确认同一作品
+	if sub.IMDBID != "" && candMedia.IMDBID != "" && strings.EqualFold(strings.TrimSpace(sub.IMDBID), strings.TrimSpace(candMedia.IMDBID)) {
+		return true, ""
+	}
+	// 3. 明确识别出另一部不同作品（类型不同或 TMDBID 不同）-> 拦截！
+	return false, fmt.Sprintf(
+		"二次识别为另一部作品《%s》(%s, %s, TMDB#%d)，与订阅《%s》(%s, %s, TMDB#%d) 不符",
+		candMedia.Title, candMedia.Year, string(candMedia.Type), candMedia.TMDBID,
+		sub.Name, sub.Year, string(sub.Type), sub.TMDBID,
+	)
+}
+
+// applyLibraryPresenceToSub 查询媒体库存在状态并原地合并进 sub 的已完成集与缺集状态。
+// 返回 (changed, alreadyComplete)：changed 表示订阅状态发生变化需落盘；alreadyComplete 表示非缺集已完整在库。
+func (c *SubscribeChain) applyLibraryPresenceToSub(ctx context.Context, sub *SubscribeRecord) (changed bool, alreadyComplete bool) {
+	if c == nil || c.deps.LibraryChecker == nil || sub == nil || sub.SkipLibraryCheck {
+		return false, false
+	}
+	lctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	presence, err := c.deps.LibraryChecker.CheckLibraryPresence(lctx, sub)
+	cancel()
+	if err != nil {
+		return false, false
+	}
+
+	if sub.Type == domain.MediaTypeMovie {
+		if !presence.MovieExists {
+			return false, false
+		}
+		if len(sub.CompletedEpisodes) == 0 {
+			sub.CompletedEpisodes = []int{0}
+			changed = true
+		}
+		if sub.LackEpisode != 0 {
+			sub.LackEpisode = 0
+			changed = true
+		}
+		// 单条启用非洗版规则（含指定字幕组/站点的单版本订阅）：同步回写完成态避免重复下载与阻止归档
+		if idx, rule, ok := singleEnabledNonBestVersionRule(sub); ok {
+			vid := rule.ResolvedID(idx)
+			if sub.VersionProgress == nil {
+				sub.VersionProgress = make(map[string]VersionProgress)
+			}
+			vp := sub.VersionProgress[vid]
+			vChanged := false
+			if len(vp.CompletedEpisodes) == 0 {
+				vp.CompletedEpisodes = []int{0}
+				vChanged = true
+			}
+			if vp.LackEpisode != 0 {
+				vp.LackEpisode = 0
+				vChanged = true
+			}
+			if !vp.Completed {
+				vp.Completed = true
+				vChanged = true
+			}
+			if vChanged {
+				sub.VersionProgress[vid] = vp
+				changed = true
+			}
+		}
+		return changed, true
+	}
+
+	// 剧集：定位目标季
+	targetSeason := sub.Season
+	if targetSeason < 0 || (targetSeason == 0 && !isExplicitSpecialSeason(sub)) {
+		targetSeason = 1
+	}
+	libEps := presence.SeasonEpisodes[targetSeason]
+	if len(libEps) == 0 {
+		return false, false
+	}
+
+	// 1. 合并已完成集（同时同步提升 TotalEpisode 以防长番最新集已入库但 TotalEpisode 偏旧）
+	doneSet := make(map[int]bool, len(sub.CompletedEpisodes)+len(libEps))
+	for _, ep := range sub.CompletedEpisodes {
+		if ep > 0 {
+			doneSet[ep] = true
+		}
+	}
+	maxLibEp := 0
+	for _, ep := range libEps {
+		if ep <= 0 {
+			continue
+		}
+		if ep > maxLibEp {
+			maxLibEp = ep
+		}
+		if !doneSet[ep] {
+			doneSet[ep] = true
+			changed = true
+		}
+	}
+	if changed {
+		merged := make([]int, 0, len(doneSet))
+		for ep := range doneSet {
+			merged = append(merged, ep)
+		}
+		sort.Ints(merged)
+		sub.CompletedEpisodes = merged
+	}
+	if sub.TotalEpisode > 0 && maxLibEp > sub.TotalEpisode {
+		sub.TotalEpisode = maxLibEp
+		changed = true
+	}
+
+	// 2. 重建并精准扣减当前季缺失集
+	seasonKey := subscribeSeasonKey(sub)
+	if sub.MissingEpisodes == nil {
+		sub.MissingEpisodes = make(map[string][]int)
+	}
+	curMissing := getSeasonMissingEpisodes(sub)
+	if len(curMissing) == 0 && sub.TotalEpisode > 0 {
+		start := sub.StartEpisode
+		if start <= 0 {
+			start = 1
+		}
+		for ep := start; ep <= sub.TotalEpisode; ep++ {
+			if !doneSet[ep] {
+				curMissing = append(curMissing, ep)
+			}
+		}
+	} else {
+		filtered := make([]int, 0, len(curMissing))
+		for _, ep := range curMissing {
+			if ep > 0 && !doneSet[ep] {
+				filtered = append(filtered, ep)
+			} else if ep > 0 && doneSet[ep] {
+				changed = true
+			}
+		}
+		curMissing = filtered
+	}
+	if len(curMissing) == 0 {
+		if _, had := sub.MissingEpisodes[seasonKey]; had {
+			delete(sub.MissingEpisodes, seasonKey)
+			changed = true
+		}
+	} else {
+		if !intSliceEqual(sub.MissingEpisodes[seasonKey], curMissing) {
+			sub.MissingEpisodes[seasonKey] = curMissing
+			changed = true
+		}
+	}
+
+	// 3. 同步推进版本进度：
+	//   3a. 单条启用非洗版规则（包含指定了字幕组/站点过滤的单版本订阅）：直接合并媒体库与父行已完成集，并同步 LackEpisode/Completed；
+	//   3b. 多版本规则的老库迁移兜底：若某版本缺失 completed_episodes 但已有 episode_priority，将其中已在库集号回填，避免反复重下。
+	allExpected := expectedEpisodeRange(sub)
+	syncVersionProgressWithSet := func(vid string, addSet map[int]bool) {
+		if sub.VersionProgress == nil {
+			sub.VersionProgress = make(map[string]VersionProgress)
+		}
+		vp := sub.VersionProgress[vid]
+		vSet := make(map[int]bool, len(vp.CompletedEpisodes)+len(addSet))
+		for _, ep := range vp.CompletedEpisodes {
+			if ep > 0 {
+				vSet[ep] = true
+			}
+		}
+		vChanged := false
+		for ep := range addSet {
+			if ep > 0 && !vSet[ep] {
+				vSet[ep] = true
+				vChanged = true
+			}
+		}
+		if vChanged {
+			merged := make([]int, 0, len(vSet))
+			for ep := range vSet {
+				merged = append(merged, ep)
+			}
+			sort.Ints(merged)
+			vp.CompletedEpisodes = merged
+		}
+		vLack := 0
+		for _, ep := range allExpected {
+			if ep > 0 && !vSet[ep] {
+				vLack++
+			}
+		}
+		if vp.LackEpisode != vLack {
+			vp.LackEpisode = vLack
+			vChanged = true
+		}
+		vCompleted := sub.TotalEpisode > 0 && vLack == 0 && len(vSet) > 0
+		if vCompleted && !vp.Completed {
+			vp.Completed = true
+			vChanged = true
+		}
+		if vChanged {
+			sub.VersionProgress[vid] = vp
+			changed = true
+		}
+	}
+
+	if idx, rule, ok := singleEnabledNonBestVersionRule(sub); ok {
+		syncVersionProgressWithSet(rule.ResolvedID(idx), doneSet)
+	} else if len(sub.VersionRules) > 0 && sub.VersionProgress != nil {
+		for idx, rule := range sub.VersionRules {
+			if !rule.IsEnabled() {
+				continue
+			}
+			vid := rule.ResolvedID(idx)
+			vp, exists := sub.VersionProgress[vid]
+			if !exists || len(vp.CompletedEpisodes) > 0 || len(vp.EpisodePriority) == 0 {
+				continue
+			}
+			inferred := make(map[int]bool)
+			for epStr, prio := range vp.EpisodePriority {
+				if prio <= 0 {
+					continue
+				}
+				if ep, err := strconv.Atoi(strings.TrimSpace(epStr)); err == nil && ep > 0 && doneSet[ep] {
+					inferred[ep] = true
+				}
+			}
+			if len(inferred) > 0 {
+				syncVersionProgressWithSet(vid, inferred)
+			}
+		}
+	}
+
+	newLack := len(getEffectiveMissingEpisodes(sub))
+	if sub.LackEpisode != newLack {
+		sub.LackEpisode = newLack
+		changed = true
+	}
+
+	alreadyComplete = sub.TotalEpisode > 0 && sub.LackEpisode == 0 && len(sub.CompletedEpisodes) > 0
+	return changed, alreadyComplete
+}
+
+// SyncActiveSubscribesWithLibrary 批量将全部活跃订阅与媒体库对齐（扣减已入库集数、自动归档已完整在库的非洗版订阅）。
+func (c *SubscribeChain) SyncActiveSubscribesWithLibrary(ctx context.Context) (updated int, archived int) {
+	if c == nil || c.deps.Repo == nil || c.deps.LibraryChecker == nil {
+		return 0, 0
+	}
+	subs, err := c.deps.Repo.ListActiveSubscribes(ctx)
+	if err != nil {
+		return 0, 0
+	}
+	for _, ref := range subs {
+		if ctx.Err() != nil {
+			break
+		}
+		if ref == nil || ref.SkipLibraryCheck {
+			continue
+		}
+		unlock, lerr := c.deps.SubLock.Acquire(ctx, ref.ID)
+		if lerr != nil {
+			continue
+		}
+		sub, gerr := c.deps.Repo.GetSubscribe(ctx, ref.ID)
+		if gerr != nil || sub == nil || sub.SkipLibraryCheck {
+			unlock()
+			continue
+		}
+		initSnap := cloneSubscribeUserSnapshot(sub)
+		changed, alreadyComplete := c.applyLibraryPresenceToSub(ctx, sub)
+		if alreadyComplete {
+			allCollected, wantHold, wantKeepBest, topTierReached := c.evaluateCollectionCompletion(ctx, sub)
+			if allCollected && !wantHold && (!wantKeepBest || topTierReached) {
+				if aerr := c.deps.Repo.ArchiveSubscribe(ctx, sub); aerr == nil {
+					archived++
+					if c.deps.Events != nil {
+						c.deps.Events.Publish(ctx, domain.EventSubscribeComplete, sub)
+					}
+					if c.deps.Logger != nil {
+						c.deps.Logger.InfoContext(ctx, "媒体库对齐发现已完整入库，订阅自动归档",
+							"sub_id", sub.ID, "name", sub.Name, "type", string(sub.Type), "season", sub.Season)
+					}
+				}
+				unlock()
+				continue
+			}
+		}
+		if changed {
+			if serr := c.rebaseAndSaveWithSnapshotLocked(ctx, sub, initSnap, nil); serr == nil {
+				updated++
+			}
+		}
+		unlock()
+	}
+	return updated, archived
+}
+
+func intSliceEqual(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }

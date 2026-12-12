@@ -4,14 +4,14 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tansta
 import {
   Activity,
   AlertCircle,
+  AlertTriangle,
   ArrowDown,
   ArrowRight,
   ArrowUp,
   Bell,
   Bot,
+  Check,
   CheckCircle2,
-  ChevronDown,
-  ChevronRight,
   Clock,
   Cloud,
   Copy,
@@ -19,8 +19,8 @@ import {
   FileCode2,
   FolderCog,
   Globe,
+  GripVertical,
   HardDrive,
-  HelpCircle,
   KeyRound,
   Loader2,
   MessageSquareText,
@@ -52,7 +52,10 @@ import {
   ProgressiveGrid,
   Select,
   StatusDot,
-  Textarea,
+  Switch,
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
   UnsavedChangesBar,
   cn,
   toast,
@@ -72,7 +75,9 @@ import {
 import { hydrateSettingsForm, unwrapSettingValue } from './settingsHydrate'
 import {
   DEFAULT_NOTIFICATION_SCENARIOS,
+  MEDIA_CATEGORY_PRESETS,
   SEARCH_SOURCE_OPTIONS,
+  SUBSCRIBE_BACKFILL_OPTIONS,
   SUBSCRIBE_SEARCH_INTERVAL_OPTIONS,
   TORRENT_PRIORITY_OPTIONS,
   createDefaultDirectory,
@@ -81,6 +86,9 @@ import {
   createDefaultMediaServer,
   createDefaultNotification,
   createDefaultStorage,
+  newSubscribeCategoryRuleId,
+  normalizeSubscribeCategoryRule,
+  serializeSubscribeCategoryRule,
   type CustomFilterRule,
   type DownloaderConf,
   type MediaServerConf,
@@ -93,6 +101,11 @@ import {
   type SubscribeCategoryRule,
   type TransferDirectoryConf,
 } from './settingsTypes'
+import {
+  SUBSCRIBE_EFFECT_OPTIONS,
+  SUBSCRIBE_QUALITY_OPTIONS,
+  SUBSCRIBE_RESOLUTION_OPTIONS,
+} from '@/features/subscribe/subscribeHelpers'
 import { DEFAULT_RENAME_FORMATS, RenameFormatEditor } from './RenameFormatEditor'
 import {
   AddInstanceCard,
@@ -188,7 +201,6 @@ interface SettingsManualSnapshot {
   movie_rename_format: string
   tv_rename_format: string
   customization_placeholder: string
-  custom_identifiers: string
   search_source: string
   search_timeout_sec: number
   search_resource_pages: number
@@ -222,7 +234,6 @@ const SECTION_SNAPSHOT_KEYS = {
     'tv_rename_format',
     'customization_placeholder',
   ],
-  identifiers: ['custom_identifiers'],
   search: [
     'search_source',
     'search_timeout_sec',
@@ -270,7 +281,6 @@ function buildManualSnapshot(
     movie_rename_format: String(cfg.movie_rename_format ?? ''),
     tv_rename_format: String(cfg.tv_rename_format ?? ''),
     customization_placeholder: String(cfg.customization_placeholder ?? ''),
-    custom_identifiers: String(cfg.custom_identifiers ?? ''),
     search_source: String(cfg.search_source ?? 'themoviedb'),
     search_timeout_sec: Number(cfg.search_timeout_sec ?? 25),
     search_resource_pages: Number(cfg.search_resource_pages ?? 1),
@@ -367,30 +377,42 @@ const TAB_LABELS: Record<SettingTabId, string> = Object.fromEntries(SETTING_TABS
   string
 >
 
-const BACKFILL_FIELDS = [
-  { key: 'release_group', label: '压制组 / 制作组' },
-  { key: 'resolution', label: '分辨率' },
-  { key: 'video_codec', label: '视频编码' },
-  { key: 'source', label: '介质来源' },
-  { key: 'subtitle', label: '字幕语言特征' },
-]
+const VALID_BACKFILL_FIELD_SET = new Set(SUBSCRIBE_BACKFILL_OPTIONS.map(item => item.key))
 
-/** 多选有序过滤规则组选择器：点击切换选中，已选项带顺位徽章与上/下移调序。 */
+interface RuleGroupOptionMeta {
+  name: string
+  isPreFilter?: boolean
+  scopeLabel?: string
+}
+
+/**
+ * 单轨有序过滤规则组选择器：
+ * - 消除“上方选一遍 + 下方生效顺位再列一遍”的重复展示与嵌套卡片；
+ * - 已启用规则组以垂直紧凑队列呈现，支持拖拽重排、↑/↓ 顺位微调与一键移除；
+ * - 未启用规则组仅在有剩余项时收敛在底部极简添加区，全选时零冗余占位。
+ */
 function OrderedRuleGroupPicker({
   label,
   hint,
   help,
   options,
+  optionMetas,
   value,
+  emptyText = '未指定规则组，将跟随系统默认',
   onChange,
 }: {
   label: string
   hint?: string
   help?: { summary: string; recommended?: string }
   options: string[]
+  optionMetas?: Record<string, RuleGroupOptionMeta>
   value: string[]
+  emptyText?: string
   onChange: (next: string[]) => void
 }) {
+  const [draggingName, setDraggingName] = useState<string | null>(null)
+  const [dragOverName, setDragOverName] = useState<string | null>(null)
+
   const allOptions = useMemo(() => {
     const merged = [...options]
     for (const v of value) {
@@ -400,12 +422,18 @@ function OrderedRuleGroupPicker({
     return merged
   }, [options, value])
 
-  const toggleItem = (name: string) => {
-    if (value.includes(name)) {
-      onChange(value.filter(v => v !== name))
-    } else {
-      onChange([...value, name])
-    }
+  const unselectedOptions = useMemo(() => {
+    const active = new Set(value)
+    return allOptions.filter(name => !active.has(name))
+  }, [allOptions, value])
+
+  const addItem = (name: string) => {
+    if (value.includes(name)) return
+    onChange([...value, name])
+  }
+
+  const removeItem = (name: string) => {
+    onChange(value.filter(v => v !== name))
   }
 
   const moveItem = (idx: number, delta: -1 | 1) => {
@@ -417,85 +445,186 @@ function OrderedRuleGroupPicker({
     onChange(next)
   }
 
+  const reorderByDrop = (sourceName: string, targetName: string) => {
+    if (!sourceName || !targetName || sourceName === targetName) return
+    const fromIdx = value.indexOf(sourceName)
+    const toIdx = value.indexOf(targetName)
+    if (fromIdx < 0 || toIdx < 0) return
+    const next = [...value]
+    const [moved] = next.splice(fromIdx, 1)
+    next.splice(toIdx, 0, moved)
+    onChange(next)
+  }
+
+  const allSelected = allOptions.length > 0 && unselectedOptions.length === 0
+
   return (
-    <div className="space-y-2">
-      <div className="flex items-center justify-between gap-2 flex-wrap">
-        <div className="flex items-center gap-1.5">
-          <Label className="mb-0">{label}</Label>
+    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-recessed)]/55 overflow-hidden">
+      {/* 顶栏：标题 + 计数 + 极简批量操作 */}
+      <div className="px-3.5 py-2.5 flex items-center justify-between gap-2 border-b border-[var(--border-subtle)]">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <Label className="mb-0 truncate">{label}</Label>
           {help && <FieldHelpTip label={label} summary={help.summary} recommended={help.recommended} />}
         </div>
-        {hint && <span className="text-[11px] text-[var(--fg-muted)]">{hint}</span>}
+        <div className="flex items-center gap-2 shrink-0">
+          <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
+            {value.length > 0 ? `${value.length}/${allOptions.length}` : hint || '不限'}
+          </span>
+          {!allSelected && allOptions.length > 1 && (
+            <button
+              type="button"
+              onClick={() => onChange([...value, ...unselectedOptions])}
+              className="text-[11px] font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
+            >
+              全选
+            </button>
+          )}
+          {value.length > 0 && (
+            <button
+              type="button"
+              onClick={() => onChange([])}
+              className="text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+            >
+              清空
+            </button>
+          )}
+        </div>
       </div>
 
-      {/* 可选规则组芯片 */}
-      <div className="flex flex-wrap gap-1.5">
-        {allOptions.map(name => {
-          const idx = value.indexOf(name)
-          const selected = idx >= 0
-          return (
-            <button
-              key={name}
-              type="button"
-              onClick={() => toggleItem(name)}
-              className={cn(
-                'mp-tile px-2.5 py-1.5 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer',
-                selected && 'is-selected text-[var(--accent-text)]',
-              )}
-            >
-              <span
-                aria-hidden={!selected || undefined}
+      {/* 已生效顺位队列（支持拖拽与 ↑/↓ 调整，每条规则组仅出现一次） */}
+      {value.length > 0 ? (
+        <ul
+          aria-label={`${label}生效顺位`}
+          className="divide-y divide-[var(--border-subtle)]/70"
+        >
+          {value.map((name, idx) => {
+            const meta = optionMetas?.[name]
+            const isDragging = draggingName === name
+            const isDragOver = dragOverName === name && draggingName !== name
+            return (
+              <li
+                key={name}
+                draggable={value.length > 1}
+                onDragStart={e => {
+                  setDraggingName(name)
+                  e.dataTransfer.effectAllowed = 'move'
+                  e.dataTransfer.setData('text/plain', name)
+                }}
+                onDragOver={e => {
+                  if (!draggingName || draggingName === name) return
+                  e.preventDefault()
+                  e.dataTransfer.dropEffect = 'move'
+                  setDragOverName(name)
+                }}
+                onDragLeave={() => {
+                  if (dragOverName === name) setDragOverName(null)
+                }}
+                onDrop={e => {
+                  e.preventDefault()
+                  const src = draggingName || e.dataTransfer.getData('text/plain')
+                  reorderByDrop(src, name)
+                  setDraggingName(null)
+                  setDragOverName(null)
+                }}
+                onDragEnd={() => {
+                  setDraggingName(null)
+                  setDragOverName(null)
+                }}
                 className={cn(
-                  'h-4 w-4 rounded text-[11px] font-mono inline-flex items-center justify-center shrink-0 transition-colors',
-                  selected
-                    ? 'bg-[var(--accent-primary)] text-white'
-                    : 'border border-[var(--border-strong)] text-transparent',
+                  'group flex items-center gap-2 px-3 py-1.5 text-xs transition-colors select-none',
+                  value.length > 1 && 'cursor-grab active:cursor-grabbing',
+                  'hover:bg-[var(--tile-hover-bg)]/60',
+                  isDragging && 'opacity-45 bg-[var(--accent-soft)]/50',
+                  isDragOver && 'shadow-[inset_0_2px_0_0_var(--accent-primary)] bg-[var(--accent-soft)]/35',
                 )}
               >
-                {selected ? idx + 1 : '0'}
-              </span>
-              <span>{name}</span>
-            </button>
-          )
-        })}
-      </div>
+                {value.length > 1 && (
+                  <GripVertical
+                    aria-hidden="true"
+                    className="h-3.5 w-3.5 text-[var(--fg-muted)]/60 group-hover:text-[var(--fg-secondary)] shrink-0 transition-colors"
+                  />
+                )}
+                <span className="w-5 text-right font-mono text-[11px] font-semibold tabular-nums text-[var(--accent-text)] shrink-0">
+                  {String(idx + 1).padStart(2, '0')}
+                </span>
+                <span className="font-medium text-[var(--fg-primary)] truncate shrink-0 max-w-[68%]" title={name}>
+                  {name}
+                </span>
+                {meta?.isPreFilter ? (
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[var(--accent-soft)] text-[var(--accent-text)] shrink-0">
+                    前置
+                  </span>
+                ) : meta?.scopeLabel && meta.scopeLabel !== name ? (
+                  <span
+                    className="text-[11px] text-[var(--fg-muted)] truncate flex-1 min-w-0 hidden sm:inline"
+                    title={meta.scopeLabel}
+                  >
+                    {meta.scopeLabel}
+                  </span>
+                ) : null}
 
-      {/* 已选规则组顺位条（固定占槽，选 2 个及以上即时可调顺位，避免选中时高度跳动） */}
-      <div className="mp-well px-2.5 py-2 min-h-[38px] flex flex-wrap items-center gap-1.5 text-[11px]">
-        <span className="text-[var(--fg-muted)] mr-1 shrink-0">生效顺位：</span>
-        {value.length > 1 ? (
-          value.map((name, idx) => (
-            <span
-              key={name}
-              className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-surface)] border border-[var(--border-hairline)] px-2 py-0.5 text-[var(--fg-primary)]"
-            >
-              <span className="font-mono text-[11px] text-[var(--accent-text)]">{idx + 1}.</span>
-              <span>{name}</span>
+                <div className="ml-auto flex items-center gap-0.5 shrink-0 opacity-75 sm:opacity-45 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
+                  {value.length > 1 && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() => moveItem(idx, -1)}
+                        title={`上移「${name}」优先级`}
+                        aria-label={`上移 ${name}`}
+                        className="h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--bg-surface)] disabled:opacity-25 disabled:pointer-events-none cursor-pointer transition-colors"
+                      >
+                        <ArrowUp className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === value.length - 1}
+                        onClick={() => moveItem(idx, 1)}
+                        title={`下移「${name}」优先级`}
+                        aria-label={`下移 ${name}`}
+                        className="h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--bg-surface)] disabled:opacity-25 disabled:pointer-events-none cursor-pointer transition-colors"
+                      >
+                        <ArrowDown className="h-3 w-3" />
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => removeItem(name)}
+                    title={`移出「${name}」`}
+                    aria-label={`移出 ${name}`}
+                    className="h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--status-err)] hover:bg-[var(--bg-surface)] cursor-pointer transition-colors"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              </li>
+            )
+          })}
+        </ul>
+      ) : (
+        <div className="px-3.5 py-3 text-xs text-[var(--fg-muted)]">{emptyText}</div>
+      )}
+
+      {/* 待添加区：仅当存在未选规则组时出现，全选时完全收起 */}
+      {unselectedOptions.length > 0 && (
+        <div className="px-3 py-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/45">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[11px] text-[var(--fg-muted)] mr-0.5 shrink-0">添加：</span>
+            {unselectedOptions.map(name => (
               <button
+                key={name}
                 type="button"
-                disabled={idx === 0}
-                onClick={() => moveItem(idx, -1)}
-                title="前移优先级"
-                className="text-[var(--fg-muted)] hover:text-[var(--fg-primary)] disabled:opacity-30 cursor-pointer"
+                onClick={() => addItem(name)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11.5px] font-medium bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] border border-[var(--border-subtle)] transition-colors cursor-pointer"
               >
-                <ArrowUp className="h-3 w-3" />
+                <Plus className="h-3 w-3 text-[var(--fg-muted)]" />
+                <span>{name}</span>
               </button>
-              <button
-                type="button"
-                disabled={idx === value.length - 1}
-                onClick={() => moveItem(idx, 1)}
-                title="后移优先级"
-                className="text-[var(--fg-muted)] hover:text-[var(--fg-primary)] disabled:opacity-30 cursor-pointer"
-              >
-                <ArrowDown className="h-3 w-3" />
-              </button>
-            </span>
-          ))
-        ) : (
-          <span className="text-[var(--fg-muted)]">
-            {value.length === 1 ? `当前：${value[0]}` : '跟随系统默认'}
-          </span>
-        )}
-      </div>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   )
 }
@@ -569,7 +698,6 @@ export default function SettingsPage() {
     type: 'organizeSuccess',
   })
   const [newlyAddedDirIdx, setNewlyAddedDirIdx] = useState<number | null>(null)
-  const [identifierHelpOpen, setIdentifierHelpOpen] = useState(false)
 
   // 卡片原生拖拽排序状态
   const [cardDrag, setCardDrag] = useState<{ group: string; fromIndex: number; overIndex: number } | null>(null)
@@ -781,7 +909,7 @@ export default function SettingsPage() {
         fetchKey('RssSites'),
         fetchKey('NotificationSwitchs'),
         fetchKey('SubscribeCategoryRules'),
-        fetchKey('SubscribeBackfillFields'),
+        fetchKey('SubscribeDownloadBackfill'),
         fetchKey('SiteNetwork'),
         fetchKey('MountedLocalDiskDeleteEmptyDirs'),
         fetchKey('TransferMediaInfoProbe'),
@@ -844,6 +972,31 @@ export default function SettingsPage() {
       return list as Array<{ id: number; name: string; domain?: string; is_active?: boolean; public?: number }>
     },
     enabled: activeTab === 'search' || activeTab === 'subscribe',
+  })
+
+  const categoryConfigQ = useQuery({
+    queryKey: ['media', 'category', 'config'],
+    queryFn: async () => {
+      const res = await api.get<any>('media/category/config').catch(() => null)
+      const data = res && typeof res === 'object' && 'data' in res ? res.data : res
+      const movieOrder: string[] = Array.isArray(data?.movie_order)
+        ? data.movie_order.map(String).filter(Boolean)
+        : data?.movie && typeof data.movie === 'object'
+          ? Object.keys(data.movie)
+          : []
+      const tvOrder: string[] = Array.isArray(data?.tv_order)
+        ? data.tv_order.map(String).filter(Boolean)
+        : data?.tv && typeof data.tv === 'object'
+          ? Object.keys(data.tv)
+          : []
+      return {
+        loaded: movieOrder.length > 0 || tvOrder.length > 0,
+        movie: movieOrder,
+        tv: tvOrder,
+      }
+    },
+    enabled: activeTab === 'subscribe',
+    staleTime: 60_000,
   })
 
   const schedulesQ = useQuery({
@@ -916,7 +1069,34 @@ export default function SettingsPage() {
   const [selectedRssSites, setSelectedRssSites] = useState<number[]>([])
   const [notifSwitches, setNotifSwitches] = useState<NotificationSwitchItem[]>(DEFAULT_NOTIFICATION_SCENARIOS)
   const [subCategoryRules, setSubCategoryRules] = useState<SubscribeCategoryRule[]>([])
-  const [backfillFields, setBackfillFields] = useState<string[]>(['release_group', 'resolution'])
+  const [backfillFields, setBackfillFields] = useState<string[]>([])
+  const [savingSubAutoFill, setSavingSubAutoFill] = useState(false)
+  const [savingBackfill, setSavingBackfill] = useState(false)
+  // 高频即时生效项的原地微反馈（1.6s 显示「✓ 已保存」，不再用全局 Toast 遮挡连续点击）
+  const [instantSavedMap, setInstantSavedMap] = useState<Record<string, boolean>>({})
+  const instantTimersRef = useRef<Record<string, number>>({})
+
+  const flashInstantSaved = (key: string) => {
+    const prevTimer = instantTimersRef.current[key]
+    if (prevTimer) window.clearTimeout(prevTimer)
+    setInstantSavedMap(prev => ({ ...prev, [key]: true }))
+    instantTimersRef.current[key] = window.setTimeout(() => {
+      setInstantSavedMap(prev => {
+        if (!prev[key]) return prev
+        const next = { ...prev }
+        delete next[key]
+        return next
+      })
+      delete instantTimersRef.current[key]
+    }, 1600)
+  }
+
+  useEffect(() => {
+    const timers = instantTimersRef.current
+    return () => {
+      for (const id of Object.values(timers)) window.clearTimeout(id)
+    }
+  }, [])
   const [searchFilterRuleGroups, setSearchFilterRuleGroups] = useState<string[]>([])
   const [subscribeFilterRuleGroups, setSubscribeFilterRuleGroups] = useState<string[]>([])
   const [bestVersionFilterRuleGroups, setBestVersionFilterRuleGroups] = useState<string[]>([])
@@ -1083,10 +1263,14 @@ export default function SettingsPage() {
       )
     }
     if (Array.isArray(b.subscribeCategoryRules)) {
-      setSubCategoryRules(b.subscribeCategoryRules)
+      setSubCategoryRules(b.subscribeCategoryRules.map((item, idx) => normalizeSubscribeCategoryRule(item, idx)))
     }
-    if (Array.isArray(b.subscribeBackfillFields) && b.subscribeBackfillFields.length > 0) {
-      setBackfillFields(b.subscribeBackfillFields.map(String))
+    if (Array.isArray(b.subscribeBackfillFields)) {
+      setBackfillFields(
+        b.subscribeBackfillFields
+          .map(v => String(v ?? '').trim())
+          .filter(v => VALID_BACKFILL_FIELD_SET.has(v)),
+      )
     }
     if (Array.isArray(hydrated.patch.search_filter_rule_groups)) {
       const nextGrp = hydrated.patch.search_filter_rule_groups
@@ -1137,7 +1321,6 @@ export default function SettingsPage() {
       tslm: false,
       mediaservers: false,
       organize: false,
-      identifiers: false,
       search: false,
       subscribe: false,
       notifSchedule: false,
@@ -1278,21 +1461,6 @@ export default function SettingsPage() {
     }
   }
 
-  const saveIdentifiersSection = async (silentToast = false) => {
-    const snap = currentSnapshot
-    const lines = String(cfg.custom_identifiers || '')
-      .split(/\r?\n/)
-      .filter(line => line.trim().length > 0)
-    const ok = await persistSettingKey(
-      'CustomIdentifiers',
-      lines,
-      silentToast ? '' : '自定义识别词已保存并热加载',
-      silentToast ? undefined : 'sec-rule-identifiers',
-    )
-    if (ok) commitBaselineSection('identifiers', snap)
-    return ok
-  }
-
   const saveSearchSection = async (silentToast = false) => {
     const snap = currentSnapshot
     if (!silentToast) setSavingSection('sec-search-basic')
@@ -1409,7 +1577,6 @@ export default function SettingsPage() {
       movie_rename_format: b.movie_rename_format,
       tv_rename_format: b.tv_rename_format,
       customization_placeholder: b.customization_placeholder,
-      custom_identifiers: b.custom_identifiers,
       search_source: b.search_source,
       search_timeout_sec: b.search_timeout_sec,
       search_resource_pages: b.search_resource_pages,
@@ -1443,7 +1610,6 @@ export default function SettingsPage() {
     if (dirtyFlags.tslm) tasks.push(saveTslmSection(true))
     if (dirtyFlags.mediaservers) tasks.push(saveMediaServerDebounceSection(true))
     if (dirtyFlags.organize) tasks.push(saveOrganizeSection(true))
-    if (dirtyFlags.identifiers) tasks.push(saveIdentifiersSection(true))
     if (dirtyFlags.search) tasks.push(saveSearchSection(true))
     if (dirtyFlags.subscribe) tasks.push(saveSubscribeSection(true))
     if (dirtyFlags.notifSchedule) tasks.push(saveNotifScheduleSection(true))
@@ -1992,29 +2158,117 @@ export default function SettingsPage() {
     }
   }
 
-  const toggleFirstDownloadBackfill = async (enabled: boolean) => {
-    setField('first_download_backfill', enabled)
-    const primarySubGroup = subscribeFilterRuleGroups[0] || cfg.default_sub_rule_group || ''
-    const primaryBestGroup = bestVersionFilterRuleGroups[0] || cfg.best_version_rule_group || ''
-    const searchIntervalNum = Number(cfg.subscribe_search_interval)
-    const normalizedSearchInterval = Number.isFinite(searchIntervalNum) && searchIntervalNum >= 0 ? searchIntervalNum : 24
-    await persistSettingKey(
-      'FilterSubscribeStrategy',
-      {
-        subscribe_mode: cfg.subscribe_mode,
-        subscribe_rss_interval: Number(cfg.subscribe_rss_interval) || 30,
-        subscribe_search_interval: normalizedSearchInterval,
-        subscribe_search_concurrency: Number(cfg.subscribe_search_concurrency) || 4,
-        subscribe_search_timeout: Number(cfg.subscribe_search_timeout) || 45,
-        default_sub_rule_group: primarySubGroup,
-        best_version_rule_group: primaryBestGroup,
-        subscribe_search_schedule: normalizedSearchInterval > 0,
-        subscribe_local_check: Boolean(cfg.subscribe_local_check),
-        first_download_backfill: enabled,
-      },
-      enabled ? '已开启首次下载自动回填' : '已关闭首次下载自动回填',
-    )
+  const categoryOptionsByType = useMemo<Record<'电影' | '电视剧', string[]>>(
+    () => ({
+      电影: categoryConfigQ.data?.movie?.length ? categoryConfigQ.data.movie : MEDIA_CATEGORY_PRESETS.电影,
+      电视剧: categoryConfigQ.data?.tv?.length ? categoryConfigQ.data.tv : MEDIA_CATEGORY_PRESETS.电视剧,
+    }),
+    [categoryConfigQ.data],
+  )
+
+  // 同一媒体类型下被前置启用规则覆盖的二级分类（按顺序仅最前一条生效）
+  const shadowedCategoryMap = useMemo(() => {
+    const seen = new Set<string>()
+    const map = new Map<string, string[]>()
+    for (const rule of subCategoryRules) {
+      if (!rule.enabled) continue
+      for (const cat of rule.categories) {
+        const key = `${rule.type}:${cat}`
+        if (seen.has(key)) {
+          map.set(rule.id, [...(map.get(rule.id) || []), cat])
+        } else {
+          seen.add(key)
+        }
+      }
+    }
+    return map
+  }, [subCategoryRules])
+
+  const formatCategoryRuleTitle = (rule: SubscribeCategoryRule): string => {
+    const valid = new Set(categoryOptionsByType[rule.type])
+    const loaded = Boolean(categoryConfigQ.data?.loaded)
+    if (rule.categories.length === 0) return '未指定分类'
+    return rule.categories.map(c => (loaded && !valid.has(c) ? `${c}（已失效）` : c)).join('、')
   }
+
+  const getCategoryRuleTags = (rule: SubscribeCategoryRule): string[] => {
+    const labelOf = (opts: ReadonlyArray<{ value: string; label: string }>, val?: string) => {
+      const s = (val || '').trim()
+      if (!s) return ''
+      return opts.find(o => o.value === s)?.label ?? `${s}（自定义）`
+    }
+    const tags: string[] = []
+    const resTag = labelOf(SUBSCRIBE_RESOLUTION_OPTIONS, rule.resolution)
+    if (resTag) tags.push(resTag)
+    const qualTag = labelOf(SUBSCRIBE_QUALITY_OPTIONS, rule.quality)
+    if (qualTag) tags.push(qualTag)
+    const effTag = labelOf(SUBSCRIBE_EFFECT_OPTIONS, rule.effect)
+    if (effTag) tags.push(effTag)
+    if (rule.include?.trim()) tags.push(`包含 ${rule.include.trim()}`)
+    if (rule.exclude?.trim()) tags.push(`排除 ${rule.exclude.trim()}`)
+    const siteList = sitesQ.data || []
+    for (const sid of rule.sites || []) {
+      const found = siteList.find(s => s.id === sid)
+      tags.push(found ? found.name : `站点 #${sid}`)
+    }
+    const knownGroups = new Set(ruleGroupNames)
+    for (const g of rule.filter_groups || []) {
+      tags.push(ruleGroupNames.length > 0 && !knownGroups.has(g) ? `${g}（已失效）` : g)
+    }
+    if (rule.downloader?.trim()) tags.push(rule.downloader.trim())
+    if (rule.save_path?.trim()) tags.push(rule.save_path.trim())
+    return tags
+  }
+
+  const persistSubCategoryRules = async (nextList: SubscribeCategoryRule[], successMsg: string): Promise<boolean> => {
+    setSavingSubAutoFill(true)
+    try {
+      const payload = nextList.map(serializeSubscribeCategoryRule)
+      const ok = await persistSettingKey('SubscribeCategoryRules', payload, successMsg)
+      if (ok) {
+        setSubCategoryRules(nextList)
+      }
+      return ok
+    } finally {
+      setSavingSubAutoFill(false)
+    }
+  }
+
+  const toggleSubCategoryRuleEnabled = async (idx: number, enabled: boolean) => {
+    if (savingSubAutoFill) return
+    const prev = subCategoryRules
+    const nextList = prev.map((r, i) => (i === idx ? { ...r, enabled } : r))
+    setSubCategoryRules(nextList)
+    const ok = await persistSubCategoryRules(nextList, '')
+    if (ok) flashInstantSaved('autofill-rules')
+    else setSubCategoryRules(prev)
+  }
+
+  const toggleDownloadBackfillField = async (field: string) => {
+    if (savingBackfill) return
+    const prev = backfillFields
+    const next = prev.includes(field) ? prev.filter(k => k !== field) : [...prev, field]
+    setBackfillFields(next)
+    setSavingBackfill(true)
+    try {
+      const ok = await persistSettingKey('SubscribeDownloadBackfill', next, '')
+      if (ok) flashInstantSaved('backfill')
+      else setBackfillFields(prev)
+    } finally {
+      setSavingBackfill(false)
+    }
+  }
+
+  const downloadDirectoryPresets = useMemo(
+    () =>
+      directories
+        .map(d => ({
+          label: d.name || d.download_path || '',
+          path: (d.download_path || '').trim(),
+        }))
+        .filter(d => d.path),
+    [directories],
+  )
 
   const generateRandomApiToken = () => {
     const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
@@ -2044,6 +2298,29 @@ export default function SettingsPage() {
   )
 
   const ruleGroupNames = useMemo(() => filterProfiles.map(p => p.name).filter(Boolean), [filterProfiles])
+
+  const ruleGroupOptionMetas = useMemo(() => {
+    const map: Record<string, RuleGroupOptionMeta> = {}
+    for (const p of filterProfiles) {
+      if (!p.name) continue
+      const cats = String(p.category || '')
+        .split(/[,，/]/)
+        .map(s => s.trim())
+        .filter(Boolean)
+      const scopeParts: string[] = []
+      if (cats.length > 0) {
+        scopeParts.push(cats.length > 2 ? `${cats.slice(0, 2).join('·')} +${cats.length - 2}` : cats.join('·'))
+      } else if (p.media_type) {
+        scopeParts.push(p.media_type)
+      }
+      map[p.name] = {
+        name: p.name,
+        isPreFilter: Boolean(p.is_pre_filter),
+        scopeLabel: scopeParts.join(' '),
+      }
+    }
+    return map
+  }, [filterProfiles])
 
   // 全局配置搜索跳板框（挂载于 HeaderTab 右侧 append，高 32px）
   const searchJumpAppend = (
@@ -2776,80 +3053,6 @@ export default function SettingsPage() {
               />
             </ProgressiveGrid>
           </SettingSectionCard>
-
-          <SettingSectionCard
-            id="sec-rule-identifiers"
-            icon={<Sparkles />}
-            tone="info"
-            title="自定义识别词（NeoLex v2）"
-            subtitle="按行纠正文件名错词、屏蔽干扰词或修正集数偏移"
-            dirty={dirtyFlags.identifiers}
-            help={{
-              label: '自定义识别词',
-              summary: '在内置词法引擎识别前按行预处理标题，常用于生肉片名替换或跨季剧集集数偏移。',
-              recommended: '仅对识别出错的特定片源添加规则',
-            }}
-            highlighted={pulseSectionId === 'sec-rule-identifiers'}
-            actions={
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={!dirtyFlags.identifiers && savingSection !== 'sec-rule-identifiers'}
-                loading={savingSection === 'sec-rule-identifiers'}
-                onClick={() => void saveIdentifiersSection()}
-              >
-                <Save className="h-3.5 w-3.5" /> 保存
-              </Button>
-            }
-          >
-            <div className="space-y-2.5">
-              <div>
-                <Label htmlFor="setting-custom-identifiers">识别词规则（每行一条）</Label>
-                <Textarea
-                  id="setting-custom-identifiers"
-                  rows={5}
-                  value={cfg.custom_identifiers || ''}
-                  onChange={e => setField('custom_identifiers', e.target.value)}
-                  placeholder={'示例：\nFrieren => 葬送的芙莉莲\n第 <> 话 >> EP-12'}
-                  className="font-mono text-xs leading-5"
-                />
-              </div>
-
-              <div>
-                <button
-                  type="button"
-                  aria-expanded={identifierHelpOpen}
-                  onClick={() => setIdentifierHelpOpen(v => !v)}
-                  className="inline-flex items-center gap-1 text-xs text-[var(--accent-text)] hover:underline cursor-pointer"
-                >
-                  <HelpCircle className="h-3.5 w-3.5" />
-                  <span>{identifierHelpOpen ? '收起语法速查' : '语法速查（=> 替换 / <> 偏移 / >> 集数 / && 组合）'}</span>
-                  {identifierHelpOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
-                </button>
-
-                {identifierHelpOpen && (
-                  <div className="mt-2 mp-well p-3 text-[11.5px] text-[var(--fg-secondary)] space-y-1 font-mono leading-5">
-                    <div>
-                      <strong className="text-[var(--fg-primary)] font-sans">屏蔽词：</strong>
-                      直接填写关键字或正则（如 <code>某广告前缀</code>）
-                    </div>
-                    <div>
-                      <strong className="text-[var(--fg-primary)] font-sans">=&gt; 替换：</strong>
-                      <code>被替换文本 =&gt; 新文本</code>（如 <code>Sousou =&gt; 葬送的芙莉莲</code>）
-                    </div>
-                    <div>
-                      <strong className="text-[var(--fg-primary)] font-sans">&lt;&gt; 定位 &amp; &gt;&gt; 集数：</strong>
-                      <code>前定位 &lt;&gt; 后定位 &gt;&gt; EP-12</code>（修正绝对集数偏移）
-                    </div>
-                    <div>
-                      <strong className="text-[var(--fg-primary)] font-sans">&amp;&amp; 组合：</strong>
-                      <code>原词 =&gt; 新词 &amp;&amp; 前定位 &lt;&gt; 后定位 &gt;&gt; EP+1</code>（先替换后偏移）
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          </SettingSectionCard>
         </div>
       )}
 
@@ -2978,11 +3181,13 @@ export default function SettingsPage() {
               <OrderedRuleGroupPicker
                 label="默认搜索规则组"
                 hint="留空不限"
+                emptyText="未指定规则组，手动搜索时不自动过滤"
                 help={{
-                  summary: '手动搜索时按顺位套用的三层筛选规则组，靠前规则组优先。',
-                  recommended: '选 1–2 个常用规则组，留空则不过滤',
+                  summary: '手动搜索时按顺位套用的三层筛选规则组，前置规则组始终优先串联，其余按分类与顺位生效。',
+                  recommended: '启用前置组与常用分类组，拖动可调整优先级',
                 }}
                 options={ruleGroupNames}
+                optionMetas={ruleGroupOptionMetas}
                 value={searchFilterRuleGroups}
                 onChange={setSearchFilterRuleGroups}
               />
@@ -3035,6 +3240,7 @@ export default function SettingsPage() {
             tone="info"
             title="默认搜索站点"
             instant
+            instantSaved={Boolean(instantSavedMap['search-sites'])}
             subtitle="点击磁贴即时生效，未选时检索全部已启用站点"
             count={`${selectedSearchSites.length} / ${(sitesQ.data || []).length}`}
             highlighted={pulseSectionId === 'sec-search-sites'}
@@ -3080,7 +3286,9 @@ export default function SettingsPage() {
                           ? selectedSearchSites.filter(id => id !== site.id)
                           : [...selectedSearchSites, site.id]
                         setSelectedSearchSites(next)
-                        void persistSettingKey('IndexerSites', next, '默认搜索站点已更新')
+                        void persistSettingKey('IndexerSites', next, '').then(ok => {
+                          if (ok) flashInstantSaved('search-sites')
+                        })
                       }}
                       className={cn(
                         'mp-tile px-3 py-2 text-xs font-medium inline-flex items-center gap-2 cursor-pointer',
@@ -3188,37 +3396,35 @@ export default function SettingsPage() {
                 />
               </div>
 
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-1">
-                <div className="mp-well p-3.5">
-                  <OrderedRuleGroupPicker
-                    label="默认订阅规则组"
-                    help={{
-                      summary: '新订阅默认套用的三层过滤规则组（L1-L3）。',
-                      recommended: '选 1 个主力追更规则组',
-                    }}
-                    options={ruleGroupNames}
-                    value={subscribeFilterRuleGroups}
-                    onChange={next => {
-                      setSubscribeFilterRuleGroups(next)
-                      if (next[0]) setField('default_sub_rule_group', next[0])
-                    }}
-                  />
-                </div>
-                <div className="mp-well p-3.5">
-                  <OrderedRuleGroupPicker
-                    label="默认洗版规则组"
-                    help={{
-                      summary: '订阅开启自动升级画质（洗版）时参考的三层过滤规则组。',
-                      recommended: '选择含 4K / REMUX 分档的规则组',
-                    }}
-                    options={ruleGroupNames}
-                    value={bestVersionFilterRuleGroups}
-                    onChange={next => {
-                      setBestVersionFilterRuleGroups(next)
-                      if (next[0]) setField('best_version_rule_group', next[0])
-                    }}
-                  />
-                </div>
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-1 items-start">
+                <OrderedRuleGroupPicker
+                  label="默认订阅规则组"
+                  help={{
+                    summary: '新订阅默认套用的三层过滤规则组（L1-L3），前置门禁自动串联，分类组按影片二级分类路由。',
+                    recommended: '启用前置门禁及对应分类规则组，拖动可调顺位',
+                  }}
+                  options={ruleGroupNames}
+                  optionMetas={ruleGroupOptionMetas}
+                  value={subscribeFilterRuleGroups}
+                  onChange={next => {
+                    setSubscribeFilterRuleGroups(next)
+                    if (next[0]) setField('default_sub_rule_group', next[0])
+                  }}
+                />
+                <OrderedRuleGroupPicker
+                  label="默认洗版规则组"
+                  help={{
+                    summary: '订阅开启自动升级画质（洗版）时参考的三层过滤规则组，靠前规则组优先匹配。',
+                    recommended: '选择含 4K / REMUX 分档的规则组，拖动可调顺位',
+                  }}
+                  options={ruleGroupNames}
+                  optionMetas={ruleGroupOptionMetas}
+                  value={bestVersionFilterRuleGroups}
+                  onChange={next => {
+                    setBestVersionFilterRuleGroups(next)
+                    if (next[0]) setField('best_version_rule_group', next[0])
+                  }}
+                />
               </div>
             </div>
           </SettingSectionCard>
@@ -3231,6 +3437,7 @@ export default function SettingsPage() {
             tone="info"
             title="RSS 订阅站点"
             instant
+            instantSaved={Boolean(instantSavedMap['rss-sites'])}
             subtitle="点击磁贴即时生效"
             count={`${selectedRssSites.length} / ${(sitesQ.data || []).length}`}
             highlighted={pulseSectionId === 'sec-subscribe-sites'}
@@ -3275,7 +3482,9 @@ export default function SettingsPage() {
                           ? selectedRssSites.filter(id => id !== site.id)
                           : [...selectedRssSites, site.id]
                         setSelectedRssSites(next)
-                        void persistSettingKey('RssSites', next, 'RSS 订阅站点已更新')
+                        void persistSettingKey('RssSites', next, '').then(ok => {
+                          if (ok) flashInstantSaved('rss-sites')
+                        })
                       }}
                       className={cn(
                         'mp-tile px-3 py-2 text-xs font-medium inline-flex items-center gap-2 cursor-pointer',
@@ -3291,111 +3500,160 @@ export default function SettingsPage() {
             )}
           </SettingSectionCard>
 
-          {/* 分类自动填充与回填 */}
+          {/* 订阅规则自动填充与下载后回填（100% 对齐原版 SubscribeAutoFillSetting） */}
           <SettingSectionCard
             id="sec-subscribe-autofill"
             icon={<Sparkles />}
             tone="ok"
-            title="分类自动填充与下载后回填"
+            title="订阅规则自动填充"
+            subtitle="按二级分类自动填充新订阅配置，并支持下载后回填"
             count={subCategoryRules.length}
             highlighted={pulseSectionId === 'sec-subscribe-autofill'}
           >
             <div className="space-y-4">
-              <ProgressiveGrid minItemWidth={248} gap={12}>
-                {subCategoryRules.map((rule, idx) => (
-                  <div
-                    key={rule.id || idx}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => setSubCatModal({ open: true, index: idx, item: rule })}
-                    onKeyDown={e => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault()
-                        setSubCatModal({ open: true, index: idx, item: rule })
-                      }
-                    }}
-                    className="mp-tile min-h-[66px] px-3.5 py-3 cursor-pointer flex flex-col justify-center gap-1"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <StatusDot status={rule.enabled ? 'ok' : 'idle'} />
-                        <span className="text-[13px] font-semibold text-[var(--fg-primary)] truncate">{rule.name}</span>
-                      </div>
-                      <Badge tone="neutral">{rule.media_type || '全部'}</Badge>
-                    </div>
-                    <div className="text-[11.5px] text-[var(--fg-muted)] truncate">
-                      分类：{rule.category || '不限'}
-                      {rule.filter_groups?.[0] ? ` · 规则：${rule.filter_groups[0]}` : ''}
-                    </div>
-                  </div>
-                ))}
-                <AddInstanceCard
-                  label="添加分类规则"
-                  hint="按日番 / 电影自动套用规则组"
-                  onClick={() =>
-                    setSubCatModal({
-                      open: true,
-                      index: -1,
-                      item: {
-                        id: `cat-${Date.now()}`,
-                        name: `分类填充 ${subCategoryRules.length + 1}`,
-                        media_type: '电视剧',
-                        category: '日番',
-                        enabled: true,
-                        filter_groups: ruleGroupNames[0] ? [ruleGroupNames[0]] : [],
-                      },
-                    })
-                  }
-                />
-              </ProgressiveGrid>
+              {/* 1. 分类自动填充规则列表 */}
+              <div className="space-y-2.5">
+                <div className="flex items-center gap-1.5">
+                  <Label className="mb-0">分类自动填充规则</Label>
+                  <FieldHelpTip
+                    label="分类自动填充规则"
+                    summary="新增订阅命中对应二级分类时，自动套用该规则设置的分辨率、质量、特效、包含/排除、站点、过滤规则组与下载目录；仅填充空字段，同分类按顺序以靠前规则为准。"
+                  />
+                </div>
 
-              <div className="pt-3 border-t border-[var(--mp-hairline)] space-y-3">
-                <SettingSwitchTile
-                  label="首次下载自动回填订阅属性"
-                  instant
-                  help={{
-                    summary: '剧集/番剧首次成功下载后，把该种子对应的制作组、分辨率等特征自动回填到订阅限定条件中。',
-                    recommended: '追更番剧建议开启，防止中途混入其它字幕组',
-                  }}
-                  checked={Boolean(cfg.first_download_backfill)}
-                  onCheckedChange={v => void toggleFirstDownloadBackfill(v)}
-                />
-                <div
-                  aria-disabled={!cfg.first_download_backfill}
-                  className={cn('space-y-2 transition-opacity', !cfg.first_download_backfill && 'opacity-50 pointer-events-none')}
-                >
+                <ProgressiveGrid minItemWidth={236} gap={12}>
+                  {subCategoryRules.map((rule, idx) => {
+                    const shadowed = shadowedCategoryMap.get(rule.id)
+                    const tags = getCategoryRuleTags(rule)
+                    return (
+                      <div
+                        key={rule.id || idx}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => setSubCatModal({ open: true, index: idx, item: rule })}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault()
+                            setSubCatModal({ open: true, index: idx, item: rule })
+                          }
+                        }}
+                        className={cn(
+                          'mp-tile px-3.5 py-3 cursor-pointer flex flex-col gap-2 text-left transition-opacity',
+                          !rule.enabled && 'opacity-55',
+                        )}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <Badge tone={rule.type === '电影' ? 'info' : 'accent'}>{rule.type}</Badge>
+                            {shadowed && shadowed.length > 0 && (
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <span
+                                    className="inline-flex items-center text-[var(--status-warn)]"
+                                    onClick={e => e.stopPropagation()}
+                                  >
+                                    <AlertTriangle className="h-3.5 w-3.5" />
+                                  </span>
+                                </TooltipTrigger>
+                                <TooltipContent>
+                                  分类「{shadowed.join('、')}」已被更靠前的启用规则覆盖，当前不会生效
+                                </TooltipContent>
+                              </Tooltip>
+                            )}
+                          </div>
+                          <div onClick={e => e.stopPropagation()}>
+                            <Switch
+                              checked={rule.enabled}
+                              disabled={savingSubAutoFill}
+                              aria-label={`启停规则 ${formatCategoryRuleTitle(rule)}`}
+                              onCheckedChange={v => void toggleSubCategoryRuleEnabled(idx, v)}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="text-[13px] font-semibold text-[var(--fg-primary)] truncate">
+                          {formatCategoryRuleTitle(rule)}
+                        </div>
+
+                        <div className="flex flex-wrap gap-1">
+                          {tags.length > 0 ? (
+                            tags.map(tag => (
+                              <span
+                                key={tag}
+                                className="px-1.5 py-0.5 rounded bg-[var(--bg-surface)]/80 border border-[var(--border-subtle)] text-[11px] text-[var(--fg-secondary)] max-w-full truncate"
+                              >
+                                {tag}
+                              </span>
+                            ))
+                          ) : (
+                            <span className="text-[11px] text-[var(--fg-muted)]">无覆盖项</span>
+                          )}
+                        </div>
+                      </div>
+                    )
+                  })}
+                  <AddInstanceCard
+                    label="添加分类规则"
+                    hint="按二级分类自动套用规格、站点与规则组"
+                    onClick={() =>
+                      setSubCatModal({
+                        open: true,
+                        index: -1,
+                        item: {
+                          id: newSubscribeCategoryRuleId(),
+                          enabled: true,
+                          type: '电视剧',
+                          categories: [],
+                        },
+                      })
+                    }
+                  />
+                </ProgressiveGrid>
+              </div>
+
+              {/* 2. 下载后自动回填（对齐原版 SubscribeDownloadBackfill：选中即生效，全取消即关闭） */}
+              <div className="pt-3 border-t border-[var(--mp-hairline)] space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-1.5">
-                    <Label className="mb-0">回填属性字段</Label>
+                    <Label className="mb-0">下载后自动回填</Label>
+                    <FieldHelpTip
+                      label="下载后自动回填"
+                      summary="电视剧订阅首次下载后，将资源的规格、流媒体平台、制作组或站点自动回填至订阅的空字段，使后续剧集沿用同一版本源。仅填充空字段，洗版订阅跳过回填。"
+                      recommended="建议勾选分辨率、质量、特效、制作组与站点"
+                    />
                     <span className="px-1.5 py-0.5 rounded bg-[var(--status-ok-soft)] text-[var(--status-ok)] text-[11px] font-medium leading-none">
-                      即时生效
+                      {instantSavedMap.backfill ? '✓ 已保存' : '即时生效'}
                     </span>
                   </div>
-                  <div className="flex flex-wrap gap-2">
-                    {BACKFILL_FIELDS.map(item => {
-                      const selected = backfillFields.includes(item.key)
-                      return (
-                        <button
-                          key={item.key}
-                          type="button"
-                          disabled={!cfg.first_download_backfill}
-                          onClick={() => {
-                            const next = selected
-                              ? backfillFields.filter(k => k !== item.key)
-                              : [...backfillFields, item.key]
-                            setBackfillFields(next)
-                            void persistSettingKey('SubscribeBackfillFields', next, '下载回填字段已更新')
-                          }}
-                          className={cn(
-                            'mp-tile px-3 py-1.5 text-xs font-medium cursor-pointer',
-                            selected && 'is-selected text-[var(--accent-text)]',
-                          )}
-                        >
-                          {item.label}
-                        </button>
-                      )
-                    })}
-                  </div>
+                  <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
+                    {backfillFields.length > 0 ? `已选 ${backfillFields.length}/${SUBSCRIBE_BACKFILL_OPTIONS.length}` : '未开启'}
+                  </span>
                 </div>
+
+                <div className="flex flex-wrap gap-2" role="group" aria-label="下载后自动回填">
+                  {SUBSCRIBE_BACKFILL_OPTIONS.map(item => {
+                    const selected = backfillFields.includes(item.key)
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        aria-pressed={selected}
+                        disabled={savingBackfill}
+                        onClick={() => void toggleDownloadBackfillField(item.key)}
+                        className={cn(
+                          'mp-tile px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer',
+                          selected && 'is-selected text-[var(--accent-text)]',
+                        )}
+                      >
+                        {selected && <Check className="h-3.5 w-3.5 stroke-[2.5] shrink-0" />}
+                        <span>{item.label}</span>
+                      </button>
+                    )
+                  })}
+                </div>
+                <p className="text-[11px] text-[var(--fg-muted)] leading-5">
+                  同时开启流媒体平台和制作组时，将按标题先后顺序一并写入订阅的「包含」条件；仅对非洗版剧集生效且不覆盖已有设置。
+                </p>
               </div>
             </div>
           </SettingSectionCard>
@@ -3516,6 +3774,7 @@ export default function SettingsPage() {
               tone="info"
               title="场景通知开关"
               instant
+              instantSaved={Boolean(instantSavedMap['notif-matrix'])}
               highlighted={pulseSectionId === 'sec-notif-matrix'}
             >
               <div className="mp-well overflow-hidden divide-y divide-[var(--mp-hairline)]">
@@ -3543,8 +3802,10 @@ export default function SettingsPage() {
                             void persistSettingKey(
                               'NotificationSwitchs',
                               next.map(r => ({ mtype: r.mtype, action: r.action })),
-                              `${item.label}通知策略已更新`,
-                            )
+                              '',
+                            ).then(ok => {
+                              if (ok) flashInstantSaved('notif-matrix')
+                            })
                           }}
                           className={cn(
                             'h-7 px-2.5 rounded-[6px] text-xs font-medium cursor-pointer border transition-colors',
@@ -3888,16 +4149,47 @@ export default function SettingsPage() {
       <SubscribeCategoryRuleModal
         open={subCatModal.open}
         initial={subCatModal.item}
+        isNew={subCatModal.index < 0}
+        saving={savingSubAutoFill}
+        canMoveUp={subCatModal.index > 0}
+        canMoveDown={subCatModal.index >= 0 && subCatModal.index < subCategoryRules.length - 1}
+        categoryOptionsByType={categoryOptionsByType}
+        categoryConfigLoaded={Boolean(categoryConfigQ.data?.loaded)}
         ruleGroupNames={ruleGroupNames}
+        sites={sitesQ.data || []}
+        downloaders={downloaders.map(d => d.name).filter(Boolean)}
+        directoryPresets={downloadDirectoryPresets}
         onOpenChange={open => setSubCatModal(prev => ({ ...prev, open }))}
         onSave={async next => {
           const nextList = [...subCategoryRules]
           if (subCatModal.index >= 0) nextList[subCatModal.index] = next
           else nextList.push(next)
-          const ok = await persistSettingKey('SubscribeCategoryRules', nextList, `已保存分类填充规则 ${next.name}`)
+          const ok = await persistSubCategoryRules(
+            nextList,
+            `已保存分类自动填充规则（${next.categories.join('、') || next.type}）`,
+          )
           if (ok) {
-            setSubCategoryRules(nextList)
             setSubCatModal({ open: false, index: -1, item: null })
+          }
+        }}
+        onDelete={async () => {
+          if (subCatModal.index < 0) return
+          const nextList = subCategoryRules.filter((_, i) => i !== subCatModal.index)
+          const ok = await persistSubCategoryRules(nextList, '已删除分类自动填充规则')
+          if (ok) {
+            setSubCatModal({ open: false, index: -1, item: null })
+          }
+        }}
+        onMove={async delta => {
+          const from = subCatModal.index
+          const target = from + delta
+          if (from < 0 || target < 0 || target >= subCategoryRules.length) return
+          const nextList = [...subCategoryRules]
+          const [moved] = nextList.splice(from, 1)
+          nextList.splice(target, 0, moved)
+          const ok = await persistSubCategoryRules(nextList, '已更新分类规则优先级')
+          if (ok) {
+            setSubCatModal(prev => ({ ...prev, index: target, item: moved }))
           }
         }}
       />

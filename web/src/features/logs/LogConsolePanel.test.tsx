@@ -240,15 +240,17 @@ describe('LogConsolePanel 防眼花日志主干、字段开关与重复折叠', 
     const repeatBadge = screen.getByTestId('log-repeat-badge')
     expect(repeatBadge.textContent).toBe('×3')
 
-    // 验证 ERROR 行移除整行红底，仅保留左侧 2px 语义色条
-    expect(rows[0].className).toContain('border-l-[var(--status-err)]')
-    expect(rows[0].className).not.toContain('bg-[color-mix(in_srgb,var(--status-err)')
+    // 验证 ERROR 行遵循 craft-floor 规范（无侧边硬竖条，使用克制微染背景与等宽圆点标）
+    expect(rows[0].className).not.toContain('border-l-[2px]')
+    expect(rows[0].className).toContain('bg-[color-mix(in_srgb,var(--status-err)_3.5%,transparent)]')
 
-    // 点击折叠行展开：默认展示最新一条 (#405) 详情，并列出同组折叠记录
+    // 点击折叠行展开：默认展示最新一条 (#405) 详情，并列出同组折叠记录与排障引导
     fireEvent.click(rows[0].firstElementChild as HTMLElement)
     await waitFor(() => {
       expect(screen.getByText(/dial tcp timeout #3/)).toBeTruthy()
       expect(screen.getByTestId('log-repeat-group-list')).toBeTruthy()
+      expect(screen.getByTestId('log-action-hint')).toBeTruthy()
+      expect(screen.getByText('检查下载器配置')).toBeTruthy()
     })
 
     // 切换到同组中的第 2 条记录 (#404) 查看其详情
@@ -466,5 +468,65 @@ describe('LogConsolePanel 防眼花日志主干、字段开关与重复折叠', 
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith('system/logging/clear', { scope: 'all' })
     })
+  })
+
+  it('点击「标为已读」调用 system/logging/ack 消除未读异常红点并完整保留日志记录', async () => {
+    let acked = false
+    const postSpy = vi.spyOn(api, 'post').mockImplementation(async (endpoint: string) => {
+      if (endpoint === 'system/logging/ack') {
+        acked = true
+        return { success: true, message: '已消除异常红点' }
+      }
+      return { success: true }
+    })
+    vi.spyOn(api, 'get').mockImplementation(async (endpoint: string) => {
+      if (endpoint === 'system/logging/scopes') {
+        return {
+          scopes: [
+            { scope: 'all', label: '全局摘要', level: 'INFO', error_count_1h: acked ? 0 : 2, warning_count_1h: 0, file_size: 4096 },
+            { scope: 'transfer', label: '整理入库', level: 'INFO', error_count_1h: acked ? 0 : 2, warning_count_1h: 0, file_size: 2048 },
+          ],
+          total_bytes: 6144,
+          quota_mb: 200,
+        }
+      }
+      if (endpoint === 'system/logging/query') {
+        return {
+          items: [
+            {
+              seq: 501,
+              ts_ms: 1760000020000,
+              level: 'ERROR',
+              scope: 'transfer',
+              msg: 'open /media/strm/demo.strm.tmp: permission denied',
+            },
+          ],
+        }
+      }
+      return { items: [] }
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <LogConsolePanel initialScope="transfer" />
+      </QueryClientProvider>,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByTestId('log-alert-banner')).toBeTruthy()
+      expect(screen.getByText(/open \/media\/strm\/demo\.strm\.tmp: permission denied/)).toBeTruthy()
+    })
+
+    fireEvent.click(screen.getByTestId('log-ack-btn'))
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('system/logging/ack', { scope: 'transfer' })
+    })
+    await waitFor(() => {
+      expect(screen.queryByTestId('log-alert-banner')).toBeNull()
+    })
+    // 历史报错日志记录仍然完好保留，并未因消除红点而被删除
+    expect(screen.getByText(/open \/media\/strm\/demo\.strm\.tmp: permission denied/)).toBeTruthy()
   })
 })

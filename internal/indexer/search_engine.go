@@ -4,11 +4,13 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
@@ -52,6 +54,8 @@ type SearchRequest struct {
 	FlushInterval      time.Duration // 默认 1s
 	FlushBatchSize     int           // 默认 48 条
 	FilterProfileName  string
+	FilterProfileNames []string
+	MediaCategory      string
 	DisableFilter      bool
 	RequireEpisode     *int
 	RequireSeason      *int
@@ -421,6 +425,12 @@ func (e *SearchEngine) searchSingleSite(ctx context.Context, site *ResolvedSite,
 			out.rawCount += len(res.Torrents)
 
 			for _, tor := range res.Torrents {
+				// 影视搜索时先过滤纯音频/有声读物/原声大碟/电子书等非视频资源（含视频特征绝不误杀）
+				if (req.ExpectedMedia != nil || req.MediaType == domain.MediaTypeMovie || req.MediaType == domain.MediaTypeTV) &&
+					IsNonVideoTorrent(tor.Title, tor.Description, tor.SiteDomain, tor.Category) {
+					out.mediaFiltered++
+					continue
+				}
 				item := e.evaluateItem(ctx, tor, req)
 				if req.ExpectedMedia != nil && !matchesExpectedMedia(item.Torrent, item.Parsed, req.ExpectedMedia) {
 					out.mediaFiltered++
@@ -520,19 +530,40 @@ func (e *SearchEngine) evaluateItem(ctx context.Context, tor domain.TorrentInfo,
 		}
 	}
 	if req.Filter != nil && !req.DisableFilter {
-		if dec, err := req.Filter.Evaluate(ctx, req.FilterProfileName, item.Parsed, &tor); err == nil {
+		mediaCat := strings.TrimSpace(req.MediaCategory)
+		if mediaCat == "" && req.ExpectedMedia != nil {
+			mediaCat = strings.TrimSpace(req.ExpectedMedia.Category)
+		}
+		if mediaCat == "" {
+			mediaCat = strings.TrimSpace(req.Category)
+		}
+		if ma, ok := req.Filter.(domain.MediaAwareTorrentFilter); ok {
+			if dec, err := ma.EvaluateForMedia(ctx, req.FilterProfileName, domain.FilterMediaContext{
+				MediaType:        req.MediaType,
+				Category:         mediaCat,
+				OrderedRuleNames: req.FilterProfileNames,
+				Scene:            "search",
+			}, item.Parsed, &tor); err == nil {
+				item.Decision = dec
+			}
+		} else if dec, err := req.Filter.Evaluate(ctx, req.FilterProfileName, item.Parsed, &tor); err == nil {
 			item.Decision = dec
 		}
 	}
 	return item
 }
 
-// matchesExpectedMedia 在按媒体（mediaid）精准搜站点资源时执行相关性过滤，
-// 拒绝 IMDb/TMDB 冲突以及标题/副标题/解析片名与目标媒体毫无交集的无关种子。
+// matchesExpectedMedia 在按媒体（mediaid）精准搜站点资源时执行相关性过滤（对齐原版 Neo TorrentHelper.match_torrent），
+// 严格拦截非视频资源、电影/剧集跨类型混入、电影异年与缺年份误配、续集编号双向吞并及无关副标题撞词。
 func matchesExpectedMedia(tor domain.TorrentInfo, parsed *domain.ParsedMedia, media *domain.MediaInfo) bool {
 	if media == nil {
 		return true
 	}
+	// 0. 保守拦截纯音频/有声读物/原声大碟/电子书等非影视资源（含任意视频特征绝不误杀）
+	if IsNonVideoTorrent(tor.Title, tor.Description, tor.SiteDomain, tor.Category) {
+		return false
+	}
+	// 1. 强外部 ID 匹配（IMDb 精确匹配；TMDB 电影/剧集 ID 空间相互独立，不可跨类型命中）
 	if media.IMDBID != "" && tor.IMDBID != "" {
 		if strings.EqualFold(strings.TrimSpace(media.IMDBID), strings.TrimSpace(tor.IMDBID)) {
 			return true
@@ -540,49 +571,57 @@ func matchesExpectedMedia(tor domain.TorrentInfo, parsed *domain.ParsedMedia, me
 		return false
 	}
 	if media.TMDBID > 0 && parsed != nil && parsed.ExplicitTMDBID != nil && *parsed.ExplicitTMDBID > 0 {
-		return *parsed.ExplicitTMDBID == media.TMDBID
-	}
-	// 电影按媒体搜索时，若种子明确解析出年份且与目标年份不符，拒绝异年误匹配（如 Call Me by Your Name 2017 vs Your Name 2016）
-	if media.Type == domain.MediaTypeMovie && parsed != nil {
-		wantYear := strings.TrimSpace(media.Year)
-		gotYear := strings.TrimSpace(parsed.Year)
-		if len(wantYear) >= 4 && len(gotYear) >= 4 && wantYear[:4] != gotYear[:4] {
+		if *parsed.ExplicitTMDBID != media.TMDBID {
 			return false
 		}
+		if (parsed.Type == domain.MediaTypeMovie || parsed.Type == domain.MediaTypeTV) &&
+			(media.Type == domain.MediaTypeMovie || media.Type == domain.MediaTypeTV) &&
+			parsed.Type != media.Type {
+			return false
+		}
+		return true
 	}
+
+	// 2. 媒体类型硬互斥（完全对齐原版 Neo match_torrent）：
+	//    电影搜索绝不允许 S01/E19/全18集/TVRip/剧集分类 混入；剧集搜索拦截明确标注为剧场版/电影的种子。
+	if media.Type == domain.MediaTypeMovie {
+		if IsSeriesTorrentForMovie(tor, parsed) {
+			return false
+		}
+	} else if media.Type == domain.MediaTypeTV && parsed != nil && parsed.Type == domain.MediaTypeMovie {
+		return false
+	}
+
+	// 3. 电影年份严格校验（对齐原版 Neo match_torrent: ±1 年容差，无年份不放行，彻底拦截 2012 老片/未上映新片误撞）
+	if media.Type == domain.MediaTypeMovie {
+		if wantYear, okW := parseYear4Int(media.Year); okW {
+			gotYear, okG := extractMovieCandidateYear(tor, parsed)
+			if !okG {
+				return false
+			}
+			diff := wantYear - gotYear
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff > 1 {
+				return false
+			}
+		}
+	}
+
 	candidates := collectNormalizedMediaNames(media)
 	if len(candidates) == 0 {
 		return true
 	}
 
 	isNamePairMatch := func(got, want string) bool {
-		if got == "" || want == "" {
-			return false
-		}
-		if got == want {
-			return true
-		}
-		// 允许 "信号第二季" / "信号2" 等以目标名开头的合理季/部后缀，禁止 "心动的信号" / "Heart Signal" 等前置异名子串误命中
-		if strings.HasPrefix(got, want) {
-			suffix := got[len(want):]
-			if isReasonableTitleSuffix(suffix) {
-				return true
-			}
-		}
-		if strings.HasPrefix(want, got) {
-			gotLen := len([]rune(got))
-			wantLen := len([]rune(want))
-			if gotLen >= 4 && gotLen*10 >= wantLen*6 {
-				return true
-			}
-		}
-		return false
+		return IsMediaNameMatch(got, want, media.Type)
 	}
 
-	// 剧集按媒体搜索（未通过 IMDb/TMDB 显式命中）时的衍生剧 Spin-off 与年份护栏：
-	// 1. 拦截衍生剧 Spin-off 混入正传（如 Solitary Gourmet Spin-off II 2023 混入 孤独的美食家 2012）；
-	// 2. 首季（无明确 S02+ 续季号）年份差 >= 2 直接拦截（如 Shogun 2024 vs 1980）；
-	// 3. 首季年份差 == 1 时，若种子有独立英文主标题且与目标所有英文/原名候选均不匹配、且主标题不含目标中文名，拦截异版撞车（如美版 3 Body Problem 2024 vs 国产 三体 2023），同时放行跨年完结同剧。
+	// 4. 剧集按媒体搜索（未通过 IMDb/TMDB 显式命中）时的衍生剧 Spin-off 与年份护栏：
+	//    1) 拦截衍生剧 Spin-off 混入正传（如 Solitary Gourmet Spin-off II 2023 混入 孤独的美食家 2012）；
+	//    2) 首季（无明确 S02+ 续季号）年份差 >= 2 直接拦截（如 Shogun 2024 vs 1980）；
+	//    3) 首季年份差 == 1 时，若种子有独立英文主标题且与目标所有英文/原名候选均不匹配、且主标题不含目标中文名，拦截异版撞车（如美版 3 Body Problem 2024 vs 国产 三体 2023），同时放行跨年完结同剧。
 	if media.Type == domain.MediaTypeTV && parsed != nil {
 		if isTorrentSpinoffMismatch(tor, parsed, media) {
 			return false
@@ -637,25 +676,174 @@ func matchesExpectedMedia(tor domain.TorrentInfo, parsed *domain.ParsedMedia, me
 		}
 	}
 
-	// 检查副标题头部片名别名段（按 `/` 拆分的别名，严格截断于 `|` / `：` / `第X期` 剧情简介之前，防“爱是身体诚实的信号”类简介文案误命中）
+	// 检查副标题头部片名别名段（按 `/` 拆分的别名，严格截断于 `|` / `：` / `第X期` 剧情简介之前；
+	// 严格禁止纯 ASCII 短词 <=5 字母如 Hope / Up / Her 仅凭副标题单词撞中）
 	for _, alias := range extractSubtitleTitleAliases(tor.Description) {
 		for _, want := range candidates {
+			if isShortASCIIOnly(want) {
+				continue
+			}
 			if isNamePairMatch(alias, want) {
 				return true
 			}
 		}
 	}
 
-	// 仅当词法引擎未能解析出任何独立片名时，才在主标题中回退前缀匹配（绝不对整段副标题做宽泛 Contains）
+	// 仅当词法引擎未能解析出任何独立片名时，才在主标题中回退精确/非续集冲突前缀匹配（绝不对整段副标题做宽泛 Contains）
 	if !hasParsedTitle {
 		titleNorm := normalizeMatchText(tor.Title)
 		for _, want := range candidates {
-			if len([]rune(want)) >= 2 && strings.HasPrefix(titleNorm, want) {
+			if len([]rune(want)) >= 2 && isNamePairMatch(titleNorm, want) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+var reMovieTitleYear4 = regexp.MustCompile(`(?:^|[^0-9])(19\d{2}|20\d{2})(?:$|[^0-9])`)
+
+// extractMovieCandidateYear 提取电影候选种子的 4 位年份（优先 parsed.Year，回退主标题合法 4 位年份，兼容手工构造或未填 Year 的解析结果）。
+func extractMovieCandidateYear(tor domain.TorrentInfo, parsed *domain.ParsedMedia) (int, bool) {
+	if parsed != nil {
+		if y, ok := parseYear4Int(parsed.Year); ok {
+			return y, true
+		}
+	}
+	matches := reMovieTitleYear4.FindAllStringSubmatch(tor.Title, -1)
+	for i := len(matches) - 1; i >= 0; i-- {
+		raw := matches[i][1]
+		// 排除 1080 / 2160 分辨率以及紧贴 p/i/x 的技术参数
+		if raw == "1080" || raw == "2160" {
+			continue
+		}
+		if y, ok := parseYear4Int(raw); ok && y >= 1900 && y <= 2099 {
+			return y, true
+		}
+	}
+	return 0, false
+}
+
+func isShortASCIIOnly(norm string) bool {
+	if len(norm) == 0 || len(norm) > 5 {
+		return false
+	}
+	for i := 0; i < len(norm); i++ {
+		if norm[i] > 0x7F {
+			return false
+		}
+	}
+	return true
+}
+
+// extractNormSequelInfo 从已归一化的紧凑片名提取主干与末尾续集数字（如 "复仇者联盟5" -> ("复仇者联盟", 5)）。
+func extractNormSequelInfo(norm string) (string, int) {
+	rs := []rune(norm)
+	if len(rs) < 3 {
+		return norm, 0
+	}
+	last := rs[len(rs)-1]
+	if last >= '2' && last <= '9' {
+		prev := rs[len(rs)-2]
+		if prev < '0' || prev > '9' {
+			base := string(rs[:len(rs)-1])
+			if len([]rune(base)) >= 2 {
+				return base, int(last - '0')
+			}
+		}
+	}
+	return norm, 0
+}
+
+// IsMediaNameMatch 在归一化片名层执行续集安全、类型感知的标题匹配（导出供 SubscribeChain RSS/搜索共享同口径）。
+// 核心铁律：
+// 1. 绝不允许电影或带续集编号的作品通过 HasPrefix 双向吞并续集号（如 复仇者联盟5 <-> 复仇者联盟、沙丘2 <-> 沙丘）；
+// 2. 电影要求完全精确相等（或仅差 "电影版"/"剧场版" 缀词且无续集号冲突）；
+// 3. 剧集仅允许 got 在 want 后跟明确季号后缀（第X季 / S0X / Season X / Part X / 无续集冲突的单季数字）。
+func IsMediaNameMatch(got, want string, mediaType domain.MediaType) bool {
+	if got == "" || want == "" {
+		return false
+	}
+	if got == want {
+		return true
+	}
+	// 严格阻断同主干续集编号冲突（如 复仇者联盟5 vs 复仇者联盟、沙丘2 vs 沙丘、蜘蛛侠4 vs 蜘蛛侠）
+	gotBase, gotSeq := extractNormSequelInfo(got)
+	wantBase, wantSeq := extractNormSequelInfo(want)
+	if gotBase == wantBase && gotSeq != wantSeq {
+		// 仅当目标是电视剧且无续集号（如 "信号"），候选带单季号 "信号2" 时允许（剧集第2季常见写法）
+		if mediaType == domain.MediaTypeTV && wantSeq == 0 && gotSeq >= 2 {
+			return true
+		}
+		return false
+	}
+	if mediaType == domain.MediaTypeMovie {
+		// 电影禁止模糊前缀截断或跨续集匹配；仅放行尾部 "电影版"/"剧场版" 修饰差异
+		for _, suffix := range []string{"电影版", "剧场版", "themovie", "movie"} {
+			if strings.TrimSuffix(got, suffix) == want || strings.TrimSuffix(want, suffix) == got {
+				return true
+			}
+		}
+		return false
+	}
+	// 电视剧：允许 got 在 want 后附带明确季集后缀（如 "信号第二季" / "信号s02" / "信号season2"）
+	if strings.HasPrefix(got, want) {
+		suffix := got[len(want):]
+		if isReasonableTVTitleSuffix(suffix, wantSeq > 0) {
+			return true
+		}
+	}
+	// 电视剧反向前缀：仅当 want 是超长带副标题片名（如 "关于我转生变成史莱姆这档事红莲之绊"）且删去的尾部不是纯数字/续集号时才允许
+	if strings.HasPrefix(want, got) {
+		dropped := want[len(got):]
+		if !isSequelOrDigitOnlySuffix(dropped) {
+			gotLen := len([]rune(got))
+			wantLen := len([]rune(want))
+			if gotLen >= 5 && gotLen*10 >= wantLen*6 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isSequelOrDigitOnlySuffix(s string) bool {
+	if s == "" {
+		return false
+	}
+	if s == "ii" || s == "iii" || s == "iv" || s == "v" || s == "vi" ||
+		strings.HasPrefix(s, "part") || strings.HasPrefix(s, "第") {
+		return true
+	}
+	for _, r := range s {
+		if !unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func isReasonableTVTitleSuffix(suffix string, wantHasTrailingNum bool) bool {
+	if suffix == "" {
+		return true
+	}
+	if strings.HasPrefix(suffix, "第") || strings.HasPrefix(suffix, "season") || strings.HasPrefix(suffix, "part") {
+		return true
+	}
+	if len(suffix) >= 2 && suffix[0] == 's' && suffix[1] >= '0' && suffix[1] <= '9' {
+		return true
+	}
+	if wantHasTrailingNum {
+		return false
+	}
+	allDigits := true
+	for _, r := range suffix {
+		if r < '0' || r > '9' {
+			allDigits = false
+			break
+		}
+	}
+	return allDigits
 }
 
 func containsSpinoffTag(s string) bool {
@@ -732,27 +920,6 @@ func titleContainsTargetCNName(title string, media *domain.MediaInfo) bool {
 		}
 	}
 	return false
-}
-
-func isReasonableTitleSuffix(suffix string) bool {
-	if suffix == "" {
-		return true
-	}
-	// 纯数字（如 2 / 2026）、季集后缀（s01 / season2 / 第2季 / 第二季 / part2）
-	if strings.HasPrefix(suffix, "第") || strings.HasPrefix(suffix, "season") || strings.HasPrefix(suffix, "part") {
-		return true
-	}
-	if len(suffix) >= 2 && suffix[0] == 's' && suffix[1] >= '0' && suffix[1] <= '9' {
-		return true
-	}
-	allDigits := true
-	for _, r := range suffix {
-		if r < '0' || r > '9' {
-			allDigits = false
-			break
-		}
-	}
-	return allDigits
 }
 
 var subtitleLeadingTagPrefixes = []string{

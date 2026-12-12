@@ -40,6 +40,7 @@ import {
   FILTER_PROFILE_TEMPLATES,
   L2_TIER_QUICK_PRESETS,
   L3_FEATURE_CATALOG,
+  MEDIA_CATEGORY_PRESETS,
   RESOLUTION_OPTIONS,
   SOURCE_OPTION_ITEMS,
   formatDynamicRangeLabel,
@@ -440,14 +441,24 @@ export function FilterRuleGroupModal({
                 id="filter-profile-name"
                 value={draft.name}
                 onChange={e => setDraft(prev => (prev ? { ...prev, name: e.target.value } : prev))}
-                placeholder="如：4K 收藏 / 番剧追更"
+                placeholder="如：华语电影 / 日番 / 全局前置"
               />
             </div>
             <div>
               <Label>适用媒体</Label>
               <Select
                 value={draft.media_type || ''}
-                onValueChange={v => setDraft(prev => (prev ? { ...prev, media_type: v } : prev))}
+                onValueChange={v =>
+                  setDraft(prev =>
+                    prev
+                      ? {
+                          ...prev,
+                          media_type: v,
+                          category: v ? prev.category : '',
+                        }
+                      : prev,
+                  )
+                }
                 options={[
                   { value: '', label: '全部媒体' },
                   { value: '电影', label: '电影' },
@@ -463,7 +474,7 @@ export function FilterRuleGroupModal({
                 <FieldHelpTip
                   label="同档洗版分差"
                   summary="同一画质档位内，新种子加权分至少超过已入库旧版多少分才触发自动升级替换。"
-                  recommended="25 分（避免微小差异频繁洗版）"
+                  recommended="20 分（避免微小差异频繁洗版）"
                 />
               </div>
               <NumberInput
@@ -471,20 +482,69 @@ export function FilterRuleGroupModal({
                 aria-label="同档洗版分差"
                 min={1}
                 unit="分"
-                value={draft.upgrade_min_delta ?? 25}
+                disabled={Boolean(draft.is_pre_filter)}
+                value={draft.upgrade_min_delta ?? 20}
                 onValueChange={v => setDraft(prev => (prev ? { ...prev, upgrade_min_delta: v } : prev))}
               />
             </div>
           </div>
 
+          {/* 角色开关（全局前置门禁） + 二级分类多选路由 */}
+          <div className="mp-well p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-[var(--fg-primary)]">作为前置门禁规则组（自动叠加 L1 红线）</div>
+                <div className="text-[11px] text-[var(--fg-muted)]">
+                  开启后仅执行 L1 硬门槛，并在所有大类规则组评分前自动串联生效（改一次全局同步）。
+                </div>
+              </div>
+              <Switch
+                aria-label="作为前置门禁规则组"
+                checked={Boolean(draft.is_pre_filter)}
+                onCheckedChange={v => {
+                  setDraft(prev => (prev ? { ...prev, is_pre_filter: v, category: v ? '' : prev.category } : prev))
+                  if (v) setLayerTab('l1')
+                }}
+              />
+            </div>
+
+            {!draft.is_pre_filter && (draft.media_type === '电影' || draft.media_type === '电视剧') && (
+              <div className="pt-2 border-t border-[var(--mp-hairline)] space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <Label className="mb-0">适用二级分类（多选自动路由，留空匹配该媒体全部）</Label>
+                  {draft.category && (
+                    <button
+                      type="button"
+                      onClick={() => setDraft(prev => (prev ? { ...prev, category: '' } : prev))}
+                      className="text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
+                    >
+                      清空
+                    </button>
+                  )}
+                </div>
+                <MultiChipToggle
+                  options={MEDIA_CATEGORY_PRESETS[draft.media_type]}
+                  selected={String(draft.category || '')
+                    .split(/[,，|｜;；/]/)
+                    .map(s => s.trim())
+                    .filter(Boolean)}
+                  onChange={cats => setDraft(prev => (prev ? { ...prev, category: cats.join(',') } : prev))}
+                />
+              </div>
+            )}
+          </div>
+
           {/* 三层导航栏 + 紧凑启用开关 */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="mp-tab-groove inline-flex items-center gap-0.5">
-              {[
-                { id: 'l1' as const, label: '硬门槛 (L1)' },
-                { id: 'l2' as const, label: `品质分档 (L2 · ${draft.l2_tiers.length})` },
-                { id: 'l3' as const, label: `特征加权 (L3 · ${draft.l3_weights.length})` },
-              ].map(t => (
+              {(draft.is_pre_filter
+                ? [{ id: 'l1' as const, label: '前置硬门槛 (L1)' }]
+                : [
+                    { id: 'l1' as const, label: '硬门槛 (L1)' },
+                    { id: 'l2' as const, label: `品质分档 (L2 · ${draft.l2_tiers.length})` },
+                    { id: 'l3' as const, label: `特征加权 (L3 · ${draft.l3_weights.length})` },
+                  ]
+              ).map(t => (
                 <button
                   key={t.id}
                   type="button"

@@ -758,7 +758,24 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 	var lastDownloadErr error
 	queryErrors := 0
 	skippedExisting := 0
+	skippedInLibrary := 0
 	cappedSkipped := 0
+
+	// 本轮运行内按媒体身份缓存 MediaExists 查询结果，避免同部新番多集重复请求 Emby
+	type mediaExistCacheEntry struct {
+		exist *ExistMediaInfo
+		err   error
+	}
+	mediaExistCache := make(map[string]mediaExistCacheEntry)
+	checkMediaExists := func(m *domain.MediaInfo) (*ExistMediaInfo, error) {
+		key := fmt.Sprintf("%s|%d|%s|%s", m.Type, m.TMDBID, strings.ToLower(strings.TrimSpace(m.Title)), strings.TrimSpace(m.Year))
+		if cached, ok := mediaExistCache[key]; ok {
+			return cached.exist, cached.err
+		}
+		ex, err := req.Deps.Media.MediaExists(ctx, m)
+		mediaExistCache[key] = mediaExistCacheEntry{exist: ex, err: err}
+		return ex, err
+	}
 
 	for idx, tc := range ac.Torrents {
 		if ctx.Err() != nil {
@@ -801,16 +818,18 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 		}
 
 		if onlyLack && req.Deps.Media != nil {
-			exist, err := req.Deps.Media.MediaExists(ctx, tc.MediaInfo)
+			exist, err := checkMediaExists(tc.MediaInfo)
 			if err != nil || (exist != nil && exist.QueryFailed) {
 				queryErrors++
 				continue
 			}
 			if exist != nil && exist.Exists {
 				if tc.MediaInfo.Type == domain.MediaTypeMovie {
+					skippedInLibrary++
 					continue
 				}
 				if tc.MetaInfo != nil && shouldSkipExistingTV(tc.MetaInfo, tc.MediaInfo, exist) {
+					skippedInLibrary++
 					continue
 				}
 			}
@@ -830,6 +849,14 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 					Message: fmt.Sprintf("保存路径配置非法：%v，已提前中止本轮添加下载", err),
 					Context: ac,
 				}
+			}
+			// 历史同 hash 跨作品冲突或下载器已存在属于防护性跳过，记入缓存避免每轮重复报错
+			if err != nil && isDefensiveDownloadSkipErr(err) {
+				skippedExisting++
+				if req.State != nil {
+					req.State.SaveCache(req.Action.ID, cacheKey)
+				}
+				continue
 			}
 			dlAttemptErrors++
 			if err != nil {
@@ -856,12 +883,18 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 
 	hasError := len(added) == 0 && (dlAttemptErrors > 0 || queryErrors > 0)
 	msg := fmt.Sprintf("已添加 %d 个下载任务", len(added))
-	if skippedExisting > 0 && cappedSkipped > 0 {
-		msg = fmt.Sprintf("已添加 %d 个下载任务（跳过已有 %d，触发上限 %d 跳过剩余 %d）", len(added), skippedExisting, maxDownloads, cappedSkipped)
-	} else if cappedSkipped > 0 {
-		msg = fmt.Sprintf("已添加 %d 个下载任务（触发单次上限 %d，跳过剩余 %d 个）", len(added), maxDownloads, cappedSkipped)
-	} else if skippedExisting > 0 {
-		msg = fmt.Sprintf("已添加 %d 个下载任务（已跳过 %d 个下载器已有任务）", len(added), skippedExisting)
+	var notes []string
+	if skippedInLibrary > 0 {
+		notes = append(notes, fmt.Sprintf("媒体库已有 %d", skippedInLibrary))
+	}
+	if skippedExisting > 0 {
+		notes = append(notes, fmt.Sprintf("跳过已有/历史冲突 %d", skippedExisting))
+	}
+	if cappedSkipped > 0 {
+		notes = append(notes, fmt.Sprintf("触发单次上限 %d 跳过剩余 %d", maxDownloads, cappedSkipped))
+	}
+	if len(notes) > 0 {
+		msg = fmt.Sprintf("%s（%s）", msg, strings.Join(notes, "，"))
 	}
 	if hasError && lastDownloadErr != nil {
 		msg = fmt.Sprintf("已添加 0 个下载任务：%v", lastDownloadErr)
@@ -873,6 +906,16 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 		Context: ac,
 		Outputs: map[string]any{"downloads": added},
 	}
+}
+
+func isDefensiveDownloadSkipErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "拒绝跨作品复下") ||
+		strings.Contains(msg, "已归属另一作品") ||
+		strings.Contains(msg, "已存在于下载器")
 }
 
 func shouldSkipExistingTV(meta *domain.ParsedMedia, media *domain.MediaInfo, exist *ExistMediaInfo) bool {
@@ -891,8 +934,22 @@ func shouldSkipExistingTV(meta *domain.ParsedMedia, media *domain.MediaInfo, exi
 	for _, ep := range existEps {
 		existSet[ep] = struct{}{}
 	}
-	if len(meta.EpisodeList) > 0 {
-		for _, ep := range meta.EpisodeList {
+	eps := meta.EpisodeList
+	if len(eps) == 0 && meta.BeginEpisode != nil && *meta.BeginEpisode > 0 {
+		start := *meta.BeginEpisode
+		end := start
+		if meta.EndEpisode != nil && *meta.EndEpisode >= start {
+			end = *meta.EndEpisode
+		}
+		if end-start <= 2000 {
+			eps = make([]int, 0, end-start+1)
+			for e := start; e <= end; e++ {
+				eps = append(eps, e)
+			}
+		}
+	}
+	if len(eps) > 0 {
+		for _, ep := range eps {
 			if _, ok := existSet[ep]; !ok {
 				return false
 			}

@@ -795,8 +795,8 @@ function WorkflowCanvasWorkspace({
                         value={policy.fail_policy}
                         onValueChange={v => updatePolicy({ fail_policy: v === 'continue' ? 'continue' : 'abort' })}
                         options={[
-                          { value: 'abort', label: '失败中止 (abort)' },
-                          { value: 'continue', label: '忽略失败继续 (continue)' },
+                          { value: 'abort', label: '失败时中止流程' },
+                          { value: 'continue', label: '忽略失败并继续' },
                         ]}
                       />
                     </div>

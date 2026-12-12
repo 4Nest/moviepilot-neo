@@ -106,6 +106,7 @@ export function SettingSectionCard({
   count,
   dirty = false,
   instant = false,
+  instantSaved = false,
   help,
   actions,
   highlighted = false,
@@ -120,6 +121,7 @@ export function SettingSectionCard({
   count?: number | string
   dirty?: boolean
   instant?: boolean
+  instantSaved?: boolean
   help?: FieldHelpConfig
   actions?: React.ReactNode
   highlighted?: boolean
@@ -157,8 +159,8 @@ export function SettingSectionCard({
                 </span>
               )}
               {instant && (
-                <span className="px-1.5 py-0.5 rounded text-[11px] font-medium leading-none bg-[var(--status-ok-soft)] text-[var(--status-ok)] shrink-0">
-                  即时生效
+                <span className="px-1.5 py-0.5 rounded text-[11px] font-medium leading-none bg-[var(--status-ok-soft)] text-[var(--status-ok)] shrink-0 transition-opacity">
+                  {instantSaved ? '✓ 已保存' : '即时生效'}
                 </span>
               )}
               {dirty && (
@@ -767,28 +769,58 @@ export function FilterRuleGroupCard({
   onDelete: () => void
 }) {
   const enabled = profile.enabled !== false
+  const isPreFilter = Boolean(profile.is_pre_filter)
   const tiers = profile.l2_tiers || []
   const tierCount = tiers.length
   const weightCount = profile.l3_weights?.length || 0
-  const scopeLabel = profile.media_type ? `${profile.media_type}${profile.category ? ` · ${profile.category}` : ''}` : '全部媒体'
-  const tierChain = tiers
-    .slice(0, 3)
-    .map(t => t.name || t.resolutions?.join('/') || '通用档')
-    .join(' → ')
+  const scopeLabel = isPreFilter
+    ? profile.media_type
+      ? `${profile.media_type}前置门禁`
+      : '全局前置门禁'
+    : profile.media_type
+      ? `${profile.media_type}${profile.category ? ` · ${profile.category}` : ''}`
+      : '全部媒体'
+  const tierChain = isPreFilter
+    ? profile.description || '自动串联叠加 L1 硬门槛（防枪版 / 黑名单 / 动态范围红线）'
+    : tiers
+        .slice(0, 3)
+        .map(t => t.name || t.resolutions?.join('/') || '通用档')
+        .join(' → ')
 
   const gateBadges: Array<{ label: string; tone?: 'warn' | 'accent' | 'neutral' }> = []
   if (profile.l1?.require_chinese_sub) gateBadges.push({ label: '必含中字', tone: 'accent' })
   if (profile.l1?.block_dvp5) gateBadges.push({ label: '排除 P5', tone: 'warn' })
+  if ((profile.l1?.blocked_sources || []).some(s => s.toUpperCase() === 'REMUX')) {
+    gateBadges.push({ label: '禁 REMUX', tone: 'warn' })
+  }
+  if ((profile.l1?.blocked_sources || []).some(s => s.toUpperCase() === 'BLU')) {
+    gateBadges.push({ label: '禁原盘', tone: 'warn' })
+  }
   if (profile.l1?.require_freeleech) gateBadges.push({ label: '仅 Free', tone: 'neutral' })
   if (profile.l1?.max_size_gb_per_episode) {
     gateBadges.push({ label: `≤${profile.l1.max_size_gb_per_episode}G`, tone: 'neutral' })
   }
 
+  const l1Count =
+    (profile.l1?.blocked_resolutions?.length || 0) +
+    (profile.l1?.blocked_sources?.length || 0) +
+    (profile.l1?.exclude_patterns?.length || 0) +
+    (profile.l1?.include_patterns?.length || 0) +
+    (profile.l1?.block_dvp5 ? 1 : 0) +
+    (profile.l1?.require_chinese_sub ? 1 : 0)
+
   return (
     <InstanceCardShell onClick={onEdit} disabledVisual={!enabled} dragProps={dragProps}>
       <div className="flex items-start gap-3 min-w-0">
         <DragHandleIcon visible={dragProps?.draggable} />
-        <div className="h-[38px] w-[38px] rounded-[9px] shrink-0 flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent-text)] mt-0.5">
+        <div
+          className={cn(
+            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex items-center justify-center mt-0.5',
+            isPreFilter
+              ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
+              : 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
+          )}
+        >
           <SlidersHorizontal className="h-4 w-4" />
         </div>
 
@@ -816,16 +848,24 @@ export function FilterRuleGroupCard({
           {tierChain && (
             <div className="mt-1 text-[11.5px] text-[var(--fg-secondary)] truncate" title={tierChain}>
               {tierChain}
-              {tierCount > 3 ? ` 等 ${tierCount} 档` : ''}
+              {!isPreFilter && tierCount > 3 ? ` 等 ${tierCount} 档` : ''}
             </div>
           )}
 
           <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-[var(--fg-muted)] flex-wrap">
-            <span className="px-1.5 py-0.5 rounded bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px]">
+            <span
+              className={cn(
+                'px-1.5 py-0.5 rounded text-[11px] max-w-full truncate',
+                isPreFilter
+                  ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)] font-medium'
+                  : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
+              )}
+              title={scopeLabel}
+            >
               {scopeLabel}
             </span>
             <span className="tabular-nums">
-              {tierCount} 档 · {weightCount} 加权
+              {isPreFilter ? `${l1Count} 项 L1 红线` : `${tierCount} 档 · ${weightCount} 加权`}
             </span>
             {gateBadges.slice(0, 2).map(b => (
               <span

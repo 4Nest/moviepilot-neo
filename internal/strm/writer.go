@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -155,7 +156,64 @@ func (w *Writer) RedirectBaseURL() string {
 	return w.cfg.RedirectBaseURL
 }
 
-// BuildRedirectURL 生成标准 .strm 完整可达 HTTP 重定向 URL，并在路径末尾携带安全编码后的文件名（便于 Emby/Infuse/VidHub 识别容器与匹配外挂字幕）。
+// PreviewRedirectURL 使用当前 SigningSecret 按指定覆盖模板与基址构建样例 URL（不修改全局状态，专供前端实时预览）。
+func (w *Writer) PreviewRedirectURL(overrideBaseURL, overrideTemplate string, in WriteInput) string {
+	if w == nil {
+		return ""
+	}
+	w.mu.RLock()
+	cfgCopy := w.cfg
+	w.mu.RUnlock()
+	if strings.TrimSpace(overrideBaseURL) != "" {
+		cfgCopy.RedirectBaseURL = strings.TrimSpace(overrideBaseURL)
+	}
+	cfgCopy.URLTemplate = strings.TrimSpace(overrideTemplate)
+	tmp := Writer{cfg: cfgCopy}
+	return tmp.BuildRedirectURL(in)
+}
+
+// escapeCleanStrmFilename 构造类 Muvyo 的原味可读 STRM 尾部文件名：
+// 完整保留汉字、空格、[]、{}、() 等可读字符（Emby 媒体信息面板直接呈现清爽文件名，告别 %20/%5B%5D 乱码），
+// 仅转义会截断或破坏 HTTP 路径解析的极少数字符（%、?、#、/、\ 及控制字符）。
+func escapeCleanStrmFilename(name string) string {
+	var b strings.Builder
+	b.Grow(len(name) + 8)
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c < 0x20 || c == 0x7f || c == '%' || c == '?' || c == '#' || c == '/' || c == '\\' {
+			fmt.Fprintf(&b, "%%%02X", c)
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// escapeReadablePathSegment 对文件名做严格路径编码（编码空格与括号，保留中文 UTF-8），供自定义模板 {{encoded_filename}} 选用。
+func escapeReadablePathSegment(name string) string {
+	var b strings.Builder
+	b.Grow(len(name) + 16)
+	for i := 0; i < len(name); {
+		c := name[i]
+		if c >= 0x80 {
+			b.WriteByte(c)
+			i++
+			continue
+		}
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '~' || c == '(' || c == ')' {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "%%%02X", c)
+		}
+		i++
+	}
+	return b.String()
+}
+
+// BuildRedirectURL 生成清爽可读的 .strm HTTP 重定向 URL：
+// 默认将 pick_code/sig 置于前导路径段，原味可读文件名置于路径最末尾（零 %20 编码与 ?pick_code=... 尾巴）：
+//   http://<host>:<port>/redirect/p/<pick_code>[/<sig>]/<可读原味文件名>
 func (w *Writer) BuildRedirectURL(in WriteInput) string {
 	w.mu.RLock()
 	base := strings.TrimRight(strings.TrimSpace(w.cfg.RedirectBaseURL), "/")
@@ -180,26 +238,32 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 	} else if strings.Contains(tpl, "{{") && strings.Contains(tpl, "{{file_id}}") {
 		sigFileID = in.RemoteFileID
 	}
-	sig := ""
-	if secret != "" {
-		sig = SignRedirectParams(secret, slug, in.PickCode, in.ShareCode, sigFileID, in.MediaRelPath.String())
-	}
 
 	// 支持用户在设置页配置的自定义模板（含 {{...}} 占位符）或完整自定义基址前缀
 	if tpl != "" {
 		if strings.Contains(tpl, "{{") {
+			sigRelPath := ""
+			if strings.Contains(tpl, "{{path}}") {
+				sigRelPath = in.MediaRelPath.String()
+			}
+			sig := ""
+			if secret != "" {
+				sig = SignRedirectParams(secret, slug, in.PickCode, in.ShareCode, sigFileID, sigRelPath)
+			}
 			out := tpl
 			replacements := map[string]string{
-				"{{filename}}":     url.PathEscape(fileName),
-				"{{raw_filename}}": fileName,
-				"{{storage}}":      url.QueryEscape(slug),
-				"{{pick_code}}":    url.QueryEscape(in.PickCode),
-				"{{share_code}}":   url.QueryEscape(in.ShareCode),
-				"{{receive_code}}": url.QueryEscape(in.ShareReceiveCode),
-				"{{file_id}}":      url.QueryEscape(in.RemoteFileID),
-				"{{path}}":         url.QueryEscape(in.MediaRelPath.String()),
-				"{{cloud_path}}":   url.QueryEscape(in.CloudPath),
-				"{{sig}}":          url.QueryEscape(sig),
+				"{{redirect_base}}":    base,
+				"{{filename}}":         escapeCleanStrmFilename(fileName),
+				"{{encoded_filename}}": escapeReadablePathSegment(fileName),
+				"{{raw_filename}}":     fileName,
+				"{{storage}}":          url.QueryEscape(slug),
+				"{{pick_code}}":        url.QueryEscape(in.PickCode),
+				"{{share_code}}":       url.QueryEscape(in.ShareCode),
+				"{{receive_code}}":     url.QueryEscape(in.ShareReceiveCode),
+				"{{file_id}}":          url.QueryEscape(in.RemoteFileID),
+				"{{path}}":             url.QueryEscape(in.MediaRelPath.String()),
+				"{{cloud_path}}":       url.QueryEscape(in.CloudPath),
+				"{{sig}}":              url.QueryEscape(sig),
 			}
 			for k, v := range replacements {
 				out = strings.ReplaceAll(out, k, v)
@@ -218,28 +282,82 @@ func (w *Writer) BuildRedirectURL(in WriteInput) string {
 		}
 	}
 
-	q := url.Values{}
-	q.Set("storage", slug)
-	if in.PickCode != "" {
-		q.Set("pick_code", in.PickCode)
+	includePath := in.PickCode == "" && in.ShareCode == "" && in.MediaRelPath != ""
+	sigRelPath := ""
+	if includePath {
+		sigRelPath = in.MediaRelPath.String()
 	}
-	if in.ShareCode != "" {
-		q.Set("share_code", in.ShareCode)
+	sig := ""
+	if secret != "" {
+		sig = SignRedirectParams(secret, slug, in.PickCode, in.ShareCode, sigFileID, sigRelPath)
+	}
+
+	cleanFile := ""
+	if fileName != "" && fileName != "." && fileName != "/" {
+		cleanFile = escapeCleanStrmFilename(fileName)
+	}
+
+	// 1. 主流场景：自有 115 / 云盘文件（有 pick_code）-> 路径前缀承载元数据，干净原味文件名居路径最末尾，零 query 尾巴
+	if in.PickCode != "" && in.ShareCode == "" {
+		var pb strings.Builder
+		pb.WriteString(base)
+		if slug != "u115" {
+			pb.WriteString("/s/")
+			pb.WriteString(url.PathEscape(slug))
+		}
+		pb.WriteString("/p/")
+		pb.WriteString(url.PathEscape(in.PickCode))
+		if sig != "" {
+			pb.WriteByte('/')
+			pb.WriteString(url.PathEscape(sig))
+		}
+		if cleanFile != "" {
+			pb.WriteByte('/')
+			pb.WriteString(cleanFile)
+		}
+		return pb.String()
+	}
+
+	// 2. 分享直挂场景（有 share_code + file_id）：同样将文件名放最末尾
+	if in.ShareCode != "" && in.RemoteFileID != "" {
+		var pb strings.Builder
+		pb.WriteString(base)
+		if slug != "u115" {
+			pb.WriteString("/s/")
+			pb.WriteString(url.PathEscape(slug))
+		}
+		pb.WriteString("/share/")
+		pb.WriteString(url.PathEscape(in.ShareCode))
+		pb.WriteByte('/')
+		pb.WriteString(url.PathEscape(in.RemoteFileID))
+		if sig != "" {
+			pb.WriteByte('/')
+			pb.WriteString(url.PathEscape(sig))
+		}
+		if cleanFile != "" {
+			pb.WriteByte('/')
+			pb.WriteString(cleanFile)
+		}
 		if in.ShareReceiveCode != "" {
-			q.Set("receive_code", in.ShareReceiveCode)
+			pb.WriteString("?receive_code=")
+			pb.WriteString(url.QueryEscape(in.ShareReceiveCode))
 		}
-		if in.RemoteFileID != "" {
-			q.Set("file_id", in.RemoteFileID)
-		}
+		return pb.String()
 	}
-	if in.MediaRelPath != "" {
+
+	// 3. 纯路径兜底（无 pick_code / share_code）
+	q := url.Values{}
+	if slug != "u115" {
+		q.Set("storage", slug)
+	}
+	if includePath {
 		q.Set("path", in.MediaRelPath.String())
 	}
 	if sig != "" {
 		q.Set("sig", sig)
 	}
-	if fileName != "" && fileName != "." && fileName != "/" {
-		return base + "/" + url.PathEscape(fileName) + "?" + q.Encode()
+	if cleanFile != "" {
+		return base + "/" + cleanFile + "?" + q.Encode()
 	}
 	return base + "?" + q.Encode()
 }
@@ -485,6 +603,11 @@ func cleanupEmptyParentDirs(dir, stopRoot string) {
 
 // atomicWriteFile 在目标同目录创建临时文件 → 写入 → fsync → close → rename 原子替换。
 func atomicWriteFile(dst string, data []byte, perm os.FileMode) error {
+	return atomicWriteFileKeepMtime(dst, data, perm, time.Time{})
+}
+
+// atomicWriteFileKeepMtime 原子覆盖文件，并在 mtime 非零时严格恢复原始修改时间（避免触发 Emby/Jellyfin 重扫）。
+func atomicWriteFileKeepMtime(dst string, data []byte, perm os.FileMode, mtime time.Time) error {
 	dir := filepath.Dir(dst)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -515,11 +638,149 @@ func atomicWriteFile(dst string, data []byte, perm os.FileMode) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
+	if !mtime.IsZero() {
+		_ = os.Chtimes(tmpPath, mtime, mtime)
+	}
 	if err := os.Rename(tmpPath, dst); err != nil {
 		return err
 	}
+	if !mtime.IsZero() {
+		_ = os.Chtimes(dst, mtime, mtime)
+	}
 	cleanup = false
 	return nil
+}
+
+// StrmRecordCursorLister 为全库 STRM URL 格式化提供的游标分页读取窄接口。
+type StrmRecordCursorLister interface {
+	ListStrmRecordsAfterID(ctx context.Context, afterID int64, limit int) ([]domain.StrmRecord, error)
+}
+
+// RewriteStats 描述批量转换存量 STRM 文件的结果统计。
+type RewriteStats struct {
+	Total          int64  `json:"total"`
+	Updated        int64  `json:"updated"`
+	Unchanged      int64  `json:"unchanged"`
+	SkippedMissing int64  `json:"skipped_missing"`
+	Failed         int64  `json:"failed"`
+	DurationMs     int64  `json:"duration_ms"`
+	LastError      string `json:"last_error,omitempty"`
+}
+
+// RewriteExistingKeepMtime 按当前 Writer 配置全量重构存量 .strm URL（严格保留原文件 mtime 避免 Emby 重扫）。
+func (w *Writer) RewriteExistingKeepMtime(ctx context.Context) (*RewriteStats, error) {
+	if w == nil {
+		return nil, errors.New("strm: Writer 未初始化")
+	}
+	w.mu.RLock()
+	store := w.cfg.Store
+	logger := w.cfg.Logger
+	w.mu.RUnlock()
+
+	lister, ok := store.(StrmRecordCursorLister)
+	if !ok || lister == nil {
+		return nil, errors.New("strm: 当前存储不支持游标遍历 strm_record")
+	}
+
+	started := time.Now()
+	var total, updated, unchanged, missing, failed atomic.Int64
+	var errMu sync.Mutex
+	var lastErr string
+
+	const batchSize = 1000
+	const workers = 12
+
+	var afterID int64
+	for {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		batch, err := lister.ListStrmRecordsAfterID(ctx, afterID, batchSize)
+		if err != nil {
+			return nil, err
+		}
+		if len(batch) == 0 {
+			break
+		}
+		afterID = batch[len(batch)-1].ID
+
+		jobs := make(chan domain.StrmRecord, len(batch))
+		var wg sync.WaitGroup
+		workerN := workers
+		if len(batch) < workerN {
+			workerN = len(batch)
+		}
+		for i := 0; i < workerN; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for rec := range jobs {
+					total.Add(1)
+					p := strings.TrimSpace(rec.StrmPath)
+					if p == "" || !strings.HasSuffix(strings.ToLower(p), ".strm") || IsProtectedCompanionPath(p) {
+						missing.Add(1)
+						continue
+					}
+					info, serr := os.Stat(p)
+					if serr != nil {
+						missing.Add(1)
+						continue
+					}
+					rel := domain.MediaRelPath(rec.MediaRelPath)
+					wantURL := w.BuildRedirectURL(WriteInput{
+						MediaRelPath:     rel,
+						TargetStrmPath:   p,
+						StorageSlug:      rec.StorageSlug,
+						RemoteFileID:     rec.RemoteFileID,
+						PickCode:         rec.PickCode,
+						ShareCode:        rec.ShareCode,
+						ShareReceiveCode: rec.ShareReceiveCode,
+						CloudPath:        rec.CloudPath,
+					})
+					wantBytes := []byte(wantURL + "\n")
+					if oldBytes, rerr := os.ReadFile(p); rerr == nil && bytes.Equal(oldBytes, wantBytes) {
+						unchanged.Add(1)
+						continue
+					}
+					if werr := atomicWriteFileKeepMtime(p, wantBytes, 0o644, info.ModTime()); werr != nil {
+						failed.Add(1)
+						errMu.Lock()
+						lastErr = fmt.Sprintf("%s: %v", p, werr)
+						errMu.Unlock()
+						continue
+					}
+					updated.Add(1)
+				}
+			}()
+		}
+		for _, rec := range batch {
+			jobs <- rec
+		}
+		close(jobs)
+		wg.Wait()
+	}
+
+	stats := &RewriteStats{
+		Total:          total.Load(),
+		Updated:        updated.Load(),
+		Unchanged:      unchanged.Load(),
+		SkippedMissing: missing.Load(),
+		Failed:         failed.Load(),
+		DurationMs:     time.Since(started).Milliseconds(),
+		LastError:      lastErr,
+	}
+	if logger != nil {
+		logger.InfoContext(ctx, fmt.Sprintf("存量 STRM 格式转换完成（保 mtime）：更新 %d / 未变 %d / 缺失 %d / 失败 %d",
+			stats.Updated, stats.Unchanged, stats.SkippedMissing, stats.Failed),
+			"total", stats.Total,
+			"updated", stats.Updated,
+			"unchanged", stats.Unchanged,
+			"missing", stats.SkippedMissing,
+			"failed", stats.Failed,
+			"duration_ms", stats.DurationMs,
+		)
+	}
+	return stats, nil
 }
 
 // SignRedirectParams 计算重定向短 HMAC-SHA256 签名（截断 16 hex 字符）。

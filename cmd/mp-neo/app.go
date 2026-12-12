@@ -171,6 +171,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	}
 	filterEngine := filter.NewEngine(api.LoadStructuredFilterProfiles(ctx, database))
 	filterEngine.SetCustomRules(api.LoadCustomFilterRules(ctx, database))
+	api.SyncAllSceneFilterRuleGroups(ctx, database, filterEngine)
 	var torrentFilter domain.TorrentFilter = filterEngine
 	if opts.Filter != nil {
 		torrentFilter = opts.Filter
@@ -269,6 +270,13 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	doubanCli := metadata.NewDoubanClient(metadata.DoubanConfig{})
 	bangumiCli := metadata.NewBangumiClient(metadata.BangumiConfig{})
 	anilistCli := metadata.NewAniListClient(metadata.AniListConfig{})
+	var metaReloadMu sync.Mutex
+	reloadMetadataLocked := func(c context.Context) {
+		metaReloadMu.Lock()
+		defer metaReloadMu.Unlock()
+		applyMetadataHTTPAndDomainConfig(c, cfgMgr, database, tmdbCli, tvdbCli, doubanCli, bangumiCli, anilistCli)
+	}
+	reloadMetadataLocked(ctx)
 	metaAgg := metadata.NewAggregator(metadata.AggregatorConfig{
 		TMDB:    tmdbCli,
 		TVDB:    tvdbCli,
@@ -361,6 +369,29 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 					targets = list
 				}
 			}
+			deleteCloudTarget := func(targetPath, knownFileID string) error {
+				fid := strings.TrimSpace(knownFileID)
+				if cItem, err := cloudClient.GetItemStrict(delCtx, targetPath); err == nil && cItem != nil {
+					if derr := cloudClient.Delete(delCtx, *cItem); derr != nil {
+						return derr
+					}
+					delID := strings.TrimSpace(cItem.FileID)
+					if delID == "" {
+						delID = fid
+					}
+					if delID != "" {
+						_ = database.DeleteCloudFileCache(delCtx, "u115", delID)
+					}
+					return nil
+				}
+				if fid != "" {
+					if derr := cloudClient.Delete(delCtx, cloud115.FileItem{FileID: fid, Path: targetPath}); derr != nil {
+						return derr
+					}
+					_ = database.DeleteCloudFileCache(delCtx, "u115", fid)
+				}
+				return nil
+			}
 			if len(targets) > 0 {
 				var firstErr error
 				seenCloud := make(map[string]bool)
@@ -371,10 +402,14 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 							_ = database.DeleteStrmByPath(delCtx, item.StrmPath)
 						}
 					}
-					if deleteCloud && item.CloudPath != "" && !seenCloud[item.CloudPath] {
-						seenCloud[item.CloudPath] = true
-						if cItem, err := cloudClient.GetItemStrict(delCtx, item.CloudPath); err == nil && cItem != nil {
-							if derr := cloudClient.Delete(delCtx, *cItem); derr != nil && firstErr == nil {
+					if deleteCloud && (item.CloudPath != "" || item.RemoteFileID != "") {
+						key := item.CloudPath
+						if key == "" {
+							key = item.RemoteFileID
+						}
+						if !seenCloud[key] {
+							seenCloud[key] = true
+							if derr := deleteCloudTarget(item.CloudPath, item.RemoteFileID); derr != nil && firstErr == nil {
 								firstErr = derr
 							}
 						}
@@ -389,9 +424,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 				}
 			}
 			if deleteCloud && rec.CloudPath != "" {
-				if item, err := cloudClient.GetItemStrict(delCtx, rec.CloudPath); err == nil && item != nil {
-					return cloudClient.Delete(delCtx, *item)
-				}
+				return deleteCloudTarget(rec.CloudPath, "")
 			}
 			return nil
 		},
@@ -534,12 +567,18 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		}
 	}
 
+	libraryChecker := &dbAndMediaServerLibraryChecker{
+		database: database,
+		msMgr:    msMgr,
+		logger:   logMgr.Logger(domain.ScopeSubscribe),
+	}
 	subChain := chain.NewSubscribeChain(chain.SubscribeChainDeps{
-		Repo:        subRepo,
-		Dispatcher:  dlAdapter,
-		SearchChain: searchChain,
-		MediaChain:  mediaChain,
-		Recognizer:  recognizer,
+		Repo:           subRepo,
+		Dispatcher:     dlAdapter,
+		SearchChain:    searchChain,
+		MediaChain:     mediaChain,
+		LibraryChecker: libraryChecker,
+		Recognizer:     recognizer,
 		Filter:      torrentFilter,
 		StrmStore:   database,
 		PluginHooks: pluginHooks,
@@ -552,6 +591,12 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 				return ids
 			}
 			return loadIndexerSiteIDsFromDB(c, database, siteChain)
+		},
+		CategoryRulesProvider: func(c context.Context) []chain.SubscribeCategoryRule {
+			return loadSubscribeCategoryRulesFromDB(c, database)
+		},
+		BackfillFieldsProvider: func(c context.Context) []string {
+			return loadSubscribeDownloadBackfillFromDB(c, database)
 		},
 	})
 	api.BindPluginSubscribeChain(pluginCaps, subChain)
@@ -574,6 +619,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			metaAgg:     metaAgg,
 			database:    database,
 			catMatcher:  catMatcher,
+			libChecker:  libraryChecker,
 		},
 		Search: &workflowSearchGateway{
 			searchChain: searchChain,
@@ -627,7 +673,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		DefaultMediaRoot: defaultMediaRoot,
 		Logger:           logMgr.Logger(domain.ScopeTransfer),
 	}
-	registerBuiltinSchedulerJobs(sched, siteChain, subChain, subRepo, mediaChain, treeSync, strmWriter, strmAuditor, strmProber, cloudClient, transferChain, defaultMediaRoot, defaultStrmRoot, defaultRedirectBaseURL, cfgMgr, lruCache, bus, lexEngine, database, tfJobDeps, cloud115Log, subNowFunc, newSubCooldown, scheduleSearchDelay)
+	registerBuiltinSchedulerJobs(sched, siteChain, subChain, subRepo, mediaChain, msMgr, treeSync, strmWriter, strmAuditor, strmProber, cloudClient, transferChain, defaultMediaRoot, defaultStrmRoot, defaultRedirectBaseURL, cfgMgr, lruCache, bus, lexEngine, database, tfJobDeps, cloud115Log, subNowFunc, newSubCooldown, scheduleSearchDelay)
 	wfTriggerUnsub := api.BootstrapWorkflowTriggers(ctx, database, sched, wfEngine, bus, logMgr.Logger(domain.ScopeWorkflow))
 	sched.Start()
 
@@ -703,12 +749,19 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	}
 
 	apiServer := api.NewServer(baseDeps)
-	// 通知渠道与代理配置保存后同步原子刷新驱动，彻底消除刚点保存立刻推消息或点测试命中旧客户端的竞态
+	// 通知渠道与代理/元数据配置保存后同步原子刷新驱动，彻底消除刚点保存立刻推消息或点自检命中旧客户端的竞态
 	apiServer.SetOnConfigSaved(func(c context.Context, key string) {
 		switch key {
-		case "Notifications", "NotificationSwitchs", "PROXY_HOST", "Env:PROXY_HOST":
+		case "Notifications", "NotificationSwitchs":
 			tgCli := reloadNotifiersLocked(c)
 			apiServer.SetTelegramClient(tgCli)
+		case "PROXY_HOST", "Env:PROXY_HOST":
+			tgCli := reloadNotifiersLocked(c)
+			apiServer.SetTelegramClient(tgCli)
+			reloadMetadataLocked(c)
+		case "TMDB_API_KEY", "Env:TMDB_API_KEY", "TMDB_API_DOMAIN", "Env:TMDB_API_DOMAIN",
+			"TMDB_IMAGE_DOMAIN", "Env:TMDB_IMAGE_DOMAIN", "TVDB_V4_API_KEY", "Env:TVDB_V4_API_KEY":
+			reloadMetadataLocked(c)
 		}
 	})
 
@@ -739,6 +792,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		defaultRedirectBaseURL,
 		sysLog,
 		reloadNotifiersLocked,
+		reloadMetadataLocked,
 	))
 
 	return &App{
@@ -853,6 +907,7 @@ func registerBuiltinSchedulerJobs(
 	subChain *chain.SubscribeChain,
 	subRepo *chain.DBSubscribeRepository,
 	mediaChain *chain.MediaChain,
+	msMgr *mediaserver.Manager,
 	treeSync *cloud115.TreeSynchronizer,
 	strmWriter *strm.Writer,
 	auditor *strm.Auditor,
@@ -1101,6 +1156,13 @@ func registerBuiltinSchedulerJobs(
 			if subRepo == nil || mediaChain == nil {
 				return nil
 			}
+			// 1. 先同步 Emby/Jellyfin 媒体服务器最新全库条目与季集至 mediaserveritem，确保库快照持续鲜活
+			msSynced := syncAllMediaServersToDB(ctx, msMgr, database, nil)
+			// 2. 将全部活跃订阅与媒体库对齐（扣减库里已有集数，自动归档已完整入库的非洗版订阅）
+			libUpdated, libArchived := 0, 0
+			if subChain != nil {
+				libUpdated, libArchived = subChain.SyncActiveSubscribesWithLibrary(ctx)
+			}
 			subs, err := subRepo.ListActiveSubscribes(ctx)
 			if err != nil {
 				return err
@@ -1117,13 +1179,13 @@ func registerBuiltinSchedulerJobs(
 					}
 				}
 				if report != nil && len(subs) > 0 {
-					report(float64(i+1)*100/float64(len(subs)), "同步订阅 TMDB 播出日历", nil)
+					report(float64(i+1)*100/float64(len(subs)), "同步订阅 TMDB 播出日历与媒体库缺集", nil)
 				}
 			}
 			scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
-				Changed: synced > 0,
-				Summary: fmt.Sprintf("已同步 %d 个订阅的剧集播出日历", synced),
-				Metrics: map[string]any{"count": synced},
+				Changed: synced > 0 || msSynced > 0 || libUpdated > 0 || libArchived > 0,
+				Summary: fmt.Sprintf("同步媒体库 %d 条、对齐订阅缺集 %d 个（自动完结 %d 个）、更新播出日历 %d 个", msSynced, libUpdated, libArchived, synced),
+				Metrics: map[string]any{"count": synced, "mediaserver_synced": msSynced, "library_updated": libUpdated, "library_archived": libArchived},
 			})
 			return nil
 		},
@@ -1326,6 +1388,57 @@ func parsePositiveSiteIDs(raw any) []int64 {
 		}
 	}
 	return ids
+}
+
+func loadSubscribeCategoryRulesFromDB(ctx context.Context, database *db.DB) []chain.SubscribeCategoryRule {
+	if database == nil {
+		return nil
+	}
+	raw, ok, _ := database.GetConfig(ctx, "SubscribeCategoryRules")
+	if !ok || raw == nil {
+		return nil
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var rules []chain.SubscribeCategoryRule
+	if err := json.Unmarshal(b, &rules); err != nil {
+		return nil
+	}
+	return rules
+}
+
+func loadSubscribeDownloadBackfillFromDB(ctx context.Context, database *db.DB) []string {
+	if database == nil {
+		return nil
+	}
+	raw, ok, _ := database.GetConfig(ctx, "SubscribeDownloadBackfill")
+	if !ok || raw == nil {
+		return nil
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(arr))
+	seen := make(map[string]struct{}, len(arr))
+	for _, item := range arr {
+		s, ok := item.(string)
+		if !ok {
+			continue
+		}
+		f := strings.TrimSpace(s)
+		if !chain.IsValidSubscribeBackfillField(f) {
+			continue
+		}
+		if _, exists := seen[f]; exists {
+			continue
+		}
+		seen[f] = struct{}{}
+		out = append(out, f)
+	}
+	return out
 }
 
 func loadRssSiteIDsFromDB(ctx context.Context, database *db.DB, siteChain *chain.SiteChain) ([]int64, bool) {
@@ -1610,12 +1723,129 @@ func resolveProxyHostFromDB(ctx context.Context, database *db.DB) string {
 	}
 	for _, k := range []string{"Env:PROXY_HOST", "PROXY_HOST"} {
 		if raw, ok, err := database.GetConfig(ctx, k); err == nil && ok && raw != nil {
-			if s, isStr := raw.(string); isStr && strings.TrimSpace(s) != "" {
+			if s, isStr := raw.(string); isStr {
 				return strings.TrimSpace(s)
 			}
 		}
 	}
 	return ""
+}
+
+// resolveEffectiveProxyURL 统一解析生效代理地址（配置管理器优先，兼容无 scheme 的 host:port，并支持显式置空回退环境代理）。
+func resolveEffectiveProxyURL(ctx context.Context, cfgMgr *config.Manager, database *db.DB) string {
+	raw := ""
+	if cfgMgr != nil {
+		raw = strings.TrimSpace(cfgMgr.GetString(ctx, "PROXY_HOST", ""))
+	}
+	if raw == "" && cfgMgr == nil {
+		raw = resolveProxyHostFromDB(ctx, database)
+	}
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	return raw
+}
+
+func isLoopbackHostname(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]")))
+	return h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0.0.0.0"
+}
+
+// buildMetadataHTTPClient 构造遵循系统 PROXY_HOST（回环直连防测试误伤）与环境变量 NO_PROXY 兜底的元数据 HTTP 客户端。
+func buildMetadataHTTPClient(ctx context.Context, cfgMgr *config.Manager, database *db.DB, timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 20 * time.Second
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	proxyStr := resolveEffectiveProxyURL(ctx, cfgMgr, database)
+	if proxyStr != "" {
+		if pu, err := url.Parse(proxyStr); err == nil && pu.Host != "" {
+			tr.Proxy = func(req *http.Request) (*url.URL, error) {
+				if req != nil && req.URL != nil && isLoopbackHostname(req.URL.Hostname()) {
+					return nil, nil
+				}
+				return pu, nil
+			}
+			return &http.Client{Timeout: timeout, Transport: tr}
+		}
+	}
+	tr.Proxy = http.ProxyFromEnvironment
+	return &http.Client{Timeout: timeout, Transport: tr}
+}
+
+func normalizeTMDBDomainBaseURL(raw, suffix string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return ""
+	}
+	if !strings.HasPrefix(trimmed, "http://") && !strings.HasPrefix(trimmed, "https://") {
+		trimmed = "https://" + trimmed
+	}
+	if suffix != "" && !strings.HasSuffix(trimmed, suffix) {
+		trimmed += suffix
+	}
+	return trimmed
+}
+
+// applyMetadataHTTPAndDomainConfig 为全部 5 路元数据客户端统一装配 PROXY_HOST、TMDB_API_DOMAIN/TMDB_IMAGE_DOMAIN 与凭证。
+func applyMetadataHTTPAndDomainConfig(
+	ctx context.Context,
+	cfgMgr *config.Manager,
+	database *db.DB,
+	tmdbCli *metadata.TMDBClient,
+	tvdbCli *metadata.TVDBClient,
+	doubanCli *metadata.DoubanClient,
+	bangumiCli *metadata.BangumiClient,
+	anilistCli *metadata.AniListClient,
+) {
+	cli20 := buildMetadataHTTPClient(ctx, cfgMgr, database, 20*time.Second)
+	cli15 := buildMetadataHTTPClient(ctx, cfgMgr, database, 15*time.Second)
+
+	if tmdbCli != nil {
+		tmdbCli.SetHTTPClient(cli20)
+		apiDomain := "api.themoviedb.org"
+		imgDomain := "image.tmdb.org"
+		if cfgMgr != nil {
+			if k := strings.TrimSpace(cfgMgr.GetString(ctx, "TMDB_API_KEY", "")); k != "" {
+				tmdbCli.SetAPIKey(k)
+			} else {
+				tmdbCli.SetAPIKey(defaultTMDBAPIKey)
+			}
+			if d := strings.TrimSpace(cfgMgr.GetString(ctx, "TMDB_API_DOMAIN", "")); d != "" {
+				apiDomain = d
+			}
+			if d := strings.TrimSpace(cfgMgr.GetString(ctx, "TMDB_IMAGE_DOMAIN", "")); d != "" {
+				imgDomain = d
+			}
+		}
+		tmdbCli.SetDomains(
+			normalizeTMDBDomainBaseURL(apiDomain, "/3"),
+			normalizeTMDBDomainBaseURL(imgDomain, "/t/p/w500"),
+			normalizeTMDBDomainBaseURL(imgDomain, "/t/p/original"),
+		)
+	}
+	if tvdbCli != nil {
+		tvdbCli.SetHTTPClient(cli20)
+		if cfgMgr != nil {
+			if k := strings.TrimSpace(cfgMgr.GetString(ctx, "TVDB_V4_API_KEY", "")); k != "" {
+				tvdbCli.SetAPIKey(k)
+			} else {
+				tvdbCli.SetAPIKey(defaultTVDBV4APIKey)
+			}
+		}
+	}
+	if doubanCli != nil {
+		doubanCli.SetHTTPClient(cli15)
+	}
+	if bangumiCli != nil {
+		bangumiCli.SetHTTPClient(cli15)
+	}
+	if anilistCli != nil {
+		anilistCli.SetHTTPClient(cli15)
+	}
 }
 
 // buildTelegramHTTPClient 按 Telegram 接口地址构造 HTTP 客户端：
@@ -2229,6 +2459,7 @@ func bindConfigHotReload(
 		WarnContext(context.Context, string, ...any)
 	},
 	reloadNotifiersFn func(context.Context) *notify.TelegramClient,
+	reloadMetadataFn func(context.Context),
 ) func() {
 	if bus == nil {
 		return func() {}
@@ -2240,6 +2471,7 @@ func bindConfigHotReload(
 		}
 		reloadLex := false
 		reloadNotifiers := false
+		reloadMetadata := false
 		for _, key := range keys {
 			switch key {
 			case "Downloaders":
@@ -2249,30 +2481,23 @@ func bindConfigHotReload(
 				loadDownloaderTagPoliciesFromDB(ctx, database, cfgMgr, dlMgr, sysLog)
 			case "MediaServers":
 				loadMediaServersFromDB(ctx, database, msMgr, sysLog)
-			case "Notifications", "NotificationSwitchs", "PROXY_HOST", "Env:PROXY_HOST":
+			case "Notifications", "NotificationSwitchs":
 				reloadNotifiers = true
+			case "PROXY_HOST", "Env:PROXY_HOST":
+				reloadNotifiers = true
+				reloadMetadata = true
 			case "StructuredFilterProfiles":
 				if filterEngine != nil && database != nil {
 					filterEngine.SetProfiles(api.LoadStructuredFilterProfiles(ctx, database))
 				}
+			case "SearchFilterRuleGroups", "SubscribeFilterRuleGroups", "BestVersionFilterRuleGroups":
+				if filterEngine != nil && database != nil {
+					api.SyncAllSceneFilterRuleGroups(ctx, database, filterEngine)
+				}
 			case "CustomIdentifiers", "CustomReleaseGroups", "ContentVariantRules", "EpisodeFormatRules", "WordsSyncSources", "Customization", "CustomizationMarkers":
 				reloadLex = true
-			case "TMDB_API_KEY":
-				if tmdbCli != nil && cfgMgr != nil {
-					k := strings.TrimSpace(cfgMgr.GetString(ctx, "TMDB_API_KEY", ""))
-					if k == "" {
-						k = defaultTMDBAPIKey
-					}
-					tmdbCli.SetAPIKey(k)
-				}
-			case "TVDB_V4_API_KEY":
-				if tvdbCli != nil && cfgMgr != nil {
-					k := strings.TrimSpace(cfgMgr.GetString(ctx, "TVDB_V4_API_KEY", ""))
-					if k == "" {
-						k = defaultTVDBV4APIKey
-					}
-					tvdbCli.SetAPIKey(k)
-				}
+			case "TMDB_API_KEY", "Env:TMDB_API_KEY", "TMDB_API_DOMAIN", "Env:TMDB_API_DOMAIN", "TMDB_IMAGE_DOMAIN", "Env:TMDB_IMAGE_DOMAIN", "TVDB_V4_API_KEY", "Env:TVDB_V4_API_KEY":
+				reloadMetadata = true
 			case "Directories", "U115StrmConfig", "MP_PUBLIC_URL", "Env:MP_PUBLIC_URL", "PUBLIC_URL", "Env:PUBLIC_URL":
 				if database != nil {
 					localRoot := resolveLocalLibraryRoot(ctx, database, defaultMediaRoot)
@@ -2297,6 +2522,9 @@ func bindConfigHotReload(
 			if apiServer != nil {
 				apiServer.SetTelegramClient(tgCli)
 			}
+		}
+		if reloadMetadata && reloadMetadataFn != nil {
+			reloadMetadataFn(ctx)
 		}
 		if reloadLex && lexEngine != nil && database != nil {
 			lexEngine.UpdateOptions(api.LoadNeoLexOptions(ctx, database))
@@ -2911,10 +3139,7 @@ func (g *workflowDownloadGateway) DownloadSingle(ctx context.Context, req workfl
 		}
 	}
 	hash, err := g.dlAdapter.DispatchDownload(ctx, sub, *req.Torrent.TorrentInfo, "")
-	if err != nil {
-		return "", err
-	}
-	if hash != "" && strings.TrimSpace(req.Labels) != "" && g.dlMgr != nil {
+	if hash != "" && strings.TrimSpace(req.Labels) != "" && g.dlMgr != nil && (err == nil || errors.Is(err, chain.ErrTorrentAlreadyInDownloader)) {
 		tags := downloader.NormalizeTags([]string{req.Labels})
 		if len(tags) > 0 {
 			dlName, _ := g.dlMgr.ResolveTarget(sub.Downloader, req.Torrent.TorrentInfo.SiteDownloader, req.Torrent.TorrentInfo.SitePublic)
@@ -2922,6 +3147,9 @@ func (g *workflowDownloadGateway) DownloadSingle(ctx context.Context, req workfl
 				_ = drv.SetTorrentTags(ctx, []string{hash}, tags, true)
 			}
 		}
+	}
+	if err != nil {
+		return "", err
 	}
 	return hash, nil
 }
@@ -3057,6 +3285,7 @@ type workflowMediaGateway struct {
 	metaAgg     *metadata.Aggregator
 	database    *db.DB
 	catMatcher  *metainfo.CategoryMatcher
+	libChecker  *dbAndMediaServerLibraryChecker
 }
 
 var _ workflow.MediaGateway = (*workflowMediaGateway)(nil)
@@ -3084,22 +3313,50 @@ func (g *workflowMediaGateway) ScrapeMetadata(_ context.Context, _ workflow.File
 }
 
 func (g *workflowMediaGateway) MediaExists(ctx context.Context, media *domain.MediaInfo) (*workflow.ExistMediaInfo, error) {
-	if g.database == nil || media == nil {
+	if media == nil {
 		return &workflow.ExistMediaInfo{Exists: false}, nil
 	}
-	if media.TMDBID > 0 {
-		var server, itemID string
-		err := g.database.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,'') FROM mediaserveritem WHERE tmdbid = ? LIMIT 1`, media.TMDBID).Scan(&server, &itemID)
-		if err == nil && itemID != "" {
-			return &workflow.ExistMediaInfo{Exists: true, Server: server, ItemID: itemID}, nil
+	mtype := domain.NormalizeMediaType(string(media.Type))
+	// 优先走实时 Emby/Jellyfin + mediaserveritem + 近期整理窗口联合查重，确保完整返回剧集 Seasons 映射
+	if g.libChecker != nil {
+		sub := &chain.SubscribeRecord{
+			Type:   mtype,
+			TMDBID: media.TMDBID,
+			IMDBID: media.IMDBID,
+			Name:   strings.TrimSpace(media.Title),
+			Year:   strings.TrimSpace(media.Year),
 		}
+		pres, err := g.libChecker.CheckLibraryPresence(ctx, sub)
+		if err != nil {
+			return &workflow.ExistMediaInfo{Exists: false, QueryFailed: true}, err
+		}
+		if mtype == domain.MediaTypeMovie {
+			return &workflow.ExistMediaInfo{Exists: pres.MovieExists}, nil
+		}
+		if len(pres.SeasonEpisodes) > 0 {
+			return &workflow.ExistMediaInfo{
+				Exists:  true,
+				Seasons: pres.SeasonEpisodes,
+			}, nil
+		}
+		return &workflow.ExistMediaInfo{Exists: false}, nil
 	}
-	if strings.TrimSpace(media.Title) != "" {
-		var server, itemID string
-		err := g.database.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,'') FROM mediaserveritem WHERE title = ? LIMIT 1`, strings.TrimSpace(media.Title)).Scan(&server, &itemID)
-		if err == nil && itemID != "" {
-			return &workflow.ExistMediaInfo{Exists: true, Server: server, ItemID: itemID}, nil
-		}
+	if g.database == nil {
+		return &workflow.ExistMediaInfo{Exists: false}, nil
+	}
+	// 无实时查重器时降级查本地 mediaserveritem 快照（同样解析 seasoninfo 填充 Seasons）
+	dbPres, err := g.database.QueryMediaServerPresence(ctx, mtype, media.TMDBID, media.IMDBID, strings.TrimSpace(media.Title), strings.TrimSpace(media.Year))
+	if err != nil {
+		return &workflow.ExistMediaInfo{Exists: false, QueryFailed: true}, err
+	}
+	if mtype == domain.MediaTypeMovie {
+		return &workflow.ExistMediaInfo{Exists: dbPres.MovieExists}, nil
+	}
+	if len(dbPres.SeasonEpisodes) > 0 {
+		return &workflow.ExistMediaInfo{
+			Exists:  true,
+			Seasons: dbPres.SeasonEpisodes,
+		}, nil
 	}
 	return &workflow.ExistMediaInfo{Exists: false}, nil
 }

@@ -293,6 +293,13 @@ type ActiveTransferTask struct {
 	CanCancel      bool    `json:"can_cancel,omitempty"`
 	StartedAt      string  `json:"started_at"`
 	MediaType      string  `json:"type,omitempty"`
+	Image          string  `json:"image,omitempty"`
+	Seasons        string  `json:"seasons,omitempty"`
+	Episodes       string  `json:"episodes,omitempty"`
+	Category       string  `json:"category,omitempty"`
+	Quality        string  `json:"quality,omitempty"`
+	SrcStorage     string  `json:"src_storage,omitempty"`
+	DestStorage    string  `json:"dest_storage,omitempty"`
 }
 
 type activeTaskControl struct {
@@ -445,12 +452,31 @@ func (c *TransferChain) ActiveTasks() []ActiveTransferTask {
 func (c *TransferChain) trackStart(key string, task TransferTask) {
 	title := task.MediaRelPath.String()
 	mtype := ""
+	image := ""
+	category := ""
+	quality := ""
 	if task.Media != nil {
 		if strings.TrimSpace(task.Media.Title) != "" {
 			title = strings.TrimSpace(task.Media.Title)
 		}
 		mtype = string(task.Media.Type)
+		image = strings.TrimSpace(task.Media.PosterPath)
+		if image == "" {
+			image = strings.TrimSpace(task.Media.BackdropPath)
+		}
+		category = strings.TrimSpace(task.Media.Category)
 	}
+	if task.Parsed != nil {
+		quality = strings.TrimSpace(task.Parsed.ResourcePix)
+		if quality == "" {
+			quality = strings.TrimSpace(task.Parsed.ResourceType)
+		}
+	}
+	seasonsStr := ""
+	if task.HasSeason || task.Season > 0 {
+		seasonsStr = fmt.Sprintf("S%02d", task.Season)
+	}
+	episodesStr := formatEpisodesRangeTag(task.Episodes)
 	totalBytes := task.FileSize
 	if totalBytes <= 0 && strings.TrimSpace(task.SrcPath) != "" {
 		if fi, err := os.Stat(task.SrcPath); err == nil && !fi.IsDir() {
@@ -462,18 +488,47 @@ func (c *TransferChain) trackStart(key string, task TransferTask) {
 		c.active = make(map[string]ActiveTransferTask)
 	}
 	c.active[key] = ActiveTransferTask{
-		Key:        key,
-		Title:      title,
-		Src:        task.SrcPath,
-		Dest:       task.MediaRelPath.String(),
-		Mode:       string(task.Mode),
-		State:      "running",
-		StageLabel: "准备整理",
-		TotalBytes: totalBytes,
-		StartedAt:  time.Now().Format("2006-01-02 15:04:05"),
-		MediaType:  mtype,
+		Key:         key,
+		Title:       title,
+		Src:         task.SrcPath,
+		Dest:        task.MediaRelPath.String(),
+		Mode:        string(task.Mode),
+		State:       "running",
+		StageLabel:  "准备整理",
+		TotalBytes:  totalBytes,
+		StartedAt:   time.Now().Format("2006-01-02 15:04:05"),
+		MediaType:   mtype,
+		Image:       image,
+		Seasons:     seasonsStr,
+		Episodes:    episodesStr,
+		Category:    category,
+		Quality:     quality,
+		SrcStorage:  task.SrcStorage,
+		DestStorage: task.DestStorage,
 	}
 	c.mu.Unlock()
+}
+
+func formatEpisodesRangeTag(eps []int) string {
+	if len(eps) == 0 {
+		return ""
+	}
+	minEp, maxEp := eps[0], eps[0]
+	for _, e := range eps[1:] {
+		if e < minEp {
+			minEp = e
+		}
+		if e > maxEp {
+			maxEp = e
+		}
+	}
+	if minEp <= 0 {
+		return ""
+	}
+	if minEp == maxEp {
+		return fmt.Sprintf("E%02d", minEp)
+	}
+	return fmt.Sprintf("E%02d-E%02d", minEp, maxEp)
 }
 
 func (c *TransferChain) updateActive(key string, fn func(*ActiveTransferTask)) {

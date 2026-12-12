@@ -634,25 +634,41 @@ func (s *Server) buildSearchParams(r *http.Request, mediaID string) chain.Search
 		rawRule = strings.TrimSpace(q.Get("rule_groups"))
 	}
 	disableFilter := false
+	var filterNames []string
 	switch strings.ToLower(rawRule) {
 	case "none", "__none__", "off", "false":
 		disableFilter = true
 		rawRule = ""
 	default:
-		// 兼容多规则组逗号串：取首个有效规则组名
-		if idx := strings.Index(rawRule, ","); idx > 0 {
-			rawRule = strings.TrimSpace(rawRule[:idx])
+		if strings.Contains(rawRule, ",") {
+			for _, part := range strings.Split(rawRule, ",") {
+				if p := strings.TrimSpace(part); p != "" {
+					filterNames = append(filterNames, p)
+				}
+			}
+			rawRule = ""
+		}
+	}
+
+	mediaCategory := ""
+	if targetMedia != nil {
+		mediaCategory = strings.TrimSpace(targetMedia.Category)
+		if mediaCategory == "" && s.deps.CategoryMatcher != nil {
+			mediaCategory = strings.TrimSpace(s.deps.CategoryMatcher.MatchMediaInfo(targetMedia))
+			targetMedia.Category = mediaCategory
 		}
 	}
 
 	return chain.SearchChainParams{
-		Keywords:          kws,
-		Media:             targetMedia,
-		MediaType:         mtype,
-		Season:            seasonPtr,
-		SiteIDs:           siteIDs,
-		FilterProfileName: rawRule,
-		DisableFilter:     disableFilter,
+		Keywords:           kws,
+		Media:              targetMedia,
+		MediaType:          mtype,
+		MediaCategory:      mediaCategory,
+		Season:             seasonPtr,
+		SiteIDs:            siteIDs,
+		FilterProfileName:  rawRule,
+		FilterProfileNames: filterNames,
+		DisableFilter:      disableFilter,
 	}
 }
 

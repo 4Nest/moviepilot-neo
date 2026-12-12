@@ -954,25 +954,35 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		if savePath == "" {
 			savePath = "/"
 		}
-		_, _ = s.deps.DB.InsertDownloadHistory(r.Context(), &db.DownloadHistoryRow{
-			Path:               savePath,
-			Type:               mediaType,
-			Title:              mediaTitle,
-			Year:               mediaYear,
-			TMDBID:             tmdbID,
-			Seasons:            seasons,
-			Episodes:           episodes,
-			Image:              backdropURL,
-			Poster:             posterURL,
-			Downloader:         dlName,
-			DownloadHash:       hash,
-			TorrentName:        torrentName,
-			TorrentDescription: torrentDesc,
-			TorrentSite:        torrentSite,
-			Username:           username,
-			Channel:            "Web",
-		})
-		if s.deps.Bus != nil {
+		skipHistInsert := false
+		if res != nil && res.AlreadyExists && hash != "" {
+			if existingHist, herr := s.deps.DB.GetDownloadHistoryByHashes(r.Context(), []string{hash}); herr == nil {
+				if _, found := existingHist[strings.ToLower(hash)]; found {
+					skipHistInsert = true
+				}
+			}
+		}
+		if !skipHistInsert {
+			_, _ = s.deps.DB.InsertDownloadHistory(r.Context(), &db.DownloadHistoryRow{
+				Path:               savePath,
+				Type:               mediaType,
+				Title:              mediaTitle,
+				Year:               mediaYear,
+				TMDBID:             tmdbID,
+				Seasons:            seasons,
+				Episodes:           episodes,
+				Image:              backdropURL,
+				Poster:             posterURL,
+				Downloader:         dlName,
+				DownloadHash:       hash,
+				TorrentName:        torrentName,
+				TorrentDescription: torrentDesc,
+				TorrentSite:        torrentSite,
+				Username:           username,
+				Channel:            "Web",
+			})
+		}
+		if s.deps.Bus != nil && (res == nil || !res.AlreadyExists) {
 			titleYear := mediaTitle
 			if mediaYear != "" && !strings.Contains(titleYear, mediaYear) {
 				titleYear = fmt.Sprintf("%s (%s)", mediaTitle, mediaYear)
@@ -996,15 +1006,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				labelsText = strings.Join(req.TorrentIn.Labels, ", ")
 				pubDate = strings.TrimSpace(req.TorrentIn.PubDate)
 				freeDate = strings.TrimSpace(req.TorrentIn.FreeDate)
-				if req.TorrentIn.Size > 0 {
-					const gb = 1024.0 * 1024.0 * 1024.0
-					const mb = 1024.0 * 1024.0
-					if req.TorrentIn.Size >= gb {
-						sizeText = fmt.Sprintf("%.2f GB", req.TorrentIn.Size/gb)
-					} else {
-						sizeText = fmt.Sprintf("%.1f MB", req.TorrentIn.Size/mb)
-					}
-				}
+				sizeText = indexer.FormatTorrentSizeForDisplay(int64(req.TorrentIn.Size))
 			}
 			resTerm := ""
 			webSource := ""
@@ -1033,7 +1035,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				"original_name":     torrentName,
 				"torrent_title":     torrentName,
 				"page_url":          pageURL,
-				"description":       torrentDesc,
+				"description":       indexer.CleanTorrentDescriptionForDisplay(torrentDesc, torrentName, mediaTitle),
 				"seeders":           seeders,
 				"volume_factor":     volFactor,
 				"hit_and_run":       hrText,
@@ -2597,9 +2599,10 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 	if (deleteSrc || deleteDest) && s.deps.DB != nil {
 		var src, srcStorage, srcFileItem, dest, destStorage, destFileItem string
 		var remoteFileID, cloudPath, strmPath string
+		// PostgreSQL 中 src_fileitem / dest_fileitem 为 json 类型，必须显式 CAST AS TEXT 后再 COALESCE，避免 SQLSTATE 22P02
 		rowErr := s.deps.DB.QueryRow(ctx, `
-			SELECT COALESCE(t.src,''), COALESCE(t.src_storage,'local'), COALESCE(t.src_fileitem,''),
-			       COALESCE(t.dest,''), COALESCE(t.dest_storage,'local'), COALESCE(t.dest_fileitem,''),
+			SELECT COALESCE(t.src,''), COALESCE(t.src_storage,'local'), COALESCE(CAST(t.src_fileitem AS TEXT),''),
+			       COALESCE(t.dest,''), COALESCE(t.dest_storage,'local'), COALESCE(CAST(t.dest_fileitem AS TEXT),''),
 			       COALESCE(s.remote_file_id,''), COALESCE(s.cloud_path,''), COALESCE(s.strm_path,'')
 			FROM transferhistory t
 			LEFT JOIN strm_record s ON s.transfer_id = t.id
@@ -2626,6 +2629,9 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 							warnings = append(warnings, "删除 115 源文件失败: "+err.Error())
 						} else {
 							srcDeleted = true
+							if fid != "" {
+								_ = s.deps.DB.DeleteCloudFileCache(ctx, "u115", fid)
+							}
 						}
 					} else {
 						warnings = append(warnings, "115 客户端未初始化，未删除云端源文件")
@@ -2641,35 +2647,63 @@ func (s *Server) handleHistoryTransferDelete(w http.ResponseWriter, r *http.Requ
 
 			if deleteDest {
 				if destStor == "u115" || destStor == "115" || cloudPath != "" {
-					if s.deps.Cloud115 != nil {
-						fid := strings.TrimSpace(remoteFileID)
-						if fid == "" {
-							fid = extractFileIDFromJSON(destFileItem)
-						}
-						targetCloudPath := strings.TrimSpace(cloudPath)
-						if targetCloudPath == "" {
-							targetCloudPath = strings.TrimSpace(dest)
-						}
-						if fid == "" && targetCloudPath != "" {
-							if cached, cerr := s.deps.DB.GetCloudFileCacheByPath(ctx, "u115", targetCloudPath); cerr == nil && cached != nil {
-								fid = cached.RemoteFileID
+					targetCloudPath := strings.TrimSpace(cloudPath)
+					if targetCloudPath == "" {
+						targetCloudPath = strings.TrimSpace(dest)
+					}
+					fid := strings.TrimSpace(remoteFileID)
+					if fid == "" {
+						fid = extractFileIDFromJSON(destFileItem)
+					}
+					// 若 transfer_id 未直接关联到 strm_record（如历史迁移或 LifeEvent 建档），按 cloud_path 兜底反查 strm_record
+					if (strings.TrimSpace(strmPath) == "" || fid == "") && targetCloudPath != "" {
+						var fbFID, fbStrm string
+						if fbErr := s.deps.DB.QueryRow(ctx, `
+							SELECT COALESCE(remote_file_id,''), COALESCE(strm_path,'')
+							FROM strm_record WHERE cloud_path = ? LIMIT 1`, targetCloudPath).Scan(&fbFID, &fbStrm); fbErr == nil {
+							if fid == "" {
+								fid = strings.TrimSpace(fbFID)
+							}
+							if strings.TrimSpace(strmPath) == "" {
+								strmPath = strings.TrimSpace(fbStrm)
 							}
 						}
+					}
+					if fid == "" && targetCloudPath != "" {
+						if cached, cerr := s.deps.DB.GetCloudFileCacheByPath(ctx, "u115", targetCloudPath); cerr == nil && cached != nil {
+							fid = cached.RemoteFileID
+						}
+					}
+
+					if s.deps.Cloud115 != nil {
 						if fid != "" || targetCloudPath != "" {
 							if err := s.deps.Cloud115.Delete(ctx, cloud115.FileItem{FileID: fid, Path: targetCloudPath}); err != nil {
 								warnings = append(warnings, "删除 115 目标文件失败: "+err.Error())
 							} else {
 								destDeleted = true
+								if fid != "" {
+									_ = s.deps.DB.DeleteCloudFileCache(ctx, "u115", fid)
+								}
 							}
 						}
 					} else {
 						warnings = append(warnings, "115 客户端未初始化，未删除云端目标文件")
 					}
+
 					if strings.TrimSpace(strmPath) != "" {
-						if ok, warn := s.safeDeleteLocalTransferPath(strmPath); ok {
-							destDeleted = true
-						} else if warn != "" {
-							warnings = append(warnings, warn)
+						if s.deps.StrmWriter != nil {
+							if serr := s.deps.StrmWriter.SafeDeleteStrm(ctx, strmPath); serr != nil {
+								warnings = append(warnings, "清理本地 STRM 失败: "+serr.Error())
+							} else {
+								destDeleted = true
+							}
+						} else {
+							if ok, warn := s.safeDeleteLocalTransferPath(strmPath); ok {
+								destDeleted = true
+							} else if warn != "" {
+								warnings = append(warnings, warn)
+							}
+							_ = s.deps.DB.DeleteStrmByPath(ctx, strmPath)
 						}
 					}
 				} else if strings.TrimSpace(dest) != "" {

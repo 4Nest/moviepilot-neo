@@ -47,6 +47,7 @@ type DoubanClient struct {
 	webBase    string
 	cookie     string
 	ua         string
+	mu         sync.RWMutex
 	client     *http.Client
 }
 
@@ -63,6 +64,29 @@ func NewDoubanClient(cfg DoubanConfig) *DoubanClient {
 		ua:         firstNonEmpty(cfg.UserAgent, defaultDoubanUA),
 		client:     hc,
 	}
+}
+
+// SetHTTPClient 并发安全地热替换豆瓣 HTTP 客户端（用于实时应用代理变更）。
+func (c *DoubanClient) SetHTTPClient(hc *http.Client) {
+	if c == nil {
+		return
+	}
+	if hc == nil {
+		hc = &http.Client{Timeout: 15 * time.Second}
+	}
+	c.mu.Lock()
+	c.client = hc
+	c.mu.Unlock()
+}
+
+func (c *DoubanClient) httpClientSnapshot() *http.Client {
+	c.mu.RLock()
+	hc := c.client
+	c.mu.RUnlock()
+	if hc == nil {
+		return &http.Client{Timeout: 15 * time.Second}
+	}
+	return hc
 }
 
 // ExtractDoubanID 从豆瓣链接或纯数字 ID 中提取标准数字 subject ID。
@@ -94,7 +118,7 @@ func (c *DoubanClient) doGet(ctx context.Context, targetURL string, accept strin
 	if c.cookie != "" {
 		req.Header.Set("Cookie", c.cookie)
 	}
-	resp, err := c.client.Do(req)
+	resp, err := c.httpClientSnapshot().Do(req)
 	if err != nil {
 		return nil, errors.New("豆瓣网络请求失败")
 	}

@@ -471,6 +471,8 @@ func init() {
 		{"brrip", domain.TokenSource, "BDRIP", true},
 		{"uhdtv", domain.TokenSource, "UHDTV", true},
 		{"hdtv", domain.TokenSource, "HDTV", true},
+		{"tv-rip", domain.TokenSource, "TVRip", true},
+		{"tvrip", domain.TokenSource, "TVRip", true},
 		{"dvdrip", domain.TokenSource, "DVDRip", true},
 		{"hdrip", domain.TokenSource, "HDRip", true},
 		{"hddvd", domain.TokenSource, "HDDVD", true},

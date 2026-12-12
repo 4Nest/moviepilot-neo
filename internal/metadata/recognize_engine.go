@@ -132,6 +132,39 @@ var tradToSimpMap = map[rune]rune{
 	'騷': '骚', '輻': '辐', '紙': '纸', '魷': '鱿', '寫': '写', '讀': '读', '榮': '荣',
 }
 
+// simpToTradSafeMap 从 tradToSimpMap 自动派生的一对一确定简→繁映射（剔除一对多歧义字，供 TMDB 港台繁体条目回退搜索）。
+var simpToTradSafeMap = func() map[rune]rune {
+	counts := make(map[rune]int, len(tradToSimpMap))
+	for _, s := range tradToSimpMap {
+		counts[s]++
+	}
+	rev := make(map[rune]rune, len(tradToSimpMap))
+	for t, s := range tradToSimpMap {
+		if counts[s] == 1 && t != s {
+			rev[s] = t
+		}
+	}
+	return rev
+}()
+
+func toTraditionalZHSafe(s string) string {
+	if s == "" {
+		return ""
+	}
+	changed := false
+	rs := []rune(s)
+	for i, r := range rs {
+		if trad, ok := simpToTradSafeMap[r]; ok && trad != r {
+			rs[i] = trad
+			changed = true
+		}
+	}
+	if !changed {
+		return s
+	}
+	return string(rs)
+}
+
 func toSimplifiedZH(s string) string {
 	if s == "" {
 		return ""
@@ -163,12 +196,87 @@ func normTitleKey(s string) string {
 	return b.String()
 }
 
+// extractSequelBaseAndNum 提取标题基础主干与末尾续集编号（如 "复仇者联盟5" -> ("复仇者联盟", 5)，"Dune: Part Two" / "Dune II" -> ("dune", 2)）。
+// 严格排除 4 位年份、007/300/86 等固有数字片名及单词内字母，避免误切。
+func extractSequelBaseAndNum(raw string) (baseKey string, seqNum int) {
+	s := toSimplifiedZH(strings.TrimSpace(raw))
+	if s == "" {
+		return "", 0
+	}
+	s = strings.TrimRightFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
+	})
+	if s == "" {
+		return "", 0
+	}
+	rs := []rune(s)
+	last := rs[len(rs)-1]
+	romanUnicode := map[rune]int{
+		'Ⅱ': 2, 'ⅱ': 2, 'Ⅲ': 3, 'ⅲ': 3, 'Ⅳ': 4, 'ⅳ': 4, 'Ⅴ': 5, 'ⅴ': 5,
+		'Ⅵ': 6, 'ⅵ': 6, 'Ⅶ': 7, 'ⅶ': 7, 'Ⅷ': 8, 'ⅷ': 8, 'Ⅸ': 9, 'ⅸ': 9, 'Ⅹ': 10, 'ⅹ': 10,
+	}
+	if num, ok := romanUnicode[last]; ok && len(rs) >= 2 {
+		if b := normTitleKey(string(rs[:len(rs)-1])); len([]rune(b)) >= 2 {
+			return b, num
+		}
+	}
+	cnOrd := map[string]int{
+		"2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8, "9": 9, "10": 10,
+		"二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10,
+	}
+	for tok, num := range cnOrd {
+		suffix := "第" + tok + "部"
+		if strings.HasSuffix(s, suffix) {
+			if b := normTitleKey(strings.TrimSuffix(s, suffix)); len([]rune(b)) >= 2 {
+				return b, num
+			}
+		}
+	}
+	low := strings.ToLower(s)
+	fields := strings.FieldsFunc(low, func(r rune) bool {
+		return unicode.IsSpace(r) || r == ':' || r == '：' || r == '-' || r == '_' || r == '.'
+	})
+	if len(fields) >= 2 {
+		lastTok := fields[len(fields)-1]
+		romanWord := map[string]int{
+			"ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6, "vii": 7, "viii": 8,
+		}
+		wordNum := map[string]int{
+			"2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8, "9": 9,
+			"ii": 2, "iii": 3, "iv": 4, "v": 5, "vi": 6,
+			"two": 2, "three": 3, "four": 4, "five": 5,
+		}
+		if len(fields) >= 3 && fields[len(fields)-2] == "part" {
+			if num, ok := wordNum[lastTok]; ok {
+				if b := normTitleKey(strings.Join(fields[:len(fields)-2], " ")); len([]rune(b)) >= 2 {
+					return b, num
+				}
+			}
+		}
+		if num, ok := romanWord[lastTok]; ok {
+			if b := normTitleKey(strings.Join(fields[:len(fields)-1], " ")); len([]rune(b)) >= 2 {
+				return b, num
+			}
+		}
+	}
+	// 末尾阿拉伯数字 2..9（要求前面不是数字且剩余主干至少 2 字符，自然避开 2049/1984/007/86/300）
+	if last >= '2' && last <= '9' && len(rs) >= 3 {
+		prev := rs[len(rs)-2]
+		if prev < '0' || prev > '9' {
+			if b := normTitleKey(string(rs[:len(rs)-1])); len([]rune(b)) >= 2 {
+				return b, int(last - '0')
+			}
+		}
+	}
+	return normTitleKey(s), 0
+}
+
 func buildRecognizeKeywords(q ScrapeQuery) []string {
 	primary, _ := buildRecognizeKeywordPlan(q)
 	return primary
 }
 
-// buildRecognizeKeywordPlan 生成主识别词表（参与查询与标题评分）与超长词兜底前缀（仅用于 TMDB 搜索扩展，绝不污染评分池）。
+// buildRecognizeKeywordPlan 生成主识别词表（参与查询与标题评分）与超长词/繁体兜底前缀（仅用于 TMDB 搜索扩展，绝不污染评分池）。
 func buildRecognizeKeywordPlan(q ScrapeQuery) (primary []string, searchFallbacks []string) {
 	raw := []string{
 		q.CNName,
@@ -187,6 +295,11 @@ func buildRecognizeKeywordPlan(q ScrapeQuery) (primary []string, searchFallbacks
 		s = strings.TrimSpace(s)
 		if s == "" {
 			continue
+		}
+		if containsCJK(s) {
+			if trad := toTraditionalZHSafe(s); trad != "" && trad != s {
+				prefixOnly = append(prefixOnly, trad)
+			}
 		}
 		for _, sep := range []string{"：", ":", "～", "~", " - ", " / "} {
 			if idx := strings.Index(s, sep); idx > 0 {
@@ -227,45 +340,62 @@ func buildRecognizeKeywordPlan(q ScrapeQuery) (primary []string, searchFallbacks
 	return primary, searchFallbacks
 }
 
-// scoreDiscoverCandidate 计算单条 TMDB 候选与查询的多维联合得分（标题匹配 + 年份/续季/长番容差 + 类型匹配 + 人气投票消歧）。
+// scoreDiscoverCandidate 计算单条 TMDB 候选与查询的多维联合得分（标题匹配 + 续集编号一致性 + 年份/续季/长番容差 + 类型硬互斥 + 人气投票消歧）。
 func scoreDiscoverCandidate(it DiscoverItem, normKeywords []string, extraAliases []string, wantYear int, wantType domain.MediaType, season int, episode int) (total float64, titleScore float64) {
-	candKeys := make([]string, 0, 4+len(extraAliases))
+	type titleEntry struct {
+		raw  string
+		norm string
+		base string
+		seq  int
+	}
+	candEntries := make([]titleEntry, 0, 4+len(extraAliases))
 	candSeen := make(map[string]struct{}, 4+len(extraAliases))
-	appendKey := func(s string) {
+	appendEntry := func(s string) {
 		if k := normTitleKey(s); k != "" {
 			if _, ok := candSeen[k]; ok {
 				return
 			}
 			candSeen[k] = struct{}{}
-			candKeys = append(candKeys, k)
+			base, seq := extractSequelBaseAndNum(s)
+			candEntries = append(candEntries, titleEntry{raw: s, norm: k, base: base, seq: seq})
 		}
 	}
 	for _, s := range []string{it.Title, it.OriginalTitle, it.EnTitle} {
-		appendKey(s)
+		appendEntry(s)
 	}
 	for _, alias := range it.AltTitles {
-		appendKey(alias)
+		appendEntry(alias)
 	}
 	for _, alias := range extraAliases {
-		appendKey(alias)
+		appendEntry(alias)
 	}
-	if len(candKeys) == 0 {
+	if len(candEntries) == 0 {
 		return -100, 0
 	}
 
-	// 1. 标题匹配分（精确=20，前缀/强包含按覆盖比 8~16）
+	// 1. 标题匹配分（精确=20，前缀/强包含按覆盖比 8~16；严格阻断续集编号冲突如 "复仇者联盟5" vs "复仇者联盟"）
+	sequelConflictOnly := false
+	exactMatched := false
 	for _, kw := range normKeywords {
 		if len([]rune(kw)) == 0 {
 			continue
 		}
 		kwRunes := len([]rune(kw))
-		for _, ck := range candKeys {
+		kwBase, kwSeq := extractSequelBaseAndNum(kw)
+		for _, ce := range candEntries {
+			ck := ce.norm
 			ckRunes := len([]rune(ck))
 			if kw == ck {
 				if titleScore < 20 {
 					titleScore = 20
 				}
+				exactMatched = true
 				break
+			}
+			// 若查询与候选同主干但续集编号不同（如 复仇者联盟5 vs 复仇者联盟 / 沙丘2 vs 沙丘），禁止按前缀给高分
+			if kwBase != "" && kwBase == ce.base && kwSeq != ce.seq {
+				sequelConflictOnly = true
+				continue
 			}
 			// 前缀匹配或包含匹配
 			if strings.HasPrefix(ck, kw) || strings.HasPrefix(kw, ck) {
@@ -290,8 +420,11 @@ func scoreDiscoverCandidate(it DiscoverItem, normKeywords []string, extraAliases
 	}
 	// 无任何标题匹配分（纯靠外部搜出来但字段语言不同，如英文查中文接口返回日/中片名）：给极低基线，优先让双语/中文命中胜出
 	total = titleScore
+	if sequelConflictOnly && !exactMatched && titleScore < 16 {
+		total -= 12.0
+	}
 
-	// 2. 年份匹配分（完整兼容续季 S02+ 播出年 >= 首播年！）
+	// 2. 年份匹配分（完整兼容续季 S02+ 播出年 >= 首播年，强化电影跨年惩罚防止高人气老片反杀新片！）
 	candYear, _ := strconv.Atoi(extractYearStr(it.Year))
 	if wantYear > 0 && candYear > 0 {
 		diff := candYear - wantYear
@@ -304,7 +437,7 @@ func scoreDiscoverCandidate(it DiscoverItem, normKeywords []string, extraAliases
 			if candYear <= wantYear && wantYear-candYear <= 15 {
 				total += 4.5
 			} else if candYear > wantYear+1 {
-				total -= 6.0
+				total -= 8.0
 			}
 		} else {
 			switch {
@@ -313,25 +446,29 @@ func scoreDiscoverCandidate(it DiscoverItem, normKeywords []string, extraAliases
 			case absDiff == 1:
 				total += 4.0
 			case absDiff == 2:
-				total += 0.5
+				if it.Type == domain.MediaTypeMovie {
+					total -= 2.0
+				} else {
+					total += 0.5
+				}
 			default:
 				if it.Type == domain.MediaTypeMovie {
-					total -= 8.0
+					total -= 14.0
 				} else if candYear > wantYear+1 {
-					total -= 6.0
+					total -= 10.0
 				} else {
-					total -= 2.0
+					total -= 4.0
 				}
 			}
 		}
 	}
 
-	// 3. 媒体类型匹配分
+	// 3. 媒体类型强权重护栏（冲突扣 -14 分压制最大人气加分 10.5，杜绝同名热门电影反杀新剧集或反向错认）
 	if wantType != "" && wantType != domain.MediaTypeUnknown {
 		if it.Type == wantType {
 			total += 4.0
 		} else {
-			total -= 3.0
+			total -= 14.0
 		}
 	}
 
@@ -491,30 +628,57 @@ func (a *Aggregator) resolveBestTMDBCandidate(ctx context.Context, q ScrapeQuery
 		}
 	}
 
+	isConfidentEarlyStop := func(best *DiscoverItem, sc, ts float64) bool {
+		if best == nil || ts < 18 || sc < 24 {
+			return false
+		}
+		if wantType != "" && wantType != domain.MediaTypeUnknown && best.Type != wantType {
+			return false
+		}
+		if wantType == domain.MediaTypeMovie && wantYear > 0 {
+			if cy, _ := strconv.Atoi(extractYearStr(best.Year)); cy > 0 {
+				diff := cy - wantYear
+				if diff < 0 {
+					diff = -diff
+				}
+				if diff > 1 {
+					return false
+				}
+			}
+		}
+		return true
+	}
+
 	// 执行分级查询：按候选词优先级逐一试探，命中高置信度结果立即早停（平均仅 1~2 次 HTTP！）
 	maxRounds := min(len(keywords), 5)
 	for idx := 0; idx < maxRounds; idx++ {
 		searchWord(keywords[idx], wantType)
-		if best, sc, ts := pickFromPool(); best != nil && ts >= 18 && sc >= 24 {
+		if best, sc, ts := pickFromPool(); isConfidentEarlyStop(best, sc, ts) {
 			return best, nil
 		}
 	}
 
-	// 超长英文/罗马音前缀搜库兜底（仅检索扩展，绝不加入 normKws 评分）
+	// 超长英文/罗马音前缀与繁体别名搜库兜底（仅检索扩展，绝不加入 normKws 评分）
 	if len(searchFallbacks) > 0 {
 		if _, _, ts := pickFromPool(); len(pool) == 0 || ts < 8 {
-			for idx := 0; idx < min(len(searchFallbacks), 2); idx++ {
+			for idx := 0; idx < min(len(searchFallbacks), 3); idx++ {
 				searchWord(searchFallbacks[idx], wantType)
-				if best, sc, ts := pickFromPool(); best != nil && ts >= 18 && sc >= 24 {
+				if best, sc, ts := pickFromPool(); isConfidentEarlyStop(best, sc, ts) {
 					return best, nil
 				}
 			}
 		}
 	}
 
-	// 兜底类型互纠：若最初限定了 TV 或 Movie 却未找到高置信候选，放开至 /search/multi 互纠一次（避免拆成 /search/movie）
+	// 兜底类型互纠：若最初限定了 TV 或 Movie 却未找到高置信候选，放开至 /search/multi 互纠一次（避免拆成 /search/movie）；
+	// 但明确带有季/集号的 TV 查询且池中已有合理 TV 候选时，禁止引入电影污染结果。
 	if wantType == domain.MediaTypeTV || wantType == domain.MediaTypeMovie {
-		if _, _, ts := pickFromPool(); ts < 12 {
+		_, _, curTS := pickFromPool()
+		allowMultiFallback := curTS < 12
+		if wantType == domain.MediaTypeTV && (q.Season > 0 || q.Episode > 0) && curTS >= 8 {
+			allowMultiFallback = false
+		}
+		if allowMultiFallback {
 			if list, err := a.tmdb.SearchWithLang(ctx, keywords[0], domain.MediaTypeUnknown, "", 1, a.tmdb.language); err == nil {
 				mergeItems(list)
 			}

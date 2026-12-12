@@ -174,10 +174,71 @@ func (c *TMDBClient) SetAPIKey(apiKeyOrToken string) {
 	c.mu.Unlock()
 }
 
-func (c *TMDBClient) credentialsSnapshot() (token string, isV3 bool) {
+// SetHTTPClient 并发安全地热替换 TMDB HTTP 客户端（用于实时应用代理变更）。
+func (c *TMDBClient) SetHTTPClient(hc *http.Client) {
+	if c == nil {
+		return
+	}
+	if hc == nil {
+		hc = &http.Client{Timeout: 20 * time.Second}
+	}
+	c.mu.Lock()
+	c.client = hc
+	c.mu.Unlock()
+}
+
+// SetDomains 并发安全地热更新 TMDB API 域名与图片 CDN 基址（免重启即刻生效）。
+func (c *TMDBClient) SetDomains(apiBaseURL, imageBaseURL, backdropBaseURL string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if strings.TrimSpace(apiBaseURL) != "" {
+		c.baseURL = strings.TrimRight(strings.TrimSpace(apiBaseURL), "/")
+	} else {
+		c.baseURL = defaultTMDBBaseURL
+	}
+	if strings.TrimSpace(imageBaseURL) != "" {
+		c.imageBaseURL = strings.TrimRight(strings.TrimSpace(imageBaseURL), "/")
+	} else {
+		c.imageBaseURL = defaultTMDBImageBaseURL
+	}
+	if strings.TrimSpace(backdropBaseURL) != "" {
+		c.backdropBaseURL = strings.TrimRight(strings.TrimSpace(backdropBaseURL), "/")
+	} else {
+		c.backdropBaseURL = defaultTMDBBackdropBase
+	}
+	c.mu.Unlock()
+}
+
+func (c *TMDBClient) credentialsSnapshot() (token string, isV3 bool, baseURL string, hc *http.Client) {
 	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.token, c.isV3
+	token = c.token
+	isV3 = c.isV3
+	baseURL = c.baseURL
+	hc = c.client
+	c.mu.RUnlock()
+	if baseURL == "" {
+		baseURL = defaultTMDBBaseURL
+	}
+	if hc == nil {
+		hc = &http.Client{Timeout: 20 * time.Second}
+	}
+	return token, isV3, baseURL, hc
+}
+
+func (c *TMDBClient) imageBaseSnapshot() (imgBase, bgBase string) {
+	c.mu.RLock()
+	imgBase = c.imageBaseURL
+	bgBase = c.backdropBaseURL
+	c.mu.RUnlock()
+	if imgBase == "" {
+		imgBase = defaultTMDBImageBaseURL
+	}
+	if bgBase == "" {
+		bgBase = defaultTMDBBackdropBase
+	}
+	return imgBase, bgBase
 }
 
 func safeTMDBNetErrReason(err error) string {
@@ -198,11 +259,11 @@ func safeTMDBNetErrReason(err error) string {
 }
 
 func (c *TMDBClient) getJSON(ctx context.Context, reqPath string, params map[string]string, dest any) error {
-	tok, isV3 := c.credentialsSnapshot()
+	tok, isV3, baseURL, hc := c.credentialsSnapshot()
 	if tok == "" {
 		return errors.New("TMDB API 凭证未配置")
 	}
-	fullURL := c.baseURL + "/" + strings.TrimLeft(reqPath, "/")
+	fullURL := baseURL + "/" + strings.TrimLeft(reqPath, "/")
 	u, err := url.Parse(fullURL)
 	if err != nil {
 		return errors.New("TMDB 请求地址无效")
@@ -233,7 +294,7 @@ func (c *TMDBClient) getJSON(ctx context.Context, reqPath string, params map[str
 			req.Header.Set("Authorization", "Bearer "+tok)
 		}
 
-		resp, doErr := c.client.Do(req)
+		resp, doErr := hc.Do(req)
 		if doErr != nil {
 			// 严禁直接返回 *url.Error，防止 ?api_key= 泄露
 			return ctx.Err() == nil, fmt.Errorf("TMDB 请求失败: %s%s", reqPath, safeTMDBNetErrReason(doErr))
@@ -282,6 +343,16 @@ func (c *TMDBClient) fullImageURL(base, p string) string {
 		trimmed = "/" + trimmed
 	}
 	return base + trimmed
+}
+
+func (c *TMDBClient) fullPosterURL(p string) string {
+	imgBase, _ := c.imageBaseSnapshot()
+	return c.fullImageURL(imgBase, p)
+}
+
+func (c *TMDBClient) fullBackdropURL(p string) string {
+	_, bgBase := c.imageBaseSnapshot()
+	return c.fullImageURL(bgBase, p)
 }
 
 func tmdbKind(mt domain.MediaType) string {
@@ -676,7 +747,7 @@ func (c *TMDBClient) GetDetail(ctx context.Context, mediaType domain.MediaType, 
 				OriginalName: strings.TrimSpace(person.OriginalName),
 				Character:    strings.TrimSpace(person.Character),
 				Department:   firstNonEmpty(person.KnownForDepartment, "Acting"),
-				ProfilePath:  c.fullImageURL(c.imageBaseURL, person.ProfilePath),
+				ProfilePath:  c.fullPosterURL(person.ProfilePath),
 				Gender:       person.Gender,
 				Order:        person.Order,
 			})
@@ -700,7 +771,7 @@ func (c *TMDBClient) GetDetail(ctx context.Context, mediaType domain.MediaType, 
 					OriginalName: strings.TrimSpace(crew.OriginalName),
 					Job:          crew.Job,
 					Department:   firstNonEmpty(crew.Department, "Directing"),
-					ProfilePath:  c.fullImageURL(c.imageBaseURL, crew.ProfilePath),
+					ProfilePath:  c.fullPosterURL(crew.ProfilePath),
 					Gender:       crew.Gender,
 				})
 			}
@@ -725,7 +796,7 @@ func (c *TMDBClient) GetDetail(ctx context.Context, mediaType domain.MediaType, 
 	for _, p := range images.Posters {
 		posters = append(posters, TMDBImageAsset{
 			FilePath:    p.FilePath,
-			FullURL:     c.fullImageURL(c.imageBaseURL, p.FilePath),
+			FullURL:     c.fullPosterURL(p.FilePath),
 			Language:    p.ISO639_1,
 			Width:       p.Width,
 			Height:      p.Height,
@@ -736,7 +807,7 @@ func (c *TMDBClient) GetDetail(ctx context.Context, mediaType domain.MediaType, 
 	for _, b := range images.Backdrops {
 		backdrops = append(backdrops, TMDBImageAsset{
 			FilePath:    b.FilePath,
-			FullURL:     c.fullImageURL(c.backdropBaseURL, b.FilePath),
+			FullURL:     c.fullBackdropURL(b.FilePath),
 			Language:    b.ISO639_1,
 			Width:       b.Width,
 			Height:      b.Height,
@@ -762,8 +833,8 @@ func (c *TMDBClient) GetDetail(ctx context.Context, mediaType domain.MediaType, 
 		IMDBID:           strings.TrimSpace(externalIDs.IMDbID),
 		TVDBID:           tvdbStr,
 		Overview:         strings.TrimSpace(detail.Overview),
-		PosterPath:       c.fullImageURL(c.imageBaseURL, detail.PosterPath),
-		BackdropPath:     c.fullImageURL(c.backdropBaseURL, detail.BackdropPath),
+		PosterPath:       c.fullPosterURL(detail.PosterPath),
+		BackdropPath:     c.fullBackdropURL(detail.BackdropPath),
 		VoteAverage:      detail.VoteAverage,
 		VoteCount:        detail.VoteCount,
 		Season:           seasonPtr,
@@ -907,7 +978,7 @@ func (c *TMDBClient) GetSeasonCalendar(ctx context.Context, tmdbID int, seasonNu
 			Overview:    strings.TrimSpace(ep.Overview),
 			AirDate:     strings.TrimSpace(ep.AirDate),
 			Runtime:     ep.Runtime,
-			StillPath:   c.fullImageURL(c.imageBaseURL, ep.StillPath),
+			StillPath:   c.fullPosterURL(ep.StillPath),
 			VoteAverage: ep.VoteAverage,
 			Source:      SourceTMDB,
 		})
@@ -917,7 +988,7 @@ func (c *TMDBClient) GetSeasonCalendar(ctx context.Context, tmdbID int, seasonNu
 		Name:         raw.Name,
 		Overview:     raw.Overview,
 		AirDate:      raw.AirDate,
-		PosterPath:   c.fullImageURL(c.imageBaseURL, raw.PosterPath),
+		PosterPath:   c.fullPosterURL(raw.PosterPath),
 		EpisodeCount: len(eps),
 		Episodes:     eps,
 	}, nil
@@ -959,7 +1030,7 @@ func (c *TMDBClient) GetEpisodeGroupCalendar(ctx context.Context, groupID string
 				Overview:      strings.TrimSpace(ep.Overview),
 				AirDate:       strings.TrimSpace(ep.AirDate),
 				Runtime:       ep.Runtime,
-				StillPath:     c.fullImageURL(c.imageBaseURL, ep.StillPath),
+				StillPath:     c.fullPosterURL(ep.StillPath),
 				VoteAverage:   ep.VoteAverage,
 				Source:        SourceTMDB,
 			})
@@ -1061,8 +1132,8 @@ func (c *TMDBClient) listItemToDiscover(it tmdbListItem, fallbackType domain.Med
 		EnTitle:       enTitle,
 		Year:          extractYearStr(relDate),
 		TMDBID:        it.ID,
-		PosterPath:    c.fullImageURL(c.imageBaseURL, it.PosterPath),
-		BackdropPath:  c.fullImageURL(c.backdropBaseURL, it.BackdropPath),
+		PosterPath:    c.fullPosterURL(it.PosterPath),
+		BackdropPath:  c.fullBackdropURL(it.BackdropPath),
 		Overview:      strings.TrimSpace(it.Overview),
 		VoteAverage:   it.VoteAverage,
 		VoteCount:     it.VoteCount,
@@ -1235,7 +1306,7 @@ func (c *TMDBClient) GetCredits(ctx context.Context, mediaType domain.MediaType,
 				Job:          crew.Job,
 				Character:    "导演",
 				Department:   firstNonEmpty(crew.Department, "Directing"),
-				ProfilePath:  c.fullImageURL(c.imageBaseURL, crew.ProfilePath),
+				ProfilePath:  c.fullPosterURL(crew.ProfilePath),
 				Gender:       crew.Gender,
 			})
 		}
@@ -1252,7 +1323,7 @@ func (c *TMDBClient) GetCredits(ctx context.Context, mediaType domain.MediaType,
 			OriginalName: strings.TrimSpace(person.OriginalName),
 			Character:    strings.TrimSpace(person.Character),
 			Department:   firstNonEmpty(person.KnownForDepartment, "Acting"),
-			ProfilePath:  c.fullImageURL(c.imageBaseURL, person.ProfilePath),
+			ProfilePath:  c.fullPosterURL(person.ProfilePath),
 			Gender:       person.Gender,
 			Order:        person.Order,
 		})
@@ -1339,7 +1410,7 @@ func (c *TMDBClient) GetPersonDetail(ctx context.Context, personID int) (*TMDBPe
 		Deathday:           strings.TrimSpace(raw.Deathday),
 		PlaceOfBirth:       strings.TrimSpace(raw.PlaceOfBirth),
 		KnownForDepartment: strings.TrimSpace(raw.KnownForDepartment),
-		ProfilePath:        c.fullImageURL(c.imageBaseURL, raw.ProfilePath),
+		ProfilePath:        c.fullPosterURL(raw.ProfilePath),
 		Popularity:         raw.Popularity,
 		Gender:             raw.Gender,
 		IMDbID:             strings.TrimSpace(raw.IMDbID),
@@ -1434,7 +1505,7 @@ func (c *TMDBClient) SearchPersons(ctx context.Context, query string, page int) 
 			Name:               strings.TrimSpace(p.Name),
 			AlsoKnownAs:        aliases,
 			KnownForDepartment: strings.TrimSpace(p.KnownForDepartment),
-			ProfilePath:        c.fullImageURL(c.imageBaseURL, p.ProfilePath),
+			ProfilePath:        c.fullPosterURL(p.ProfilePath),
 			Popularity:         p.Popularity,
 			Gender:             p.Gender,
 			Source:             SourceTMDB,
@@ -1478,8 +1549,8 @@ func (c *TMDBClient) SearchCollections(ctx context.Context, query string, page i
 			Title:         firstNonEmpty(it.Name, it.OriginalName),
 			OriginalTitle: it.OriginalName,
 			TMDBID:        it.ID,
-			PosterPath:    c.fullImageURL(c.imageBaseURL, it.PosterPath),
-			BackdropPath:  c.fullImageURL(c.backdropBaseURL, it.BackdropPath),
+			PosterPath:    c.fullPosterURL(it.PosterPath),
+			BackdropPath:  c.fullBackdropURL(it.BackdropPath),
 			Overview:      strings.TrimSpace(it.Overview),
 		})
 	}

@@ -314,7 +314,7 @@ func TestTwelvePartitionAuditShareMountPlayHealthAndRedirectPlusAmp(t *testing.T
 		t.Fatalf("未无损保留 + 与 & 路径字符: %s", capturedReq.CloudPath)
 	}
 
-	// 5. 自有 115 网盘文件（ShareCode 为空，RemoteFileID 非空）BuildRedirectURL 与 RedirectHandler 签名对称性验证
+	// 5. 自有 115 网盘文件（ShareCode 为空，RemoteFileID 非空）BuildRedirectURL 路径前置参数 + 尾部原味文件名与 RedirectHandler 签名对称性验证
 	relOwn, _ := domain.NewMediaRelPath("电影/外语电影/Signal (2016)/Signal (2016) - [1080p].mkv")
 	ownURL := writer.BuildRedirectURL(WriteInput{
 		MediaRelPath:  relOwn,
@@ -324,8 +324,11 @@ func TestTwelvePartitionAuditShareMountPlayHealthAndRedirectPlusAmp(t *testing.T
 		CloudPath:     "/media/Test/strm_e2e/Signal (2016).mkv",
 		CloudUploaded: true,
 	})
-	if strings.Contains(ownURL, "file_id=") {
-		t.Fatalf("自有网盘 URL 不应冗余携带 file_id: %s", ownURL)
+	if strings.Contains(ownURL, "?") || strings.Contains(ownURL, "%20") || strings.Contains(ownURL, "storage=u115") {
+		t.Fatalf("自有 115 默认 URL 应无 query 尾巴且无 %%20 乱码，实际=%s", ownURL)
+	}
+	if !strings.Contains(ownURL, "/redirect/p/evbc3q74lgoiqzsc9/") || !strings.HasSuffix(ownURL, "/Signal (2016) - [1080p].mkv") {
+		t.Fatalf("默认 URL 应将 pick_code/sig 置于前导路径段且以原味文件名收尾: %s", ownURL)
 	}
 	uOwn, err := url.Parse(ownURL)
 	if err != nil {
@@ -335,5 +338,116 @@ func TestTwelvePartitionAuditShareMountPlayHealthAndRedirectPlusAmp(t *testing.T
 	redir.ServeHTTP(ownRec, httptest.NewRequest(http.MethodGet, uOwn.RequestURI(), nil))
 	if ownRec.Code != http.StatusFound {
 		t.Fatalf("自有网盘 .strm URL 重定向签名校验必须返回 302，实际=%d body=%s url=%s", ownRec.Code, ownRec.Body.String(), ownURL)
+	}
+
+	// 6. 中文片名直读保留验证（路径最末尾为完整原味文件名，保留空格与 [] 括号，告别 %20/%5B%5D）
+	relCN, _ := domain.NewMediaRelPath("Anime/日番/桃源暗鬼 (2025)/Season 02/桃源暗鬼 - S02E11 - [1080p].mkv")
+	cnURL := writer.BuildRedirectURL(WriteInput{
+		MediaRelPath:  relCN,
+		StorageSlug:   "u115",
+		PickCode:      "aymzw87jr9udehjpl",
+		CloudUploaded: true,
+	})
+	if !strings.Contains(cnURL, "/redirect/p/aymzw87jr9udehjpl/") || !strings.HasSuffix(cnURL, "/桃源暗鬼 - S02E11 - [1080p].mkv") {
+		t.Fatalf("中文片名应原味直读置于路径最末尾，实际=%s", cnURL)
+	}
+	uCN, err := url.Parse(cnURL)
+	if err != nil {
+		t.Fatalf("中文精简 URL 解析失败: %v", err)
+	}
+	cnRec := httptest.NewRecorder()
+	redir.ServeHTTP(cnRec, httptest.NewRequest(http.MethodGet, uCN.RequestURI(), nil))
+	if cnRec.Code != http.StatusFound {
+		t.Fatalf("中文精简 .strm URL 重定向校验必须返回 302，实际=%d body=%s", cnRec.Code, cnRec.Body.String())
+	}
+
+	// 7. 向下兼容验证：旧版 query 格式 ?pick_code=...&sig=... 依然可正常 302 播放
+	legacySig := SignRedirectParams("sig_key", "u115", "evbc3q74lgoiqzsc9", "", "", "")
+	legacyRec := httptest.NewRecorder()
+	redir.ServeHTTP(legacyRec, httptest.NewRequest(http.MethodGet, "/redirect/Signal%20(2016).mkv?pick_code=evbc3q74lgoiqzsc9&sig="+legacySig, nil))
+	if legacyRec.Code != http.StatusFound {
+		t.Fatalf("旧版 query 格式 STRM 链接必须 100%% 向下兼容返回 302，实际=%d", legacyRec.Code)
+	}
+}
+
+func TestWriterCustomTemplateAndRewriteKeepMtime(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	proj := domain.PathProjector{
+		LocalRoot: filepath.Join(tmpDir, "local"),
+		CloudRoot: "/media",
+		StrmRoot:  filepath.Join(tmpDir, "strm"),
+	}
+	store := NewMemoryStore()
+	writer := NewWriter(WriterConfig{
+		Projector:       proj,
+		RedirectBaseURL: "http://192.168.2.110:4500/redirect",
+		SigningSecret:   "custom-tpl-secret",
+		Store:           store,
+	})
+
+	rel, _ := domain.NewMediaRelPath("Movies/Inception (2010)/Inception (2010) - [2160p].mkv")
+	strmPath := proj.StrmPath(rel)
+	// 1. 先按旧版冗余格式写入磁盘并设定一个明确的过去 mtime
+	oldTime := time.Date(2025, 3, 15, 8, 30, 0, 0, time.UTC)
+	oldURL := "http://192.168.2.110:4500/redirect/Inception%20(2010).mkv?path=Movies%2FInception&pick_code=pc999&storage=u115&sig=stale\n"
+	if err := os.MkdirAll(filepath.Dir(strmPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(strmPath, []byte(oldURL), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(strmPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.UpsertStrmRecord(ctx, &domain.StrmRecord{
+		StrmPath:     strmPath,
+		MediaRelPath: rel.String(),
+		StorageSlug:  "u115",
+		PickCode:     "pc999",
+		CloudPath:    "/media/" + rel.String(),
+	})
+
+	// 2. 应用包含 {{redirect_base}} 的自定义模板并验证 sig 与 RedirectHandler 互通
+	writer.UpdateConfig(proj, "http://192.168.2.110:4500/redirect", "{{redirect_base}}/p/{{pick_code}}/{{sig}}/{{filename}}")
+	stats, err := writer.RewriteExistingKeepMtime(ctx)
+	if err != nil {
+		t.Fatalf("RewriteExistingKeepMtime 失败: %v", err)
+	}
+	if stats.Updated != 1 || stats.Failed != 0 {
+		t.Fatalf("期望更新 1 条且无失败，实际=%+v", stats)
+	}
+	afterInfo, err := os.Stat(strmPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !afterInfo.ModTime().Equal(oldTime) {
+		t.Fatalf("重写 STRM 必须严格保持原有 mtime（防 Emby 全库重扫），期望=%v 实际=%v", oldTime, afterInfo.ModTime())
+	}
+	gotRaw, err := os.ReadFile(strmPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotURL := strings.TrimSpace(string(gotRaw))
+	if !strings.HasPrefix(gotURL, "http://192.168.2.110:4500/redirect/p/pc999/") || !strings.HasSuffix(gotURL, "/Inception (2010) - [2160p].mkv") {
+		t.Fatalf("重写后 STRM URL 格式不符合预期: %s", gotURL)
+	}
+
+	redir := NewRedirectHandler(&mockCloudResolver{
+		fn: func(context.Context, domain.CloudLinkRequest) (*domain.CloudDirectLink, error) {
+			return &domain.CloudDirectLink{URL: "https://cdn.example/inception.mkv"}, nil
+		},
+	}, store, nil, "custom-tpl-secret")
+	parsed, _ := url.Parse(gotURL)
+	rec := httptest.NewRecorder()
+	redir.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, parsed.RequestURI(), nil))
+	if rec.Code != http.StatusFound {
+		t.Fatalf("自定义模板重写后的 STRM URL 必须通过 302 签名校验，实际=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 3. 再次执行幂等应计为 Unchanged
+	stats2, err := writer.RewriteExistingKeepMtime(ctx)
+	if err != nil || stats2.Updated != 0 || stats2.Unchanged != 1 {
+		t.Fatalf("重复执行应幂等跳过，实际 err=%v stats=%+v", err, stats2)
 	}
 }

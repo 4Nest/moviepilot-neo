@@ -44,6 +44,7 @@ func (s *Server) registerCloudWarpNotifyRoutes() {
 	s.mux.HandleFunc("POST /api/v1/cloud/strm/generate", s.RequireAdmin(s.handleCloudStrmGenerate))
 	s.mux.HandleFunc("GET /api/v1/cloud/strm/generate/status", s.RequireAdmin(s.handleCloudStrmGenerateStatus))
 	s.mux.HandleFunc("POST /api/v1/cloud/strm/generate/cancel", s.RequireAdmin(s.handleCloudStrmGenerateCancel))
+	s.mux.HandleFunc("POST /api/v1/cloud/strm/rewrite", s.RequireAdmin(s.handleCloudStrmRewrite))
 	s.mux.HandleFunc("POST /api/v1/cloud/strm/mediainfo/backfill", s.RequireAdmin(s.handleCloudStrmMediaInfoBackfill))
 	s.mux.HandleFunc("GET /api/v1/cloud/strm/audit", s.RequireAdmin(s.handleCloudStrmAudit))
 	s.mux.HandleFunc("POST /api/v1/cloud/strm/audit/run", s.RequireAdmin(s.handleCloudStrmAuditRun))

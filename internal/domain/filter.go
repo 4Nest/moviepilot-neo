@@ -1,5 +1,7 @@
 package domain
 
+import "strings"
+
 // FilterTraceItem 记录三层过滤引擎单条规则的透明命中/扣分明细。
 type FilterTraceItem struct {
 	Layer  string `json:"layer"`            // L1 | L2 | L3
@@ -83,12 +85,47 @@ type StructuredFilterProfile struct {
 	Name            string          `json:"name"`
 	Description     string          `json:"description,omitempty"`
 	Enabled         bool            `json:"enabled"`
+	IsPreFilter     bool            `json:"is_pre_filter,omitempty"` // 为 true 时仅作公共前置 L1 门禁，自动叠加于后续分类规则组之前
 	MediaType       string          `json:"media_type,omitempty"`
-	Category        string          `json:"category,omitempty"`
+	Category        string          `json:"category,omitempty"` // 支持单个或逗号分隔多个二级分类，如 "欧美剧,日韩剧,欧美漫,纪录片"
 	L1              L1HardGates     `json:"l1"`
 	L2Tiers         []L2QualityTier `json:"l2_tiers"`
 	L3Weights       []L3WeightRule  `json:"l3_weights"`
 	UpgradeMinDelta int             `json:"upgrade_min_delta"`
+}
+
+// SplitProfileCategories 将规则组中逗号/竖线/分号分隔的多二级分类解析为去重切片。
+func SplitProfileCategories(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '，' || r == '|' || r == '｜' || r == ';' || r == '；' || r == '/'
+	})
+	out := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		key := strings.ToLower(p)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, p)
+	}
+	return out
+}
+
+// FilterMediaContext 描述待评估候选对应的媒体与业务场景上下文，用于自动叠加前置门禁与按二级分类路由规则组。
+type FilterMediaContext struct {
+	MediaType        MediaType
+	Category         string
+	OrderedRuleNames []string // 显式指定的有序规则组列表（如单订阅/搜索手动选择的多规则组）
+	Scene            string   // search | subscribe | best_version（当 OrderedRuleNames 为空时使用对应全局列表）
 }
 
 const (

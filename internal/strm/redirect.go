@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -103,6 +104,63 @@ func appendUniqueStr(slice []string, v string) []string {
 	return append(slice, v)
 }
 
+func isHexSig16(s string) bool {
+	if len(s) != 16 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// ParseRedirectPathSegments 解析路径前置参数格式的 /redirect 路由：
+//   - /redirect[/s/<storage>]/p/<pick_code>[/<sig16>][/<filename>]
+//   - /redirect[/s/<storage>]/share/<share_code>/<file_id>[/<sig16>][/<filename>]
+func ParseRedirectPathSegments(reqPath string) (storage, pickCode, shareCode, fileID, sig string, ok bool) {
+	trimmed := strings.TrimPrefix(reqPath, "/redirect")
+	trimmed = strings.TrimPrefix(trimmed, "/")
+	if trimmed == "" {
+		return "", "", "", "", "", false
+	}
+	segs := strings.Split(trimmed, "/")
+	idx := 0
+	if len(segs) >= 3 && segs[0] == "s" && segs[1] != "" {
+		storage = segs[1]
+		idx = 2
+	}
+	if idx >= len(segs) {
+		return "", "", "", "", "", false
+	}
+	switch segs[idx] {
+	case "p":
+		if idx+1 >= len(segs) || strings.TrimSpace(segs[idx+1]) == "" {
+			return "", "", "", "", "", false
+		}
+		pickCode = segs[idx+1]
+		if idx+2 < len(segs) && isHexSig16(segs[idx+2]) {
+			// 若紧跟 16 位十六进制且不含扩展名点号，即判定为签名段
+			sig = segs[idx+2]
+		}
+		return storage, pickCode, "", "", sig, true
+	case "share":
+		if idx+2 >= len(segs) || strings.TrimSpace(segs[idx+1]) == "" || strings.TrimSpace(segs[idx+2]) == "" {
+			return "", "", "", "", "", false
+		}
+		shareCode = segs[idx+1]
+		fileID = segs[idx+2]
+		if idx+3 < len(segs) && isHexSig16(segs[idx+3]) {
+			sig = segs[idx+3]
+		}
+		return storage, "", shareCode, fileID, sig, true
+	default:
+		return "", "", "", "", "", false
+	}
+}
+
 func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	startAt := time.Now()
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -123,9 +181,6 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	storage := firstOrEmpty("storage")
-	if storage == "" {
-		storage = h.DefaultSlug
-	}
 	pickCode := firstOrEmpty("pick_code")
 	if pickCode == "" {
 		pickCode = firstOrEmpty("pickcode")
@@ -136,8 +191,35 @@ func (h *RedirectHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sig := firstOrEmpty("sig")
 	pathCands := cands["path"]
 
-	// 支持 /redirect/<relpath> 路径段兜底
-	if len(pathCands) == 0 {
+	// 支持清爽路径段格式（文件名在路径最末尾，零 query 尾巴）：
+	//   /redirect[/s/<storage>]/p/<pick_code>[/<sig16>]/<filename>
+	//   /redirect[/s/<storage>]/share/<share_code>/<file_id>[/<sig16>]/<filename>
+	if pickCode == "" && shareCode == "" {
+		pStorage, pPick, pShare, pFileID, pSig, matchedStructured := ParseRedirectPathSegments(r.URL.Path)
+		if matchedStructured {
+			if storage == "" && pStorage != "" {
+				storage = pStorage
+			}
+			if pPick != "" {
+				pickCode = pPick
+			}
+			if pShare != "" {
+				shareCode = pShare
+			}
+			if fileID == "" && pFileID != "" {
+				fileID = pFileID
+			}
+			if sig == "" && pSig != "" {
+				sig = pSig
+			}
+		}
+	}
+	if storage == "" {
+		storage = h.DefaultSlug
+	}
+
+	// 支持 /redirect/<relpath> 路径段兜底（仅在未解析出结构化 pick_code/share_code 时）
+	if len(pathCands) == 0 && pickCode == "" && shareCode == "" {
 		trimmed := strings.TrimPrefix(r.URL.Path, "/redirect")
 		trimmed = strings.TrimPrefix(trimmed, "/")
 		if trimmed != "" {
@@ -428,4 +510,23 @@ func (s *MemoryStore) UpsertStrmMediaInfo(_ context.Context, info *domain.StrmMe
 		s.miByRelPath[cp.MediaRelPath] = &cp
 	}
 	return nil
+}
+
+func (s *MemoryStore) ListStrmRecordsAfterID(_ context.Context, afterID int64, limit int) ([]domain.StrmRecord, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if limit <= 0 {
+		limit = 1000
+	}
+	var all []domain.StrmRecord
+	for _, r := range s.byStrmPath {
+		if r.ID > afterID {
+			all = append(all, *r)
+		}
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].ID < all[j].ID })
+	if len(all) > limit {
+		all = all[:limit]
+	}
+	return all, nil
 }

@@ -1,12 +1,14 @@
 package indexer
 
 import (
+	"fmt"
 	"html"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
@@ -65,6 +67,15 @@ var (
 	reHTMLBlockBreak  = regexp.MustCompile(`(?i)<\s*(?:br\s*/?|/\s*(?:p|div|li|tr|h[1-6]))\s*>`)
 	reHTMLTag         = regexp.MustCompile(`<[^>]+>`)
 	reDetailsURLOnly  = regexp.MustCompile(`(?i)^https?://[^\s]+$`)
+
+	reDescDividerLine    = regexp.MustCompile(`[=\-_─━*★☆~]{6,}`)
+	reDescURL            = regexp.MustCompile(`(?i)https?://[^\s<>"]+`)
+	reDescEmail          = regexp.MustCompile(`(?i)[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}`)
+	reDescMediaInfoStart = regexp.MustCompile(`(?i)(?:视频流\s*\[\d+\]|音频流\s*\[\d+\]|字幕流\s*\[\d+\]|主要视频编码\s*[:：]|主要音频编码\s*[:：]|视频流数量\s*[:：]|音频流数量\s*[:：]|字幕流数量\s*[:：]|文件名\s*[:：]\s*\[|CRC32\s*[:：]\s*[0-9A-F]{8}|MD5\s*[:：]\s*[0-9A-F]{16,}|SHA-?1\s*[:：]\s*[0-9A-F]{16,}|Complete\s+name\s*[:：]|Overall\s+bit\s+rate\s*[:：]|File\s+size\s*:\s*\d|Duration\s*:\s*\d|Writing\s+application\s*:)`)
+	reDescNoticeBoiler   = regexp.MustCompile(`(?i)(?:版权说明|免责声明|BT\s*做种|做种时间|持续保种|保种分流|吸血软件|标准\s*BT\s*软件|网盘.{0,6}离线|字幕组官网|数据站|官方发布页|反馈邮箱|发送邮件至|翻译错误|纠错反馈|招新|招募.{0,6}(?:翻译|校对|后期|时间轴|压制)|严禁商用|仅供学习交流|24\s*小时内删除|爱发电|QQ\s*群|交流群|Telegram\s*群|Discord|微信公众号|关注我们|微博.{0,12}(?:哔哩哔哩|B站|抖音)|注意事项\s*[:：]|下载说明\s*[:：]|论坛\s*[:：]|主页\s*[:：])`)
+	reDescEmptyHeading   = regexp.MustCompile(`^(?:说明|备注|附注|公告|声明|简介|介绍|下载说明|注意事项|友情提示|压制信息|媒体信息|MediaInfo)\s*[:：]?\s*$`)
+	reDescCNSpecKV       = regexp.MustCompile(`^(?:片名|译名|原名|编码|视频编码|音频编码|音频格式|音频语言|分辨率|字幕|字幕格式|压制|压制组|文件发布|发布组|制作组|来源|封装格式|文件大小|大小|格式)\s*[:：]\s*`)
+	reDescStarPromoPref  = regexp.MustCompile(`^[★☆※▶►●◆■□▪▫•]+\s*`)
 
 	reLeadingWeekday   = regexp.MustCompile(`(?i)^[A-Za-z]{3,9},\s*`)
 	reStandardDateTime = regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$`)
@@ -794,4 +805,142 @@ func normalizeRSSItem(cur *domain.TorrentInfo, flags rssURLFlags) {
 			}
 		}
 	}
+
+	// 8. 清洗公开 BT 站冗长发帖公告 / MediaInfo 技术 dump，保留 PT 站正常简短副标题
+	cur.Description = cleanBloatedRSSDescription(cur.Description)
+}
+
+// FormatTorrentSizeForDisplay 格式化种子体积用于通知/界面展示。
+// 公开 BT 站 RSS 常以 length="1" 或极小占位值填充 enclosure（< 100 KB），直接返回空串以避免渲染出误导性的 "0.0 MB"。
+func FormatTorrentSizeForDisplay(sizeBytes int64) string {
+	const minValidTorrentBytes = 100 * 1024 // 100 KB
+	if sizeBytes < minValidTorrentBytes {
+		return ""
+	}
+	const gb = 1024.0 * 1024.0 * 1024.0
+	const mb = 1024.0 * 1024.0
+	if float64(sizeBytes) >= gb {
+		return fmt.Sprintf("%.2f GB", float64(sizeBytes)/gb)
+	}
+	return fmt.Sprintf("%.1f MB", float64(sizeBytes)/mb)
+}
+
+// cleanBloatedRSSDescription 过滤公开 BT 站（动漫花园、蜜柑、Nyaa 等）RSS <description> 中塞入的
+// 官网宣传、版权声明、BT 做种说明及完整 MediaInfo 参数 dump，同时完整保留 PT 站正常简短副标题。
+func cleanBloatedRSSDescription(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	origRuneLen := len([]rune(s))
+	hasMediaInfo := reDescMediaInfoStart.MatchString(s) || reDescMediaInfoKV.MatchString(s)
+	urlMatches := reDescURL.FindAllString(s, -1)
+	noticeMatches := reDescNoticeBoiler.FindAllString(s, -1)
+	hasDivider := reDescDividerLine.MatchString(s)
+	hasEmail := reDescEmail.MatchString(s)
+
+	isBloatedPost := hasMediaInfo ||
+		len(urlMatches) >= 2 ||
+		len(noticeMatches) >= 2 ||
+		(len(noticeMatches) >= 1 && (len(urlMatches) >= 1 || hasEmail || hasDivider || origRuneLen > 120)) ||
+		(hasDivider && origRuneLen > 160) ||
+		origRuneLen > 280
+
+	// 正常 PT 站短副标题：未命中任何 BT 发帖公告/MediaInfo 信号，直接原样保留
+	if !isBloatedPost {
+		return s
+	}
+
+	// 1. 截断分隔线与 MediaInfo 参数表之后的全部内容
+	cutIdx := len(s)
+	if loc := reDescMediaInfoStart.FindStringIndex(s); loc != nil && loc[0] < cutIdx {
+		cutIdx = loc[0]
+	}
+	if loc := reDescDividerLine.FindStringIndex(s); loc != nil && loc[0] < cutIdx {
+		cutIdx = loc[0]
+	}
+	head := strings.TrimSpace(s[:cutIdx])
+	if head == "" {
+		return ""
+	}
+
+	// 2. 逐行过滤残留的 URL、邮箱、字幕组公告、★宣传条、MediaInfo 键值对
+	lines := strings.Split(head, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		if reDescDividerLine.MatchString(ln) || reDescMediaInfoKV.MatchString(ln) || reDescMediaInfoStart.MatchString(ln) {
+			continue
+		}
+		if reDescURL.MatchString(ln) || reDescEmail.MatchString(ln) || reDescNoticeBoiler.MatchString(ln) || reDescEmptyHeading.MatchString(ln) || reDescCNSpecKV.MatchString(ln) {
+			continue
+		}
+		// 公开 BT 站单行连写「★官网 ... 说明: 1. ...」
+		if reDescStarPromoPref.MatchString(ln) && (len([]rune(ln)) > 24 || strings.Contains(ln, "字幕组") || strings.Contains(ln, "官网") || strings.Contains(ln, "说明")) {
+			continue
+		}
+		kept = append(kept, ln)
+		if len(kept) >= 2 {
+			break
+		}
+	}
+	cleaned := strings.TrimSpace(strings.Join(kept, "\n"))
+	if cleaned == "" {
+		return ""
+	}
+
+	// 3. 若源文本是明确的 BT 公告/MediaInfo 帖子且残余仍过长或含碎片套话，直接清空避免污染卡片
+	cleanedRunes := []rune(cleaned)
+	if (hasMediaInfo || len(urlMatches) >= 2 || len(noticeMatches) >= 1) && len(cleanedRunes) > 140 {
+		return ""
+	}
+	if len(cleanedRunes) > 180 {
+		return strings.TrimSpace(string(cleanedRunes[:180])) + "..."
+	}
+	return cleaned
+}
+
+// CleanTorrentDescriptionForDisplay 专用于通知卡片与展示层的二次描述净化：
+//  1. 先剔除公开 BT 站的冗长公告、做种说明与 MediaInfo dump；
+//  2. 若净化后的描述仅是对 torrentTitle 或 mediaTitle 的纯复读（未提供任何新信息，如 Anibt 只填中文片名），返回空串隐藏冗余行；
+//  3. 限制展示长度上限（160 字符），防止超长描述撑爆 Telegram 卡片。
+func CleanTorrentDescriptionForDisplay(desc, torrentTitle, mediaTitle string) string {
+	cleaned := cleanBloatedRSSDescription(stripRSSHTML(desc))
+	if cleaned == "" {
+		return ""
+	}
+	normDesc := normalizeDescCompareKey(cleaned)
+	if normDesc == "" {
+		return ""
+	}
+	if normTitle := normalizeDescCompareKey(torrentTitle); normTitle != "" {
+		if normDesc == normTitle || strings.Contains(normTitle, normDesc) {
+			return ""
+		}
+	}
+	if normMedia := normalizeDescCompareKey(mediaTitle); normMedia != "" {
+		if normDesc == normMedia || strings.Contains(normMedia, normDesc) {
+			return ""
+		}
+	}
+	runes := []rune(cleaned)
+	if len(runes) > 160 {
+		return strings.TrimSpace(string(runes[:160])) + "..."
+	}
+	return cleaned
+}
+
+// normalizeDescCompareKey 提取用于去重比较的字母/数字/汉字骨架，忽略空格与常见标点符号。
+func normalizeDescCompareKey(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range strings.ToLower(s) {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }

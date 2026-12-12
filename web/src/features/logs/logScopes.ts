@@ -112,7 +112,8 @@ export function normalizeLogScopesResponse(payload?: RawLogScopesPayload | null)
     return {
       ...base,
       ...srv,
-      // 保留前端默认清晰描述，避免后端未下发 description 时覆盖成 undefined
+      // 保留前端默认分类与清晰描述，避免后端未下发时覆盖成 undefined
+      category: srv.category || base.category,
       description: srv.description || base.description,
       name: srv.name || base.name,
     }
