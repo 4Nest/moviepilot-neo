@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { AppErrorBoundary } from './RouteErrorBoundary'
 import { TransferQueueNavbarIndicator } from '@/features/history/TransferQueuePanel'
@@ -92,15 +92,24 @@ import { api } from '@/lib/api/client'
 import type { SubscribeItem } from '@/lib/api/types'
 import { useAuthStore } from '@/stores/authStore'
 import { type ContentWidthMode, useUIStore } from '@/stores/uiStore'
-import { LogModal } from '@/features/logs/LogModal'
 import { normalizeLogScopesResponse, type RawLogScopesPayload } from '@/features/logs/logScopes'
-import {
-  SearchSiteDialog,
-  loadStoredSearchSelection,
-} from '@/features/search/SearchSiteDialog'
-import { ThemeCustomizer } from './ThemeCustomizer'
-import { type ActiveShortcutModal, ShortcutModalsHost, ShortcutToolsMenu } from './ShortcutModals'
+import { loadStoredSearchSelection } from '@/features/search/searchSelection'
+import { ShortcutToolsMenu } from './ShortcutToolsMenu'
+import type { ActiveShortcutModal } from './ShortcutModals'
 import { SHORTCUT_TOOLS, type ShortcutTool, matchShortcutTools } from './shortcutTools'
+
+const LazyLogModal = lazy(() =>
+  import('@/features/logs/LogModal').then(m => ({ default: m.LogModal })),
+)
+const LazySearchSiteDialog = lazy(() =>
+  import('@/features/search/SearchSiteDialog').then(m => ({ default: m.SearchSiteDialog })),
+)
+const LazyThemeCustomizer = lazy(() =>
+  import('./ThemeCustomizer').then(m => ({ default: m.ThemeCustomizer })),
+)
+const LazyShortcutModalsHost = lazy(() =>
+  import('./ShortcutModals').then(m => ({ default: m.ShortcutModalsHost })),
+)
 
 interface NavItem {
   to: string
@@ -1040,22 +1049,26 @@ function NavbarInlineSearch({
         </div>
       )}
 
-      {/* 站点与规则组选择弹窗 */}
-      <SearchSiteDialog
-        open={siteDialogOpen}
-        onOpenChange={nextOpen => {
-          if (!nextOpen) {
-            lastDialogCloseAtRef.current = Date.now()
-          }
-          setSiteDialogOpen(nextOpen)
-        }}
-        initialSiteIds={siteSelection.sites}
-        initialRuleGroups={siteSelection.ruleGroups}
-        onConfirm={(nextSites, nextRuleGroups) => {
-          setSiteSelection({ sites: nextSites, ruleGroups: nextRuleGroups })
-          goSiteResourceSearch({ sites: nextSites, ruleGroups: nextRuleGroups })
-        }}
-      />
+      {/* 站点与规则组选择弹窗（按需懒加载，避免未点击时进入首屏主包） */}
+      {siteDialogOpen && (
+        <Suspense fallback={null}>
+          <LazySearchSiteDialog
+            open={siteDialogOpen}
+            onOpenChange={nextOpen => {
+              if (!nextOpen) {
+                lastDialogCloseAtRef.current = Date.now()
+              }
+              setSiteDialogOpen(nextOpen)
+            }}
+            initialSiteIds={siteSelection.sites}
+            initialRuleGroups={siteSelection.ruleGroups}
+            onConfirm={(nextSites, nextRuleGroups) => {
+              setSiteSelection({ sites: nextSites, ruleGroups: nextRuleGroups })
+              goSiteResourceSearch({ sites: nextSites, ruleGroups: nextRuleGroups })
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }
@@ -1788,9 +1801,11 @@ export function AppShell() {
   const toggleSidebar = useUIStore(s => s.toggleSidebar)
   const privacyMode = useUIStore(s => s.privacyMode)
   const togglePrivacyMode = useUIStore(s => s.togglePrivacyMode)
+  const customizerOpen = useUIStore(s => s.customizerOpen)
   const setCustomizerOpen = useUIStore(s => s.setCustomizerOpen)
   const mobileMoreOpen = useUIStore(s => s.mobileMoreOpen)
   const setMobileMoreOpen = useUIStore(s => s.setMobileMoreOpen)
+  const logModalOpen = useUIStore(s => s.logModal.open)
   const openLogModal = useUIStore(s => s.openLogModal)
 
   // 监测页面滚动 >5px 触发顶栏边界阴影
@@ -2539,15 +2554,23 @@ export function AppShell() {
         </div>
       </Drawer>
 
-      {/* 右侧外观与布局抽屉 */}
-      <ThemeCustomizer />
+      {/* 右侧外观与布局抽屉（按需懒加载） */}
+      {customizerOpen && (
+        <Suspense fallback={null}>
+          <LazyThemeCustomizer />
+        </Suspense>
+      )}
 
-      {/* 顶栏快捷弹窗集合 */}
-      <ShortcutModalsHost
-        activeModal={activeShortcutModal}
-        onClose={() => setActiveShortcutModal(null)}
-        onSelectModal={setActiveShortcutModal}
-      />
+      {/* 顶栏快捷弹窗集合（按需懒加载） */}
+      {activeShortcutModal !== null && (
+        <Suspense fallback={null}>
+          <LazyShortcutModalsHost
+            activeModal={activeShortcutModal}
+            onClose={() => setActiveShortcutModal(null)}
+            onSelectModal={setActiveShortcutModal}
+          />
+        </Suspense>
+      )}
 
       {/* 用户菜单衍生弹窗：关于 / 自定义 CSS / 站点认证 / 重启确认 */}
       <AboutModal open={aboutOpen} onOpenChange={setAboutOpen} />
@@ -2590,8 +2613,12 @@ export function AppShell() {
         </div>
       )}
 
-      {/* 全局 13 域结构化日志弹窗 */}
-      <LogModal />
+      {/* 全局 13 域结构化日志弹窗（按需懒加载） */}
+      {logModalOpen && (
+        <Suspense fallback={null}>
+          <LazyLogModal />
+        </Suspense>
+      )}
     </div>
     </TooltipProvider>
   )

@@ -1188,6 +1188,8 @@ export function ReorganizeDialog({
                           <img
                             src={posterUrl}
                             alt={displayTitle || '媒体海报'}
+                            loading="lazy"
+                            decoding="async"
                             referrerPolicy="no-referrer"
                             onError={() => setPosterBroken(true)}
                             className="w-10 h-[56px] rounded-md object-cover shrink-0 bg-[var(--bg-surface)] ring-1 ring-[var(--border-hairline)]"

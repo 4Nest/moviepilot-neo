@@ -123,6 +123,13 @@ html.dark {
   --tone-violet-soft: rgba(167, 139, 250, 0.14);
 
   --overlay-scrim: rgba(7, 8, 10, 0.66);
+  /* 影院媒体海报/Hero 专用表面 Token：在亮暗双主题下均保持深暗角高对比度 */
+  --media-stage-bg: #10121a;
+  --media-stage-fallback: linear-gradient(135deg, #1d202e 0%, #141722 52%, #0d0f16 100%);
+  --media-pill-bg: rgba(11, 16, 27, 0.84);
+  --media-pill-hover-bg: rgba(11, 16, 27, 0.94);
+  --media-stage-fg: #f8fafc;
+  --login-card-bg: linear-gradient(180deg, var(--bg-elevated) 0%, var(--bg-surface) 100%);
   --scrollbar-thumb: rgba(255, 255, 255, 0.14);
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
   --mp-motion-ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -192,7 +199,7 @@ html.light {
 
   --fg-primary: #181A22;
   --fg-secondary: #4B5162;
-  --fg-muted: #585F70;
+  --fg-muted: #52596B;
   --fg-disabled: #4A5061;
   --bg-disabled: #DCE0EA;
 
@@ -248,6 +255,12 @@ html.light {
   --tone-violet-soft: rgba(91, 71, 194, 0.1);
 
   --overlay-scrim: rgba(15, 23, 42, 0.42);
+  --media-stage-bg: #10121a;
+  --media-stage-fallback: linear-gradient(135deg, #1d202e 0%, #141722 52%, #0d0f16 100%);
+  --media-pill-bg: rgba(11, 16, 27, 0.84);
+  --media-pill-hover-bg: rgba(11, 16, 27, 0.94);
+  --media-stage-fg: #f8fafc;
+  --login-card-bg: var(--bg-surface);
   --scrollbar-thumb: rgba(15, 23, 42, 0.16);
   --scrollbar-thumb-hover: rgba(15, 23, 42, 0.28);
   --mp-motion-ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -827,6 +840,30 @@ html[data-privacy="true"] .mp-privacy-block:focus-within {
     min-height: 40px;
     width: max(100%, 40px);
     height: max(100%, 40px);
+  }
+
+  /* 触屏下 NumberInput 外框拉高至 40px，并将窄小的上下叠层步进键转为并排双 36×40px 触控键防误触 */
+  .mp-number-input {
+    min-height: 40px;
+  }
+
+  .mp-number-input-stack {
+    flex-direction: row-reverse;
+    width: auto;
+  }
+
+  .mp-number-input-stack > button {
+    width: 36px;
+    min-height: 38px;
+    border-top: 0;
+  }
+
+  .mp-number-input-stack > button + button {
+    border-right: 1px solid var(--mp-hairline);
+  }
+
+  .mp-number-input-step {
+    width: 40px;
   }
 }
 

@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { SHORTCUT_TOOLS, type ShortcutTool } from './shortcutTools'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
@@ -26,7 +25,6 @@ import {
   Tag,
   Trash2,
   Tv,
-  Wrench,
 } from 'lucide-react'
 import {
   Badge,
@@ -41,10 +39,6 @@ import {
   Input,
   Label,
   SegmentedControl,
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
   Select,
   Skeleton,
   StatusDot,
@@ -62,8 +56,10 @@ import {
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import type { MediaItem, ParsedMetaInfo } from '@/lib/api/types'
-import { extractRuleProfiles } from '@/features/search/SearchSiteDialog'
+import { extractRuleProfiles } from '@/features/search/searchSelection'
 import { CacheManagerModal, ModuleHealthCheckPanel, NetTestModal } from './NetTestAndCacheModals'
+
+export { ShortcutToolsMenu } from './ShortcutToolsMenu'
 
 export type ActiveShortcutModal =
   | null
@@ -423,14 +419,14 @@ function RecognizeModal({
                     >
                       {media.backdrop_path && (
                         <div className="pointer-events-none absolute inset-0 opacity-20">
-                          <img src={media.backdrop_path} alt="" className="w-full h-full object-cover" />
+                          <img src={media.backdrop_path} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover" />
                           <div className="absolute inset-0 bg-gradient-to-r from-[var(--bg-surface)] via-[var(--bg-surface)]/80 to-transparent" />
                         </div>
                       )}
                       <div className="relative p-3.5 flex items-center gap-3.5">
                         <div className="w-[54px] h-[80px] rounded-[8px] overflow-hidden bg-[var(--bg-elevated)] border border-[var(--border-hairline)] shrink-0 flex items-center justify-center">
                           {media.poster_path ? (
-                            <img src={media.poster_path} alt={media.title || ''} className="w-full h-full object-cover" />
+                            <img src={media.poster_path} alt={media.title || ''} loading="lazy" decoding="async" className="w-full h-full object-cover" />
                           ) : media.type === '电视剧' ? (
                             <Tv className="h-5 w-5 text-[var(--fg-muted)]" />
                           ) : (
@@ -1433,56 +1429,6 @@ function SystemHealthModal({
         </DialogFooter>
       </DialogContent>
     </Dialog>
-  )
-}
-
-/**
- * 顶栏「工具」下拉：带文字标签的触发按钮，收纳名称识别、自定义词表与原捷径中心的全部工具。
- * 每项为「图标 + 中文名 + 一句话说明」；同一份清单也接入 ⌘K 搜索与移动端「更多」抽屉。
- */
-export function ShortcutToolsMenu({
-  onRunTool,
-  className,
-}: {
-  onRunTool: (tool: ShortcutTool) => void
-  className?: string
-}) {
-  return (
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <button
-          type="button"
-          aria-label="工具菜单"
-          className={cn(
-            'h-[34px] pl-2.5 pr-2 rounded-[8px] items-center gap-1.5 text-[13px] font-medium text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] data-[state=open]:bg-[var(--tile-hover-bg)] data-[state=open]:text-[var(--fg-primary)] transition-colors cursor-pointer',
-            className ?? 'inline-flex',
-          )}
-        >
-          <Wrench className="h-4 w-4" />
-          <span>工具</span>
-          <ChevronDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
-        </button>
-      </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-[min(320px,calc(100vw-24px))] p-1.5">
-        {SHORTCUT_TOOLS.map(tool => {
-          const Icon = tool.icon
-          return (
-            <DropdownMenuItem key={tool.id} onSelect={() => onRunTool(tool)} className="items-start gap-2.5 py-2">
-              <span className="mt-px h-7 w-7 rounded-[7px] bg-[var(--accent-soft)] text-[var(--accent-primary)] flex items-center justify-center shrink-0">
-                <Icon className="h-3.5 w-3.5" />
-              </span>
-              <span className="min-w-0">
-                <span className="block text-[13px] font-medium text-[var(--fg-primary)]">{tool.label}</span>
-                <span className="block mt-0.5 text-[11.5px] leading-4 text-[var(--fg-muted)]">{tool.desc}</span>
-              </span>
-            </DropdownMenuItem>
-          )
-        })}
-        <div className="mt-1 px-2.5 pt-2 pb-1 border-t border-[var(--border-subtle)] text-[11.5px] text-[var(--fg-muted)]">
-          按 ⌘K 输入工具名也可直达
-        </div>
-      </DropdownMenuContent>
-    </DropdownMenu>
   )
 }
 

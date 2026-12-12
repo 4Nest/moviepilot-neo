@@ -1077,7 +1077,7 @@ export default function HistoryPage() {
                 )}
               </div>
               {metaSegments.length > 0 && (
-                <div className="text-[11px] text-[var(--fg-muted)] tabular-nums truncate">
+                <div className="text-[11.5px] text-[var(--fg-muted)] tabular-nums truncate">
                   {metaSegments.join(' · ')}
                 </div>
               )}
@@ -1638,7 +1638,7 @@ export default function HistoryPage() {
                           </span>
                         )}
                         {totalBytes > 0 && (
-                          <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">
+                          <span className="text-[11.5px] text-[var(--fg-muted)] tabular-nums">
                             {isUploading
                               ? `${formatBytes(uploadedBytes, 1)} / ${formatBytes(totalBytes, 1)}`
                               : formatBytes(totalBytes, 2)}
@@ -1684,7 +1684,7 @@ export default function HistoryPage() {
                       />
                     )}
                   </div>
-                  <div className="text-[11px] text-[var(--fg-muted)] tabular-nums truncate">
+                  <div className="text-[11.5px] text-[var(--fg-muted)] tabular-nums truncate">
                     {[speedText, etaText ? `剩余 ${etaText}` : '', qItem.total_parts ? `分片 ${qItem.part_num || 0}/${qItem.total_parts}` : '', destName]
                       .filter(Boolean)
                       .join(' · ')}

@@ -548,6 +548,8 @@ export default function ProfilePage() {
                 <img
                   src={activeUser.avatar}
                   alt={displayName}
+                  loading="lazy"
+                  decoding="async"
                   onError={() => setAvatarFailed(true)}
                   className="h-full w-full object-cover"
                 />

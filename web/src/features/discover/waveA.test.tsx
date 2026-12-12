@@ -116,7 +116,7 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
     if (styleEl) styleEl.remove()
   })
 
-  it('AppShell 渲染 5 个导航分组与顶栏 HeaderTab 挂载槽，且支持打开 ThemeCustomizer 切换外观与 uiMode 生效', () => {
+  it('AppShell 渲染 5 个导航分组与顶栏 HeaderTab 挂载槽，且支持打开 ThemeCustomizer 切换外观与 uiMode 生效', async () => {
     const qc = createClient()
     const { container } = render(
       <QueryClientProvider client={qc}>
@@ -156,7 +156,7 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
     act(() => {
       useUIStore.getState().setCustomizerOpen(true)
     })
-    expect(screen.getByRole('dialog', { name: '外观与布局' })).toBeInTheDocument()
+    expect(await screen.findByRole('dialog', { name: '外观与布局' })).toBeInTheDocument()
     expect(screen.getByText('色彩模式')).toBeInTheDocument()
     expect(screen.getByText('强调色')).toBeInTheDocument()
     expect(screen.getByText('桌面导航布局')).toBeInTheDocument()

@@ -41,16 +41,12 @@ import {
   type RenameToken,
 } from './renameFormatTokens'
 
-export type RenameMediaType = 'movie' | 'tv'
+import { DEFAULT_RENAME_FORMATS, type RenameMediaType } from './renameFormatDefaults'
+
+export { DEFAULT_RENAME_FORMATS, type RenameMediaType }
 type EditorMode = 'simple' | 'advanced'
 
 const MODE_STORAGE_KEY = 'MP_RENAME_FORMAT_MODE'
-
-export const DEFAULT_RENAME_FORMATS: Record<RenameMediaType, string> = {
-  movie:
-    '{{title}}{% if year %} ({{year}}){% endif %}{% if tmdbid %} {tmdb-{{tmdbid}}}{% endif %}/{{title}}{% if year %} ({{year}}){% endif %}{% if tmdbid %} {tmdb-{{tmdbid}}}{% endif %}{% if videoFormat %} - {{videoFormat}}{% endif %}{% if part %}-{{part}}{% endif %}{{fileExt}}',
-  tv: '{{title}}{% if year %} ({{year}}){% endif %}{% if tmdbid %} {tmdb-{{tmdbid}}}{% endif %}/Season {{(season|string).zfill(2)}}/{{title}} - {{season_episode}}{% if videoFormat %} - {{videoFormat}}{% endif %}{% if variant %} [{{variant}}]{% endif %}{% if part %}-{{part}}{% endif %}{{fileExt}}',
-}
 
 interface FormatPreset {
   id: string

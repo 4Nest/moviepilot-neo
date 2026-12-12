@@ -753,7 +753,7 @@ export function LogConsolePanel({
 
           {/* 底部固定磁盘配额区 */}
           <div className="hidden lg:block px-3.5 py-2.5 border-t border-[var(--mp-hairline)] space-y-1.5 shrink-0">
-            <div className="flex items-center justify-between text-[11px] tabular-nums">
+            <div className="flex items-center justify-between text-[11.5px] tabular-nums">
               <span className="text-[var(--fg-muted)]">日志配额</span>
               <span className="font-mono text-[var(--fg-secondary)]">
                 {formatBytes(totalSize, 1)} / {totalQuotaMb} MB
@@ -778,7 +778,7 @@ export function LogConsolePanel({
             aria-label={streaming ? `${liveBadgeMeta.label}，点击暂停实时推送` : `${liveBadgeMeta.label}，点击恢复实时推送`}
             title={streaming ? '点击暂停实时推送' : '点击恢复实时推送'}
             className={cn(
-              'h-7 px-2 rounded-md inline-flex items-center gap-1.5 text-[11.5px] font-semibold cursor-pointer shrink-0 transition-opacity hover:opacity-90',
+              'mp-touch-target h-7 px-2 rounded-md inline-flex items-center gap-1.5 text-[11.5px] font-semibold cursor-pointer shrink-0 transition-opacity hover:opacity-90',
               liveBadgeMeta.box,
             )}
           >
@@ -806,7 +806,7 @@ export function LogConsolePanel({
                   type="button"
                   onClick={() => setLevelFilter(lvl)}
                   className={cn(
-                    'h-[22px] px-1.5 rounded-[5px] text-[11px] font-mono font-semibold cursor-pointer transition-all border',
+                    'mp-touch-target h-[26px] px-2 rounded-[5px] text-[11.5px] font-mono font-semibold cursor-pointer transition-all border',
                     active
                       ? 'bg-[var(--mp-tab-active-bg)] border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
                       : 'border-transparent opacity-75 hover:opacity-100',
@@ -847,7 +847,7 @@ export function LogConsolePanel({
               type="button"
               onClick={() => setViewMode('stream')}
               className={cn(
-                'h-[22px] px-1.5 rounded-[5px] text-[11.5px] cursor-pointer border whitespace-nowrap',
+                'mp-touch-target h-[26px] px-2 rounded-[5px] text-[11.5px] cursor-pointer border whitespace-nowrap',
                 viewMode === 'stream'
                   ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-medium border-[var(--mp-tab-active-border)]'
                   : 'border-transparent text-[var(--fg-muted)]',
@@ -859,7 +859,7 @@ export function LogConsolePanel({
               type="button"
               onClick={() => setViewMode('trace')}
               className={cn(
-                'h-[22px] px-1.5 rounded-[5px] text-[11.5px] inline-flex items-center gap-1 cursor-pointer border whitespace-nowrap',
+                'mp-touch-target h-[26px] px-2 rounded-[5px] text-[11.5px] inline-flex items-center gap-1 cursor-pointer border whitespace-nowrap',
                 viewMode === 'trace'
                   ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-medium border-[var(--mp-tab-active-border)]'
                   : 'border-transparent text-[var(--fg-muted)]',
@@ -1324,7 +1324,7 @@ export function LogConsolePanel({
                                       e.stopPropagation()
                                       void handleAckLogs(activeRec.scope || scope)
                                     }}
-                                    className="h-6 px-2 rounded-md border border-[var(--mp-hairline)] text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
+                                    className="mp-touch-target h-7 px-2.5 rounded-md border border-[var(--mp-hairline)] text-[11.5px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
                                   >
                                     标为已读
                                   </button>
@@ -1332,7 +1332,7 @@ export function LogConsolePanel({
                                 <RouterActionButton
                                   to={actionHint.to}
                                   label={actionHint.actionLabel}
-                                  className="h-6 px-2.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)] hover:opacity-90 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition-opacity"
+                                  className="mp-touch-target h-7 px-2.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)] hover:opacity-90 text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer transition-opacity"
                                 />
                               </div>
                             </div>
@@ -1340,7 +1340,7 @@ export function LogConsolePanel({
                           <div className="text-[12px] text-[var(--fg-primary)] whitespace-pre-wrap break-all">
                             {activeRec.msg || activeRec.message}
                           </div>
-                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[var(--fg-muted)]">
+                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-[var(--fg-muted)]">
                             <span>seq: #{activeRec.seq}</span>
                             <span>time: {activeTs.full}</span>
                             {activeRec.source && <span>source: {activeRec.source}</span>}
@@ -1434,7 +1434,7 @@ export function LogConsolePanel({
           )}
 
           {/* 底部轻量状态条 */}
-          <div className="px-3.5 h-7 border-t border-[var(--mp-hairline)] bg-[var(--bg-surface)] flex items-center justify-between text-[11px] text-[var(--fg-muted)] shrink-0">
+          <div className="px-3.5 h-7 border-t border-[var(--mp-hairline)] bg-[var(--bg-surface)] flex items-center justify-between text-[11.5px] text-[var(--fg-muted)] shrink-0">
             <span className="truncate">
               当前板块：<strong className="text-[var(--fg-secondary)] font-medium">{activeScopeMeta.name}</strong>
               {activeScopeMeta.description ? ` · ${activeScopeMeta.description}` : ''}

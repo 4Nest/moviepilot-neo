@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -106,7 +106,8 @@ import {
   SUBSCRIBE_QUALITY_OPTIONS,
   SUBSCRIBE_RESOLUTION_OPTIONS,
 } from '@/features/subscribe/subscribeHelpers'
-import { DEFAULT_RENAME_FORMATS, RenameFormatEditor } from './RenameFormatEditor'
+import { DEFAULT_RENAME_FORMATS } from './renameFormatDefaults'
+import { SecretInput } from './SecretInput'
 import {
   AddInstanceCard,
   DirectoryCard,
@@ -120,29 +121,55 @@ import {
   StorageCard,
   type CardDragProps,
 } from './SettingCards'
-import {
-  AdvancedSettingsModal,
-  CategoryYamlModal,
-  DownloaderModal,
-  FilterPkModal,
-  FilterRuleGroupModal,
-  MediaServerModal,
-  NeoLexSandboxModal,
-  NotificationChannelModal,
-  RuleShareModal,
-  SecretInput,
-  StorageModal,
-  SubscribeCategoryRuleModal,
-  type MediaServerSaveExtra,
-} from './SettingModals'
+import type { MediaServerSaveExtra } from './SettingModals'
 import {
   NOTIFICATION_TEMPLATE_METAS,
-  NotificationTemplateDialog,
   getDefaultNotificationTemplates,
   normalizeNotificationTemplates,
   type NotificationTemplateKey,
   type NotificationTemplatesMap,
-} from './NotificationTemplateDialog'
+} from './notificationTemplateMeta'
+
+// 重型编辑器与二级配置弹窗全部按需懒加载，收瘦设置页首屏 Chunk
+const LazyRenameFormatEditor = lazy(() =>
+  import('./RenameFormatEditor').then(m => ({ default: m.RenameFormatEditor })),
+)
+const LazyDownloaderModal = lazy(() =>
+  import('./SettingModals').then(m => ({ default: m.DownloaderModal })),
+)
+const LazyMediaServerModal = lazy(() =>
+  import('./SettingModals').then(m => ({ default: m.MediaServerModal })),
+)
+const LazyStorageModal = lazy(() =>
+  import('./SettingModals').then(m => ({ default: m.StorageModal })),
+)
+const LazyNotificationChannelModal = lazy(() =>
+  import('./SettingModals').then(m => ({ default: m.NotificationChannelModal })),
+)
+const LazyAdvancedSettingsModal = lazy(() =>
+  import('./SettingModals').then(m => ({ default: m.AdvancedSettingsModal })),
+)
+const LazyCategoryYamlModal = lazy(() =>
+  import('./SettingModals').then(m => ({ default: m.CategoryYamlModal })),
+)
+const LazyFilterPkModal = lazy(() =>
+  import('./SettingModals').then(m => ({ default: m.FilterPkModal })),
+)
+const LazyNeoLexSandboxModal = lazy(() =>
+  import('./SettingModals').then(m => ({ default: m.NeoLexSandboxModal })),
+)
+const LazyRuleShareModal = lazy(() =>
+  import('./SettingModals').then(m => ({ default: m.RuleShareModal })),
+)
+const LazyFilterRuleGroupModal = lazy(() =>
+  import('./FilterRuleModals').then(m => ({ default: m.FilterRuleGroupModal })),
+)
+const LazySubscribeCategoryRuleModal = lazy(() =>
+  import('./SubscribeCategoryRuleModal').then(m => ({ default: m.SubscribeCategoryRuleModal })),
+)
+const LazyNotificationTemplateDialog = lazy(() =>
+  import('./NotificationTemplateDialog').then(m => ({ default: m.NotificationTemplateDialog })),
+)
 
 const VALID_TABS = new Set<string>(SETTING_TABS.map(t => t.id))
 
@@ -2946,22 +2973,24 @@ export default function SettingsPage() {
               </div>
 
               <div className="pt-2 border-t border-[var(--mp-hairline)]">
-                <RenameFormatEditor
-                  mediaType={activeRenameTab}
-                  onMediaTypeChange={tab => setField('rename_media_tab', tab)}
-                  value={activeRenameFormat}
-                  onChange={next =>
-                    setField(activeRenameTab === 'tv' ? 'tv_rename_format' : 'movie_rename_format', next)
-                  }
-                  serverPreview={{
-                    loading: renamePreviewQ.isFetching,
-                    error:
-                      renamePreviewQ.data?.success === false
-                        ? renamePreviewQ.data.message || 'Jinja2 模板语法有误'
-                        : undefined,
-                    name: renamePreviewQ.data?.name,
-                  }}
-                />
+                <Suspense fallback={<div className="h-44 rounded-lg bg-[var(--tile-bg)] animate-pulse" />}>
+                  <LazyRenameFormatEditor
+                    mediaType={activeRenameTab}
+                    onMediaTypeChange={tab => setField('rename_media_tab', tab)}
+                    value={activeRenameFormat}
+                    onChange={next =>
+                      setField(activeRenameTab === 'tv' ? 'tv_rename_format' : 'movie_rename_format', next)
+                    }
+                    serverPreview={{
+                      loading: renamePreviewQ.isFetching,
+                      error:
+                        renamePreviewQ.data?.success === false
+                          ? renamePreviewQ.data.message || 'Jinja2 模板语法有误'
+                          : undefined,
+                      name: renamePreviewQ.data?.name,
+                    }}
+                  />
+                </Suspense>
               </div>
             </div>
           </SettingSectionCard>
@@ -4086,183 +4115,231 @@ export default function SettingsPage() {
         </div>
       )}
 
-      {/* ==================== 独立实例配置弹窗与工具弹窗 ==================== */}
+      {/* ==================== 独立实例配置弹窗与工具弹窗（全部按需懒加载） ==================== */}
 
-      <DownloaderModal
-        open={dlModal.open}
-        initial={dlModal.item}
-        isNew={dlModal.index < 0}
-        saving={savingSection === 'dl-modal'}
-        onOpenChange={open => setDlModal(prev => ({ ...prev, open }))}
-        onSave={handleSaveDownloader}
-      />
+      {dlModal.open && (
+        <Suspense fallback={null}>
+          <LazyDownloaderModal
+            open={dlModal.open}
+            initial={dlModal.item}
+            isNew={dlModal.index < 0}
+            saving={savingSection === 'dl-modal'}
+            onOpenChange={open => setDlModal(prev => ({ ...prev, open }))}
+            onSave={handleSaveDownloader}
+          />
+        </Suspense>
+      )}
 
-      <MediaServerModal
-        open={msModal.open}
-        initial={msModal.item}
-        isNew={msModal.index < 0}
-        saving={savingSection === 'ms-modal'}
-        plexLocalRefresh={Boolean(cfg.plex_local_refresh)}
-        onOpenChange={open => setMsModal(prev => ({ ...prev, open }))}
-        onSave={handleSaveMediaServer}
-        onNavigateSyncDelete={() => {
-          setMsModal({ open: false, index: -1, item: null })
-          navigate('/cloud?tab=sync-delete')
-        }}
-      />
+      {msModal.open && (
+        <Suspense fallback={null}>
+          <LazyMediaServerModal
+            open={msModal.open}
+            initial={msModal.item}
+            isNew={msModal.index < 0}
+            saving={savingSection === 'ms-modal'}
+            plexLocalRefresh={Boolean(cfg.plex_local_refresh)}
+            onOpenChange={open => setMsModal(prev => ({ ...prev, open }))}
+            onSave={handleSaveMediaServer}
+            onNavigateSyncDelete={() => {
+              setMsModal({ open: false, index: -1, item: null })
+              navigate('/cloud?tab=sync-delete')
+            }}
+          />
+        </Suspense>
+      )}
 
-      <StorageModal
-        open={storageModal.open}
-        initial={storageModal.item}
-        isNew={storageModal.index < 0}
-        saving={savingSection === 'storage-modal'}
-        onOpenChange={open => setStorageModal(prev => ({ ...prev, open }))}
-        onSave={handleSaveStorage}
-        onCloudAuthorized={() => {
-          void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
-          void queryClient.invalidateQueries({ queryKey: ['dashboard', 'storage'] })
-          void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u115'] })
-          void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
-        }}
-      />
+      {storageModal.open && (
+        <Suspense fallback={null}>
+          <LazyStorageModal
+            open={storageModal.open}
+            initial={storageModal.item}
+            isNew={storageModal.index < 0}
+            saving={savingSection === 'storage-modal'}
+            onOpenChange={open => setStorageModal(prev => ({ ...prev, open }))}
+            onSave={handleSaveStorage}
+            onCloudAuthorized={() => {
+              void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
+              void queryClient.invalidateQueries({ queryKey: ['dashboard', 'storage'] })
+              void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u115'] })
+              void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
+            }}
+          />
+        </Suspense>
+      )}
 
-      <NotificationChannelModal
-        open={notifModal.open}
-        initial={notifModal.item}
-        isNew={notifModal.index < 0}
-        saving={savingSection === 'notif-modal'}
-        onOpenChange={open => setNotifModal(prev => ({ ...prev, open }))}
-        onSave={handleSaveNotification}
-        onTest={handleTestNotification}
-      />
+      {notifModal.open && (
+        <Suspense fallback={null}>
+          <LazyNotificationChannelModal
+            open={notifModal.open}
+            initial={notifModal.item}
+            isNew={notifModal.index < 0}
+            saving={savingSection === 'notif-modal'}
+            onOpenChange={open => setNotifModal(prev => ({ ...prev, open }))}
+            onSave={handleSaveNotification}
+            onTest={handleTestNotification}
+          />
+        </Suspense>
+      )}
 
-      <FilterRuleGroupModal
-        open={filterModal.open}
-        initial={filterModal.item}
-        isNew={filterModal.index < 0}
-        saving={savingSection === 'filter-modal'}
-        customRules={customRules}
-        onOpenChange={open => setFilterModal(prev => ({ ...prev, open }))}
-        onSave={handleSaveFilterProfile}
-      />
+      {filterModal.open && (
+        <Suspense fallback={null}>
+          <LazyFilterRuleGroupModal
+            open={filterModal.open}
+            initial={filterModal.item}
+            isNew={filterModal.index < 0}
+            saving={savingSection === 'filter-modal'}
+            customRules={customRules}
+            onOpenChange={open => setFilterModal(prev => ({ ...prev, open }))}
+            onSave={handleSaveFilterProfile}
+          />
+        </Suspense>
+      )}
 
-      <SubscribeCategoryRuleModal
-        open={subCatModal.open}
-        initial={subCatModal.item}
-        isNew={subCatModal.index < 0}
-        saving={savingSubAutoFill}
-        canMoveUp={subCatModal.index > 0}
-        canMoveDown={subCatModal.index >= 0 && subCatModal.index < subCategoryRules.length - 1}
-        categoryOptionsByType={categoryOptionsByType}
-        categoryConfigLoaded={Boolean(categoryConfigQ.data?.loaded)}
-        ruleGroupNames={ruleGroupNames}
-        sites={sitesQ.data || []}
-        downloaders={downloaders.map(d => d.name).filter(Boolean)}
-        directoryPresets={downloadDirectoryPresets}
-        onOpenChange={open => setSubCatModal(prev => ({ ...prev, open }))}
-        onSave={async next => {
-          const nextList = [...subCategoryRules]
-          if (subCatModal.index >= 0) nextList[subCatModal.index] = next
-          else nextList.push(next)
-          const ok = await persistSubCategoryRules(
-            nextList,
-            `已保存分类自动填充规则（${next.categories.join('、') || next.type}）`,
-          )
-          if (ok) {
-            setSubCatModal({ open: false, index: -1, item: null })
-          }
-        }}
-        onDelete={async () => {
-          if (subCatModal.index < 0) return
-          const nextList = subCategoryRules.filter((_, i) => i !== subCatModal.index)
-          const ok = await persistSubCategoryRules(nextList, '已删除分类自动填充规则')
-          if (ok) {
-            setSubCatModal({ open: false, index: -1, item: null })
-          }
-        }}
-        onMove={async delta => {
-          const from = subCatModal.index
-          const target = from + delta
-          if (from < 0 || target < 0 || target >= subCategoryRules.length) return
-          const nextList = [...subCategoryRules]
-          const [moved] = nextList.splice(from, 1)
-          nextList.splice(target, 0, moved)
-          const ok = await persistSubCategoryRules(nextList, '已更新分类规则优先级')
-          if (ok) {
-            setSubCatModal(prev => ({ ...prev, index: target, item: moved }))
-          }
-        }}
-      />
+      {subCatModal.open && (
+        <Suspense fallback={null}>
+          <LazySubscribeCategoryRuleModal
+            open={subCatModal.open}
+            initial={subCatModal.item}
+            isNew={subCatModal.index < 0}
+            saving={savingSubAutoFill}
+            canMoveUp={subCatModal.index > 0}
+            canMoveDown={subCatModal.index >= 0 && subCatModal.index < subCategoryRules.length - 1}
+            categoryOptionsByType={categoryOptionsByType}
+            categoryConfigLoaded={Boolean(categoryConfigQ.data?.loaded)}
+            ruleGroupNames={ruleGroupNames}
+            sites={sitesQ.data || []}
+            downloaders={downloaders.map(d => d.name).filter(Boolean)}
+            directoryPresets={downloadDirectoryPresets}
+            onOpenChange={open => setSubCatModal(prev => ({ ...prev, open }))}
+            onSave={async next => {
+              const nextList = [...subCategoryRules]
+              if (subCatModal.index >= 0) nextList[subCatModal.index] = next
+              else nextList.push(next)
+              const ok = await persistSubCategoryRules(
+                nextList,
+                `已保存分类自动填充规则（${next.categories.join('、') || next.type}）`,
+              )
+              if (ok) {
+                setSubCatModal({ open: false, index: -1, item: null })
+              }
+            }}
+            onDelete={async () => {
+              if (subCatModal.index < 0) return
+              const nextList = subCategoryRules.filter((_, i) => i !== subCatModal.index)
+              const ok = await persistSubCategoryRules(nextList, '已删除分类自动填充规则')
+              if (ok) {
+                setSubCatModal({ open: false, index: -1, item: null })
+              }
+            }}
+            onMove={async delta => {
+              const from = subCatModal.index
+              const target = from + delta
+              if (from < 0 || target < 0 || target >= subCategoryRules.length) return
+              const nextList = [...subCategoryRules]
+              const [moved] = nextList.splice(from, 1)
+              nextList.splice(target, 0, moved)
+              const ok = await persistSubCategoryRules(nextList, '已更新分类规则优先级')
+              if (ok) {
+                setSubCatModal(prev => ({ ...prev, index: target, item: moved }))
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
-      <AdvancedSettingsModal
-        open={advancedModal.open}
-        initialTab={advancedModal.tab}
-        envData={envQ.data || {}}
-        saving={savingSection === 'advanced'}
-        onOpenChange={open => setAdvancedModal(prev => ({ ...prev, open }))}
-        onSave={handleSaveAdvanced}
-      />
+      {advancedModal.open && (
+        <Suspense fallback={null}>
+          <LazyAdvancedSettingsModal
+            open={advancedModal.open}
+            initialTab={advancedModal.tab}
+            envData={envQ.data || {}}
+            saving={savingSection === 'advanced'}
+            onOpenChange={open => setAdvancedModal(prev => ({ ...prev, open }))}
+            onSave={handleSaveAdvanced}
+          />
+        </Suspense>
+      )}
 
-      <CategoryYamlModal open={categoryModalOpen} onOpenChange={setCategoryModalOpen} />
-      <FilterPkModal open={filterPkModalOpen} ruleGroups={ruleGroupNames} onOpenChange={setFilterPkModalOpen} />
-      <NeoLexSandboxModal open={neolexModalOpen} onOpenChange={setNeolexModalOpen} />
+      {categoryModalOpen && (
+        <Suspense fallback={null}>
+          <LazyCategoryYamlModal open={categoryModalOpen} onOpenChange={setCategoryModalOpen} />
+        </Suspense>
+      )}
+      {filterPkModalOpen && (
+        <Suspense fallback={null}>
+          <LazyFilterPkModal open={filterPkModalOpen} ruleGroups={ruleGroupNames} onOpenChange={setFilterPkModalOpen} />
+        </Suspense>
+      )}
+      {neolexModalOpen && (
+        <Suspense fallback={null}>
+          <LazyNeoLexSandboxModal open={neolexModalOpen} onOpenChange={setNeolexModalOpen} />
+        </Suspense>
+      )}
 
-      <RuleShareModal
-        open={ruleShareModal.open}
-        mode={ruleShareModal.mode}
-        profiles={filterProfiles}
-        customRules={customRules}
-        saving={savingSection === 'rule-share'}
-        onOpenChange={open => setRuleShareModal(prev => ({ ...prev, open }))}
-        onImport={async ({ profiles: importedProfiles, customRules: importedCustom }) => {
-          setSavingSection('rule-share')
-          try {
-            const tasks: Promise<unknown>[] = []
-            let nextProfiles = filterProfiles
-            let nextCustom = customRules
-            if (importedProfiles.length > 0) {
-              const map = new Map(filterProfiles.map(p => [p.name, p]))
-              for (const p of importedProfiles) map.set(p.name, p)
-              nextProfiles = Array.from(map.values())
-              tasks.push(api.post('system/setting/StructuredFilterProfiles', nextProfiles))
-            }
-            if (importedCustom.length > 0) {
-              const map = new Map(customRules.map(r => [r.id, r]))
-              for (const r of importedCustom) map.set(r.id, r)
-              nextCustom = Array.from(map.values())
-              tasks.push(api.post('system/setting/CustomFilterRules', nextCustom))
-            }
-            await Promise.all(tasks)
-            setFilterProfiles(nextProfiles)
-            setCustomRules(nextCustom)
-            setRuleShareModal(prev => ({ ...prev, open: false }))
-            toast.success(
-              `已导入 ${importedProfiles.length} 个规则组${importedCustom.length > 0 ? `、${importedCustom.length} 条自定义规则` : ''}`,
-            )
-            void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
-          } catch (err) {
-            toast.error(err instanceof Error ? err.message : '导入过滤规则失败')
-          } finally {
-            setSavingSection(null)
-          }
-        }}
-      />
+      {ruleShareModal.open && (
+        <Suspense fallback={null}>
+          <LazyRuleShareModal
+            open={ruleShareModal.open}
+            mode={ruleShareModal.mode}
+            profiles={filterProfiles}
+            customRules={customRules}
+            saving={savingSection === 'rule-share'}
+            onOpenChange={open => setRuleShareModal(prev => ({ ...prev, open }))}
+            onImport={async ({ profiles: importedProfiles, customRules: importedCustom }) => {
+              setSavingSection('rule-share')
+              try {
+                const tasks: Promise<unknown>[] = []
+                let nextProfiles = filterProfiles
+                let nextCustom = customRules
+                if (importedProfiles.length > 0) {
+                  const map = new Map(filterProfiles.map(p => [p.name, p]))
+                  for (const p of importedProfiles) map.set(p.name, p)
+                  nextProfiles = Array.from(map.values())
+                  tasks.push(api.post('system/setting/StructuredFilterProfiles', nextProfiles))
+                }
+                if (importedCustom.length > 0) {
+                  const map = new Map(customRules.map(r => [r.id, r]))
+                  for (const r of importedCustom) map.set(r.id, r)
+                  nextCustom = Array.from(map.values())
+                  tasks.push(api.post('system/setting/CustomFilterRules', nextCustom))
+                }
+                await Promise.all(tasks)
+                setFilterProfiles(nextProfiles)
+                setCustomRules(nextCustom)
+                setRuleShareModal(prev => ({ ...prev, open: false }))
+                toast.success(
+                  `已导入 ${importedProfiles.length} 个规则组${importedCustom.length > 0 ? `、${importedCustom.length} 条自定义规则` : ''}`,
+                )
+                void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
+              } catch (err) {
+                toast.error(err instanceof Error ? err.message : '导入过滤规则失败')
+              } finally {
+                setSavingSection(null)
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
-      <NotificationTemplateDialog
-        open={notifTemplateModal.open}
-        templateType={notifTemplateModal.type}
-        fallbackTemplates={notificationTemplates}
-        onOpenChange={open => setNotifTemplateModal(prev => ({ ...prev, open }))}
-        onSaved={payload => {
-          setNotificationTemplates(prev =>
-            normalizeNotificationTemplates({
-              ...prev,
-              [payload.templateType]: payload.rawTemplate || payload.plainTemplate,
-            }),
-          )
-          void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
-        }}
-      />
+      {notifTemplateModal.open && (
+        <Suspense fallback={null}>
+          <LazyNotificationTemplateDialog
+            open={notifTemplateModal.open}
+            templateType={notifTemplateModal.type}
+            fallbackTemplates={notificationTemplates}
+            onOpenChange={open => setNotifTemplateModal(prev => ({ ...prev, open }))}
+            onSaved={payload => {
+              setNotificationTemplates(prev =>
+                normalizeNotificationTemplates({
+                  ...prev,
+                  [payload.templateType]: payload.rawTemplate || payload.plainTemplate,
+                }),
+              )
+              void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
+            }}
+          />
+        </Suspense>
+      )}
 
       <DangerConfirmDialog
         open={Boolean(pendingDelete)}
