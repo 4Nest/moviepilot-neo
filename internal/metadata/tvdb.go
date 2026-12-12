@@ -86,6 +86,29 @@ func (c *TVDBClient) SetAPIKey(apiKey string) {
 	c.mu.Unlock()
 }
 
+// SetHTTPClient 并发安全地热替换 TVDB HTTP 客户端（用于实时应用代理变更）。
+func (c *TVDBClient) SetHTTPClient(hc *http.Client) {
+	if c == nil {
+		return
+	}
+	if hc == nil {
+		hc = &http.Client{Timeout: 20 * time.Second}
+	}
+	c.mu.Lock()
+	c.client = hc
+	c.mu.Unlock()
+}
+
+func (c *TVDBClient) httpClientSnapshot() *http.Client {
+	c.mu.Lock()
+	hc := c.client
+	c.mu.Unlock()
+	if hc == nil {
+		return &http.Client{Timeout: 20 * time.Second}
+	}
+	return hc
+}
+
 func (c *TVDBClient) ensureToken(ctx context.Context, forceRefresh bool) (string, error) {
 	if !c.IsConfigured() {
 		return "", errors.New("TVDB API Key 未配置")
@@ -117,7 +140,12 @@ func (c *TVDBClient) ensureToken(ctx context.Context, forceRefresh bool) (string
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := c.client.Do(req)
+	// token 已持有 c.mu.Lock()，直接读取当前 c.client 避免锁重入
+	cli := c.client
+	if cli == nil {
+		cli = &http.Client{Timeout: 20 * time.Second}
+	}
+	resp, err := cli.Do(req)
 	if err != nil {
 		return "", errors.New("TVDB 登录请求连接失败")
 	}
@@ -163,7 +191,7 @@ func (c *TVDBClient) getJSON(ctx context.Context, reqPath string, query url.Valu
 		req.Header.Set("Authorization", "Bearer "+tok)
 		req.Header.Set("Accept", "application/json")
 
-		resp, err := c.client.Do(req)
+		resp, err := c.httpClientSnapshot().Do(req)
 		if err != nil {
 			return fmt.Errorf("TVDB 请求失败: %s", reqPath)
 		}

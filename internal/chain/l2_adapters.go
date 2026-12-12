@@ -21,6 +21,10 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
 )
 
+// ErrTorrentAlreadyInDownloader 表示种子已存在于目标下载器中。
+// 订阅链路应据此补建在途租约并跳过重复广播「开始下载」通知；工作流链路则据此记为防重跳过。
+var ErrTorrentAlreadyInDownloader = errors.New("种子已存在于下载器")
+
 // MetadataAggregatorAdapter 将 L2 metadata.Aggregator 适配为 L3 chain.MetadataGateway。
 type MetadataAggregatorAdapter struct {
 	agg  *metadata.Aggregator
@@ -467,37 +471,51 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 		}
 	}
 
-	// 写入存量 downloadhistory，确保下载管理海报展示与下载完成整理精准关联 tmdbid
+	// 写入存量 downloadhistory，确保下载管理海报展示与下载完成整理精准关联 tmdbid；
+	// 若种子已存在于下载器且 downloadhistory 已有该 hash 记录，跳过重复插入避免刷出重复行。
 	if d.db != nil && sub != nil {
-		seasonsStr := ""
-		if sub.Type == domain.MediaTypeTV && sub.Season > 0 {
-			seasonsStr = fmt.Sprintf("S%02d", sub.Season)
+		skipHistInsert := false
+		if res != nil && res.AlreadyExists && dlHash != "" {
+			if existingHist, herr := d.db.GetDownloadHistoryByHashes(ctx, []string{dlHash}); herr == nil {
+				if _, found := existingHist[strings.ToLower(dlHash)]; found {
+					skipHistInsert = true
+				}
+			}
 		}
-		histPath := savePath
-		if histPath == "" {
-			histPath = "/"
+		if !skipHistInsert {
+			seasonsStr := ""
+			if sub.Type == domain.MediaTypeTV && sub.Season > 0 {
+				seasonsStr = fmt.Sprintf("S%02d", sub.Season)
+			}
+			histPath := savePath
+			if histPath == "" {
+				histPath = "/"
+			}
+			img := strings.TrimSpace(sub.Backdrop)
+			if img == "" {
+				img = strings.TrimSpace(sub.Poster)
+			}
+			_, _ = d.db.InsertDownloadHistory(ctx, &db.DownloadHistoryRow{
+				Path:               histPath,
+				Type:               string(sub.Type),
+				Title:              sub.Name,
+				Year:               sub.Year,
+				TMDBID:             sub.TMDBID,
+				Seasons:            seasonsStr,
+				Image:              img,
+				Poster:             strings.TrimSpace(sub.Poster),
+				Downloader:         dlName,
+				DownloadHash:       dlHash,
+				TorrentName:        firstNonEmptyStr(tor.Title, res.Name),
+				TorrentDescription: tor.Description,
+				TorrentSite:        tor.SiteName,
+				Username:           sub.Username,
+				Channel:            "Subscribe",
+			})
 		}
-		img := strings.TrimSpace(sub.Backdrop)
-		if img == "" {
-			img = strings.TrimSpace(sub.Poster)
-		}
-		_, _ = d.db.InsertDownloadHistory(ctx, &db.DownloadHistoryRow{
-			Path:               histPath,
-			Type:               string(sub.Type),
-			Title:              sub.Name,
-			Year:               sub.Year,
-			TMDBID:             sub.TMDBID,
-			Seasons:            seasonsStr,
-			Image:              img,
-			Poster:             strings.TrimSpace(sub.Poster),
-			Downloader:         dlName,
-			DownloadHash:       dlHash,
-			TorrentName:        firstNonEmptyStr(tor.Title, res.Name),
-			TorrentDescription: tor.Description,
-			TorrentSite:        tor.SiteName,
-			Username:           sub.Username,
-			Channel:            "Subscribe",
-		})
+	}
+	if res != nil && res.AlreadyExists {
+		return dlHash, ErrTorrentAlreadyInDownloader
 	}
 	return dlHash, nil
 }

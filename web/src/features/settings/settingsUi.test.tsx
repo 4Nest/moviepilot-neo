@@ -449,17 +449,10 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     })
     await waitFor(() => expect(screen.queryByText(/项未保存更改/)).toBeNull())
 
-    // 4. 规则 Tab：自定义识别词 + 语法速查折叠提示
+    // 4. 规则 Tab：统一收口为过滤规则组工作台（不再重复渲染自定义识别词卡片，词表归口顶栏「工具 → 自定义词表」）
     fireEvent.click(screen.getByRole('tab', { name: '规则' }))
-    expect(await screen.findByText('自定义识别词（NeoLex v2）')).toBeTruthy()
-    const syntaxBtn = screen.getByRole('button', { name: /语法速查/ })
-    expect(syntaxBtn.getAttribute('aria-expanded')).toBe('false')
-    expect(screen.queryByText(/被替换文本/)).toBeNull()
-    fireEvent.click(syntaxBtn)
-    expect(syntaxBtn.getAttribute('aria-expanded')).toBe('true')
-    expect(await screen.findByText(/被替换文本/)).toBeTruthy()
-    expect(screen.getByText(/修正绝对集数偏移/)).toBeTruthy()
-    expect(screen.getByText(/先替换后偏移/)).toBeTruthy()
+    expect(await screen.findByText('过滤规则组')).toBeTruthy()
+    expect(screen.queryByText('自定义识别词（NeoLex v2）')).toBeNull()
 
     // 5. 搜索 / 订阅 / 通知 Tab：即时生效标记展示清晰
     fireEvent.click(screen.getByRole('tab', { name: '搜索 & 下载' }))
@@ -1288,17 +1281,22 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
     })
   })
 
-  it('ToastViewport 固定在右下角并具备入场与关闭退场动画', async () => {
+  it('ToastViewport 固定在顶部居中避免遮挡右下角操作区，支持同文案去重与退场动画', async () => {
     useToastStore.setState({ items: [] })
     render(<ToastViewport />)
     toast.success('整理任务已完成', '已写入 115 与 STRM')
+    // 相同文案连续触发应原地去重刷新，不堆叠多条遮屏
+    toast.success('整理任务已完成', '已写入 115 与 STRM')
 
     const viewport = await screen.findByTestId('toast-viewport')
-    expect(viewport.className).toContain('bottom-4')
-    expect(viewport.className).toContain('right-4')
-    expect(viewport.className).not.toContain('top-4')
+    expect(viewport.className).toContain('top-2.5')
+    expect(viewport.className).toContain('left-1/2')
+    expect(viewport.className).not.toContain('bottom-4')
+    expect(viewport.className).not.toContain('right-4')
 
-    const card = screen.getByRole('status')
+    const cards = screen.getAllByRole('status')
+    expect(cards.length).toBe(1)
+    const card = cards[0]
     expect(card.className).toContain('mp-anim-toast-in')
     expect(card.getAttribute('data-toast-state')).toBe('open')
 
@@ -1786,5 +1784,159 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     const urlInput = screen.getByPlaceholderText('http://192.168.1.10:8096')
     fireEvent.change(urlInput, { target: { value: 'http://10.9.9.9:8096' } })
     expect(await screen.findByText('从媒体服填入')).toBeTruthy()
+  })
+
+  it('设置中心默认订阅/洗版规则组采用单轨有序队列：全选时零重复展示，移出后才出现底部添加区', async () => {
+    vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+      if (url === 'system/setting/StructuredFilterProfiles') {
+        return {
+          data: {
+            value: [
+              { name: '全局前置', is_pre_filter: true, enabled: true, media_type: '', category: '' },
+              { name: '华语电影', enabled: true, media_type: '电影', category: '华语电影,现场' },
+              { name: '日番', enabled: true, media_type: '电视剧', category: '日番' },
+            ],
+          },
+        }
+      }
+      if (url === 'system/setting/SubscribeFilterRuleGroups') {
+        return { data: { value: ['全局前置', '华语电影', '日番'] } }
+      }
+      if (url === 'system/setting/BestVersionFilterRuleGroups') {
+        return { data: { value: ['全局前置', '华语电影'] } }
+      }
+      if (url === 'system/setting/SearchFilterRuleGroups') {
+        return { data: { value: [] } }
+      }
+      if (url === 'site/') return []
+      return { data: {} }
+    }) as any)
+
+    renderSettings('/settings?tab=subscribe')
+
+    const subList = await screen.findByRole('list', { name: '默认订阅规则组生效顺位' })
+    // 1. 全选 3 项时：每个规则组名在队列中仅出现 1 次，且不再出现旧的「生效顺位：」嵌套重复盒
+    expect(screen.queryByText('生效顺位：')).toBeNull()
+    expect(subList.querySelectorAll('li').length).toBe(3)
+    expect(subList.textContent).toContain('前置')
+    expect(subList.textContent).toContain('华语电影·现场')
+
+    // 2. 下移第一项「全局前置」后顺位变更为 华语电影 -> 全局前置 -> 日番
+    fireEvent.click(subList.querySelector('button[aria-label="下移 全局前置"]')!)
+    await waitFor(() => {
+      const texts = Array.from(subList.querySelectorAll('li')).map(li => li.textContent || '')
+      expect(texts[0]).toContain('华语电影')
+      expect(texts[1]).toContain('全局前置')
+    })
+
+    // 3. 移出「日番」后，队列剩 2 项，并在容器底部出现「添加：」按钮供一键加回
+    fireEvent.click(subList.querySelector('button[aria-label="移出 日番"]')!)
+    await waitFor(() => {
+      expect(subList.querySelectorAll('li').length).toBe(2)
+    })
+    const pickerRoot = subList.parentElement!
+    expect(pickerRoot.textContent).toContain('添加：')
+    const reAddBtn = Array.from(pickerRoot.querySelectorAll('button')).find(b => b.textContent?.trim() === '日番')
+    expect(reAddBtn).toBeTruthy()
+    fireEvent.click(reAddBtn!)
+    await waitFor(() => {
+      expect(subList.querySelectorAll('li').length).toBe(3)
+      expect(pickerRoot.textContent).not.toContain('添加：')
+    })
+  })
+
+  it('订阅规则自动填充完整回显原版 SubscribeCategoryRules 与 SubscribeDownloadBackfill 存量数据', async () => {
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true } as any)
+    vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+      if (url === 'system/setting/SubscribeCategoryRules') {
+        return {
+          data: {
+            value: [
+              {
+                id: 'mula9in0-cdjofd',
+                enabled: true,
+                type: '电视剧',
+                categories: ['国产剧'],
+                resolution: '4K|2160p|x2160',
+                effect: 'Dolby[\\s.]+Vision|DOVI|[\\s.]+DV[\\s.]+',
+                include: 'ADWeb',
+                sites: [3],
+              },
+              {
+                id: 'mv2k8jdu-i7i7sl',
+                enabled: true,
+                type: '电视剧',
+                categories: ['综艺'],
+                include: 'ADWeb',
+                sites: [3],
+              },
+            ],
+          },
+        }
+      }
+      if (url === 'system/setting/SubscribeDownloadBackfill') {
+        return { data: { value: ['resolution', 'quality', 'effect', 'include', 'sites'] } }
+      }
+      if (url === 'media/category/config') {
+        return {
+          data: {
+            movie_order: ['华语电影', '外语电影', '动画电影'],
+            tv_order: ['国产剧', '综艺', '日番', '国漫', '欧美剧'],
+          },
+        }
+      }
+      if (url === 'site') {
+        return [
+          { id: 1, name: '观众', domain: 'audiences.me', public: 0, is_active: true },
+          { id: 3, name: '我堡', domain: 'ourbits.club', public: 0, is_active: true },
+        ]
+      }
+      if (url === 'system/setting/StructuredFilterProfiles') {
+        return { data: { value: [{ name: '国产剧与综艺', enabled: true }] } }
+      }
+      if (url === 'system/setting/Downloaders') {
+        return { data: { value: [{ name: 'qB-Main', type: 'qbittorrent', enabled: true, config: {} }] } }
+      }
+      return { data: {} }
+    }) as any)
+
+    renderSettings('/settings?tab=subscribe')
+
+    // 1. 存量规则卡片直接以二级分类作标题，并人性化展示全部覆盖项（4K / DoVi / ADWeb / 我堡）
+    expect(await screen.findByText('国产剧')).toBeTruthy()
+    expect(screen.getByText('综艺')).toBeTruthy()
+    expect(screen.getByText('4K / 2160p')).toBeTruthy()
+    expect(screen.getByText('杜比视界 (DoVi)')).toBeTruthy()
+    expect(screen.getAllByText('包含 ADWeb').length).toBe(2)
+    expect(screen.getAllByText('我堡').length).toBeGreaterThanOrEqual(2)
+
+    // 2. 点击「国产剧」卡片打开编辑弹窗：三段结构完整回显，含删除与优先级调整按钮
+    fireEvent.click(screen.getByText('国产剧'))
+    expect(await screen.findByText('编辑分类自动填充规则')).toBeTruthy()
+    expect(screen.getByText('适用分类')).toBeTruthy()
+    expect(screen.getByText('资源规格与过滤条件')).toBeTruthy()
+    expect(screen.getByText('下载目标')).toBeTruthy()
+    expect((screen.getByPlaceholderText('如：ADWeb|FRDS 或 中字') as HTMLInputElement).value).toBe('ADWeb')
+    expect(screen.getByRole('button', { name: '删除分类自动填充规则' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '下移优先级' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+
+    // 3. 下载后自动回填：从 SubscribeDownloadBackfill 精准回显 5/6，点击「流媒体平台」即时写入并原地展示「✓ 已保存」（不弹全局 Toast 遮挡操作区）
+    useToastStore.setState({ items: [] })
+    const webSourceBtn = await screen.findByRole('button', { name: '流媒体平台' })
+    expect(webSourceBtn.getAttribute('aria-pressed')).toBe('false')
+    fireEvent.click(webSourceBtn)
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('system/setting/SubscribeDownloadBackfill', [
+        'resolution',
+        'quality',
+        'effect',
+        'include',
+        'sites',
+        'web_source',
+      ])
+    })
+    expect(await screen.findByText('✓ 已保存')).toBeTruthy()
+    expect(useToastStore.getState().items.length).toBe(0)
   })
 })

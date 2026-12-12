@@ -1167,3 +1167,111 @@ func BenchmarkNeoWarpHeadFast200(b *testing.B) {
 	}
 }
 
+func TestNeoWarpWebBrowserTranscodeFallbackAndCacheBust(t *testing.T) {
+	store := newStubStrmStore()
+	_ = store.UpsertStrmRecord(context.Background(), &domain.StrmRecord{
+		StrmPath:     "/media/strm/test/demo.strm",
+		MediaRelPath: "test/demo.mkv",
+		StorageSlug:  "u115",
+		PickCode:     "pc_hdr_demo",
+		FileSize:     4_000_000_000,
+	})
+	_ = store.UpsertStrmMediaInfo(context.Background(), &domain.StrmMediaInfo{
+		StorageSlug:  "u115",
+		MediaKey:     "pc_hdr_demo",
+		MediaRelPath: "test/demo.mkv",
+		Container:    "mkv",
+		FileSize:     4_000_000_000,
+		RuntimeTicks: 20_000_000_000,
+		Streams: []domain.MediaStream{
+			{Index: 0, Type: "Video", Codec: "hevc", Width: 3840, Height: 2160},
+			{Index: 1, Type: "Audio", Codec: "eac3"},
+		},
+	})
+
+	var gotAutoOpen string
+	var gotEnableTranscode string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/web/index.html"):
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("ETag", `"emby-idx"`)
+			_, _ = w.Write([]byte(`<!DOCTYPE html><html data-appversion="4.10.2.0"><head></head><body>ok</body></html>`))
+		case strings.Contains(r.URL.Path, "PlaybackInfo"):
+			gotAutoOpen = r.URL.Query().Get("AutoOpenLiveStream")
+			gotEnableTranscode = r.URL.Query().Get("EnableTranscoding")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"MediaSources": []map[string]any{
+					{
+						"Id":                   "mediasource_3001",
+						"Path":                 "http://127.0.0.1:4500/redirect/demo.mkv?pick_code=pc_hdr_demo&storage=u115",
+						"Protocol":             "Http",
+						"SupportsDirectPlay":   false,
+						"SupportsDirectStream": false,
+						"SupportsTranscoding":  true,
+						"DirectStreamUrl":      "/videos/3001/master.m3u8?MediaSourceId=mediasource_3001",
+						"TranscodingUrl":       "/videos/3001/master.m3u8?MediaSourceId=mediasource_3001",
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	reader := &stubMediaReader{
+		itemMeta: map[string]*domain.MediaServerItemMeta{
+			"3001": {ItemID: "3001", Path: "/media/strm/test/demo.strm"},
+		},
+	}
+	proxy, err := NewProxy(Config{
+		ServerName:              "emby-main",
+		ServerType:              "emby",
+		UpstreamURL:             upstream.URL,
+		BlockFFprobeOnHit:       true,
+		DisableTranscodeForStrm: true,
+		ModifyBaseHtmlPlayer:    true,
+		StrmStore:               store,
+		MediaReader:             reader,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+
+	// 1. 验证 index.html 自动带 data-appversion 缓存穿透后缀，无需手动 Ctrl+F5
+	idxReq := httptest.NewRequest(http.MethodGet, "/web/index.html", nil)
+	idxReq.Header.Set("If-None-Match", `"emby-idx"`)
+	idxW := httptest.NewRecorder()
+	proxy.ServeHTTP(idxW, idxReq)
+	if !strings.Contains(idxW.Body.String(), `data-appversion="4.10.2.0-neowarp2"`) {
+		t.Fatalf("index.html 未注入 data-appversion 破缓存后缀: %s", idxW.Body.String())
+	}
+
+	// 2. Emby Web 带 DeviceProfile 且上游认定须转码时，阻断 ffprobe 但保留 TranscodingUrl
+	pbBody := `{"DeviceProfile":{"DirectPlayProfiles":[{"Type":"Video","VideoCodec":"h264","AudioCodec":"aac"}]}}`
+	pbReq := httptest.NewRequest(http.MethodPost, "/emby/Items/3001/PlaybackInfo?AutoOpenLiveStream=true&EnableTranscoding=true", strings.NewReader(pbBody))
+	pbReq.Header.Set("X-Emby-Client", "Emby Web")
+	pbW := httptest.NewRecorder()
+	proxy.ServeHTTP(pbW, pbReq)
+	if pbW.Code != http.StatusOK {
+		t.Fatalf("Emby Web PlaybackInfo 异常: %d", pbW.Code)
+	}
+	if gotAutoOpen != "false" || gotEnableTranscode != "true" {
+		t.Fatalf("Emby Web 应仅阻断 AutoOpenLiveStream 并保留 EnableTranscoding=true，实际 AutoOpen=%q EnableTranscode=%q", gotAutoOpen, gotEnableTranscode)
+	}
+	var resp struct {
+		MediaSources []map[string]any `json:"MediaSources"`
+	}
+	_ = json.Unmarshal(pbW.Body.Bytes(), &resp)
+	ms := resp.MediaSources[0]
+	if ms["SupportsTranscoding"] != true || ms["SupportsDirectStream"] != false || strVal(ms["TranscodingUrl"]) == "" {
+		t.Fatalf("Emby Web 不兼容编码应保留 TranscodingUrl 兜底，实际=%+v", ms)
+	}
+	if streams, _ := ms["MediaStreams"].([]any); len(streams) != 2 {
+		t.Fatalf("转码兜底时仍应注入缓存 MediaStreams，实际=%+v", ms["MediaStreams"])
+	}
+}
+

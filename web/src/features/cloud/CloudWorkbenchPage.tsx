@@ -5,6 +5,7 @@ import {
   Check,
   Cloud,
   Cookie,
+  Copy,
   FileCode2,
   FolderOpen,
   FolderTree,
@@ -146,6 +147,39 @@ const DEFAULT_NEOWARP_FORM: NeoWarpConfigForm = {
   detail_preheat: true,
   subtitle_srt_to_ass: true,
 }
+
+// STRM 预设与可用变量标签（参照 Muvyo STRM 格式规范）
+const STRM_TEMPLATE_PRESETS = [
+  {
+    id: 'minimal',
+    label: '极简直读（推荐）',
+    desc: '省略冗余 path 与 storage，直接保留完整可读文件名',
+    template: '',
+  },
+  {
+    id: 'explicit_minimal',
+    label: '显式极简模板',
+    desc: '显式固定 URL 结构，便于直观查阅或按需微调参数',
+    template: '{{redirect_base}}/{{filename}}?pick_code={{pick_code}}&sig={{sig}}',
+  },
+  {
+    id: 'full_compat',
+    label: '全参数兼容',
+    desc: '额外附带 storage 与相对 path 兜底参数',
+    template: '{{redirect_base}}/{{filename}}?storage={{storage}}&pick_code={{pick_code}}&path={{path}}&sig={{sig}}',
+  },
+] as const
+
+const STRM_TEMPLATE_TOKENS = [
+  { token: '{{redirect_base}}', label: '反代基址' },
+  { token: '{{filename}}', label: '可读文件名' },
+  { token: '{{raw_filename}}', label: '原始文件名' },
+  { token: '{{pick_code}}', label: '提取码' },
+  { token: '{{sig}}', label: 'HMAC签名' },
+  { token: '{{storage}}', label: '存储标识' },
+  { token: '{{path}}', label: '相对路径' },
+  { token: '{{share_code}}', label: '分享码' },
+] as const
 
 const DEFAULT_STRM_POLICY: StrmPolicyForm = {
   strm_output_dir: '/media/strm',
@@ -654,6 +688,66 @@ export default function CloudWorkbenchPage() {
       void queryClient.invalidateQueries({ queryKey: ['mediaproxy'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '保存失败'),
+  })
+
+  const [strmDraftPreview, setStrmDraftPreview] = useState('')
+  const [strmRewriteResult, setStrmRewriteResult] = useState<{
+    total: number
+    updated: number
+    unchanged: number
+    skipped_missing: number
+    failed: number
+    duration_ms: number
+  } | null>(null)
+  const strmPreviewQ = useQuery({
+    queryKey: ['cloud', 'strm', 'preview', strmPolicy.strm_url_template],
+    queryFn: async () => {
+      const res: any = await api.get('cloud/strm/overview', { template: strmPolicy.strm_url_template })
+      return String(res?.data?.sample_strm_url || res?.sample_strm_url || '')
+    },
+    enabled: activeTab === 'settings' || activeTab === 'strm',
+  })
+
+  useEffect(() => {
+    if (typeof strmPreviewQ.data === 'string' && strmPreviewQ.data) {
+      setStrmDraftPreview(strmPreviewQ.data)
+    }
+  }, [strmPreviewQ.data])
+
+  const rewriteStrmMut = useMutation({
+    mutationFn: () =>
+      api.post<{
+        success?: boolean
+        message?: string
+        data?: {
+          stats?: {
+            total: number
+            updated: number
+            unchanged: number
+            skipped_missing: number
+            failed: number
+            duration_ms: number
+          }
+          sample_strm_url?: string
+        }
+      }>('cloud/strm/rewrite', {
+        save_template: true,
+        strm_url_template: strmPolicy.strm_url_template,
+      }),
+    onSuccess: res => {
+      const errMsg = getApiFailureMessage(res, '批量转换存量 STRM 失败')
+      if (errMsg) {
+        toast.error(errMsg)
+        return
+      }
+      if (res?.data?.stats) setStrmRewriteResult(res.data.stats)
+      if (res?.data?.sample_strm_url) setStrmDraftPreview(res.data.sample_strm_url)
+      setStrmBaseline(strmPolicy)
+      toast.success(res?.message || '存量 STRM 格式转换已完成（已保持修改时间不变）')
+      void queryClient.invalidateQueries({ queryKey: ['cloud', 'u115-rate-config'] })
+      void queryClient.invalidateQueries({ queryKey: ['cloud', 'strm'] })
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '转换失败'),
   })
 
   const saveStrmPolicyMut = useMutation({
@@ -2000,11 +2094,11 @@ export default function CloudWorkbenchPage() {
                     </div>
                   </div>
                   <div>
-                    <Label>STRM 访问基址 / URL 模板（留空自动生成）</Label>
+                    <Label>分类子库定时巡检（Cron）</Label>
                     <Input
-                      value={strmPolicy.strm_url_template}
-                      onChange={e => setStrmPolicy(prev => ({ ...prev, strm_url_template: e.target.value }))}
-                      placeholder="留空自动生成，如 http://192.168.2.110:4500/redirect"
+                      value={strmPolicy.audit_12libs_cron}
+                      onChange={e => setStrmPolicy(prev => ({ ...prev, audit_12libs_cron: e.target.value }))}
+                      placeholder="0 4 * * *"
                       className="font-mono text-xs"
                     />
                   </div>
@@ -2018,18 +2112,18 @@ export default function CloudWorkbenchPage() {
                     />
                   </div>
                   <div>
-                    <Label>分类子库定时巡检（Cron）</Label>
+                    <Label>STRM 访问基址（留空自动生成）</Label>
                     <Input
-                      value={strmPolicy.audit_12libs_cron}
-                      onChange={e => setStrmPolicy(prev => ({ ...prev, audit_12libs_cron: e.target.value }))}
-                      placeholder="0 4 * * *"
+                      value={strmPolicy.strm_url_template}
+                      onChange={e => setStrmPolicy(prev => ({ ...prev, strm_url_template: e.target.value }))}
+                      placeholder="留空自动生成，或使用下方格式模板"
                       className="font-mono text-xs"
                     />
                   </div>
                 </div>
 
                 <label className="mp-switch-card h-[36px] flex items-center justify-between gap-3 px-3 cursor-pointer select-none">
-                  <span className="text-[12.5px] font-medium text-[var(--fg-primary)] truncate">
+                  <span className="text-[12.5px] font-medium text-[var(--fg-primary)]">
                     上传 115 时伴生外挂字幕同步至 STRM 同目录
                   </span>
                   <Switch
@@ -2040,6 +2134,163 @@ export default function CloudWorkbenchPage() {
               </div>
             </section>
           </div>
+
+          {/* 3.5 STRM 命名与直链格式（Muvyo 风格自定义模板 + 变量插入 + 实时预览 + 保 mtime 一键转换） */}
+          <section className="mp-setting-card overflow-hidden">
+            <header className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-[18px] py-3.5 border-b border-[var(--mp-hairline)]">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="h-[34px] w-[34px] rounded-[9px] shrink-0 flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent-primary)]">
+                  <FileCode2 className="h-[17px] w-[17px]" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
+                    STRM 命名与直链格式
+                  </h2>
+                  <p className="mt-0.5 text-xs text-[var(--fg-muted)]">
+                    自定义 .strm 写入 URL 模板或一键将存量文件原子转为新格式（严格保留原文件修改时间）
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={rewriteStrmMut.isPending}
+                  onClick={() => rewriteStrmMut.mutate()}
+                  title="保存当前格式并原地原子重写存量 .strm（保留原有 mtime 不触发 Emby 全库重扫）"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  转换存量 STRM
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  loading={saveStrmPolicyMut.isPending}
+                  onClick={() => saveStrmPolicyMut.mutate()}
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  保存格式
+                </Button>
+              </div>
+            </header>
+
+            <div className="p-4 sm:p-[18px] grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+              <div className="xl:col-span-7 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {STRM_TEMPLATE_PRESETS.map(preset => {
+                    const active = strmPolicy.strm_url_template.trim() === preset.template
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        onClick={() => setStrmPolicy(prev => ({ ...prev, strm_url_template: preset.template }))}
+                        title={preset.desc}
+                        className={cn(
+                          'rounded-lg px-3 py-2 text-left transition-colors cursor-pointer border',
+                          active
+                            ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/45 text-[var(--accent-text)]'
+                            : 'bg-[var(--surface-recessed)] border-[var(--mp-hairline)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)]',
+                        )}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="text-[12px] font-semibold truncate">{preset.label}</span>
+                          {active && <Check className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] truncate">{preset.desc}</div>
+                      </button>
+                    )
+                  })}
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <Label className="mb-0">URL 模板表达式（留空默认输出精简直读直链）</Label>
+                    {strmPolicy.strm_url_template.includes('{{') &&
+                      !strmPolicy.strm_url_template.includes('{{sig}}') && (
+                        <span className="text-[11px] text-[var(--status-warn)]">
+                          建议包含 {'{{sig}}'} 以通过重定向签名校验
+                        </span>
+                      )}
+                  </div>
+                  <Input
+                    value={strmPolicy.strm_url_template}
+                    onChange={e => setStrmPolicy(prev => ({ ...prev, strm_url_template: e.target.value }))}
+                    placeholder="留空默认极简直链；点击下方变量或选择上方预设快速填充"
+                    className="font-mono text-xs"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-[var(--fg-muted)] mr-0.5">可用变量：</span>
+                  {STRM_TEMPLATE_TOKENS.map(item => (
+                    <button
+                      key={item.token}
+                      type="button"
+                      onClick={() =>
+                        setStrmPolicy(prev => {
+                          const cur = prev.strm_url_template.trim()
+                          const baseInit = cur || '{{redirect_base}}/{{filename}}?pick_code={{pick_code}}&sig={{sig}}'
+                          if (baseInit.includes(item.token)) {
+                            return { ...prev, strm_url_template: baseInit }
+                          }
+                          return { ...prev, strm_url_template: `${cur}${item.token}` }
+                        })
+                      }
+                      title={`点击插入 ${item.token}（${item.label}）`}
+                      className="h-6 px-2 rounded-md border border-[var(--mp-hairline)] bg-[var(--surface-recessed)] hover:bg-[var(--tile-hover-bg)] text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] inline-flex items-center gap-1 cursor-pointer transition-colors"
+                    >
+                      <code className="font-mono text-[var(--accent-text)]">{item.token}</code>
+                      <span className="text-[10.5px] text-[var(--fg-muted)]">{item.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="xl:col-span-5 mp-well p-3.5 space-y-2.5 flex flex-col justify-between">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                    <span className="font-medium text-[var(--fg-secondary)]">写入内容实时预览（沙丘2 样例）</span>
+                    {strmDraftPreview && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(strmDraftPreview)
+                          toast.success('已复制预览 STRM URL')
+                        }}
+                        className="inline-flex items-center gap-1 text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
+                      >
+                        <Copy className="h-3 w-3" />
+                        复制
+                      </button>
+                    )}
+                  </div>
+                  <div className="rounded-lg border border-[var(--mp-hairline)] bg-[var(--bg-surface)] px-2.5 py-2 font-mono text-[11.5px] leading-relaxed text-[var(--fg-primary)] break-all select-all min-h-[58px]">
+                    {strmDraftPreview || '正在生成实时预览...'}
+                  </div>
+                </div>
+
+                {strmRewriteResult ? (
+                  <div className="pt-2 border-t border-[var(--mp-hairline)] text-[11px] font-mono tabular-nums text-[var(--fg-secondary)] flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span>
+                      转换完成（{formatTimeMs(strmRewriteResult.duration_ms)}，保 mtime）：
+                    </span>
+                    <span className="text-[var(--status-ok)]">更新 {strmRewriteResult.updated}</span>
+                    <span>未变 {strmRewriteResult.unchanged}</span>
+                    {strmRewriteResult.skipped_missing > 0 && (
+                      <span className="text-[var(--fg-muted)]">缺失 {strmRewriteResult.skipped_missing}</span>
+                    )}
+                    {strmRewriteResult.failed > 0 && (
+                      <span className="text-[var(--status-err)]">失败 {strmRewriteResult.failed}</span>
+                    )}
+                  </div>
+                ) : (
+                  <div className="pt-2 border-t border-[var(--mp-hairline)] text-[11px] text-[var(--fg-muted)]">
+                    转换存量 .strm 时将原地原子写入并严格恢复原文件修改时间，不会触发 Emby / Jellyfin 重新刮削或全库重扫。
+                  </div>
+                )}
+              </div>
+            </div>
+          </section>
 
           {/* 4. 115 秒传与上传策略（内部左右双栏参数面板） */}
           <section className="mp-setting-card overflow-hidden">

@@ -44,6 +44,7 @@ var (
 	reBaseHTMLCrossOrg = regexp.MustCompile(`(?i)(\.crossOrigin\s*=\s*["']anonymous["']|crossorigin\s*=\s*["']anonymous["'])`)
 	reGetCrossOriginFn = regexp.MustCompile(`(?i)(getCrossOriginValue\s*=\s*function\s*\([^)]*\)\s*\{)[^}]*\}`)
 	reGetCrossOriginMd = regexp.MustCompile(`(?i)(getCrossOriginValue\s*\([^)]*\)\s*\{)\s*return[^}]*\}`)
+	reDataAppVersion   = regexp.MustCompile(`(?i)(data-appversion\s*=\s*["'])([^"']+)(["'])`)
 )
 
 const (
@@ -283,7 +284,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.handleBaseHTMLPlayerPatch(w, r)
 			return
 		}
-		if p.cfg.ExternalPlayerURL != "" && (lowerPath == "/web/index.html" || lowerPath == "/index.html") {
+		if (p.cfg.ModifyBaseHtmlPlayer || p.cfg.ExternalPlayerURL != "") && (lowerPath == "/web/index.html" || lowerPath == "/index.html") {
 			p.handleWebIndexInject(w, r)
 			return
 		}
@@ -411,6 +412,8 @@ func (p *Proxy) handleWebIndexInject(w http.ResponseWriter, r *http.Request) {
 	}
 	copyRequestHeaders(upReq.Header, r.Header)
 	upReq.Header.Del("Accept-Encoding")
+	upReq.Header.Del("If-None-Match")
+	upReq.Header.Del("If-Modified-Since")
 
 	resp, err := p.httpClient.Do(upReq)
 	if err != nil {
@@ -424,11 +427,31 @@ func (p *Proxy) handleWebIndexInject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	scriptTag := fmt.Sprintf(`<script defer src=%q></script></body>`, p.cfg.ExternalPlayerURL)
-	htmlStr := strings.Replace(string(body), "</body>", scriptTag, 1)
+	htmlStr := string(body)
+	if p.cfg.ModifyBaseHtmlPlayer {
+		htmlStr = reDataAppVersion.ReplaceAllStringFunc(htmlStr, func(match string) string {
+			sub := reDataAppVersion.FindStringSubmatch(match)
+			if len(sub) != 4 || strings.Contains(sub[2], "-neowarp") {
+				return match
+			}
+			return sub[1] + sub[2] + "-neowarp2" + sub[3]
+		})
+	}
+	if p.cfg.ExternalPlayerURL != "" {
+		scriptTag := fmt.Sprintf(`<script defer src=%q></script></body>`, p.cfg.ExternalPlayerURL)
+		htmlStr = strings.Replace(htmlStr, "</body>", scriptTag, 1)
+	}
 	out := []byte(htmlStr)
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.Header().Del("Content-Encoding")
+	if etag := strings.TrimSpace(w.Header().Get("ETag")); etag != "" {
+		if strings.HasSuffix(etag, `"`) {
+			w.Header().Set("ETag", strings.TrimSuffix(etag, `"`)+`-neowarp2"`)
+		} else {
+			w.Header().Set("ETag", etag+`-neowarp2`)
+		}
+	}
+	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(out)))
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(out)

@@ -895,3 +895,64 @@ func TestCloud115UploadOverwriteModeAndOldFileCleanup(t *testing.T) {
 		t.Fatalf("overwrite_mode=size 大文件(500>300) 应覆盖上传并删除旧 fileid: err=%v res=%+v deleted=%v", err, resBig, stub.deletedIDs)
 	}
 }
+
+func TestHandleTransferFailed_SkipBlacklistOnContextCancel(t *testing.T) {
+	ctx := context.Background()
+	_, repo, closeDB := openFix2KChainDB(t)
+	defer closeDB()
+
+	sc := NewSubscribeChain(SubscribeChainDeps{
+		Repo:       repo,
+		Dispatcher: &fix2kCaptureDispatcher{},
+		Filter:     &fix2kPassAllFilter{},
+	})
+
+	subID, err := sc.AddSubscribe(ctx, &SubscribeRecord{
+		Name:         "重启中断不拉黑剧",
+		Year:         "2026",
+		Type:         domain.MediaTypeTV,
+		TMDBID:       910099,
+		Season:       2,
+		TotalEpisode: 12,
+		StartEpisode: 1,
+	}, true, false)
+	if err != nil {
+		t.Fatalf("AddSubscribe 失败: %v", err)
+	}
+
+	s2, e4 := 2, 4
+	cand := indexer.SearchResultItem{
+		Torrent: domain.TorrentInfo{
+			Title:      "Black.Clover.S02E04.2026.1080p.CR.WEB-DL-ADWeb",
+			InfoHash:   "20d5805dc81203abb19d134dddbb849e6aef8498",
+			SiteDomain: "test.example",
+		},
+		Parsed: &domain.ParsedMedia{BeginSeason: &s2, BeginEpisode: &e4},
+	}
+
+	round1, err := sc.ExecuteSubscribeSearch(ctx, subID, "immediate", []indexer.SearchResultItem{cand})
+	if err != nil || round1.SelectedCount != 1 {
+		t.Fatalf("首轮搜索应选中 1 条，实际 err=%v round=%+v", err, round1)
+	}
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := sc.HandleTransferFailed(canceledCtx, TransferFailedEventPayload{
+		SubscribeID:  subID,
+		Season:       2,
+		Episodes:     []int{4},
+		DownloadHash: "20d5805dc81203abb19d134dddbb849e6aef8498",
+		SrcPath:      "/media/Raw/Anime/Black.Clover.S02/Black.Clover.S02E04.mkv",
+		Reason:       "获取路径锁失败: context canceled",
+	}); err != nil {
+		t.Fatalf("HandleTransferFailed 取消场景失败: %v", err)
+	}
+
+	round2, err := sc.ExecuteSubscribeSearch(ctx, subID, "manual", []indexer.SearchResultItem{cand})
+	if err != nil {
+		t.Fatalf("次轮搜索失败: %v", err)
+	}
+	if round2.RejectedBlacklist != 0 || round2.SelectedCount != 1 {
+		t.Fatalf("context canceled 不得误拉黑坏种且应恢复缺失集重新拾取，实际 round=%+v", round2)
+	}
+}

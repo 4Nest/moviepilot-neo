@@ -2001,4 +2001,139 @@ func TestSubscribePureRSSAndScheduleHardening(t *testing.T) {
 	}
 }
 
+func TestRunTransferJob_NeverAutoRetriesFailedTransfer(t *testing.T) {
+	ctx := context.Background()
+	app, _, _, cleanup := newTestAppAndAuth(t)
+	defer cleanup()
+
+	customMediaRoot := filepath.Join(t.TempDir(), "custom_library")
+	if err := app.DB.SetConfig(ctx, "Directories", []any{
+		map[string]any{
+			"download_path":   "/downloads",
+			"library_storage": "local",
+			"library_path":    customMediaRoot,
+			"transfer_type":   "link",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	localDlDir := t.TempDir()
+	failDir := filepath.Join(localDlDir, "Broken.Show.S01E01")
+	if err := os.MkdirAll(failDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 没有有效视频文件，或目标整理失败
+	failHash := "fa11000011112222333344445555666677778888"
+	cancelHash := "ca00000011112222333344445555666677778888"
+	cancelDir := filepath.Join(localDlDir, "Canceled.Show.S01E02")
+	if err := os.MkdirAll(cancelDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cancelDir, "Canceled.Show.2024.S01E02.mkv"), []byte("ok-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stubDL := &stubDownloaderDriver{
+		name: "qb-fail-test",
+		torrents: []downloader.TorrentItem{
+			{
+				Hash:        failHash,
+				Name:        "Broken.Show.S01E01",
+				Progress:    100,
+				IsCompleted: true,
+				SavePath:    "/remote_dl",
+				ContentPath: "/remote_dl/Broken.Show.S01E01",
+				Tags:        []string{"MoviePilot"},
+				AddedOn:     time.Now().Add(-10 * time.Minute).Unix(),
+			},
+			{
+				Hash:        cancelHash,
+				Name:        "Canceled.Show.S01E02",
+				Progress:    100,
+				IsCompleted: true,
+				SavePath:    "/remote_dl",
+				ContentPath: "/remote_dl/Canceled.Show.S01E02",
+				Tags:        []string{"MoviePilot"},
+				AddedOn:     time.Now().Add(-10 * time.Minute).Unix(),
+			},
+		},
+	}
+	app.Downloader.RegisterDriver(downloader.InstanceConfig{
+		Name:    "qb-fail-test",
+		Type:    downloader.TypeQBittorrent,
+		Default: true,
+		Enabled: true,
+		PathMappings: []downloader.PathMapping{
+			{RemotePrefix: "/remote_dl", LocalPrefix: localDlDir},
+		},
+	}, stubDL)
+
+	// 预先为 cancelHash 插入一条重启上下文取消的失败记录（应允许下轮恢复整理）
+	_, err := chain.NewDBTransferHistoryStore(app.DB).InsertTransferHistory(ctx, &chain.TransferHistoryRecord{
+		Src:          filepath.Join(cancelDir, "Canceled.Show.2024.S01E02.mkv"),
+		SrcStorage:   "local",
+		DestStorage:  "local",
+		Mode:         "copy",
+		DownloadHash: cancelHash,
+		Status:       false,
+		ErrMsg:       "获取路径锁失败: context canceled",
+		Date:         time.Now().Format("2006-01-02 15:04:05"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	offlineMC := chain.NewMediaChain(
+		app.APIServer.Deps().Recognizer,
+		&offlineMetadataGateway{
+			byTitle: map[string]*domain.MediaInfo{
+				"canceled show": {
+					Type:   domain.MediaTypeTV,
+					Title:  "Canceled Show",
+					Year:   "2024",
+					TMDBID: 998877,
+					Extra:  map[string]any{"origin_country": []string{"US"}},
+				},
+			},
+		},
+	)
+	tfDeps := transferJobDeps{
+		DB:               app.DB,
+		Config:           app.Config,
+		Downloader:       app.Downloader,
+		MediaChain:       offlineMC,
+		Recognizer:       app.APIServer.Deps().Recognizer,
+		CategoryMatcher:  app.APIServer.Deps().CategoryMatcher,
+		TransferChain:    app.TransferChain,
+		SubscribeChain:   app.SubscribeChain,
+		SubscribeRepo:    app.SubscribeRepo,
+		DefaultMediaRoot: filepath.Join(app.Bootstrap.ConfigDir, "media"),
+	}
+
+	// 第 1 次跑：failHash 写入 1 条失败历史；cancelHash 不被取消态阻拦而正常整理成功
+	if err := runTransferJob(ctx, tfDeps, nil); err != nil {
+		t.Fatalf("首次 runTransferJob 失败: %v", err)
+	}
+	failHist1, _, _ := app.DB.ListTransferHistory(ctx, "Broken.Show", nil, 1, 20)
+	if len(failHist1) != 1 || failHist1[0].Status {
+		t.Fatalf("failHash 首次失败应写入 1 条 status=false 历史，实际=%+v", failHist1)
+	}
+	doneCancel, _ := app.DB.HasSuccessfulTransferByHash(ctx, cancelHash)
+	if !doneCancel {
+		t.Fatalf("仅含 context canceled 的历史不应阻拦重启后正常重整")
+	}
+
+	// 第 2、3 次再跑定时巡检：failHash 必须直接跳过，严禁再次重试或追加重复失败记录
+	for round := 2; round <= 3; round++ {
+		if err := runTransferJob(ctx, tfDeps, nil); err != nil {
+			t.Fatalf("第 %d 轮 runTransferJob 失败: %v", round, err)
+		}
+	}
+	failHistAfter, _, _ := app.DB.ListTransferHistory(ctx, "Broken.Show", nil, 1, 20)
+	if len(failHistAfter) != 1 {
+		t.Fatalf("整理失败种子严禁每轮定时巡检自动重试（期望失败记录仍为 1 条，实际=%d）", len(failHistAfter))
+	}
+}
+
 

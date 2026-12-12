@@ -92,7 +92,8 @@ func (m *Manager) ScopesStatus() []domain.LogScopeStatus {
 	for _, sc := range ordered {
 		lvl, until := m.EffectiveLevel(sc)
 		ring := m.getOrCreateRing(sc)
-		warnCnt, errCnt, total := ring.counts1h(nowMs)
+		ack := m.ackUntil(sc)
+		warnCnt, errCnt, total := ring.counts1h(nowMs, ack.seq, ack.ms)
 		label := scopeLabels[sc]
 		if label == "" {
 			label = sc

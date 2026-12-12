@@ -163,12 +163,18 @@ export interface StructuredFilterProfile {
   name: string
   description?: string
   enabled: boolean
+  is_pre_filter?: boolean
   media_type?: '' | '电影' | '电视剧' | string
   category?: string
   l1: L1HardGates
   l2_tiers: L2QualityTier[]
   l3_weights: L3WeightRule[]
   upgrade_min_delta: number
+}
+
+export const MEDIA_CATEGORY_PRESETS: Record<'电影' | '电视剧', string[]> = {
+  电影: ['华语电影', '外语电影', '动画电影', '现场'],
+  电视剧: ['日番', '国漫', '国产剧', '综艺', '欧美剧', '日韩剧', '欧美漫', '纪录片'],
 }
 
 export interface CustomFilterRule {
@@ -185,15 +191,119 @@ export interface CustomFilterRule {
 
 export interface SubscribeCategoryRule {
   id: string
-  name: string
-  media_type: '' | '电影' | '电视剧'
-  category: string
   enabled: boolean
-  filter_groups?: string[]
-  save_path?: string
-  best_version?: boolean
-  quality?: string
+  type: '电影' | '电视剧'
+  categories: string[]
   resolution?: string
+  quality?: string
+  effect?: string
+  include?: string
+  exclude?: string
+  sites?: number[]
+  filter_groups?: string[]
+  downloader?: string
+  save_path?: string
+}
+
+export const SUBSCRIBE_BACKFILL_OPTIONS: ReadonlyArray<{ key: string; label: string }> = [
+  { key: 'resolution', label: '分辨率' },
+  { key: 'quality', label: '质量' },
+  { key: 'effect', label: '特效' },
+  { key: 'web_source', label: '流媒体平台' },
+  { key: 'include', label: '制作组' },
+  { key: 'sites', label: '站点' },
+]
+
+export function newSubscribeCategoryRuleId(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+function normalizeStringArray(raw: unknown): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  const push = (v: unknown) => {
+    const s = String(v ?? '').trim()
+    if (!s || seen.has(s)) return
+    seen.add(s)
+    out.push(s)
+  }
+  if (Array.isArray(raw)) {
+    for (const item of raw) push(item)
+  } else if (typeof raw === 'string' && raw.trim()) {
+    for (const part of raw.split(/[,，、/]/)) push(part)
+  }
+  return out
+}
+
+function normalizePositiveSiteIds(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<number>()
+  const out: number[] = []
+  for (const item of raw) {
+    const n = Number(item)
+    if (Number.isInteger(n) && n > 0 && !seen.has(n)) {
+      seen.add(n)
+      out.push(n)
+    }
+  }
+  return out
+}
+
+/**
+ * 归一化单条二级分类订阅自动填充规则：
+ * 100% 兼容原版 { id, enabled, type, categories, resolution, quality, effect, include, exclude, sites, filter_groups, downloader, save_path }，
+ * 同时向下兼容旧 neo-go 草稿的 { media_type, category } 字段，防止存量数据回显为空。
+ */
+export function normalizeSubscribeCategoryRule(raw: any, fallbackIdx = 0): SubscribeCategoryRule {
+  const obj = raw && typeof raw === 'object' ? raw : {}
+  const rawType = String(obj.type || obj.media_type || '').trim()
+  const type: '电影' | '电视剧' = rawType === '电影' || rawType.toLowerCase() === 'movie' ? '电影' : '电视剧'
+  const categories = normalizeStringArray(
+    Array.isArray(obj.categories) && obj.categories.length > 0 ? obj.categories : obj.category,
+  )
+  const trimOpt = (v: unknown) => {
+    const s = typeof v === 'string' ? v.trim() : ''
+    return s || undefined
+  }
+  const sites = normalizePositiveSiteIds(obj.sites)
+  const filterGroups = normalizeStringArray(obj.filter_groups)
+  return {
+    id: trimOpt(obj.id) || `cat-${fallbackIdx}-${newSubscribeCategoryRuleId()}`,
+    enabled: obj.enabled !== false,
+    type,
+    categories,
+    resolution: trimOpt(obj.resolution),
+    quality: trimOpt(obj.quality),
+    effect: trimOpt(obj.effect),
+    include: trimOpt(obj.include),
+    exclude: trimOpt(obj.exclude),
+    sites: sites.length > 0 ? sites : undefined,
+    filter_groups: filterGroups.length > 0 ? filterGroups : undefined,
+    downloader: trimOpt(obj.downloader),
+    save_path: trimOpt(obj.save_path),
+  }
+}
+
+/**
+ * 序列化规则写入 SubscribeCategoryRules：仅保留实际配置的非空覆盖项，与原版 Python/Vue 契约逐字段一致。
+ */
+export function serializeSubscribeCategoryRule(rule: SubscribeCategoryRule): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    id: rule.id || newSubscribeCategoryRuleId(),
+    enabled: Boolean(rule.enabled),
+    type: rule.type === '电影' ? '电影' : '电视剧',
+    categories: normalizeStringArray(rule.categories),
+  }
+  const strFields = ['resolution', 'quality', 'effect', 'include', 'exclude', 'downloader', 'save_path'] as const
+  for (const field of strFields) {
+    const v = typeof rule[field] === 'string' ? rule[field]!.trim() : ''
+    if (v) out[field] = v
+  }
+  const sites = normalizePositiveSiteIds(rule.sites)
+  if (sites.length > 0) out.sites = sites
+  const filterGroups = normalizeStringArray(rule.filter_groups)
+  if (filterGroups.length > 0) out.filter_groups = filterGroups
+  return out
 }
 
 export type NotificationSwitchScope = 'all' | 'admin' | 'off'
@@ -315,7 +425,10 @@ export const L3_FEATURE_CATALOG: L3FeatureMeta[] = [
   { value: 'hdr', label: 'HDR / HDR10', shortLabel: 'HDR10', group: '画质与动态范围', defaultWeight: 15 },
   { value: 'remux', label: 'REMUX 原盘直出', shortLabel: 'REMUX', group: '画质与动态范围', defaultWeight: 20 },
   { value: 'bluray', label: 'BluRay 蓝光', shortLabel: '蓝光', group: '画质与动态范围', defaultWeight: 15 },
+  { value: 'bdrip', label: 'BDRip 蓝光压制', shortLabel: 'BDRip', group: '画质与动态范围', defaultWeight: 15 },
+  { value: 'pure_webdl', label: '纯正 WEB-DL (非 WEBRip)', shortLabel: '纯正 WEB-DL', group: '画质与动态范围', defaultWeight: 12 },
   { value: 'webdl', label: 'WEB-DL 流媒体原盘', shortLabel: 'WEB-DL', group: '画质与动态范围', defaultWeight: 10 },
+  { value: 'hq', label: 'HQ 高码 / 臻彩 / EDR', shortLabel: 'HQ 高码', group: '画质与动态范围', defaultWeight: 20 },
   { value: 'hevc', label: 'HEVC / H.265 编码', shortLabel: 'HEVC', group: '画质与动态范围', defaultWeight: 10 },
   { value: 'av1', label: 'AV1 高效编码', shortLabel: 'AV1', group: '画质与动态范围', defaultWeight: 10 },
   { value: '60fps', label: '60fps 高帧率', shortLabel: '60fps', group: '画质与动态范围', defaultWeight: 15 },
@@ -323,10 +436,12 @@ export const L3_FEATURE_CATALOG: L3FeatureMeta[] = [
   { value: 'effect_sub', label: '特效字幕 (ASS/特效)', shortLabel: '特效字幕', group: '字幕与音轨', defaultWeight: 25 },
   { value: 'mandarin', label: '国语配音', shortLabel: '国语配音', group: '字幕与音轨', defaultWeight: 25 },
   { value: 'cantonese', label: '粤语配音', shortLabel: '粤语配音', group: '字幕与音轨', defaultWeight: 15 },
+  { value: 'ddp', label: '高规音轨 (DDP/TrueHD/DTS/FLAC)', shortLabel: '高规音轨', group: '字幕与音轨', defaultWeight: 12 },
   { value: 'atmos', label: '杜比全景声 (Atmos)', shortLabel: '杜比全景声', group: '字幕与音轨', defaultWeight: 20 },
   { value: 'truehd', label: 'TrueHD 无损音轨', shortLabel: 'TrueHD', group: '字幕与音轨', defaultWeight: 15 },
   { value: 'dtshd', label: 'DTS-HD MA / DTS:X 无损', shortLabel: 'DTS-HD', group: '字幕与音轨', defaultWeight: 15 },
   { value: 'flac', label: 'FLAC 无损音轨', shortLabel: 'FLAC', group: '字幕与音轨', defaultWeight: 15 },
+  { value: 'complete', label: '全集合集 (Complete/全集/完结)', shortLabel: '全集合集', group: '站点与制作', defaultWeight: 15 },
   { value: 'official', label: '官方压制组 / 官种标签', shortLabel: '官组/官种', group: '站点与制作', defaultWeight: 20 },
   { value: 'diy', label: 'DIY 原盘加字', shortLabel: 'DIY', group: '站点与制作', defaultWeight: 10 },
   { value: 'freeleech', label: '免费促销种 (Free)', shortLabel: '免费种', group: '站点与制作', defaultWeight: 15 },
@@ -345,9 +460,12 @@ export const CODEC_OPTIONS = ['HEVC', 'AVC', 'AV1', 'VP9']
 export const DYNAMIC_OPTIONS = ['DVP8', 'DVP7', 'HDR10+', 'HDR10', 'HLG', 'SDR']
 
 export const SOURCE_OPTION_ITEMS: Array<{ value: string; label: string }> = [
+  { value: 'BDRIP', label: 'BDRip 蓝光压制' },
   { value: 'Remux', label: 'REMUX' },
   { value: 'BluRay', label: 'BluRay 蓝光' },
-  { value: 'WEB-DL', label: 'WEB-DL' },
+  { value: 'PUREWEBDL', label: '纯正 WEB-DL' },
+  { value: 'WEB-DL', label: 'WEB-DL / Rip' },
+  { value: 'BLU', label: '蓝光原盘 (BLU)' },
   { value: 'HDTV', label: 'HDTV' },
   { value: 'DVDRip', label: 'DVDRip' },
   { value: 'CAM', label: 'CAM 枪版' },

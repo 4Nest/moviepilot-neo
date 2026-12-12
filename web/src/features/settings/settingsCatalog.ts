@@ -383,15 +383,6 @@ export const SETTING_JUMP_ENTRIES: SettingJumpEntry[] = [
     keywords: ['规则组', '过滤', '洗版', '自定义规则', '正则', '体积', '做种', 'l1', 'l2', 'l3', 'dvp5', '分档', '优先级', 'gzz'],
   },
   {
-    id: 'sec-rule-identifiers',
-    tab: 'rule',
-    sectionId: 'sec-rule-identifiers',
-    title: '自定义识别词（NeoLex v2）',
-    subtitle: '按行纠正片名替换、定位偏移或组合规则，内置语法速查',
-    envKeys: ['CUSTOM_IDENTIFIERS'],
-    keywords: ['识别词', '替换', '偏移', 'NeoLex', '词表', 'sbm'],
-  },
-  {
     id: 'sec-rule-pk',
     tab: 'rule',
     sectionId: 'sec-rule-groups',

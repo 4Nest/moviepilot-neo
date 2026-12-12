@@ -56,9 +56,9 @@ import {
   type ScrapingPolicyValue,
   type StorageConf,
   type StructuredFilterProfile,
-  type SubscribeCategoryRule,
 } from './settingsTypes'
 export { FilterRuleGroupModal, CustomRuleModal } from './FilterRuleModals'
+export { SubscribeCategoryRuleModal } from './SubscribeCategoryRuleModal'
 import { SettingSwitchTile } from './SettingCards'
 import { CategoryYamlEditor } from './CategoryYamlEditor'
 import { FilterPkSimulator } from './FilterPkSimulator'
@@ -1220,110 +1220,7 @@ export function NotificationChannelModal({
 }
 
 // FilterRuleGroupModal 与 CustomRuleModal 已独立迁至 FilterRuleModals.tsx 并由上方统一重导出
-
-// ==================== 7. 订阅分类自动填充规则弹窗 ====================
-
-export function SubscribeCategoryRuleModal({
-  open,
-  initial,
-  ruleGroupNames,
-  onOpenChange,
-  onSave,
-}: {
-  open: boolean
-  initial: SubscribeCategoryRule | null
-  ruleGroupNames: string[]
-  onOpenChange: (open: boolean) => void
-  onSave: (next: SubscribeCategoryRule) => void
-}) {
-  const [draft, setDraft] = useState<SubscribeCategoryRule | null>(null)
-  const [baselineJson, setBaselineJson] = useState('')
-
-  useEffect(() => {
-    if (open && initial) {
-      const cloned = structuredClone(initial)
-      setDraft(cloned)
-      setBaselineJson(JSON.stringify(cloned))
-    }
-  }, [open, initial])
-
-  const isDirty = Boolean(open && draft && baselineJson && JSON.stringify(draft) !== baselineJson)
-  const { confirmLeave, guardDialog } = useUnsavedGuard(isDirty)
-
-  if (!draft) return guardDialog
-
-  return (
-    <>
-    <Dialog open={open} onOpenChange={next => (next ? onOpenChange(true) : confirmLeave(() => onOpenChange(false)))}>
-      <DialogContent size="md">
-        <DialogHeader>
-          <DialogTitle>分类自动填充规则</DialogTitle>
-        </DialogHeader>
-        <DialogBody className="space-y-3.5">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-            <div>
-              <Label>规则标题</Label>
-              <Input value={draft.name} onChange={e => setDraft(prev => (prev ? { ...prev, name: e.target.value } : prev))} placeholder="如：日番自动追更" />
-            </div>
-            <div>
-              <Label>媒体类型</Label>
-              <Select
-                value={draft.media_type}
-                onValueChange={v => setDraft(prev => (prev ? { ...prev, media_type: v as '' | '电影' | '电视剧' } : prev))}
-                options={[
-                  { value: '', label: '全部' },
-                  { value: '电影', label: '电影' },
-                  { value: '电视剧', label: '电视剧' },
-                ]}
-              />
-            </div>
-            <div>
-              <Label>匹配二级分类</Label>
-              <Input value={draft.category} onChange={e => setDraft(prev => (prev ? { ...prev, category: e.target.value } : prev))} placeholder="如：日番 / 华语电影" />
-            </div>
-            <div>
-              <Label>绑定过滤规则组</Label>
-              <Select
-                value={draft.filter_groups?.[0] || ''}
-                onValueChange={v => setDraft(prev => (prev ? { ...prev, filter_groups: v ? [v] : [] } : prev))}
-                options={[
-                  { value: '', label: '跟随全局默认' },
-                  ...ruleGroupNames.map(n => ({ value: n, label: n })),
-                ]}
-              />
-            </div>
-            <div className="sm:col-span-2">
-              <Label>覆盖保存路径（可选）</Label>
-              <Input value={draft.save_path || ''} onChange={e => setDraft(prev => (prev ? { ...prev, save_path: e.target.value } : prev))} placeholder="/downloads/anime" className="font-mono text-xs" />
-            </div>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <SettingSwitchTile label="启用规则" checked={draft.enabled} onCheckedChange={v => setDraft(prev => (prev ? { ...prev, enabled: v } : prev))} />
-            <SettingSwitchTile label="默认开启洗版" checked={Boolean(draft.best_version)} onCheckedChange={v => setDraft(prev => (prev ? { ...prev, best_version: v } : prev))} />
-          </div>
-        </DialogBody>
-        <DialogFooter>
-          <Button variant="ghost" size="sm" onClick={() => confirmLeave(() => onOpenChange(false))}>取消</Button>
-          <Button
-            variant="primary"
-            size="sm"
-            onClick={() => {
-              if (!draft.name.trim()) {
-                toast.error('请填写规则标题')
-                return
-              }
-              onSave(draft)
-            }}
-          >
-            <Save className="h-3.5 w-3.5" /> 保存规则
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-    {guardDialog}
-    </>
-  )
-}
+// SubscribeCategoryRuleModal 已独立迁至 SubscribeCategoryRuleModal.tsx 并由上方统一重导出
 
 // ==================== 8. 高级设置双栏弹窗（Antigravity IDE 范式 1:1 复刻） ====================
 

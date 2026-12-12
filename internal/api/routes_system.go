@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
@@ -59,6 +60,7 @@ func (s *Server) registerSystemRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/system/logging/level", s.RequireInteractiveAdmin(s.handleLoggingSetLevel))
 	s.mux.HandleFunc("POST /api/v1/system/logging/clear", s.RequireInteractiveAdmin(s.handleLoggingClear))
 	s.mux.HandleFunc("DELETE /api/v1/system/logging/clear", s.RequireInteractiveAdmin(s.handleLoggingClear))
+	s.mux.HandleFunc("POST /api/v1/system/logging/ack", s.RequireInteractiveAdmin(s.handleLoggingAck))
 	s.mux.HandleFunc("GET /api/v1/system/logging/trace/{trace_id}", s.RequireResourceAdmin(s.handleLoggingTrace))
 	s.mux.HandleFunc("GET /api/v1/system/logging/download/{target}", s.RequireResourceAdmin(s.handleLoggingDownload))
 
@@ -163,11 +165,17 @@ func (s *Server) handleSetEnv(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusInternalServerError, "更新配置失败")
 		return
 	}
-	if len(succeeded) > 0 && s.deps.Bus != nil {
-		s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{
-			"keys":               succeeded,
-			"ignored_deprecated": ignoredDeprecated,
-		})
+	if len(succeeded) > 0 {
+		for k := range succeeded {
+			s.reloadPhase2OnConfigChange(ctx, k)
+			s.invokeOnConfigSaved(ctx, k)
+		}
+		if s.deps.Bus != nil {
+			s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{
+				"keys":               succeeded,
+				"ignored_deprecated": ignoredDeprecated,
+			})
+		}
 	}
 	writeJSON(w, http.StatusOK, APIResponse{
 		Success: true,
@@ -271,6 +279,11 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 			val = string(bodyBytes)
 		}
 	}
+	// 校验订阅自动填充与下载后回填配置（拦截未知回填字段与非法正则）
+	if errMsg := validateSubscribeAutofillSetting(key, val); errMsg != "" {
+		writeDetailError(w, http.StatusUnprocessableEntity, errMsg)
+		return
+	}
 	// 写回结构化配置前合并保留掩码占位符（******）对应的原真实密钥，防止修改其它字段误覆盖密钥
 	if existing, found, err := s.deps.DB.GetConfig(ctx, key); err == nil && found && existing != nil {
 		val = config.PreserveMaskedSecrets(existing, val)
@@ -305,11 +318,55 @@ func (s *Server) handleSetSetting(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
 }
 
+func validateSubscribeAutofillSetting(key string, val any) string {
+	if val == nil {
+		return ""
+	}
+	switch key {
+	case "SubscribeDownloadBackfill":
+		arr, ok := val.([]any)
+		if !ok {
+			return "订阅下载回填配置必须是字段列表"
+		}
+		for _, item := range arr {
+			s, ok := item.(string)
+			if !ok || !chain.IsValidSubscribeBackfillField(s) {
+				return fmt.Sprintf("订阅下载回填包含不支持的字段：%v", item)
+			}
+		}
+	case "SubscribeCategoryRules":
+		arr, ok := val.([]any)
+		if !ok {
+			return "分类订阅规则必须是列表格式"
+		}
+		for idx, item := range arr {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return fmt.Sprintf("分类订阅规则第 %d 条必须是对象", idx+1)
+			}
+			for _, pair := range [][2]string{{"include", "包含"}, {"exclude", "排除"}} {
+				if raw, exists := m[pair[0]]; exists && raw != nil {
+					if pattern, ok := raw.(string); ok && strings.TrimSpace(pattern) != "" {
+						if _, err := regexp.Compile(pattern); err != nil {
+							return fmt.Sprintf("分类订阅规则第 %d 条「%s」正则语法无效：%v", idx+1, pair[1], err)
+						}
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
 func (s *Server) reloadPhase2OnConfigChange(ctx context.Context, key string) {
 	switch key {
 	case "StructuredFilterProfiles":
 		if s.deps.FilterEngine != nil {
 			s.deps.FilterEngine.SetProfiles(LoadStructuredFilterProfiles(ctx, s.deps.DB))
+		}
+	case "SearchFilterRuleGroups", "SubscribeFilterRuleGroups", "BestVersionFilterRuleGroups":
+		if s.deps.FilterEngine != nil {
+			SyncAllSceneFilterRuleGroups(ctx, s.deps.DB, s.deps.FilterEngine)
 		}
 	case "CustomFilterRules":
 		if s.deps.FilterEngine != nil {
@@ -621,6 +678,56 @@ func (s *Server) handleLoggingClear(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleLoggingAck(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Logs == nil {
+		writeDetailError(w, http.StatusInternalServerError, "日志服务未初始化")
+		return
+	}
+	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
+	if scope == "" && r.Body != nil {
+		bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 64*1024))
+		if err != nil {
+			writeDetailError(w, http.StatusBadRequest, "读取请求体失败")
+			return
+		}
+		if len(strings.TrimSpace(string(bodyBytes))) > 0 {
+			var req struct {
+				Scope string `json:"scope"`
+			}
+			if err := json.Unmarshal(bodyBytes, &req); err != nil {
+				writeDetailError(w, http.StatusBadRequest, "请求体无效")
+				return
+			}
+			scope = strings.TrimSpace(req.Scope)
+		}
+	}
+	if scope == "" {
+		scope = domain.ScopeAll
+	}
+	normScope, err := logging.NormalizeScope(scope)
+	if err != nil {
+		writeDetailError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ackMs, err := s.deps.Logs.AckScope(normScope)
+	if err != nil {
+		writeDetailError(w, http.StatusInternalServerError, fmt.Sprintf("确认日志失败: %v", err))
+		return
+	}
+	msg := "已将全部板块异常标为已读（历史日志已保留）"
+	if normScope != domain.ScopeAll {
+		msg = fmt.Sprintf("已将 %s 板块异常标为已读（历史日志已保留）", normScope)
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: msg,
+		Data: map[string]any{
+			"scope":        normScope,
+			"ack_until_ms": ackMs,
+		},
+	})
+}
+
 func (s *Server) handleLoggingTrace(w http.ResponseWriter, r *http.Request) {
 	traceID := strings.TrimSpace(r.PathValue("trace_id"))
 	if traceID == "" {
@@ -743,7 +850,23 @@ func (s *Server) handleRuleTest(w http.ResponseWriter, r *http.Request) {
 	}
 	var decision *domain.FilterDecision
 	if s.deps.Filter != nil {
-		decision, _ = s.deps.Filter.Evaluate(ctx, profileName, parsed, &domain.TorrentInfo{Title: title, Description: subtitle})
+		if ma, ok := s.deps.Filter.(domain.MediaAwareTorrentFilter); ok {
+			mediaTypeParam := strings.TrimSpace(r.URL.Query().Get("media_type"))
+			categoryParam := strings.TrimSpace(r.URL.Query().Get("category"))
+			var mtype domain.MediaType
+			if mediaTypeParam != "" {
+				mtype = domain.NormalizeMediaType(mediaTypeParam)
+			} else if parsed != nil && parsed.Type != domain.MediaTypeUnknown {
+				mtype = parsed.Type
+			}
+			decision, _ = ma.EvaluateForMedia(ctx, profileName, domain.FilterMediaContext{
+				MediaType: mtype,
+				Category:  categoryParam,
+				Scene:     "subscribe",
+			}, parsed, &domain.TorrentInfo{Title: title, Description: subtitle})
+		} else {
+			decision, _ = s.deps.Filter.Evaluate(ctx, profileName, parsed, &domain.TorrentInfo{Title: title, Description: subtitle})
+		}
 	}
 	if decision == nil {
 		decision = &domain.FilterDecision{Passed: true, TierIndex: 0, TierCount: 1, EncodedPriority: domain.EncodePriority(1, 0, 0)}
@@ -1036,9 +1159,26 @@ func BuildImageProxyCandidates(rawURL string) []string {
 	return out
 }
 
-func (s *Server) getImageProxyClient() *http.Client {
+func (s *Server) getImageProxyClient(ctx context.Context) *http.Client {
 	if s != nil && s.imgProxyClient != nil {
 		return s.imgProxyClient
+	}
+	if s != nil {
+		if proxyStr := s.resolveProxyURL(ctx); proxyStr != "" {
+			if pu, err := url.Parse(proxyStr); err == nil && pu.Host != "" {
+				tr := http.DefaultTransport.(*http.Transport).Clone()
+				tr.Proxy = func(req *http.Request) (*url.URL, error) {
+					if req != nil && req.URL != nil {
+						h := strings.ToLower(strings.Trim(req.URL.Hostname(), "[]"))
+						if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+							return nil, nil
+						}
+					}
+					return pu, nil
+				}
+				return &http.Client{Timeout: 10 * time.Second, Transport: tr}
+			}
+		}
 	}
 	return notify.NewSSRFSafeHTTPClient(10*time.Second, false)
 }
@@ -1057,7 +1197,7 @@ func (s *Server) handleSystemImageProxy(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	cli := s.getImageProxyClient()
+	cli := s.getImageProxyClient(r.Context())
 	candidates := BuildImageProxyCandidates(imgURL)
 	var lastErrStatus = http.StatusBadGateway
 	var lastErrMsg = "获取远程图片失败"

@@ -1717,9 +1717,9 @@ func parseDialectBAnime(tree LexTree, _ string, opts ParseOptions) dialectEviden
 		parseAnimeMainBody(bodyBuilder, isMovie, hasParenEpRange, &ev)
 	}
 
-	// 若未从主体段提取出片名，从 roleTitle 括号节点提取（支持嵌套节点如 `[[诛仙][Jade Dynasty]...]`）
+	// 若未从主体段提取出片名，从 roleTitle 括号节点提取（支持嵌套节点如 `[[诛仙][Jade Dynasty]...]`；严格跳过 [集号] 之后的单集副标题括号）
 	if ev.CNName == "" && ev.ENName == "" {
-		extractAnimeTitleFromBracketNodes(tree.Nodes, roles, isMovie, &ev)
+		extractAnimeTitleFromBracketNodes(tree.Nodes, roles, isMovie, firstEpisodeNodeEnd, hasBracketTitleBeforeEp, &ev)
 	}
 
 	// 从全部技术节点和主体段补充提取技术规格（分辨率/编码/位深/片源/特效）
@@ -2680,9 +2680,13 @@ func extractAndStripAliasSeason(alias string, ev *dialectEvidence) string {
 	return strings.TrimSpace(alias)
 }
 
-func extractAnimeTitleFromBracketNodes(nodes []BracketNode, roles []animeNodeRole, isMovie bool, ev *dialectEvidence) {
+func extractAnimeTitleFromBracketNodes(nodes []BracketNode, roles []animeNodeRole, isMovie bool, firstEpisodeNodeEnd int, hasBracketTitleBeforeEp bool, ev *dialectEvidence) {
 	for i, node := range nodes {
 		if roles[i] != roleTitle {
+			continue
+		}
+		// 若前面已有 [片名][集号]，紧跟在 [集号] 之后的方括号属于单集标题（如 `[牙狼][19][光 Hope]`），绝不污染整剧片名/英文名
+		if hasBracketTitleBeforeEp && firstEpisodeNodeEnd > 0 && node.StartByte >= firstEpisodeNodeEnd {
 			continue
 		}
 		// 仅当真正是纯嵌套方括号容器（如 `[[诛仙][Jade Dynasty][2022]...]`）时才遍历 node.Children，否则直接解析 node.Inner
@@ -3219,9 +3223,12 @@ func parseDialectDArchive(tree LexTree, raw string, opts ParseOptions) dialectEv
 
 var (
 	reDescLabelOnly = regexp.MustCompile(
-		`(?i)^(?:(?:简|簡|繁)(?:体|體|中|日|英)?|中日|中英|双语|雙語|字幕|` +
+		`(?i)^(?:(?:简|簡|繁)(?:体|體|中|日|英)?|中日|中英|双语|雙語|多语|多語|双字|雙字|字幕|` +
 			`内封|內封|内嵌|內嵌|外挂|外掛|中文|日文|英文|日语|日語|粤语|粵語|` +
-			`国语|國語|国英|國英|国配|國配|中字|音轨|音軌|CHS|CHT|GB|BIG5|JPSC|JPTC|JP|EN|UTF8|ASS|SRT|PGS|MP4|MKV|[\s/&+_／\-*])+$`,
+			`国语|國語|国英|國英|国配|國配|中字|无字|無字|音轨|音軌|原声|原聲|` +
+			`合集|全集|全季|整季|单集|單集|完结|完結|已完结|已完結|连载|連載|连载中|連載中|更新中|正片|` +
+			`官方|官译|官譯|高清|蓝光|藍光|生肉|熟肉|压制|壓制|` +
+			`CHS|CHT|GB|BIG5|JPSC|JPTC|JP|EN|UTF8|ASS|SRT|PGS|MP4|MKV|[\s/&+_／\-*])+$`,
 	)
 	reDescPrefixSkip = regexp.MustCompile(
 		`^(?:连载中?|連載中?|完结|完結|更新中?|日漫|国创|國創|国漫|國漫|美漫|动漫|動漫|动画|動畫|番剧|番劇|` +

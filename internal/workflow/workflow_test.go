@@ -1136,3 +1136,144 @@ func TestAddDownloadActionSkipsExistingAndTreatsAllSkippedAsSuccess(t *testing.T
 		t.Fatalf("真实错误应失败并携带原因，实际: %+v", resErr)
 	}
 }
+
+type mockOnlyLackMediaGW struct {
+	existCalls int
+	existByID  map[int]*ExistMediaInfo
+}
+
+func (m *mockOnlyLackMediaGW) RecognizeByMeta(context.Context, *domain.ParsedMedia) (*domain.MediaInfo, error) {
+	return nil, nil
+}
+func (m *mockOnlyLackMediaGW) RecognizeByPath(context.Context, string) (*domain.ParsedMedia, *domain.MediaInfo, error) {
+	return nil, nil, nil
+}
+func (m *mockOnlyLackMediaGW) ScrapeMetadata(context.Context, FileItem, *domain.ParsedMedia, *domain.MediaInfo) error {
+	return nil
+}
+func (m *mockOnlyLackMediaGW) MediaExists(_ context.Context, media *domain.MediaInfo) (*ExistMediaInfo, error) {
+	m.existCalls++
+	if media != nil && m.existByID != nil {
+		if ex, ok := m.existByID[media.TMDBID]; ok {
+			return ex, nil
+		}
+	}
+	return &ExistMediaInfo{Exists: false}, nil
+}
+func (m *mockOnlyLackMediaGW) FetchRanking(context.Context, string) ([]domain.MediaInfo, error) {
+	return nil, nil
+}
+func (m *mockOnlyLackMediaGW) FetchCustomAPI(context.Context, string) ([]domain.MediaInfo, error) {
+	return nil, nil
+}
+
+type mockConflictDLGateway struct {
+	calls []string
+}
+
+func (m *mockConflictDLGateway) DownloadSingle(_ context.Context, req DownloadAddRequest) (string, error) {
+	m.calls = append(m.calls, req.Torrent.TorrentInfo.Title)
+	return "", errors.New("info_hash 65206c50dda11c8a24c4b3fa1c967a2b1d77fb64 已归属另一作品 (tmdb-205493)，拒绝跨作品复下")
+}
+
+func (m *mockConflictDLGateway) ListTorrents(context.Context, []string, string) ([]DownloadTask, error) {
+	return nil, nil
+}
+
+func TestAddDownloadActionOnlyLackSkipsExistingEpisodesAndCachesMediaLookup(t *testing.T) {
+	reg := NewRegistry()
+	s1 := 1
+	ep1 := 1
+	mediaGW := &mockOnlyLackMediaGW{
+		existByID: map[int]*ExistMediaInfo{
+			99001: {Exists: true, Seasons: map[int][]int{1: {1, 2}}},
+		},
+	}
+	dlGW := &mockAddDLGateway{}
+	searchGW := &mockAddDLSearchGW{
+		items: []TorrentContext{
+			{
+				TorrentInfo: &domain.TorrentInfo{SiteID: 3, Title: "Anime S01E01 1080p CR ADWeb"},
+				MetaInfo:    &domain.ParsedMedia{Title: "Anime", BeginSeason: &s1, BeginEpisode: &ep1},
+				MediaInfo:   &domain.MediaInfo{Title: "Anime", Year: "2026", Type: domain.MediaTypeTV, TMDBID: 99001},
+			},
+			{
+				TorrentInfo: &domain.TorrentInfo{SiteID: 3, Title: "Anime S01E02 1080p CR ADWeb"},
+				MetaInfo:    &domain.ParsedMedia{Title: "Anime", BeginSeason: &s1, EpisodeList: []int{2}},
+				MediaInfo:   &domain.MediaInfo{Title: "Anime", Year: "2026", Type: domain.MediaTypeTV, TMDBID: 99001},
+			},
+			{
+				TorrentInfo: &domain.TorrentInfo{SiteID: 3, Title: "Anime S01E03 1080p CR ADWeb"},
+				MetaInfo:    &domain.ParsedMedia{Title: "Anime", BeginSeason: &s1, EpisodeList: []int{3}},
+				MediaInfo:   &domain.MediaInfo{Title: "Anime", Year: "2026", Type: domain.MediaTypeTV, TMDBID: 99001},
+			},
+		},
+	}
+	wf := &Workflow{
+		ID:   504,
+		Name: "新番 only_lack 查重跳过",
+		Actions: []Action{
+			{ID: "fetch", Type: "FetchTorrentsAction", Name: "搜索", Data: map[string]any{"search_type": "keyword", "name": "Anime"}},
+			{ID: "dl", Type: "AddDownloadAction", Name: "添加下载", Data: map[string]any{"only_lack": true}},
+		},
+		Flows: []ActionFlow{{ID: "f1", Source: "fetch", Target: "dl"}},
+	}
+	res := ExecuteWorkflow(context.Background(), wf, ExecuteOptions{
+		Registry: reg,
+		Deps:     &ActionDeps{Search: searchGW, Media: mediaGW, Download: dlGW},
+		FromBegin: true,
+	})
+	if !res.Success {
+		t.Fatalf("工作流应执行成功: %+v", res)
+	}
+	if len(dlGW.calls) != 1 || dlGW.calls[0] != "Anime S01E03 1080p CR ADWeb" {
+		t.Fatalf("应仅下载媒体库缺失的 E03，实际 calls=%v", dlGW.calls)
+	}
+	if mediaGW.existCalls != 1 {
+		t.Fatalf("同部剧多集单轮内应复用 MediaExists 缓存仅查 1 次，实际=%d", mediaGW.existCalls)
+	}
+}
+
+func TestAddDownloadActionTreatsCrossWorkHashConflictAsSkipAndCaches(t *testing.T) {
+	reg := NewRegistry()
+	dlGW := &mockConflictDLGateway{}
+	searchGW := &mockAddDLSearchGW{
+		items: []TorrentContext{
+			{
+				TorrentInfo: &domain.TorrentInfo{SiteID: 3, Title: "The Prince of Tennis II S03E10 2026 1080p CR WEB-DL-ADWeb"},
+				MediaInfo:   &domain.MediaInfo{Title: "新网球王子", Type: domain.MediaTypeTV, TMDBID: 67249},
+			},
+		},
+	}
+	wf := &Workflow{
+		ID:   505,
+		Name: "跨作品冲突不刷红牌",
+		Actions: []Action{
+			{ID: "fetch", Type: "FetchTorrentsAction", Name: "搜索", Data: map[string]any{"search_type": "keyword", "name": "Prince"}},
+			{ID: "dl", Type: "AddDownloadAction", Name: "添加下载", Data: map[string]any{}},
+		},
+		Flows: []ActionFlow{{ID: "f1", Source: "fetch", Target: "dl"}},
+	}
+	res1 := ExecuteWorkflow(context.Background(), wf, ExecuteOptions{
+		Registry:  reg,
+		Deps:      &ActionDeps{Search: searchGW, Download: dlGW},
+		FromBegin: true,
+	})
+	if !res1.Success {
+		t.Fatalf("跨作品历史冲突属于防护跳过，不应标失败: %+v", res1)
+	}
+	if res1.ExecutionState == nil || len(res1.ExecutionState.ActionCache["dl"]) != 1 {
+		t.Fatalf("跳过跨作品冲突后应写入 action_cache，实际=%+v", res1.ExecutionState)
+	}
+
+	// 第二轮带入持久化后的 ExecutionState，不应再重复调 DownloadSingle
+	wf.ExecutionState = res1.ExecutionState
+	res2 := ExecuteWorkflow(context.Background(), wf, ExecuteOptions{
+		Registry:  reg,
+		Deps:      &ActionDeps{Search: searchGW, Download: dlGW},
+		FromBegin: true,
+	})
+	if !res2.Success || len(dlGW.calls) != 1 {
+		t.Fatalf("第二轮应直接命中 cache 不再重调 DownloadSingle: ok=%v calls=%d", res2.Success, len(dlGW.calls))
+	}
+}

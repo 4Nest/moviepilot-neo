@@ -160,6 +160,12 @@ type TorrentFilter interface {
 	Evaluate(ctx context.Context, profileName string, parsed *ParsedMedia, torrent *TorrentInfo) (*FilterDecision, error)
 }
 
+// MediaAwareTorrentFilter 为支持「全局前置串联叠加 + 按媒体类型与二级分类自动路由」的增强型过滤接口。
+type MediaAwareTorrentFilter interface {
+	TorrentFilter
+	EvaluateForMedia(ctx context.Context, profileName string, mediaCtx FilterMediaContext, parsed *ParsedMedia, torrent *TorrentInfo) (*FilterDecision, error)
+}
+
 // NotificationMessage 表示待发送或待编辑的通知消息。
 type NotificationMessage struct {
 	Channel      string           `json:"channel,omitempty"` // telegram | wechat | apppush | webhook

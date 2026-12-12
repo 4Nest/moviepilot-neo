@@ -10,6 +10,7 @@ import {
   ChevronRight,
   ChevronsLeft,
   ChevronsRight,
+  Clock,
   Cloud,
   CloudUpload,
   Copy,
@@ -24,6 +25,7 @@ import {
   Layers,
   List,
   ListOrdered,
+  Loader2,
   MoreHorizontal,
   MoreVertical,
   Play,
@@ -31,6 +33,7 @@ import {
   RotateCcw,
   ScrollText,
   Search,
+  Square,
   Trash2,
   Tv,
   X,
@@ -68,7 +71,15 @@ import { formatEpisodeStringRange } from '@/lib/formatEpisodes'
 import { resolveMediaImageUrl } from '@/lib/mediaImage'
 import { useUIStore } from '@/stores/uiStore'
 import { ReorganizeDialog, type ReorganizeHistorySeed } from '@/features/files/ReorganizeDialog'
-import { TransferQueueList, useTransferQueue } from './TransferQueuePanel'
+import {
+  TransferQueueList,
+  formatDurationShort,
+  formatSpeed,
+  getStageBadgeMeta,
+  useTransferQueue,
+  useTransferQueueActions,
+  type ActiveTransferQueueItem,
+} from './TransferQueuePanel'
 
 const MODE_LABELS: Record<string, string> = {
   move: '移动',
@@ -426,7 +437,20 @@ export default function HistoryPage() {
   })
 
   const queueQ = useTransferQueue(true)
-  const activeQueueItems = queueQ.data || []
+  const activeQueueItems = useMemo(() => queueQ.data || [], [queueQ.data])
+  const { busyKey: queueBusyKey, forceUploadMut, cancelMut } = useTransferQueueActions()
+
+  // 与当前分页/搜索筛选协同：仅在第 1 页且未限定「失败」时将进行中任务作为置顶记录行融入列表
+  const visibleActiveQueueItems = useMemo(() => {
+    if (page !== 1 || effectiveQuery.status === 'false') return []
+    const kw = (effectiveQuery.title || '').trim().toLowerCase()
+    if (!kw) return activeQueueItems
+    const plain = kw.replace(/[*?]+/g, '')
+    if (!plain) return activeQueueItems
+    return activeQueueItems.filter(it =>
+      [it.title, it.src, it.dest, it.category].some(s => (s || '').toLowerCase().includes(plain)),
+    )
+  }, [activeQueueItems, page, effectiveQuery.status, effectiveQuery.title])
 
   const transferNowMut = useMutation({
     mutationFn: () => api.post<ApiWriteResult>('transfer/now'),
@@ -909,6 +933,256 @@ export default function HistoryPage() {
     )
   }
 
+  const renderActiveQueueDesktopRow = (qItem: ActiveTransferQueueItem) => {
+    const badge = getStageBadgeMeta(qItem)
+    const pct = Math.max(0, Math.min(100, Number(qItem.progress) || 0))
+    const isUploading = qItem.state === 'uploading' || qItem.state === 'completing'
+    const isWaiting = qItem.state === 'waiting_rapid'
+    const isChecking = qItem.state === 'hashing' || qItem.state === 'rapid_checking'
+    const speedText = formatSpeed(qItem.speed_bps)
+    const etaText = formatDurationShort(qItem.eta_seconds)
+    const totalBytes = qItem.total_bytes || 0
+    const uploadedBytes = qItem.uploaded_bytes || 0
+    const isBusy = queueBusyKey === qItem.key
+
+    const synthItem: TransferHistoryItem = {
+      id: -1,
+      title: qItem.title,
+      type: qItem.type,
+      image: qItem.image,
+      seasons: qItem.seasons,
+      episodes: qItem.episodes,
+      src: qItem.src,
+      dest: qItem.dest,
+      category: qItem.category,
+      status: true,
+    }
+    const episodeMeta = getSeasonEpisodeTagMeta(synthItem)
+    const qualityTag = (qItem.quality || '').trim() || getQualityTag(synthItem)
+    const srcSplit = splitPathDirAndName(qItem.src)
+    const destSplit = splitPathDirAndName(qItem.dest)
+    const srcStorageLabel = getStorageLabel(qItem.src_storage || 'local')
+    const destStorageLabel = getStorageLabel(qItem.dest_storage || 'u115')
+
+    const metaSegments: string[] = []
+    if (isUploading) {
+      if (speedText) metaSegments.push(speedText)
+      if (etaText) metaSegments.push(`剩余 ${etaText}`)
+      if (qItem.total_parts && qItem.total_parts > 0) {
+        metaSegments.push(`分片 ${qItem.part_num || 0}/${qItem.total_parts}`)
+      }
+    } else if (isWaiting) {
+      if (qItem.retry_count && qItem.max_retries) {
+        metaSegments.push(`已校验 ${qItem.retry_count}/${qItem.max_retries} 次`)
+      }
+      if (qItem.upload_at) metaSegments.push(`预计上传 ${qItem.upload_at.slice(11, 16) || qItem.upload_at}`)
+      if (qItem.local_strm_ready) metaSegments.push('本地临时 STRM 可播')
+    } else if (isChecking) {
+      metaSegments.push(qItem.stage_label || '正在计算特征并探测 115 秒传')
+    } else {
+      metaSegments.push(qItem.stage_label || '正在处理中')
+    }
+
+    const sizeProgressText =
+      isUploading && totalBytes > 0
+        ? `${formatBytes(uploadedBytes, 1)} / ${formatBytes(totalBytes, 1)}`
+        : totalBytes > 0
+          ? formatBytes(totalBytes, 2)
+          : qItem.started_at
+            ? formatCompactNaturalTime(qItem.started_at).compact
+            : '进行中'
+
+    return (
+      <tr
+        key={`active-${qItem.key}`}
+        data-testid="history-active-transfer-row"
+        className="border-b border-[var(--mp-hairline)] bg-[color-mix(in_srgb,var(--accent-primary)_4%,transparent)] hover:bg-[color-mix(in_srgb,var(--accent-primary)_7%,transparent)] transition-colors align-top"
+      >
+        {/* 1. 状态脉冲指示点（对齐复选框列 44px，不参与历史批量删除） */}
+        <td className="w-[44px] pl-4 pr-2 py-2.5 align-top">
+          <div className="flex items-center justify-center w-4 pt-[9px]" title={badge.label}>
+            <span
+              className={cn(
+                'h-2 w-2 rounded-full mp-dot-pulse',
+                isWaiting
+                  ? 'bg-[var(--status-warn)]'
+                  : isChecking
+                    ? 'bg-[var(--status-info)]'
+                    : qItem.state === 'completing'
+                      ? 'bg-[var(--status-ok)]'
+                      : 'bg-[var(--accent-primary)]',
+              )}
+            />
+          </div>
+        </td>
+
+        {/* 2. 海报 + 片名 + 季集 + 规格（与已完成记录像素级同构） */}
+        <td
+          className={cn(
+            'px-3 py-2.5 min-w-0 align-top',
+            groupMode ? 'w-[200px] max-w-[200px]' : 'w-[260px] xl:w-[290px] max-w-[290px]',
+          )}
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <HistoryPoster item={synthItem} className="w-[40px]" />
+            <div className="min-w-0 flex-1">
+              <div
+                className="flex items-baseline gap-1 min-w-0 text-[13px] font-medium leading-[1.38]"
+                title={[qItem.title, episodeMeta.full].filter(Boolean).join(' ') || qItem.dest || '整理中'}
+              >
+                <span className="text-[var(--fg-primary)] truncate min-w-0">
+                  {qItem.title || destSplit.name || srcSplit.name || '整理中'}
+                </span>
+                {episodeMeta.short && (
+                  <span
+                    title={episodeMeta.full}
+                    className="text-[var(--fg-primary)] shrink-0 max-w-[120px] truncate tabular-nums"
+                  >
+                    {episodeMeta.short}
+                  </span>
+                )}
+              </div>
+              {(qualityTag || qItem.category) && (
+                <div className="mt-1 flex items-center gap-1.5 min-w-0 leading-[1.35]">
+                  {qualityTag && (
+                    <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums">
+                      {qualityTag}
+                    </span>
+                  )}
+                  {qItem.category && (
+                    <span className="text-[11.5px] text-[var(--fg-muted)] truncate min-w-0">{qItem.category}</span>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </td>
+
+        {/* 3. 路径 + 紧凑内联进度条 + 速率/分片实时指标 */}
+        <td className="px-3 py-2.5 min-w-[260px] align-top">
+          <div className="flex flex-col gap-1 min-w-0 py-0.5">
+            {qItem.src && (
+              <div className="flex items-start gap-1.5 min-w-0">
+                <span className="inline-flex shrink-0 items-center px-1.5 py-[1px] mt-[1px] rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium leading-[1.4] whitespace-nowrap">
+                  {srcStorageLabel}
+                </span>
+                <span className="flex-1 min-w-0 text-[12px] leading-[1.42] truncate text-[var(--fg-secondary)] mp-privacy" title={qItem.src}>
+                  {srcSplit.name || qItem.src}
+                </span>
+              </div>
+            )}
+
+            {qItem.dest && (
+              <div className="flex items-start gap-1.5 min-w-0">
+                <CornerDownRight className="h-3.5 w-3.5 text-[var(--fg-muted)]/60 shrink-0 mt-[2px]" />
+                <span className="inline-flex shrink-0 items-center px-1.5 py-[1px] mt-[1px] rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium leading-[1.4] whitespace-nowrap">
+                  {destStorageLabel}
+                </span>
+                <span className="flex-1 min-w-0 text-[12px] leading-[1.42] truncate text-[var(--fg-primary)]/90 mp-privacy" title={qItem.dest}>
+                  {destSplit.name || qItem.dest}
+                </span>
+              </div>
+            )}
+
+            {/* 内联精致 3px 进度轨 + 速率/剩余时间/分片 */}
+            <div className="mt-0.5 space-y-1">
+              <div
+                role="progressbar"
+                aria-valuenow={Math.round(pct)}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-label={`${qItem.title || '整理任务'} 进度`}
+                className="h-[3px] w-full rounded-full bg-[var(--surface-recessed)] overflow-hidden"
+              >
+                {isChecking ? (
+                  <div className="h-full w-1/3 rounded-full bg-[var(--status-info)]/80 animate-pulse" />
+                ) : isWaiting ? (
+                  <div className="h-full w-full rounded-full bg-[var(--status-warn)]/35" />
+                ) : (
+                  <div
+                    className={cn(
+                      'h-full rounded-full transition-[width] duration-300 ease-out',
+                      qItem.state === 'completing' ? 'bg-[var(--status-ok)]' : 'bg-[var(--accent-primary)]',
+                    )}
+                    style={{ width: `${Math.max(pct, isUploading ? 2 : 0)}%` }}
+                  />
+                )}
+              </div>
+              {metaSegments.length > 0 && (
+                <div className="text-[11px] text-[var(--fg-muted)] tabular-nums truncate">
+                  {metaSegments.join(' · ')}
+                </div>
+              )}
+            </div>
+          </div>
+        </td>
+
+        {/* 4. 状态徽章 + 百分比 / 已传与总大小（172px 严格对齐） */}
+        <td className="w-[172px] px-3 py-2.5 whitespace-nowrap align-top">
+          <div className="flex flex-col gap-[5px]">
+            <div className="flex items-center gap-1.5">
+              <span
+                className={cn(
+                  'h-[22px] px-2 rounded-[6px] text-[11.5px] font-medium inline-flex items-center gap-1',
+                  badge.className,
+                )}
+              >
+                {isUploading ? (
+                  <CloudUpload className="h-3 w-3 shrink-0" />
+                ) : isWaiting ? (
+                  <Clock className="h-3 w-3 shrink-0" />
+                ) : isChecking ? (
+                  <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                ) : null}
+                {badge.label}
+              </span>
+              {isUploading && (
+                <span className="text-[12px] font-semibold tabular-nums text-[var(--fg-primary)]">
+                  {pct.toFixed(1)}%
+                </span>
+              )}
+            </div>
+            <div className="text-[12px] text-[var(--fg-muted)] tabular-nums leading-tight">{sizeProgressText}</div>
+          </div>
+        </td>
+
+        {/* 5. 操作列（同款 28×28 三点菜单） */}
+        <td className="w-[44px] pl-1 pr-3 py-2.5 text-right align-top">
+          {qItem.can_force_upload || qItem.can_cancel ? (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  className="h-7 w-7 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer disabled:opacity-40"
+                  title="任务操作"
+                  aria-label={`操作 ${qItem.title || qItem.key}`}
+                >
+                  <MoreVertical className="h-4 w-4" />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                {qItem.can_force_upload && (
+                  <DropdownMenuItem disabled={isBusy} onSelect={() => forceUploadMut.mutate(qItem.key)}>
+                    <Play className="h-3.5 w-3.5" />
+                    立即上传至 115
+                  </DropdownMenuItem>
+                )}
+                {qItem.can_force_upload && qItem.can_cancel && <DropdownMenuSeparator />}
+                {qItem.can_cancel && (
+                  <DropdownMenuItem danger disabled={isBusy} onSelect={() => cancelMut.mutate(qItem.key)}>
+                    <Square className="h-3.5 w-3.5" />
+                    取消上传（保留分片续传）
+                  </DropdownMenuItem>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          ) : null}
+        </td>
+      </tr>
+    )
+  }
+
   return (
     <div className="space-y-4">
       <PageTitle>整理历史</PageTitle>
@@ -1075,31 +1349,14 @@ export default function HistoryPage() {
           </div>
         </div>
 
-        {/* 活跃 115 上传 / 延迟秒传实时进度条面板（有任务时自动展开，结束自动收起并刷新历史） */}
-        {activeQueueItems.length > 0 && (
-          <div
-            data-testid="history-live-upload-panel"
-            className="border-b border-[var(--mp-hairline)] bg-[var(--surface-recessed)]/35"
-          >
-            <div className="px-4 py-2 border-b border-[var(--mp-hairline)] flex items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-2 font-medium text-[var(--fg-primary)]">
-                <span className="h-2 w-2 rounded-full bg-[var(--accent-primary)] mp-dot-pulse" />
-                <span>实时上传与秒传队列（{activeQueueItems.length}）</span>
-              </div>
-              <span className="text-[11px] text-[var(--fg-muted)]">每 1.5 秒自动更新进度</span>
-            </div>
-            <TransferQueueList items={activeQueueItems} />
-          </div>
-        )}
-
-        {/* 4 列高密度表格（空态隐藏表头） */}
-        {historyQ.isLoading && !historyQ.data ? (
+        {/* 4 列高密度表格（空态且无进行中任务时隐藏表头；进行中上传直接融入表格置顶记录行） */}
+        {historyQ.isLoading && !historyQ.data && visibleActiveQueueItems.length === 0 ? (
           <div className="p-4 space-y-2.5">
             {Array.from({ length: 6 }).map((_, i) => (
               <Skeleton key={i} className="h-14 w-full rounded-lg" />
             ))}
           </div>
-        ) : rows.length === 0 ? (
+        ) : rows.length === 0 && visibleActiveQueueItems.length === 0 ? (
           <EmptyState
             icon={<FolderTree className="h-8 w-8" />}
             title="暂无整理记录"
@@ -1133,6 +1390,7 @@ export default function HistoryPage() {
                 </tr>
               </thead>
               <tbody>
+                {visibleActiveQueueItems.map(qItem => renderActiveQueueDesktopRow(qItem))}
                 {groupMode
                   ? groupedRows.map(group => {
                       const collapsed = Boolean(collapsedGroups[group.title])
@@ -1347,18 +1605,123 @@ export default function HistoryPage() {
           </div>
         )}
 
-        {historyQ.isLoading && !historyQ.data ? (
+        {historyQ.isLoading && !historyQ.data && visibleActiveQueueItems.length === 0 ? (
           <div className="space-y-2.5">
             {Array.from({ length: 4 }).map((_, i) => (
               <Skeleton key={i} className="h-40 w-full rounded-xl" />
             ))}
           </div>
-        ) : rows.length === 0 ? (
+        ) : rows.length === 0 && visibleActiveQueueItems.length === 0 ? (
           <div className="mp-card">
             <EmptyState icon={<FolderTree className="h-7 w-7" />} title="暂无整理记录" />
           </div>
         ) : (
           <div className="space-y-2.5">
+            {visibleActiveQueueItems.map(qItem => {
+              const badge = getStageBadgeMeta(qItem)
+              const pct = Math.max(0, Math.min(100, Number(qItem.progress) || 0))
+              const isUploading = qItem.state === 'uploading' || qItem.state === 'completing'
+              const isWaiting = qItem.state === 'waiting_rapid'
+              const isChecking = qItem.state === 'hashing' || qItem.state === 'rapid_checking'
+              const speedText = formatSpeed(qItem.speed_bps)
+              const etaText = formatDurationShort(qItem.eta_seconds)
+              const totalBytes = qItem.total_bytes || 0
+              const uploadedBytes = qItem.uploaded_bytes || 0
+              const synthItem: TransferHistoryItem = {
+                id: -1,
+                title: qItem.title,
+                type: qItem.type,
+                image: qItem.image,
+                seasons: qItem.seasons,
+                episodes: qItem.episodes,
+                src: qItem.src,
+                dest: qItem.dest,
+                category: qItem.category,
+                status: true,
+              }
+              const episodeTag = getSeasonEpisodeTag(synthItem)
+              const destName = splitPathDirAndName(qItem.dest || qItem.src).name
+              const isBusy = queueBusyKey === qItem.key
+              return (
+                <div
+                  key={`m-active-${qItem.key}`}
+                  className="mp-card p-3 space-y-2 bg-[color-mix(in_srgb,var(--accent-primary)_4%,var(--surface-card))]"
+                >
+                  <div className="grid grid-cols-[48px_1fr_auto] gap-2.5 items-start">
+                    <HistoryPoster item={synthItem} className="w-[48px] rounded-lg" />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate">
+                          {qItem.title || destName || '整理中'}
+                        </span>
+                        {episodeTag && (
+                          <span className="text-xs text-[var(--fg-secondary)] tabular-nums shrink-0">{episodeTag}</span>
+                        )}
+                      </div>
+                      <div className="mt-1 flex items-center gap-1.5 flex-wrap">
+                        <span className={cn('px-1.5 py-[1px] rounded text-[11px] font-medium', badge.className)}>
+                          {badge.label}
+                        </span>
+                        {isUploading && (
+                          <span className="text-xs font-semibold tabular-nums text-[var(--fg-primary)]">
+                            {pct.toFixed(1)}%
+                          </span>
+                        )}
+                        {totalBytes > 0 && (
+                          <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">
+                            {isUploading
+                              ? `${formatBytes(uploadedBytes, 1)} / ${formatBytes(totalBytes, 1)}`
+                              : formatBytes(totalBytes, 2)}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    {(qItem.can_force_upload || qItem.can_cancel) && (
+                      <div className="flex items-center gap-1">
+                        {qItem.can_force_upload && (
+                          <Button
+                            size="xs"
+                            variant="secondary"
+                            disabled={isBusy}
+                            onClick={() => forceUploadMut.mutate(qItem.key)}
+                          >
+                            立即上传
+                          </Button>
+                        )}
+                        {qItem.can_cancel && (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={isBusy}
+                            onClick={() => cancelMut.mutate(qItem.key)}
+                            className="text-[var(--fg-muted)] hover:text-[var(--status-err)]"
+                          >
+                            取消
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  <div className="h-[3px] w-full rounded-full bg-[var(--surface-recessed)] overflow-hidden">
+                    {isChecking ? (
+                      <div className="h-full w-1/3 rounded-full bg-[var(--status-info)]/80 animate-pulse" />
+                    ) : isWaiting ? (
+                      <div className="h-full w-full rounded-full bg-[var(--status-warn)]/35" />
+                    ) : (
+                      <div
+                        className="h-full rounded-full bg-[var(--accent-primary)] transition-[width] duration-300 ease-out"
+                        style={{ width: `${Math.max(pct, isUploading ? 2 : 0)}%` }}
+                      />
+                    )}
+                  </div>
+                  <div className="text-[11px] text-[var(--fg-muted)] tabular-nums truncate">
+                    {[speedText, etaText ? `剩余 ${etaText}` : '', qItem.total_parts ? `分片 ${qItem.part_num || 0}/${qItem.total_parts}` : '', destName]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </div>
+                </div>
+              )
+            })}
             {rows.map((item, idx) => {
               const checked = Boolean(selectedIds[item.id])
               const expanded = Boolean(mobileExpandedPaths[item.id])

@@ -82,7 +82,7 @@ export const WORKFLOW_ACTION_CATALOG: WorkflowActionCatalogItem[] = [
     type: 'FetchRssAction',
     name: '获取 RSS 资源',
     category: 'source',
-    description: '抓取指定 RSS 源并支持 only_new 增量去重',
+    description: '抓取指定 RSS 源并支持增量追新去重',
     defaultData: { url: '', proxy: false, timeout: 15, match_media: false, only_new: true },
   },
   {

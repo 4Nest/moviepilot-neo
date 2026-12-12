@@ -60,17 +60,26 @@ type Library struct {
 
 // MediaItem 描述同步入本地 mediaserveritem 表的媒体条目（TVDBID 严格为 string 兼容 VARCHAR）。
 type MediaItem struct {
-	Server        string `json:"server"`
-	LibraryID     string `json:"library"`
-	ItemID        string `json:"item_id"`
-	ItemType      string `json:"item_type"`
-	Title         string `json:"title"`
-	OriginalTitle string `json:"original_title,omitempty"`
-	Year          string `json:"year,omitempty"`
-	TMDBID        int    `json:"tmdbid,omitempty"`
-	IMDBID        string `json:"imdbid,omitempty"`
-	TVDBID        string `json:"tvdbid,omitempty"`
-	Path          string `json:"path,omitempty"`
+	Server        string        `json:"server"`
+	LibraryID     string        `json:"library"`
+	ItemID        string        `json:"item_id"`
+	ItemType      string        `json:"item_type"`
+	Title         string        `json:"title"`
+	OriginalTitle string        `json:"original_title,omitempty"`
+	Year          string        `json:"year,omitempty"`
+	TMDBID        int           `json:"tmdbid,omitempty"`
+	IMDBID        string        `json:"imdbid,omitempty"`
+	TVDBID        string        `json:"tvdbid,omitempty"`
+	Path          string        `json:"path,omitempty"`
+	SeasonInfo    map[int][]int `json:"seasoninfo,omitempty"`
+}
+
+// MediaPresence 描述单部作品在实时媒体服务器中的存在性快照。
+type MediaPresence struct {
+	QueriedAny     bool          // 至少成功查询了一个媒体服务器实例
+	MovieExists    bool          // 电影已存在
+	SeasonEpisodes map[int][]int // 剧集各季已存在集号（季号 -> 升序去重集号）
+	MatchedItems   []MediaItem   // 本次实时命中的媒体条目（供回写 mediaserveritem 保持本地缓存鲜活）
 }
 
 // Statistic 描述媒体服务器统计数。

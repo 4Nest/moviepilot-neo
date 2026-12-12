@@ -365,3 +365,78 @@ func TestClearScopeSingleAndAll(t *testing.T) {
 		t.Fatalf("路径穿越插件板块应返回错误")
 	}
 }
+
+func TestAckScopeClearsRedDotWhilePreservingLogsAndPersisting(t *testing.T) {
+	dir := t.TempDir()
+	mgr, err := logging.NewManager(logging.Config{
+		LogDir:         dir,
+		DefaultLevel:   "INFO",
+		RingCapacity:   200,
+		RotateMaxBytes: 1024 * 1024,
+		MaxTotalBytes:  10 * 1024 * 1024,
+		BurstWindow:    50 * time.Millisecond,
+		BurstThreshold: 100,
+	})
+	if err != nil {
+		t.Fatalf("NewManager 失败: %v", err)
+	}
+	defer func() { _ = mgr.Close(context.Background()) }()
+
+	findStatus := func(target string) domain.LogScopeStatus {
+		for _, st := range mgr.ScopesStatus() {
+			if st.Scope == target {
+				return st
+			}
+		}
+		return domain.LogScopeStatus{}
+	}
+
+	dlLog := mgr.Logger(domain.ScopeDownload)
+	trLog := mgr.Logger(domain.ScopeTransfer)
+	dlLog.Error("download auth failed")
+	dlLog.Warn("download rate limit")
+	trLog.Error("transfer permission denied")
+
+	if st := findStatus(domain.ScopeDownload); st.ErrorCount1h != 1 || st.WarningCount1h != 1 {
+		t.Fatalf("ack 前 download 红黄计数应为 (1,1)，实际=%+v", st)
+	}
+	if st := findStatus(domain.ScopeAll); st.ErrorCount1h != 2 || st.WarningCount1h != 1 {
+		t.Fatalf("ack 前 all 红黄计数应为 (2,1)，实际=%+v", st)
+	}
+
+	// 1. 仅标为已读 download，transfer 与剩余记录保留，all 同步扣减
+	if _, err := mgr.AckScope(domain.ScopeDownload); err != nil {
+		t.Fatalf("AckScope(download) 失败: %v", err)
+	}
+	if st := findStatus(domain.ScopeDownload); st.ErrorCount1h != 0 || st.WarningCount1h != 0 {
+		t.Fatalf("ack 后 download 红黄计数应清零，实际=%+v", st)
+	}
+	if st := findStatus(domain.ScopeTransfer); st.ErrorCount1h != 1 {
+		t.Fatalf("ack download 不应清除 transfer 计数，实际=%+v", st)
+	}
+	// 关键校验：日志本身必须完好保留，并未被清空！
+	res, err := mgr.Query(domain.LogQueryParams{Scope: domain.ScopeDownload, Limit: 20})
+	if err != nil || len(res.Items) != 2 {
+		t.Fatalf("标为已读后历史日志记录必须完整保留，期望=2条，实际=%d err=%v", len(res.Items), err)
+	}
+
+	// 2. 新产生 ERROR 后红点应重新亮起
+	dlLog.Error("new download timeout")
+	if st := findStatus(domain.ScopeDownload); st.ErrorCount1h != 1 {
+		t.Fatalf("ack 之后新产生 ERROR 应重新计数为 1，实际=%+v", st)
+	}
+
+	// 3. 全局一键标为已读 all
+	if _, err := mgr.AckScope(domain.ScopeAll); err != nil {
+		t.Fatalf("AckScope(all) 失败: %v", err)
+	}
+	for _, st := range mgr.ScopesStatus() {
+		if st.ErrorCount1h != 0 || st.WarningCount1h != 0 {
+			t.Fatalf("AckScope(all) 后板块 %s 不应再有未读告警: %+v", st.Scope, st)
+		}
+	}
+	// 验证持久化文件 ack_state.json 已写入磁盘
+	if _, err := os.Stat(filepath.Join(dir, "scopes", "ack_state.json")); err != nil {
+		t.Fatalf("ack_state.json 应持久化落盘: %v", err)
+	}
+}

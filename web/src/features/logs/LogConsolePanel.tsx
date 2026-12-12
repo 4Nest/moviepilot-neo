@@ -1,10 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { useInRouterContext, useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import {
+  AlertCircle,
   ArrowDownUp,
+  ArrowRight,
   Bell,
   Bug,
+  CheckCheck,
   ChevronDown,
   ChevronRight,
   Cloud,
@@ -12,6 +16,7 @@ import {
   Download,
   FileArchive,
   FileText,
+  Filter,
   FolderInput,
   GitBranch,
   HardDrive,
@@ -50,6 +55,7 @@ import {
 import { api, apiRequest } from '@/lib/api/client'
 import { createFetchSSE } from '@/lib/api/sse'
 import type { NeoLogRecord, NeoLogScopeInfo } from '@/lib/api/types'
+import { useUIStore } from '@/stores/uiStore'
 import {
   STANDARD_LOG_SCOPES,
   formatDebugRemaining,
@@ -57,8 +63,66 @@ import {
   type RawLogScopesPayload,
 } from './logScopes'
 import { extractHighValueFieldPills, type LogFieldPillTone } from './logFieldSummary'
+import { resolveLogTroubleshootingHint } from './logTroubleshooting'
 
 export { STANDARD_LOG_SCOPES }
+
+/**
+ * 路由感知动作按钮：在 Router 上下文中使用无刷新 navigate，在独立挂载单测中安全降级。
+ */
+function RouterActionButton({
+  to,
+  label,
+  className,
+}: {
+  to: string
+  label: string
+  className?: string
+}) {
+  const inRouter = useInRouterContext()
+  if (inRouter) {
+    return <InnerRouterActionButton to={to} label={label} className={className} />
+  }
+  return (
+    <a
+      href={to}
+      onClick={e => {
+        e.preventDefault()
+        useUIStore.getState().closeLogModal()
+      }}
+      className={className}
+    >
+      <span>{label}</span>
+      <ArrowRight className="h-3 w-3" />
+    </a>
+  )
+}
+
+function InnerRouterActionButton({
+  to,
+  label,
+  className,
+}: {
+  to: string
+  label: string
+  className?: string
+}) {
+  const navigate = useNavigate()
+  return (
+    <button
+      type="button"
+      onClick={e => {
+        e.stopPropagation()
+        useUIStore.getState().closeLogModal()
+        navigate(to)
+      }}
+      className={className}
+    >
+      <span>{label}</span>
+      <ArrowRight className="h-3 w-3" />
+    </button>
+  )
+}
 
 const LEVEL_SEGMENTS = ['ALL', 'DEBUG', 'INFO', 'WARN', 'ERROR'] as const
 
@@ -84,6 +148,14 @@ function levelTextColor(level: string): string {
   if (k === 'WARN') return 'text-[var(--status-warn)]'
   if (k === 'DEBUG') return 'text-[var(--accent-text)]'
   return 'text-[var(--status-info)]'
+}
+
+function levelDotColor(level: string): string {
+  const k = normalizeLevelKey(level)
+  if (k === 'ERROR') return 'bg-[var(--status-err)]'
+  if (k === 'WARN') return 'bg-[var(--status-warn)]'
+  if (k === 'DEBUG') return 'bg-[var(--accent-primary)]'
+  return 'bg-[var(--status-info)]'
 }
 
 function fieldPillToneClass(tone: LogFieldPillTone): string {
@@ -228,6 +300,7 @@ export function LogConsolePanel({
   const [selectedGroupSeqs, setSelectedGroupSeqs] = useState<Record<string, number>>({})
   const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({})
   const [debugBusy, setDebugBusy] = useState(false)
+  const [ackBusy, setAckBusy] = useState(false)
   const [clearBusy, setClearBusy] = useState(false)
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false)
   const [exportBusy, setExportBusy] = useState(false)
@@ -256,10 +329,16 @@ export function LogConsolePanel({
     refetchInterval: 15000,
   })
 
-  const { scopes: mergedScopes, totalSize, totalQuotaMb } = useMemo(
+  const { scopes: mergedScopes, totalSize, totalQuotaMb, errorCount1h: globalUnreadErrCount } = useMemo(
     () => normalizeLogScopesResponse(scopesQuery.data),
     [scopesQuery.data],
   )
+
+  const globalUnreadWarnCount = useMemo(() => {
+    const allItem = mergedScopes.find(s => s.id === 'all')
+    if (allItem && (allItem.warn_count_1h ?? 0) > 0) return allItem.warn_count_1h
+    return mergedScopes.filter(s => s.id !== 'all').reduce((acc, s) => acc + (s.warn_count_1h || 0), 0)
+  }, [mergedScopes])
 
   const groupedScopes = useMemo(() => {
     const overview: NeoLogScopeInfo[] = []
@@ -296,27 +375,9 @@ export function LogConsolePanel({
   }
   const debugRemaining = formatDebugRemaining(activeScopeMeta.debug_ttl_until)
 
-  // 基于当前已加载日志统计各板块 WARN/ERROR 计数，作后端计数为 0 时的前端兜底
-  const loadedCountsByScope = useMemo(() => {
-    const map = new Map<string, { err: number; warn: number }>()
-    let totalErr = 0
-    let totalWarn = 0
-    for (const rec of records) {
-      const k = normalizeLevelKey(rec.level)
-      if (k !== 'ERROR' && k !== 'WARN') continue
-      const entry = map.get(rec.scope) ?? { err: 0, warn: 0 }
-      if (k === 'ERROR') {
-        entry.err += 1
-        totalErr += 1
-      } else {
-        entry.warn += 1
-        totalWarn += 1
-      }
-      map.set(rec.scope, entry)
-    }
-    map.set('all', { err: totalErr, warn: totalWarn })
-    return map
-  }, [records])
+  const activeErrCount = scope === 'all' ? globalUnreadErrCount : (activeScopeMeta.error_count_1h || 0)
+  const activeWarnCount = scope === 'all' ? globalUnreadWarnCount : (activeScopeMeta.warn_count_1h || 0)
+  const hasActiveAlerts = activeErrCount > 0 || activeWarnCount > 0
 
   // 加载历史记录或特定 trace_id 链路树
   const historyQuery = useQuery({
@@ -481,6 +542,31 @@ export function LogConsolePanel({
     }
   }
 
+  const handleAckLogs = async (targetScope: string = scope) => {
+    if (ackBusy) return
+    setAckBusy(true)
+    try {
+      const res = await api.post<{ success?: boolean; message?: string }>('system/logging/ack', {
+        scope: targetScope,
+      })
+      if (res && typeof res === 'object' && res.success === false) {
+        toast.error(res.message || '确认已读失败')
+        return
+      }
+      toast.success(
+        res?.message ||
+          (targetScope === 'all'
+            ? '已将全部异常标为已读（日志记录保留不变）'
+            : `已消除「${resolveScopeLabel(targetScope)}」红点（日志记录保留不变）`),
+      )
+      await queryClient.invalidateQueries({ queryKey: ['logging', 'scopes'] })
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '标为已读失败')
+    } finally {
+      setAckBusy(false)
+    }
+  }
+
   const handleClearLogs = async () => {
     if (clearBusy) return
     setClearBusy(true)
@@ -564,31 +650,45 @@ export function LogConsolePanel({
       {/* ==================== 左侧 220px 板块侧栏（含 1h 错误徽标与底部磁盘配额条） ==================== */}
       {!hideSidebar && (
         <aside className="min-w-0 w-full bg-[var(--surface-recessed)] border-b lg:border-b-0 lg:border-r border-[var(--mp-hairline)] flex flex-col overflow-hidden overflow-x-clip">
-          <div className="px-3.5 h-10 border-b border-[var(--mp-hairline)] flex items-center justify-between shrink-0">
+          <div className="px-3.5 h-12 border-b border-[var(--mp-hairline)] flex items-center justify-between gap-2 shrink-0">
             <span className="text-xs font-semibold text-[var(--fg-primary)]">日志板块</span>
-            <button
-              type="button"
-              onClick={() => void scopesQuery.refetch()}
-              title="刷新板块统计"
-              aria-label="刷新板块统计"
-              className="h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer"
-            >
-              <RefreshCw className={cn('h-3 w-3', scopesQuery.isFetching && 'animate-spin')} />
-            </button>
+            <div className="flex items-center gap-1">
+              {(globalUnreadErrCount > 0 || globalUnreadWarnCount > 0) && (
+                <button
+                  type="button"
+                  disabled={ackBusy}
+                  onClick={() => void handleAckLogs('all')}
+                  title="全部标为已读（消除全部红点，日志全文仍保留）"
+                  aria-label="全部标为已读"
+                  className="h-6 px-1.5 rounded-md inline-flex items-center gap-1 text-[11px] font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors disabled:opacity-50"
+                >
+                  <CheckCheck className="h-3 w-3 text-[var(--accent-primary)]" />
+                  <span>全已读</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => void scopesQuery.refetch()}
+                title="刷新板块统计"
+                aria-label="刷新板块统计"
+                className="h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
+              >
+                <RefreshCw className={cn('h-3 w-3', scopesQuery.isFetching && 'animate-spin')} />
+              </button>
+            </div>
           </div>
 
-          {/* 桌面端分组列表 / 移动端横向可滑药丸条 */}
+          {/* 桌面端分组列表 / 移动端横向可滑药丸条（克制遥测圆点，告别大红实底胶囊爆炸） */}
           <div className="flex lg:flex-col overflow-x-auto lg:overflow-y-auto p-2 gap-1 lg:gap-3 flex-1 min-w-0 w-full mp-no-scrollbar [contain:layout]">
             {groupedScopes.map(group => (
               <div key={group.key} className="flex lg:flex-col gap-0.5 shrink-0">
-                <div className="hidden lg:block px-2 pb-1 text-[11px] font-medium uppercase tracking-wider text-[var(--fg-muted)]">
+                <div className="hidden lg:block px-2 pb-1 text-[11px] font-medium tracking-wider text-[var(--fg-muted)]">
                   {group.label}
                 </div>
                 {group.items.map(item => {
                   const active = item.id === scope
-                  const fallbackCounts = loadedCountsByScope.get(item.id)
-                  const errCount = item.error_count_1h > 0 ? item.error_count_1h : (fallbackCounts?.err ?? 0)
-                  const warnCount = item.warn_count_1h > 0 ? item.warn_count_1h : (fallbackCounts?.warn ?? 0)
+                  const errCount = item.error_count_1h || 0
+                  const warnCount = item.warn_count_1h || 0
                   return (
                     <button
                       key={item.id}
@@ -599,8 +699,10 @@ export function LogConsolePanel({
                       }}
                       title={item.description || item.name}
                       className={cn(
-                        'mp-tile rounded-[7px] px-2 py-1.5 flex items-center justify-between gap-2 text-left text-xs shrink-0 cursor-pointer',
-                        active ? 'is-selected text-[var(--fg-primary)] font-medium' : 'bg-transparent text-[var(--fg-secondary)]',
+                        'mp-tile rounded-[7px] px-2.5 py-1.5 flex items-center justify-between gap-2 text-left text-xs shrink-0 cursor-pointer transition-colors',
+                        active
+                          ? 'is-selected text-[var(--fg-primary)] font-medium'
+                          : 'bg-transparent text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)]/60',
                       )}
                     >
                       <div className="flex items-center gap-1.5 min-w-0">
@@ -610,34 +712,36 @@ export function LogConsolePanel({
                         <span className="truncate">{item.name}</span>
                       </div>
 
-                      <div className="flex items-center gap-1 shrink-0 tabular-nums">
+                      <div className="flex items-center gap-1.5 shrink-0 tabular-nums">
                         {item.level === 'DEBUG' && (
-                          <span className="rounded bg-[var(--accent-soft)] px-1 text-[11px] font-mono text-[var(--accent-text)]">
+                          <span className="rounded bg-[var(--accent-soft)] px-1 text-[10.5px] font-mono text-[var(--accent-text)]">
                             DBG
                           </span>
                         )}
-                        {errCount > 0 && (
+                        {errCount > 0 ? (
                           <span
-                            title={`错误数：${errCount}`}
-                            className="min-w-[18px] h-[18px] px-1 rounded-full bg-[var(--status-err-solid)] text-white text-[11px] font-mono font-semibold inline-flex items-center justify-center"
+                            title={`未读错误：${errCount}`}
+                            className="inline-flex items-center gap-1 text-[11px] font-mono font-semibold text-[var(--status-err)]"
                           >
+                            <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-err)]" />
                             <span className="sr-only">错误 </span>
                             {errCount}
                           </span>
-                        )}
-                        {warnCount > 0 && (
+                        ) : warnCount > 0 ? (
                           <span
-                            title={`警告数：${warnCount}`}
-                            className="min-w-[18px] h-[18px] px-1 rounded-full bg-[var(--status-warn-soft)] text-[var(--status-warn)] text-[11px] font-mono font-semibold inline-flex items-center justify-center"
+                            title={`近期警告：${warnCount}`}
+                            className="inline-flex items-center gap-1 text-[11px] font-mono font-medium text-[var(--status-warn)]"
                           >
+                            <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-warn)]" />
                             <span className="sr-only">警告 </span>
                             {warnCount}
                           </span>
-                        )}
-                        {errCount === 0 && warnCount === 0 && item.file_size > 0 && (
-                          <span className="hidden lg:inline text-[11px] font-mono text-[var(--fg-muted)]">
-                            {formatBytes(item.file_size, 0)}
-                          </span>
+                        ) : (
+                          item.file_size > 0 && (
+                            <span className="hidden lg:inline text-[11px] font-mono text-[var(--fg-muted)]">
+                              {formatBytes(item.file_size, 0)}
+                            </span>
+                          )
                         )}
                       </div>
                     </button>
@@ -664,8 +768,8 @@ export function LogConsolePanel({
 
       {/* ==================== 右侧主日志区 ==================== */}
       <div className="flex flex-col min-w-0 w-full overflow-hidden bg-[var(--bg-surface)]">
-        {/* 顶部 32px 紧凑工具栏 */}
-        <div className="px-3 py-2 border-b border-[var(--mp-hairline)] flex flex-wrap items-center gap-2 shrink-0">
+        {/* 顶部 48px 紧凑单行工具栏（与左侧板块头部 hairline 水平对齐） */}
+        <div className="px-3 min-h-[48px] py-1.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center gap-1.5 shrink-0">
           {/* LIVE 状态灯胶囊（唯一的暂停/恢复入口） */}
           <button
             type="button"
@@ -674,7 +778,7 @@ export function LogConsolePanel({
             aria-label={streaming ? `${liveBadgeMeta.label}，点击暂停实时推送` : `${liveBadgeMeta.label}，点击恢复实时推送`}
             title={streaming ? '点击暂停实时推送' : '点击恢复实时推送'}
             className={cn(
-              'h-8 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-[11.5px] font-semibold cursor-pointer shrink-0 transition-opacity hover:opacity-90',
+              'h-7 px-2 rounded-md inline-flex items-center gap-1.5 text-[11.5px] font-semibold cursor-pointer shrink-0 transition-opacity hover:opacity-90',
               liveBadgeMeta.box,
             )}
           >
@@ -702,7 +806,7 @@ export function LogConsolePanel({
                   type="button"
                   onClick={() => setLevelFilter(lvl)}
                   className={cn(
-                    'h-[24px] px-2 rounded-[5px] text-[11px] font-mono font-semibold cursor-pointer transition-all border',
+                    'h-[22px] px-1.5 rounded-[5px] text-[11px] font-mono font-semibold cursor-pointer transition-all border',
                     active
                       ? 'bg-[var(--mp-tab-active-bg)] border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
                       : 'border-transparent opacity-75 hover:opacity-100',
@@ -721,19 +825,19 @@ export function LogConsolePanel({
               value={levelFilter}
               onValueChange={setLevelFilter}
               options={LEVEL_SEGMENTS.map(l => ({ value: l, label: l === 'ALL' ? '全部' : l }))}
-              className="h-8 text-xs font-mono"
+              className="h-7 text-xs font-mono"
             />
           </div>
 
           {/* 搜索框 */}
-          <div className="relative flex-1 min-w-[140px]">
+          <div className="relative flex-1 min-w-[110px]">
             <Search className="h-3.5 w-3.5 text-[var(--fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <Input
               value={search}
               onChange={e => setSearch(e.target.value)}
               aria-label="搜索日志"
-              placeholder="搜索日志内容、来源、字段..."
-              className="pl-8 h-8 text-xs"
+              placeholder="搜索日志内容、字段..."
+              className="pl-7 h-7 text-xs"
             />
           </div>
 
@@ -743,7 +847,7 @@ export function LogConsolePanel({
               type="button"
               onClick={() => setViewMode('stream')}
               className={cn(
-                'h-[24px] px-2 rounded-[5px] text-xs cursor-pointer border',
+                'h-[22px] px-1.5 rounded-[5px] text-[11.5px] cursor-pointer border whitespace-nowrap',
                 viewMode === 'stream'
                   ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-medium border-[var(--mp-tab-active-border)]'
                   : 'border-transparent text-[var(--fg-muted)]',
@@ -755,7 +859,7 @@ export function LogConsolePanel({
               type="button"
               onClick={() => setViewMode('trace')}
               className={cn(
-                'h-[24px] px-2 rounded-[5px] text-xs inline-flex items-center gap-1 cursor-pointer border',
+                'h-[22px] px-1.5 rounded-[5px] text-[11.5px] inline-flex items-center gap-1 cursor-pointer border whitespace-nowrap',
                 viewMode === 'trace'
                   ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-medium border-[var(--mp-tab-active-border)]'
                   : 'border-transparent text-[var(--fg-muted)]',
@@ -769,43 +873,44 @@ export function LogConsolePanel({
           {/* 显示降噪开关（字段标签 / 相邻折叠）+ 动态调级 + 排序；低频的下载/导出/清空收进「更多」 */}
           <div className="flex items-center gap-1 shrink-0">
             <Button
-              size="sm"
+              size="xs"
               variant={showFieldPills ? 'tonal' : 'ghost'}
               aria-pressed={showFieldPills}
               onClick={() => setShowFieldPills(v => !v)}
               title={showFieldPills ? '隐藏行内字段标签，保持极简主干' : '显示行内结构化字段标签'}
             >
-              <Tags className="h-3.5 w-3.5" />
-              <span className="text-[11.5px]">字段</span>
+              <Tags className="h-3 w-3" />
+              <span>字段</span>
             </Button>
 
             <Button
-              size="sm"
+              size="xs"
               variant={collapseRepeats ? 'tonal' : 'ghost'}
               aria-pressed={collapseRepeats}
               onClick={() => setCollapseRepeats(v => !v)}
               title={collapseRepeats ? '已开启相邻同类日志折叠，点击展开全部' : '点击开启相邻同类日志自动折叠'}
             >
-              <Layers className="h-3.5 w-3.5" />
-              <span className="text-[11.5px]">折叠</span>
+              <Layers className="h-3 w-3" />
+              <span>折叠</span>
             </Button>
 
             <Button
-              size="sm"
+              size="xs"
               variant={activeScopeMeta.level === 'DEBUG' ? 'primary' : 'secondary'}
               loading={debugBusy}
               onClick={() => void toggleTempDebug()}
               title="开启/关闭当前板块 30 分钟临时 DEBUG 级别"
             >
-              <Bug className="h-3.5 w-3.5" />
-              <span className="font-mono text-[11px]">
+              <Bug className="h-3 w-3" />
+              <span className="font-mono">
                 {activeScopeMeta.level === 'DEBUG' ? `DEBUG${debugRemaining ? ` ${debugRemaining}` : ''}` : 'DEBUG'}
               </span>
             </Button>
 
             <Button
-              size="icon"
+              size="xs"
               variant="ghost"
+              className="px-1.5"
               onClick={() => setReverseOrder(r => !r)}
               aria-label={reverseOrder ? '排序：最新在前，切换为最早在前' : '排序：最早在前，切换为最新在前'}
               title={reverseOrder ? '当前最新在前，点击切正序' : '当前最早在前，点击切倒序'}
@@ -813,13 +918,14 @@ export function LogConsolePanel({
               <ArrowDownUp className="h-3.5 w-3.5" />
             </Button>
 
-            <span aria-hidden className="mx-1 h-5 w-px bg-[var(--mp-hairline)]" />
+            <span aria-hidden className="mx-0.5 h-4 w-px bg-[var(--mp-hairline)]" />
 
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button
-                  size="icon"
+                  size="xs"
                   variant="ghost"
+                  className="px-1.5"
                   loading={clearBusy || exportBusy}
                   aria-label="更多日志操作"
                   title="更多：下载 / 导出 / 清空"
@@ -837,6 +943,10 @@ export function LogConsolePanel({
                   导出完整诊断包 (.zip)
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
+                <DropdownMenuItem disabled={ackBusy} onSelect={() => void handleAckLogs(scope)}>
+                  <CheckCheck />
+                  {scope === 'all' ? '将全部异常标为已读（保留日志）' : `将「${activeScopeMeta.name}」标为已读`}
+                </DropdownMenuItem>
                 <DropdownMenuItem danger disabled={clearBusy} onSelect={() => setClearConfirmOpen(true)}>
                   <Trash2 />
                   {scope === 'all' ? '清空全部板块日志…' : `清空「${activeScopeMeta.name}」日志…`}
@@ -845,6 +955,64 @@ export function LogConsolePanel({
             </DropdownMenu>
           </div>
         </div>
+
+        {/* 待关注异常协同条：可一键过滤仅看报错，或标为已读消除红点而不删除排查日志 */}
+        {hasActiveAlerts && !traceIdFilter.trim() && (
+          <div
+            data-testid="log-alert-banner"
+            className="px-3.5 py-2 bg-[var(--surface-recessed)] border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2.5 text-xs shrink-0"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle
+                className={cn(
+                  'h-3.5 w-3.5 shrink-0',
+                  activeErrCount > 0 ? 'text-[var(--status-err)]' : 'text-[var(--status-warn)]',
+                )}
+              />
+              <span className="text-[var(--fg-primary)] truncate">
+                {scope === 'all' ? '全站近期未处理' : `「${activeScopeMeta.name}」近期未处理`}：
+                {activeErrCount > 0 && (
+                  <strong className="ml-1 font-mono font-semibold text-[var(--status-err)]">
+                    {activeErrCount} 条错误
+                  </strong>
+                )}
+                {activeErrCount > 0 && activeWarnCount > 0 && <span className="mx-1 text-[var(--fg-muted)]">·</span>}
+                {activeWarnCount > 0 && (
+                  <strong className="font-mono font-medium text-[var(--status-warn)]">
+                    {activeWarnCount} 条警告
+                  </strong>
+                )}
+              </span>
+              <span className="hidden xl:inline text-[11px] text-[var(--fg-muted)]">
+                点开单条报错可直达排查入口，或直接标为已读消除角标
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {activeErrCount > 0 && (
+                <Button
+                  size="xs"
+                  variant={levelFilter === 'ERROR' ? 'tonal' : 'ghost'}
+                  onClick={() => setLevelFilter(prev => (prev === 'ERROR' ? 'ALL' : 'ERROR'))}
+                >
+                  <Filter className="h-3 w-3" />
+                  {levelFilter === 'ERROR' ? '显示全部级别' : '仅看报错'}
+                </Button>
+              )}
+              <Button
+                size="xs"
+                variant="secondary"
+                data-testid="log-ack-btn"
+                loading={ackBusy}
+                onClick={() => void handleAckLogs(scope)}
+                title="消除未读异常红点（完整保留历史日志供后续追溯）"
+              >
+                <CheckCheck className="h-3 w-3 text-[var(--accent-primary)]" />
+                标为已读
+              </Button>
+            </div>
+          </div>
+        )}
 
         {/* 链路关联筛选横条（仅激活 trace_id 时显示） */}
         {traceIdFilter.trim() && (
@@ -1009,15 +1177,18 @@ export function LogConsolePanel({
                   const orderedGroupItems =
                     row.count > 1 ? [...row.items].sort((a, b) => compareLogRecAsc(b, a)) : row.items
 
-                  // 纯净表面背景，仅保留左侧 2px 清晰语义色条
+                  // 按 Impeccable craft-floor 规范移除单侧硬竖条，改用极克制整行微染 + 等级微圆点对齐
                   const rowToneClass =
                     lvlKey === 'ERROR'
-                      ? 'border-l-[2px] border-l-[var(--status-err)]'
-                      : lvlKey === 'WARN'
-                        ? 'border-l-[2px] border-l-[var(--status-warn)]'
-                        : lvlKey === 'DEBUG'
-                          ? 'border-l-[2px] border-l-[var(--accent-primary)]'
-                          : 'border-l-[2px] border-l-transparent'
+                      ? 'bg-[color-mix(in_srgb,var(--status-err)_3.5%,transparent)] hover:bg-[color-mix(in_srgb,var(--status-err)_6%,transparent)]'
+                      : isExpanded
+                        ? 'bg-[var(--tile-bg)]/45'
+                        : 'bg-[var(--bg-surface)] hover:bg-[var(--tile-bg)]/55'
+
+                  const actionHint =
+                    isExpanded && (lvlKey === 'ERROR' || lvlKey === 'WARN')
+                      ? resolveLogTroubleshootingHint(activeRec)
+                      : null
 
                   return (
                     <div
@@ -1033,7 +1204,6 @@ export function LogConsolePanel({
                       }}
                       className={cn(
                         'group border-b border-[var(--mp-hairline)] transition-colors',
-                        isExpanded ? 'bg-[var(--tile-bg)]/45' : 'bg-[var(--bg-surface)] hover:bg-[var(--tile-bg)]/60',
                         rowToneClass,
                       )}
                     >
@@ -1048,7 +1218,8 @@ export function LogConsolePanel({
                           {ts.short}
                         </span>
 
-                        <span className={cn('w-[48px] text-[11.5px] font-bold shrink-0', levelTextColor(rec.level))}>
+                        <span className={cn('w-[58px] text-[11px] font-bold inline-flex items-center gap-1.5 shrink-0', levelTextColor(rec.level))}>
+                          <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', levelDotColor(rec.level))} />
                           {lvlKey}
                         </span>
 
@@ -1135,7 +1306,37 @@ export function LogConsolePanel({
                       </div>
 
                       {isExpanded && (
-                        <div className="px-4 pb-2.5 pt-2 border-t border-[var(--mp-hairline)] bg-[var(--surface-recessed)] space-y-2">
+                        <div className="px-4 pb-3 pt-2.5 border-t border-[var(--mp-hairline)] bg-[var(--surface-recessed)] space-y-2.5">
+                          {actionHint && (
+                            <div
+                              data-testid="log-action-hint"
+                              className="rounded-lg border border-[var(--mp-hairline)] bg-[var(--bg-surface)] px-3 py-2 flex flex-wrap items-center justify-between gap-2 font-sans"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <AlertCircle className="h-3.5 w-3.5 text-[var(--status-warn)] shrink-0" />
+                                <span className="text-[12px] text-[var(--fg-secondary)]">{actionHint.title}</span>
+                              </div>
+                              <div className="flex items-center gap-2 shrink-0">
+                                {(activeErrCount > 0 || activeWarnCount > 0) && (
+                                  <button
+                                    type="button"
+                                    onClick={e => {
+                                      e.stopPropagation()
+                                      void handleAckLogs(activeRec.scope || scope)
+                                    }}
+                                    className="h-6 px-2 rounded-md border border-[var(--mp-hairline)] text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
+                                  >
+                                    标为已读
+                                  </button>
+                                )}
+                                <RouterActionButton
+                                  to={actionHint.to}
+                                  label={actionHint.actionLabel}
+                                  className="h-6 px-2.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)] hover:opacity-90 text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition-opacity"
+                                />
+                              </div>
+                            </div>
+                          )}
                           <div className="text-[12px] text-[var(--fg-primary)] whitespace-pre-wrap break-all">
                             {activeRec.msg || activeRec.message}
                           </div>

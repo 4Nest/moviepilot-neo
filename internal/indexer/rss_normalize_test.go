@@ -222,3 +222,95 @@ func TestParseRSSStreamWithURL_MultiSiteVariants(t *testing.T) {
 		}
 	})
 }
+
+func TestParseRSSStreamWithURL_DMHYSilverBulletBloatedDescCleaned(t *testing.T) {
+	xmlData := `<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0">
+  <channel>
+    <item>
+      <title><![CDATA[[银色子弹字幕组][名侦探柯南][第1160集 鹿威鸣响之时][WEBRIP][简繁日多语MKV][1080P]]]></title>
+      <link>https://share.dmhy.org/topics/view/692499.html</link>
+      <description><![CDATA[<p>★银色子弹官网: https://www.sbsub.com/<br/>★银色子弹字幕组数据站: https://www.sbsub.com/data/<br/>★银色子弹字幕组版权说明: https://www.sbsub.com/data/#tocheckcopyright<br/>★微博、哔哩哔哩、抖音: 银色子弹SBSUB 说明: 1.BT做种时间: 发布起至发布15天时停止, 欢迎广大网友持续保种分流 2.建议使用标准BT软件下载, 不使用吸血软件 3.超过做种时间且无下载速度的资源可优先尝试使用各种网盘的离线下载 4.如发现翻译错误等问题, 可发送邮件至feedback@sbsub.com进行最高效反馈</p><p>==============================<br/>文件名: [SBSUB][CONAN][1160][WEBRIP][1080P][HEVC_AAC][CHS_CHT_JP](AE7A994F).mkv 文件大小: 418.3 mb CRC32: AE7A994F MD5: FB6A1E8E167D564BCC348FC1B8676F78 持续时间: 0:24:39.937 主要视频编码: HEVC Main 10@L4@Main 主要音频编码: AAC 视频流数量: 1 音频流数量: 1 字幕流数量: 5 ---------------------- 视频流[1]: 编码格式: HEVC 视频流[1]: 码率: 1.9 mb/s 音频流[1]: 编码格式: AAC 字幕流[1]: [ASS]「双语」简体中文&amp;日语 ==============================</p>]]></description>
+      <category>動畫</category>
+      <enclosure url="magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01" length="1" type="application/x-bittorrent" />
+      <pubDate>Sun, 27 Apr 2025 01:14:15 +0800</pubDate>
+    </item>
+  </channel>
+</rss>`
+
+	items, err := ParseRSSStreamWithURL(strings.NewReader(xmlData), nil, "https://share.dmhy.org/topics/rss/rss.xml")
+	if err != nil || len(items) != 1 {
+		t.Fatalf("ParseRSSStreamWithURL failed: err=%v len=%d", err, len(items))
+	}
+	if items[0].Description != "" {
+		t.Fatalf("动漫花园千字公告与 MediaInfo 应被彻底清空，实际残留: %q", items[0].Description)
+	}
+	if got := FormatTorrentSizeForDisplay(items[0].Size); got != "" {
+		t.Fatalf("假占位 length=1 不应格式化为 0.0 MB，期望空串，实际=%q", got)
+	}
+	if got := FormatTorrentSizeForDisplay(525754368); got != "501.4 MB" {
+		t.Fatalf("正常大小格式化异常: got=%q want=501.4 MB", got)
+	}
+	if got := FormatTorrentSizeForDisplay(2 * 1024 * 1024 * 1024); got != "2.00 GB" {
+		t.Fatalf("GB 大小格式化异常: got=%q want=2.00 GB", got)
+	}
+}
+
+func TestCleanTorrentDescriptionForDisplay_AnibtAndPTPreservation(t *testing.T) {
+	// 1. Anibt 副标题仅复读中文片名（标题与剧名中已包含） -> 置空隐藏冗余「描述」行
+	anibtGot := CleanTorrentDescriptionForDisplay(
+		"乱世千金倪亚·利斯顿转生为娇弱千金的弑神武人华丽无双录",
+		"[三明治摆烂组&LoliHouse] 乱世千金倪亚·利斯顿转生为娇弱千金的弑神武人华丽无双录 / Kyouran Reijou Nia Liston - 10 [WebRip 1080p HEVC-10bit AAC][简繁日内封字幕]",
+		"乱世千金倪亚·利斯顿～转生为娇弱千金的弑神武人华丽无双录～",
+	)
+	if anibtGot != "" {
+		t.Fatalf("与标题/剧名纯重复的描述应清空，实际=%q", anibtGot)
+	}
+
+	// 2. 历史库里残留的动漫花园公告（含多行独立「说明：」行与 DBD-Raws 中文规格模板）也必须被二次拦截
+	legacyDMHY := CleanTorrentDescriptionForDisplay(
+		"★银色子弹官网：https://www.sbsub.com/\n★银色子弹字幕组数据站：https://www.sbsub.com/data/\n★银色子弹字幕组版权说明：https://www.sbsub.com/data/#tocheckcopyright\n★微博、哔哩哔哩、抖音：银色子弹SBSUB\n说明：\n1.BT做种时间：发布起至发布15天时停止，欢迎广大网友持续保种分流\n==============================\n文件名: [SBSUB][CONAN][1160].mkv CRC32: AE7A994F 视频流[1]: HEVC",
+		"[银色子弹字幕组][名侦探柯南][第1160集 鹿威鸣响之时][WEBRIP][1080P]",
+		"名侦探柯南",
+	)
+	if legacyDMHY != "" {
+		t.Fatalf("历史残留 BT 公告+独立说明行+MediaInfo 必须被彻底清空，实际=%q", legacyDMHY)
+	}
+
+	legacyDBD := CleanTorrentDescriptionForDisplay(
+		"片名：复仇者联盟/The Avengers\n编码：HEVC-10bit(H.265 10bit)\n分辨率：4K HDR（2160P）\n字幕：中英外挂字幕\n音频格式：FLAC\n压制：黑暗路基艾尔\n文件发布：DBD字幕组\nDBD论坛：http://www.40svideo.com/\n本组已有爱发电主页，希望大家支持\n爱发电主页：https://afdian.net/@11212",
+		"[DBD-Raws][4K_HDR][复仇者联盟/The Avengers][2160P][BDRip][HEVC-10bit][中英外挂][FLAC][MKV]",
+		"复仇者联盟",
+	)
+	if legacyDBD != "" {
+		t.Fatalf("DBD-Raws 发帖规格模板+爱发电公告应彻底清空，实际=%q", legacyDBD)
+	}
+
+	// 3. 正常 PT 站短副标题（包含集数/版本/双语信息）必须 100% 完整保留
+	ptCases := []struct {
+		desc  string
+		title string
+		media string
+	}{
+		{
+			desc:  "[国创连载] 斗罗大陆 第二季 第183集 | 斗罗大陆Ⅱ绝世唐门",
+			title: "Soul Land S02E183 2023 2160p WEB-DL H265 DDP2.0-ADWeb",
+			media: "斗罗大陆II 绝世唐门",
+		},
+		{
+			desc:  "沙丘：预言 第2集",
+			title: "Dune.Prophecy.S01E02.2024.2160p.WEB-DL.DV.H265-Group",
+			media: "沙丘：预言",
+		},
+		{
+			desc:  "【寻找艾米丽】10bit HEVC版本 英语 简繁英双语字幕",
+			title: "Finding Emily 2026 BluRay 1080p x265 10bit DDP5.1 MNHD-FRDS",
+			media: "寻找艾米丽",
+		},
+	}
+	for _, tc := range ptCases {
+		if got := CleanTorrentDescriptionForDisplay(tc.desc, tc.title, tc.media); got != tc.desc {
+			t.Fatalf("PT 正常副标题不应被误伤: got=%q want=%q", got, tc.desc)
+		}
+	}
+}

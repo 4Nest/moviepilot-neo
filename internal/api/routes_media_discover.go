@@ -20,6 +20,7 @@ func (s *Server) registerMediaAndDiscoverRoutes() {
 	s.mux.HandleFunc("GET /api/v1/media/person/{id}", s.RequireUser(s.handlePersonDetail))
 	s.mux.HandleFunc("GET /api/v1/media/person/credits/{id}", s.RequireUser(s.handlePersonCredits))
 	s.mux.HandleFunc("GET /api/v1/media/category", s.RequireUser(s.handleMediaCategoryRaw))
+	s.mux.HandleFunc("GET /api/v1/media/category/config", s.RequireUser(s.handleMediaCategoryConfig))
 	s.mux.HandleFunc("GET /api/v1/media/category/config/raw", s.RequireAdmin(s.handleMediaCategoryRaw))
 	s.mux.HandleFunc("PUT /api/v1/media/category/config/raw", s.RequireInteractiveAdmin(s.handleMediaCategorySaveRaw))
 	s.mux.HandleFunc("GET /api/v1/media/{mediaid}", s.RequireUser(s.handleMediaDetail))
@@ -323,6 +324,61 @@ func (s *Server) categoryYAMLPath() string {
 		return filepath.Join(s.deps.Config.Bootstrap.ConfigDir, "category.yaml")
 	}
 	return "category.yaml"
+}
+
+func (s *Server) handleMediaCategoryConfig(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var cfg metainfo.CategoryConfig
+	if s.deps.CategoryMatcher != nil {
+		cfg = s.deps.CategoryMatcher.Config()
+	}
+	if len(cfg.Movie) == 0 && len(cfg.TV) == 0 {
+		rawContent := ""
+		if s.deps.DB != nil {
+			if raw, ok, _ := s.deps.DB.GetConfig(ctx, "CategoryYAML"); ok {
+				if str, ok := raw.(string); ok {
+					rawContent = str
+				}
+			}
+		}
+		if rawContent == "" {
+			if b, err := os.ReadFile(s.categoryYAMLPath()); err == nil {
+				rawContent = string(b)
+			}
+		}
+		if rawContent != "" {
+			if parsed, err := metainfo.ParseCategoryYAML(rawContent); err == nil {
+				cfg = parsed
+			}
+		}
+	}
+	movieMap := make(map[string]any, len(cfg.Movie))
+	movieOrder := make([]string, 0, len(cfg.Movie))
+	for _, item := range cfg.Movie {
+		if item.Name == "" {
+			continue
+		}
+		movieMap[item.Name] = item.Conditions
+		movieOrder = append(movieOrder, item.Name)
+	}
+	tvMap := make(map[string]any, len(cfg.TV))
+	tvOrder := make([]string, 0, len(cfg.TV))
+	for _, item := range cfg.TV {
+		if item.Name == "" {
+			continue
+		}
+		tvMap[item.Name] = item.Conditions
+		tvOrder = append(tvOrder, item.Name)
+	}
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Data: map[string]any{
+			"movie":       movieMap,
+			"tv":          tvMap,
+			"movie_order": movieOrder,
+			"tv_order":    tvOrder,
+		},
+	})
 }
 
 func (s *Server) handleMediaCategoryRaw(w http.ResponseWriter, r *http.Request) {

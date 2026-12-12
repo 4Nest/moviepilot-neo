@@ -2218,7 +2218,10 @@ export function AppShell() {
                 >
                   <ScrollText className="h-[18px] w-[18px]" />
                   {errorCount1h > 0 && (
-                    <span className="absolute -top-0.5 -right-0.5 min-w-[16px] h-[16px] px-1 rounded-full bg-[var(--status-err-solid)] text-white text-[11px] leading-none font-semibold tabular-nums flex items-center justify-center">
+                    <span
+                      title={`${errorCount1h} 条未读日志错误`}
+                      className="absolute -top-0.5 -right-0.5 min-w-[15px] h-[15px] px-1 rounded-full bg-[var(--status-err-solid)] ring-2 ring-[var(--bg-surface)] text-white text-[10px] leading-none font-semibold tabular-nums flex items-center justify-center"
+                    >
                       {errorCount1h > 99 ? '99+' : errorCount1h}
                     </span>
                   )}

@@ -82,6 +82,8 @@ func init() {
 		{"brrip", tkSource, "BDRIP", true, false, ""},
 		{"uhdtv", tkSource, "UHDTV", true, false, ""},
 		{"hdtv", tkSource, "HDTV", true, false, ""},
+		{"tv-rip", tkSource, "TVRip", true, false, ""},
+		{"tvrip", tkSource, "TVRip", true, false, ""},
 		{"dvdrip", tkSource, "DVDRip", true, false, ""},
 		{"hdrip", tkSource, "HDRip", true, false, ""},
 		{"hddvd", tkSource, "HDDVD", true, false, ""},

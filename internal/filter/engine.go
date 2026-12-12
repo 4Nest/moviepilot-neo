@@ -17,19 +17,49 @@ const bytesPerGiB = 1024.0 * 1024.0 * 1024.0
 // Engine 是 MoviePilot-Neo-Go 单一现代三层过滤洗版引擎（L1 硬门槛 + L2 品质分档 + L3 特征权重打分），
 // 完整实现 L0 domain.TorrentFilter 接口，并支持与 CustomFilterRules 原子规则库实时热联动。
 type Engine struct {
-	mu          sync.RWMutex
-	profiles    map[string]domain.StructuredFilterProfile
-	customRules map[string]domain.CustomFilterRule
+	mu              sync.RWMutex
+	profiles        map[string]domain.StructuredFilterProfile
+	profileOrder    []string
+	customRules     map[string]domain.CustomFilterRule
+	sceneRuleGroups map[string][]string // search | subscribe | best_version
 }
 
 // NewEngine 创建三层过滤洗版引擎，并加载初始规则组集合。
 func NewEngine(profiles []domain.StructuredFilterProfile) *Engine {
 	e := &Engine{
-		profiles:    make(map[string]domain.StructuredFilterProfile, len(profiles)),
-		customRules: make(map[string]domain.CustomFilterRule),
+		profiles:        make(map[string]domain.StructuredFilterProfile, len(profiles)),
+		customRules:     make(map[string]domain.CustomFilterRule),
+		sceneRuleGroups: make(map[string][]string),
 	}
 	e.SetProfiles(profiles)
 	return e
+}
+
+// SetSceneRuleGroups 原子更新某个业务场景（search / subscribe / best_version）的全局有序规则组列表。
+func (e *Engine) SetSceneRuleGroups(scene string, names []string) {
+	key := strings.ToLower(strings.TrimSpace(scene))
+	if key == "" {
+		return
+	}
+	cleaned := make([]string, 0, len(names))
+	seen := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		n = strings.TrimSpace(n)
+		if n == "" {
+			continue
+		}
+		if _, dup := seen[n]; dup {
+			continue
+		}
+		seen[n] = struct{}{}
+		cleaned = append(cleaned, n)
+	}
+	e.mu.Lock()
+	if e.sceneRuleGroups == nil {
+		e.sceneRuleGroups = make(map[string][]string)
+	}
+	e.sceneRuleGroups[key] = cleaned
+	e.mu.Unlock()
 }
 
 // SetCustomRules 原子替换全量自定义规则库（支持热更新免重启，供 L1/L2/L3 规则组联动引用）。
@@ -71,16 +101,22 @@ func (e *Engine) snapshotCustomRules() map[string]domain.CustomFilterRule {
 	return cp
 }
 
-// SetProfiles 原子替换全量结构化规则组（支持热更新免重启）。
+// SetProfiles 原子替换全量结构化规则组（保留用户排列顺序，支持热更新免重启）。
 func (e *Engine) SetProfiles(profiles []domain.StructuredFilterProfile) {
 	m := make(map[string]domain.StructuredFilterProfile, len(profiles))
+	order := make([]string, 0, len(profiles))
 	for _, p := range profiles {
 		if name := strings.TrimSpace(p.Name); name != "" {
+			if _, exists := m[name]; !exists {
+				order = append(order, name)
+			}
+			p.Name = name
 			m[name] = p
 		}
 	}
 	e.mu.Lock()
 	e.profiles = m
+	e.profileOrder = order
 	e.mu.Unlock()
 }
 
@@ -90,7 +126,11 @@ func (e *Engine) UpsertProfile(p domain.StructuredFilterProfile) {
 	if name == "" {
 		return
 	}
+	p.Name = name
 	e.mu.Lock()
+	if _, exists := e.profiles[name]; !exists {
+		e.profileOrder = append(e.profileOrder, name)
+	}
 	e.profiles[name] = p
 	e.mu.Unlock()
 }
@@ -152,71 +192,292 @@ func DefaultStructuredProfile() domain.StructuredFilterProfile {
 
 func isSpecializedProfileName(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "动画", "动漫", "日番", "国漫", "电影", "电视剧", "剧集", "综艺", "纪录片", "记录片", "anime", "movie", "tv", "variety", "documentary":
+	case "动画", "动漫", "动画电影", "华语电影", "外语电影", "现场", "日番", "国漫", "欧美漫",
+		"国产剧", "国产剧与综艺", "欧美剧", "日韩剧", "外语剧集", "电影", "电视剧", "剧集", "综艺", "纪录片", "记录片",
+		"anime", "movie", "tv", "variety", "documentary":
 		return true
 	default:
 		return false
 	}
 }
 
-func (e *Engine) resolveProfile(name string) (domain.StructuredFilterProfile, bool) {
+func isPreFilterProfile(p domain.StructuredFilterProfile) bool {
+	if p.IsPreFilter {
+		return true
+	}
+	if strings.TrimSpace(p.Category) != "" {
+		return false
+	}
+	switch strings.TrimSpace(p.Name) {
+	case "全局前置", "前置过滤", "剧集前置":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeProfileMediaType(raw string) domain.MediaType {
+	t := strings.TrimSpace(raw)
+	if t == "" {
+		return ""
+	}
+	return domain.NormalizeMediaType(t)
+}
+
+func matchProfileMediaType(p domain.StructuredFilterProfile, target domain.MediaType) bool {
+	pType := normalizeProfileMediaType(p.MediaType)
+	if pType == "" {
+		return true
+	}
+	if target == "" {
+		return false
+	}
+	return pType == domain.NormalizeMediaType(string(target))
+}
+
+func matchProfileCategory(p domain.StructuredFilterProfile, targetCategory string) bool {
+	target := strings.TrimSpace(targetCategory)
+	if target == "" {
+		return false
+	}
+	for _, cat := range domain.SplitProfileCategories(p.Category) {
+		if strings.EqualFold(cat, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) orderedEnabledProfilesLocked(orderedNames []string) []domain.StructuredFilterProfile {
+	out := make([]domain.StructuredFilterProfile, 0, len(e.profiles))
+	seen := make(map[string]struct{}, len(e.profiles))
+	if len(orderedNames) > 0 {
+		for _, rawName := range orderedNames {
+			name := strings.TrimSpace(rawName)
+			if name == "" {
+				continue
+			}
+			if _, dup := seen[name]; dup {
+				continue
+			}
+			if p, ok := e.profiles[name]; ok && p.Enabled {
+				seen[name] = struct{}{}
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	for _, name := range e.profileOrder {
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		if p, ok := e.profiles[name]; ok && p.Enabled {
+			seen[name] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	if len(out) < len(e.profiles) {
+		names := make([]string, 0, len(e.profiles))
+		for k := range e.profiles {
+			if _, ok := seen[k]; !ok {
+				names = append(names, k)
+			}
+		}
+		sort.Strings(names)
+		for _, k := range names {
+			if p := e.profiles[k]; p.Enabled {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+func (e *Engine) collectPreFiltersLocked(pool []domain.StructuredFilterProfile, mediaType domain.MediaType, excludeName string) []domain.StructuredFilterProfile {
+	var pres []domain.StructuredFilterProfile
+	for _, p := range pool {
+		if !p.Enabled || p.Name == excludeName {
+			continue
+		}
+		if !isPreFilterProfile(p) {
+			continue
+		}
+		if mediaType != "" && !matchProfileMediaType(p, mediaType) {
+			continue
+		}
+		// 若无媒体上下文，仅叠加真正全媒体适用的前置组（不把「剧集前置」误叠到未指定类型的场景）
+		if mediaType == "" && normalizeProfileMediaType(p.MediaType) != "" {
+			continue
+		}
+		pres = append(pres, p)
+	}
+	return pres
+}
+
+func (e *Engine) resolveProfilesForMedia(name string, mediaCtx domain.FilterMediaContext) ([]domain.StructuredFilterProfile, domain.StructuredFilterProfile, bool) {
 	trimmed := strings.TrimSpace(name)
+	// 支持把逗号分隔多规则组串透传进 OrderedRuleNames
+	ordered := append([]string(nil), mediaCtx.OrderedRuleNames...)
+	if strings.Contains(trimmed, ",") {
+		for _, part := range strings.Split(trimmed, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				ordered = append(ordered, s)
+			}
+		}
+		trimmed = ""
+	}
 	isBuiltin4KAlias := trimmed == "默认 4K 洗版" || trimmed == "默认4K洗版"
-	if trimmed != "" {
-		if p, ok := e.GetProfile(trimmed); ok {
-			return p, true
-		}
-		if isBuiltin4KAlias {
-			return DefaultStructuredProfile(), true
-		}
-		if !strings.EqualFold(trimmed, "default") && trimmed != "默认" {
-			return domain.StructuredFilterProfile{}, false
+	isExplicitDefault := trimmed == "" || strings.EqualFold(trimmed, "default") || trimmed == "默认"
+
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+
+	if len(ordered) == 0 && strings.TrimSpace(mediaCtx.Scene) != "" {
+		if sceneNames := e.sceneRuleGroups[strings.ToLower(strings.TrimSpace(mediaCtx.Scene))]; len(sceneNames) > 0 {
+			ordered = append([]string(nil), sceneNames...)
 		}
 	}
 
-	// profileName 为 "" / "default" / "默认"：
-	// 1. 优先匹配显式默认名称的已启用规则组；
-	// 2. 其次匹配首个未绑定特定媒体类型/分类且非专类名称的已启用通用规则组；
-	// 3. 若引擎仅注册了专类规则组（如仅含 "动画"），绝不将其劫持为全站通用默认，直接回落内置 DefaultStructuredProfile()。
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	for _, alias := range []string{"default", "Default", "DEFAULT", "默认", "默认 4K 洗版", "默认4K洗版"} {
-		if p, ok := e.profiles[alias]; ok && p.Enabled {
-			return p, true
+	// 1. 显式指定单个规则组名（如单订阅手选 "日番" 或 PK 模拟）
+	if !isExplicitDefault {
+		if p, ok := e.profiles[trimmed]; ok {
+			if isPreFilterProfile(p) {
+				return nil, p, true
+			}
+			// 若存在显式标记 IsPreFilter=true 的全局/同类型前置组，自动串联在其 L1 之前（不影响未设 IsPreFilter 的旧单测）
+			targetType := mediaCtx.MediaType
+			if targetType == "" {
+				targetType = normalizeProfileMediaType(p.MediaType)
+			}
+			allEnabled := e.orderedEnabledProfilesLocked(ordered)
+			var explicitPres []domain.StructuredFilterProfile
+			for _, cand := range allEnabled {
+				if cand.Name == p.Name || !cand.IsPreFilter {
+					continue
+				}
+				if targetType != "" && !matchProfileMediaType(cand, targetType) {
+					continue
+				}
+				if targetType == "" && normalizeProfileMediaType(cand.MediaType) != "" {
+					continue
+				}
+				explicitPres = append(explicitPres, cand)
+			}
+			return explicitPres, p, true
+		}
+		if isBuiltin4KAlias {
+			return nil, DefaultStructuredProfile(), true
+		}
+		return nil, domain.StructuredFilterProfile{}, false
+	}
+
+	// 2. 自动按媒体类型 + 二级分类路由（优先走 ordered 候选池，否则走引擎全部启用组）
+	pool := e.orderedEnabledProfilesLocked(ordered)
+	// 若全局列表配置了但全部无效，回落到引擎全部启用组
+	if len(pool) == 0 && len(ordered) > 0 {
+		pool = e.orderedEnabledProfilesLocked(nil)
+	}
+
+	mtype := mediaCtx.MediaType
+	cat := strings.TrimSpace(mediaCtx.Category)
+	preFilters := e.collectPreFiltersLocked(pool, mtype, "")
+
+	// 2a. 媒体类型匹配 + 二级分类精确命中（支持逗号多分类，如 "欧美剧,日韩剧,欧美漫,纪录片"）
+	if cat != "" {
+		for _, p := range pool {
+			if isPreFilterProfile(p) {
+				continue
+			}
+			if mtype != "" && normalizeProfileMediaType(p.MediaType) != "" && !matchProfileMediaType(p, mtype) {
+				continue
+			}
+			if matchProfileCategory(p, cat) {
+				return preFilters, p, true
+			}
+		}
+		// 2b. 兼容仅靠名称精确等于二级分类的组（如旧数据未填 category 字段但组名正好是 "日番"）
+		for _, p := range pool {
+			if isPreFilterProfile(p) {
+				continue
+			}
+			if strings.EqualFold(p.Name, cat) {
+				return preFilters, p, true
+			}
 		}
 	}
-	names := make([]string, 0, len(e.profiles))
-	for k := range e.profiles {
-		names = append(names, k)
+
+	// 2c. 按媒体类型匹配未限定二级分类的通用大类组（或显式默认名）
+	if mtype != "" {
+		for _, p := range pool {
+			if isPreFilterProfile(p) {
+				continue
+			}
+			if normalizeProfileMediaType(p.MediaType) == domain.NormalizeMediaType(string(mtype)) && strings.TrimSpace(p.Category) == "" {
+				return preFilters, p, true
+			}
+		}
 	}
-	sort.Strings(names)
-	for _, k := range names {
-		p := e.profiles[k]
-		if !p.Enabled {
+
+	// 2d. 显式默认别名
+	for _, alias := range []string{"default", "Default", "DEFAULT", "默认", "默认 4K 洗版", "默认4K洗版"} {
+		if p, ok := e.profiles[alias]; ok && p.Enabled && !isPreFilterProfile(p) {
+			return preFilters, p, true
+		}
+	}
+
+	// 2e. 首个未绑定特定媒体类型/分类且非专类、非前置的已启用通用规则组
+	for _, p := range pool {
+		if isPreFilterProfile(p) {
 			continue
 		}
 		if strings.TrimSpace(p.MediaType) != "" || strings.TrimSpace(p.Category) != "" || isSpecializedProfileName(p.Name) {
 			continue
 		}
-		return p, true
+		return preFilters, p, true
 	}
-	return DefaultStructuredProfile(), true
+
+	// 2f. 若只有专类组（例如 7 大类 + 1 前置）且未提供分类信息，回落内置 DefaultStructuredProfile（仍叠加前置门禁！）
+	return preFilters, DefaultStructuredProfile(), true
 }
 
-// Evaluate 实现 domain.TorrentFilter 接口：按指定规则组名评估单个候选种子（自动携带当前自定义规则库）。
-// 当 profileName 为空或 "default" 时自动回落至默认/首个已注册规则组或内置 DefaultStructuredProfile。
-func (e *Engine) Evaluate(_ context.Context, profileName string, parsed *domain.ParsedMedia, torrent *domain.TorrentInfo) (*domain.FilterDecision, error) {
-	profile, ok := e.resolveProfile(profileName)
+// Evaluate 实现 domain.TorrentFilter 接口：按指定规则组名评估单个候选种子（自动携带当前自定义规则库与前置门禁）。
+func (e *Engine) Evaluate(ctx context.Context, profileName string, parsed *domain.ParsedMedia, torrent *domain.TorrentInfo) (*domain.FilterDecision, error) {
+	return e.EvaluateForMedia(ctx, profileName, domain.FilterMediaContext{}, parsed, torrent)
+}
+
+// EvaluateForMedia 实现 domain.MediaAwareTorrentFilter：
+// 自动串联适用前置门禁 L1（如「全局前置」）并按媒体类型/二级分类路由至对应大类规则组完成 L1-L3 评分。
+func (e *Engine) EvaluateForMedia(_ context.Context, profileName string, mediaCtx domain.FilterMediaContext, parsed *domain.ParsedMedia, torrent *domain.TorrentInfo) (*domain.FilterDecision, error) {
+	preFilters, primary, ok := e.resolveProfilesForMedia(profileName, mediaCtx)
 	if !ok {
 		return nil, fmt.Errorf("未找到过滤规则组: %s", profileName)
 	}
-	dec := EvaluateProfileWithRules(profile, parsed, torrent, e.snapshotCustomRules())
+	dec := EvaluateProfileChainWithRules(preFilters, primary, parsed, torrent, e.snapshotCustomRules())
 	return &dec, nil
 }
 
-// SimulatePK 使用引擎内置的最新自定义规则库执行多候选对比评分。
+// SimulatePK 使用引擎内置的最新自定义规则库与适用前置门禁执行多候选对比评分。
 func (e *Engine) SimulatePK(profile domain.StructuredFilterProfile, candidates []RankedCandidate) []RankedCandidate {
-	return SimulatePKWithRules(profile, candidates, e.snapshotCustomRules())
+	var preFilters []domain.StructuredFilterProfile
+	if !isPreFilterProfile(profile) {
+		targetType := normalizeProfileMediaType(profile.MediaType)
+		e.mu.RLock()
+		pool := e.orderedEnabledProfilesLocked(nil)
+		for _, p := range pool {
+			if p.Name == profile.Name || !p.IsPreFilter {
+				continue
+			}
+			if targetType != "" && !matchProfileMediaType(p, targetType) {
+				continue
+			}
+			if targetType == "" && normalizeProfileMediaType(p.MediaType) != "" {
+				continue
+			}
+			preFilters = append(preFilters, p)
+		}
+		e.mu.RUnlock()
+	}
+	return SimulatePKWithChainAndRules(preFilters, profile, candidates, e.snapshotCustomRules())
 }
 
 // RankedCandidate 用于规则 PK 模拟器与搜索排序结果展示。
@@ -234,10 +495,15 @@ func SimulatePK(profile domain.StructuredFilterProfile, candidates []RankedCandi
 
 // SimulatePKWithRules 携带自定义规则库对多个候选种子执行三层评分与排序。
 func SimulatePKWithRules(profile domain.StructuredFilterProfile, candidates []RankedCandidate, customRules map[string]domain.CustomFilterRule) []RankedCandidate {
+	return SimulatePKWithChainAndRules(nil, profile, candidates, customRules)
+}
+
+// SimulatePKWithChainAndRules 携带前置门禁组与自定义规则库对多个候选种子执行三层评分与排序。
+func SimulatePKWithChainAndRules(preFilters []domain.StructuredFilterProfile, profile domain.StructuredFilterProfile, candidates []RankedCandidate, customRules map[string]domain.CustomFilterRule) []RankedCandidate {
 	out := make([]RankedCandidate, len(candidates))
 	for i, c := range candidates {
 		c.Index = i
-		c.Decision = EvaluateProfileWithRules(profile, c.Parsed, c.Torrent, customRules)
+		c.Decision = EvaluateProfileChainWithRules(preFilters, profile, c.Parsed, c.Torrent, customRules)
 		out[i] = c
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -266,6 +532,11 @@ func EvaluateProfile(profile domain.StructuredFilterProfile, parsed *domain.Pars
 
 // EvaluateProfileWithRules 携带自定义规则库对单条候选执行完整 L1-L3 评估与自定义规则联动。
 func EvaluateProfileWithRules(profile domain.StructuredFilterProfile, parsed *domain.ParsedMedia, torrent *domain.TorrentInfo, customRules map[string]domain.CustomFilterRule) domain.FilterDecision {
+	return EvaluateProfileChainWithRules(nil, profile, parsed, torrent, customRules)
+}
+
+// EvaluateProfileChainWithRules 先依次执行全部前置门禁组（preFilters）的 L1 硬门槛，全部放行后再用主规则组（profile）执行完整 L1-L3 评估。
+func EvaluateProfileChainWithRules(preFilters []domain.StructuredFilterProfile, profile domain.StructuredFilterProfile, parsed *domain.ParsedMedia, torrent *domain.TorrentInfo, customRules map[string]domain.CustomFilterRule) domain.FilterDecision {
 	var pm domain.ParsedMedia
 	if parsed != nil {
 		pm = *parsed
@@ -292,171 +563,29 @@ func EvaluateProfileWithRules(profile domain.StructuredFilterProfile, parsed *do
 		TierCount: max(len(profile.L2Tiers), 1),
 	}
 
-	reject := func(ruleID, label, reason string) domain.FilterDecision {
+	// =========================================================================
+	// 0. 公共前置门禁串联叠加（仅执行各前置组的 L1 红线，任一未过即淘汰）
+	// =========================================================================
+	for _, pre := range preFilters {
+		passed, preTraces, rejectReason := evaluateL1HardGates(pre.L1, pm, ti, dvProfile, combined, customRules, "前置["+pre.Name+"] ")
+		dec.Traces = append(dec.Traces, preTraces...)
+		if !passed {
+			dec.Passed = false
+			dec.RejectReason = fmt.Sprintf("[%s] %s", pre.Name, rejectReason)
+			return dec
+		}
+	}
+
+	// =========================================================================
+	// L1 主规则组硬门槛（全部满足方可通过，命中任意红线立即淘汰）
+	// =========================================================================
+	l1Passed, l1Traces, l1Reason := evaluateL1HardGates(profile.L1, pm, ti, dvProfile, combined, customRules, "")
+	dec.Traces = append(dec.Traces, l1Traces...)
+	if !l1Passed {
 		dec.Passed = false
-		dec.RejectReason = reason
-		dec.Traces = append(dec.Traces, domain.FilterTraceItem{
-			Layer:  "L1",
-			RuleID: ruleID,
-			Label:  label,
-			Passed: false,
-			Reason: reason,
-		})
+		dec.RejectReason = l1Reason
 		return dec
 	}
-
-	// =========================================================================
-	// L1 硬门槛（全部满足方可通过，命中任意红线立即淘汰）
-	// =========================================================================
-	l1 := profile.L1
-
-	// 1. 分辨率黑名单
-	if len(l1.BlockedResolutions) > 0 {
-		res := normalizeResolution(pm.ResourcePix, combined)
-		for _, blocked := range l1.BlockedResolutions {
-			if matchResolutionToken(res, combined, blocked) {
-				return reject("l1_blocked_res", "分辨率黑名单", fmt.Sprintf("命中禁用分辨率: %s", blocked))
-			}
-		}
-	}
-
-	// 2. 片源黑名单（如 CAM / TS / DVD / BLU）
-	if len(l1.BlockedSources) > 0 {
-		for _, blocked := range l1.BlockedSources {
-			if matchSourceToken(pm.ResourceType, combined, blocked) {
-				return reject("l1_blocked_source", "片源黑名单", fmt.Sprintf("命中禁用片源: %s", blocked))
-			}
-		}
-	}
-
-	// 3. 动态范围红线：一键排除 DVP5（精准放行 DVP8 / DVP7 / Hybrid REMUX 灰区）
-	if l1.BlockDVP5 && dvProfile == DVP5 {
-		return reject("l1_block_dvp5", "排除杜比视界 P5", "识别为纯流媒体无 HDR 回退的 DVP5")
-	}
-
-	// 4. 站点红线：禁 H&R / 禁禁转 / 促销门槛 / 最低做种数
-	if l1.BlockHitAndRun && ti.HitAndRun {
-		return reject("l1_block_hr", "禁用 H&R", "种子标记为 H&R")
-	}
-	if l1.BlockNoRepost && hasNoRepostMarker(ti.Labels, combined) {
-		return reject("l1_block_norepost", "禁用禁转", "种子标记为禁转/限转")
-	}
-	if l1.RequireFreeleech && !isFreeleech(ti) {
-		return reject("l1_require_free", "仅限免费种", fmt.Sprintf("当前下载系数 %.2f，未满足免费门槛", ti.DownloadVolumeFactor))
-	}
-	if l1.MaxDownloadFactor > 0 && ti.DownloadVolumeFactor > l1.MaxDownloadFactor {
-		return reject("l1_max_dl_factor", "促销系数门槛", fmt.Sprintf("下载系数 %.2f 超出上限 %.2f", ti.DownloadVolumeFactor, l1.MaxDownloadFactor))
-	}
-	if l1.MinSeeders > 0 && ti.Seeders < l1.MinSeeders {
-		return reject("l1_min_seeders", "最低做种数", fmt.Sprintf("当前做种数 %d 低于门槛 %d", ti.Seeders, l1.MinSeeders))
-	}
-
-	// 5. 否定作用域联动硬门槛（中字 / 国语）
-	if l1.RequireChineseSub {
-		if pm.Negated.NoChineseSub {
-			return reject("l1_negated_cnsub", "必含中字（否定拦截）", "标题或副标题明确声明不含中文字幕")
-		}
-		if !hasChineseSubFeature(pm, ti, combined) {
-			return reject("l1_require_cnsub", "必含中字", "未检测到中文字幕特征")
-		}
-	}
-	if l1.RequireMandarin {
-		if pm.Negated.NoMandarin {
-			return reject("l1_negated_mandarin", "必含国语（否定拦截）", "标题或副标题明确声明不含国语配音")
-		}
-		if !hasMandarinFeature(pm, ti, combined) {
-			return reject("l1_require_mandarin", "必含国语", "未检测到国语配音特征")
-		}
-	}
-
-	// 6. 内容变体护栏（默认正片拦衍生；配置 AllowVariants 消融放行）
-	if pm.ContentVariant != domain.VariantMain {
-		if !isVariantAllowed(string(pm.ContentVariant), l1.AllowVariants) {
-			return reject("l1_variant_guard", "内容变体护栏", fmt.Sprintf("拦截衍生内容变体 [%s]（未在允许列表中）", pm.ContentVariant))
-		}
-	}
-
-	// 7. 单集等效体积 GB/集（总字节 / 有效集数，绝不误杀整季合集）
-	if (l1.MinSizeGBPerEpisode > 0 || l1.MaxSizeGBPerEpisode > 0) && ti.Size > 0 {
-		epCount := pm.EffectiveEpisodeCount()
-		gbPerEp := float64(ti.Size) / bytesPerGiB / float64(epCount)
-		if l1.MinSizeGBPerEpisode > 0 && gbPerEp < l1.MinSizeGBPerEpisode {
-			return reject("l1_min_size", "单集体积下限", fmt.Sprintf("单集等效 %.2f GB/集（%d 集）低于下限 %.2f GB/集", gbPerEp, epCount, l1.MinSizeGBPerEpisode))
-		}
-		if l1.MaxSizeGBPerEpisode > 0 && gbPerEp > l1.MaxSizeGBPerEpisode {
-			return reject("l1_max_size", "单集体积上限", fmt.Sprintf("单集等效 %.2f GB/集（%d 集）超出上限 %.2f GB/集", gbPerEp, epCount, l1.MaxSizeGBPerEpisode))
-		}
-	}
-
-	// 8. L1 自定义正则黑名单与必含正则（经 ReDoS 静态 AST 守卫 + 50ms 超时）
-	for _, pat := range l1.ExcludePatterns {
-		pat = strings.TrimSpace(pat)
-		if pat == "" {
-			continue
-		}
-		matched, err := MatchSafeRegex(pat, combined)
-		if err != nil {
-			dec.Traces = append(dec.Traces, domain.FilterTraceItem{
-				Layer: "L1", RuleID: "l1_exclude_regex_invalid", Label: "排除正则安全拦截",
-				Passed: true, Reason: err.Error(),
-			})
-			continue
-		}
-		if matched {
-			return reject("l1_exclude_regex", "排除正则命中", fmt.Sprintf("命中 L1 排除正则: %s", pat))
-		}
-	}
-	for _, pat := range l1.IncludePatterns {
-		pat = strings.TrimSpace(pat)
-		if pat == "" {
-			continue
-		}
-		matched, err := MatchSafeRegex(pat, combined)
-		if err != nil {
-			return reject("l1_include_regex_invalid", "必含正则安全拦截", err.Error())
-		}
-		if !matched {
-			return reject("l1_include_regex", "必含正则未命中", fmt.Sprintf("未命中 L1 必含正则: %s", pat))
-		}
-	}
-
-	// 9. L1 联动自定义规则（命中排除 / 必须命中）
-	for _, rid := range l1.ExcludeRuleIDs {
-		rid = strings.TrimSpace(rid)
-		if rid == "" {
-			continue
-		}
-		rule, ok := customRules[rid]
-		if !ok {
-			continue
-		}
-		if matchesExcludeCustomRule(rule, pm, ti, combined) {
-			rName := firstNonEmptyRuleLabel(rule.Name, rule.ID)
-			return reject("l1_exclude_rule_"+rid, "自定义规则排除", fmt.Sprintf("命中排除规则 [%s]", rName))
-		}
-	}
-	for _, rid := range l1.IncludeRuleIDs {
-		rid = strings.TrimSpace(rid)
-		if rid == "" {
-			continue
-		}
-		rule, ok := customRules[rid]
-		if !ok {
-			continue
-		}
-		if hit, why := matchCustomRule(rule, pm, ti, combined); !hit {
-			rName := firstNonEmptyRuleLabel(rule.Name, rule.ID)
-			reason := fmt.Sprintf("未命中必含自定义规则 [%s]", rName)
-			if why != "" {
-				reason += "（" + why + "）"
-			}
-			return reject("l1_include_rule_"+rid, "自定义规则必含门槛", reason)
-		}
-	}
-
-	dec.Traces = append(dec.Traces, domain.FilterTraceItem{
-		Layer: "L1", RuleID: "l1_all_passed", Label: "L1 硬门槛全部通过", Passed: true,
-	})
 
 	// =========================================================================
 	// L2 品质分档（按数组顺位 Tier 0 > Tier 1 > ...，未入档即淘汰）
@@ -562,6 +691,178 @@ func EvaluateProfileWithRules(profile domain.StructuredFilterProfile, parsed *do
 	return dec
 }
 
+// evaluateL1HardGates 执行单组 L1 硬门槛校验，供前置门禁组与主规则组共享复用。
+func evaluateL1HardGates(
+	l1 domain.L1HardGates,
+	pm domain.ParsedMedia,
+	ti domain.TorrentInfo,
+	dvProfile DVProfile,
+	combined string,
+	customRules map[string]domain.CustomFilterRule,
+	labelPrefix string,
+) (bool, []domain.FilterTraceItem, string) {
+	var traces []domain.FilterTraceItem
+	reject := func(ruleID, label, reason string) (bool, []domain.FilterTraceItem, string) {
+		traces = append(traces, domain.FilterTraceItem{
+			Layer:  "L1",
+			RuleID: ruleID,
+			Label:  labelPrefix + label,
+			Passed: false,
+			Reason: reason,
+		})
+		return false, traces, reason
+	}
+
+	// 1. 分辨率黑名单
+	if len(l1.BlockedResolutions) > 0 {
+		res := normalizeResolution(pm.ResourcePix, combined)
+		for _, blocked := range l1.BlockedResolutions {
+			if matchResolutionToken(res, combined, blocked) {
+				return reject("l1_blocked_res", "分辨率黑名单", fmt.Sprintf("命中禁用分辨率: %s", blocked))
+			}
+		}
+	}
+
+	// 2. 片源黑名单（如 CAM / TS / DVD / BLU / REMUX）
+	if len(l1.BlockedSources) > 0 {
+		for _, blocked := range l1.BlockedSources {
+			if matchSourceToken(pm.ResourceType, combined, blocked) {
+				return reject("l1_blocked_source", "片源黑名单", fmt.Sprintf("命中禁用片源: %s", blocked))
+			}
+		}
+	}
+
+	// 3. 动态范围红线：一键排除 DVP5（精准放行 DVP8 / DVP7 / Hybrid REMUX 灰区）
+	if l1.BlockDVP5 && dvProfile == DVP5 {
+		return reject("l1_block_dvp5", "排除杜比视界 P5", "识别为纯流媒体无 HDR 回退的 DVP5")
+	}
+
+	// 4. 站点红线：禁 H&R / 禁禁转 / 促销门槛 / 最低做种数
+	if l1.BlockHitAndRun && ti.HitAndRun {
+		return reject("l1_block_hr", "禁用 H&R", "种子标记为 H&R")
+	}
+	if l1.BlockNoRepost && hasNoRepostMarker(ti.Labels, combined) {
+		return reject("l1_block_norepost", "禁用禁转", "种子标记为禁转/限转")
+	}
+	if l1.RequireFreeleech && !isFreeleech(ti) {
+		return reject("l1_require_free", "仅限免费种", fmt.Sprintf("当前下载系数 %.2f，未满足免费门槛", ti.DownloadVolumeFactor))
+	}
+	if l1.MaxDownloadFactor > 0 && ti.DownloadVolumeFactor > l1.MaxDownloadFactor {
+		return reject("l1_max_dl_factor", "促销系数门槛", fmt.Sprintf("下载系数 %.2f 超出上限 %.2f", ti.DownloadVolumeFactor, l1.MaxDownloadFactor))
+	}
+	if l1.MinSeeders > 0 && ti.Seeders < l1.MinSeeders {
+		return reject("l1_min_seeders", "最低做种数", fmt.Sprintf("当前做种数 %d 低于门槛 %d", ti.Seeders, l1.MinSeeders))
+	}
+
+	// 5. 否定作用域联动硬门槛（中字 / 国语）
+	if l1.RequireChineseSub {
+		if pm.Negated.NoChineseSub {
+			return reject("l1_negated_cnsub", "必含中字（否定拦截）", "标题或副标题明确声明不含中文字幕")
+		}
+		if !hasChineseSubFeature(pm, ti, combined) {
+			return reject("l1_require_cnsub", "必含中字", "未检测到中文字幕特征")
+		}
+	}
+	if l1.RequireMandarin {
+		if pm.Negated.NoMandarin {
+			return reject("l1_negated_mandarin", "必含国语（否定拦截）", "标题或副标题明确声明不含国语配音")
+		}
+		if !hasMandarinFeature(pm, ti, combined) {
+			return reject("l1_require_mandarin", "必含国语", "未检测到国语配音特征")
+		}
+	}
+
+	// 6. 内容变体护栏（默认正片拦衍生；配置 AllowVariants 消融放行；前置门禁若未单独放行则由主规则组判断或在此拦截）
+	if pm.ContentVariant != domain.VariantMain && labelPrefix == "" {
+		if !isVariantAllowed(string(pm.ContentVariant), l1.AllowVariants) {
+			return reject("l1_variant_guard", "内容变体护栏", fmt.Sprintf("拦截衍生内容变体 [%s]（未在允许列表中）", pm.ContentVariant))
+		}
+	}
+
+	// 7. 单集等效体积 GB/集（总字节 / 有效集数，绝不误杀整季合集）
+	if (l1.MinSizeGBPerEpisode > 0 || l1.MaxSizeGBPerEpisode > 0) && ti.Size > 0 {
+		epCount := pm.EffectiveEpisodeCount()
+		gbPerEp := float64(ti.Size) / bytesPerGiB / float64(epCount)
+		if l1.MinSizeGBPerEpisode > 0 && gbPerEp < l1.MinSizeGBPerEpisode {
+			return reject("l1_min_size", "单集体积下限", fmt.Sprintf("单集等效 %.2f GB/集（%d 集）低于下限 %.2f GB/集", gbPerEp, epCount, l1.MinSizeGBPerEpisode))
+		}
+		if l1.MaxSizeGBPerEpisode > 0 && gbPerEp > l1.MaxSizeGBPerEpisode {
+			return reject("l1_max_size", "单集体积上限", fmt.Sprintf("单集等效 %.2f GB/集（%d 集）超出上限 %.2f GB/集", gbPerEp, epCount, l1.MaxSizeGBPerEpisode))
+		}
+	}
+
+	// 8. L1 自定义正则黑名单与必含正则（经 ReDoS 静态 AST 守卫 + 50ms 超时）
+	for _, pat := range l1.ExcludePatterns {
+		pat = strings.TrimSpace(pat)
+		if pat == "" {
+			continue
+		}
+		matched, err := MatchSafeRegex(pat, combined)
+		if err != nil {
+			traces = append(traces, domain.FilterTraceItem{
+				Layer: "L1", RuleID: "l1_exclude_regex_invalid", Label: labelPrefix + "排除正则安全拦截",
+				Passed: true, Reason: err.Error(),
+			})
+			continue
+		}
+		if matched {
+			return reject("l1_exclude_regex", "排除正则命中", fmt.Sprintf("命中 L1 排除正则: %s", pat))
+		}
+	}
+	for _, pat := range l1.IncludePatterns {
+		pat = strings.TrimSpace(pat)
+		if pat == "" {
+			continue
+		}
+		matched, err := MatchSafeRegex(pat, combined)
+		if err != nil {
+			return reject("l1_include_regex_invalid", "必含正则安全拦截", err.Error())
+		}
+		if !matched {
+			return reject("l1_include_regex", "必含正则未命中", fmt.Sprintf("未命中 L1 必含正则: %s", pat))
+		}
+	}
+
+	// 9. L1 联动自定义规则（命中排除 / 必须命中）
+	for _, rid := range l1.ExcludeRuleIDs {
+		rid = strings.TrimSpace(rid)
+		if rid == "" {
+			continue
+		}
+		rule, ok := customRules[rid]
+		if !ok {
+			continue
+		}
+		if matchesExcludeCustomRule(rule, pm, ti, combined) {
+			rName := firstNonEmptyRuleLabel(rule.Name, rule.ID)
+			return reject("l1_exclude_rule_"+rid, "自定义规则排除", fmt.Sprintf("命中排除规则 [%s]", rName))
+		}
+	}
+	for _, rid := range l1.IncludeRuleIDs {
+		rid = strings.TrimSpace(rid)
+		if rid == "" {
+			continue
+		}
+		rule, ok := customRules[rid]
+		if !ok {
+			continue
+		}
+		if hit, why := matchCustomRule(rule, pm, ti, combined); !hit {
+			rName := firstNonEmptyRuleLabel(rule.Name, rule.ID)
+			reason := fmt.Sprintf("未命中必含自定义规则 [%s]", rName)
+			if why != "" {
+				reason += "（" + why + "）"
+			}
+			return reject("l1_include_rule_"+rid, "自定义规则必含门槛", reason)
+		}
+	}
+
+	traces = append(traces, domain.FilterTraceItem{
+		Layer: "L1", RuleID: "l1_all_passed", Label: labelPrefix + "L1 硬门槛全部通过", Passed: true,
+	})
+	return true, traces, ""
+}
+
 // =========================================================================
 // L1 / L2 / L3 特征匹配辅助（严格零回溯且联动 NegatedFeatures）
 // =========================================================================
@@ -581,7 +882,7 @@ var (
 	reFilterTrueHD    = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])TrueHD(?:$|[^A-Za-z])`)
 	reFilterDTSHD     = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:DTS-?HD(?:\s*MA)?|DTSHDMA|DTS[:\-]?X(?:MA)?)(?:$|[^A-Za-z])`)
 	reFilterFLAC      = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])FLAC(?:$|[^A-Za-z]|x[1-9](?:$|[^A-Za-z0-9]))`)
-	reFilterCNSub     = regexp.MustCompile(`(?i)[中国國繁简](?:/|\s|\\|\|)?[繁简英粤]|[英简繁](?:/|\s|\\|\|)?[中繁简]|繁體|简体|簡體|[中国國][字配]|国语|國語|中文|中字|简日|繁日|简繁|簡繁|繁体|(?:^|[^a-z0-9])(?:chs|cht|jpsc|jptc|big5)(?:$|[^a-z0-9])`)
+	reFilterCNSub     = regexp.MustCompile(`(?i)[中国國繁简](?:/|\s|\\|\|)?[繁简英粤]|[英简繁](?:/|\s|\\|\|)?[中繁简]|繁體|简体|簡體|[中国國][字配]|国语|國語|中文|中字|简日|繁日|简繁|簡繁|繁体|(?:简|簡|繁|中|汉|漢|官译|官譯).{0,4}(?:内封|內封|内嵌|內嵌|双语|雙語)|(?:内封|內封|内嵌|內嵌).{0,4}(?:官译|官譯|中|简|簡|繁|双语|雙語)|(?:^|[^a-z0-9])(?:chs|cht|jpsc|jptc|big5|zh[-_]?(?:cn|tw|hans|hant))(?:$|[^a-z0-9])`)
 	reFilterGBSub     = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])gb(?:$|[^a-z0-9])`)
 	reFilterSizeGB    = regexp.MustCompile(`(?i)\d\s*gb(?:$|[^a-z0-9])`)
 	reFilterMandarin  = regexp.MustCompile(`[国國][语語]配音|[国國]配|[国國][语語]`)
@@ -592,8 +893,14 @@ var (
 	reFilterH264      = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:[Hx]\.?264|AVC)(?:$|[^A-Za-z0-9])`)
 	reFilterAV1       = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])AV1(?:$|[^A-Za-z0-9])`)
 	reFilterWebDL     = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:WEB-?DL|WEB-?RIP)(?:$|[^A-Za-z0-9])`)
+	reFilterPureWebDL = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])WEB-?DL(?:$|[^A-Za-z0-9])`)
+	reFilterWebRip    = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])WEB-?Rip(?:$|[^A-Za-z0-9])`)
 	reFilterRemux     = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:BD|UHD)?REMUX(?:$|[^A-Za-z0-9])`)
 	reFilterBluRay    = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])Blu-?Ray(?:$|[^A-Za-z0-9])`)
+	reFilterUHDToken  = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:UHD|UltraHD)(?:$|[^A-Za-z0-9])|\[Ma10p_(?:1080|2160)p\]`)
+	reFilterHQ        = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:HQ|EDR)(?:$|[^A-Za-z0-9])|高码|高碼|臻彩|帧享|幀享|超清高码`)
+	reFilterHighAudio = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:DDP\d*\.?\d*|DD\+(?:\s*\d\.\d)?|EAC3|E-AC-3|TrueHD|DTS-?HD|DTS[:\-]?X|DTS|FLAC|LPCM)(?:$|[^A-Za-z0-9])`)
+	reFilterComplete  = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:Complete|FIN|FULL)(?:$|[^A-Za-z0-9])|全\d+集|全集|合集|完结|完結`)
 	reFilterCAMStrict = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:CAM|HDCAM|HDTS|TC|HDTC|TELESYNC|TELECINE|SCR|DVDSCR)(?:$|[^A-Za-z0-9])`)
 	reFilterBareTS    = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(TS)(?:$|[^A-Za-z0-9])`)
 	reFilterHighSrc   = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:Blu-?Ray|REMUX|WEB-?DL|WEBRip|BDRip|HDTV|HDTVRaw|UHDTV|MPEG-?2|2160p|1440x1080)(?:$|[^A-Za-z0-9])`)
@@ -657,10 +964,18 @@ func matchSourceToken(resType, combined, want string) bool {
 		return strings.Contains(upRT, "BLURAY") || reFilterBluRay.MatchString(combined)
 	case "REMUX":
 		return strings.Contains(upRT, "REMUX") || reFilterRemux.MatchString(combined)
+	case "PUREWEBDL", "PURE_WEBDL":
+		if reFilterWebRip.MatchString(combined) || strings.Contains(upRT, "WEBRIP") {
+			return false
+		}
+		return strings.Contains(upRT, "WEB-DL") || strings.Contains(upRT, "WEBDL") || reFilterPureWebDL.MatchString(combined)
 	case "WEBDL", "WEB-DL", "WEBRIP", "WEB":
 		return strings.Contains(upRT, "WEB") || reFilterWebDL.MatchString(combined)
 	case "BDRIP", "BRRIP":
-		return strings.Contains(upRT, "BDRIP") || reFilterBDRip.MatchString(combined)
+		if strings.Contains(upRT, "REMUX") || reFilterRemux.MatchString(combined) || reFilterWebDL.MatchString(combined) || isBlurayDisc(combined) {
+			return false
+		}
+		return strings.Contains(upRT, "BDRIP") || strings.Contains(upRT, "BLURAY") || reFilterBDRip.MatchString(combined) || reFilterBluRay.MatchString(combined) || reFilterUHDToken.MatchString(combined)
 	case "HDTV":
 		return strings.Contains(upRT, "HDTV") || reFilterHDTV.MatchString(combined)
 	case "CAM", "TS", "TC", "SCR":
@@ -907,8 +1222,18 @@ func matchL3Feature(feature string, pm domain.ParsedMedia, ti domain.TorrentInfo
 		return !pm.Negated.NoRemux && matchSourceToken(pm.ResourceType, combined, "REMUX")
 	case "bluray", "blu":
 		return matchSourceToken(pm.ResourceType, combined, "BLURAY")
+	case "bdrip":
+		return matchSourceToken(pm.ResourceType, combined, "BDRIP")
+	case "pure_webdl", "purewebdl":
+		return matchSourceToken(pm.ResourceType, combined, "PUREWEBDL")
 	case "webdl", "web-dl":
 		return matchSourceToken(pm.ResourceType, combined, "WEBDL")
+	case "hq":
+		return reFilterHQ.MatchString(combined)
+	case "ddp", "high_audio":
+		return reFilterHighAudio.MatchString(combined)
+	case "complete":
+		return reFilterComplete.MatchString(combined)
 	case "4k", "2160p":
 		return matchResolutionToken(normalizeResolution(pm.ResourcePix, combined), combined, "4K")
 	case "1080p":

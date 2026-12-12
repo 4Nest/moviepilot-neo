@@ -1076,9 +1076,9 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		}
 		torHash := strings.ToLower(strings.TrimSpace(item.tor.Hash))
 
-		// Step 3: 按 download_hash 查重跳过已成功整理种子，防重复整理
+		// Step 3: 按 download_hash 查重跳过已成功或已处理失败的种子（防已整理或已失败种子每 5 分钟死循环自动重试；仅上下文取消允许重新整理）
 		if torHash != "" && deps.DB != nil {
-			if done, herr := deps.DB.HasSuccessfulTransferByHash(ctx, torHash); herr == nil && done {
+			if handled, herr := deps.DB.HasHandledTransferByHash(ctx, torHash); herr == nil && handled {
 				continue
 			}
 		}
@@ -1136,6 +1136,18 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		localTarget := deps.Downloader.MapToLocal(item.dlName, rawPath)
 		videoFiles := chain.CollectLocalVideoFilesForMedia(localTarget, boundType)
 		if len(videoFiles) == 0 {
+			if torHash != "" && deps.DB != nil && ctx.Err() == nil {
+				_, _ = chain.NewDBTransferHistoryStore(deps.DB).InsertTransferHistory(ctx, &chain.TransferHistoryRecord{
+					Src:          localTarget,
+					SrcStorage:   "local",
+					DestStorage:  "local",
+					Mode:         "organize",
+					DownloadHash: torHash,
+					Status:       false,
+					ErrMsg:       "下载目录未发现可整理视频文件",
+					Date:         time.Now().Format("2006-01-02 15:04:05"),
+				})
+			}
 			// 完成队列中若无任何合法视频文件且持有活跃在途租约，严禁静默锁死，立即记录失败并释放租约换源
 			if len(matchedLeases) > 0 && deps.SubscribeChain != nil {
 				seenSub := make(map[int64]bool)
@@ -1228,6 +1240,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		usedBatchRelPaths := make(map[string]int, len(videoFiles))
 		usedBatchCompanions := make(map[string]bool, len(videoFiles)*2)
 		torrentTransferred := false
+		skippedReason := ""
 		for _, vf := range videoFiles {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -1257,6 +1270,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				parsed = metainfo.ParsePath(vf)
 			}
 			if parsed == nil {
+				skippedReason = "无法解析视频文件名"
 				continue
 			}
 
@@ -1386,6 +1400,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			dirRule := resolveDirectoryRuleForMediaSource(ctx, deps.DB, vf, media.Type, mediaCat, localRoot)
 			relPath, rerr := buildStandardMediaRelPathWithFlags(ctx, deps.DB, deps.CategoryMatcher, parsed, media, vf, dirRule.HasFolderFlags, dirRule.UseTypeFolder, dirRule.UseCatFolder)
 			if rerr != nil {
+				skippedReason = fmt.Sprintf("渲染标准整理路径失败: %v", rerr)
 				if deps.Logger != nil {
 					deps.Logger.WarnContext(ctx, "渲染标准整理路径失败，跳过文件", "file", filepath.Base(vf), "error", rerr.Error())
 				}
@@ -1394,6 +1409,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			if isBlurayDir {
 				bdRel, berr := chain.BuildBlurayTargetRelPath(relPath, media.Type, parsed.Part, discTotal, vf)
 				if berr != nil {
+					skippedReason = fmt.Sprintf("构建 BDMV 原盘目标目录失败: %v", berr)
 					if deps.Logger != nil {
 						deps.Logger.WarnContext(ctx, "构建 BDMV 原盘目标目录失败，跳过", "dir", filepath.Base(vf), "error", berr.Error())
 					}
@@ -1444,6 +1460,24 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			}
 			transferredFiles++
 			torrentTransferred = true
+		}
+
+		// 若整个种子未成功且仅在解析/路径阶段全部跳过（未走 Execute 落失败历史），补充失败历史防下轮巡检重复重试
+		if !torrentTransferred && failedFiles == 0 && skippedReason != "" && torHash != "" && deps.DB != nil && ctx.Err() == nil {
+			failedFiles++
+			_, _ = chain.NewDBTransferHistoryStore(deps.DB).InsertTransferHistory(ctx, &chain.TransferHistoryRecord{
+				Src:          localTarget,
+				SrcStorage:   "local",
+				DestStorage:  "local",
+				Mode:         "organize",
+				DownloadHash: torHash,
+				Status:       false,
+				ErrMsg:       skippedReason,
+				Date:         time.Now().Format("2006-01-02 15:04:05"),
+			})
+			if deps.SubscribeChain != nil {
+				deps.SubscribeChain.ReleaseLeasesByHash(torHash)
+			}
 		}
 
 		// 整理完成后按老 Neo 惯例给下载器种子追加「已整理」标签（防重复扫描并方便用户辨识）

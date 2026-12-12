@@ -40,9 +40,16 @@ export interface ActiveTransferQueueItem {
   can_cancel?: boolean
   started_at?: string
   type?: string
+  image?: string
+  seasons?: string
+  episodes?: string
+  category?: string
+  quality?: string
+  src_storage?: string
+  dest_storage?: string
 }
 
-function formatDurationShort(sec?: number): string {
+export function formatDurationShort(sec?: number): string {
   if (!sec || sec <= 0 || !Number.isFinite(sec)) return ''
   if (sec < 60) return `${Math.ceil(sec)}s`
   const m = Math.floor(sec / 60)
@@ -53,12 +60,12 @@ function formatDurationShort(sec?: number): string {
   return rm > 0 ? `${h}h ${rm}m` : `${h}h`
 }
 
-function formatSpeed(bps?: number): string {
+export function formatSpeed(bps?: number): string {
   if (!bps || bps <= 0 || !Number.isFinite(bps)) return ''
   return `${formatBytes(bps, 1)}/s`
 }
 
-function getStageBadgeMeta(item: ActiveTransferQueueItem): { label: string; className: string } {
+export function getStageBadgeMeta(item: ActiveTransferQueueItem): { label: string; className: string } {
   switch (item.state) {
     case 'hashing':
       return {
@@ -128,18 +135,14 @@ export function useTransferQueue(enabled = true) {
   return q
 }
 
-export function TransferQueueList({
-  items,
-  compact = false,
-}: {
-  items: ActiveTransferQueueItem[]
-  compact?: boolean
-}) {
+/** 共享活跃整理队列单项操作 Hook（供表格内嵌活跃行与队列弹窗复用） */
+export function useTransferQueueActions() {
   const queryClient = useQueryClient()
   const [busyKey, setBusyKey] = useState<string | null>(null)
 
   const forceUploadMut = useMutation({
-    mutationFn: (key: string) => api.post<{ success?: boolean; message?: string }>('transfer/queue/force-upload', { key }),
+    mutationFn: (key: string) =>
+      api.post<{ success?: boolean; message?: string }>('transfer/queue/force-upload', { key }),
     onMutate: key => setBusyKey(key),
     onSuccess: res => {
       if (res?.success === false) {
@@ -154,7 +157,8 @@ export function TransferQueueList({
   })
 
   const cancelMut = useMutation({
-    mutationFn: (key: string) => api.post<{ success?: boolean; message?: string }>('transfer/queue/cancel', { key }),
+    mutationFn: (key: string) =>
+      api.post<{ success?: boolean; message?: string }>('transfer/queue/cancel', { key }),
     onMutate: key => setBusyKey(key),
     onSuccess: res => {
       if (res?.success === false) {
@@ -167,6 +171,18 @@ export function TransferQueueList({
     onError: err => toast.error(err instanceof Error ? err.message : '取消任务失败'),
     onSettled: () => setBusyKey(null),
   })
+
+  return { busyKey, forceUploadMut, cancelMut }
+}
+
+export function TransferQueueList({
+  items,
+  compact = false,
+}: {
+  items: ActiveTransferQueueItem[]
+  compact?: boolean
+}) {
+  const { busyKey, forceUploadMut, cancelMut } = useTransferQueueActions()
 
   return (
     <div className={cn('divide-y divide-[var(--border-hairline)]', compact ? 'text-xs' : 'text-[12.5px]')}>

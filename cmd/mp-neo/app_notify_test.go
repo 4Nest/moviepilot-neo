@@ -12,6 +12,7 @@ import (
 
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
 )
 
 func TestResolveTelegramAPIURLNeverFallsBackToStaleKey(t *testing.T) {
@@ -345,6 +346,94 @@ func TestTelegramRichMessageDefaultOnAndSyncHotReload(t *testing.T) {
 	}
 	if !strings.HasSuffix(got[2], "/sendRichMessage") {
 		t.Fatalf("草稿透传 rich_message=true 必须走 sendRichMessage，实际=%q", got[2])
+	}
+}
+
+func TestMetadataClientsProxyDomainInjectionAndHotReload(t *testing.T) {
+	ctx := context.Background()
+	app, _, authReq, cleanup := newTestAppAndAuth(t)
+	defer cleanup()
+
+	var (
+		mu       sync.Mutex
+		proxied  []string
+	)
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		proxied = append(proxied, r.Method+"|"+r.Host+"|"+r.URL.String())
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"results":[{"id":100,"media_type":"movie","title":"ProxyHit","poster_path":"/p.jpg","backdrop_path":"/b.jpg"}]}`))
+	}))
+	defer proxySrv.Close()
+
+	// 1. 测试通过 /api/v1/system/env 同时设置无协议前缀 PROXY_HOST、TMDB_API_DOMAIN 与 TMDB_IMAGE_DOMAIN
+	noSchemeProxy := strings.TrimPrefix(proxySrv.URL, "http://")
+	envRes := authReq(http.MethodPost, "/api/v1/system/env", map[string]any{
+		"PROXY_HOST":        noSchemeProxy,
+		"TMDB_API_DOMAIN":   "http://tmdb-mock.example",
+		"TMDB_IMAGE_DOMAIN": "img-cdn.example",
+		"TMDB_API_KEY":      "0123456789abcdef0123456789abcdef",
+	})
+	envBodyBytes, _ := io.ReadAll(envRes.Body)
+	envRes.Body.Close()
+	if envRes.StatusCode != http.StatusOK {
+		t.Fatalf("更新代理与 TMDB 域名失败: %d %s", envRes.StatusCode, string(envBodyBytes))
+	}
+
+	// 验证无需重启即同步对 TMDBClient 与 MetaAggregator 生效（走 proxySrv 且携带自定义 API 与图片域名）
+	items, err := app.MetaAggregator.Discover(ctx, metadata.DiscoverRequest{
+		Sources:  []string{metadata.SourceTMDB},
+		Category: "trending",
+		Limit:    1,
+	})
+	if err != nil {
+		t.Fatalf("热重载代理与自定义 TMDB 域名后 Discover 失败: %v", err)
+	}
+	if len(items) != 1 || items[0].Title != "ProxyHit" {
+		t.Fatalf("应通过代理返回 Mock 结果，实际=%+v", items)
+	}
+	if !strings.HasPrefix(items[0].PosterPath, "https://img-cdn.example/t/p/w500/p.jpg") {
+		t.Fatalf("TMDB_IMAGE_DOMAIN 未热更新生效: PosterPath=%q", items[0].PosterPath)
+	}
+	if !strings.HasPrefix(items[0].BackdropPath, "https://img-cdn.example/t/p/original/b.jpg") {
+		t.Fatalf("TMDB_IMAGE_DOMAIN 背景图前缀未生效: BackdropPath=%q", items[0].BackdropPath)
+	}
+
+	mu.Lock()
+	gotProxied := append([]string(nil), proxied...)
+	mu.Unlock()
+	if len(gotProxied) == 0 || !strings.Contains(gotProxied[0], "tmdb-mock.example/3/trending/") {
+		t.Fatalf("TMDB 请求未按自定义域名发送至代理服务器，实际=%v", gotProxied)
+	}
+
+	// 2. 验证回环地址不受 PROXY_HOST 劫持（保证本地单测与内网兼容）且其余 4 路元数据客户端均已同步更新 Proxy Transport
+	loopReq, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:18080/health", nil)
+	extReq, _ := http.NewRequest(http.MethodGet, "https://api.bgm.tv/v0/subjects/1", nil)
+	bgmHC := buildMetadataHTTPClient(ctx, app.Config, app.DB, 15*time.Second)
+	tr, ok := bgmHC.Transport.(*http.Transport)
+	if !ok || tr.Proxy == nil {
+		t.Fatalf("元数据客户端未装配代理 Transport")
+	}
+	if lp, _ := tr.Proxy(loopReq); lp != nil {
+		t.Fatalf("回环地址应直连放行不走代理，实际=%v", lp)
+	}
+	if ep, _ := tr.Proxy(extReq); ep == nil || ep.String() != proxySrv.URL {
+		t.Fatalf("公网元数据地址应走系统 PROXY_HOST=%s，实际=%v", proxySrv.URL, ep)
+	}
+
+	// 3. 验证显式清空 PROXY_HOST 并恢复默认 TMDB_API_DOMAIN 后，同步清除代理
+	clearRes := authReq(http.MethodPost, "/api/v1/system/env", map[string]any{
+		"PROXY_HOST":      "",
+		"TMDB_API_DOMAIN": "api.themoviedb.org",
+	})
+	if clearRes.StatusCode != http.StatusOK {
+		t.Fatalf("清空代理配置失败: %d", clearRes.StatusCode)
+	}
+	clearRes.Body.Close()
+
+	if eff := resolveEffectiveProxyURL(ctx, app.Config, app.DB); eff != "" {
+		t.Fatalf("显式清空 PROXY_HOST 后应返回空字符串，实际=%q", eff)
 	}
 }
 

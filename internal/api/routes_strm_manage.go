@@ -34,12 +34,24 @@ func (s *Server) handleCloudStrmOverview(w http.ResponseWriter, r *http.Request)
 	sampleURL := ""
 	if s.deps.StrmWriter != nil {
 		sampleRel, _ := domain.NewMediaRelPath("电影/外语电影/沙丘2 (2024) {tmdb-693134}/沙丘2 (2024) - [2160p] WEB-DL.H265.mkv")
-		sampleURL = s.deps.StrmWriter.BuildRedirectURL(strm.WriteInput{
-			MediaRelPath: sampleRel,
-			StorageSlug:  "u115",
-			PickCode:     "ea1b2c3d4e5f",
-			CloudPath:    "/media/电影/外语电影/沙丘2 (2024) {tmdb-693134}/沙丘2 (2024) - [2160p] WEB-DL.H265.mkv",
-		})
+		if qTpl, hasParam := r.URL.Query()["template"]; hasParam {
+			tpl := strings.TrimSpace(qTpl[0])
+			effBase := ResolveEffectiveRedirectBaseURL(ctx, s.deps.DB, tpl, s.deps.DefaultRedirectBaseURL)
+			sampleURL = s.deps.StrmWriter.PreviewRedirectURL(effBase, tpl, strm.WriteInput{
+				MediaRelPath: sampleRel,
+				StorageSlug:  "u115",
+				PickCode:     "ea1b2c3d4e5f",
+				CloudPath:    "/media/电影/外语电影/沙丘2 (2024) {tmdb-693134}/沙丘2 (2024) - [2160p] WEB-DL.H265.mkv",
+			})
+		} else {
+			s.deps.StrmWriter.UpdateConfig(s.deps.StrmWriter.Projector(), rtCfg.EffectiveRedirectURL, rtCfg.StrmURLTemplate)
+			sampleURL = s.deps.StrmWriter.BuildRedirectURL(strm.WriteInput{
+				MediaRelPath: sampleRel,
+				StorageSlug:  "u115",
+				PickCode:     "ea1b2c3d4e5f",
+				CloudPath:    "/media/电影/外语电影/沙丘2 (2024) {tmdb-693134}/沙丘2 (2024) - [2160p] WEB-DL.H265.mkv",
+			})
+		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -252,6 +264,73 @@ func (s *Server) handleCloudStrmGenerateCancel(w http.ResponseWriter, _ *http.Re
 		return
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已发送取消指令"})
+}
+
+func (s *Server) handleCloudStrmRewrite(w http.ResponseWriter, r *http.Request) {
+	if s.deps.StrmWriter == nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "STRM 写入器未初始化"})
+		return
+	}
+	var req struct {
+		StrmURLTemplate *string `json:"strm_url_template"`
+		SaveTemplate    bool    `json:"save_template"`
+	}
+	_ = decodeJSONBody(r, &req)
+	ctx := r.Context()
+
+	if req.SaveTemplate && req.StrmURLTemplate != nil && s.deps.DB != nil {
+		merged := make(map[string]any)
+		if raw, ok, err := s.deps.DB.GetConfig(ctx, U115StrmConfigKey); err == nil && ok && raw != nil {
+			if m, isM := raw.(map[string]any); isM {
+				for k, v := range m {
+					merged[k] = v
+				}
+			} else if b, merr := json.Marshal(raw); merr == nil {
+				_ = json.Unmarshal(b, &merged)
+			}
+		}
+		merged["strm_url_template"] = strings.TrimSpace(*req.StrmURLTemplate)
+		if err := s.deps.DB.SetConfig(ctx, U115StrmConfigKey, merged); err != nil {
+			writeDetailError(w, http.StatusInternalServerError, "保存 STRM 格式配置失败")
+			return
+		}
+		if s.deps.Bus != nil {
+			s.deps.Bus.Publish(ctx, domain.EventConfigUpdated, map[string]any{"key": U115StrmConfigKey})
+		}
+	}
+
+	rtCfg := s.currentStrmRuntimeConfig(r)
+	effectiveTpl := rtCfg.StrmURLTemplate
+	effectiveBase := rtCfg.EffectiveRedirectURL
+	if !req.SaveTemplate && req.StrmURLTemplate != nil {
+		effectiveTpl = strings.TrimSpace(*req.StrmURLTemplate)
+		effectiveBase = ResolveEffectiveRedirectBaseURL(ctx, s.deps.DB, effectiveTpl, s.deps.DefaultRedirectBaseURL)
+	}
+	s.deps.StrmWriter.UpdateConfig(s.deps.StrmWriter.Projector(), effectiveBase, effectiveTpl)
+
+	stats, err := s.deps.StrmWriter.RewriteExistingKeepMtime(ctx)
+	if err != nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: fmt.Sprintf("批量转换 STRM 失败: %v", err)})
+		return
+	}
+
+	sampleRel, _ := domain.NewMediaRelPath("电影/外语电影/沙丘2 (2024) {tmdb-693134}/沙丘2 (2024) - [2160p] WEB-DL.H265.mkv")
+	sampleURL := s.deps.StrmWriter.BuildRedirectURL(strm.WriteInput{
+		MediaRelPath: sampleRel,
+		StorageSlug:  "u115",
+		PickCode:     "ea1b2c3d4e5f",
+		CloudPath:    "/media/电影/外语电影/沙丘2 (2024) {tmdb-693134}/沙丘2 (2024) - [2160p] WEB-DL.H265.mkv",
+	})
+
+	writeJSON(w, http.StatusOK, APIResponse{
+		Success: true,
+		Message: fmt.Sprintf("存量 STRM 转换完成（保留修改时间）：更新 %d / 未变 %d / 缺失 %d / 失败 %d",
+			stats.Updated, stats.Unchanged, stats.SkippedMissing, stats.Failed),
+		Data: map[string]any{
+			"stats":           stats,
+			"sample_strm_url": sampleURL,
+		},
+	})
 }
 
 func (s *Server) handleCloudStrmMediaInfoBackfill(w http.ResponseWriter, r *http.Request) {

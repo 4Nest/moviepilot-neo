@@ -21,6 +21,7 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
+	"github.com/4Nest/moviepilot-neo-go/internal/filter"
 	"github.com/4Nest/moviepilot-neo-go/internal/logging"
 	"github.com/4Nest/moviepilot-neo-go/internal/mcp"
 	"github.com/4Nest/moviepilot-neo-go/internal/mediaserver"
@@ -1731,6 +1732,49 @@ func LoadCustomFilterRules(ctx context.Context, database *db.DB) []domain.Custom
 		return nil
 	}
 	return rules
+}
+
+// LoadSceneFilterRuleGroups 从数据库 systemconfig 读取指定场景（Search/Subscribe/BestVersion）的有序过滤规则组名称列表。
+func LoadSceneFilterRuleGroups(ctx context.Context, database *db.DB, configKey string) []string {
+	if database == nil || strings.TrimSpace(configKey) == "" {
+		return nil
+	}
+	raw, ok, err := database.GetConfig(ctx, configKey)
+	if err != nil || !ok || raw == nil {
+		return nil
+	}
+	var names []string
+	switch v := raw.(type) {
+	case []string:
+		names = v
+	case []any:
+		for _, it := range v {
+			if s, ok := it.(string); ok && strings.TrimSpace(s) != "" {
+				names = append(names, strings.TrimSpace(s))
+			}
+		}
+	case string:
+		for _, s := range strings.Split(v, ",") {
+			if t := strings.TrimSpace(s); t != "" {
+				names = append(names, t)
+			}
+		}
+	default:
+		if b, merr := json.Marshal(raw); merr == nil {
+			_ = json.Unmarshal(b, &names)
+		}
+	}
+	return names
+}
+
+// SyncAllSceneFilterRuleGroups 将搜索、订阅与洗版三套全局有序规则组同步加载至过滤引擎。
+func SyncAllSceneFilterRuleGroups(ctx context.Context, database *db.DB, eng *filter.Engine) {
+	if database == nil || eng == nil {
+		return
+	}
+	eng.SetSceneRuleGroups("search", LoadSceneFilterRuleGroups(ctx, database, "SearchFilterRuleGroups"))
+	eng.SetSceneRuleGroups("subscribe", LoadSceneFilterRuleGroups(ctx, database, "SubscribeFilterRuleGroups"))
+	eng.SetSceneRuleGroups("best_version", LoadSceneFilterRuleGroups(ctx, database, "BestVersionFilterRuleGroups"))
 }
 
 // LoadExtModelConfig 从数据库 systemconfig 读取外置 TSLM v1/v2 网关配置（默认 mode=off 零额外延迟）。

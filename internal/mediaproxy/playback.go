@@ -47,15 +47,20 @@ func (p *Proxy) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, itemI
 	}
 	_ = r.Body.Close()
 
-	// 请求侧判断是否命中 strm_mediainfo_cache 且非 LiveTV -> 主动阻断 Emby 现场 ffprobe
+	// 请求侧判断是否命中 strm_mediainfo_cache 且非 LiveTV -> 主动阻断 Emby 现场 ffprobe；
+	// 对带 DeviceProfile 的 Web 浏览器保留编码转码协商（只阻断 AutoOpenLiveStream），避免 H265/EAC3/TrueHD 硬塞直连报「没有兼容的流」
 	reqQuery := r.URL.Query()
 	outBody := bodyBytes
+	browserProfile := isWebBrowserPlayback(r, bodyBytes)
 	if p.cfg.BlockFFprobeOnHit && p.shouldBlockFFprobeOnRequest(r.Context(), itemID, reqQuery) {
+		forceDirectOnly := p.cfg.DisableTranscodeForStrm && !browserProfile
 		reqQuery.Set("AutoOpenLiveStream", "false")
-		reqQuery.Set("EnableTranscoding", "false")
-		reqQuery.Set("EnableDirectStream", "true")
-		reqQuery.Set("EnableDirectPlay", "true")
-		outBody = patchPlaybackRequestJSON(bodyBytes)
+		if forceDirectOnly {
+			reqQuery.Set("EnableTranscoding", "false")
+			reqQuery.Set("EnableDirectStream", "true")
+			reqQuery.Set("EnableDirectPlay", "true")
+		}
+		outBody = patchPlaybackRequestJSON(bodyBytes, forceDirectOnly)
 		p.metrics.ffprobeBlocked.Add(1)
 	}
 
@@ -91,7 +96,7 @@ func (p *Proxy) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, itemI
 		return
 	}
 
-	rewritten, changed := p.rewritePlaybackInfoJSON(r.Context(), r, itemID, respBody)
+	rewritten, changed := p.rewritePlaybackInfoJSON(r.Context(), r, itemID, respBody, browserProfile)
 	if !changed {
 		writeRawResponse(w, resp, respBody)
 		return
@@ -150,7 +155,25 @@ func (p *Proxy) shouldBlockFFprobeOnRequest(ctx context.Context, itemID string, 
 	return false
 }
 
-func patchPlaybackRequestJSON(body []byte) []byte {
+func isWebBrowserPlayback(r *http.Request, body []byte) bool {
+	if r == nil || !bytes.Contains(body, []byte(`"DeviceProfile"`)) {
+		return false
+	}
+	for _, cand := range []string{
+		r.Header.Get("X-Emby-Client"),
+		queryGetFold(r.URL.Query(), "X-Emby-Client"),
+		r.Header.Get("Authorization"),
+		r.Header.Get("X-Emby-Authorization"),
+	} {
+		lc := strings.ToLower(cand)
+		if strings.Contains(lc, "emby web") || strings.Contains(lc, "jellyfin web") {
+			return true
+		}
+	}
+	return false
+}
+
+func patchPlaybackRequestJSON(body []byte, forceDirectOnly bool) []byte {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
 		return body
@@ -160,9 +183,11 @@ func patchPlaybackRequestJSON(body []byte) []byte {
 		return body
 	}
 	payload["AutoOpenLiveStream"] = false
-	payload["EnableTranscoding"] = false
-	payload["EnableDirectStream"] = true
-	payload["EnableDirectPlay"] = true
+	if forceDirectOnly {
+		payload["EnableTranscoding"] = false
+		payload["EnableDirectStream"] = true
+		payload["EnableDirectPlay"] = true
+	}
 	out, err := json.Marshal(payload)
 	if err != nil {
 		return body
@@ -170,7 +195,7 @@ func patchPlaybackRequestJSON(body []byte) []byte {
 	return out
 }
 
-func (p *Proxy) rewritePlaybackInfoJSON(ctx context.Context, r *http.Request, itemID string, raw []byte) ([]byte, bool) {
+func (p *Proxy) rewritePlaybackInfoJSON(ctx context.Context, r *http.Request, itemID string, raw []byte, browserProfile bool) ([]byte, bool) {
 	var doc map[string]any
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return raw, false
@@ -238,35 +263,42 @@ func (p *Proxy) rewritePlaybackInfoJSON(ctx context.Context, r *http.Request, it
 			ms["RunTimeTicks"] = runtimeTicks
 		}
 
-		// 强制直连直播并可选禁 STRM 转码
-		ms["SupportsDirectPlay"] = true
-		ms["SupportsDirectStream"] = true
-		if p.cfg.DisableTranscodeForStrm {
-			ms["SupportsTranscoding"] = false
-			delete(ms, "TranscodingUrl")
-			delete(ms, "TranscodingSubProtocol")
-			delete(ms, "TranscodingContainer")
-		}
+		// 仅在强制禁转码（非浏览器或禁用转码场景）或上游支持直连时签发 neo_sig 302 直通；
+		// 若浏览器明确需要转封装/转码兼容（SupportsTranscoding=true 且 !SupportsDirectStream），保留 TranscodingUrl 兜底
+		needsBrowserTranscode := (browserProfile || !p.cfg.DisableTranscodeForStrm) &&
+			boolVal(ms["SupportsTranscoding"]) &&
+			!boolVal(ms["SupportsDirectStream"]) &&
+			strVal(ms["TranscodingUrl"]) != ""
+		if !needsBrowserTranscode {
+			ms["SupportsDirectPlay"] = true
+			ms["SupportsDirectStream"] = true
+			if p.cfg.DisableTranscodeForStrm && !browserProfile {
+				ms["SupportsTranscoding"] = false
+				delete(ms, "TranscodingUrl")
+				delete(ms, "TranscodingSubProtocol")
+				delete(ms, "TranscodingContainer")
+			}
 
-		// 为当前多版本 MediaSource.Id 单独签发专属 neo_sig 直通令牌（严防 4K Remux 与 1080p 混跳！）
-		sigPayload := NeoSigPayload{
-			ItemID:           itemID,
-			MediaSourceID:    normMSID,
-			StorageSlug:      rec.StorageSlug,
-			PickCode:         rec.PickCode,
-			ShareCode:        rec.ShareCode,
-			ShareReceiveCode: rec.ShareReceiveCode,
-			RemoteFileID:     rec.RemoteFileID,
-			CloudPath:        rec.CloudPath,
-			StrmPath:         rec.StrmPath,
-			FileSize:         fileSize,
-			Container:        container,
-			ExpiresAt:        time.Now().Add(p.cfg.NeoSigTTL).Unix(),
-		}
-		neoSig, err := SignNeoSig(p.cfg.SigningSecret, sigPayload)
-		if err == nil {
-			directURL := buildDirectStreamURL(prefix, itemID, rawMSID, container, neoSig, tokenVal, strVal(ms["DirectStreamUrl"]))
-			ms["DirectStreamUrl"] = directURL
+			// 为当前多版本 MediaSource.Id 单独签发专属 neo_sig 直通令牌（严防 4K Remux 与 1080p 混跳！）
+			sigPayload := NeoSigPayload{
+				ItemID:           itemID,
+				MediaSourceID:    normMSID,
+				StorageSlug:      rec.StorageSlug,
+				PickCode:         rec.PickCode,
+				ShareCode:        rec.ShareCode,
+				ShareReceiveCode: rec.ShareReceiveCode,
+				RemoteFileID:     rec.RemoteFileID,
+				CloudPath:        rec.CloudPath,
+				StrmPath:         rec.StrmPath,
+				FileSize:         fileSize,
+				Container:        container,
+				ExpiresAt:        time.Now().Add(p.cfg.NeoSigTTL).Unix(),
+			}
+			neoSig, err := SignNeoSig(p.cfg.SigningSecret, sigPayload)
+			if err == nil {
+				directURL := buildDirectStreamURL(prefix, itemID, rawMSID, container, neoSig, tokenVal, strVal(ms["DirectStreamUrl"]))
+				ms["DirectStreamUrl"] = directURL
+			}
 		}
 
 		// 更新内存映射（按 itemID + MediaSourceID 精准隔离）
@@ -661,7 +693,8 @@ func (p *Proxy) resolveFromMapping(ctx context.Context, m itemSourceMapping) (*d
 	return nil, nil
 }
 
-// resolveStrmFromHTTPURL 从 Emby 4.10 解包后的 .strm HTTP URL（如 /redirect?storage=u115&pick_code=...&path=...）反查 StrmStore。
+// resolveStrmFromHTTPURL 从 Emby 4.10 解包后的 .strm HTTP URL 反查 StrmStore，
+// 同时兼容新版清爽路径格式（/redirect[/s/<storage>]/p/<pick_code>[/<sig>]/<filename>）与旧版 query 格式。
 func (p *Proxy) resolveStrmFromHTTPURL(ctx context.Context, rawURL string) (*domain.StrmRecord, *domain.StrmMediaInfo) {
 	if p.cfg.StrmStore == nil || !isHTTPURL(rawURL) {
 		return nil, nil
@@ -672,12 +705,22 @@ func (p *Proxy) resolveStrmFromHTTPURL(ctx context.Context, rawURL string) (*dom
 	}
 	q := u.Query()
 	storage := queryGetFold(q, "storage")
-	if storage == "" {
-		storage = p.cfg.DefaultStorage
-	}
 	pc := strings.TrimSpace(queryGetFold(q, "pick_code"))
 	if pc == "" {
 		pc = strings.TrimSpace(queryGetFold(q, "pickcode"))
+	}
+	// 解析路径段格式：/redirect[/s/<storage>]/p/<pick_code>[/<sig>]/<filename>
+	if pc == "" {
+		pStorage, pPick := parseRedirectPathPickCode(u.Path)
+		if storage == "" && pStorage != "" {
+			storage = pStorage
+		}
+		if pPick != "" {
+			pc = pPick
+		}
+	}
+	if storage == "" {
+		storage = p.cfg.DefaultStorage
 	}
 	if pc != "" {
 		if rec, _ := p.cfg.StrmStore.GetStrmByPickCode(ctx, storage, pc); rec != nil {
@@ -726,6 +769,25 @@ func isLiveTVMediaSource(ms map[string]any) bool {
 func isHTTPURL(p string) bool {
 	l := strings.ToLower(strings.TrimSpace(p))
 	return strings.HasPrefix(l, "http://") || strings.HasPrefix(l, "https://")
+}
+
+// parseRedirectPathPickCode 解析新版清爽路径格式：/redirect[/s/<storage>]/p/<pick_code>[/<sig>]/<filename>
+func parseRedirectPathPickCode(reqPath string) (storage, pickCode string) {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(reqPath), "/redirect")
+	trimmed = strings.TrimPrefix(trimmed, "/")
+	if trimmed == "" {
+		return "", ""
+	}
+	segs := strings.Split(trimmed, "/")
+	idx := 0
+	if len(segs) >= 3 && segs[0] == "s" && segs[1] != "" {
+		storage = segs[1]
+		idx = 2
+	}
+	if idx+1 < len(segs) && segs[idx] == "p" && strings.TrimSpace(segs[idx+1]) != "" {
+		return storage, strings.TrimSpace(segs[idx+1])
+	}
+	return storage, ""
 }
 
 func (p *Proxy) hasReadyMediaInfo(ctx context.Context, storage, pickCode, shareCode, fileID, relPath string) bool {

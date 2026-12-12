@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -25,6 +26,7 @@ type AniListConfig struct {
 // AniListClient 实现 AniList GraphQL 番剧检索、详情与季番榜单查询。
 type AniListClient struct {
 	endpoint string
+	mu       sync.RWMutex
 	client   *http.Client
 }
 
@@ -38,6 +40,29 @@ func NewAniListClient(cfg AniListConfig) *AniListClient {
 		endpoint: firstNonEmpty(cfg.Endpoint, defaultAniListEndpoint),
 		client:   hc,
 	}
+}
+
+// SetHTTPClient 并发安全地热替换 AniList HTTP 客户端（用于实时应用代理变更）。
+func (c *AniListClient) SetHTTPClient(hc *http.Client) {
+	if c == nil {
+		return
+	}
+	if hc == nil {
+		hc = &http.Client{Timeout: 15 * time.Second}
+	}
+	c.mu.Lock()
+	c.client = hc
+	c.mu.Unlock()
+}
+
+func (c *AniListClient) httpClientSnapshot() *http.Client {
+	c.mu.RLock()
+	hc := c.client
+	c.mu.RUnlock()
+	if hc == nil {
+		return &http.Client{Timeout: 15 * time.Second}
+	}
+	return hc
 }
 
 type aniListMedia struct {
@@ -150,7 +175,7 @@ func (c *AniListClient) queryGraphQL(ctx context.Context, query string, variable
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
-	resp, err := c.client.Do(req)
+	resp, err := c.httpClientSnapshot().Do(req)
 	if err != nil {
 		return errors.New("AniList GraphQL 连接失败")
 	}

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -43,6 +44,7 @@ type BangumiClient struct {
 	baseURL string
 	token   string
 	ua      string
+	mu      sync.RWMutex
 	client  *http.Client
 }
 
@@ -58,6 +60,29 @@ func NewBangumiClient(cfg BangumiConfig) *BangumiClient {
 		ua:      firstNonEmpty(cfg.UserAgent, defaultBangumiUA),
 		client:  hc,
 	}
+}
+
+// SetHTTPClient 并发安全地热替换 Bangumi HTTP 客户端（用于实时应用代理变更）。
+func (c *BangumiClient) SetHTTPClient(hc *http.Client) {
+	if c == nil {
+		return
+	}
+	if hc == nil {
+		hc = &http.Client{Timeout: 15 * time.Second}
+	}
+	c.mu.Lock()
+	c.client = hc
+	c.mu.Unlock()
+}
+
+func (c *BangumiClient) httpClientSnapshot() *http.Client {
+	c.mu.RLock()
+	hc := c.client
+	c.mu.RUnlock()
+	if hc == nil {
+		return &http.Client{Timeout: 15 * time.Second}
+	}
+	return hc
 }
 
 func (c *BangumiClient) doJSON(ctx context.Context, method, reqPath string, query url.Values, bodyObj any, dest any) error {
@@ -85,7 +110,7 @@ func (c *BangumiClient) doJSON(ctx context.Context, method, reqPath string, quer
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	resp, err := c.client.Do(req)
+	resp, err := c.httpClientSnapshot().Do(req)
 	if err != nil {
 		return fmt.Errorf("Bangumi 请求失败: %s", reqPath)
 	}
