@@ -782,18 +782,6 @@ export default function HistoryPage() {
                 <span className={pathTextClass} title={item.strm_path}>
                   {renderPathText(strmSplit, 'text-[var(--fg-secondary)]')}
                 </span>
-                <button
-                  type="button"
-                  onClick={e => {
-                    e.stopPropagation()
-                    copyText(item.strm_path || '', 'STRM 路径')
-                  }}
-                  title="复制 STRM 路径"
-                  aria-label="复制 STRM 路径"
-                  className="h-5 w-5 mt-[1px] rounded-[5px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer shrink-0"
-                >
-                  <Copy className="h-3 w-3" />
-                </button>
               </div>
             )}
 
