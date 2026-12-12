@@ -1905,6 +1905,10 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 	outcomes := make([]*chain.TransferOutcome, 0, len(items))
 	newTransferIDs := make(map[int64]bool, len(items))
 	var failedMsgs []string
+	if len(items) > 1 && s.deps.TransferChain != nil {
+		endBatch := s.deps.TransferChain.BeginBatchScope()
+		defer endBatch()
+	}
 	for _, it := range items {
 		srcStorage := strings.ToLower(strings.TrimSpace(it.Storage))
 		if srcStorage == "" {
