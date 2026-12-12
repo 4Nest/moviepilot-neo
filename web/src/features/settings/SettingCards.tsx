@@ -79,7 +79,7 @@ export function FieldHelpTip({
           type="button"
           aria-label={`${label}说明`}
           title={`${label}说明`}
-          className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] transition-colors cursor-pointer"
+          className="mp-touch-target inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] transition-colors cursor-pointer"
         >
           <HelpCircle className="h-3.5 w-3.5" />
         </button>

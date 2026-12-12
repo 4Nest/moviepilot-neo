@@ -53,8 +53,24 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
                 status: true,
                 date: '2026-12-12 10:15:00',
               },
+              {
+                id: 102,
+                title: '不擅交际的未亡人雪女与诅咒戒指',
+                type: '电视剧',
+                seasons: 'S01',
+                episodes: 'E05',
+                category: '日番',
+                image: 'https://image.tmdb.org/t/p/w500/example.jpg',
+                src: '/media/Raw/SnowWoman.S01E05.1080p.mkv',
+                src_storage: 'local',
+                dest: 'Anime/日番/不擅交际的未亡人雪女与诅咒戒指/Season 01/不擅交际的未亡人雪女与诅咒戒指 - S01E05 - [1080p].mkv',
+                dest_storage: 'u115',
+                mode: 'rapid_115',
+                status: true,
+                date: '2026-12-12 10:12:00',
+              },
             ],
-            total: 1,
+            total: 2,
           },
         }) as never
       }
@@ -80,6 +96,10 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     expect(within(activeRow).getByText('44.3%')).toBeTruthy()
     expect(within(activeRow).getByText('115 上传中')).toBeTruthy()
     expect(within(activeRow).getByRole('progressbar')).toBeTruthy()
+    // 去海报高密度排版：不渲染海报 img，长日番片名与季集完整展示
+    expect(document.querySelectorAll('table img').length).toBe(0)
+    expect(screen.getAllByText('不擅交际的未亡人雪女与诅咒戒指').length).toBeGreaterThanOrEqual(1)
+    expect(screen.getAllByText('S01E05').length).toBeGreaterThanOrEqual(1)
 
     getSpy.mockRestore()
   })

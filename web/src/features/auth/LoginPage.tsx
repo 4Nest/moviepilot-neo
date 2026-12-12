@@ -238,7 +238,7 @@ export default function LoginPage() {
   return (
     <div
       data-login-visual-profile={theme}
-      className="relative min-h-dvh flex flex-col items-center justify-center overflow-hidden isolate bg-[var(--bg-sidebar)] text-[var(--fg-primary)] py-[max(28px,env(safe-area-inset-top))] px-4"
+      className="relative min-h-dvh flex flex-col items-center justify-center overflow-hidden isolate bg-[var(--bg-sidebar)] text-[var(--fg-primary)] pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px)+28px)] pb-[calc(var(--safe-bottom)+28px)] pl-[calc(var(--safe-left)+16px)] pr-[calc(var(--safe-right)+16px)]"
     >
       {/* 1. 环境天光径向渐变层（低噪中性影院氛围光） */}
       <div
@@ -273,7 +273,7 @@ export default function LoginPage() {
         onClick={toggleTheme}
         aria-label={isDark ? '切换亮色模式' : '切换暗色模式'}
         title={isDark ? '切换亮色模式' : '切换暗色模式'}
-        className="fixed top-4 right-4 z-10 h-10 w-10 sm:h-9 sm:w-9 rounded-[10px] flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+        className="fixed top-[calc(var(--safe-top)+var(--pwa-top-buffer,0px)+12px)] right-[calc(var(--safe-right)+16px)] z-10 h-10 w-10 sm:h-9 sm:w-9 rounded-[10px] flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
       >
         {isDark ? <Sun className="h-[18px] w-[18px]" /> : <Moon className="h-[18px] w-[18px]" />}
       </button>
@@ -484,6 +484,7 @@ export default function LoginPage() {
                   <Checkbox
                     id="login-remember"
                     name="remember"
+                    aria-label="保持登录"
                     checked={remember}
                     onCheckedChange={checked => {
                       const next = checked === true

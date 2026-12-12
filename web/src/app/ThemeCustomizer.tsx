@@ -104,7 +104,7 @@ export function ThemeCustomizer() {
       ref={panelRef}
       role="dialog"
       aria-label="外观与布局"
-      className="fixed top-0 right-0 z-[var(--z-drawer)] flex flex-col w-screen sm:w-[320px] h-dvh bg-[var(--bg-surface)] border-l border-[var(--border-hairline)] [box-shadow:var(--overlay-shadow)] text-[var(--fg-primary)]"
+      className="fixed top-0 right-0 z-[var(--z-drawer)] flex flex-col w-screen sm:w-[320px] h-dvh pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px))] pb-[var(--safe-bottom)] pr-[var(--safe-right)] bg-[var(--bg-surface)] border-l border-[var(--border-hairline)] [box-shadow:var(--overlay-shadow)] text-[var(--fg-primary)]"
     >
       {/* 52px 顶栏 */}
       <header className="h-[52px] shrink-0 px-4 border-b border-[var(--border-subtle)] flex items-center justify-between gap-3">

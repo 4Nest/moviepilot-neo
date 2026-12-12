@@ -16,7 +16,6 @@ import {
   Copy,
   CornerDownRight,
   Database,
-  Film,
   FolderOpen,
   FolderTree,
   HardDrive,
@@ -35,7 +34,6 @@ import {
   Search,
   Square,
   Trash2,
-  Tv,
   X,
   Zap,
 } from 'lucide-react'
@@ -68,7 +66,6 @@ import {
 import { api } from '@/lib/api/client'
 import type { TransferHistoryItem } from '@/lib/api/types'
 import { formatEpisodeStringRange } from '@/lib/formatEpisodes'
-import { resolveMediaImageUrl } from '@/lib/mediaImage'
 import { useUIStore } from '@/stores/uiStore'
 import { ReorganizeDialog, type ReorganizeHistorySeed } from '@/features/files/ReorganizeDialog'
 import {
@@ -187,36 +184,6 @@ function getQualityTag(item: TransferHistoryItem): string {
   else if (/hdr10\+|hdr10plus/i.test(hay)) range = 'HDR10+'
   else if (/(?:^|[^a-z0-9])hdr(?:10)?(?:[^a-z0-9]|$)/i.test(hay)) range = 'HDR'
   return [resolution, range].filter(Boolean).join(' · ')
-}
-
-/** 2:3 海报缩略图：优先媒体海报（经统一图片解析/防盗链代理），加载失败或缺失回退为影/剧占位块 */
-function HistoryPoster({ item, className }: { item: TransferHistoryItem; className?: string }) {
-  const [failed, setFailed] = useState(false)
-  const src = failed ? undefined : resolveMediaImageUrl(item.image, 'w185')
-  const isTv = isTvItem(item)
-  return (
-    <span
-      className={cn(
-        'aspect-[2/3] shrink-0 overflow-hidden rounded-[6px] border border-[var(--mp-hairline)] bg-[var(--surface-recessed)] inline-flex items-center justify-center text-[var(--fg-muted)]',
-        className,
-      )}
-    >
-      {src ? (
-        <img
-          src={src}
-          alt=""
-          loading="lazy"
-          decoding="async"
-          onError={() => setFailed(true)}
-          className="h-full w-full object-cover"
-        />
-      ) : isTv ? (
-        <Tv className="h-4 w-4" aria-hidden />
-      ) : (
-        <Film className="h-4 w-4" aria-hidden />
-      )}
-    </span>
-  )
 }
 
 /** 获取记录的文件大小（兼容 src_fileitem.size / dest_fileitem.size / filesize / size） */
@@ -692,52 +659,58 @@ export default function HistoryPage() {
           </div>
         </td>
 
-        {/* 2. 海报 + 「片名 / 季集 / 画质」主信息列（严格限宽防溢出） */}
+        {/* 2. 主信息列：无海报纯文本高密度排版，完整展示片名与季度集数 */}
         <td
           className={cn(
             'px-3 py-2.5 min-w-0 align-top',
-            groupMode ? 'w-[200px] max-w-[200px]' : 'w-[260px] xl:w-[290px] max-w-[290px]',
+            groupMode ? 'w-[176px] max-w-[196px]' : 'w-[250px] xl:w-[290px] max-w-[290px]',
           )}
         >
-          <div className="flex items-start gap-2.5 min-w-0">
-            <HistoryPoster item={item} className="w-[40px]" />
-            <div className="min-w-0 flex-1">
-              {groupMode ? (
-                <div
-                  className="text-[13px] font-medium text-[var(--fg-primary)] max-w-[140px] truncate leading-[1.38] tabular-nums"
-                  title={episodeMeta.full || item.title || '未识别'}
-                >
-                  {episodeMeta.short || item.year || item.title || '单集'}
-                </div>
-              ) : (
-                <div
-                  className="flex items-baseline gap-1 min-w-0 text-[13px] font-medium leading-[1.38]"
-                  title={[item.title, episodeMeta.full].filter(Boolean).join(' ') || '未识别'}
-                >
-                  <span className="text-[var(--fg-primary)] truncate min-w-0">{item.title || '未识别'}</span>
-                  {episodeMeta.short && (
-                    <span
-                      title={episodeMeta.full}
-                      className="text-[var(--fg-primary)] shrink-0 max-w-[140px] truncate tabular-nums"
-                    >
-                      {episodeMeta.short}
-                    </span>
-                  )}
-                </div>
-              )}
-              {(qualityTag || secondaryLine) && (
-                <div className="mt-1 flex items-center gap-1.5 min-w-0 leading-[1.35]">
-                  {qualityTag && (
-                    <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums">
-                      {qualityTag}
-                    </span>
-                  )}
-                  {secondaryLine && (
-                    <span className="text-[11.5px] text-[var(--fg-muted)] truncate min-w-0">{secondaryLine}</span>
-                  )}
-                </div>
-              )}
-            </div>
+          <div className="min-w-0 space-y-1">
+            {groupMode ? (
+              <div
+                className="text-[13px] font-semibold text-[var(--fg-primary)] leading-[1.4] break-words tabular-nums"
+                title={episodeMeta.full || item.title || '未识别'}
+              >
+                {episodeMeta.full ? (
+                  <span
+                    title={episodeMeta.full}
+                    className="inline-block max-w-[140px] truncate align-middle px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono text-[11.5px] font-semibold leading-[1.4] tabular-nums"
+                  >
+                    {episodeMeta.short || episodeMeta.full}
+                  </span>
+                ) : (
+                  <span>{item.year || item.title || '单集'}</span>
+                )}
+              </div>
+            ) : (
+              <div
+                className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-[1.42] break-words"
+                title={[item.title, episodeMeta.full].filter(Boolean).join(' ') || '未识别'}
+              >
+                <span>{item.title || '未识别'}</span>
+                {episodeMeta.full && (
+                  <span
+                    title={episodeMeta.full}
+                    className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono text-[11px] font-semibold leading-[1.4] tabular-nums"
+                  >
+                    {episodeMeta.short || episodeMeta.full}
+                  </span>
+                )}
+              </div>
+            )}
+            {(qualityTag || secondaryLine) && (
+              <div className="flex flex-wrap items-center gap-1.5 min-w-0 leading-[1.35]">
+                {qualityTag && (
+                  <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums">
+                    {qualityTag}
+                  </span>
+                )}
+                {secondaryLine && (
+                  <span className="text-[11.5px] text-[var(--fg-muted)] truncate min-w-0">{secondaryLine}</span>
+                )}
+              </div>
+            )}
           </div>
         </td>
 
@@ -1016,45 +989,40 @@ export default function HistoryPage() {
           </div>
         </td>
 
-        {/* 2. 海报 + 片名 + 季集 + 规格（与已完成记录像素级同构） */}
+        {/* 2. 片名 + 季集 + 规格（无海报，与已完成记录像素级同构） */}
         <td
           className={cn(
             'px-3 py-2.5 min-w-0 align-top',
-            groupMode ? 'w-[200px] max-w-[200px]' : 'w-[260px] xl:w-[290px] max-w-[290px]',
+            groupMode ? 'w-[176px] max-w-[196px]' : 'w-[250px] xl:w-[290px] max-w-[290px]',
           )}
         >
-          <div className="flex items-start gap-2.5 min-w-0">
-            <HistoryPoster item={synthItem} className="w-[40px]" />
-            <div className="min-w-0 flex-1">
-              <div
-                className="flex items-baseline gap-1 min-w-0 text-[13px] font-medium leading-[1.38]"
-                title={[qItem.title, episodeMeta.full].filter(Boolean).join(' ') || qItem.dest || '整理中'}
-              >
-                <span className="text-[var(--fg-primary)] truncate min-w-0">
-                  {qItem.title || destSplit.name || srcSplit.name || '整理中'}
+          <div className="min-w-0 space-y-1">
+            <div
+              className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-[1.42] break-words"
+              title={[qItem.title, episodeMeta.full].filter(Boolean).join(' ') || qItem.dest || '整理中'}
+            >
+              <span>{qItem.title || destSplit.name || srcSplit.name || '整理中'}</span>
+              {episodeMeta.full && (
+                <span
+                  title={episodeMeta.full}
+                  className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono text-[11px] font-semibold leading-[1.4] tabular-nums"
+                >
+                  {episodeMeta.short || episodeMeta.full}
                 </span>
-                {episodeMeta.short && (
-                  <span
-                    title={episodeMeta.full}
-                    className="text-[var(--fg-primary)] shrink-0 max-w-[120px] truncate tabular-nums"
-                  >
-                    {episodeMeta.short}
-                  </span>
-                )}
-              </div>
-              {(qualityTag || qItem.category) && (
-                <div className="mt-1 flex items-center gap-1.5 min-w-0 leading-[1.35]">
-                  {qualityTag && (
-                    <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums">
-                      {qualityTag}
-                    </span>
-                  )}
-                  {qItem.category && (
-                    <span className="text-[11.5px] text-[var(--fg-muted)] truncate min-w-0">{qItem.category}</span>
-                  )}
-                </div>
               )}
             </div>
+            {(qualityTag || qItem.category) && (
+              <div className="flex flex-wrap items-center gap-1.5 min-w-0 leading-[1.35]">
+                {qualityTag && (
+                  <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums">
+                    {qualityTag}
+                  </span>
+                )}
+                {qItem.category && (
+                  <span className="text-[11.5px] text-[var(--fg-muted)] truncate min-w-0">{qItem.category}</span>
+                )}
+              </div>
+            )}
           </div>
         </td>
 
@@ -1639,7 +1607,7 @@ export default function HistoryPage() {
                 category: qItem.category,
                 status: true,
               }
-              const episodeTag = getSeasonEpisodeTag(synthItem)
+              const episodeMeta = getSeasonEpisodeTagMeta(synthItem)
               const destName = splitPathDirAndName(qItem.dest || qItem.src).name
               const isBusy = queueBusyKey === qItem.key
               return (
@@ -1647,15 +1615,17 @@ export default function HistoryPage() {
                   key={`m-active-${qItem.key}`}
                   className="mp-card p-3 space-y-2 bg-[color-mix(in_srgb,var(--accent-primary)_4%,var(--surface-card))]"
                 >
-                  <div className="grid grid-cols-[48px_1fr_auto] gap-2.5 items-start">
-                    <HistoryPoster item={synthItem} className="w-[48px] rounded-lg" />
+                  <div className="grid grid-cols-[1fr_auto] gap-2.5 items-start">
                     <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate">
-                          {qItem.title || destName || '整理中'}
-                        </span>
-                        {episodeTag && (
-                          <span className="text-xs text-[var(--fg-secondary)] tabular-nums shrink-0">{episodeTag}</span>
+                      <div className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-[1.4] break-words">
+                        <span>{qItem.title || destName || '整理中'}</span>
+                        {episodeMeta.full && (
+                          <span
+                            title={episodeMeta.full}
+                            className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono text-[11px] font-semibold leading-[1.4] tabular-nums"
+                          >
+                            {episodeMeta.short || episodeMeta.full}
+                          </span>
                         )}
                       </div>
                       <div className="mt-1 flex items-center gap-1.5 flex-wrap">
@@ -1728,34 +1698,37 @@ export default function HistoryPage() {
               const isTv = isTvItem(item)
               const timeMeta = formatCompactNaturalTime(item.date)
               const fileSize = getHistoryFileSize(item)
-              const episodeTag = getSeasonEpisodeTag(item)
+              const episodeMeta = getSeasonEpisodeTagMeta(item)
               const qualityTag = getQualityTag(item)
               const srcName = splitPathDirAndName(item.src).name
               const destName = splitPathDirAndName(item.dest).name
               const itemLabel = item.title || srcName || `记录 #${item.id}`
               return (
                 <div key={item.id} className="mp-card p-3 space-y-2.5">
-                  <div className="grid grid-cols-[48px_1fr_40px] gap-2.5 items-start">
-                    <div className="relative w-[48px] shrink-0">
-                      <HistoryPoster item={item} className="w-[48px] rounded-lg" />
-                      <span className="absolute left-1 bottom-1 px-1 py-0.5 rounded bg-black/75 text-[11px] text-white leading-none">
-                        {isTv ? '剧' : '影'}
-                      </span>
-                    </div>
-
+                  <div className="grid grid-cols-[1fr_40px] gap-2.5 items-start">
                     <div className="min-w-0">
-                      <div className="text-[13.5px] font-semibold text-[var(--fg-primary)] line-clamp-2 leading-snug">
-                        {item.title || '未识别'}
-                        {episodeTag ? ` ${episodeTag}` : ''}
+                      <div className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-[1.4] break-words">
+                        <span>{item.title || '未识别'}</span>
+                        {episodeMeta.full && (
+                          <span
+                            title={episodeMeta.full}
+                            className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono text-[11px] font-semibold leading-[1.4] tabular-nums"
+                          >
+                            {episodeMeta.short || episodeMeta.full}
+                          </span>
+                        )}
                       </div>
-                      <div className="mt-1 flex items-center gap-1.5 min-w-0">
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5 min-w-0">
+                        <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium">
+                          {isTv ? '剧集' : '电影'}
+                        </span>
                         {qualityTag && (
                           <span className="shrink-0 h-[18px] px-1.5 rounded-[5px] inline-flex items-center bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums">
                             {qualityTag}
                           </span>
                         )}
                         <span className="text-[11.5px] text-[var(--fg-muted)] truncate tabular-nums">
-                          {[item.category, item.year].filter(Boolean).join(' / ') || item.type || '—'}
+                          {[item.category, item.year].filter(Boolean).join(' · ') || '—'}
                         </span>
                       </div>
                     </div>

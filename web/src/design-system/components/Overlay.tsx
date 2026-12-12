@@ -27,13 +27,13 @@ export function DialogContent({
       <DialogPrimitive.Overlay className="fixed inset-0 z-[var(--z-modal)] bg-[var(--overlay-scrim)] mp-anim-fade-in" />
       <DialogPrimitive.Content
         className={cn(
-          'fixed left-1/2 top-1/2 z-[var(--z-modal)] -translate-x-1/2 -translate-y-1/2 w-[calc(100vw-24px)] max-h-[88vh] flex flex-col rounded-[14px] bg-[var(--bg-surface)] border border-[var(--border-strong)] [box-shadow:var(--overlay-shadow)] text-[var(--fg-primary)] focus:outline-none mp-anim-dialog-in',
+          'fixed left-1/2 top-1/2 z-[var(--z-modal)] -translate-x-1/2 -translate-y-1/2 w-[calc(100vw-24px-var(--safe-left)-var(--safe-right))] max-h-[calc(100dvh-var(--safe-top)-var(--safe-bottom)-24px)] flex flex-col rounded-[14px] bg-[var(--bg-surface)] border border-[var(--border-strong)] [box-shadow:var(--overlay-shadow)] text-[var(--fg-primary)] focus:outline-none mp-anim-dialog-in',
           {
             'max-w-md': size === 'sm',
             'max-w-xl': size === 'md',
             'max-w-3xl': size === 'lg',
             'max-w-5xl': size === 'xl',
-            'max-w-[92vw] h-[86vh]': size === 'full',
+            'max-w-[92vw] h-[calc(100dvh-var(--safe-top)-var(--safe-bottom)-24px)]': size === 'full',
           },
           className,
         )}
@@ -101,8 +101,8 @@ export function Drawer({
           className={cn(
             'fixed z-[var(--z-drawer)] bg-[var(--bg-surface)] border-[var(--border-strong)] [box-shadow:var(--overlay-shadow)] flex flex-col focus:outline-none',
             side === 'right'
-              ? 'right-0 top-0 bottom-0 w-[min(460px,92vw)] border-l mp-anim-drawer-right'
-              : 'left-0 right-0 bottom-0 max-h-[82vh] rounded-t-2xl border-t pb-[env(safe-area-inset-bottom)] mp-anim-drawer-bottom',
+              ? 'right-0 top-0 bottom-0 w-[min(460px,92vw)] border-l pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px))] pb-[var(--safe-bottom)] pr-[var(--safe-right)] mp-anim-drawer-right'
+              : 'left-0 right-0 bottom-0 max-h-[calc(100dvh-var(--safe-top)-32px)] rounded-t-2xl border-t pb-[var(--safe-bottom)] pl-[var(--safe-left)] pr-[var(--safe-right)] mp-anim-drawer-bottom',
           )}
         >
           <div className="px-5 py-4 border-b border-[var(--border-subtle)] flex items-start justify-between gap-3 shrink-0">
