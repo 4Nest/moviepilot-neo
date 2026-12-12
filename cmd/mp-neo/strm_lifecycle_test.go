@@ -81,9 +81,9 @@ func TestStrmFullURLWithFilenameAndRedirectRoundTrip(t *testing.T) {
 		t.Fatalf("STRM URL 路径尾部必须包含文件名及扩展名，实际 path=%s", u.Path)
 	}
 
-	// 将该 URL 直接交给 RedirectHandler 验签并 302
+	// 将该 URL 经标准 RFC 3986 编码（模拟 Emby/Infuse/ffmpeg 发起请求）交给 RedirectHandler 验签并 302
 	rh := strm.NewRedirectHandler(&mockDirectResolver{}, store, nil, secret)
-	req := httptest.NewRequest(http.MethodGet, written, nil)
+	req := httptest.NewRequest(http.MethodGet, u.String(), nil)
 	rec := httptest.NewRecorder()
 	rh.ServeHTTP(rec, req)
 	if rec.Code != http.StatusFound {
@@ -131,8 +131,8 @@ func TestStrmUpload115CompanionSubtitlesAndDirectoryMappingSync(t *testing.T) {
 	if !ov.Success || len(ov.Data.Mappings) != 2 {
 		t.Fatalf("应自动同步 Directories 中的 2 个 115 目录，实际=%+v", ov.Data.Mappings)
 	}
-	if !strings.HasPrefix(ov.Data.SampleStrmURL, "http://") || !strings.Contains(ov.Data.SampleStrmURL, ".mkv?") {
-		t.Fatalf("示例 STRM URL 应为含文件名的完整 HTTP URL，实际=%s", ov.Data.SampleStrmURL)
+	if !strings.HasPrefix(ov.Data.SampleStrmURL, "http://") || !strings.Contains(ov.Data.SampleStrmURL, "/redirect/p/") || !strings.HasSuffix(ov.Data.SampleStrmURL, ".mkv") {
+		t.Fatalf("示例 STRM URL 应为含清爽可读文件名的完整 HTTP URL，实际=%s", ov.Data.SampleStrmURL)
 	}
 
 	// 2. 验证 POST /api/v1/cloud/strm/mappings 拒绝 /BT 中转目录，放行合法自定义目录 /media/4K
@@ -199,9 +199,10 @@ func TestStrmUpload115CompanionSubtitlesAndDirectoryMappingSync(t *testing.T) {
 	if filepath.Clean(out.StrmPath) != filepath.Clean(wantStrm) {
 		t.Fatalf("多目录映射 STRM 路径不符: got=%s want=%s", out.StrmPath, wantStrm)
 	}
-	// 验证 .strm 内容含完整 HTTP URL 及文件名，且外挂字幕同级落盘
+	// 验证 .strm 内容含完整清爽 HTTP URL 及可读文件名，且外挂字幕同级落盘
 	strmRaw, err := os.ReadFile(wantStrm)
-	if err != nil || !strings.HasPrefix(string(strmRaw), "http://127.0.0.1:3801/redirect/") || !strings.Contains(string(strmRaw), ".mkv?") {
+	trimmedStrm := strings.TrimSpace(string(strmRaw))
+	if err != nil || !strings.HasPrefix(trimmedStrm, "http://127.0.0.1:3801/redirect/p/") || !strings.HasSuffix(trimmedStrm, ".mkv") {
 		t.Fatalf("生成的 .strm 内容异常: raw=%q err=%v", string(strmRaw), err)
 	}
 	wantAss := filepath.Join(filepath.Dir(wantStrm), "信号 - S02E03.chs.ass")

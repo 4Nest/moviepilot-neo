@@ -2071,12 +2071,12 @@ export function AppShell() {
 
   return (
     <TooltipProvider delayDuration={200}>
-    <div className="min-h-screen flex bg-[var(--bg-canvas)] text-[var(--fg-primary)]">
+    <div className="min-h-dvh flex bg-[var(--bg-canvas)] text-[var(--fg-primary)]">
       {/* 桌面固定左侧边栏（垂直/折叠布局，自动模式 >=1280px 展示，桌面模式常驻，移动模式隐藏） */}
       {!isHorizontalDesktop && !isForcedMobile && (
         <aside
           className={cn(
-            'flex-col shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] transition-[width] duration-150 sticky top-0 h-screen',
+            'flex-col shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] transition-[width] duration-150 sticky top-0 h-dvh pt-[var(--safe-top)] pb-[var(--safe-bottom)] pl-[var(--safe-left)]',
             isForcedDesktop ? 'flex' : 'hidden xl:flex',
             isCollapsed ? 'w-[68px]' : 'w-[260px]',
           )}
@@ -2128,7 +2128,7 @@ export function AppShell() {
             onClick={() => setOverlayNavOpen(false)}
             aria-hidden="true"
           />
-          <aside className="relative z-10 flex flex-col w-[260px] max-w-[82vw] h-full bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] [box-shadow:var(--overlay-shadow)]">
+          <aside className="relative z-10 flex flex-col w-[260px] max-w-[82vw] h-full bg-[var(--bg-sidebar)] border-r border-[var(--border-subtle)] [box-shadow:var(--overlay-shadow)] pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px))] pb-[var(--safe-bottom)] pl-[var(--safe-left)]">
             <div className="h-[56px] shrink-0 px-4 flex items-center justify-between border-b border-[var(--border-subtle)]">
               <Link
                 to="/"
@@ -2156,11 +2156,11 @@ export function AppShell() {
       )}
 
       {/* 右侧主区域 */}
-      <div className="flex-1 min-w-0 flex flex-col min-h-screen">
-        {/* 固定实色顶栏（零 backdrop-filter，严格双轨居中对齐） */}
+      <div className="flex-1 min-w-0 flex flex-col min-h-dvh">
+        {/* 固定实色顶栏（零 backdrop-filter，完整延展覆盖 iOS 26 顶部安全区与 Liquid Glass 状态栏衬底，严格双轨居中对齐） */}
         <header
           className={cn(
-            'sticky top-0 z-30 bg-[var(--bg-canvas)] border-b transition-[box-shadow,border-color] duration-150',
+            'sticky top-0 z-30 bg-[var(--bg-canvas)] border-b transition-[box-shadow,border-color] duration-150 pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px))] pl-[var(--safe-left)] pr-[var(--safe-right)]',
             scrolled
               ? 'border-[var(--border-hairline)] [box-shadow:var(--mp-navbar-scrolled-shadow)]'
               : 'border-[var(--border-subtle)]',
@@ -2419,11 +2419,15 @@ export function AppShell() {
           />
         </header>
 
-        {/* 主内容区：与顶栏及 HeaderTab 严格同轨对齐 */}
+        {/* 主内容区：与顶栏及 HeaderTab 严格同轨对齐，并预留移动端底部导航及横屏安全区 */}
         <main
           className={cn(
-            'flex-1 py-5 lg:py-[22px]',
-            isForcedMobile ? 'pb-24' : isForcedDesktop ? 'pb-8' : 'pb-24 lg:pb-8',
+            'flex-1 py-5 lg:py-[22px] pl-[var(--safe-left)] pr-[var(--safe-right)]',
+            isForcedMobile
+              ? 'pb-[calc(5.75rem+var(--safe-bottom))]'
+              : isForcedDesktop
+                ? 'pb-[calc(2rem+var(--safe-bottom))]'
+                : 'pb-[calc(5.75rem+var(--safe-bottom))] lg:pb-[calc(2rem+var(--safe-bottom))]',
             containerTrackClass,
           )}
         >
@@ -2440,7 +2444,7 @@ export function AppShell() {
         <nav
           aria-label="移动端主导航"
           className={cn(
-            'fixed bottom-0 left-0 right-0 z-40 bg-[var(--bg-surface)] border-t border-[var(--border-subtle)] pb-[env(safe-area-inset-bottom)]',
+            'fixed bottom-0 left-0 right-0 z-40 bg-[var(--bg-surface)] border-t border-[var(--border-subtle)] pb-[var(--safe-bottom)] pl-[var(--safe-left)] pr-[var(--safe-right)]',
             !isForcedMobile && 'lg:hidden',
           )}
         >

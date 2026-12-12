@@ -39,6 +39,11 @@
 :root,
 html.dark {
   color-scheme: dark;
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --pwa-top-buffer: 0px;
   --bg-sidebar: #0d0e11;
   --bg-canvas: #131418;
   --bg-surface: #17181c;
@@ -825,6 +830,29 @@ html[data-privacy="true"] .mp-privacy-block:focus-within {
   }
 }
 
+/* iOS 26 Standalone PWA 适配：
+   1. 为顶部灵动岛与 Liquid Glass 状态栏渐变模糊留出额外 6px 缓冲，彻底杜绝顶栏被模糊遮挡；
+   2. 锁定纵轴 overscroll 避免橡皮筋回弹拖出顶栏外露色带。 */
+@media (display-mode: standalone) {
+  :root {
+    --pwa-top-buffer: 6px;
+  }
+
+  html,
+  body {
+    overscroll-behavior-y: none;
+  }
+}
+
+/* 移动端触控屏输入框字号保护：iOS Safari / PWA 聚焦 <16px 输入框时会强制放大整个页面 */
+@media (pointer: coarse) and (max-width: 767px) {
+  input:not([type='checkbox']):not([type='radio']):not([type='range']),
+  textarea,
+  select {
+    font-size: max(16px, 1em);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .mp-privacy,
   .mp-privacy-block,
@@ -841,7 +869,10 @@ html[data-privacy="true"] .mp-privacy-block:focus-within {
   .mp-anim-page-in,
   .mp-anim-check-in,
   .mp-anim-drawer-right,
-  .mp-anim-drawer-bottom {
+  .mp-anim-drawer-bottom,
+  .mp-anim-toast-in,
+  .mp-anim-toast-out,
+  .mp-toast-progress {
     animation: none !important;
   }
 }

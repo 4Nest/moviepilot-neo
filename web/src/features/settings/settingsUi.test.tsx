@@ -19,7 +19,7 @@ vi.hoisted(() => {
     })
   }
 })
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { api } from '@/lib/api/client'
@@ -1289,7 +1289,7 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
     toast.success('整理任务已完成', '已写入 115 与 STRM')
 
     const viewport = await screen.findByTestId('toast-viewport')
-    expect(viewport.className).toContain('top-2.5')
+    expect(viewport.className).toContain('--safe-top')
     expect(viewport.className).toContain('left-1/2')
     expect(viewport.className).not.toContain('bottom-4')
     expect(viewport.className).not.toContain('right-4')
@@ -1437,16 +1437,22 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     )
 
     // 列表视图：52 集压缩为 S01 E01–E52，多段截断为 S01 E01–E03, E05 等 7 集且保留完整 title
-    const badge52 = await screen.findByText('S01 E01–E52')
+    const tableEl = await waitFor(() => {
+      const el = container.querySelector('table')
+      expect(el).toBeTruthy()
+      return el!
+    })
+    const tableScope = within(tableEl)
+    const badge52 = await tableScope.findByText('S01 E01–E52')
     expect(badge52.getAttribute('title')).toBe('S01 E01–E52')
     expect(badge52.className).toContain('max-w-[140px]')
     expect(badge52.className).toContain('truncate')
 
-    const badgeMixed = screen.getByText('S01 E01–E03, E05 等 7 集')
+    const badgeMixed = tableScope.getByText('S01 E01–E03, E05 等 7 集')
     expect(badgeMixed.getAttribute('title')).toBe('S01 E01–E03, E05, E07–E09')
 
     // 表格单元格对齐方式与列宽防压扁校验
-    const firstRow = container.querySelector('tbody tr')!
+    const firstRow = tableEl.querySelector('tbody tr')!
     expect(firstRow.className).toContain('align-top')
     expect(firstRow.className).not.toContain('align-middle')
     const cells = firstRow.querySelectorAll('td')
@@ -1456,7 +1462,7 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
 
     // 切换分组视图同样压缩展示并具备 title 与截断保护
     fireEvent.click(screen.getByRole('button', { name: '切换分组视图' }))
-    const groupBadge52 = await screen.findByText('S01 E01–E52')
+    const groupBadge52 = await within(container.querySelector('table')!).findByText('S01 E01–E52')
     expect(groupBadge52.getAttribute('title')).toBe('S01 E01–E52')
     expect(groupBadge52.className).toContain('max-w-[140px]')
     expect(groupBadge52.className).toContain('truncate')

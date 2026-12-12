@@ -1275,7 +1275,7 @@ export default function FilesPage() {
         </div>
 
         {/* 主体左右分栏 */}
-        <div className="flex min-h-[540px] h-[calc(100vh-180px)] min-w-0">
+        <div className="flex min-h-[540px] h-[calc(100dvh-180px-var(--safe-top)-var(--safe-bottom))] min-w-0">
           {/* 桌面左侧可折叠可拖拽目录树 */}
           {treeOpen && (
             <>

@@ -644,7 +644,7 @@ export function LogConsolePanel({
         'overflow-hidden overflow-x-clip grid grid-cols-1 gap-0 w-full min-w-0 [contain:layout]',
         embedded ? 'h-full min-h-0' : 'mp-card',
         !hideSidebar && 'lg:grid-cols-[220px_1fr]',
-        !embedded && (compact ? 'h-full min-h-[460px]' : 'h-[calc(100vh-116px)] min-h-[560px]'),
+        !embedded && (compact ? 'h-full min-h-[460px]' : 'h-[calc(100dvh-116px-var(--safe-top)-var(--safe-bottom))] min-h-[560px]'),
       )}
     >
       {/* ==================== 左侧 220px 板块侧栏（含 1h 错误徽标与底部磁盘配额条） ==================== */}

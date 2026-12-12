@@ -508,7 +508,7 @@ export default function SetupWizardPage() {
       : FILTER_PRESET_OPTIONS
 
   return (
-    <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--fg-primary)] py-8 sm:py-10 px-4">
+    <div className="min-h-dvh bg-[var(--bg-canvas)] text-[var(--fg-primary)] pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px)+2rem)] pb-[calc(var(--safe-bottom)+2rem)] pl-[calc(var(--safe-left)+1rem)] pr-[calc(var(--safe-right)+1rem)] sm:py-10">
       <div className="max-w-2xl mx-auto space-y-5">
         {/* 顶栏 */}
         <div className="flex items-center justify-between gap-3 flex-wrap">

@@ -191,9 +191,11 @@ export function applyThemeToDocument(theme: ThemeMode, accentColor?: string) {
   root.classList.remove('dark', 'light')
   root.classList.add(theme)
   root.dataset.theme = theme
+  const bg = theme === 'dark' ? '#131418' : '#ECEEF4'
+  root.style.backgroundColor = bg
   const meta = document.querySelector('meta[name="theme-color"]')
   if (meta) {
-    meta.setAttribute('content', theme === 'dark' ? '#0d0e11' : '#eceef4')
+    meta.setAttribute('content', bg)
   }
   if (accentColor) {
     applyAccentToDocument(accentColor, theme)

@@ -1802,15 +1802,23 @@ func TestTransfer500RegressionISOMultiDiscNoiseGuardAndFallback(t *testing.T) {
 	}
 
 	hists, total, err := app.DB.ListTransferHistory(ctx, "", nil, 1, 50)
-	// 期望总数：ISO(1) + BDMV 7碟(7) + FMA 正片(2) + AOT E62(1) = 11 个文件！Menu/Sample/NCOP/NCED/PV 必须被过滤！
-	if err != nil || total != 11 {
-		t.Fatalf("期望精准入库 11 个文件 (ISO 1 + BDMV 7 + FMA 2 + AOT 1)，实际 total=%d err=%v", total, err)
+	// 期望：成功入库 11 个文件 (ISO 1 + BDMV 7 + FMA 正片 2 + AOT E62 1) + 空目录失败防重试记录 1 条 = 12 条；Menu/Sample/NCOP/NCED/PV 必须被过滤
+	if err != nil || total != 12 {
+		t.Fatalf("期望 11 条成功入库 + 1 条空目录失败记录 (共 12 条)，实际 total=%d err=%v", total, err)
 	}
 
 	destSet := make(map[string]bool)
-	var seenISO, seenAOT62 bool
-	var bdmvCount int
+	var seenISO, seenAOT62, seenEmptyFail bool
+	var okCount, failCount, bdmvCount int
 	for _, h := range hists {
+		if !h.Status {
+			failCount++
+			if h.DownloadHash == emptyHash && strings.Contains(h.ErrMsg, "未发现可整理视频文件") {
+				seenEmptyFail = true
+			}
+			continue
+		}
+		okCount++
 		if destSet[h.Dest] {
 			t.Fatalf("出现同目标路径冲突覆写: %s", h.Dest)
 		}
@@ -1840,8 +1848,8 @@ func TestTransfer500RegressionISOMultiDiscNoiseGuardAndFallback(t *testing.T) {
 			}
 		}
 	}
-	if !seenISO || bdmvCount != 7 || !seenAOT62 {
-		t.Fatalf("入库验证失败: seenISO=%v bdmvCount=%d seenAOT62=%v", seenISO, bdmvCount, seenAOT62)
+	if okCount != 11 || failCount != 1 || !seenEmptyFail || !seenISO || bdmvCount != 7 || !seenAOT62 {
+		t.Fatalf("入库验证失败: okCount=%d failCount=%d seenEmptyFail=%v seenISO=%v bdmvCount=%d seenAOT62=%v", okCount, failCount, seenEmptyFail, seenISO, bdmvCount, seenAOT62)
 	}
 	if rem := app.SubscribeChain.ActiveLeasesSnapshot(); len(rem) != 0 {
 		t.Fatalf("整理完成及空视频目录后在途租约应清零，实际残留=%+v", rem)

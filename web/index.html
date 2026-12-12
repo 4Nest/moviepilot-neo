@@ -3,7 +3,11 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#0C0D10" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="MP Neo" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="theme-color" content="#131418" />
     <link rel="icon" type="image/png" href="/icons/logo.png" />
     <link rel="apple-touch-icon" href="/icons/icon-192.png" />
     <title>MoviePilot Neo</title>
@@ -15,8 +19,10 @@
           document.documentElement.classList.remove('light', 'dark')
           document.documentElement.classList.add(theme)
           document.documentElement.dataset.theme = theme
+          var bg = theme === 'dark' ? '#131418' : '#ECEEF4'
+          document.documentElement.style.backgroundColor = bg
           var meta = document.querySelector('meta[name="theme-color"]')
-          if (meta) meta.setAttribute('content', theme === 'dark' ? '#0C0D10' : '#F8F9FB')
+          if (meta) meta.setAttribute('content', bg)
         } catch (e) {}
       })()
     </script>

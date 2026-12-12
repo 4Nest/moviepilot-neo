@@ -185,7 +185,7 @@ export function ToastViewport() {
       data-testid="toast-viewport"
       aria-live="polite"
       aria-atomic="false"
-      className="fixed top-2.5 left-1/2 md:left-[calc(50%+110px)] -translate-x-1/2 z-[var(--z-toast)] flex flex-col items-center gap-2 max-w-[calc(100vw-24px)] pointer-events-none"
+      className="fixed top-[calc(var(--safe-top)+var(--pwa-top-buffer,0px)+10px)] left-1/2 md:left-[calc(50%+110px)] -translate-x-1/2 z-[var(--z-toast)] flex flex-col items-center gap-2 max-w-[calc(100vw-24px)] pointer-events-none"
     >
       {items.map(item => (
         <ToastCard key={item.id} item={item} onDismiss={dismiss} />
