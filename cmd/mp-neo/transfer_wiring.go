@@ -1241,8 +1241,15 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		usedBatchCompanions := make(map[string]bool, len(videoFiles)*2)
 		torrentTransferred := false
 		skippedReason := ""
+		var endBatchScope func()
+		if len(videoFiles) > 1 && deps.TransferChain != nil {
+			endBatchScope = deps.TransferChain.BeginBatchScope()
+		}
 		for _, vf := range videoFiles {
 			if err := ctx.Err(); err != nil {
+				if endBatchScope != nil {
+					endBatchScope()
+				}
 				return err
 			}
 			dirChain := buildDirChainForFile(vf, localTarget)
@@ -1460,6 +1467,9 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			}
 			transferredFiles++
 			torrentTransferred = true
+		}
+		if endBatchScope != nil {
+			endBatchScope()
 		}
 
 		// 若整个种子未成功且仅在解析/路径阶段全部跳过（未走 Execute 落失败历史），补充失败历史防下轮巡检重复重试

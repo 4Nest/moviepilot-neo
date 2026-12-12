@@ -300,6 +300,9 @@ type ActiveTransferTask struct {
 	Quality        string  `json:"quality,omitempty"`
 	SrcStorage     string  `json:"src_storage,omitempty"`
 	DestStorage    string  `json:"dest_storage,omitempty"`
+	TMDBID         int     `json:"tmdb_id,omitempty"`
+	SeasonNum      int     `json:"-"`
+	DownloadHash   string  `json:"download_hash,omitempty"`
 }
 
 type activeTaskControl struct {
@@ -314,6 +317,7 @@ type TransferChain struct {
 	policy      domain.Cloud115UploadPolicy
 	active      map[string]ActiveTransferTask
 	controls    map[string]*activeTaskControl
+	batchDepth  int
 	uploadSem   chan struct{}
 	uploadSemMu sync.Mutex
 	bgCtx       context.Context
@@ -483,30 +487,92 @@ func (c *TransferChain) trackStart(key string, task TransferTask) {
 			totalBytes = fi.Size()
 		}
 	}
+	tmdbID := 0
+	if task.Media != nil {
+		tmdbID = task.Media.TMDBID
+	}
 	c.mu.Lock()
 	if c.active == nil {
 		c.active = make(map[string]ActiveTransferTask)
 	}
 	c.active[key] = ActiveTransferTask{
-		Key:         key,
-		Title:       title,
-		Src:         task.SrcPath,
-		Dest:        task.MediaRelPath.String(),
-		Mode:        string(task.Mode),
-		State:       "running",
-		StageLabel:  "准备整理",
-		TotalBytes:  totalBytes,
-		StartedAt:   time.Now().Format("2006-01-02 15:04:05"),
-		MediaType:   mtype,
-		Image:       image,
-		Seasons:     seasonsStr,
-		Episodes:    episodesStr,
-		Category:    category,
-		Quality:     quality,
-		SrcStorage:  task.SrcStorage,
-		DestStorage: task.DestStorage,
+		Key:          key,
+		Title:        title,
+		Src:          task.SrcPath,
+		Dest:         task.MediaRelPath.String(),
+		Mode:         string(task.Mode),
+		State:        "running",
+		StageLabel:   "准备整理",
+		TotalBytes:   totalBytes,
+		StartedAt:    time.Now().Format("2006-01-02 15:04:05"),
+		MediaType:    mtype,
+		Image:        image,
+		Seasons:      seasonsStr,
+		Episodes:     episodesStr,
+		Category:     category,
+		Quality:      quality,
+		SrcStorage:   task.SrcStorage,
+		DestStorage:  task.DestStorage,
+		TMDBID:       tmdbID,
+		SeasonNum:    task.Season,
+		DownloadHash: strings.ToLower(strings.TrimSpace(task.DownloadHash)),
 	}
 	c.mu.Unlock()
+}
+
+// BeginBatchScope 标记多文件批量整理循环正在执行（防止本地跨盘拷贝/秒传衔接间隙过早拆分入库通知）；
+// 返回的 done 回调幂等，务必在批量循环结束后调用。
+func (c *TransferChain) BeginBatchScope() func() {
+	if c == nil {
+		return func() {}
+	}
+	c.mu.Lock()
+	c.batchDepth++
+	c.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.mu.Lock()
+			if c.batchDepth > 0 {
+				c.batchDepth--
+			}
+			c.mu.Unlock()
+		})
+	}
+}
+
+// HasPendingTransferForGroup 判断当前是否仍有同作品同季或同种子的活跃整理/115 上传任务尚未完成
+// （排除长时间休眠的 waiting_rapid 延迟秒传任务，避免阻断已入库批次的通知发送）。
+func (c *TransferChain) HasPendingTransferForGroup(tmdbID int, title string, season int, downloadHash string) bool {
+	if c == nil {
+		return false
+	}
+	normHash := strings.ToLower(strings.TrimSpace(downloadHash))
+	normTitle := strings.ToLower(strings.TrimSpace(title))
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.batchDepth > 0 {
+		return true
+	}
+	for _, at := range c.active {
+		if at.State == "waiting_rapid" {
+			continue
+		}
+		if normHash != "" && at.DownloadHash != "" && strings.EqualFold(at.DownloadHash, normHash) {
+			return true
+		}
+		if tmdbID > 0 && at.TMDBID == tmdbID {
+			if season <= 0 || at.SeasonNum == season {
+				return true
+			}
+		}
+		if tmdbID <= 0 && normTitle != "" && strings.EqualFold(strings.TrimSpace(at.Title), normTitle) {
+			if season <= 0 || at.SeasonNum == season {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func formatEpisodesRangeTag(eps []int) string {

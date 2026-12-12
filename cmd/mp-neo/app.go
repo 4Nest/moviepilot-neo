@@ -770,7 +770,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	// 18. 绑定业务事件自动推送（订阅新增/完成、整理完成/失败、下载开始）、115 LifeEvent 增量 STRM 同步与配置变更零重启热更新监听
 	var eventUnsubs []func()
 	eventUnsubs = append(eventUnsubs, wfTriggerUnsub)
-	eventUnsubs = append(eventUnsubs, bindNotificationEvents(bus, database, notifier, catMatcher))
+	eventUnsubs = append(eventUnsubs, bindNotificationEvents(bus, database, notifier, catMatcher, transferChain))
 	eventUnsubs = append(eventUnsubs, bindCloudLifeEventToStrm(bus, database, defaultStrmRoot, defaultRedirectBaseURL, strmWriter, cloud115Log))
 	eventUnsubs = append(eventUnsubs, bindConfigHotReload(
 		bus,
@@ -2145,16 +2145,15 @@ func formatCompactSeasonEpisode(season int, episodes []int) string {
 	if season > 0 {
 		sb.WriteString(fmt.Sprintf("S%02d", season))
 	}
-	if len(episodes) == 1 && episodes[0] > 0 {
-		sb.WriteString(fmt.Sprintf("E%02d", episodes[0]))
-	} else if len(episodes) > 1 {
-		sb.WriteString(fmt.Sprintf("E%02d-E%02d", episodes[0], episodes[len(episodes)-1]))
+	if epRange := chain.FormatEpisodesRange(episodes); epRange != "" {
+		sb.WriteString(epRange)
 	}
 	return sb.String()
 }
 
 // bindNotificationEvents 订阅核心业务事件，读取 NotificationTemplates 渲染普通模板与 telegram_rich_html 并异步投递（绝不泄漏凭据）。
-func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify.Dispatcher, catMatcher *metainfo.CategoryMatcher) func() {
+// 对整理入库事件启用「活跃上传/批量循环感知 + 滑动防抖」聚合器，根治整季/批量入库刷屏。
+func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify.Dispatcher, catMatcher *metainfo.CategoryMatcher, transferChain *chain.TransferChain) func() {
 	if bus == nil || notifier == nil {
 		return func() {}
 	}
@@ -2164,6 +2163,109 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 		}
 		_ = notifier.Enqueue(msg)
 	}
+
+	var pendingChecker func(tmdbID int, title string, season int, downloadHash string) bool
+	if transferChain != nil {
+		pendingChecker = transferChain.HasPendingTransferForGroup
+	}
+	transferAgg := newTransferNotifyAggregator(
+		defaultTransferNotifyDebounce,
+		defaultTransferNotifyRecheck,
+		defaultTransferNotifyMaxWait,
+		pendingChecker,
+		func(ctx context.Context, batch *aggregatedTransferBatch) {
+			if batch == nil {
+				return
+			}
+			name := strings.TrimSpace(batch.Title)
+			if name == "" {
+				name = batch.FirstRelPath.Base()
+			}
+			year := strings.TrimSpace(batch.Year)
+			titleYear := name
+			if year != "" && !strings.Contains(name, "("+year+")") {
+				titleYear = fmt.Sprintf("%s (%s)", name, year)
+			}
+			category := strings.TrimSpace(batch.Category)
+			if category == "" && catMatcher != nil {
+				category = strings.TrimSpace(catMatcher.MatchMediaInfo(&domain.MediaInfo{
+					Title:  name,
+					Year:   year,
+					Type:   batch.MediaType,
+					TMDBID: batch.TMDBID,
+				}))
+			}
+			eps := batch.sortedEpisodes()
+			resTerm := strings.TrimSpace(batch.ResourceTerm)
+			totalSizeText := formatHumanBytes(batch.TotalSize)
+			seCompact := formatCompactSeasonEpisode(batch.Season, eps)
+			fallbackTitle := fmt.Sprintf("🎬 入库完成：%s", titleYear)
+			var lines []string
+			if se := formatSeasonEpisodesText(batch.Season, eps); se != "" {
+				lines = append(lines, "季集："+se)
+			}
+			if category != "" {
+				lines = append(lines, "分类："+category)
+			}
+			if resTerm != "" {
+				lines = append(lines, "规格："+resTerm)
+			}
+			if totalSizeText != "-" {
+				lines = append(lines, "大小："+totalSizeText)
+			}
+			switch {
+			case batch.HasCloud && batch.HasLocal:
+				lines = append(lines, "目标存储：本地媒体库 + 115 云端")
+			case batch.HasCloud:
+				lines = append(lines, "目标存储：115 云端 + STRM")
+			default:
+				lines = append(lines, "目标存储：本地媒体库")
+			}
+			fileCount := batch.FileCount
+			if fileCount <= 0 {
+				fileCount = len(eps)
+				if fileCount <= 0 {
+					fileCount = 1
+				}
+			}
+			if fileCount > 1 {
+				lines = append(lines, fmt.Sprintf("入库数量：共 %d 个文件", fileCount))
+			} else if batch.FirstRelPath != "" {
+				lines = append(lines, "入库路径："+batch.FirstRelPath.String())
+			}
+			img := strings.TrimSpace(batch.Image)
+			msg := domain.NotificationMessage{
+				MType: "整理入库",
+				Title: fallbackTitle,
+				Text:  strings.Join(lines, "\n"),
+				Image: img,
+			}
+			var voteArg any = ""
+			if batch.VoteAverage > 0 {
+				voteArg = batch.VoteAverage
+			}
+			tplVars := map[string]any{
+				"title":          name,
+				"year":           year,
+				"title_year":     titleYear,
+				"season":         batch.Season,
+				"season_episode": seCompact,
+				"type":           string(batch.MediaType),
+				"category":       category,
+				"vote_average":   voteArg,
+				"resource_term":  resTerm,
+				"file_count":     fileCount,
+				"total_size":     totalSizeText,
+				"poster":         img,
+				"backdrop":       img,
+				"image":          img,
+				"err_msg":        "",
+				"current_time":   time.Now().Format("2006-01-02 15:04:05"),
+			}
+			applyRenderedTemplateToMsg(ctx, database, notify.TemplateTypeOrganizeSuccess, tplVars, &msg)
+			enqueue(msg)
+		},
+	)
 
 	unsubs := []func(){
 		bus.Subscribe(domain.EventSubscribeAdded, func(ctx context.Context, ev domain.Event) {
@@ -2280,93 +2382,12 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 			applyRenderedTemplateToMsg(ctx, database, notify.TemplateTypeSubscribeComplete, tplVars, &msg)
 			enqueue(msg)
 		}),
-		bus.Subscribe(domain.EventTransferComplete, func(ctx context.Context, ev domain.Event) {
+		bus.Subscribe(domain.EventTransferComplete, func(_ context.Context, ev domain.Event) {
 			p, ok := extractTransferCompletePayload(ev.Payload)
 			if !ok || p.Skipped {
 				return
 			}
-			name := strings.TrimSpace(p.Title)
-			if name == "" {
-				name = p.MediaRelPath.Base()
-			}
-			year := strings.TrimSpace(p.Year)
-			titleYear := name
-			if year != "" && !strings.Contains(name, "("+year+")") {
-				titleYear = fmt.Sprintf("%s (%s)", name, year)
-			}
-			category := strings.TrimSpace(p.Category)
-			if category == "" && catMatcher != nil {
-				category = strings.TrimSpace(catMatcher.MatchMediaInfo(&domain.MediaInfo{
-					Title:  name,
-					Year:   year,
-					Type:   p.MediaType,
-					TMDBID: p.TMDBID,
-				}))
-			}
-			resTerm := strings.TrimSpace(p.ResourceTerm)
-			sizeBytes := p.TotalSize
-			if sizeBytes <= 0 {
-				sizeBytes = p.FileSize
-			}
-			totalSizeText := formatHumanBytes(sizeBytes)
-			seCompact := formatCompactSeasonEpisode(p.Season, p.Episodes)
-			fallbackTitle := fmt.Sprintf("🎬 入库完成：%s", titleYear)
-			var lines []string
-			if se := formatSeasonEpisodesText(p.Season, p.Episodes); se != "" {
-				lines = append(lines, "季集："+se)
-			}
-			if category != "" {
-				lines = append(lines, "分类："+category)
-			}
-			if resTerm != "" {
-				lines = append(lines, "规格："+resTerm)
-			}
-			if totalSizeText != "-" {
-				lines = append(lines, "大小："+totalSizeText)
-			}
-			if p.CloudUploaded {
-				lines = append(lines, "目标存储：115 云端 + STRM")
-			} else {
-				lines = append(lines, "目标存储：本地媒体库")
-			}
-			if p.MediaRelPath != "" {
-				lines = append(lines, "入库路径："+p.MediaRelPath.String())
-			}
-			fileCount := len(p.Episodes)
-			if fileCount <= 0 {
-				fileCount = 1
-			}
-			img := strings.TrimSpace(p.Image)
-			msg := domain.NotificationMessage{
-				MType: "整理入库",
-				Title: fallbackTitle,
-				Text:  strings.Join(lines, "\n"),
-				Image: img,
-			}
-			var voteArg any = ""
-			if p.VoteAverage > 0 {
-				voteArg = p.VoteAverage
-			}
-			tplVars := map[string]any{
-				"title":          name,
-				"year":           year,
-				"title_year":     titleYear,
-				"season":         p.Season,
-				"season_episode": seCompact,
-				"type":           string(p.MediaType),
-				"category":       category,
-				"vote_average":   voteArg,
-				"resource_term":  resTerm,
-				"file_count":     fileCount,
-				"total_size":     totalSizeText,
-				"poster":         img,
-				"backdrop":       img,
-				"image":          img,
-				"err_msg":        "",
-				"current_time":   time.Now().Format("2006-01-02 15:04:05"),
-			}
-			applyRenderedTemplateToMsg(ctx, database, notify.TemplateTypeOrganizeSuccess, tplVars, &msg)
-			enqueue(msg)
+			transferAgg.Add(p)
 		}),
 		bus.Subscribe(domain.EventDownloadAdded, func(ctx context.Context, ev domain.Event) {
 			m, ok := ev.Payload.(map[string]any)
@@ -2434,6 +2455,7 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 				fn()
 			}
 		}
+		transferAgg.CloseAndFlush()
 	}
 }
 
