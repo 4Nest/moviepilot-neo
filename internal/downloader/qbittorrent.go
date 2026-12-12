@@ -24,10 +24,13 @@ type QBittorrentClient struct {
 	cfg     InstanceConfig
 	baseURL string
 
-	mu        sync.Mutex
-	client    *http.Client
-	transport http.RoundTripper
-	loggedIn  bool
+	mu                sync.Mutex
+	client            *http.Client
+	transport         http.RoundTripper
+	loggedIn          bool
+	freeSpaceCached   int64
+	freeSpaceKnown    bool
+	freeSpaceCachedAt time.Time
 }
 
 // NewQBittorrentClient 构造 qBittorrent 驱动实例。
@@ -869,7 +872,9 @@ func (q *QBittorrentClient) SetSpeedLimit(ctx context.Context, limit SpeedLimit)
 	return nil
 }
 
-// GetTransferStats 获取 qBittorrent 全局传输速率与统计信息。
+// GetTransferStats 获取 qBittorrent 全局传输速率、累计流量与磁盘剩余空间。
+// 注：qBittorrent 的 /api/v2/transfer/info 不包含 free_space_on_disk，因此附加带 15s 缓存的
+// /api/v2/sync/maindata?rid=0 探测 server_state.free_space_on_disk，失败时静默降级为未知。
 func (q *QBittorrentClient) GetTransferStats(ctx context.Context) (*TransferStats, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -888,13 +893,47 @@ func (q *QBittorrentClient) GetTransferStats(ctx context.Context) (*TransferStat
 	if err := json.Unmarshal(resp.body, &raw); err != nil {
 		return nil, &DriverError{Driver: TypeQBittorrent, Message: fmt.Sprintf("解析传输状态失败: %v", err)}
 	}
+
+	freeSpace, hasFreeSpace := q.fetchFreeSpaceUnlocked(ctx)
 	return &TransferStats{
 		DownloadSpeed:    raw.DlInfoSpeed,
 		UploadSpeed:      raw.UpInfoSpeed,
 		DownloadData:     raw.DlInfoData,
 		UploadData:       raw.UpInfoData,
+		FreeSpace:        freeSpace,
+		HasFreeSpace:     hasFreeSpace,
 		ConnectionStatus: raw.ConnectionStatus,
 	}, nil
+}
+
+const qbFreeSpaceCacheTTL = 15 * time.Second
+
+func (q *QBittorrentClient) fetchFreeSpaceUnlocked(ctx context.Context) (int64, bool) {
+	if q.freeSpaceKnown && time.Since(q.freeSpaceCachedAt) < qbFreeSpaceCacheTTL {
+		return q.freeSpaceCached, true
+	}
+	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/sync/maindata", url.Values{"rid": {"0"}}, "", nil)
+	if err != nil {
+		if q.freeSpaceKnown {
+			return q.freeSpaceCached, true
+		}
+		return 0, false
+	}
+	var md struct {
+		ServerState struct {
+			FreeSpaceOnDisk *int64 `json:"free_space_on_disk"`
+		} `json:"server_state"`
+	}
+	if err := json.Unmarshal(resp.body, &md); err != nil || md.ServerState.FreeSpaceOnDisk == nil || *md.ServerState.FreeSpaceOnDisk < 0 {
+		if q.freeSpaceKnown {
+			return q.freeSpaceCached, true
+		}
+		return 0, false
+	}
+	q.freeSpaceCached = *md.ServerState.FreeSpaceOnDisk
+	q.freeSpaceKnown = true
+	q.freeSpaceCachedAt = time.Now()
+	return q.freeSpaceCached, true
 }
 
 // GetTorrentFiles 获取单个种子的文件列表。
