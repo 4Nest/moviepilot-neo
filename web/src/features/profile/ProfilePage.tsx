@@ -809,7 +809,7 @@ export default function ProfilePage() {
                     </button>
                   </div>
                   <div className="flex items-center gap-1.5">
-                    <code className="flex-1 min-w-0 text-xs font-mono text-[var(--fg-secondary)] truncate">
+                    <code className="flex-1 min-w-0 text-xs font-mono text-[var(--fg-secondary)] truncate mp-privacy">
                       {apiTokenValue || '未配置'}
                     </code>
                     {apiTokenValue && (

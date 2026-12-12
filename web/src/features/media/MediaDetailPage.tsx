@@ -1295,17 +1295,28 @@ export default function MediaDetailPage() {
                     <div key={group.role} className="min-w-0">
                       <div className="text-[11.5px] font-medium text-[var(--fg-muted)]">{group.role}</div>
                       <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[13px] font-medium text-[var(--fg-primary)]">
-                        {group.members.map((m, idx) => (
-                          <Link
-                            key={`${m.name}-${idx}`}
-                            to={`/person/${encodeURIComponent(String(m.id || m.name))}?source=${encodeURIComponent(
-                              media.source || 'tmdb',
-                            )}`}
-                            className="hover:text-[var(--accent-text)] transition-colors"
-                          >
-                            {m.name}
-                          </Link>
-                        ))}
+                        {group.members.map((m, idx) => {
+                          const hasValidPersonId =
+                            m.id !== undefined && m.id !== null && /^\d+$/.test(String(m.id).trim()) && Number(m.id) > 0
+                          if (!hasValidPersonId) {
+                            return (
+                              <span key={`${m.name}-${idx}`} className="text-[var(--fg-primary)]">
+                                {m.name}
+                              </span>
+                            )
+                          }
+                          return (
+                            <Link
+                              key={`${m.name}-${idx}`}
+                              to={`/person/${encodeURIComponent(String(m.id))}?source=${encodeURIComponent(
+                                media.source || 'tmdb',
+                              )}`}
+                              className="hover:text-[var(--accent-text)] transition-colors"
+                            >
+                              {m.name}
+                            </Link>
+                          )
+                        })}
                       </div>
                     </div>
                   ))}
@@ -1611,14 +1622,14 @@ export default function MediaDetailPage() {
             <span className="text-xs text-[var(--fg-muted)] tabular-nums">{castList.length} 人</span>
           </div>
           <div className="flex gap-3 sm:gap-4 overflow-x-auto mp-no-scrollbar pb-2 snap-x">
-            {castList.slice(0, 20).map((person, idx) => (
-              <Link
-                key={`${person.id ?? person.name}-${idx}`}
-                to={`/person/${encodeURIComponent(String(person.id || person.name || idx))}?source=${encodeURIComponent(
-                  person.source || media.source || 'tmdb',
-                )}`}
-                className="group w-[124px] sm:w-[136px] shrink-0 snap-start flex flex-col"
-              >
+            {castList.slice(0, 20).map((person, idx) => {
+              const hasValidPersonId =
+                person.id !== undefined &&
+                person.id !== null &&
+                /^\d+$/.test(String(person.id).trim()) &&
+                Number(person.id) > 0
+              const cardContent = (
+                <>
                 <div className="aspect-[2/3] w-full rounded-[10px] overflow-hidden bg-[var(--surface-recessed)] border border-[var(--border-hairline)] group-hover:border-[var(--border-strong)] transition-all flex items-center justify-center">
                   {person.profile_path ? (
                     <img
@@ -1645,8 +1656,30 @@ export default function MediaDetailPage() {
                     </div>
                   )}
                 </div>
-              </Link>
-            ))}
+                </>
+              )
+              if (!hasValidPersonId) {
+                return (
+                  <div
+                    key={`${person.id ?? person.name}-${idx}`}
+                    className="w-[124px] sm:w-[136px] shrink-0 snap-start flex flex-col"
+                  >
+                    {cardContent}
+                  </div>
+                )
+              }
+              return (
+                <Link
+                  key={`${person.id ?? person.name}-${idx}`}
+                  to={`/person/${encodeURIComponent(String(person.id))}?source=${encodeURIComponent(
+                    person.source || media.source || 'tmdb',
+                  )}`}
+                  className="group w-[124px] sm:w-[136px] shrink-0 snap-start flex flex-col"
+                >
+                  {cardContent}
+                </Link>
+              )
+            })}
           </div>
         </section>
       )}

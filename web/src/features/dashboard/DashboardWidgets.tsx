@@ -489,7 +489,7 @@ export function Cloud115Widget({
       : Math.max(0, total - used)
   const pct = total > 0 ? Math.min(100, Math.max(0, (used / total) * 100)) : 0
 
-  const guardState = guard?.tripped ? 'cooldown' : guard?.state || (configured ? 'healthy' : 'idle')
+  const guardState = !configured ? 'idle' : guard?.tripped ? 'cooldown' : guard?.state || 'healthy'
   const guardDotStatus =
     guardState === 'healthy' ? 'ok' : guardState === 'cooldown' ? 'err' : guardState === 'degraded' ? 'warn' : 'idle'
   const guardLabel =

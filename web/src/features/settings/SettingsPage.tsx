@@ -2674,7 +2674,7 @@ export default function SettingsPage() {
                 </Button>
               }
             >
-              <ProgressiveGrid minItemWidth={232} gap={12}>
+              <ProgressiveGrid minItemWidth={280} gap={12}>
                 {downloaders.map((dl, idx) => (
                   <DownloaderCard
                     key={`${dl.name}-${idx}`}
@@ -3975,8 +3975,16 @@ export default function SettingsPage() {
                     </span>
                   </div>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                    {(scheduleHistoryQ.data || []).map((row, idx) => {
+                    {(() => {
+                      const jobNameById = new Map<string, string>()
+                      for (const job of schedulesQ.data || []) {
+                        if (job.id && job.name) jobNameById.set(job.id, job.name)
+                      }
+                      return (scheduleHistoryQ.data || []).map((row, idx) => {
                       const failed = row.status === 'failed' || row.status === 'error'
+                      const mappedName = (row.job_id && jobNameById.get(row.job_id)) || ''
+                      const displayJobName =
+                        mappedName || (row.job_name && row.job_name !== row.job_id ? row.job_name : '') || row.job_id || '未知任务'
                       return (
                         <div
                           key={`${row.id ?? row.job_id ?? idx}-${idx}`}
@@ -3990,9 +3998,9 @@ export default function SettingsPage() {
                             <div className="min-w-0 flex-1">
                               <div
                                 className="truncate font-medium text-[var(--fg-primary)]"
-                                title={row.job_name || row.job_id}
+                                title={row.job_id && displayJobName !== row.job_id ? `${displayJobName} (${row.job_id})` : displayJobName}
                               >
-                                {row.job_name || row.job_id}
+                                {displayJobName}
                               </div>
                               {failed && row.error && (
                                 <div className="truncate text-[11px] text-[var(--status-err)]" title={row.error}>
@@ -4007,7 +4015,8 @@ export default function SettingsPage() {
                           </div>
                         </div>
                       )
-                    })}
+                    })
+                    })()}
                   </div>
                 </div>
               )}

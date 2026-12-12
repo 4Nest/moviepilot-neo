@@ -248,7 +248,7 @@ export default function SearchPage() {
   // 诊断折叠与已过滤资源开关
   const [diagExpanded, setDiagExpanded] = useState(false)
   const [progressSitesOpen, setProgressSitesOpen] = useState(false)
-  const [quickQuery, setQuickQuery] = useState('')
+  const [quickQuery, setQuickQuery] = useState(() => urlParams.keyword || urlParams.title || '')
   const [showRejected, setShowRejected] = useState(false)
   const [rejectedVisibleCount, setRejectedVisibleCount] = useState(REJECTED_BATCH_SIZE)
 
@@ -262,6 +262,34 @@ export default function SearchPage() {
   const [downloadDialogFromBatch, setDownloadDialogFromBatch] = useState(false)
 
   const sseRef = useRef<FetchSSEHandle | null>(null)
+
+  // URL 关键词变化时保留同步至页内输入框，避免无结果时丢失用户输入
+  useEffect(() => {
+    const nextKw = urlParams.keyword || urlParams.title || ''
+    if (nextKw) setQuickQuery(nextKw)
+  }, [urlParams.keyword, urlParams.title])
+
+  const activeSitesQuery = useQuery({
+    queryKey: ['search', 'active-sites-count'],
+    queryFn: async () => {
+      try {
+        const res = await api.get<unknown>('site/')
+        const raw: unknown[] = Array.isArray(res)
+          ? res
+          : res && typeof res === 'object' && 'data' in res && Array.isArray(res.data)
+            ? res.data
+            : []
+        return raw.filter(s => {
+          if (!s || typeof s !== 'object') return false
+          return !('is_active' in s) || s.is_active !== false
+        }).length
+      } catch {
+        return null
+      }
+    },
+    staleTime: 30_000,
+  })
+  const hasNoActiveSites = activeSitesQuery.data === 0
 
   // 动态加载 L1-L3 过滤规则组
   const ruleGroupsQuery = useQuery({
@@ -799,6 +827,13 @@ export default function SearchPage() {
               size="sm"
               variant="secondary"
               disabled={searching || !canResearch}
+              title={
+                searching
+                  ? '正在检索中...'
+                  : !canResearch
+                    ? '输入关键词或从发现页选片后可指定站点重搜'
+                    : '指定站点与过滤规则重新搜索'
+              }
               onClick={() => setSiteDialogOpen(true)}
             >
               <SlidersHorizontal className="h-3.5 w-3.5" />
@@ -961,14 +996,18 @@ export default function SearchPage() {
                 ? '没有符合当前筛选条件的资源'
                 : results.length > 0
                   ? '全部命中资源已被当前规则过滤'
-                  : '暂无搜索结果'
+                  : hasNoActiveSites
+                    ? '尚未配置可用索引站点'
+                    : '暂无搜索结果'
             }
             description={
               passedResults.length > 0
                 ? '尝试清除部分维度筛选条件，或切换到其他站点/分辨率'
                 : results.length > 0
                   ? '可开启上方「查看已过滤资源」核对拦截原因，或切换为「不过滤重搜」'
-                  : '输入关键词直接搜种，或前往探索页选片'
+                  : hasNoActiveSites
+                    ? '请先前往站点管理添加并启用至少一个 PT/BT 站点后再执行检索'
+                    : '输入关键词直接搜种，或前往探索页选片'
             }
             action={
               passedResults.length > 0 ? (
@@ -1025,8 +1064,8 @@ export default function SearchPage() {
                       <Compass className="h-3.5 w-3.5" />
                       去探索影视
                     </Button>
-                    <Button variant="ghost" size="sm" onClick={() => navigate('/sites')}>
-                      按站点浏览
+                    <Button variant={hasNoActiveSites ? 'primary' : 'ghost'} size="sm" onClick={() => navigate('/sites')}>
+                      {hasNoActiveSites ? '前往配置站点' : '按站点浏览'}
                     </Button>
                   </div>
                 </div>

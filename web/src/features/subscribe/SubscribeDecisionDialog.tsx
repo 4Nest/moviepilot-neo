@@ -66,11 +66,16 @@ function getTriggerLabel(trigger?: string): string {
 }
 
 function classifyOutcomeBucket(outcome: string): Exclude<CandidateFilterTab, 'all'> {
-  switch (outcome) {
+  const key = (outcome || '').trim().toLowerCase()
+  switch (key) {
     case 'selected':
+    case 'forced':
       return 'selected'
     case 'rejected_l1':
+    case 'l1_rejected':
+    case 'rejected_variant':
     case 'rejected_blacklist':
+    case 'rejected_blacklisted':
       return 'rejected'
     default:
       return 'skipped'
@@ -83,7 +88,8 @@ function getFriendlyOutcomeMeta(outcome: string): {
   defaultExplanation: string
   canForceRelease: boolean
 } {
-  switch (outcome) {
+  const key = (outcome || '').trim().toLowerCase()
+  switch (key) {
     case 'selected':
       return {
         label: '已推送下载',
@@ -91,14 +97,30 @@ function getFriendlyOutcomeMeta(outcome: string): {
         defaultExplanation: '综合评分最高且满足过滤条件，已推送至下载器',
         canForceRelease: false,
       }
+    case 'forced':
+      return {
+        label: '已手动强放',
+        tone: 'ok',
+        defaultExplanation: '已由用户手动强制推送下载',
+        canForceRelease: false,
+      }
     case 'rejected_l1':
+    case 'l1_rejected':
       return {
         label: '规则未通过',
         tone: 'err',
         defaultExplanation: '未满足你的分辨率、画质、关键词或体积等过滤要求',
         canForceRelease: true,
       }
+    case 'rejected_variant':
+      return {
+        label: '版本未通过',
+        tone: 'err',
+        defaultExplanation: '该资源为抢先/枪版或未启用的特殊剪辑版本，已被过滤规则拦截',
+        canForceRelease: true,
+      }
     case 'rejected_blacklist':
+    case 'rejected_blacklisted':
       return {
         label: '黑名单拦截',
         tone: 'err',
@@ -106,6 +128,8 @@ function getFriendlyOutcomeMeta(outcome: string): {
         canForceRelease: true,
       }
     case 'covered_inflight':
+    case 'rejected_inflight':
+    case 'inflight_covered':
       return {
         label: '下载中跳过',
         tone: 'info',
@@ -113,6 +137,8 @@ function getFriendlyOutcomeMeta(outcome: string): {
         canForceRelease: true,
       }
     case 'covered_existing':
+    case 'rejected_existing':
+    case 'existing_better':
       return {
         label: '已入库跳过',
         tone: 'neutral',
@@ -120,6 +146,7 @@ function getFriendlyOutcomeMeta(outcome: string): {
         canForceRelease: true,
       }
     case 'delta_insufficient':
+    case 'rejected_delta':
       return {
         label: '未达洗版标准',
         tone: 'warn',
@@ -127,6 +154,7 @@ function getFriendlyOutcomeMeta(outcome: string): {
         canForceRelease: true,
       }
     case 'folded_by_season_pack':
+    case 'folded_by_pack':
       return {
         label: '已有全季包',
         tone: 'neutral',

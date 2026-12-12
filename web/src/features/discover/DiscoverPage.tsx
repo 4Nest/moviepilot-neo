@@ -1292,6 +1292,21 @@ export default function DiscoverPage() {
             <Skeleton key={idx} className="aspect-[2/3] w-full rounded-[12px]" />
           ))}
         </ProgressiveGrid>
+      ) : listQuery.isError ? (
+        <EmptyState
+          icon={<Film className="h-8 w-8" />}
+          title="数据源连接异常"
+          description={
+            listQuery.error instanceof Error && listQuery.error.message
+              ? listQuery.error.message
+              : '上游影视数据源暂时不可达或响应超时，请稍后重试或检查网络代理。'
+          }
+          action={
+            <Button variant="secondary" size="sm" onClick={() => void listQuery.refetch()}>
+              重新加载
+            </Button>
+          }
+        />
       ) : visibleItems.length === 0 ? (
         <EmptyState
           icon={<Film className="h-8 w-8" />}

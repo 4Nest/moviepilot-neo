@@ -304,7 +304,8 @@ export default function SitesPage() {
         is_active: draft.is_active !== false,
         proxy: Boolean(draft.proxy),
         render: Boolean(draft.render),
-        note: JSON.stringify(prevNote),
+        public: Boolean(draft.public),
+        note: prevNote,
       }
       if (!payload.name || !payload.url) {
         throw new Error('请填写站点名称与地址')

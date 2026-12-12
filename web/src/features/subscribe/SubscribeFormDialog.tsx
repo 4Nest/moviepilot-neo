@@ -1218,7 +1218,7 @@ export function SubscribeFormDialog({
 
   const subtitleParts = [
     effectiveTitle.trim(),
-    mediaType !== '电影' ? formatSeasonBadge(Number(season), mediaType) : '',
+    effectiveTitle.trim() && mediaType !== '电影' ? formatSeasonBadge(Number(season), mediaType) : '',
     effectiveYear.trim() ? `(${effectiveYear.trim()})` : '',
   ].filter(Boolean)
 

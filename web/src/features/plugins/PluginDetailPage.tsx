@@ -101,13 +101,13 @@ export default function PluginDetailPage() {
         ? rawSchema.data
         : null
 
-  const rawEsmEntry = schema?.esm_entry || plugin?.esm_entry
+  // 宿主已按磁盘 os.Stat 校验过资产存在性（plugin.esm_entry 为空表示无本地构建产物），避免回退读取 schema 硬编码路径造成 404
+  const rawEsmEntry = plugin ? plugin.esm_entry || undefined : schema?.esm_entry
   const rawEsmCss = schema?.esm_css || plugin?.esm_css
   const rawIframeEntry = schema?.iframe_entry || plugin?.iframe_entry
   const mountProtocol = schema?.mount_protocol || plugin?.mount_protocol
   const renderMode = schema?.render_mode || plugin?.render_mode || 'hybrid'
-  const isOfficialBuiltin = pluginId === 'SeedCleaner' || pluginId === 'EmbyUserManager'
-  const hasCustomUiEntry = Boolean(rawEsmEntry || rawIframeEntry || isOfficialBuiltin || renderMode === 'esm')
+  const hasCustomUiEntry = Boolean(rawEsmEntry || rawIframeEntry)
   const useCustomMount = hasCustomUiEntry && renderMode !== 'json_schema' && renderMode !== 'declarative'
 
   const title = schema?.title || plugin?.name || pluginId

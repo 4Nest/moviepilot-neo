@@ -1017,11 +1017,22 @@ export default function DashboardPage() {
     const siteStats = Array.isArray(siteStatQ.data) ? siteStatQ.data : []
     const failedSiteCount = siteStats.filter(st => Boolean(st.circuit_open) || st.lst_state === 1).length
     const guard = cloudGuardQ.data
+    const cloud115 = cloud115UsageQ.data
+    const has115Bound = Boolean(
+      cloud115?.configured ||
+        cloud115?.has_openapi ||
+        cloud115?.has_cookie ||
+        guard?.account?.configured ||
+        guard?.account?.has_openapi ||
+        guard?.account?.has_cookie,
+    )
     let cloud115IssueLabel: string | null = null
-    if (guard?.tripped || guard?.state === 'cooldown') {
-      cloud115IssueLabel = '115 冷却中'
-    } else if (guard?.state === 'degraded') {
-      cloud115IssueLabel = '115 通道降级'
+    if (has115Bound) {
+      if (guard?.tripped || guard?.state === 'cooldown') {
+        cloud115IssueLabel = '115 冷却中'
+      } else if (guard?.state === 'degraded') {
+        cloud115IssueLabel = '115 通道降级'
+      }
     }
     return {
       activeSubCount,
@@ -1030,7 +1041,7 @@ export default function DashboardPage() {
       failedSiteCount,
       cloud115IssueLabel,
     }
-  }, [subscribeSummaryQ.data, activeDownloadsQ.data, siteStatQ.data, cloudGuardQ.data])
+  }, [subscribeSummaryQ.data, activeDownloadsQ.data, siteStatQ.data, cloudGuardQ.data, cloud115UsageQ.data])
 
   return (
     <div className="space-y-4">

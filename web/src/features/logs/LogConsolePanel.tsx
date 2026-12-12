@@ -219,15 +219,15 @@ function buildDisplayLogRows(records: NeoLogRecord[], collapseRepeats: boolean):
 }
 
 function compareLogRecAsc(a: NeoLogRecord, b: NeoLogRecord): number {
-  const seqDiff = (a.seq ?? 0) - (b.seq ?? 0)
-  if (seqDiff !== 0) return seqDiff
-  return (a.ts_ms ?? 0) - (b.ts_ms ?? 0)
+  const tsDiff = (a.ts_ms ?? 0) - (b.ts_ms ?? 0)
+  if (tsDiff !== 0) return tsDiff
+  return (a.seq ?? 0) - (b.seq ?? 0)
 }
 
 function normalizeRecordsAsc(items: NeoLogRecord[]): NeoLogRecord[] {
-  const map = new Map<number, NeoLogRecord>()
+  const map = new Map<string, NeoLogRecord>()
   for (const rec of items) {
-    map.set(rec.seq, rec)
+    map.set(`${rec.ts_ms ?? 0}:${rec.seq}`, rec)
   }
   const sorted = Array.from(map.values()).sort(compareLogRecAsc)
   return sorted.length > 5000 ? sorted.slice(sorted.length - 5000) : sorted
@@ -1209,16 +1209,16 @@ export function LogConsolePanel({
                     >
                       <div
                         onClick={() => setExpandedRows(prev => ({ ...prev, [row.key]: !isExpanded }))}
-                        className="min-h-[34px] px-3 py-1.5 flex items-center gap-2.5 cursor-pointer select-text"
+                        className="min-h-[34px] px-3 py-1.5 flex flex-wrap sm:flex-nowrap items-center gap-x-2.5 gap-y-1 cursor-pointer select-text"
                       >
                         <span
                           title={ts.full}
-                          className="w-[108px] text-[11.5px] text-[var(--fg-muted)] tabular-nums shrink-0"
+                          className="w-auto sm:w-[108px] text-[11.5px] text-[var(--fg-muted)] tabular-nums shrink-0"
                         >
                           {ts.short}
                         </span>
 
-                        <span className={cn('w-[58px] text-[11px] font-bold inline-flex items-center gap-1.5 shrink-0', levelTextColor(rec.level))}>
+                        <span className={cn('w-auto sm:w-[58px] text-[11px] font-bold inline-flex items-center gap-1.5 shrink-0', levelTextColor(rec.level))}>
                           <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', levelDotColor(rec.level))} />
                           {lvlKey}
                         </span>
@@ -1230,12 +1230,15 @@ export function LogConsolePanel({
                             setScope(rec.scope)
                           }}
                           title={`切换到 ${resolveScopeLabel(rec.scope)} 板块`}
-                          className="w-[76px] truncate text-center px-1.5 h-[20px] rounded bg-[var(--tile-bg)]/75 hover:bg-[var(--tile-hover-bg)] text-[11px] font-sans text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] shrink-0 cursor-pointer transition-colors"
+                          className="max-w-[96px] sm:w-[76px] truncate text-center px-1.5 h-[20px] rounded bg-[var(--tile-bg)]/75 hover:bg-[var(--tile-hover-bg)] text-[11px] font-sans text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] shrink-0 cursor-pointer transition-colors"
                         >
                           {resolveScopeLabel(rec.scope)}
                         </button>
 
-                        <span className="text-[var(--fg-primary)] truncate flex-1 min-w-0" title={msgText}>
+                        <span
+                          className="order-last sm:order-none basis-full sm:basis-auto text-[var(--fg-primary)] break-words sm:truncate flex-1 min-w-0 leading-snug"
+                          title={msgText}
+                        >
                           {msgText}
                         </span>
 
@@ -1294,10 +1297,10 @@ export function LogConsolePanel({
                             }}
                             title={`按 trace:${rec.trace_id} 筛选完整链路`}
                             className={cn(
-                              'px-1.5 h-[20px] rounded font-mono text-[11px] text-[var(--fg-muted)] hover:text-[var(--accent-text)] hover:bg-[var(--tile-hover-bg)] shrink-0 cursor-pointer transition-opacity',
+                              'hidden sm:inline-flex items-center px-1.5 h-[20px] rounded font-mono text-[11px] text-[var(--fg-muted)] hover:text-[var(--accent-text)] hover:bg-[var(--tile-hover-bg)] shrink-0 cursor-pointer transition-opacity',
                               isExpanded || Boolean(traceIdFilter.trim())
                                 ? 'opacity-100'
-                                : 'opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100',
+                                : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100',
                             )}
                           >
                             {rec.trace_id.slice(0, 8)}

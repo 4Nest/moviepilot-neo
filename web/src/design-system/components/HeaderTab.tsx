@@ -160,7 +160,7 @@ export function HeaderTab({
   }
 
   const content = (
-    <div className={cn('flex items-center justify-between gap-2.5 min-w-0 w-full', className)}>
+    <div className={cn('flex flex-wrap sm:flex-nowrap items-center justify-between gap-x-2.5 gap-y-2 min-w-0 w-full', className)}>
       <div className="relative flex items-center min-w-0 flex-1 max-w-full">
         {canScrollLeft && (
           <button
@@ -280,7 +280,7 @@ export function HeaderTab({
         )}
       </div>
 
-      {append && <div className="flex items-center gap-1.5 shrink-0">{append}</div>}
+      {append && <div className="flex items-center gap-1.5 shrink-0 max-sm:w-full max-sm:justify-end max-sm:flex-wrap">{append}</div>}
     </div>
   )
 

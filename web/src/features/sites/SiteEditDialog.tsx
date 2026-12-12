@@ -334,6 +334,16 @@ export function SiteEditDialog({
                   onCheckedChange={v => onChange({ ...editing, is_active: v })}
                 />
               </div>
+              <div
+                className="mp-switch-card flex items-center justify-between h-9"
+                title="开启后无需站点认证即可参与搜索与 RSS 订阅（适用于公开 BT/RSS 站点）"
+              >
+                <span className="text-xs font-medium text-[var(--fg-primary)]">公开站点</span>
+                <Switch
+                  checked={Boolean(editing.public)}
+                  onCheckedChange={v => onChange({ ...editing, public: v ? 1 : 0 })}
+                />
+              </div>
               <div className="mp-switch-card flex items-center justify-between h-9">
                 <span className="text-xs font-medium text-[var(--fg-primary)]">使用代理</span>
                 <Switch
@@ -358,7 +368,7 @@ export function SiteEditDialog({
                   }}
                 />
               </div>
-              <div className="mp-switch-card flex items-center justify-between h-9 sm:col-span-2">
+              <div className="mp-switch-card flex items-center justify-between h-9">
                 <span className="text-xs font-medium text-[var(--fg-primary)]">CookieCloud 黑名单</span>
                 <Switch
                   checked={readCookieCloudBlacklist(editing)}

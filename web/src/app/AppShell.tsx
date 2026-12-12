@@ -2424,12 +2424,12 @@ export function AppShell() {
           {/* 水平导航模式第二行：48px 横向分组菜单条 */}
           {isHorizontalDesktop && <HorizontalNavBar containerTrackClass={containerTrackClass} />}
 
-          {/* 第二行动态 HeaderTab Portal 挂载槽：无内容时完全隐藏，零多余空白 */}
+          {/* 第二行动态 HeaderTab Portal 挂载槽：无内容时完全隐藏，移动端支持自动换行撑开高度 */}
           <div
             id={HEADER_TAB_SLOT_ID}
             className={cn(
               containerTrackClass,
-              'hidden [&[data-has-tabs=true]]:flex items-center h-[44px] pb-[6px]',
+              'hidden [&[data-has-tabs=true]]:flex items-center min-h-[44px] py-1.5 sm:py-0 sm:h-[44px] sm:pb-[6px]',
             )}
           />
         </header>

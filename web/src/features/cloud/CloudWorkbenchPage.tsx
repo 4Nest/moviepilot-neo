@@ -361,11 +361,19 @@ export default function CloudWorkbenchPage() {
   const rateConfigQ = useQuery({
     queryKey: ['cloud', 'u115-rate-config'],
     queryFn: async () => {
-      const [envRes, strmCfgRes, cloudCfgRes] = await Promise.all([
+      const [envRes, strmCfgRes, cloudCfgRes, strmOverviewRes] = await Promise.all([
         api.get<Record<string, any>>('system/env').catch(() => null),
         api.get('system/setting/U115StrmConfig').catch(() => null),
         api.get('system/setting/Cloud115Config').catch(() => null),
+        api
+          .get<{ data?: { config?: { strm_output_dir?: string } }; config?: { strm_output_dir?: string } }>(
+            'cloud/strm/overview',
+          )
+          .catch(() => null),
       ])
+      const effectiveStrmRoot = String(
+        strmOverviewRes?.data?.config?.strm_output_dir || strmOverviewRes?.config?.strm_output_dir || '',
+      ).trim()
       const env =
         envRes && typeof envRes === 'object' && 'data' in envRes && envRes.data && typeof envRes.data === 'object'
           ? (envRes.data as Record<string, any>)
@@ -399,7 +407,12 @@ export default function CloudWorkbenchPage() {
             Number.isFinite(rawCooldown) && rawCooldown > 0 ? rawCooldown : DEFAULT_RATE_FORM.cloudguard_cooldown_min,
         } satisfies Cloud115RateForm,
         strmPolicy: {
-          strm_output_dir: String(u115StrmObj.strm_output_dir || u115StrmObj.dir_strm_output || DEFAULT_STRM_POLICY.strm_output_dir),
+          strm_output_dir: String(
+            u115StrmObj.strm_output_dir ||
+              u115StrmObj.dir_strm_output ||
+              effectiveStrmRoot ||
+              DEFAULT_STRM_POLICY.strm_output_dir,
+          ),
           strm_url_template: String(u115StrmObj.strm_url_template || u115StrmObj.dir_strm_template || ''),
           lifeevent_interval_sec:
             Number.isFinite(Number(u115StrmObj.lifeevent_interval_sec)) && Number(u115StrmObj.lifeevent_interval_sec) >= 30

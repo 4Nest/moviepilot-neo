@@ -549,6 +549,36 @@ export default function FilesPage() {
     }
   }, [treeOpen, storage, treeCache, loadTreeNode])
 
+  // 当右侧导航进入深层子目录时，自动展开并按需加载左侧目录树的全部祖先路径，确保左右高亮同步
+  useEffect(() => {
+    if (!treeOpen) return
+    const parts = currentPath.split('/').filter(Boolean)
+    if (parts.length === 0) return
+    const ancestors: string[] = ['/']
+    let acc = ''
+    for (let i = 0; i < parts.length; i += 1) {
+      acc += `/${parts[i]}`
+      ancestors.push(acc)
+    }
+    setExpandedDirs(prev => {
+      let changed = false
+      const next = { ...prev }
+      for (const p of ancestors) {
+        if (!next[p]) {
+          next[p] = true
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+    for (const p of ancestors.slice(0, -1)) {
+      const state = treeCache[`${storage}:${p}`]
+      if (!state?.loaded && !state?.loading) {
+        void loadTreeNode(p)
+      }
+    }
+  }, [treeOpen, storage, currentPath, treeCache, loadTreeNode])
+
   // 持久化目录树开关与宽度
   useEffect(() => {
     try {
@@ -1045,7 +1075,7 @@ export default function FilesPage() {
           </DropdownMenu>
 
           {/* 中：可编辑面包屑 / 路径直输栏 */}
-          <div className="flex-1 min-w-0 h-8 rounded-lg bg-[var(--surface-recessed)] border border-[var(--border-subtle)] px-1.5 flex items-center gap-1">
+          <div className="flex-1 min-w-0 h-8 rounded-lg bg-[var(--surface-recessed)] border border-[var(--border-subtle)] px-1.5 flex items-center gap-1 overflow-hidden">
             {editingPath ? (
               <form
                 className="flex items-center gap-1 w-full"
@@ -1091,7 +1121,7 @@ export default function FilesPage() {
                   title="根目录"
                   aria-label="根目录"
                   className={cn(
-                    'h-6 w-6 max-sm:h-10 max-sm:w-10 rounded-md inline-flex items-center justify-center shrink-0 transition-colors cursor-pointer',
+                    'h-6 w-6 rounded-md inline-flex items-center justify-center shrink-0 transition-colors cursor-pointer',
                     currentPath === '/'
                       ? 'bg-[var(--bg-surface)] text-[var(--fg-primary)]'
                       : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
@@ -1134,7 +1164,7 @@ export default function FilesPage() {
                   }}
                   title="输入路径跳转"
                   aria-label="输入路径跳转"
-                  className="h-6 w-6 max-sm:h-10 max-sm:w-10 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] shrink-0 cursor-pointer"
+                  className="h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] shrink-0 cursor-pointer"
                 >
                   <Pencil className="h-3 w-3" />
                 </button>
@@ -1677,7 +1707,7 @@ export default function FilesPage() {
                         <div
                           onClick={e => e.stopPropagation()}
                           className={cn(
-                            'hidden sm:flex w-[100px] items-center justify-end gap-0.5 shrink-0 opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100 [@media(hover:hover)]:has-[[data-state=open]]:opacity-100 transition-opacity duration-150',
+                            'hidden sm:flex w-[100px] items-center justify-end gap-0.5 shrink-0 opacity-100 [@media(hover:hover)]:opacity-65 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100 [@media(hover:hover)]:has-[[data-state=open]]:opacity-100 transition-opacity duration-150',
                             infoActive && '[@media(hover:hover)]:opacity-100',
                           )}
                         >

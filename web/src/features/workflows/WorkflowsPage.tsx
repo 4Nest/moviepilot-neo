@@ -1360,7 +1360,12 @@ export default function WorkflowsPage() {
             : e
         }),
       )
-      toast.success(data.summary || 'Dry-Run 模拟推演完成')
+      const warnDiags = (data.diagnostics || []).filter(d => d.level === 'warning' || d.level === 'error')
+      if (warnDiags.length > 0) {
+        toast.info(`${data.summary || 'Dry-Run 模拟推演完成'}（注意 ${warnDiags.length} 项结构提示：${warnDiags[0].message}）`)
+      } else {
+        toast.success(data.summary || 'Dry-Run 模拟推演完成')
+      }
     },
     onError: err => toast.error(err instanceof Error ? err.message : '模拟推演失败'),
   })
@@ -1675,7 +1680,14 @@ export default function WorkflowsPage() {
                   {/* 中部：可视化极简节点步骤链条预览 */}
                   <div className="mx-4 my-1.5 px-3 py-2.5 rounded-xl bg-[var(--surface-recessed)] space-y-2">
                     <div className="flex items-center justify-between text-[11px] text-[var(--fg-muted)] tabular-nums">
-                      <span>流程链条</span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <span>流程链条</span>
+                        {preview.total > 1 && preview.flowCount === 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-[var(--status-warn-soft)] text-[var(--status-warn)] text-[10px] font-medium leading-none">
+                            未连线
+                          </span>
+                        )}
+                      </span>
                       <span className="font-mono">
                         {preview.total} 节点 · {preview.flowCount} 连线
                       </span>
@@ -1709,9 +1721,12 @@ export default function WorkflowsPage() {
                                 <WorkflowActionIcon actionType={step.actionType} className="h-3 w-3 shrink-0" />
                                 <span className="truncate">{step.name}</span>
                               </span>
-                              {(idx < visibleSteps.length - 1 || overflowSteps > 0) && (
-                                <ArrowRight className="h-3 w-3 text-[var(--fg-muted)] shrink-0 opacity-60" />
-                              )}
+                              {(idx < visibleSteps.length - 1 || overflowSteps > 0) &&
+                                (preview.flowCount > 0 ? (
+                                  <ArrowRight className="h-3 w-3 text-[var(--fg-muted)] shrink-0 opacity-60" />
+                                ) : (
+                                  <span className="text-[11px] text-[var(--fg-muted)] opacity-55 px-0.5">·</span>
+                                ))}
                             </div>
                           )
                         })}
