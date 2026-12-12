@@ -631,18 +631,20 @@ export default function HistoryPage() {
       'flex-1 min-w-0 text-[12px] leading-[1.42]',
       pathExpanded ? 'break-words [overflow-wrap:anywhere]' : 'truncate',
     )
+    const rowAlignClass = pathExpanded ? 'align-top' : 'align-middle'
 
     return (
       <tr
         key={item.id}
         className={cn(
-          'border-b border-[var(--mp-hairline)] transition-colors align-top',
+          'border-b border-[var(--mp-hairline)] transition-colors',
+          rowAlignClass,
           checked ? 'bg-[var(--tile-selected-bg)]' : 'hover:bg-[var(--tile-bg)]/70',
         )}
       >
         {/* 1. 复选框列 */}
-        <td className="w-[44px] pl-4 pr-2 py-2.5 align-top">
-          <div className="flex items-center pt-[6px]">
+        <td className={cn('w-[44px] pl-4 pr-2 py-2.5', rowAlignClass)}>
+          <div className={cn('flex items-center', pathExpanded && 'pt-[4px]')}>
             <Checkbox
               checked={checked}
               aria-label={`选择 ${item.title || item.src || `记录 #${item.id}`}`}
@@ -662,7 +664,8 @@ export default function HistoryPage() {
         {/* 2. 主信息列：无海报纯文本高密度排版，完整展示片名与季度集数 */}
         <td
           className={cn(
-            'px-3 py-2.5 min-w-0 align-top',
+            'px-3 py-2.5 min-w-0',
+            rowAlignClass,
             groupMode ? 'w-[176px] max-w-[196px]' : 'w-[250px] xl:w-[290px] max-w-[290px]',
           )}
         >
@@ -715,7 +718,7 @@ export default function HistoryPage() {
         </td>
 
         {/* 3. 多行结构化路径列（次要信息：默认单行文件名，可展开完整路径） */}
-        <td className="relative px-3 py-2.5 min-w-[260px] align-top">
+        <td className={cn('relative px-3 py-2.5 min-w-[260px]', rowAlignClass)}>
           <div className={cn('flex flex-col gap-1 min-w-0 py-0.5', hasAnyPath && 'pr-7')}>
             {/* 源路径行 */}
             {item.src && (
@@ -811,7 +814,10 @@ export default function HistoryPage() {
               title={pathExpanded ? '收起完整路径' : '展开完整路径'}
               aria-label={pathExpanded ? '收起完整路径' : '展开完整路径'}
               aria-expanded={pathExpanded}
-              className="absolute right-2 top-2.5 h-6 w-6 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer"
+              className={cn(
+                'absolute right-2 h-6 w-6 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer',
+                pathExpanded ? 'top-2.5' : 'top-1/2 -translate-y-1/2',
+              )}
             >
               <ChevronDown className={cn('h-3.5 w-3.5 transition-transform duration-150', pathExpanded && 'rotate-180')} />
             </button>
@@ -819,7 +825,7 @@ export default function HistoryPage() {
         </td>
 
         {/* 4. 状态 / 大小与时间列（1:1 对齐老版紧凑双行） */}
-        <td className="w-[172px] px-3 py-2.5 whitespace-nowrap align-top">
+        <td className={cn('w-[172px] px-3 py-2.5 whitespace-nowrap', rowAlignClass)}>
           <div className="flex flex-col gap-[5px]">
             <div className="flex items-center gap-1.5">
               {item.status ? (
@@ -863,7 +869,7 @@ export default function HistoryPage() {
         </td>
 
         {/* 5. 操作列：28×28 三点菜单 */}
-        <td className="w-[44px] pl-1 pr-3 py-2.5 text-right align-top">
+        <td className={cn('w-[44px] pl-1 pr-3 py-2.5 text-right', rowAlignClass)}>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <button
@@ -969,11 +975,11 @@ export default function HistoryPage() {
       <tr
         key={`active-${qItem.key}`}
         data-testid="history-active-transfer-row"
-        className="border-b border-[var(--mp-hairline)] bg-[color-mix(in_srgb,var(--accent-primary)_4%,transparent)] hover:bg-[color-mix(in_srgb,var(--accent-primary)_7%,transparent)] transition-colors align-top"
+        className="border-b border-[var(--mp-hairline)] bg-[color-mix(in_srgb,var(--accent-primary)_4%,transparent)] hover:bg-[color-mix(in_srgb,var(--accent-primary)_7%,transparent)] transition-colors align-middle"
       >
         {/* 1. 状态脉冲指示点（对齐复选框列 44px，不参与历史批量删除） */}
-        <td className="w-[44px] pl-4 pr-2 py-2.5 align-top">
-          <div className="flex items-center justify-center w-4 pt-[9px]" title={badge.label}>
+        <td className="w-[44px] pl-4 pr-2 py-2.5 align-middle">
+          <div className="flex items-center justify-center w-4" title={badge.label}>
             <span
               className={cn(
                 'h-2 w-2 rounded-full mp-dot-pulse',
@@ -992,7 +998,7 @@ export default function HistoryPage() {
         {/* 2. 片名 + 季集 + 规格（无海报，与已完成记录像素级同构） */}
         <td
           className={cn(
-            'px-3 py-2.5 min-w-0 align-top',
+            'px-3 py-2.5 min-w-0 align-middle',
             groupMode ? 'w-[176px] max-w-[196px]' : 'w-[250px] xl:w-[290px] max-w-[290px]',
           )}
         >
@@ -1027,7 +1033,7 @@ export default function HistoryPage() {
         </td>
 
         {/* 3. 路径 + 紧凑内联进度条 + 速率/分片实时指标 */}
-        <td className="px-3 py-2.5 min-w-[260px] align-top">
+        <td className="px-3 py-2.5 min-w-[260px] align-middle">
           <div className="flex flex-col gap-1 min-w-0 py-0.5">
             {qItem.src && (
               <div className="flex items-start gap-1.5 min-w-0">
@@ -1086,7 +1092,7 @@ export default function HistoryPage() {
         </td>
 
         {/* 4. 状态徽章 + 百分比 / 已传与总大小（172px 严格对齐） */}
-        <td className="w-[172px] px-3 py-2.5 whitespace-nowrap align-top">
+        <td className="w-[172px] px-3 py-2.5 whitespace-nowrap align-middle">
           <div className="flex flex-col gap-[5px]">
             <div className="flex items-center gap-1.5">
               <span
@@ -1115,7 +1121,7 @@ export default function HistoryPage() {
         </td>
 
         {/* 5. 操作列（同款 28×28 三点菜单） */}
-        <td className="w-[44px] pl-1 pr-3 py-2.5 text-right align-top">
+        <td className="w-[44px] pl-1 pr-3 py-2.5 text-right align-middle">
           {qItem.can_force_upload || qItem.can_cancel ? (
             <DropdownMenu>
               <DropdownMenuTrigger asChild>

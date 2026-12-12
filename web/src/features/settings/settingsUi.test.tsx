@@ -1451,10 +1451,10 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     const badgeMixed = tableScope.getByText('S01 E01–E03, E05 等 7 集')
     expect(badgeMixed.getAttribute('title')).toBe('S01 E01–E03, E05, E07–E09')
 
-    // 表格单元格对齐方式与列宽防压扁校验
+    // 表格单元格对齐方式（折叠态垂直居中）与列宽防压扁校验
     const firstRow = tableEl.querySelector('tbody tr')!
-    expect(firstRow.className).toContain('align-top')
-    expect(firstRow.className).not.toContain('align-middle')
+    expect(firstRow.className).toContain('align-middle')
+    expect(firstRow.className).not.toContain('align-top')
     const cells = firstRow.querySelectorAll('td')
     expect(cells[1].className).toContain('max-w-[290px]')
     expect(cells[2].className).toContain('min-w-[260px]')
