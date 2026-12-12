@@ -368,17 +368,27 @@ func formatPlainLogLine(rec domain.LogRecord) string {
 	return fmt.Sprintf("%s | %-5s | %-11s | %s%s", ts, rec.Level, rec.Scope, rec.Message, extra)
 }
 
-// WriteDiagnosticZip 将目标板块的活跃 JSONL、已归档 .zst（解压后）与纯文本摘要打包为标准 .zip 诊断包。
+// WriteDiagnosticZip 将目标板块（或全量诊断包 diagnostic-bundle）的活跃 JSONL、已归档 .zst（解压后）、
+// 板块健康摘要与纯文本 .log 打包为标准 .zip 诊断包。
 func (m *Manager) WriteDiagnosticZip(w io.Writer, target string) error {
 	scope := domain.ScopeAll
 	raw := strings.TrimSpace(target)
-	if raw != "" && !strings.EqualFold(raw, "moviepilot") && !strings.EqualFold(raw, "all") {
+	low := strings.ToLower(raw)
+	isBundleAlias := raw == "" || low == "moviepilot" || low == "all" ||
+		low == "diagnostic-bundle" || low == "diagnostic_bundle" || low == "bundle"
+	if !isBundleAlias {
 		if norm, err := NormalizeScope(raw); err == nil {
 			scope = norm
-		} else {
-			// 兼容旧格式直接传 <plugin_id>
-			if norm2, err2 := NormalizeScope("plugin:" + raw); err2 == nil {
+		} else if strings.HasPrefix(low, "plugin:") {
+			if norm2, err2 := NormalizeScope(raw); err2 == nil {
 				scope = norm2
+			}
+		} else if m.scopesDir != "" {
+			// 仅当磁盘中确实存在对应插件日志时兼容旧格式 `<plugin_id>`，否则安全回退全量诊断包，杜绝 0 字节空包
+			if norm2, err2 := NormalizeScope("plugin:" + raw); err2 == nil {
+				if len(m.listScopeFilesNewestFirst(norm2)) > 0 {
+					scope = norm2
+				}
 			}
 		}
 	}
@@ -387,21 +397,53 @@ func (m *Manager) WriteDiagnosticZip(w io.Writer, target string) error {
 	defer zw.Close()
 
 	// 1. 写入脱敏人类可读纯文本 .log
+	txtLimit := 2000
+	if scope == domain.ScopeAll {
+		txtLimit = 5000
+	}
 	txtEntry, err := zw.Create(safeScopeFileStem(scope) + ".log")
 	if err != nil {
 		return err
 	}
-	if err := m.WritePlainTextLog(txtEntry, scope, 1000); err != nil {
+	if err := m.WritePlainTextLog(txtEntry, scope, txtLimit); err != nil {
 		return err
 	}
 
-	// 2. 写入磁盘活跃 .jsonl 与已归档 .jsonl.zst（自动解压为 .jsonl 便于排障直接打开）
+	// 2. 写入脱敏诊断摘要 diagnostic_summary.json（各板块活跃状态、磁盘占用与配额）
+	totalSize, quotaMB, perScope := m.DiskUsage()
+	summaryPayload := map[string]any{
+		"generated_at":   time.Now().Format(time.RFC3339),
+		"target":         raw,
+		"resolved_scope": scope,
+		"total_bytes":    totalSize,
+		"quota_mb":       quotaMB,
+		"per_scope_size": perScope,
+		"scopes":         m.ScopesStatus(),
+	}
+	if sumBytes, merr := json.MarshalIndent(summaryPayload, "", "  "); merr == nil {
+		if sumEntry, cerr := zw.Create("diagnostic_summary.json"); cerr == nil {
+			_, _ = sumEntry.Write(sumBytes)
+		}
+	}
+
+	// 3. 写入磁盘活跃 .jsonl 与已归档 .jsonl.zst（自动解压为 .jsonl 便于排障直接打开）
 	if m.scopesDir != "" {
-		files := m.listScopeFilesNewestFirst(scope)
+		const maxBytesPerEntry = 4 * 1024 * 1024
+		var files []string
+		if scope == domain.ScopeAll {
+			files = m.listAllDiagnosticFilesNewestFirst()
+		} else {
+			files = m.listScopeFilesNewestFirst(scope)
+		}
+		written := make(map[string]bool)
 		for _, fp := range files {
 			base := filepath.Base(fp)
 			if strings.HasSuffix(base, ".zst") {
 				entryName := strings.TrimSuffix(base, ".zst")
+				if written[entryName] {
+					continue
+				}
+				written[entryName] = true
 				ze, err := zw.Create(entryName)
 				if err != nil {
 					return err
@@ -412,24 +454,79 @@ func (m *Manager) WriteDiagnosticZip(w io.Writer, target string) error {
 				}
 				dec, err := zstd.NewReader(f)
 				if err == nil {
-					_, _ = io.Copy(ze, dec)
+					_, _ = io.Copy(ze, io.LimitReader(dec, maxBytesPerEntry))
 					dec.Close()
 				}
 				_ = f.Close()
 			} else {
+				if written[base] {
+					continue
+				}
+				written[base] = true
 				ze, err := zw.Create(base)
 				if err != nil {
 					return err
 				}
 				f, err := os.Open(fp)
 				if err == nil {
-					_, _ = io.Copy(ze, f)
+					if st, serr := f.Stat(); serr == nil && st.Size() > maxBytesPerEntry {
+						// 超大活跃文件保留尾部最新 4MB，防止诊断包体积失控
+						_, _ = f.Seek(st.Size()-maxBytesPerEntry, io.SeekStart)
+					}
+					_, _ = io.Copy(ze, io.LimitReader(f, maxBytesPerEntry))
 					_ = f.Close()
 				}
 			}
 		}
 	}
 	return nil
+}
+
+func (m *Manager) listAllDiagnosticFilesNewestFirst() []string {
+	if m.scopesDir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(m.scopesDir)
+	if err != nil {
+		return nil
+	}
+	type fileMeta struct {
+		path    string
+		modTime time.Time
+		active  bool
+	}
+	var actives []fileMeta
+	var archives []fileMeta
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		info, _ := e.Info()
+		var mt time.Time
+		if info != nil {
+			mt = info.ModTime()
+		}
+		if strings.HasSuffix(name, ".jsonl") {
+			actives = append(actives, fileMeta{path: filepath.Join(m.scopesDir, name), modTime: mt, active: true})
+		} else if strings.HasSuffix(name, ".jsonl.zst") {
+			archives = append(archives, fileMeta{path: filepath.Join(m.scopesDir, name), modTime: mt})
+		}
+	}
+	sort.Slice(actives, func(i, j int) bool { return actives[i].modTime.After(actives[j].modTime) })
+	sort.Slice(archives, func(i, j int) bool { return archives[i].modTime.After(archives[j].modTime) })
+	// 活跃板块全部打包 + 最多附带最近 8 份归档，保证诊断包全面且体积可控
+	if len(archives) > 8 {
+		archives = archives[:8]
+	}
+	out := make([]string, 0, len(actives)+len(archives))
+	for _, item := range actives {
+		out = append(out, item.path)
+	}
+	for _, item := range archives {
+		out = append(out, item.path)
+	}
+	return out
 }
 
 func (m *Manager) listScopeFilesNewestFirst(scope string) []string {

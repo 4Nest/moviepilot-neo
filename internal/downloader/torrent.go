@@ -283,6 +283,74 @@ func ComputeTorrentInfoHash(torrentBytes []byte) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// TorrentMetaFile 表示从 .torrent Bencode 字典中直接解析出的单条文件元数据（路径与字节数）。
+type TorrentMetaFile struct {
+	Path string
+	Size int64
+}
+
+// ExtractTorrentFiles 解析 .torrent 原始字节中的 info 字典，返回其中包含的全部文件相对路径与大小（兼容单文件与多文件种子）。
+func ExtractTorrentFiles(torrentBytes []byte) ([]TorrentMetaFile, error) {
+	decoded, err := BencodeDecode(torrentBytes)
+	if err != nil {
+		return nil, err
+	}
+	root, ok := decoded.(map[string]any)
+	if !ok {
+		return nil, errors.New("torrent root is not a dictionary")
+	}
+	info, ok := root["info"].(map[string]any)
+	if !ok {
+		return nil, errors.New("torrent missing info dictionary")
+	}
+	rootName, _ := info["name.utf-8"].(string)
+	if rootName == "" {
+		rootName, _ = info["name"].(string)
+	}
+	if filesRaw, hasFiles := info["files"].([]any); hasFiles && len(filesRaw) > 0 {
+		out := make([]TorrentMetaFile, 0, len(filesRaw))
+		for _, item := range filesRaw {
+			fm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			var sz int64
+			if l, ok := fm["length"].(int64); ok && l >= 0 {
+				sz = l
+			}
+			pathList, ok := fm["path.utf-8"].([]any)
+			if !ok || len(pathList) == 0 {
+				pathList, _ = fm["path"].([]any)
+			}
+			segs := make([]string, 0, len(pathList)+1)
+			if rootName != "" {
+				segs = append(segs, rootName)
+			}
+			for _, seg := range pathList {
+				if s, ok := seg.(string); ok && s != "" {
+					segs = append(segs, s)
+				}
+			}
+			if len(segs) == 0 {
+				continue
+			}
+			out = append(out, TorrentMetaFile{
+				Path: strings.Join(segs, "/"),
+				Size: sz,
+			})
+		}
+		return out, nil
+	}
+	if rootName != "" {
+		var sz int64
+		if l, ok := info["length"].(int64); ok && l >= 0 {
+			sz = l
+		}
+		return []TorrentMetaFile{{Path: rootName, Size: sz}}, nil
+	}
+	return nil, nil
+}
+
 // ExtractMagnetInfoHash 从磁力链接中提取 BitTorrent InfoHash（返回 40 位小写 hex；自动解码 32 位 Base32）。
 func ExtractMagnetInfoHash(magnet string) (string, error) {
 	raw := strings.TrimSpace(magnet)

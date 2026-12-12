@@ -44,9 +44,14 @@ func newEmbyJellyfinClient(cfg ServerConfig, prefix string) *EmbyJellyfinClient 
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
+	baseURL := standardizeBaseURL(cfg.Host)
+	// 若用户在 Emby Host 末尾已填写 `/emby`（如 `http://192.168.1.10:8096/emby`），自动去重防止拼出 `/emby/emby/...` 返回 404
+	if prefix != "" && len(baseURL) >= len(prefix) && strings.EqualFold(baseURL[len(baseURL)-len(prefix):], prefix) {
+		baseURL = strings.TrimRight(baseURL[:len(baseURL)-len(prefix)], "/")
+	}
 	return &EmbyJellyfinClient{
 		cfg:       cfg,
-		baseURL:   standardizeBaseURL(cfg.Host),
+		baseURL:   baseURL,
 		apiPrefix: prefix,
 		httpClient: &http.Client{
 			Timeout: timeout,

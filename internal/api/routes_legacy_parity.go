@@ -1841,7 +1841,11 @@ func (s *Server) buildNetTestTargets(ctx context.Context) []netTestTarget {
 					probePath := "/System/Info/Public"
 					switch strings.ToLower(cfg.Type) {
 					case "emby":
-						probePath = "/emby/System/Info/Public"
+						if strings.HasSuffix(strings.ToLower(host), "/emby") {
+							probePath = "/System/Info/Public"
+						} else {
+							probePath = "/emby/System/Info/Public"
+						}
 					case "plex":
 						probePath = "/identity"
 					}
@@ -1947,6 +1951,83 @@ func (s *Server) handleSystemNetTest(w http.ResponseWriter, r *http.Request) {
 
 	testCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
+
+	// 1. 媒体服务器优先调用已注册客户端真实探活（走真实 API + GET + 鉴权头 + 自动处理 /emby 前缀，根治 Emby 4.x HEAD 404）
+	if strings.HasPrefix(targetID, "mediaserver:") && s.deps.MediaServer != nil {
+		msName := strings.TrimPrefix(targetID, "mediaserver:")
+		if msCli, merr := s.deps.MediaServer.GetClient(msName); merr == nil && msCli != nil {
+			start := time.Now()
+			terr := msCli.TestConnection(testCtx)
+			elapsedMs := time.Since(start).Milliseconds()
+			if terr == nil {
+				writeJSON(w, http.StatusOK, APIResponse{
+					Success: true,
+					Message: fmt.Sprintf("HTTP 200 (%dms)", elapsedMs),
+					Data: map[string]any{
+						"time":        elapsedMs,
+						"latency_ms":  elapsedMs,
+						"status_code": http.StatusOK,
+						"url":         rawURL,
+						"method":      http.MethodGet,
+					},
+				})
+				return
+			}
+			writeJSON(w, http.StatusOK, APIResponse{
+				Success: false,
+				Message: fmt.Sprintf("%s 连接失败: %s", targetName, terr.Error()),
+				Data: map[string]any{
+					"time":        elapsedMs,
+					"latency_ms":  elapsedMs,
+					"status_code": 0,
+					"url":         rawURL,
+					"method":      http.MethodGet,
+				},
+			})
+			return
+		}
+	}
+
+	// 2. 下载器优先调用已注册驱动真实探活（避免 qBittorrent 5.x 根路径 HEAD 返回 403/405 误报）
+	if strings.HasPrefix(targetID, "downloader:") && s.deps.Downloader != nil {
+		dlName := strings.TrimPrefix(targetID, "downloader:")
+		if drv, derr := s.deps.Downloader.Get(dlName); derr == nil && drv != nil {
+			start := time.Now()
+			ver, perr := drv.Ping(testCtx)
+			elapsedMs := time.Since(start).Milliseconds()
+			if perr == nil {
+				msg := fmt.Sprintf("HTTP 200 (%dms)", elapsedMs)
+				if v := strings.TrimSpace(ver); v != "" {
+					msg = fmt.Sprintf("HTTP 200 · %s (%dms)", v, elapsedMs)
+				}
+				writeJSON(w, http.StatusOK, APIResponse{
+					Success: true,
+					Message: msg,
+					Data: map[string]any{
+						"time":        elapsedMs,
+						"latency_ms":  elapsedMs,
+						"status_code": http.StatusOK,
+						"url":         rawURL,
+						"method":      http.MethodGet,
+					},
+				})
+				return
+			}
+			writeJSON(w, http.StatusOK, APIResponse{
+				Success: false,
+				Message: fmt.Sprintf("%s 连接失败: %s", targetName, perr.Error()),
+				Data: map[string]any{
+					"time":        elapsedMs,
+					"latency_ms":  elapsedMs,
+					"status_code": 0,
+					"url":         rawURL,
+					"method":      http.MethodGet,
+				},
+			})
+			return
+		}
+	}
+
 	cli := s.newConfiguredHTTPClient(testCtx, 8*time.Second, useProxy)
 
 	// 实际探测地址：对 TMDB API 自动附带已配置的只读 api_key（绝不回显至响应 JSON）
@@ -1966,17 +2047,29 @@ func (s *Server) handleSystemNetTest(w http.ResponseWriter, r *http.Request) {
 		probeURL = probeURL + sep + "api_key=" + url.QueryEscape(tmdbKey)
 	}
 
+	// 豆瓣等启用 WAF 反爬或 Emby 等仅允许 GET 的 REST 端点直接走 GET；其余目标优先 HEAD，遇 400/403/404/405/501 自动回退 GET
+	isDouban := targetID == "douban" || strings.Contains(strings.ToLower(u.Hostname()), "douban.com")
+	methods := []string{http.MethodHead, http.MethodGet}
+	if isDouban || strings.HasPrefix(targetID, "mediaserver:") {
+		methods = []string{http.MethodGet}
+	}
+
 	start := time.Now()
 	var resp *http.Response
-	usedMethod := http.MethodHead
-	for _, method := range []string{http.MethodHead, http.MethodGet} {
+	usedMethod := methods[0]
+	for _, method := range methods {
 		usedMethod = method
 		req, rerr := http.NewRequestWithContext(testCtx, method, probeURL, nil)
 		if rerr != nil {
 			err = rerr
 			break
 		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; MoviePilot-Neo-Go/1.0)")
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7")
+		req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+		if isDouban {
+			req.Header.Set("Referer", "https://movie.douban.com/")
+		}
 		resp, err = cli.Do(req)
 		if err != nil {
 			if method == http.MethodHead {
@@ -1986,7 +2079,11 @@ func (s *Server) handleSystemNetTest(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
-		if method == http.MethodHead && (resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotImplemented) {
+		if method == http.MethodHead && (resp.StatusCode == http.StatusBadRequest ||
+			resp.StatusCode == http.StatusForbidden ||
+			resp.StatusCode == http.StatusNotFound ||
+			resp.StatusCode == http.StatusMethodNotAllowed ||
+			resp.StatusCode == http.StatusNotImplemented) {
 			continue
 		}
 		break

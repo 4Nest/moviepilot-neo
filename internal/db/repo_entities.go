@@ -797,6 +797,15 @@ func (d *DB) UpdateDownloadHistoryImages(ctx context.Context, id int64, image, p
 	return err
 }
 
+// UpdateDownloadHistorySeasonEpisodes 补填或更新下载历史记录的季号与集数范围。
+func (d *DB) UpdateDownloadHistorySeasonEpisodes(ctx context.Context, id int64, seasons, episodes string) error {
+	if id <= 0 {
+		return nil
+	}
+	_, err := d.Exec(ctx, `UPDATE downloadhistory SET seasons = ?, episodes = ? WHERE id = ?`, seasons, episodes, id)
+	return err
+}
+
 // InsertDownloadHistory 写入一条下载历史记录（严格对齐存量 downloadhistory 表列）。
 func (d *DB) InsertDownloadHistory(ctx context.Context, r *DownloadHistoryRow) (int64, error) {
 	if r == nil {

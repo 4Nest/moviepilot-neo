@@ -285,6 +285,26 @@ func (s *HTMLSpider) ParseHTML(htmlBody string, browseMode bool) ([]domain.Torre
 		}
 
 		desc := strings.TrimSpace(extractFieldValue(row, fields, "description"))
+		descCfg := fields["description"]
+		descSel := strings.ToLower(firstNonEmpty(descCfg.Selector, descCfg.Selectors))
+		// 通用 NexusPHP 模板的 description 默认指向 `table.torrentname td.embedded`，
+		// 当站点增加封面缩略图列（如青蛙第 1 个 td.embedded 仅含 <img>）或站点在可见 <a> 文本截断主标题（如彩虹岛 `...S01E1..`）时，
+		// extractFieldValue 仅取 matched[0] 会导致副标题完全丢失或被截断主标题污染。
+		// 对通用 td.embedded 选择器及空/等于主标题结果统一走语义 DOM 提取。
+		needSemanticDesc := desc == "" || desc == title ||
+			(strings.Contains(descSel, "td.embedded") &&
+				!strings.Contains(descSel, "font.") &&
+				!strings.Contains(descSel, "span.") &&
+				!strings.Contains(descSel, "div."))
+		var semanticLabels []string
+		if needSemanticDesc {
+			if semDesc, semLbls := extractNexusSemanticSubtitleAndLabels(row, title); semDesc != "" || len(semLbls) > 0 {
+				if semDesc != "" {
+					desc = semDesc
+				}
+				semanticLabels = semLbls
+			}
+		}
 		details := strings.TrimSpace(extractFieldValue(row, fields, "details"))
 		download := strings.TrimSpace(extractFieldValue(row, fields, "download"))
 		sizeStr := strings.TrimSpace(extractFieldValue(row, fields, "size"))
@@ -310,6 +330,9 @@ func (s *HTMLSpider) ParseHTML(htmlBody string, browseMode bool) ([]domain.Torre
 					labels = append(labels, txt)
 				}
 			}
+		}
+		if len(labels) == 0 && len(semanticLabels) > 0 {
+			labels = semanticLabels
 		}
 
 		sizeBytes := ParseFileSizeBytes(sizeStr)
@@ -556,20 +579,245 @@ func looksLikeLoginRedirect(htmlBody string) bool {
 		!strings.Contains(lower, "torrents.php")
 }
 
+var (
+	reNexusPromoCountdown = regexp.MustCompile(`(?i)(?:(?:2x\s*)?(?:free|50%|30%)\s+)?(?:剩余时间|剩餘時間|限时|限時)\s*[:：]?\s*(?:\d+\s*[年月周週天日时時分秒dhms]+\s*)+`)
+	reTrailingEllipsis    = regexp.MustCompile(`(?:\.{2,}|…+)\s*$`)
+)
+
+// LooksTruncatedSubtitle 判断站点列表页返回的副标题是否被服务端硬截断（末尾带 ".." / "..." / "…"）。
+func LooksTruncatedSubtitle(desc string) bool {
+	d := strings.TrimSpace(desc)
+	if d == "" {
+		return false
+	}
+	return reTrailingEllipsis.MatchString(d)
+}
+
+// ExtractDetailPageSubtitle 从 NexusPHP 详情页 (details.php) HTML 中提取未被列表页截断的完整副标题。
+func ExtractDetailPageSubtitle(htmlBody string) string {
+	if strings.TrimSpace(htmlBody) == "" {
+		return ""
+	}
+	doc, err := html.Parse(strings.NewReader(htmlBody))
+	if err != nil {
+		return ""
+	}
+	// 1. 标准 NexusPHP 详情页表格：<tr><td class="rowhead">副标题</td><td class="rowfollow">...</td></tr>
+	for _, tr := range queryAllCSS(doc, "tr") {
+		var cells []*html.Node
+		for c := tr.FirstChild; c != nil; c = c.NextSibling {
+			if c.Type == html.ElementNode && (strings.EqualFold(c.Data, "td") || strings.EqualFold(c.Data, "th")) {
+				cells = append(cells, c)
+			}
+		}
+		if len(cells) < 2 {
+			continue
+		}
+		head := strings.TrimSpace(strings.TrimRight(nodeText(cells[0]), ":："))
+		headLow := strings.ToLower(head)
+		if head == "副标题" || head == "副標題" || headLow == "small description" || headLow == "subtitle" {
+			val := normalizeInlineWhitespace(nodeText(cells[1]))
+			if val != "" {
+				return val
+			}
+		}
+	}
+	// 2. 现代卡片皮肤兜底（div/span/p class 含 subtitle）
+	for _, sel := range []string{`div[class*="subtitle"]`, `span[class*="subtitle"]`, `p[class*="subtitle"]`, `h2[class*="subtitle"]`} {
+		for _, el := range queryAllCSS(doc, sel) {
+			if t := strings.TrimSpace(getAttr(el, "title")); len([]rune(t)) >= 4 {
+				return normalizeInlineWhitespace(t)
+			}
+			if val := normalizeInlineWhitespace(nodeText(el)); len([]rune(val)) >= 4 {
+				return val
+			}
+		}
+	}
+	return ""
+}
+
+// extractNexusSemanticSubtitleAndLabels 从 NexusPHP 种子行语义定位标题单元格（自动跳过封面缩略图 td.embedded），
+// 精准剥离详情标题链接（无论可见文本是否被截断为 `...`）、促销倒计时与下载图标后提取干净副标题及标签列表。
+func extractNexusSemanticSubtitleAndLabels(row *html.Node, title string) (string, []string) {
+	if row == nil {
+		return "", nil
+	}
+	// 1. 定位真正的标题 td.embedded：优先选择包含 details.php 详情链接的单元格，跳过前置缩略图/图标列
+	var titleCell *html.Node
+	embeddedCells := queryAllCSS(row, "table.torrentname td.embedded")
+	if len(embeddedCells) == 0 {
+		embeddedCells = queryAllCSS(row, "td.embedded")
+	}
+	for _, td := range embeddedCells {
+		if len(queryAllCSS(td, `a[href*="details.php"]`)) > 0 || len(queryAllCSS(td, `a[href*="/t/"]`)) > 0 {
+			titleCell = td
+			break
+		}
+	}
+	if titleCell == nil {
+		for _, td := range embeddedCells {
+			if strings.TrimSpace(nodeText(td)) != "" {
+				titleCell = td
+				break
+			}
+		}
+	}
+	if titleCell == nil {
+		return "", nil
+	}
+
+	// 2. 自动采集单元格内的站点标签（如 官方 / 国语 / 中字 / 禁转 / DIY）
+	var labels []string
+	seenLabel := make(map[string]struct{})
+	for _, lbl := range queryAllCSS(titleCell, `span[class*="tag"], span[class*="label"], a[class*="tag"], a[class*="label"]`) {
+		txt := strings.TrimSpace(nodeText(lbl))
+		if txt == "" || len([]rune(txt)) > 16 || txt == title {
+			continue
+		}
+		if strings.Contains(txt, "剩余时间") || strings.Contains(txt, "剩餘時間") {
+			continue
+		}
+		if _, dup := seenLabel[txt]; !dup {
+			seenLabel[txt] = struct{}{}
+			labels = append(labels, txt)
+		}
+	}
+
+	// 3. 若存在显式副标题节点（font.subtitle / div.torrent-subtitle / span.subtitle 等），优先取完整 title 属性或文本
+	for _, sel := range []string{`font.subtitle`, `div.torrent-subtitle`, `span.torrent-subtitle`, `div.subtitle`, `span.subtitle`, `p.subtitle`, `div[class*="subtitle"]`, `span[class*="subtitle"]`} {
+		for _, el := range queryAllCSS(titleCell, sel) {
+			attrTitle := strings.TrimSpace(getAttr(el, "title"))
+			visText := strings.TrimSpace(nodeText(el))
+			chosen := visText
+			if attrTitle != "" && len([]rune(attrTitle)) > len([]rune(visText)) && attrTitle != title {
+				chosen = attrTitle
+			}
+			if chosen != "" && chosen != title {
+				return chosen, labels
+			}
+		}
+	}
+
+	// 4. DOM 精准剥离：跳过 details.php 主标题锚点、下载/收藏图标链接、促销倒计时节点，保留干净副标题与标签语义
+	var b strings.Builder
+	var walk func(*html.Node)
+	walk = func(cur *html.Node) {
+		if cur == nil {
+			return
+		}
+		if cur.Type == html.ElementNode {
+			tag := strings.ToLower(cur.Data)
+			if tag == "script" || tag == "style" || tag == "img" || tag == "svg" {
+				return
+			}
+			if tag == "br" {
+				b.WriteByte('\n')
+				return
+			}
+			if tag == "a" {
+				href := strings.ToLower(strings.TrimSpace(getAttr(cur, "href")))
+				// 详情页主标题链接（含截断可见文本 `...S01E1..`）、下载链接、收藏/书签/评论图标链接全部跳过
+				if strings.Contains(href, "details.php") ||
+					strings.Contains(href, "download.php") ||
+					strings.Contains(href, "bookmark") ||
+					strings.Contains(href, "comment") ||
+					strings.Contains(href, "/t/") {
+					return
+				}
+			}
+			cls := strings.ToLower(getAttr(cur, "class"))
+			if strings.Contains(cls, "pro_") || strings.Contains(cls, "sticky") || strings.Contains(cls, "countdown") {
+				return
+			}
+			if tag == "span" || tag == "font" || tag == "div" {
+				txt := strings.TrimSpace(nodeText(cur))
+				if txt != "" && (strings.Contains(txt, "剩余时间") || strings.Contains(txt, "剩餘時間")) && len([]rune(txt)) <= 36 {
+					return
+				}
+			}
+			if tag == "div" || tag == "p" {
+				b.WriteByte('\n')
+			} else if tag == "span" || tag == "font" || tag == "a" || tag == "b" || tag == "strong" || tag == "em" {
+				b.WriteByte(' ')
+			}
+		} else if cur.Type == html.TextNode {
+			b.WriteString(cur.Data)
+		}
+		for c := cur.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+		if cur.Type == html.ElementNode {
+			tag := strings.ToLower(cur.Data)
+			if tag == "div" || tag == "p" {
+				b.WriteByte('\n')
+			} else if tag == "span" || tag == "font" || tag == "a" || tag == "b" || tag == "strong" || tag == "em" {
+				b.WriteByte(' ')
+			}
+		}
+	}
+	walk(titleCell)
+	return strings.TrimSpace(b.String()), labels
+}
+
+func normalizeInlineWhitespace(s string) string {
+	return strings.Join(strings.Fields(strings.TrimSpace(strings.ReplaceAll(s, "\r", " "))), " ")
+}
+
+func stripTruncatedTitlePrefix(line, title string) string {
+	l := strings.TrimSpace(line)
+	t := strings.TrimSpace(title)
+	if l == "" || t == "" {
+		return l
+	}
+	if strings.HasPrefix(l, t) {
+		return strings.TrimSpace(strings.TrimPrefix(l, t))
+	}
+	// 处理站端把可见标题截断为 `A Mortal's Journey ...S01E1..` 后拼在副标题行首的残留
+	for _, sep := range []string{"...", "..", "…"} {
+		idx := strings.Index(l, sep)
+		if idx < 12 {
+			continue
+		}
+		candPrefix := strings.TrimSpace(l[:idx])
+		if len(candPrefix) < 12 || len(candPrefix) > len(t) {
+			continue
+		}
+		if strings.EqualFold(t[:len(candPrefix)], candPrefix) {
+			rest := strings.TrimSpace(l[idx+len(sep):])
+			return rest
+		}
+	}
+	return l
+}
+
 func cleanDescription(desc, title string) string {
 	d := strings.TrimSpace(strings.ReplaceAll(desc, "\r", ""))
-	if title != "" && strings.HasPrefix(d, title) {
-		d = strings.TrimSpace(strings.TrimPrefix(d, title))
+	if title != "" {
+		d = stripTruncatedTitlePrefix(d, title)
 	}
 	lines := strings.Split(d, "\n")
 	kept := make([]string, 0, len(lines))
 	for _, l := range lines {
 		l = strings.TrimSpace(l)
-		if l != "" && l != title {
-			kept = append(kept, l)
+		if title != "" {
+			l = stripTruncatedTitlePrefix(l, title)
 		}
+		l = strings.TrimSpace(reNexusPromoCountdown.ReplaceAllString(l, " "))
+		// 清理剥离倒计时后可能残留的空括号或纯符号
+		l = strings.TrimSpace(strings.Trim(l, "()（）"))
+		if l == "" || l == title {
+			continue
+		}
+		// 跳过整行仅是主标题截断残片的情况（例如 `...S01E1..`）
+		if title != "" && reTrailingEllipsis.MatchString(l) {
+			bare := strings.TrimSpace(reTrailingEllipsis.ReplaceAllString(l, ""))
+			if len(bare) >= 12 && len(bare) <= len(title) && strings.EqualFold(title[:len(bare)], bare) {
+				continue
+			}
+		}
+		kept = append(kept, l)
 	}
-	return strings.Join(kept, " ")
+	return normalizeInlineWhitespace(strings.Join(kept, " "))
 }
 
 func parseAllowedCats(cat string) map[string]struct{} {

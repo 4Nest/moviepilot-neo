@@ -405,8 +405,9 @@ type SubscribeChainDeps struct {
 	StrmStore             domain.StrmMetaStore
 	PluginHooks           domain.PluginHookInvoker
 	Events                domain.EventPublisher
-	SubLock               *keylock.SubscribeLock
-	SubChecker            ExternalSubtitleChecker
+	SubLock                *keylock.SubscribeLock
+	SubChecker             ExternalSubtitleChecker
+	DetailSubtitleFetcher  func(ctx context.Context, tor domain.TorrentInfo) (string, error)
 	DefaultSiteIDs         func(ctx context.Context) []int64
 	CategoryRules          []SubscribeCategoryRule
 	CategoryRulesProvider  func(ctx context.Context) []SubscribeCategoryRule
@@ -1623,6 +1624,9 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 	dispatchedDest := make(map[string]bool)
 	// 本轮二次同作品身份消歧缓存：按 (cn, en, year, type, season) 去重，避免同名多清晰度重复调用 TMDB
 	disambigCache := make(map[string]*domain.MediaInfo)
+	// 本轮截断副标题按需详情页回查配额与去重缓存（最多回查 8 个已过基础过滤的模糊候选，防止批量触发站点限流）
+	detailSubRefetched := make(map[string]string)
+	detailSubFetchCount := 0
 
 	for _, vp := range versionPlans {
 		effSub := vp.EffectiveSub
@@ -1737,13 +1741,49 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 				rec.EncodedPriority = dec.EncodedPriority
 			}
 
+			// 4.5 截断副标题按需详情回查（解决彩虹岛等站点 torrents.php 列表页服务端硬截断 `..` 丢失 `| 第18集 |`）：
+			// 仅对已通过 L1-L3 过滤、未抽出明确集号且副标题末尾带截断省略号的剧集候选按需补抓详情页完整副标题并重新解析。
+			if effSub.Type == domain.MediaTypeTV && c.deps.DetailSubtitleFetcher != nil &&
+				parsed != nil && parsed.BeginEpisode == nil && len(parsed.EpisodeList) == 0 && parsed.TotalEpisode == 0 &&
+				indexer.LooksTruncatedSubtitle(cand.Torrent.Description) && strings.TrimSpace(cand.Torrent.PageURL) != "" {
+				pageKey := strings.TrimSpace(cand.Torrent.PageURL)
+				fullSub, cached := detailSubRefetched[pageKey]
+				if !cached && detailSubFetchCount < 8 {
+					detailSubFetchCount++
+					if fetched, ferr := c.deps.DetailSubtitleFetcher(ctx, cand.Torrent); ferr == nil {
+						fullSub = strings.TrimSpace(fetched)
+					}
+					detailSubRefetched[pageKey] = fullSub
+				}
+				if fullSub != "" && fullSub != cand.Torrent.Description {
+					cand.Torrent.Description = fullSub
+					rec.Description = fullSub
+					if c.deps.Recognizer != nil {
+						if reparsed := c.parseCandidate(ctx, cand.Torrent, effSub); reparsed != nil {
+							parsed = c.normalizeSelfTitleVariant(ctx, effSub, cand.Torrent, reparsed, extraTitleAliases)
+							if okSub2, rejectMsg2 := matchSubscribeFilters(effSub, cand.Torrent, parsed); !okSub2 {
+								rec.Outcome = "rejected_l1"
+								rec.Reason = rejectMsg2
+								recordCandOutcome(pc.idx, rec.Outcome)
+								round.Candidates = append(round.Candidates, rec)
+								continue
+							}
+						}
+					}
+				}
+			}
+
 			// 5. 提取覆盖集数（自动应用 EpisodeOffset 集数偏移）与是否全季包
 			eps, isPack := extractCandidateEpisodesForTorrent(effSub, cand.Torrent, parsed)
 			rec.Episodes = eps
 			rec.IsSeasonPack = isPack
 			if len(eps) == 0 {
 				rec.Outcome = "rejected_existing"
-				rec.Reason = "偏移映射后无有效目标集号"
+				if isImplausibleSeasonPackCandidate(effSub, cand.Torrent, parsed) {
+					rec.Reason = "无明确集号且均集体积与整季集数不符，拒绝盲目全季展开（防单集误判整季）"
+				} else {
+					rec.Reason = "偏移映射后无有效目标集号"
+				}
 				recordCandOutcome(pc.idx, rec.Outcome)
 				round.Candidates = append(round.Candidates, rec)
 				continue
@@ -2036,8 +2076,24 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 			}
 
 			if c.deps.Dispatcher != nil {
-				dispatchedHash, derr := c.deps.Dispatcher.DispatchDownload(ctx, dispatchSub, sel.item.Torrent, vp.VersionID)
+				dispatchCtx := WithSubscribeDispatchMeta(ctx, SubscribeDispatchMeta{
+					Episodes:     sel.episodes,
+					IsSeasonPack: sel.isSeasonPack,
+					MissingSet:   vp.MissingSet,
+					CompletedSet: vp.CompletedSet,
+					BestVersion:  vp.BestVersion,
+				})
+				dispatchedHash, derr := c.deps.Dispatcher.DispatchDownload(dispatchCtx, dispatchSub, sel.item.Torrent, vp.VersionID)
 				if derr != nil {
+					if errors.Is(derr, ErrTorrentEpisodesAlreadyCovered) {
+						existRec := buildCandidateDecisionRecord(
+							sel.candidateID, vp, sel.item.Torrent, sel.episodes, sel.isSeasonPack,
+							"rejected_existing", derr.Error(), sel.decision, sel.existingEncoded,
+						)
+						recordCandOutcome(sel.candIdx, existRec.Outcome)
+						round.Candidates = append(round.Candidates, existRec)
+						continue
+					}
 					if errors.Is(derr, ErrTorrentAlreadyInDownloader) {
 						if dispatchedHash != "" {
 							dlHash = strings.ToLower(strings.TrimSpace(dispatchedHash))
@@ -2218,10 +2274,11 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 					if len(sel.episodes) == 1 && sel.episodes[0] > 0 {
 						seasonEp = fmt.Sprintf("S%02dE%02d", sub.Season, sel.episodes[0])
 					} else if len(sel.episodes) > 1 {
-						minEp, maxEp := sel.episodes[0], sel.episodes[len(sel.episodes)-1]
-						if minEp > 0 && maxEp >= minEp {
-							dlEps = fmt.Sprintf("E%02d-E%02d", minEp, maxEp)
-							seasonEp = fmt.Sprintf("S%02dE%02d-E%02d", sub.Season, minEp, maxEp)
+						dlEps = FormatEpisodesRange(sel.episodes)
+						if dlEps != "" {
+							seasonEp = seasonFmt + dlEps
+						} else {
+							seasonEp = seasonFmt
 						}
 					} else {
 						seasonEp = seasonFmt
@@ -4701,10 +4758,16 @@ func extractCandidateEpisodesForTorrent(sub *SubscribeRecord, tor domain.Torrent
 		return nil, false
 	}
 
-	// 无明确单集编号但带有季号或明确整季合集标记：视为整季包。
-	// 关键护栏：若种子主/副标题明确标注了真实集数上限（如 "全26集" / "共26集" / "更新至第26集"）且小于订阅总集数（如长番 300 集），
-	// 必须严格按种子实际覆盖范围 [1..packCount] 展开，绝不可用 sub.TotalEpisode 虚胖展开导致已入库老季包被误当成补全最新集重复下载！
-	if packCount := extractExplicitPackEpisodeCount(fullHint); packCount > 0 && (sub.TotalEpisode <= 0 || packCount < sub.TotalEpisode) {
+	// 无明确单集编号但带有季号或明确整季合集标记：视为合集/整季候选。
+	// 关键护栏 1：优先消费词法引擎已解析的 parsed.TotalEpisode（如副标题「全24集」「全二十四集」），
+	// 其次回退从标题/副标题抽取显式总集数上限（兼容中文数字与阿拉伯数字）。
+	// 若种子明确标注了真实集数上限且小于订阅总集数（如药屋少女 24 集 vs 订阅总集 72 集、长番 300 集），
+	// 必须严格按种子实际覆盖范围 [1..packCount] 展开，绝不可用 sub.TotalEpisode 虚胖展开！
+	packCount := parsed.TotalEpisode
+	if packCount <= 0 {
+		packCount = extractExplicitPackEpisodeCount(fullHint)
+	}
+	if packCount > 0 && (sub.TotalEpisode <= 0 || packCount < sub.TotalEpisode) {
 		out := make([]int, 0, packCount)
 		for ep := 1; ep <= packCount; ep++ {
 			out = append(out, ep)
@@ -4712,13 +4775,17 @@ func extractCandidateEpisodesForTorrent(sub *SubscribeRecord, tor domain.Torrent
 		if strings.TrimSpace(sub.EpisodeOffset) != "" {
 			out = applyEpisodeOffset(sub.EpisodeOffset, out)
 		}
-		return out, false
+		isPack := sub.TotalEpisode > 1 && len(out) >= sub.TotalEpisode
+		return out, isPack
 	}
 
 	total := sub.TotalEpisode
 	if total <= 0 {
 		missing := getEffectiveMissingEpisodes(sub)
 		if len(missing) > 0 {
+			if isImplausibleSeasonPackSize(tor, parsed, fullHint, packCount, len(missing)) {
+				return nil, false
+			}
 			return missing, true
 		}
 		return []int{1}, true
@@ -4727,16 +4794,81 @@ func extractCandidateEpisodesForTorrent(sub *SubscribeRecord, tor domain.Torrent
 	if start <= 0 {
 		start = 1
 	}
-	out := make([]int, 0, maxInt(total-start+1, 1))
+	plannedCount := maxInt(total-start+1, 1)
+	// 关键护栏 2：整季均集体积物理合理性校验。
+	// 当种子没有任何单集/总集数证据、仅凭裸季号（如 `S01`）拟按全季展开多集时，若均集体积远低于对应清晰度的物理下限
+	// （例如 2.31 GB 的 2160p 单集被盲目展开成 211 集 -> 11 MiB/集），直接拒绝盲目展开，根治单集误当全季包复下！
+	if isImplausibleSeasonPackSize(tor, parsed, fullHint, packCount, plannedCount) {
+		return nil, false
+	}
+	out := make([]int, 0, plannedCount)
 	for ep := start; ep <= total; ep++ {
 		out = append(out, ep)
 	}
 	return out, true
 }
 
-var rePackExplicitEpisodeCount = regexp.MustCompile(`(?:(?:全|共)\s*(\d{1,4})\s*[集话話期]|(\d{1,4})\s*[集话話]全|更新至(?:第)?\s*(\d{1,4})\s*[集话話期])`)
+var (
+	rePackExplicitEpisodeCount = regexp.MustCompile(`(?:(?:全|共)\s*([0-9一二三四五六七八九十百零两兩〇]{1,6})\s*[集话話期幕]|([0-9一二三四五六七八九十百零两兩〇]{1,6})\s*[集话話]\s*全|更新至(?:第)?\s*([0-9一二三四五六七八九十百零两兩〇]{1,6})\s*[集话話期幕])`)
+	reStrongSeasonPackEvidence = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:complete|full[\s._-]*season|batch|season[\s._-]*pack)(?:$|[^A-Za-z0-9])|全集|合集|整季|打包|完结|完結`)
+)
 
-// extractExplicitPackEpisodeCount 从种子主/副标题提取明确标注的合集总集数上限（如 "全26集" -> 26），防止长番旧季合集包被盲目展开成 300 集。
+func isImplausibleSeasonPackCandidate(sub *SubscribeRecord, tor domain.TorrentInfo, parsed *domain.ParsedMedia) bool {
+	if sub == nil || sub.Type != domain.MediaTypeTV || parsed == nil {
+		return false
+	}
+	if parsed.BeginEpisode != nil || len(parsed.EpisodeList) > 0 {
+		return false
+	}
+	fullHint := strings.TrimSpace(tor.Title + " " + tor.Description)
+	packCount := parsed.TotalEpisode
+	if packCount <= 0 {
+		packCount = extractExplicitPackEpisodeCount(fullHint)
+	}
+	total := sub.TotalEpisode
+	start := sub.StartEpisode
+	if start <= 0 {
+		start = 1
+	}
+	planned := total - start + 1
+	if total <= 0 {
+		planned = len(getEffectiveMissingEpisodes(sub))
+	}
+	return isImplausibleSeasonPackSize(tor, parsed, fullHint, packCount, planned)
+}
+
+func isImplausibleSeasonPackSize(tor domain.TorrentInfo, parsed *domain.ParsedMedia, fullHint string, explicitPackCount, plannedCount int) bool {
+	// 仅对计划展开 >= 4 集且具备真实体积（>= 10 MiB，排除单测极小 stub 字节）的裸季号候选执行均集物理校验
+	if plannedCount < 4 || tor.Size < 10*1024*1024 {
+		return false
+	}
+	if explicitPackCount > 0 {
+		return false
+	}
+	// 带有强整季打包语义词（Complete / 全集 / 合集 / 完结）且未被截断副标题时，放宽放行；
+	// 若连这些标记都没有（仅有裸 S01），严格按清晰度均集物理底线校验。
+	if reStrongSeasonPackEvidence.MatchString(fullHint) && !indexer.LooksTruncatedSubtitle(tor.Description) {
+		return false
+	}
+	res := ""
+	if parsed != nil {
+		res = strings.ToLower(strings.TrimSpace(parsed.ResourcePix))
+	}
+	if res == "" {
+		res = strings.ToLower(tor.Title)
+	}
+	var minBytesPerEp int64 = 15 * 1024 * 1024 // 默认 720p/未知清晰度底线 15 MiB/集
+	switch {
+	case strings.Contains(res, "2160") || strings.Contains(res, "4k") || strings.Contains(res, "uhd"):
+		minBytesPerEp = 120 * 1024 * 1024 // 2160p 物理底线 120 MiB/集
+	case strings.Contains(res, "1080"):
+		minBytesPerEp = 40 * 1024 * 1024 // 1080p 物理底线 40 MiB/集（兼容泡面番）
+	}
+	avgBytes := tor.Size / int64(plannedCount)
+	return avgBytes < minBytesPerEp
+}
+
+// extractExplicitPackEpisodeCount 从种子主/副标题提取明确标注的合集总集数上限（兼容阿拉伯数字与中文数字，如 "全24集" / "全二十四集" -> 24）。
 func extractExplicitPackEpisodeCount(text string) int {
 	if strings.TrimSpace(text) == "" {
 		return 0
@@ -4747,12 +4879,51 @@ func extractExplicitPackEpisodeCount(text string) int {
 	}
 	for i := 1; i < len(m); i++ {
 		if m[i] != "" {
-			if n, err := strconv.Atoi(m[i]); err == nil && n > 0 && n <= 3000 {
+			if n, ok := parseArabicOrChineseIntForPack(m[i]); ok && n > 0 && n <= 3000 {
 				return n
 			}
 		}
 	}
 	return 0
+}
+
+func parseArabicOrChineseIntForPack(raw string) (int, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	if n, err := strconv.Atoi(s); err == nil {
+		return n, true
+	}
+	digits := map[rune]int{
+		'零': 0, '〇': 0, '一': 1, '二': 2, '两': 2, '兩': 2, '三': 3,
+		'四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9,
+	}
+	total, cur := 0, 0
+	for _, r := range s {
+		if d, ok := digits[r]; ok {
+			cur = d
+			continue
+		}
+		switch r {
+		case '十':
+			if cur == 0 {
+				cur = 1
+			}
+			total += cur * 10
+			cur = 0
+		case '百':
+			if cur == 0 {
+				cur = 1
+			}
+			total += cur * 100
+			cur = 0
+		default:
+			return 0, false
+		}
+	}
+	total += cur
+	return total, total > 0
 }
 
 func isVariantAllowed(sub *SubscribeRecord, variant domain.ContentVariant) bool {

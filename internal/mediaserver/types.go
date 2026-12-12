@@ -214,6 +214,16 @@ type ServerClient interface {
 	RefreshRoot(ctx context.Context) error
 }
 
+// MediaPresenceFinder 定义媒体服务器实时查重能力（Emby / Jellyfin / Plex 统一实现）。
+type MediaPresenceFinder interface {
+	FindMediaPresence(ctx context.Context, mtype domain.MediaType, tmdbID int, imdbID, title, year string) (MediaPresence, error)
+}
+
+// MediaLibrarySyncer 定义媒体服务器全库条目与剧集季集拉取能力（Emby / Jellyfin / Plex 统一实现）。
+type MediaLibrarySyncer interface {
+	ListAllMediaItemsWithSeasons(ctx context.Context) ([]MediaItem, error)
+}
+
 var safeItemIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
 // SanitizeItemID 校验单段媒体服条目 ID，阻断路径穿越与查询参数注入。

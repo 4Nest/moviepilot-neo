@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"path"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +26,81 @@ import (
 // ErrTorrentAlreadyInDownloader 表示种子已存在于目标下载器中。
 // 订阅链路应据此补建在途租约并跳过重复广播「开始下载」通知；工作流链路则据此记为防重跳过。
 var ErrTorrentAlreadyInDownloader = errors.New("种子已存在于下载器")
+
+// ErrTorrentEpisodesAlreadyCovered 表示预拉取的 .torrent 真实视频文件集号均已在媒体库中存在，拒绝盲目推入下载器。
+var ErrTorrentEpisodesAlreadyCovered = errors.New("种子内实际视频集号均已在媒体库覆盖，拦截误下")
+
+// SubscribeDispatchMeta 经由 context 在 SubscribeChain 与 DownloaderDispatcher 间透传本次下单的集号与查重上下文
+// （保持 SubscribeDownloadDispatcher 方法签名 100% 向后兼容）。
+type SubscribeDispatchMeta struct {
+	Episodes     []int
+	IsSeasonPack bool
+	MissingSet   map[int]bool
+	CompletedSet map[int]bool
+	BestVersion  bool
+}
+
+type subscribeDispatchMetaCtxKey struct{}
+
+// WithSubscribeDispatchMeta 将订阅下单的集数和媒体库覆盖上下文附加至 ctx。
+func WithSubscribeDispatchMeta(ctx context.Context, meta SubscribeDispatchMeta) context.Context {
+	return context.WithValue(ctx, subscribeDispatchMetaCtxKey{}, meta)
+}
+
+// SubscribeDispatchMetaFromContext 读取订阅下单上下文（无则返回 nil）。
+func SubscribeDispatchMetaFromContext(ctx context.Context) *SubscribeDispatchMeta {
+	if ctx == nil {
+		return nil
+	}
+	if meta, ok := ctx.Value(subscribeDispatchMetaCtxKey{}).(SubscribeDispatchMeta); ok {
+		return &meta
+	}
+	return nil
+}
+
+// FormatEpisodesRange 将有序/无序集号列表格式化为标准紧凑文本（如 E08、E01-E24、E01-E03,E05）。
+func FormatEpisodesRange(eps []int) string {
+	if len(eps) == 0 {
+		return ""
+	}
+	set := make(map[int]struct{}, len(eps))
+	uniq := make([]int, 0, len(eps))
+	for _, e := range eps {
+		if e <= 0 {
+			continue
+		}
+		if _, dup := set[e]; !dup {
+			set[e] = struct{}{}
+			uniq = append(uniq, e)
+		}
+	}
+	if len(uniq) == 0 {
+		return ""
+	}
+	sort.Ints(uniq)
+	var ranges []string
+	start, prev := uniq[0], uniq[0]
+	flush := func(s, e int) {
+		if s == e {
+			ranges = append(ranges, fmt.Sprintf("E%02d", s))
+		} else {
+			ranges = append(ranges, fmt.Sprintf("E%02d-E%02d", s, e))
+		}
+	}
+	for i := 1; i < len(uniq); i++ {
+		if uniq[i] == prev+1 {
+			prev = uniq[i]
+			continue
+		}
+		flush(start, prev)
+		start, prev = uniq[i], uniq[i]
+	}
+	flush(start, prev)
+	if len(ranges) <= 3 {
+		return strings.Join(ranges, ",")
+	}
+	return fmt.Sprintf("E%02d-E%02d", uniq[0], uniq[len(uniq)-1])
+}
 
 // MetadataAggregatorAdapter 将 L2 metadata.Aggregator 适配为 L3 chain.MetadataGateway。
 type MetadataAggregatorAdapter struct {
@@ -214,6 +291,7 @@ type DownloaderDispatcherAdapter struct {
 	db                  *db.DB
 	httpClient          *http.Client
 	logger              *slog.Logger
+	recognizer          domain.MediaRecognizer
 	downloadDirResolver func(ctx context.Context, sub *SubscribeRecord, tor domain.TorrentInfo) string
 }
 
@@ -243,6 +321,12 @@ func (d *DownloaderDispatcherAdapter) WithHTTPClient(cli *http.Client) *Download
 // WithDownloadDirResolver 注入基于 Directories 规则的下载目录解析器（当订阅未显式配置 save_path 且未命中 BT 默认路径时自动匹配 download_path）。
 func (d *DownloaderDispatcherAdapter) WithDownloadDirResolver(fn func(ctx context.Context, sub *SubscribeRecord, tor domain.TorrentInfo) string) *DownloaderDispatcherAdapter {
 	d.downloadDirResolver = fn
+	return d
+}
+
+// WithRecognizer 注入词法识别引擎，用于在推送下载前解析 .torrent 真实视频文件集号及补全 downloadhistory.episodes。
+func (d *DownloaderDispatcherAdapter) WithRecognizer(r domain.MediaRecognizer) *DownloaderDispatcherAdapter {
+	d.recognizer = r
 	return d
 }
 
@@ -426,6 +510,37 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 			return "", fmt.Errorf("info_hash %s 已归属另一作品 (tmdb-%d)，拒绝跨作品复下", preHash, conflictTMDB)
 		}
 	}
+
+	// 推送下载器前的 .torrent 真实视频文件集数核验（终极防误下护栏）：
+	// 对剧集订阅解析 .torrent 内真实视频文件清单，防止裸季号种子（如 `S01` 实为单集 `S01E18.mkv`）绕过媒体库已入库查重。
+	dispatchMeta := SubscribeDispatchMetaFromContext(ctx)
+	var torrentFileEpisodes []int
+	if sub != nil && sub.Type == domain.MediaTypeTV && len(opts.TorrentBytes) > 0 {
+		torrentFileEpisodes = extractTVEpisodesFromTorrentBytes(ctx, opts.TorrentBytes, sub, d.recognizer)
+		if len(torrentFileEpisodes) > 0 && dispatchMeta != nil && !dispatchMeta.BestVersion && len(dispatchMeta.CompletedSet) > 0 {
+			allCovered := true
+			for _, ep := range torrentFileEpisodes {
+				if dispatchMeta.MissingSet[ep] || !dispatchMeta.CompletedSet[ep] {
+					allCovered = false
+					break
+				}
+			}
+			if allCovered {
+				if d.logger != nil {
+					d.logger.InfoContext(ctx, "预拉取 .torrent 真实视频集号已全部在媒体库中存在，拦截误下",
+						"sub_id", sub.ID,
+						"name", sub.Name,
+						"season", sub.Season,
+						"actual_episodes", FormatEpisodesRange(torrentFileEpisodes),
+						"site", tor.SiteName,
+						"title", tor.Title,
+					)
+				}
+				return "", fmt.Errorf("%w: %s", ErrTorrentEpisodesAlreadyCovered, FormatEpisodesRange(torrentFileEpisodes))
+			}
+		}
+	}
+
 	res, err := drv.AddTorrent(ctx, opts)
 	if err != nil {
 		if d.logger != nil {
@@ -471,22 +586,42 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 		}
 	}
 
-	// 写入存量 downloadhistory，确保下载管理海报展示与下载完成整理精准关联 tmdbid；
-	// 若种子已存在于下载器且 downloadhistory 已有该 hash 记录，跳过重复插入避免刷出重复行。
+	// 写入存量 downloadhistory，确保下载管理海报、集数展示与下载完成整理精准关联 tmdbid；
+	// 若种子已存在于下载器且 downloadhistory 已有该 hash 记录，跳过重复插入（若旧记录缺 episodes 则原地补填）。
 	if d.db != nil && sub != nil {
+		seasonsStr := ""
+		episodesStr := ""
+		if sub.Type == domain.MediaTypeTV {
+			if sub.Season > 0 {
+				seasonsStr = fmt.Sprintf("S%02d", sub.Season)
+			}
+			var finalEps []int
+			switch {
+			case len(torrentFileEpisodes) > 0:
+				finalEps = torrentFileEpisodes
+			case dispatchMeta != nil && len(dispatchMeta.Episodes) > 0:
+				finalEps = dispatchMeta.Episodes
+			default:
+				finalEps = parseEpisodesFallbackForHistory(ctx, d.recognizer, tor.Title, tor.Description)
+			}
+			episodesStr = FormatEpisodesRange(finalEps)
+		}
 		skipHistInsert := false
 		if res != nil && res.AlreadyExists && dlHash != "" {
 			if existingHist, herr := d.db.GetDownloadHistoryByHashes(ctx, []string{dlHash}); herr == nil {
-				if _, found := existingHist[strings.ToLower(dlHash)]; found {
+				if row, found := existingHist[strings.ToLower(dlHash)]; found {
 					skipHistInsert = true
+					if strings.TrimSpace(row.Episodes) == "" && episodesStr != "" && row.ID > 0 {
+						useSeasons := strings.TrimSpace(row.Seasons)
+						if useSeasons == "" {
+							useSeasons = seasonsStr
+						}
+						_ = d.db.UpdateDownloadHistorySeasonEpisodes(ctx, row.ID, useSeasons, episodesStr)
+					}
 				}
 			}
 		}
 		if !skipHistInsert {
-			seasonsStr := ""
-			if sub.Type == domain.MediaTypeTV && sub.Season > 0 {
-				seasonsStr = fmt.Sprintf("S%02d", sub.Season)
-			}
 			histPath := savePath
 			if histPath == "" {
 				histPath = "/"
@@ -502,6 +637,7 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 				Year:               sub.Year,
 				TMDBID:             sub.TMDBID,
 				Seasons:            seasonsStr,
+				Episodes:           episodesStr,
 				Image:              img,
 				Poster:             strings.TrimSpace(sub.Poster),
 				Downloader:         dlName,
@@ -518,6 +654,143 @@ func (d *DownloaderDispatcherAdapter) DispatchDownload(ctx context.Context, sub 
 		return dlHash, ErrTorrentAlreadyInDownloader
 	}
 	return dlHash, nil
+}
+
+var (
+	torrentVideoExts = map[string]bool{
+		".mkv": true, ".mp4": true, ".ts": true, ".m2ts": true, ".avi": true,
+		".mov": true, ".wmv": true, ".flv": true, ".webm": true, ".rmvb": true, ".m4v": true,
+	}
+	reQuickFileSeasonEp = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])S(\d{1,2})E(\d{1,4})(?:[-~]E?(\d{1,4}))?(?:$|[^A-Za-z0-9])`)
+	reQuickFileEpOnly   = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:EP|E)(\d{1,4})(?:[-~](?:EP|E)?(\d{1,4}))?(?:$|[^A-Za-z0-9])`)
+)
+
+func extractTVEpisodesFromTorrentBytes(ctx context.Context, torrentBytes []byte, sub *SubscribeRecord, rec domain.MediaRecognizer) []int {
+	files, err := downloader.ExtractTorrentFiles(torrentBytes)
+	if err != nil || len(files) == 0 {
+		return nil
+	}
+	epSet := make(map[int]struct{})
+	addEp := func(ep int) {
+		if ep > 0 && ep <= 3000 {
+			epSet[ep] = struct{}{}
+		}
+	}
+	for _, f := range files {
+		ext := strings.ToLower(path.Ext(f.Path))
+		if !torrentVideoExts[ext] {
+			continue
+		}
+		lowPath := strings.ToLower(f.Path)
+		if strings.Contains(lowPath, "/sample/") || strings.HasPrefix(strings.ToLower(path.Base(f.Path)), "sample") {
+			continue
+		}
+		// 跳过明显过小的预告/花絮片头（当种子内有多文件且总文件大于 20MB 时）
+		if len(files) > 1 && f.Size > 0 && f.Size < 5*1024*1024 {
+			continue
+		}
+		baseName := path.Base(f.Path)
+		var parsed *domain.ParsedMedia
+		if rec != nil {
+			parsed, _ = rec.Parse(ctx, f.Path, "", nil, true)
+		}
+		if parsed != nil {
+			if sub != nil && sub.Season > 0 && parsed.BeginSeason != nil && *parsed.BeginSeason != sub.Season {
+				continue
+			}
+			if len(parsed.EpisodeList) > 0 {
+				for _, e := range parsed.EpisodeList {
+					addEp(e)
+				}
+				continue
+			}
+			if parsed.BeginEpisode != nil && *parsed.BeginEpisode > 0 {
+				b := *parsed.BeginEpisode
+				e := b
+				if parsed.EndEpisode != nil && *parsed.EndEpisode >= b && *parsed.EndEpisode-b <= 200 {
+					e = *parsed.EndEpisode
+				}
+				for i := b; i <= e; i++ {
+					addEp(i)
+				}
+				continue
+			}
+		}
+		if m := reQuickFileSeasonEp.FindStringSubmatch(baseName); len(m) >= 3 {
+			sNum, _ := strconv.Atoi(m[1])
+			if sub != nil && sub.Season > 0 && sNum != sub.Season {
+				continue
+			}
+			b, _ := strconv.Atoi(m[2])
+			e := b
+			if m[3] != "" {
+				if e2, err := strconv.Atoi(m[3]); err == nil && e2 >= b && e2-b <= 200 {
+					e = e2
+				}
+			}
+			for i := b; i <= e; i++ {
+				addEp(i)
+			}
+			continue
+		}
+		if m := reQuickFileEpOnly.FindStringSubmatch(baseName); len(m) >= 2 {
+			b, _ := strconv.Atoi(m[1])
+			e := b
+			if m[2] != "" {
+				if e2, err := strconv.Atoi(m[2]); err == nil && e2 >= b && e2-b <= 200 {
+					e = e2
+				}
+			}
+			for i := b; i <= e; i++ {
+				addEp(i)
+			}
+		}
+	}
+	if len(epSet) == 0 {
+		return nil
+	}
+	out := make([]int, 0, len(epSet))
+	for ep := range epSet {
+		out = append(out, ep)
+	}
+	sort.Ints(out)
+	if sub != nil && strings.TrimSpace(sub.EpisodeOffset) != "" {
+		out = applyEpisodeOffset(sub.EpisodeOffset, out)
+	}
+	return out
+}
+
+func parseEpisodesFallbackForHistory(ctx context.Context, rec domain.MediaRecognizer, title, desc string) []int {
+	if rec == nil || strings.TrimSpace(title) == "" {
+		return nil
+	}
+	pm, err := rec.Parse(ctx, title, desc, nil, false)
+	if err != nil || pm == nil {
+		return nil
+	}
+	if len(pm.EpisodeList) > 0 {
+		return pm.EpisodeList
+	}
+	if pm.BeginEpisode != nil && *pm.BeginEpisode > 0 {
+		b := *pm.BeginEpisode
+		e := b
+		if pm.EndEpisode != nil && *pm.EndEpisode >= b && *pm.EndEpisode-b <= 500 {
+			e = *pm.EndEpisode
+		}
+		out := make([]int, 0, e-b+1)
+		for i := b; i <= e; i++ {
+			out = append(out, i)
+		}
+		return out
+	}
+	if pm.TotalEpisode > 0 && pm.TotalEpisode <= 500 {
+		out := make([]int, 0, pm.TotalEpisode)
+		for i := 1; i <= pm.TotalEpisode; i++ {
+			out = append(out, i)
+		}
+		return out
+	}
+	return nil
 }
 
 func (d *DownloaderDispatcherAdapter) CancelDownload(ctx context.Context, downloaderName, downloadHash string, deleteFiles bool) error {
