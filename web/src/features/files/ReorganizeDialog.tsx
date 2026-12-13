@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowDown,
   CheckCircle2,
+  ChevronLeft,
   ChevronRight,
   Cloud,
   Copy,
@@ -12,7 +13,9 @@ import {
   Folder,
   FolderOpen,
   HardDrive,
+  ListOrdered,
   Loader2,
+  Search,
   Sparkles,
   Tag,
   Tv,
@@ -309,6 +312,9 @@ function formatStorageDisplayName(slug?: string): string {
   return slug || '自动存储'
 }
 
+const EMPTY_SOURCE_ITEMS: ReorganizeSourceItem[] = []
+const EMPTY_HISTORY_ITEMS: ReorganizeHistorySeed[] = []
+
 /**
  * 通用全功能手动整理与重新整理弹窗（文件管理 & 整理历史共用）：
  * - 左侧配置：目标存储、目标目录（支持真实本地/115 目录树选择与配置目录联想）、整理方式、
@@ -320,8 +326,8 @@ function formatStorageDisplayName(slug?: string): string {
 export function ReorganizeDialog({
   open,
   onOpenChange,
-  items = [],
-  historyItems = [],
+  items = EMPTY_SOURCE_ITEMS,
+  historyItems = EMPTY_HISTORY_ITEMS,
   defaultStorage = 'u115',
   defaultTargetPath = '',
   defaultTmdbId = '',
@@ -331,20 +337,48 @@ export function ReorganizeDialog({
   const queryClient = useQueryClient()
   const isFromHistory = historyItems.length > 0
 
-  const effectiveItems = useMemo<ReorganizeSourceItem[]>(() => {
-    if (items.length > 0) return items
+  const baseEntries = useMemo<Array<{ item: ReorganizeSourceItem; logid?: number }>>(() => {
+    if (items.length > 0) {
+      return items.map(item => ({ item }))
+    }
     return historyItems
       .filter(h => Boolean(h.src))
       .map(h => ({
-        storage: h.src_storage || 'local',
-        path: h.src || '',
-        name: extractBaseName(h.src) || h.title || `记录 #${h.logid}`,
-        type: 'file' as const,
+        logid: h.logid,
+        item: {
+          storage: h.src_storage || 'local',
+          path: h.src || '',
+          name: extractBaseName(h.src) || h.title || `记录 #${h.logid}`,
+          type: 'file' as const,
+        },
       }))
   }, [items, historyItems])
 
+  // 批量模式交互态：允许移除误勾选文件、切换预览样本、在右栏独立浏览「待整理列表」
+  const [removedIndices, setRemovedIndices] = useState<number[]>([])
+  const [sampleIndex, setSampleIndex] = useState(0)
+  const [rightTab, setRightTab] = useState<'preview' | 'queue'>('preview')
+  const [queueFilter, setQueueFilter] = useState('')
+
+  const activeEntries = useMemo(() => {
+    if (removedIndices.length === 0) {
+      return baseEntries.map((entry, origIdx) => ({ ...entry, origIdx }))
+    }
+    const removedSet = new Set(removedIndices)
+    return baseEntries
+      .map((entry, origIdx) => ({ ...entry, origIdx }))
+      .filter(entry => !removedSet.has(entry.origIdx))
+  }, [baseEntries, removedIndices])
+
+  const effectiveItems = useMemo<ReorganizeSourceItem[]>(
+    () => activeEntries.map(e => e.item),
+    [activeEntries],
+  )
+  const safeSampleIndex = effectiveItems.length > 0 ? Math.min(sampleIndex, effectiveItems.length - 1) : 0
+  const activeSampleItem = effectiveItems[safeSampleIndex] || effectiveItems[0]
   const firstItem = effectiveItems[0]
   const firstHistory = historyItems[0]
+  const isBatchHistory = isFromHistory && historyItems.length > 1
 
   // 表单字段
   const [targetStorage, setTargetStorage] = useState('')
@@ -381,6 +415,22 @@ export function ReorganizeDialog({
   }>({ loading: false, name: '' })
   const [dryRunList, setDryRunList] = useState<PreviewItem[] | null>(null)
 
+  // 稳定值指纹：防止父组件内联 `.map(...)` 传入新引用导致打开弹窗后反复重置表单或陷入渲染死循环
+  const historySeedKey = useMemo(
+    () =>
+      historyItems
+        .map(
+          h =>
+            `${h.logid}:${h.src || ''}:${h.dest_storage || ''}:${h.mode || ''}:${h.type || ''}:${h.tmdbid || ''}:${h.seasons || ''}:${h.episodes || ''}`,
+        )
+        .join('|'),
+    [historyItems],
+  )
+  const itemsSeedKey = useMemo(
+    () => items.map(it => `${it.storage || ''}:${it.path}:${it.fileid || ''}`).join('|'),
+    [items],
+  )
+
   // 打开时按入参自动水合（兼容历史单条/批量自动预填 & 文件管理入口）
   useEffect(() => {
     if (!open) return
@@ -390,21 +440,41 @@ export function ReorganizeDialog({
     setDryRunOnlyFailed(false)
     setPosterBroken(false)
     setNonRapidStrategy('')
+    setRemovedIndices([])
+    setSampleIndex(0)
+    setRightTab('preview')
+    setQueueFilter('')
 
     if (isFromHistory && firstHistory) {
-      setTargetStorage((firstHistory.dest_storage || '').trim().toLowerCase())
-      setTargetPath(defaultTargetPath || '')
-      setTransferType(normalizeTransferType(firstHistory.mode))
-      setMediaType(normalizeMediaTypeValue(firstHistory.type || defaultMediaType))
-      setMediaSource('themoviedb')
-      setMediaId(
-        firstHistory.tmdbid && firstHistory.tmdbid > 0
-          ? String(firstHistory.tmdbid)
-          : defaultTmdbId || '',
-      )
-      setEpisodeGroup('')
-      setSeason(parseFirstSeasonNumber(firstHistory.seasons))
-      setEpisodeDetail(firstHistory.episodes?.replace(/^E/i, '') || '')
+      if (isBatchHistory) {
+        // 批量重新整理禁止沿用首条记录的旧 TMDB ID / 季号 / 指定集数，避免误识别旧 ID 或单集号覆盖整批任务
+        const uniqStorages = new Set(historyItems.map(h => (h.dest_storage || '').trim().toLowerCase()).filter(Boolean))
+        const uniqModes = new Set(historyItems.map(h => normalizeTransferType(h.mode)).filter(Boolean))
+        const uniqTypes = new Set(historyItems.map(h => normalizeMediaTypeValue(h.type)).filter(Boolean))
+        setTargetStorage(uniqStorages.size === 1 ? Array.from(uniqStorages)[0] : '')
+        setTargetPath(defaultTargetPath || '')
+        setTransferType(uniqModes.size === 1 ? Array.from(uniqModes)[0] : '')
+        setMediaType(uniqTypes.size === 1 ? Array.from(uniqTypes)[0] : normalizeMediaTypeValue(defaultMediaType))
+        setMediaSource('themoviedb')
+        setMediaId(defaultTmdbId || '')
+        setEpisodeGroup('')
+        setSeason('')
+        setEpisodeDetail('')
+      } else {
+        setTargetStorage((firstHistory.dest_storage || '').trim().toLowerCase())
+        setTargetPath(defaultTargetPath || '')
+        setTransferType(normalizeTransferType(firstHistory.mode))
+        setMediaType(normalizeMediaTypeValue(firstHistory.type || defaultMediaType))
+        setMediaSource('themoviedb')
+        setMediaId(
+          firstHistory.tmdbid && firstHistory.tmdbid > 0
+            ? String(firstHistory.tmdbid)
+            : defaultTmdbId || '',
+        )
+        setEpisodeGroup('')
+        setSeason(parseFirstSeasonNumber(firstHistory.seasons))
+        setEpisodeDetail(firstHistory.episodes?.replace(/^E/i, '') || '')
+      }
       setEpisodeOffset('')
       setEpisodeFormat('')
       setPart('')
@@ -432,7 +502,8 @@ export function ReorganizeDialog({
       setScrapeEnabled(true)
       setFromHistory(false)
     }
-  }, [open, isFromHistory, firstHistory, defaultStorage, defaultTargetPath, defaultTmdbId, defaultMediaType])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, isFromHistory, isBatchHistory, historySeedKey, itemsSeedKey, defaultStorage, defaultTargetPath, defaultTmdbId, defaultMediaType])
 
   // 加载存储列表
   const storagesQ = useQuery({
@@ -530,9 +601,9 @@ export function ReorganizeDialog({
 
   // 右侧实时重命名预览（防抖 320ms 调 GET transfer/name，同步透传季/集/Part 与分类开关）
   const sampleFileName = useMemo(() => {
-    if (!firstItem) return ''
-    return firstItem.path || firstItem.name || ''
-  }, [firstItem])
+    if (!activeSampleItem) return ''
+    return activeSampleItem.path || activeSampleItem.name || ''
+  }, [activeSampleItem])
 
   const previewFirstEpisode = useMemo(() => {
     const list = parseEpisodesInput(episodeDetail)
@@ -603,7 +674,8 @@ export function ReorganizeDialog({
   }
 
   const transferMut = useMutation({
-    mutationFn: async (preview: boolean) => {
+    mutationFn: async (opts: { preview: boolean; background?: boolean }) => {
+      const { preview, background = false } = opts
       const normalizedItems = effectiveItems.map(it => ({
         storage: it.storage || 'local',
         path: it.path,
@@ -645,11 +717,14 @@ export function ReorganizeDialog({
         scrape: scrapeEnabled,
         from_history: fromHistory,
         reorganize: isFromHistory,
+        background: !preview && background ? true : undefined,
         preview,
         dry_run: preview,
       }
       if (isFromHistory) {
-        const ids = historyItems.map(h => h.logid).filter(id => typeof id === 'number' && id > 0)
+        const ids = activeEntries
+          .map(e => e.logid)
+          .filter((id): id is number => typeof id === 'number' && id > 0)
         if (ids.length === 1) {
           payload.logid = ids[0]
         }
@@ -659,7 +734,8 @@ export function ReorganizeDialog({
       }
       return api.post<ApiWriteResult>('transfer/manual', payload)
     },
-    onSuccess: (res, preview) => {
+    onSuccess: (res, opts) => {
+      const { preview, background = false } = opts
       if (res && res.success === false) {
         toast.error(res.message || (preview ? '生成重命名预览失败' : '整理执行失败'))
         return
@@ -674,7 +750,7 @@ export function ReorganizeDialog({
         setDryRunOnlyFailed(false)
         toast.info(`已生成 ${list.length} 项重命名预览`)
       } else {
-        toast.success(res?.message || '已提交整理任务')
+        toast.success(res?.message || (background ? '已加入整理列表，正在后台顺序整理' : '已提交整理任务'))
         setDryRunList(null)
         void queryClient.invalidateQueries({ queryKey: ['transfer', 'queue'] })
         void queryClient.invalidateQueries({ queryKey: ['history', 'transfer'] })
@@ -709,13 +785,28 @@ export function ReorganizeDialog({
     return crumbs
   }, [targetPath, livePreview.name])
 
-  const displayTitle = livePreview.media?.title || firstHistory?.title || livePreview.parsed?.title || ''
+  const displayTitle =
+    livePreview.media?.title ||
+    livePreview.parsed?.title ||
+    (!isBatchHistory ? firstHistory?.title : '') ||
+    ''
   const displayYear = livePreview.media?.year || livePreview.parsed?.year || ''
   const displayCategory = livePreview.category || livePreview.media?.category || ''
   const displayMediaType = livePreview.media?.type || mediaType || livePreview.parsed?.type || ''
   const displayTmdbId = livePreview.media?.tmdb_id || (validTmdbIdNum > 0 ? validTmdbIdNum : undefined)
   const posterUrl = !posterBroken ? resolvePosterThumb(livePreview.media?.poster_path) : ''
   const isMovieDisplay = normalizeMediaTypeValue(displayMediaType) === '电影'
+
+  const filteredQueueEntries = useMemo(() => {
+    const q = queueFilter.trim().toLowerCase()
+    if (!q) return activeEntries.map((entry, idx) => ({ ...entry, listIdx: idx }))
+    return activeEntries
+      .map((entry, idx) => ({ ...entry, listIdx: idx }))
+      .filter(entry => {
+        const hay = `${entry.item.name || ''} ${entry.item.path || ''}`.toLowerCase()
+        return hay.includes(q)
+      })
+  }, [activeEntries, queueFilter])
 
   const techBadges = useMemo(() => {
     const p = livePreview.parsed
@@ -754,7 +845,7 @@ export function ReorganizeDialog({
     return storageSelectOptions.find(o => o.value === targetStorage)?.label || formatStorageDisplayName(targetStorage)
   }, [targetStorage, storageSelectOptions])
 
-  const srcStorageDisplay = formatStorageDisplayName(firstItem?.storage || 'local')
+  const srcStorageDisplay = formatStorageDisplayName(activeSampleItem?.storage || firstItem?.storage || 'local')
 
   const subtitleText =
     effectiveItems.length > 1
@@ -774,7 +865,7 @@ export function ReorganizeDialog({
   return (
     <>
       <Dialog open={open} onOpenChange={next => (!transferMut.isPending ? onOpenChange(next) : undefined)}>
-        <DialogContent size="xl" className="max-w-5xl">
+        <DialogContent size="xl" className="max-w-5xl lg:h-[min(680px,calc(100dvh-48px))]">
           <DialogHeader>
             <div className="flex items-center gap-2.5 min-w-0">
               <span className="h-8 w-8 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
@@ -787,10 +878,10 @@ export function ReorganizeDialog({
             </div>
           </DialogHeader>
 
-          <DialogBody className="p-0">
-            <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-[var(--border-subtle)]">
-              {/* ==================== 左栏：整理参数表单 ==================== */}
-              <div className="lg:col-span-7 p-5 space-y-4">
+          <DialogBody className="p-0 flex-1 min-h-0 overflow-y-auto lg:overflow-hidden">
+            <div className="grid grid-cols-1 lg:grid-cols-12 lg:h-full divide-y lg:divide-y-0 lg:divide-x divide-[var(--border-subtle)]">
+              {/* ==================== 左栏：整理参数表单（桌面端独立滚动，不拉扯右栏） ==================== */}
+              <div className="lg:col-span-7 p-5 space-y-4 min-w-0 lg:h-full lg:overflow-y-auto">
                 {/* 存储 / 整理方式 / 目标目录 */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
@@ -937,7 +1028,8 @@ export function ReorganizeDialog({
                         source={mediaSource}
                         value={mediaId}
                         onChange={setMediaId}
-                        initialSearchKeyword={firstHistory?.title || livePreview.parsed?.title || ''}
+                        placeholder={isBatchHistory ? '批量留空逐项自动识别' : undefined}
+                        initialSearchKeyword={(!isBatchHistory ? firstHistory?.title : '') || livePreview.parsed?.title || ''}
                         onSelectMedia={item => {
                           const resolved = normalizeMediaTypeValue(item.type)
                           if (resolved) setMediaType(resolved)
@@ -1064,18 +1156,80 @@ export function ReorganizeDialog({
                 </div>
               </div>
 
-              {/* ==================== 右栏：实时重命名预览面板 ==================== */}
-              <div className="lg:col-span-5 p-5 bg-[var(--surface-recessed)]/45 flex flex-col gap-4 min-w-0">
-                {/* 顶部栏 */}
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-[var(--fg-primary)]">
-                    {dryRunList ? (
-                      <>
+              {/* ==================== 右栏：定高独立滚动的预览 / 待整理列表面板 ==================== */}
+              <div className="lg:col-span-5 bg-[var(--surface-recessed)]/45 flex flex-col min-w-0 lg:h-full lg:overflow-hidden">
+                {/* 固定顶栏：单文件显示预览标题，多文件提供「实时预览 / 待整理(N)」轻量切换，避免底部堆叠挤压 */}
+                <div className="px-5 py-3.5 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2 shrink-0">
+                  {dryRunList ? (
+                    <>
+                      <div className="flex items-center gap-2 text-xs font-semibold text-[var(--fg-primary)]">
                         <Sparkles className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                         <span>全部文件预览（{dryRunStats?.total ?? 0}）</span>
-                      </>
-                    ) : (
-                      <>
+                      </div>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        className="h-6 px-2 text-[11px]"
+                        onClick={() => setDryRunList(null)}
+                      >
+                        返回预览
+                      </Button>
+                    </>
+                  ) : effectiveItems.length > 1 ? (
+                    <>
+                      <div
+                        role="tablist"
+                        aria-label="右侧预览视图切换"
+                        className="inline-flex items-center rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-0.5 gap-0.5"
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={rightTab === 'preview'}
+                          onClick={() => setRightTab('preview')}
+                          className={cn(
+                            'px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer inline-flex items-center gap-1.5',
+                            rightTab === 'preview'
+                              ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                              : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
+                          )}
+                        >
+                          <Eye className="h-3 w-3" />
+                          实时预览
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={rightTab === 'queue'}
+                          onClick={() => setRightTab('queue')}
+                          className={cn(
+                            'px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer inline-flex items-center gap-1.5 tabular-nums',
+                            rightTab === 'queue'
+                              ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                              : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
+                          )}
+                        >
+                          <ListOrdered className="h-3 w-3" />
+                          待整理 ({effectiveItems.length})
+                        </button>
+                      </div>
+                      {rightTab === 'preview' && fullLiveTargetPreview && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          className="h-6 px-2 text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] shrink-0"
+                          onClick={() => void handleCopyPreview()}
+                        >
+                          <Copy className="h-3 w-3" />
+                          复制
+                        </Button>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <div className="flex items-center gap-2 text-xs font-semibold text-[var(--fg-primary)]">
                         <Eye className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                         <span>实时重命名预览</span>
                         {livePreview.loading ? (
@@ -1090,37 +1244,29 @@ export function ReorganizeDialog({
                             aria-label="预览已就绪"
                           />
                         ) : null}
-                      </>
-                    )}
-                  </div>
-                  {dryRunList ? (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      className="h-6 px-2 text-[11px]"
-                      onClick={() => setDryRunList(null)}
-                    >
-                      返回实时预览
-                    </Button>
-                  ) : fullLiveTargetPreview ? (
-                    <Button
-                      type="button"
-                      size="xs"
-                      variant="ghost"
-                      className="h-6 px-2 text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
-                      onClick={() => void handleCopyPreview()}
-                    >
-                      <Copy className="h-3 w-3" />
-                      复制路径
-                    </Button>
-                  ) : null}
+                      </div>
+                      {fullLiveTargetPreview && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          className="h-6 px-2 text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                          onClick={() => void handleCopyPreview()}
+                        >
+                          <Copy className="h-3 w-3" />
+                          复制路径
+                        </Button>
+                      )}
+                    </>
+                  )}
                 </div>
 
-                {/* 批量/目录全量干跑结果视图（直接替换主区，绝不上下重复展示两遍） */}
+                {/* 右栏内容滚动容器 */}
+                <div className="flex-1 min-h-0 p-5 flex flex-col gap-4 lg:overflow-y-auto">
+                {/* 批量/目录全量干跑结果视图（独占右栏滚动区） */}
                 {dryRunList ? (
-                  <div className="flex-1 flex flex-col min-h-[260px] space-y-2.5">
-                    <div className="flex items-center justify-between gap-2 text-xs">
+                  <div className="flex-1 flex flex-col min-h-0 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 text-xs shrink-0">
                       <span className="text-[11.5px] text-[var(--fg-muted)] tabular-nums">
                         成功 {dryRunStats?.ok ?? 0} 项
                         {(dryRunStats?.fail ?? 0) > 0 ? ` · 失败 ${dryRunStats?.fail} 项` : ''}
@@ -1140,7 +1286,7 @@ export function ReorganizeDialog({
                         </button>
                       )}
                     </div>
-                    <div className="flex-1 max-h-[420px] overflow-y-auto space-y-1.5 pr-0.5">
+                    <div className="space-y-1.5">
                       {visibleDryRunList.map((p, i) => {
                         const dstParts = splitPathDisplay(p.target || p.target_path || '')
                         const srcName = extractBaseName(p.source || p.src || '')
@@ -1180,8 +1326,134 @@ export function ReorganizeDialog({
                       })}
                     </div>
                   </div>
+                ) : effectiveItems.length > 1 && rightTab === 'queue' ? (
+                  /* 批量待整理项目清单（独占右栏，支持搜索、点选切换预览样本与移除单项） */
+                  <div className="flex flex-col gap-3 min-h-0" data-testid="reorganize-queue-list">
+                    {effectiveItems.length > 6 && (
+                      <div className="relative shrink-0">
+                        <Search className="h-3.5 w-3.5 text-[var(--fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <Input
+                          value={queueFilter}
+                          onChange={e => setQueueFilter(e.target.value)}
+                          placeholder={`在 ${effectiveItems.length} 个项目中按文件名筛选...`}
+                          className="h-8 pl-8 pr-7 text-xs"
+                        />
+                        {queueFilter && (
+                          <button
+                            type="button"
+                            aria-label="清空筛选"
+                            onClick={() => setQueueFilter('')}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between text-[11px] text-[var(--fg-muted)] shrink-0">
+                      <span className="tabular-nums">
+                        {queueFilter.trim()
+                          ? `匹配 ${filteredQueueEntries.length} / ${effectiveItems.length} 项`
+                          : `共 ${effectiveItems.length} 项 · 点击可切换实时预览样本`}
+                      </span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {filteredQueueEntries.map(entry => {
+                        const isSample = entry.listIdx === safeSampleIndex
+                        const parts = splitPathDisplay(entry.item.path)
+                        const displayName = entry.item.name || parts.name || entry.item.path
+                        return (
+                          <div
+                            key={`${entry.item.path}-${entry.origIdx}`}
+                            className={cn(
+                              'group rounded-lg border px-2.5 py-2 flex items-start gap-2 transition-colors',
+                              isSample
+                                ? 'bg-[var(--accent-soft)]/55 border-[var(--accent-primary)]/35'
+                                : 'bg-[var(--bg-surface)] border-[var(--border-hairline)] hover:border-[var(--border-strong)]',
+                            )}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSampleIndex(entry.listIdx)
+                                setRightTab('preview')
+                              }}
+                              className="flex-1 min-w-0 text-left flex items-start gap-2 cursor-pointer"
+                              title={`预览 ${displayName}`}
+                            >
+                              <span className="text-[11px] font-mono text-[var(--fg-muted)] tabular-nums w-5 shrink-0 pt-[1px]">
+                                {entry.listIdx + 1}.
+                              </span>
+                              <div className="min-w-0 flex-1 space-y-0.5">
+                                <div className="text-[11.5px] font-mono text-[var(--fg-primary)] truncate">
+                                  {displayName}
+                                </div>
+                                {parts.dir && (
+                                  <div className="text-[10.5px] font-mono text-[var(--fg-muted)] truncate">
+                                    {parts.dir}
+                                  </div>
+                                )}
+                              </div>
+                            </button>
+                            {effectiveItems.length > 1 && (
+                              <button
+                                type="button"
+                                aria-label={`移除 ${displayName}`}
+                                title="从本次整理中移除"
+                                onClick={() => {
+                                  setRemovedIndices(prev => [...prev, entry.origIdx])
+                                  if (entry.listIdx <= safeSampleIndex && safeSampleIndex > 0) {
+                                    setSampleIndex(prev => Math.max(0, prev - 1))
+                                  }
+                                }}
+                                className="p-1 rounded text-[var(--fg-muted)] hover:text-[var(--status-err)] hover:bg-[var(--status-err-soft)] transition-colors shrink-0 cursor-pointer"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        )
+                      })}
+                      {filteredQueueEntries.length === 0 && (
+                        <div className="py-8 text-center text-xs text-[var(--fg-muted)]">
+                          没有匹配「{queueFilter}」的待整理项目
+                        </div>
+                      )}
+                    </div>
+                  </div>
                 ) : (
                   <>
+                    {/* 多文件模式：顶部极简样本切换条，支持快速切看任意文件预览而不挤占主体空间 */}
+                    {effectiveItems.length > 1 && (
+                      <div className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] px-2.5 py-1.5 text-[11px] shrink-0">
+                        <span className="text-[var(--fg-muted)] tabular-nums shrink-0 inline-flex items-center gap-1.5">
+                          <span>
+                            预览样本 {safeSampleIndex + 1} / {effectiveItems.length}
+                          </span>
+                          {livePreview.loading && <Loader2 className="h-3 w-3 animate-spin" />}
+                        </span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            aria-label="上一个预览样本"
+                            disabled={safeSampleIndex <= 0}
+                            onClick={() => setSampleIndex(i => Math.max(0, i - 1))}
+                            className="h-5 w-5 rounded inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                          >
+                            <ChevronLeft className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label="下一个预览样本"
+                            disabled={safeSampleIndex >= effectiveItems.length - 1}
+                            onClick={() => setSampleIndex(i => Math.min(effectiveItems.length - 1, i + 1))}
+                            className="h-5 w-5 rounded inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
+                          >
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
                     {/* 区块 1：紧凑媒体身份卡 */}
                     {(displayTitle || livePreview.parsed) && (
                       <div className="flex items-start gap-3">
@@ -1259,7 +1531,7 @@ export function ReorganizeDialog({
                             源文件
                           </span>
                           <span className="inline-flex items-center gap-1 font-mono text-[11px]">
-                            {(firstItem?.storage || 'local') === 'u115' ? (
+                            {(activeSampleItem?.storage || firstItem?.storage || 'local') === 'u115' ? (
                               <Cloud className="h-3 w-3 text-[var(--accent-text)]" />
                             ) : (
                               <HardDrive className="h-3 w-3" />
@@ -1394,59 +1666,54 @@ export function ReorganizeDialog({
                       </div>
                     )}
 
-                    {/* 批量文件队列清单 */}
-                    {effectiveItems.length > 1 && (
-                      <div className="pt-3 border-t border-[var(--mp-hairline)] flex-1 flex flex-col space-y-2 min-h-[120px]">
-                        <div className="text-[11.5px] font-medium text-[var(--fg-secondary)]">
-                          待整理项目列表（共 {effectiveItems.length} 项）
-                        </div>
-                        <div className="max-h-48 overflow-y-auto space-y-1 pr-0.5">
-                          {effectiveItems.map((it, idx) => (
-                            <div
-                              key={`${it.path}-${idx}`}
-                              className="rounded-md bg-[var(--bg-surface)]/75 border border-[var(--border-hairline)] px-2.5 py-1.5 flex items-center gap-2 text-[11px] font-mono text-[var(--fg-secondary)]"
-                            >
-                              <span className="text-[11px] text-[var(--fg-muted)] tabular-nums w-4 shrink-0">
-                                {idx + 1}.
-                              </span>
-                              <span className="truncate" title={it.path}>
-                                {it.name || extractBaseName(it.path)}
-                              </span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
                   </>
                 )}
+                </div>
               </div>
             </div>
           </DialogBody>
 
-          <DialogFooter>
+          <DialogFooter className="flex-wrap justify-between gap-2">
             <Button variant="ghost" size="sm" disabled={transferMut.isPending} onClick={() => onOpenChange(false)}>
               取消
             </Button>
-            {isBatchOrDirMode && (
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {isBatchOrDirMode && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  loading={transferMut.isPending && transferMut.variables?.preview === true}
+                  disabled={effectiveItems.length === 0 || transferMut.isPending}
+                  onClick={() => transferMut.mutate({ preview: true })}
+                >
+                  预览全部文件
+                </Button>
+              )}
               <Button
                 variant="secondary"
                 size="sm"
-                loading={transferMut.isPending && transferMut.variables === true}
+                loading={transferMut.isPending && transferMut.variables?.background === true}
                 disabled={effectiveItems.length === 0 || transferMut.isPending}
-                onClick={() => transferMut.mutate(true)}
+                title="加入整理列表并在后台顺序整理，立即关闭弹窗"
+                onClick={() => transferMut.mutate({ preview: false, background: true })}
               >
-                预览全部文件
+                <ListOrdered className="h-3.5 w-3.5" />
+                加入整理队列
               </Button>
-            )}
-            <Button
-              variant="primary"
-              size="sm"
-              loading={transferMut.isPending && transferMut.variables === false}
-              disabled={effectiveItems.length === 0 || transferMut.isPending}
-              onClick={() => transferMut.mutate(false)}
-            >
-              执行整理
-            </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                loading={
+                  transferMut.isPending &&
+                  transferMut.variables?.preview === false &&
+                  !transferMut.variables?.background
+                }
+                disabled={effectiveItems.length === 0 || transferMut.isPending}
+                onClick={() => transferMut.mutate({ preview: false, background: false })}
+              >
+                执行整理
+              </Button>
+            </div>
           </DialogFooter>
         </DialogContent>
       </Dialog>

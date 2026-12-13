@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import HistoryPage from './HistoryPage'
@@ -102,5 +102,101 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     expect(screen.getAllByText('S01E05').length).toBeGreaterThanOrEqual(1)
 
     getSpy.mockRestore()
+  })
+
+  it('批量重新整理不沿用首条旧 TMDB ID、季号与指定集数，支持右栏独立列表与后台加入整理队列', async () => {
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'history/transfer') {
+        return {
+          success: true,
+          data: {
+            list: [
+              {
+                id: 301,
+                src: '/media/Raw/Anime/Show.S01E01.mkv',
+                src_storage: 'local',
+                dest: '/media/TV/Wrong/S01E01.mkv',
+                dest_storage: 'u115',
+                type: '电视剧',
+                title: 'Kimi ga Shinu made Koi wo Shitai',
+                tmdbid: 338046,
+                seasons: 'S01',
+                episodes: 'E01',
+                mode: 'move',
+                status: true,
+              },
+              {
+                id: 302,
+                src: '/media/Raw/Anime/Show.S01E02.mkv',
+                src_storage: 'local',
+                dest: '/media/TV/Wrong/S01E02.mkv',
+                dest_storage: 'u115',
+                type: '电视剧',
+                title: 'Kimi ga Shinu made Koi wo Shitai',
+                tmdbid: 338046,
+                seasons: 'S01',
+                episodes: 'E02',
+                mode: 'move',
+                status: true,
+              },
+            ],
+            total: 2,
+          },
+        }
+      }
+      if (path === 'transfer/queue') return []
+      if (path === 'transfer/name') return { success: true, data: { name: '' } }
+      return { data: [] }
+    })
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({
+      success: true,
+      message: '已添加 2 项到整理列表，正在后台顺序整理',
+      data: { background: true, queued: 2 },
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <HistoryPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findAllByText('Kimi ga Shinu made Koi wo Shitai')).toBeTruthy()
+    const checkboxes = screen.getAllByRole('checkbox')
+    fireEvent.click(checkboxes[1])
+    fireEvent.click(checkboxes[2])
+    fireEvent.click(screen.getByRole('button', { name: /重新整理/ }))
+
+    const dialog = await screen.findByRole('dialog')
+    // 批量重新整理不沿用首条旧 TMDB ID、季号与集数
+    expect(within(dialog).queryByDisplayValue('338046')).toBeNull()
+    expect(within(dialog).queryByDisplayValue('01')).toBeNull()
+    // 多文件右栏采用独立「实时预览 / 待整理 (2)」标签页，点击可完整查看待整理清单
+    const queueTab = within(dialog).getByRole('tab', { name: /待整理 \(2\)/ })
+    fireEvent.click(queueTab)
+    expect(within(dialog).getByTestId('reorganize-queue-list')).toBeTruthy()
+    expect(within(dialog).getByText('Show.S01E02.mkv')).toBeTruthy()
+
+    // 点击「加入整理队列」以 background: true 后台整理，提交时不锁死旧 ID
+    fireEvent.click(within(dialog).getByRole('button', { name: /加入整理队列/ }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith(
+        'transfer/manual',
+        expect.objectContaining({
+          background: true,
+          tmdbid: undefined,
+          media_id: undefined,
+          season: undefined,
+          episodes: undefined,
+          episode_detail: undefined,
+          logids: [301, 302],
+        }),
+      )
+    })
+
+    getSpy.mockRestore()
+    postSpy.mockRestore()
   })
 })

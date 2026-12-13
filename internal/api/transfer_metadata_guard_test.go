@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/api"
 	"github.com/4Nest/moviepilot-neo-go/internal/auth"
@@ -661,5 +662,140 @@ func TestManualTransferCloud115ToCloud115AutoFileIDSizeAndCompanionSubs(t *testi
 	if len(rows) != 1 || !rows[0].Status || rows[0].Size != realSize {
 		t.Fatalf("cloud_rename_move 历史应记录真实字节数 %d，实际=%+v", realSize, rows)
 	}
+}
+
+func TestManualTransferBackgroundQueue(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	srcDir := filepath.Join(tmpDir, "downloads")
+	destDir := filepath.Join(tmpDir, "library")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	src1 := filepath.Join(srcDir, "Frieren.S01E01.1080p.WEB-DL.mkv")
+	src2 := filepath.Join(srcDir, "Frieren.S01E02.1080p.WEB-DL.mkv")
+	if err := os.WriteFile(src1, []byte("episode-1-payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(src2, []byte("episode-2-payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	boot := &config.BootstrapConfig{
+		ProjectName:                      "MoviePilot",
+		Host:                             "127.0.0.1",
+		Port:                             3822,
+		ConfigDir:                        tmpDir,
+		LogDir:                           filepath.Join(tmpDir, "logs"),
+		DBType:                           "sqlite",
+		DBSQLitePath:                     filepath.Join(tmpDir, "bg.db"),
+		DBWALEnable:                      true,
+		SecretKey:                        "bg_queue_secret_key_001",
+		ResourceSecretKey:                "bg_queue_res_secret_001",
+		APIToken:                         "bg_queue_api_token",
+		Superuser:                        "admin",
+		SuperuserPassword:                "Admin@2026!",
+		AccessTokenExpireMinutes:         60,
+		ResourceAccessTokenExpireSeconds: 1800,
+	}
+	database, err := db.Open(ctx, db.Config{Type: "sqlite", SQLitePath: boot.DBSQLitePath, WALEnable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	cfgMgr := config.NewManager(boot, database)
+	logMgr, err := logging.NewManager(logging.Config{LogDir: boot.LogDir, DefaultLevel: "INFO"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logMgr.Close(ctx)
+	bus := eventbus.New(32)
+	defer bus.Close()
+	authSvc := auth.NewService(boot, database, logMgr, nil, nil)
+	if err := authSvc.EnsureDefaultAdmin(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	engine := metainfo.NewEngine(metainfo.ParseOptions{})
+	gw := &guardStubMetaGateway{
+		media: &domain.MediaInfo{
+			Title:    "葬送的芙莉莲",
+			Year:     "2023",
+			Type:     domain.MediaTypeTV,
+			TMDBID:   209867,
+			Category: "日番",
+		},
+	}
+	mediaChain := chain.NewMediaChain(engine, gw)
+	tc := chain.NewTransferChain(chain.TransferChainDeps{
+		Projector: domain.PathProjector{
+			LocalRoot: destDir,
+			CloudRoot: "/media",
+			StrmRoot:  filepath.Join(tmpDir, "strm"),
+		},
+		StrmWriter:   &guardMockStrmWriter{},
+		StrmStore:    database,
+		HistoryStore: chain.NewDBTransferHistoryStore(database),
+		Events:       bus,
+	})
+	defer tc.Close()
+
+	srv := api.NewServer(api.Dependencies{
+		Config:        cfgMgr,
+		DB:            database,
+		Logs:          logMgr,
+		Cache:         cache.NewShardedLRU(128, 4),
+		Bus:           bus,
+		Auth:          authSvc,
+		Recognizer:    engine,
+		MediaChain:    mediaChain,
+		TransferChain: tc,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	tok := loginTestToken(t, ts.URL, "admin", "Admin@2026!")
+
+	// 提交 background=true 后台整理：HTTP 立即返回受理 2 项
+	_, respBody := doAuthedJSON(t, http.MethodPost, ts.URL+"/api/v1/transfer/manual", tok, map[string]any{
+		"fileitems": []map[string]any{
+			{"storage": "local", "path": src1, "name": filepath.Base(src1)},
+			{"storage": "local", "path": src2, "name": filepath.Base(src2)},
+		},
+		"src_storage":    "local",
+		"target_storage": "local",
+		"dest_root":      destDir,
+		"transfer_type":  "copy",
+		"background":     true,
+	})
+	var resp struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+		Data    struct {
+			Background bool `json:"background"`
+			Queued     int  `json:"queued"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(respBody, &resp); err != nil || !resp.Success || !resp.Data.Background || resp.Data.Queued != 2 {
+		t.Fatalf("background 整理响应异常: err=%v body=%s", err, string(respBody))
+	}
+
+	// 轮询等待后台协程顺序完成 2 项整理并清空队列
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		rows, _, _ := database.ListTransferHistory(ctx, "葬送的芙莉莲", nil, 1, 10)
+		if len(rows) == 2 && len(tc.ActiveTasks()) == 0 {
+			if !rows[0].Status || !rows[1].Status {
+				t.Fatalf("后台整理历史状态应全部成功: %+v", rows)
+			}
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	rows, _, _ := database.ListTransferHistory(ctx, "葬送的芙莉莲", nil, 1, 10)
+	t.Fatalf("等待后台整理完成超时: history=%d active=%d", len(rows), len(tc.ActiveTasks()))
 }
 

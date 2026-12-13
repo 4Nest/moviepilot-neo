@@ -439,17 +439,76 @@ func (c *TransferChain) acquireUploadSlot(ctx context.Context) (func(), error) {
 	}
 }
 
-// ActiveTasks 返回当前正在执行、上传或延迟等待秒传的整理任务队列快照（按开始时间稳定排序）。
+// BackgroundContext 返回整理链长生命周期后台上下文（仅在服务优雅停机时取消，不受 HTTP 请求断开影响）。
+func (c *TransferChain) BackgroundContext() context.Context {
+	if c == nil || c.bgCtx == nil {
+		return context.Background()
+	}
+	return c.bgCtx
+}
+
+// EnqueuePendingTask 将尚未进入 Execute 阶段的后台整理项预先注册到活跃整理队列中，便于前端实时展示排队状态并支持取消。
+func (c *TransferChain) EnqueuePendingTask(key string, task ActiveTransferTask, cancel context.CancelFunc) {
+	if c == nil || strings.TrimSpace(key) == "" {
+		return
+	}
+	task.Key = key
+	if strings.TrimSpace(task.State) == "" {
+		task.State = "queued"
+	}
+	if strings.TrimSpace(task.StageLabel) == "" {
+		task.StageLabel = "排队等待整理"
+	}
+	if strings.TrimSpace(task.StartedAt) == "" {
+		task.StartedAt = time.Now().Format("2006-01-02 15:04:05")
+	}
+	c.mu.Lock()
+	if c.active == nil {
+		c.active = make(map[string]ActiveTransferTask)
+	}
+	if c.controls == nil {
+		c.controls = make(map[string]*activeTaskControl)
+	}
+	c.active[key] = task
+	if cancel != nil {
+		c.controls[key] = &activeTaskControl{cancel: cancel}
+	}
+	c.mu.Unlock()
+}
+
+// UpdatePendingTask 更新已注册排队任务的状态与展示信息（如切换至识别元数据阶段）。
+func (c *TransferChain) UpdatePendingTask(key string, fn func(*ActiveTransferTask)) {
+	if c == nil || strings.TrimSpace(key) == "" || fn == nil {
+		return
+	}
+	c.updateActive(key, fn)
+}
+
+// RemovePendingTask 从活跃整理队列移除预注册的排队占位任务（交由 Execute 接管或任务被取消/失败时调用）。
+func (c *TransferChain) RemovePendingTask(key string) {
+	if c == nil || strings.TrimSpace(key) == "" {
+		return
+	}
+	c.trackEnd(key)
+}
+
+// ActiveTasks 返回当前正在执行、上传或延迟等待秒传的整理任务队列快照（按开始时间与 Key 稳定排序）。
 func (c *TransferChain) ActiveTasks() []ActiveTransferTask {
 	if c == nil {
 		return nil
 	}
 	c.mu.RLock()
-	defer c.mu.RUnlock()
 	out := make([]ActiveTransferTask, 0, len(c.active))
 	for _, t := range c.active {
 		out = append(out, t)
 	}
+	c.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].StartedAt != out[j].StartedAt {
+			return out[i].StartedAt < out[j].StartedAt
+		}
+		return out[i].Key < out[j].Key
+	})
 	return out
 }
 

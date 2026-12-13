@@ -1699,6 +1699,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		LogID                 int64            `json:"logid"`
 		LogIDs                []int64          `json:"logids"`
 		Reorganize            bool             `json:"reorganize"`
+		Background            bool             `json:"background"`
 		DryRun                bool             `json:"dry_run"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
@@ -1827,7 +1828,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		metaErr     error
 	}
 
-	resolveRelPath := func(srcPath string) manualResolveResult {
+	resolveRelPath := func(runCtx context.Context, srcPath string) manualResolveResult {
 		isBlurayDir := chain.IsLocalBlurayDir(srcPath)
 		dirChain := extractDirChain(srcPath)
 		baseName := filepath.Base(srcPath)
@@ -1839,7 +1840,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		//    若调用方显式指定了 tmdbid/doubanid/bangumiid，则精准刮削对应词条。
 		if explicitExternalID {
 			if s.deps.Recognizer != nil {
-				parsed, _ = s.deps.Recognizer.Parse(ctx, baseName, "", dirChain, !isBlurayDir)
+				parsed, _ = s.deps.Recognizer.Parse(runCtx, baseName, "", dirChain, !isBlurayDir)
 			}
 			if s.deps.Metadata != nil {
 				hintType := domain.NormalizeMediaType(req.MediaType)
@@ -1850,7 +1851,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				if req.Season != nil && *req.Season > 0 {
 					scrapeSeason = *req.Season
 				}
-				qCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				qCtx, cancel := context.WithTimeout(runCtx, 20*time.Second)
 				res, err := s.deps.Metadata.Scrape(qCtx, metadata.ScrapeQuery{
 					TMDBID:        req.TMDBID,
 					DoubanID:      strings.TrimSpace(req.DoubanID),
@@ -1871,11 +1872,11 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		} else if s.deps.MediaChain != nil {
-			qCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			qCtx, cancel := context.WithTimeout(runCtx, 20*time.Second)
 			parsed, media, metaErr = s.deps.MediaChain.Recognize(qCtx, baseName, "", dirChain, !isBlurayDir)
 			cancel()
 		} else if s.deps.Recognizer != nil {
-			parsed, _ = s.deps.Recognizer.Parse(ctx, baseName, "", dirChain, !isBlurayDir)
+			parsed, _ = s.deps.Recognizer.Parse(runCtx, baseName, "", dirChain, !isBlurayDir)
 		}
 
 		// 在合成兜底 MediaInfo 前检查是否真正命中有效外部元数据 ID
@@ -1941,7 +1942,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			if ext == "" {
 				ext = ".mkv"
 			}
-			tpl := s.loadConfiguredRenameFormat(ctx, mType)
+			tpl := s.loadConfiguredRenameFormat(runCtx, mType)
 			ctxMap := metainfo.BuildRenameContext(parsed, media, ext)
 			rendered, rerr := metainfo.RenderRenamePath(tpl, ctxMap, "")
 			if rerr != nil || strings.TrimSpace(rendered) == "" {
@@ -1954,7 +1955,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if rerr == nil && strings.TrimSpace(rendered) != "" {
-				useTypeDir, useCatDir := s.resolveDirectoryFolderFlags(ctx, destRoot, req.LibraryTypeFolder, req.LibraryCategoryFolder)
+				useTypeDir, useCatDir := s.resolveDirectoryFolderFlags(runCtx, destRoot, req.LibraryTypeFolder, req.LibraryCategoryFolder)
 				rawTarget = applyFolderPrefixes(rendered, mType, media.Category, useTypeDir, useCatDir)
 			}
 		}
@@ -1986,7 +1987,7 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		previewItems := make([]map[string]any, 0, len(items))
 		usedPreviewTargets := make(map[string]int, len(items))
 		for _, it := range items {
-			resolved := resolveRelPath(it.Path)
+			resolved := resolveRelPath(ctx, it.Path)
 			rawTarget := resolved.rawTarget
 			if resolved.isBlurayDir {
 				rawTarget = dedupManualBlurayRelPath(rawTarget, usedPreviewTargets)
@@ -2057,280 +2058,441 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 	if overwriteMode == "" {
 		overwriteMode = s.resolveDirectoryOverwriteMode(ctx, destRoot)
 	}
-	usedManualCompanions := make(map[string]bool, len(items)*2)
-	usedManualBlurayTargets := make(map[string]int, len(items))
-	cloudDirItemsCache := make(map[string][]cloud115.FileItem)
-	loadCloudDirItems := func(cloudFilePath string) []cloud115.FileItem {
-		if s.deps.Cloud115 == nil || strings.TrimSpace(cloudFilePath) == "" {
-			return nil
-		}
-		normFile := path.Clean("/" + strings.TrimLeft(strings.TrimSpace(cloudFilePath), "/"))
-		normDir := path.Dir(normFile)
-		if normDir == "." || normDir == "" {
-			normDir = "/"
-		}
-		if cached, ok := cloudDirItemsCache[normDir]; ok {
-			return cached
-		}
-		var dirID string
-		if normDir == "/" {
-			dirID = "0"
-		} else if dirItem, err := s.deps.Cloud115.GetItemStrict(ctx, normDir); err == nil && dirItem != nil {
-			dirID = strings.TrimSpace(dirItem.FileID)
-		}
-		if dirID == "" {
-			cloudDirItemsCache[normDir] = nil
-			return nil
-		}
-		list, err := s.deps.Cloud115.ListDir(ctx, domain.QoSP1Transfer, dirID, normDir)
-		if err != nil {
-			cloudDirItemsCache[normDir] = nil
-			return nil
-		}
-		cloudDirItemsCache[normDir] = list
-		return list
-	}
-	outcomes := make([]*chain.TransferOutcome, 0, len(items))
-	newTransferIDs := make(map[int64]bool, len(items))
-	var failedMsgs []string
-	if len(items) > 1 && s.deps.TransferChain != nil {
-		endBatch := s.deps.TransferChain.BeginBatchScope()
-		defer endBatch()
-	}
-	for _, it := range items {
-		srcStorage := strings.ToLower(strings.TrimSpace(it.Storage))
-		if srcStorage == "" {
-			srcStorage = "local"
-		}
-		resolved := resolveRelPath(it.Path)
-		rawTarget := resolved.rawTarget
-		parsed := resolved.parsed
-		media := resolved.media
-		isBlurayDir := resolved.isBlurayDir
-		rawMode := strings.ToLower(strings.TrimSpace(req.TransferType))
-		mode := resolveManualTransferMode(srcStorage, destStorage, rawMode)
-		season := 0
-		hasSeason := false
-		if req.Season != nil && *req.Season >= 0 {
-			season = *req.Season
-			hasSeason = true
-		} else if parsed != nil && parsed.BeginSeason != nil && *parsed.BeginSeason >= 0 {
-			season = *parsed.BeginSeason
-			hasSeason = true
-		} else if media != nil && media.Type == domain.MediaTypeTV && !isBlurayDir {
-			// 绝对集番剧等缺省季号的剧集在重命名模板中默认归入 Season 01，同步写入 S01
-			season = 1
-			hasSeason = true
-		}
-		var episodes []int
-		if parsed != nil {
-			if len(parsed.EpisodeList) > 0 {
-				episodes = append([]int(nil), parsed.EpisodeList...)
-			} else if parsed.BeginEpisode != nil {
-				start := *parsed.BeginEpisode
-				end := start
-				if parsed.EndEpisode != nil && *parsed.EndEpisode >= start {
-					end = *parsed.EndEpisode
-				}
-				for ep := start; ep <= end; ep++ {
-					episodes = append(episodes, ep)
-				}
-			}
-		} else if len(req.Episodes) > 0 {
-			episodes = append([]int(nil), req.Episodes...)
-		}
-		remoteFileID := strings.TrimSpace(it.FileID)
-		fileSize := it.Size
-		var cloudDirItems []cloud115.FileItem
-		if srcStorage == "local" {
-			if isBlurayDir {
-				fileSize = chain.CalcBlurayDirSize(it.Path)
-			} else if fi, serr := os.Stat(it.Path); serr == nil && !fi.IsDir() {
-				fileSize = fi.Size()
-			}
-		} else if (srcStorage == "u115" || srcStorage == "115") && s.deps.Cloud115 != nil && strings.TrimSpace(it.Path) != "" {
-			cloudDirItems = loadCloudDirItems(it.Path)
-			if remoteFileID == "" || fileSize <= 0 {
-				targetBase := path.Base(path.Clean("/" + strings.TrimLeft(strings.TrimSpace(it.Path), "/")))
-				for _, ci := range cloudDirItems {
-					if ci.IsDir {
-						continue
-					}
-					if strings.EqualFold(ci.Name, targetBase) || (remoteFileID != "" && ci.FileID == remoteFileID) {
-						if remoteFileID == "" && strings.TrimSpace(ci.FileID) != "" {
-							remoteFileID = strings.TrimSpace(ci.FileID)
-						}
-						if fileSize <= 0 && ci.Size > 0 {
-							fileSize = ci.Size
-						}
-						break
-					}
-				}
-			}
-			if (remoteFileID == "" || fileSize <= 0) {
-				if item, ierr := s.deps.Cloud115.GetItemStrict(ctx, it.Path); ierr == nil && item != nil {
-					if fileSize <= 0 && item.Size > 0 {
-						fileSize = item.Size
-					}
-					if remoteFileID == "" && strings.TrimSpace(item.FileID) != "" {
-						remoteFileID = strings.TrimSpace(item.FileID)
-					}
-				}
-			}
-		}
-		// 硬护栏：实际执行整理且未命中任何有效外部元数据 ID（且未由调用方显式指定外部 ID）时，
-		// 严禁静默降级用裸文件名上传 115 或写入媒体库/STRM，拦截为整理失败并写入 status=0 历史。
-		if !resolved.recognized && !explicitExternalID {
-			reason := "元数据识别失败或超时，已阻止未识别文件名入库"
-			if resolved.metaErr != nil {
-				reason = fmt.Sprintf("元数据识别失败或超时，已阻止未识别文件名入库（%v）", resolved.metaErr)
-			}
-			blockedTask := chain.TransferTask{
-				Mode:            mode,
-				SrcStorage:      srcStorage,
-				SrcPath:         it.Path,
-				SrcRemoteFileID: remoteFileID,
-				DestStorage:     destStorage,
-				DestRoot:        destRoot,
-				StorageSlug:     "u115",
-				Parsed:          parsed,
-				Media:           media,
-				SubscribeID:     req.SubscribeID,
-				Season:          season,
-				HasSeason:       hasSeason,
-				Episodes:        episodes,
-				EpisodeGroup:    episodeGroup,
-				FileSize:        fileSize,
-				DownloadHash:    strings.ToLower(strings.TrimSpace(req.DownloadHash)),
-				ReplaceLogIDs:   oldLogIDs,
-			}
-			tid := s.deps.TransferChain.RecordBlockedFailure(ctx, blockedTask, reason)
-			if tid == 0 && s.deps.DB != nil {
-				if histID, herr := recordBlockedTransferHistoryFallback(ctx, s.deps.DB, blockedTask, reason); herr == nil {
-					tid = histID
-				}
-			}
-			if tid > 0 {
-				newTransferIDs[tid] = true
-			}
-			if transferLog != nil {
-				transferLog.ErrorContext(ctx, fmt.Sprintf("手动整理已拦截：%s（%s）", filepath.Base(it.Path), reason),
-					"src", it.Path, "src_storage", srcStorage, "dest_storage", destStorage, "transfer_id", tid, "error", reason)
-			}
-			failedMsgs = append(failedMsgs, filepath.Base(it.Path)+": "+reason)
-			continue
-		}
 
-		if isBlurayDir {
-			rawTarget = dedupManualBlurayRelPath(rawTarget, usedManualBlurayTargets)
-		}
-		relPath, err := domain.NewMediaRelPath(rawTarget)
-		if err != nil {
-			failedMsgs = append(failedMsgs, filepath.Base(it.Path)+": "+err.Error())
-			if transferLog != nil {
-				transferLog.ErrorContext(ctx, fmt.Sprintf("手动整理路径校验失败：%s（%s）", filepath.Base(it.Path), err.Error()),
-					"src", it.Path, "raw_target", rawTarget, "error", err.Error())
+	type manualBatchSummary struct {
+		outcomes           []*chain.TransferOutcome
+		failedMsgs         []string
+		rapidCount         int
+		queuedWaitingCount int
+		queuedUploadCount  int
+		cancelledCount     int
+	}
+
+	// 若未目录展开且前端按条传入等长 logids，按索引精准绑定旧历史 ID，避免单项被取消/失败时误删其他旧记录
+	perItemOldLogID := !dirExpanded && len(req.LogIDs) == len(items) && len(items) > 1
+
+	executeBatch := func(runCtx context.Context, queueKeys []string, itemCtxs []context.Context, itemCancels []context.CancelFunc) manualBatchSummary {
+		usedManualCompanions := make(map[string]bool, len(items)*2)
+		usedManualBlurayTargets := make(map[string]int, len(items))
+		cloudDirItemsCache := make(map[string][]cloud115.FileItem)
+		loadCloudDirItems := func(cloudFilePath string) []cloud115.FileItem {
+			if s.deps.Cloud115 == nil || strings.TrimSpace(cloudFilePath) == "" {
+				return nil
 			}
-			continue
+			normFile := path.Clean("/" + strings.TrimLeft(strings.TrimSpace(cloudFilePath), "/"))
+			normDir := path.Dir(normFile)
+			if normDir == "." || normDir == "" {
+				normDir = "/"
+			}
+			if cached, ok := cloudDirItemsCache[normDir]; ok {
+				return cached
+			}
+			var dirID string
+			if normDir == "/" {
+				dirID = "0"
+			} else if dirItem, err := s.deps.Cloud115.GetItemStrict(runCtx, normDir); err == nil && dirItem != nil {
+				dirID = strings.TrimSpace(dirItem.FileID)
+			}
+			if dirID == "" {
+				cloudDirItemsCache[normDir] = nil
+				return nil
+			}
+			list, err := s.deps.Cloud115.ListDir(runCtx, domain.QoSP1Transfer, dirID, normDir)
+			if err != nil {
+				cloudDirItemsCache[normDir] = nil
+				return nil
+			}
+			cloudDirItemsCache[normDir] = list
+			return list
 		}
-		var strategyOverride domain.NonRapidStrategy
-		if strings.TrimSpace(req.NonRapidStrategy) != "" {
-			strategyOverride = domain.NormalizeNonRapidStrategy(req.NonRapidStrategy)
+		outcomes := make([]*chain.TransferOutcome, 0, len(items))
+		newTransferIDs := make(map[int64]bool, len(items))
+		handledOldLogIDs := make([]int64, 0, len(oldLogIDs))
+		var failedMsgs []string
+		cancelledCount := 0
+		if len(items) > 1 && s.deps.TransferChain != nil {
+			endBatch := s.deps.TransferChain.BeginBatchScope()
+			defer endBatch()
 		}
-		var companions []chain.CompanionFile
-		if srcStorage == "local" && !isBlurayDir {
-			companions = chain.CollectLocalCompanionFiles(it.Path, it.SearchRoot, relPath.Base(), usedManualCompanions)
-		} else if (srcStorage == "u115" || srcStorage == "115") && !isBlurayDir && len(cloudDirItems) > 0 {
-			cloudEntries := make([]chain.CloudCompanionEntry, 0, len(cloudDirItems))
-			for _, ci := range cloudDirItems {
-				cloudEntries = append(cloudEntries, chain.CloudCompanionEntry{
-					Name:         ci.Name,
-					Path:         ci.Path,
-					RemoteFileID: ci.FileID,
-					Size:         ci.Size,
-					IsDir:        ci.IsDir,
+		defer func() {
+			for i, qk := range queueKeys {
+				if qk != "" && s.deps.TransferChain != nil {
+					s.deps.TransferChain.RemovePendingTask(qk)
+				}
+				if i < len(itemCancels) && itemCancels[i] != nil {
+					itemCancels[i]()
+				}
+			}
+		}()
+
+		for idx, it := range items {
+			var qKey string
+			if idx < len(queueKeys) {
+				qKey = queueKeys[idx]
+			}
+			itemCtx := runCtx
+			if idx < len(itemCtxs) && itemCtxs[idx] != nil {
+				itemCtx = itemCtxs[idx]
+			}
+			// 若该排队项在等待期间已被用户从队列取消，或服务停机，立即清理占位并跳过
+			if itemCtx.Err() != nil {
+				cancelledCount++
+				if qKey != "" && s.deps.TransferChain != nil {
+					s.deps.TransferChain.RemovePendingTask(qKey)
+				}
+				if transferLog != nil {
+					transferLog.InfoContext(runCtx, fmt.Sprintf("已跳过已取消的整理队列项：%s", filepath.Base(it.Path)),
+						"src", it.Path)
+				}
+				continue
+			}
+			if qKey != "" && s.deps.TransferChain != nil {
+				s.deps.TransferChain.UpdatePendingTask(qKey, func(t *chain.ActiveTransferTask) {
+					t.State = "running"
+					t.StageLabel = "识别元数据"
 				})
 			}
-			companions = chain.CollectCloudCompanionFiles(it.Path, relPath.Base(), cloudEntries, usedManualCompanions)
-		}
-		asyncUpload := !isBlurayDir && (mode == chain.TransferModeLocalUpload115 || mode == chain.TransferModeLocalRapid115)
-		outcome, err := s.deps.TransferChain.Execute(ctx, chain.TransferTask{
-			Mode:                     mode,
-			OverwriteMode:            overwriteMode,
-			CompanionFiles:           companions,
-			SrcStorage:               srcStorage,
-			SrcPath:                  it.Path,
-			SrcRemoteFileID:          remoteFileID,
-			DestStorage:              destStorage,
-			DestRoot:                 destRoot,
-			StorageSlug:              "u115",
-			MediaRelPath:             relPath,
-			Parsed:                   parsed,
-			Media:                    media,
-			SubscribeID:              req.SubscribeID,
-			Season:                   season,
-			HasSeason:                hasSeason,
-			Episodes:                 episodes,
-			EpisodeGroup:             episodeGroup,
-			FileSize:                 fileSize,
-			DownloadHash:             strings.ToLower(strings.TrimSpace(req.DownloadHash)),
-			NonRapidStrategyOverride: strategyOverride,
-			AsyncUpload:              asyncUpload,
-			ReplaceLogIDs:            oldLogIDs,
-		})
-		if outcome != nil && outcome.TransferID > 0 {
-			newTransferIDs[outcome.TransferID] = true
-		}
-		if err != nil {
-			failedMsgs = append(failedMsgs, filepath.Base(it.Path)+": "+err.Error())
-			continue
-		}
-		outcomes = append(outcomes, outcome)
-	}
 
-	// 重新整理收尾：若前端传入了原历史 logid/logids，显式清理旧记录（与底层按 src 去重双保险）
-	if len(oldLogIDs) > 0 && s.deps.DB != nil && len(newTransferIDs) > 0 {
-		for _, oldID := range oldLogIDs {
-			if !newTransferIDs[oldID] {
-				_ = s.deps.DB.DeleteTransferHistory(ctx, oldID)
+			itemReplaceLogIDs := oldLogIDs
+			if perItemOldLogID && req.LogIDs[idx] > 0 {
+				itemReplaceLogIDs = []int64{req.LogIDs[idx]}
+			}
+
+			srcStorage := strings.ToLower(strings.TrimSpace(it.Storage))
+			if srcStorage == "" {
+				srcStorage = "local"
+			}
+			resolved := resolveRelPath(itemCtx, it.Path)
+			if itemCtx.Err() != nil {
+				cancelledCount++
+				if qKey != "" && s.deps.TransferChain != nil {
+					s.deps.TransferChain.RemovePendingTask(qKey)
+				}
+				continue
+			}
+			rawTarget := resolved.rawTarget
+			parsed := resolved.parsed
+			media := resolved.media
+			isBlurayDir := resolved.isBlurayDir
+			rawMode := strings.ToLower(strings.TrimSpace(req.TransferType))
+			mode := resolveManualTransferMode(srcStorage, destStorage, rawMode)
+			season := 0
+			hasSeason := false
+			if req.Season != nil && *req.Season >= 0 {
+				season = *req.Season
+				hasSeason = true
+			} else if parsed != nil && parsed.BeginSeason != nil && *parsed.BeginSeason >= 0 {
+				season = *parsed.BeginSeason
+				hasSeason = true
+			} else if media != nil && media.Type == domain.MediaTypeTV && !isBlurayDir {
+				// 绝对集番剧等缺省季号的剧集在重命名模板中默认归入 Season 01，同步写入 S01
+				season = 1
+				hasSeason = true
+			}
+			var episodes []int
+			if parsed != nil {
+				if len(parsed.EpisodeList) > 0 {
+					episodes = append([]int(nil), parsed.EpisodeList...)
+				} else if parsed.BeginEpisode != nil {
+					start := *parsed.BeginEpisode
+					end := start
+					if parsed.EndEpisode != nil && *parsed.EndEpisode >= start {
+						end = *parsed.EndEpisode
+					}
+					for ep := start; ep <= end; ep++ {
+						episodes = append(episodes, ep)
+					}
+				}
+			} else if len(req.Episodes) > 0 {
+				episodes = append([]int(nil), req.Episodes...)
+			}
+			remoteFileID := strings.TrimSpace(it.FileID)
+			fileSize := it.Size
+			var cloudDirItems []cloud115.FileItem
+			if srcStorage == "local" {
+				if isBlurayDir {
+					fileSize = chain.CalcBlurayDirSize(it.Path)
+				} else if fi, serr := os.Stat(it.Path); serr == nil && !fi.IsDir() {
+					fileSize = fi.Size()
+				}
+			} else if (srcStorage == "u115" || srcStorage == "115") && s.deps.Cloud115 != nil && strings.TrimSpace(it.Path) != "" {
+				cloudDirItems = loadCloudDirItems(it.Path)
+				if remoteFileID == "" || fileSize <= 0 {
+					targetBase := path.Base(path.Clean("/" + strings.TrimLeft(strings.TrimSpace(it.Path), "/")))
+					for _, ci := range cloudDirItems {
+						if ci.IsDir {
+							continue
+						}
+						if strings.EqualFold(ci.Name, targetBase) || (remoteFileID != "" && ci.FileID == remoteFileID) {
+							if remoteFileID == "" && strings.TrimSpace(ci.FileID) != "" {
+								remoteFileID = strings.TrimSpace(ci.FileID)
+							}
+							if fileSize <= 0 && ci.Size > 0 {
+								fileSize = ci.Size
+							}
+							break
+						}
+					}
+				}
+				if remoteFileID == "" || fileSize <= 0 {
+					if item, ierr := s.deps.Cloud115.GetItemStrict(itemCtx, it.Path); ierr == nil && item != nil {
+						if fileSize <= 0 && item.Size > 0 {
+							fileSize = item.Size
+						}
+						if remoteFileID == "" && strings.TrimSpace(item.FileID) != "" {
+							remoteFileID = strings.TrimSpace(item.FileID)
+						}
+					}
+				}
+			}
+			// 硬护栏：实际执行整理且未命中任何有效外部元数据 ID（且未由调用方显式指定外部 ID）时，
+			// 严禁静默降级用裸文件名上传 115 或写入媒体库/STRM，拦截为整理失败并写入 status=0 历史。
+			if !resolved.recognized && !explicitExternalID {
+				reason := "元数据识别失败或超时，已阻止未识别文件名入库"
+				if resolved.metaErr != nil {
+					reason = fmt.Sprintf("元数据识别失败或超时，已阻止未识别文件名入库（%v）", resolved.metaErr)
+				}
+				blockedTask := chain.TransferTask{
+					Mode:            mode,
+					SrcStorage:      srcStorage,
+					SrcPath:         it.Path,
+					SrcRemoteFileID: remoteFileID,
+					DestStorage:     destStorage,
+					DestRoot:        destRoot,
+					StorageSlug:     "u115",
+					Parsed:          parsed,
+					Media:           media,
+					SubscribeID:     req.SubscribeID,
+					Season:          season,
+					HasSeason:       hasSeason,
+					Episodes:        episodes,
+					EpisodeGroup:    episodeGroup,
+					FileSize:        fileSize,
+					DownloadHash:    strings.ToLower(strings.TrimSpace(req.DownloadHash)),
+					ReplaceLogIDs:   itemReplaceLogIDs,
+				}
+				tid := s.deps.TransferChain.RecordBlockedFailure(itemCtx, blockedTask, reason)
+				if tid == 0 && s.deps.DB != nil {
+					if histID, herr := recordBlockedTransferHistoryFallback(itemCtx, s.deps.DB, blockedTask, reason); herr == nil {
+						tid = histID
+					}
+				}
+				if tid > 0 {
+					newTransferIDs[tid] = true
+					handledOldLogIDs = append(handledOldLogIDs, itemReplaceLogIDs...)
+				}
+				if qKey != "" && s.deps.TransferChain != nil {
+					s.deps.TransferChain.RemovePendingTask(qKey)
+				}
+				if transferLog != nil {
+					transferLog.ErrorContext(runCtx, fmt.Sprintf("手动整理已拦截：%s（%s）", filepath.Base(it.Path), reason),
+						"src", it.Path, "src_storage", srcStorage, "dest_storage", destStorage, "transfer_id", tid, "error", reason)
+				}
+				failedMsgs = append(failedMsgs, filepath.Base(it.Path)+": "+reason)
+				continue
+			}
+
+			if isBlurayDir {
+				rawTarget = dedupManualBlurayRelPath(rawTarget, usedManualBlurayTargets)
+			}
+			relPath, err := domain.NewMediaRelPath(rawTarget)
+			if err != nil {
+				if qKey != "" && s.deps.TransferChain != nil {
+					s.deps.TransferChain.RemovePendingTask(qKey)
+				}
+				failedMsgs = append(failedMsgs, filepath.Base(it.Path)+": "+err.Error())
+				if transferLog != nil {
+					transferLog.ErrorContext(runCtx, fmt.Sprintf("手动整理路径校验失败：%s（%s）", filepath.Base(it.Path), err.Error()),
+						"src", it.Path, "raw_target", rawTarget, "error", err.Error())
+				}
+				continue
+			}
+			var strategyOverride domain.NonRapidStrategy
+			if strings.TrimSpace(req.NonRapidStrategy) != "" {
+				strategyOverride = domain.NormalizeNonRapidStrategy(req.NonRapidStrategy)
+			}
+			var companions []chain.CompanionFile
+			if srcStorage == "local" && !isBlurayDir {
+				companions = chain.CollectLocalCompanionFiles(it.Path, it.SearchRoot, relPath.Base(), usedManualCompanions)
+			} else if (srcStorage == "u115" || srcStorage == "115") && !isBlurayDir && len(cloudDirItems) > 0 {
+				cloudEntries := make([]chain.CloudCompanionEntry, 0, len(cloudDirItems))
+				for _, ci := range cloudDirItems {
+					cloudEntries = append(cloudEntries, chain.CloudCompanionEntry{
+						Name:         ci.Name,
+						Path:         ci.Path,
+						RemoteFileID: ci.FileID,
+						Size:         ci.Size,
+						IsDir:        ci.IsDir,
+					})
+				}
+				companions = chain.CollectCloudCompanionFiles(it.Path, relPath.Base(), cloudEntries, usedManualCompanions)
+			}
+			// 交由 TransferChain.Execute 接管实时队列展示前先移除占位 key，避免整理列表出现重复两行
+			if qKey != "" && s.deps.TransferChain != nil {
+				s.deps.TransferChain.RemovePendingTask(qKey)
+			}
+			asyncUpload := !isBlurayDir && (mode == chain.TransferModeLocalUpload115 || mode == chain.TransferModeLocalRapid115)
+			outcome, err := s.deps.TransferChain.Execute(itemCtx, chain.TransferTask{
+				Mode:                     mode,
+				OverwriteMode:            overwriteMode,
+				CompanionFiles:           companions,
+				SrcStorage:               srcStorage,
+				SrcPath:                  it.Path,
+				SrcRemoteFileID:          remoteFileID,
+				DestStorage:              destStorage,
+				DestRoot:                 destRoot,
+				StorageSlug:              "u115",
+				MediaRelPath:             relPath,
+				Parsed:                   parsed,
+				Media:                    media,
+				SubscribeID:              req.SubscribeID,
+				Season:                   season,
+				HasSeason:                hasSeason,
+				Episodes:                 episodes,
+				EpisodeGroup:             episodeGroup,
+				FileSize:                 fileSize,
+				DownloadHash:             strings.ToLower(strings.TrimSpace(req.DownloadHash)),
+				NonRapidStrategyOverride: strategyOverride,
+				AsyncUpload:              asyncUpload,
+				ReplaceLogIDs:            itemReplaceLogIDs,
+			})
+			if outcome != nil && outcome.TransferID > 0 {
+				newTransferIDs[outcome.TransferID] = true
+				handledOldLogIDs = append(handledOldLogIDs, itemReplaceLogIDs...)
+			}
+			if err != nil {
+				failedMsgs = append(failedMsgs, filepath.Base(it.Path)+": "+err.Error())
+				continue
+			}
+			outcomes = append(outcomes, outcome)
+		}
+
+		// 重新整理收尾：若前端传入了原历史 logid/logids，显式清理已被替换的旧记录（与底层按 src 去重双保险）
+		cleanupIDs := oldLogIDs
+		if perItemOldLogID {
+			cleanupIDs = handledOldLogIDs
+		}
+		if len(cleanupIDs) > 0 && s.deps.DB != nil && len(newTransferIDs) > 0 {
+			seenDel := make(map[int64]bool, len(cleanupIDs))
+			for _, oldID := range cleanupIDs {
+				if oldID > 0 && !seenDel[oldID] && !newTransferIDs[oldID] {
+					seenDel[oldID] = true
+					_ = s.deps.DB.DeleteTransferHistory(runCtx, oldID)
+				}
 			}
 		}
-	}
 
-	rapidCount := 0
-	queuedWaitingCount := 0
-	queuedUploadCount := 0
-	for _, oc := range outcomes {
-		if oc == nil {
-			continue
+		summary := manualBatchSummary{
+			outcomes:       outcomes,
+			failedMsgs:     failedMsgs,
+			cancelledCount: cancelledCount,
 		}
-		if oc.Rapid {
-			rapidCount++
+		for _, oc := range outcomes {
+			if oc == nil {
+				continue
+			}
+			if oc.Rapid {
+				summary.rapidCount++
+			}
+			if oc.Queued {
+				if oc.QueueState == "waiting_rapid" {
+					summary.queuedWaitingCount++
+				} else {
+					summary.queuedUploadCount++
+				}
+			}
 		}
-		if oc.Queued {
-			if oc.QueueState == "waiting_rapid" {
-				queuedWaitingCount++
+
+		if transferLog != nil {
+			if len(outcomes) == 0 && cancelledCount == len(items) {
+				transferLog.InfoContext(runCtx, fmt.Sprintf("后台整理队列任务已全部取消（共 %d 项）", len(items)),
+					"total", len(items), "cancelled", cancelledCount, "span_ms", time.Since(manualStart).Milliseconds())
+			} else if len(outcomes) == 0 {
+				transferLog.ErrorContext(runCtx, fmt.Sprintf("手动整理全部失败（共 %d 项）：%s", len(items), strings.Join(failedMsgs, "; ")),
+					"total", len(items), "failed", len(failedMsgs), "span_ms", time.Since(manualStart).Milliseconds())
+			} else if len(failedMsgs) > 0 {
+				transferLog.WarnContext(runCtx, fmt.Sprintf("手动整理部分完成：成功 %d / 失败 %d", len(outcomes), len(failedMsgs)),
+					"total", len(items), "succeeded", len(outcomes), "failed", len(failedMsgs), "span_ms", time.Since(manualStart).Milliseconds())
+			} else if summary.queuedWaitingCount > 0 || summary.queuedUploadCount > 0 {
+				transferLog.InfoContext(runCtx, fmt.Sprintf("手动整理已受理：秒传 %d，延迟等待秒传 %d，后台上传 %d", summary.rapidCount, summary.queuedWaitingCount, summary.queuedUploadCount),
+					"total", len(items), "rapid", summary.rapidCount, "waiting_rapid", summary.queuedWaitingCount, "uploading", summary.queuedUploadCount, "span_ms", time.Since(manualStart).Milliseconds())
 			} else {
-				queuedUploadCount++
+				transferLog.InfoContext(runCtx, fmt.Sprintf("手动整理任务完成（共 %d 项全部成功，其中 115 秒传 %d 项）", len(outcomes), summary.rapidCount),
+					"total", len(items), "succeeded", len(outcomes), "rapid", summary.rapidCount, "span_ms", time.Since(manualStart).Milliseconds())
 			}
 		}
+		return summary
 	}
 
-	if transferLog != nil {
-		if len(outcomes) == 0 {
-			transferLog.ErrorContext(ctx, fmt.Sprintf("手动整理全部失败（共 %d 项）：%s", len(items), strings.Join(failedMsgs, "; ")),
-				"total", len(items), "failed", len(failedMsgs), "span_ms", time.Since(manualStart).Milliseconds())
-		} else if len(failedMsgs) > 0 {
-			transferLog.WarnContext(ctx, fmt.Sprintf("手动整理部分完成：成功 %d / 失败 %d", len(outcomes), len(failedMsgs)),
-				"total", len(items), "succeeded", len(outcomes), "failed", len(failedMsgs), "span_ms", time.Since(manualStart).Milliseconds())
-		} else if queuedWaitingCount > 0 || queuedUploadCount > 0 {
-			transferLog.InfoContext(ctx, fmt.Sprintf("手动整理已受理：秒传 %d，延迟等待秒传 %d，后台上传 %d", rapidCount, queuedWaitingCount, queuedUploadCount),
-				"total", len(items), "rapid", rapidCount, "waiting_rapid", queuedWaitingCount, "uploading", queuedUploadCount, "span_ms", time.Since(manualStart).Milliseconds())
-		} else {
-			transferLog.InfoContext(ctx, fmt.Sprintf("手动整理任务完成（共 %d 项全部成功，其中 115 秒传 %d 项）", len(outcomes), rapidCount),
-				"total", len(items), "succeeded", len(outcomes), "rapid", rapidCount, "span_ms", time.Since(manualStart).Milliseconds())
+	// 后台队列模式：立即将所有待整理项注册到活跃整理列表（支持整理页/顶栏实时进度与单项取消），随后异步顺序执行
+	if req.Background {
+		bgCtx := logging.WithTraceID(s.deps.TransferChain.BackgroundContext(), traceID)
+		queueKeys := make([]string, len(items))
+		itemCtxs := make([]context.Context, len(items))
+		itemCancels := make([]context.CancelFunc, len(items))
+		startedBase := time.Now()
+		rawMode := strings.ToLower(strings.TrimSpace(req.TransferType))
+
+		for i, it := range items {
+			srcStorage := strings.ToLower(strings.TrimSpace(it.Storage))
+			if srcStorage == "" {
+				srcStorage = "local"
+			}
+			qKey := fmt.Sprintf("manual:%s:%04d", traceID, i)
+			itemCtx, itemCancel := context.WithCancel(bgCtx)
+			queueKeys[i] = qKey
+			itemCtxs[i] = itemCtx
+			itemCancels[i] = itemCancel
+
+			title := strings.TrimSpace(it.Name)
+			if title == "" {
+				title = filepath.Base(it.Path)
+			}
+			totalBytes := it.Size
+			if totalBytes <= 0 && srcStorage == "local" {
+				if fi, serr := os.Stat(it.Path); serr == nil && !fi.IsDir() {
+					totalBytes = fi.Size()
+				}
+			}
+			mode := resolveManualTransferMode(srcStorage, destStorage, rawMode)
+			s.deps.TransferChain.EnqueuePendingTask(qKey, chain.ActiveTransferTask{
+				Key:         qKey,
+				Title:       title,
+				Src:         it.Path,
+				Mode:        string(mode),
+				State:       "queued",
+				StageLabel:  "等待整理",
+				TotalBytes:  totalBytes,
+				CanCancel:   true,
+				StartedAt:   startedBase.Add(time.Duration(i) * time.Millisecond).Format("2006-01-02 15:04:05.000"),
+				MediaType:   strings.TrimSpace(req.MediaType),
+				SrcStorage:  srcStorage,
+				DestStorage: destStorage,
+			}, itemCancel)
 		}
+
+		go func() {
+			_ = executeBatch(bgCtx, queueKeys, itemCtxs, itemCancels)
+		}()
+
+		writeJSON(w, http.StatusOK, APIResponse{
+			Success: true,
+			Message: fmt.Sprintf("已添加 %d 项到整理列表，正在后台顺序整理", len(items)),
+			Data: map[string]any{
+				"background": true,
+				"queued":     len(items),
+				"trace_id":   traceID,
+			},
+		})
+		return
 	}
+
+	summary := executeBatch(ctx, nil, nil, nil)
+	outcomes := summary.outcomes
+	failedMsgs := summary.failedMsgs
+	rapidCount := summary.rapidCount
+	queuedWaitingCount := summary.queuedWaitingCount
+	queuedUploadCount := summary.queuedUploadCount
 
 	if len(outcomes) == 0 {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: strings.Join(failedMsgs, "; "), Data: map[string]any{"trace_id": traceID}})
