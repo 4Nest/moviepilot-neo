@@ -277,6 +277,7 @@ type TorrentInfo struct {
 	DateElapsed          string   `json:"date_elapsed,omitempty"`
 	Freeleech            string   `json:"volume_factor,omitempty"`
 	FreeDate             string   `json:"freedate,omitempty"`
+	FreeDateDiff         string   `json:"freedate_diff,omitempty"`
 	UploadVolumeFactor   float64  `json:"uploadvolumefactor"`
 	DownloadVolumeFactor float64  `json:"downloadvolumefactor"`
 	HitAndRun            bool     `json:"hit_and_run,omitempty"`

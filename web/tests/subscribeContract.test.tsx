@@ -156,9 +156,11 @@ describe('SubscribePage 与 Go 后端契约对齐验证', () => {
 
     renderWithProviders(<SubscribePage />)
 
-    // 状态、进度、在途集数、备注（绝无 [object Object]）；默认展示剧集订阅（电影独立在 /subscribe/movie）
+    // 状态、进度（已去除「已完成」）、在途集数、备注（绝无 [object Object]）；默认展示剧集订阅（电影独立在 /subscribe/movie）
     expect(await screen.findByText('葬送的芙莉莲')).toBeInTheDocument()
-    expect(screen.getByText('已完成 4 / 28')).toBeInTheDocument()
+    expect(screen.getByText('4 / 28')).toBeInTheDocument()
+    expect(screen.queryByText(/已完成\s*4/)).not.toBeInTheDocument()
+    expect(screen.queryByText('订阅中')).not.toBeInTheDocument()
     expect(screen.getByText('在途 E05–E06')).toBeInTheDocument()
     expect(screen.getByText('备注：优先 ANi 简繁')).toBeInTheDocument()
     expect(screen.getByText('完结洗版待机')).toBeInTheDocument()

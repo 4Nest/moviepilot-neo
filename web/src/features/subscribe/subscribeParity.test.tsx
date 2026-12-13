@@ -540,9 +540,11 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     const cardEls = container.querySelectorAll('[role="button"].h-\\[142px\\]')
     expect(cardEls.length).toBe(2)
 
-    // 进度文本防换行 + 紧凑决策按钮 (5) + 底栏元信息行包含在途与多版本
-    const progressEl = screen.getByText('已完成 76 / 300')
+    // 进度文本精简去除「已完成」与「订阅中」+ 防换行 + 紧凑决策按钮 (5) + 底栏元信息行包含在途与多版本
+    const progressEl = screen.getByText('76 / 300')
     expect(progressEl.closest('span')?.className).toContain('whitespace-nowrap')
+    expect(screen.queryByText(/已完成\s*76/)).not.toBeInTheDocument()
+    expect(screen.queryByText('订阅中')).not.toBeInTheDocument()
     const decisionBtn = screen.getByTitle('查看决策追踪卡 (5)')
     expect(decisionBtn).toHaveTextContent('决策 (5)')
     expect(screen.getByText(/在途 E77–E78/)).toBeInTheDocument()

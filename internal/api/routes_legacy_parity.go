@@ -2813,13 +2813,14 @@ func (s *Server) handleSiteResource(w http.ResponseWriter, r *http.Request) {
 	}
 
 	torrents := make([]domain.TorrentInfo, 0)
-	// 1. 优先通过 SearchChain 按站点 ID 拉取最新资源（keyword 为空时自动传 "" 浏览站点最新一页）
+	// 1. 优先通过 SearchChain 按站点 ID 拉取最新资源（keyword 为空时自动传 "" 浏览站点最新一页，并保留站点最新顺序）
 	if s.deps.SearchChain != nil {
 		items, serr := s.deps.SearchChain.SearchStream(ctx, chain.SearchChainParams{
 			Keywords:        kws,
 			Category:        cat,
 			SiteIDs:         []int64{id},
 			DisableFilter:   true,
+			PreserveOrder:   keyword == "",
 			MaxPagesPerSite: 1,
 			MaxConcurrency:  1,
 		}, nil)

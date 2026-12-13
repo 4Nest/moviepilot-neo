@@ -515,9 +515,11 @@ export function SubscribeCard({
                   <span className="text-[var(--fg-primary)] whitespace-nowrap" title={`${progress.completed} / ${safeTotal}`}>
                     {progress.completed}/{safeTotal}
                   </span>
-                ) : (
+                ) : !stateMeta.isRunning ? (
                   <span className="text-[var(--fg-secondary)] truncate">{stateMeta.label}</span>
-                )}
+                ) : sub.year ? (
+                  <span className="text-[var(--fg-secondary)] font-normal truncate">{sub.year}</span>
+                ) : null}
               </div>
               <div className="flex items-center gap-0.5 shrink-0" onClick={e => e.stopPropagation()}>
                 <button
@@ -737,43 +739,41 @@ export function SubscribeCard({
             </div>
           </div>
 
-          {/* 第 2 段：底部紧凑进度与元信息区（行1：进度 + 决策；行2：用户名 + 在途/多版本 + 更新时间） */}
+          {/* 第 2 段：底部紧凑进度与元信息区（行1：剧集数字进度 + 决策；行2：用户名 + 在途/多版本 + 更新时间） */}
           <div className="shrink-0 space-y-1 min-w-0">
-            <div className="h-[20px] flex items-center justify-between gap-2 min-w-0">
-              <div className="min-w-0 flex items-center gap-1.5">
-                {sub.type !== '电影' && (safeTotal > 0 || progress.completed > 0) ? (
-                  <span
-                    title={progressTooltip}
-                    className="inline-flex items-center gap-1 text-[12px] font-semibold text-[var(--sub-card-fg)] whitespace-nowrap shrink-0 tabular-nums"
-                  >
-                    <Download className="h-3 w-3 text-[var(--sub-card-fg-secondary)] shrink-0" />
-                    已完成 {progress.completed} / {safeTotal || '?'}
-                  </span>
-                ) : (
-                  <span className="text-[11.5px] font-medium text-[var(--sub-card-fg-secondary)] whitespace-nowrap shrink-0">
-                    {stateMeta.label}
-                  </span>
-                )}
-              </div>
+            {((sub.type !== '电影' && (safeTotal > 0 || progress.completed > 0)) || roundsCount > 0) && (
+              <div className="h-[20px] flex items-center justify-between gap-2 min-w-0">
+                <div className="min-w-0 flex items-center gap-1.5">
+                  {sub.type !== '电影' && (safeTotal > 0 || progress.completed > 0) && (
+                    <span
+                      title={progressTooltip}
+                      className="inline-flex items-center gap-1 text-[12px] font-semibold text-[var(--sub-card-fg)] whitespace-nowrap shrink-0 tabular-nums"
+                    >
+                      <Download className="h-3 w-3 text-[var(--sub-card-fg-secondary)] shrink-0" />
+                      {progress.completed} / {safeTotal || '?'}
+                    </span>
+                  )}
+                </div>
 
-              <div className="flex items-center shrink-0" onClick={e => e.stopPropagation()}>
-                {roundsCount > 0 && (
-                  <button
-                    type="button"
-                    onClick={e => {
-                      e.stopPropagation()
-                      onOpenDecision(sub)
-                    }}
-                    title={`查看决策追踪卡 (${roundsCount})`}
-                    aria-label={`查看决策追踪卡 (${roundsCount})`}
-                    className="inline-flex items-center gap-1 h-[20px] px-1.5 rounded-[5px] bg-[var(--sub-card-chip-bg)] hover:bg-[var(--sub-card-chip-hover-bg)] border border-[var(--sub-card-chip-border)] text-[11px] font-medium text-[var(--sub-card-fg)] tabular-nums whitespace-nowrap shrink-0 transition-colors cursor-pointer"
-                  >
-                    <Activity className="h-3 w-3 text-[var(--tone-violet)] shrink-0" />
-                    <span>决策 ({roundsCount})</span>
-                  </button>
-                )}
+                <div className="flex items-center shrink-0" onClick={e => e.stopPropagation()}>
+                  {roundsCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={e => {
+                        e.stopPropagation()
+                        onOpenDecision(sub)
+                      }}
+                      title={`查看决策追踪卡 (${roundsCount})`}
+                      aria-label={`查看决策追踪卡 (${roundsCount})`}
+                      className="inline-flex items-center gap-1 h-[20px] px-1.5 rounded-[5px] bg-[var(--sub-card-chip-bg)] hover:bg-[var(--sub-card-chip-hover-bg)] border border-[var(--sub-card-chip-border)] text-[11px] font-medium text-[var(--sub-card-fg)] tabular-nums whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                    >
+                      <Activity className="h-3 w-3 text-[var(--tone-violet)] shrink-0" />
+                      <span>决策 ({roundsCount})</span>
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
+            )}
 
             <div className="h-[18px] flex items-center justify-between gap-1.5 text-[11px] text-[var(--sub-card-fg-muted)] min-w-0">
               <div className="min-w-0 flex-1 flex items-center gap-1.5 overflow-hidden">

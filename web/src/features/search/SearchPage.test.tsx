@@ -307,7 +307,7 @@ describe('SearchPage 1:1 复刻：清爽页头、双接口精准搜索、8 维�
     )
 
     fireEvent.click(await screen.findByText('Mikan'))
-    const input = await screen.findByPlaceholderText(/在 Mikan 内检索种子资源/)
+    const input = await screen.findByPlaceholderText(/搜索 Mikan 种子/)
     fireEvent.change(input, { target: { value: '迷宫饭' } })
     fireEvent.click(screen.getByRole('button', { name: /检索/ }))
 

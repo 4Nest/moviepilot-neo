@@ -417,6 +417,7 @@ func (s *Server) handleListDownloads(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimSpace(r.URL.Query().Get("name"))
 	statusQuery := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
 	includeAllTags := parseBoolParam(r.URL.Query().Get("include_all_tags"))
+	excludeTransferred := parseBoolParam(r.URL.Query().Get("exclude_transferred")) || statusQuery == "active"
 	names := s.deps.Downloader.ListNames()
 	if name != "" {
 		names = []string{name}
@@ -427,15 +428,17 @@ func (s *Server) handleListDownloads(w http.ResponseWriter, r *http.Request) {
 	}
 	entries := make([]dlEntry, 0)
 	hashes := make([]string, 0)
+	completedCandidateHashes := make([]string, 0)
 	for _, n := range names {
 		// 对齐老 Neo GET /api/v1/download/（DownloadChain.downloading）：
 		// 默认仅返回带 TORRENT_TAG 的未完成任务（不混入其他系统如 nesutomediasys 的外部任务）；
+		// ?status=active（或 ?exclude_transferred=true）返回未完成任务 + 已下完但尚未整理完成的待整理任务；
 		// 显式传 ?include_all_tags=true 可查看下载器全部任务，?status=all|seeding|completed|paused 可筛选状态。
 		var listFilter downloader.ListFilter
 		if !includeAllTags {
 			listFilter.Tags = s.deps.Downloader.RequiredTags()
 		}
-		if statusQuery != "" && statusQuery != "all" {
+		if statusQuery != "" && statusQuery != "all" && statusQuery != "active" {
 			listFilter.Status = statusQuery
 		}
 		items, err := s.deps.Downloader.ListTorrents(r.Context(), n, listFilter)
@@ -443,16 +446,50 @@ func (s *Server) handleListDownloads(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		for _, t := range items {
+			stLower := strings.ToLower(strings.TrimSpace(t.State))
+			isDone := t.IsCompleted || t.Progress >= 100 || stLower == "seeding" || stLower == "completed"
 			if statusQuery == "" || statusQuery == "downloading" {
-				stLower := strings.ToLower(strings.TrimSpace(t.State))
-				if t.IsCompleted || t.Progress >= 100 || stLower == "seeding" || stLower == "completed" {
+				if isDone {
 					continue
+				}
+			}
+			if excludeTransferred && isDone {
+				// 已打上「已整理」标签的保种任务直接隐藏，不污染下载管理
+				if downloader.HasTransferredTag(t.Tags) {
+					continue
+				}
+				if normHash := downloader.NormalizeHash(t.Hash); normHash != "" {
+					completedCandidateHashes = append(completedCandidateHashes, normHash)
 				}
 			}
 			entries = append(entries, dlEntry{dlName: n, item: t})
 			if strings.TrimSpace(t.Hash) != "" {
 				hashes = append(hashes, t.Hash)
 			}
+		}
+	}
+
+	// 双重兜底：对已完成但未打「已整理」标签的任务，通过 transferhistory 索引批量核查，已成功整理入库的同样隐藏
+	if excludeTransferred && s.deps.DB != nil && len(completedCandidateHashes) > 0 {
+		if states, err := s.deps.DB.BatchGetTransferHashStates(r.Context(), completedCandidateHashes); err == nil && len(states) > 0 {
+			filtered := make([]dlEntry, 0, len(entries))
+			filteredHashes := make([]string, 0, len(hashes))
+			for _, e := range entries {
+				t := e.item
+				stLower := strings.ToLower(strings.TrimSpace(t.State))
+				isDone := t.IsCompleted || t.Progress >= 100 || stLower == "seeding" || stLower == "completed"
+				if isDone {
+					if st, ok := states[downloader.NormalizeHash(t.Hash)]; ok && st.Succeeded {
+						continue
+					}
+				}
+				filtered = append(filtered, e)
+				if strings.TrimSpace(t.Hash) != "" {
+					filteredHashes = append(filteredHashes, t.Hash)
+				}
+			}
+			entries = filtered
+			hashes = filteredHashes
 		}
 	}
 

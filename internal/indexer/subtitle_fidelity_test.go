@@ -146,3 +146,118 @@ func TestSpiderRegistry_FetchDetailSubtitleAndCache(t *testing.T) {
 		t.Fatalf("期望详情页只请求 1 次（二次走缓存），实际请求 %d 次", gotHits)
 	}
 }
+
+func TestHTMLSpider_SpringSundayAndU2PromoSubtitleDateCategory(t *testing.T) {
+	// 1. 春天 springsunday.net：torrent-pro-free 促销 + 限时倒计时 + torrent-smalldescr 副标题（拒绝误抓 "中字"）+ 分类
+	ssdSite := &ResolvedSite{
+		Def: SiteDefinition{
+			Name:   "春天",
+			Domain: "springsunday.net",
+			URL:    "https://springsunday.net/",
+			Torrents: &TorrentsConfig{
+				List: ListSelectorConfig{Selector: "table.torrents > tbody > tr"},
+				Fields: map[string]FieldConfig{
+					"title":       {Selector: "table.torrentname a[href*='details.php']", Attribute: "title"},
+					"description": {Selector: "div.torrent-smalldescr span"},
+					"labels":      {Selector: "div.torrent-smalldescr span.torrent-tag"},
+					"details":     {Selector: "table.torrentname a[href*='details.php']", Attribute: "href"},
+					"download":    {Selector: "a[href*='download.php']", Attribute: "href"},
+					"size":        {Selector: "td:nth-child(5)"},
+					"seeders":     {Selector: "td:nth-child(6)"},
+					"leechers":    {Selector: "td:nth-child(7)"},
+					"grabs":       {Selector: "td:nth-child(8)"},
+				},
+			},
+		},
+	}
+	ssdHTML := `<html><body><table class="torrents"><tbody>
+	<tr class="sticky_bg">
+		<td class="rowfollow nowrap"><a href="?cat=501"><img alt="Movies(电影)" title="Movies(电影)" /></a></td>
+		<td class="rowfollow"><table class="torrentname"><tr><td class="embedded">
+			<div class="torrent-title">
+				<a title="Beautiful.Creatures.2013.1080p.Blu-ray-CMCT" href="details.php?id=635205&amp;hit=1">Beautiful.Creatures.2013</a>
+				<span class="torrent-pro-icon torrent-pro-free" title="免费">Free</span>
+				<span>(限时<span title="2026-12-14 08:11:45">19时17分</span>)</span>
+			</div>
+			<div class="torrent-smalldescr">
+				<a href="/torrents.php?subtitlezh=1"><span class="torrent-tag torrent-subtitlezh"><span title="中文字幕">中字</span></span></a>
+				<span title="美丽生灵 Beautiful Creatures (2013) 港版原盘">美丽生灵 Beautiful Creatures (2013) 港版原盘</span>
+			</div>
+		</td><td><a href="download.php?id=635205">dl</a></td></tr></table></td>
+		<td>0</td><td><span title="2026-12-13 10:00:00">2时</span></td><td>15.2 GB</td><td>88</td><td>2</td><td>100</td>
+	</tr>
+	</tbody></table></body></html>`
+
+	ssdSpider := NewHTMLSpider(ssdSite, nil, nil)
+	ssdItems, err := ssdSpider.ParseHTML(ssdHTML, false)
+	if err != nil || len(ssdItems) != 1 {
+		t.Fatalf("春天解析失败: len=%d err=%v", len(ssdItems), err)
+	}
+	ssd := ssdItems[0]
+	if ssd.DownloadVolumeFactor != 0 || ssd.Freeleech != "免费" {
+		t.Fatalf("春天 Free 促销未识别: dl=%v label=%q", ssd.DownloadVolumeFactor, ssd.Freeleech)
+	}
+	if ssd.FreeDateDiff != "19时17分" {
+		t.Fatalf("春天促销限时未识别: %q", ssd.FreeDateDiff)
+	}
+	if !strings.Contains(ssd.Description, "美丽生灵") || ssd.Description == "中字" {
+		t.Fatalf("春天副标题抓错: %q", ssd.Description)
+	}
+	if ssd.Category != "Movies(电影)" {
+		t.Fatalf("春天分类未提取: %q", ssd.Category)
+	}
+
+	// 2. 幼儿园 u2.dmhy.org：span.halfdown 50% + <time title="2026-12-13 12:01:30"> 带 &shy; 清洗 + BDRip 分类
+	u2Site := &ResolvedSite{
+		Def: SiteDefinition{
+			Name:   "幼儿园",
+			Domain: "u2.dmhy.org",
+			URL:    "https://u2.dmhy.org/",
+			Torrents: &TorrentsConfig{
+				List: ListSelectorConfig{Selector: "table.torrents > tbody > tr"},
+				Fields: map[string]FieldConfig{
+					"title":      {Selector: "table.torrentname a[href*='details.php']"},
+					"details":    {Selector: "table.torrentname a[href*='details.php']", Attribute: "href"},
+					"download":   {Selector: "a[href*='download.php']", Attribute: "href"},
+					"date_added": {Selector: "td:nth-child(4)"},
+					"size":       {Selector: "td:nth-child(5)"},
+					"seeders":    {Selector: "td:nth-child(6)"},
+					"leechers":   {Selector: "td:nth-child(7)"},
+					"grabs":      {Selector: "td:nth-child(8)"},
+				},
+			},
+		},
+	}
+	u2HTML := `<html><body><table class="torrents"><tbody>
+	<tr>
+		<td class="rowfollow nowrap"><a href="?cat=12">BDRip</a></td>
+		<td class="rowfollow"><table class="torrentname">
+			<tr><td class="embedded"><a href="details.php?id=66869">[乌鸦不择主][BDRip][1920x1080]</a></td><td><a href="download.php?id=66869">dl</a></td></tr>
+			<tr><td class="embedded"><b>[<span class="halfdown">50%</span>]</b></td><td>7.75</td></tr>
+		</table></td>
+		<td>1</td>
+		<td class="rowfollow nowrap"><time title="2026-12-13 12:01:30">52&shy;分钟<br />41&shy;秒</time></td>
+		<td class="rowfollow">41.713<br />GiB</td>
+		<td>38</td><td>6</td><td>41</td>
+	</tr>
+	</tbody></table></body></html>`
+
+	u2Spider := NewHTMLSpider(u2Site, nil, nil)
+	u2Items, err := u2Spider.ParseHTML(u2HTML, false)
+	if err != nil || len(u2Items) != 1 {
+		t.Fatalf("U2 解析失败: len=%d err=%v", len(u2Items), err)
+	}
+	u2 := u2Items[0]
+	if u2.DownloadVolumeFactor != 0.5 || u2.Freeleech != "50%" {
+		t.Fatalf("U2 50%% 促销未识别: dl=%v label=%q", u2.DownloadVolumeFactor, u2.Freeleech)
+	}
+	if u2.PubDate != "2026-12-13 12:01:30" {
+		t.Fatalf("U2 标准时间未从 <time title> 恢复: %q", u2.PubDate)
+	}
+	if strings.Contains(u2.DateElapsed, "\u00ad") {
+		t.Fatalf("U2 相对时间仍含软连字符: %q", u2.DateElapsed)
+	}
+	if u2.Category != "BDRip" {
+		t.Fatalf("U2 分类未提取: %q", u2.Category)
+	}
+}

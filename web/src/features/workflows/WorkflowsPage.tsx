@@ -40,7 +40,6 @@ import {
   RotateCcw,
   Save,
   ScrollText,
-  Search,
   ShieldAlert,
   Sliders,
   Sparkles,
@@ -70,6 +69,7 @@ import {
   Input,
   Label,
   ProgressiveGrid,
+  SearchInput,
   Select,
   Skeleton,
   Textarea,
@@ -1427,45 +1427,71 @@ export default function WorkflowsPage() {
         onChange={v => setStateFilter(v as typeof stateFilter)}
         append={
           <>
-            <Button
-              size="icon"
-              variant="secondary"
-              className="h-9 w-9 sm:h-8 sm:w-8"
-              onClick={() => void listQ.refetch()}
-              title="刷新工作流"
-              aria-label="刷新工作流"
-            >
-              <RefreshCw className={cn('h-3.5 w-3.5', listQ.isFetching && 'animate-spin')} />
-            </Button>
-            <Button
-              size="sm"
-              variant="secondary"
-              className="h-9 w-9 px-0 sm:h-8 sm:w-auto sm:px-2.5"
-              aria-label="导入工作流"
-              onClick={() => {
-                setImportJsonText('')
-                setTransferDialogMode('import')
-              }}
-            >
-              <Upload className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">导入</span>
-            </Button>
             {workflows.length > 0 && (
-              <Button
-                size="sm"
-                variant="secondary"
-                className="h-9 w-9 px-0 sm:h-8 sm:w-auto sm:px-2.5"
-                aria-label="导出工作流"
-                onClick={() => openExportWorkflows(workflows)}
-              >
-                <Download className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">导出</span>
-              </Button>
+              <>
+                <div className="w-[104px] shrink-0">
+                  <Select
+                    size="sm"
+                    value={triggerFilter}
+                    onValueChange={v => setTriggerFilter(v as typeof triggerFilter)}
+                    options={[
+                      { value: 'all', label: '全部触发' },
+                      { value: 'timer', label: '定时触发' },
+                      { value: 'event', label: '事件触发' },
+                      { value: 'manual', label: '手动触发' },
+                    ]}
+                    className="h-9 sm:h-8 text-xs"
+                  />
+                </div>
+                <SearchInput
+                  size="sm"
+                  value={search}
+                  onValueChange={setSearch}
+                  placeholder="搜索工作流..."
+                  aria-label="搜索工作流"
+                  className="w-full sm:w-40 lg:w-48"
+                />
+              </>
             )}
             <Button size="sm" variant="secondary" className="h-9 sm:h-8" onClick={() => setTemplateDialogOpen(true)}>
               <Sparkles className="h-3.5 w-3.5" />
               <span className="hidden xs:inline sm:inline">模板</span>
             </Button>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  size="icon"
+                  variant="secondary"
+                  className="h-9 w-9 sm:h-8 sm:w-8"
+                  title="更多工作流操作"
+                  aria-label="更多工作流操作"
+                >
+                  <MoreVertical className="h-3.5 w-3.5" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem onSelect={() => void listQ.refetch()}>
+                  <RefreshCw className={cn('h-3.5 w-3.5', listQ.isFetching && 'animate-spin')} />
+                  刷新工作流
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  onSelect={() => {
+                    setImportJsonText('')
+                    setTransferDialogMode('import')
+                  }}
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  导入工作流
+                </DropdownMenuItem>
+                {workflows.length > 0 && (
+                  <DropdownMenuItem onSelect={() => openExportWorkflows(workflows)}>
+                    <Download className="h-3.5 w-3.5" />
+                    导出全部工作流
+                  </DropdownMenuItem>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
             <Button
               size="sm"
               variant="primary"
@@ -1485,35 +1511,6 @@ export default function WorkflowsPage() {
           </>
         }
       />
-
-      {/* 页内触发方式与关键词筛选条（状态分段已并入顶栏 HeaderTab，消除重复双层 Tab） */}
-      {workflows.length > 0 && (
-        <div className="flex items-center justify-end gap-2">
-          <div className="w-[112px] shrink-0">
-            <Select
-              value={triggerFilter}
-              onValueChange={v => setTriggerFilter(v as typeof triggerFilter)}
-              options={[
-                { value: 'all', label: '全部触发' },
-                { value: 'timer', label: '定时触发' },
-                { value: 'event', label: '事件触发' },
-                { value: 'manual', label: '手动触发' },
-              ]}
-              className="h-9 sm:h-8 text-xs"
-            />
-          </div>
-          <div className="relative flex-1 sm:flex-none sm:w-56 min-w-0">
-            <Search className="h-3.5 w-3.5 text-[var(--fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <Input
-              value={search}
-              onChange={e => setSearch(e.target.value)}
-              placeholder="搜索工作流..."
-              aria-label="搜索工作流"
-              className="pl-8 h-9 sm:h-8 text-xs"
-            />
-          </div>
-        </div>
-      )}
 
       {/* 工作流列表卡片网格（顶部状态灯+触发胶囊 / 中部可视化节点链条 / 底部统计+高频操作） */}
       {listQ.isLoading ? (

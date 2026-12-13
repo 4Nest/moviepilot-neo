@@ -26,14 +26,14 @@ describe('DownloadsPage', () => {
     vi.restoreAllMocks()
   })
 
-  it('拆分做种中计数、去重相同文件名、支持保存路径复制与下载历史删除二次确认', async () => {
+  it('拆分待整理计数、仅请求活跃未整理任务、去重相同文件名、支持保存路径复制与下载历史删除二次确认', async () => {
     const writeTextMock = vi.fn().mockResolvedValue(undefined)
     Object.defineProperty(navigator, 'clipboard', {
       value: { writeText: writeTextMock },
       configurable: true,
     })
 
-    vi.spyOn(api, 'get').mockImplementation(async path => {
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async path => {
       if (path === 'download/clients') {
         return [{ name: 'qBittorrent', type: 'qbittorrent' }]
       }
@@ -52,7 +52,7 @@ describe('DownloadsPage', () => {
           },
           {
             hash: 'h-seed',
-            // 未识别出片名：title 与 name 一致，应去重只展示一行
+            // 未识别出片名：title 与 name 一致，应去重只展示一行（已完成但尚未整理）
             title: 'Seeding.Only.2026.1080p.mkv',
             name: 'Seeding.Only.2026.1080p.mkv',
             progress: 100,
@@ -89,15 +89,16 @@ describe('DownloadsPage', () => {
 
     renderDownloads()
 
-    // 1. 顶栏状态 Tab 拆分独立计数：全部 3、下载中 1、做种中 1、已暂停 1
+    // 1. 顶栏状态 Tab 拆分独立计数：全部 3、下载中 1、待整理 1、已暂停 1（不再请求 status=all 混入已整理做种）
     expect(await screen.findByText('沙丘2')).toBeInTheDocument()
+    expect(getSpy).toHaveBeenCalledWith('download/', { name: undefined, status: 'active' })
     const allTab = screen.getByRole('tab', { name: /全部\s*3/ })
     const dlTab = screen.getByRole('tab', { name: /下载中\s*1/ })
-    const seedTab = screen.getByRole('tab', { name: /做种中\s*1/ })
+    const pendingTab = screen.getByRole('tab', { name: /待整理\s*1/ })
     const pausedTab = screen.getByRole('tab', { name: /已暂停\s*1/ })
     expect(allTab).toBeInTheDocument()
     expect(dlTab).toBeInTheDocument()
-    expect(seedTab).toBeInTheDocument()
+    expect(pendingTab).toBeInTheDocument()
     expect(pausedTab).toBeInTheDocument()
 
     // 2. 相同任务名去重（Seeding.Only.2026.1080p.mkv 仅渲染一次）
@@ -109,8 +110,8 @@ describe('DownloadsPage', () => {
     fireEvent.click(copyBtns[0])
     expect(writeTextMock).toHaveBeenCalledWith('/downloads/movies/Dune2')
 
-    // 4. 切到「做种中」只显示 100% 做种任务
-    fireEvent.click(seedTab)
+    // 4. 切到「待整理」只显示 100% 未整理任务
+    fireEvent.click(pendingTab)
     expect(screen.queryByText('沙丘2')).not.toBeInTheDocument()
     expect(screen.getByText('Seeding.Only.2026.1080p.mkv')).toBeInTheDocument()
 

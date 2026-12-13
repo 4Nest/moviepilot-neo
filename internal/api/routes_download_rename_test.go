@@ -124,8 +124,8 @@ func TestDownloadListHidesCompletedAndRenameComplexJinjaEndToEnd(t *testing.T) {
 		items: []downloader.TorrentItem{
 			{Hash: "1111111111111111111111111111111111111111", Name: "Active.Download.2026.1080p", Progress: 42.5, State: "downloading", IsCompleted: false},
 			{Hash: "2222222222222222222222222222222222222222", Name: "Paused.Unfinished.2026.1080p", Progress: 18.0, State: "paused", IsPaused: true, IsCompleted: false},
-			{Hash: "3333333333333333333333333333333333333333", Name: "Your.Name.2016.2160p.UHD.BluRay.Remux", Progress: 100.0, State: "seeding", IsCompleted: true},
-			{Hash: "4444444444444444444444444444444444444444", Name: "Paused.Seeding.Done.2025.2160p", Progress: 100.0, State: "paused", IsPaused: true, IsCompleted: true},
+			{Hash: "3333333333333333333333333333333333333333", Name: "Your.Name.2016.2160p.UHD.BluRay.Remux", Progress: 100.0, State: "seeding", IsCompleted: true, Tags: []string{"MOVIEPILOT", "已整理"}},
+			{Hash: "4444444444444444444444444444444444444444", Name: "Pending.Transfer.Done.2025.2160p", Progress: 100.0, State: "seeding", IsCompleted: true, Tags: []string{"MOVIEPILOT"}},
 		},
 	})
 
@@ -160,6 +160,20 @@ func TestDownloadListHidesCompletedAndRenameComplexJinjaEndToEnd(t *testing.T) {
 	}
 	if len(activeList) != 2 {
 		t.Fatalf("默认下载管理应隐藏已完成/做种中任务，仅保留 2 条未完成任务，实际=%d", len(activeList))
+	}
+
+	// 显式 ?status=active 返回未完成任务 + 已下完但尚未整理的任务（排除带「已整理」标签的保种任务）
+	reqActive, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/download?status=active", nil)
+	reqActive.Header.Set("Authorization", "Bearer "+adminToken)
+	respActive, err := http.DefaultClient.Do(reqActive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respActive.Body.Close()
+	var activeAndPending []map[string]any
+	_ = json.NewDecoder(respActive.Body).Decode(&activeAndPending)
+	if len(activeAndPending) != 3 {
+		t.Fatalf("?status=active 应排除已整理保种并保留 3 条（2 未完成 + 1 待整理），实际=%d", len(activeAndPending))
 	}
 
 	// 显式 ?status=all 返回全部 4 条

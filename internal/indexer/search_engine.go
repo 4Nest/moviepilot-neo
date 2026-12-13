@@ -67,6 +67,7 @@ type SearchRequest struct {
 	FilterProfileNames []string
 	MediaCategory      string
 	DisableFilter      bool
+	PreserveOrder      bool
 	RequireEpisode     *int
 	RequireSeason      *int
 	ExpectedTMDBID     int
@@ -460,18 +461,20 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 	copy(finalItems, allItems)
 	mu.Unlock()
 
-	// 最终按 L1-L3 EncodedPriority 降序、做种数降序、站点优先级升序重排，并推送 replace -> done
-	sort.SliceStable(finalItems, func(i, j int) bool {
-		pi := priorityOfItem(finalItems[i])
-		pj := priorityOfItem(finalItems[j])
-		if pi != pj {
-			return pi > pj
-		}
-		if finalItems[i].Torrent.Seeders != finalItems[j].Torrent.Seeders {
-			return finalItems[i].Torrent.Seeders > finalItems[j].Torrent.Seeders
-		}
-		return finalItems[i].Torrent.SiteOrder < finalItems[j].Torrent.SiteOrder
-	})
+	// 单站无关键词浏览时保留站点首页原始最新顺序；常规搜索按 L1-L3 EncodedPriority 降序、做种数降序、站点优先级升序重排
+	if !req.PreserveOrder {
+		sort.SliceStable(finalItems, func(i, j int) bool {
+			pi := priorityOfItem(finalItems[i])
+			pj := priorityOfItem(finalItems[j])
+			if pi != pj {
+				return pi > pj
+			}
+			if finalItems[i].Torrent.Seeders != finalItems[j].Torrent.Seeders {
+				return finalItems[i].Torrent.Seeders > finalItems[j].Torrent.Seeders
+			}
+			return finalItems[i].Torrent.SiteOrder < finalItems[j].Torrent.SiteOrder
+		})
+	}
 
 	emit(SearchSSEEvent{
 		Event:    SSEEventReplace,

@@ -24,6 +24,8 @@ var (
 	reFileSizeNum    = regexp.MustCompile(`(?i)([\d,.]+)\s*(tb|tib|gb|gib|mb|mib|kb|kib|b)?`)
 	reStrictFileSize = regexp.MustCompile(`(?i)^\s*([\d,.]+)\s*(tb|tib|gb|gib|mb|mib|kb|kib)\s*$`)
 	reFirstInt       = regexp.MustCompile(`\d+`)
+	reStdDatePrefix  = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?`)
+	reInlineLimit    = regexp.MustCompile(`(?:限时|限時|剩余时间|剩餘時間)\s*[:：]?\s*([0-9]+\s*[天日时時分秒dhms]+(?:\s*[0-9]+\s*[天日时時分秒dhms]+)*)`)
 )
 
 // HTMLSpider 实现声明式 CSS 选择器 + 模板渲染的通用站点爬虫（兼容 NexusPHP / Unit3D / HDWinG 等）。
@@ -285,14 +287,32 @@ func (s *HTMLSpider) ParseHTML(htmlBody string, browseMode bool) ([]domain.Torre
 			continue
 		}
 
+		var labels []string
+		if lblCfg, ok := fields["labels"]; ok && lblCfg.Selector != "" {
+			for _, ln := range queryAllCSS(row, lblCfg.Selector) {
+				if txt := strings.TrimSpace(nodeText(ln)); txt != "" {
+					labels = append(labels, txt)
+				}
+			}
+		}
+
 		desc := strings.TrimSpace(extractFieldValue(row, fields, "description"))
 		descCfg := fields["description"]
 		descSel := strings.ToLower(firstNonEmpty(descCfg.Selector, descCfg.Selectors))
+		// 判断提取到的副标题是否被单个站点标签污染（如春天旧规则把 `span` 抓成 `"中字"`）
+		descIsOnlyLabel := false
+		if desc != "" && len([]rune(desc)) <= 12 {
+			for _, lb := range labels {
+				if strings.EqualFold(strings.TrimSpace(lb), desc) {
+					descIsOnlyLabel = true
+					break
+				}
+			}
+		}
 		// 通用 NexusPHP 模板的 description 默认指向 `table.torrentname td.embedded`，
-		// 当站点增加封面缩略图列（如青蛙第 1 个 td.embedded 仅含 <img>）或站点在可见 <a> 文本截断主标题（如彩虹岛 `...S01E1..`）时，
-		// extractFieldValue 仅取 matched[0] 会导致副标题完全丢失或被截断主标题污染。
-		// 对通用 td.embedded 选择器及空/等于主标题结果统一走语义 DOM 提取。
-		needSemanticDesc := desc == "" || desc == title ||
+		// 当站点增加封面缩略图列、站点在可见 <a> 文本截断主标题、或配置规则把标签抓成副标题（如春天 `"中字"`）时，
+		// 统一走语义 DOM 提取以获取真实副标题与干净标签。
+		needSemanticDesc := desc == "" || desc == title || descIsOnlyLabel ||
 			(strings.Contains(descSel, "td.embedded") &&
 				!strings.Contains(descSel, "font.") &&
 				!strings.Contains(descSel, "span.") &&
@@ -302,38 +322,58 @@ func (s *HTMLSpider) ParseHTML(htmlBody string, browseMode bool) ([]domain.Torre
 			if semDesc, semLbls := extractNexusSemanticSubtitleAndLabels(row, title); semDesc != "" || len(semLbls) > 0 {
 				if semDesc != "" {
 					desc = semDesc
+				} else if descIsOnlyLabel {
+					desc = ""
 				}
 				semanticLabels = semLbls
+			} else if descIsOnlyLabel {
+				desc = ""
 			}
 		}
+		if len(labels) == 0 && len(semanticLabels) > 0 {
+			labels = semanticLabels
+		}
+		labels, desc = sanitizeLabelsAndDescPrefix(labels, desc)
 		details := strings.TrimSpace(extractFieldValue(row, fields, "details"))
 		download := strings.TrimSpace(extractFieldValue(row, fields, "download"))
 		sizeStr := strings.TrimSpace(extractFieldValue(row, fields, "size"))
 		seedersStr := strings.TrimSpace(extractFieldValue(row, fields, "seeders"))
 		leechersStr := strings.TrimSpace(extractFieldValue(row, fields, "leechers"))
 		grabsStr := strings.TrimSpace(extractFieldValue(row, fields, "grabs"))
-		dateAdded := strings.TrimSpace(extractFieldValue(row, fields, "date_added"))
-		dateElapsed := strings.TrimSpace(extractFieldValue(row, fields, "date_elapsed"))
+		dateAdded := stripInvisibleChars(extractFieldValue(row, fields, "date_added"))
+		dateElapsed := stripInvisibleChars(extractFieldValue(row, fields, "date_elapsed"))
 		imdb := strings.TrimSpace(extractFieldValue(row, fields, "imdbid"))
 		catVal := strings.TrimSpace(extractFieldValue(row, fields, "category"))
+		if catVal == "" {
+			catVal = extractSemanticCategory(row)
+		}
+
+		// 若 dateAdded 不是标准 YYYY-MM-DD（如 U2 抓成了带软连字符的相对时间），从行内 <time title="..."> 恢复标准时间
+		if !reStdDatePrefix.MatchString(dateAdded) {
+			if stdDate, relText := extractSemanticRowDate(row); stdDate != "" {
+				if dateElapsed == "" {
+					if dateAdded != "" {
+						dateElapsed = dateAdded
+					} else {
+						dateElapsed = relText
+					}
+				}
+				dateAdded = stdDate
+			}
+		}
 
 		dlFactor := evalCaseFactor(row, fields["downloadvolumefactor"], 1.0)
 		ulFactor := evalCaseFactor(row, fields["uploadvolumefactor"], 1.0)
+		if dlFactor == 1.0 && ulFactor == 1.0 {
+			if sDL, sUL, ok := detectSemanticVolumeFactor(row); ok {
+				dlFactor = sDL
+				ulFactor = sUL
+			}
+		}
+		freeDateDiff := extractSemanticPromoRemaining(row)
 		hr := false
 		if hrCfg, ok := fields["hr"]; ok && hrCfg.Selector != "" {
 			hr = len(queryAllCSS(row, hrCfg.Selector)) > 0
-		}
-
-		var labels []string
-		if lblCfg, ok := fields["labels"]; ok && lblCfg.Selector != "" {
-			for _, ln := range queryAllCSS(row, lblCfg.Selector) {
-				if txt := strings.TrimSpace(nodeText(ln)); txt != "" {
-					labels = append(labels, txt)
-				}
-			}
-		}
-		if len(labels) == 0 && len(semanticLabels) > 0 {
-			labels = semanticLabels
 		}
 
 		sizeBytes := ParseFileSizeBytes(sizeStr)
@@ -375,6 +415,7 @@ func (s *HTMLSpider) ParseHTML(htmlBody string, browseMode bool) ([]domain.Torre
 			Grabs:                grabs,
 			PubDate:              dateAdded,
 			DateElapsed:          dateElapsed,
+			FreeDateDiff:         freeDateDiff,
 			DownloadVolumeFactor: dlFactor,
 			UploadVolumeFactor:   ulFactor,
 			Freeleech:            formatVolumeFactorLabel(dlFactor, ulFactor),
@@ -699,7 +740,40 @@ func extractNexusSemanticSubtitleAndLabels(row *html.Node, title string) (string
 		}
 	}
 
-	// 3. 若存在显式副标题节点（font.subtitle / div.torrent-subtitle / span.subtitle 等），优先取完整 title 属性或文本
+	// 3. 专门处理春天等现代 NexusPHP 的 `<div class="torrent-smalldescr">`：跳过标签与图标子元素，提取真正副标题文本
+	if smallDescrs := queryAllCSS(titleCell, `div.torrent-smalldescr`); len(smallDescrs) > 0 {
+		sd := smallDescrs[0]
+		var sdBuf strings.Builder
+		for c := sd.FirstChild; c != nil; c = c.NextSibling {
+			if c.Type == html.TextNode {
+				sdBuf.WriteString(c.Data)
+				continue
+			}
+			if c.Type != html.ElementNode {
+				continue
+			}
+			cTag := strings.ToLower(c.Data)
+			cCls := strings.ToLower(getAttr(c, "class"))
+			if cTag == "a" || strings.Contains(cCls, "tag") || strings.Contains(cCls, "label") || strings.Contains(cCls, "icon") {
+				continue
+			}
+			attrTitle := strings.TrimSpace(getAttr(c, "title"))
+			visText := strings.TrimSpace(nodeText(c))
+			chosen := visText
+			if attrTitle != "" && len([]rune(attrTitle)) > len([]rune(visText)) && attrTitle != title {
+				chosen = attrTitle
+			}
+			if chosen != "" && chosen != title {
+				sdBuf.WriteByte(' ')
+				sdBuf.WriteString(chosen)
+			}
+		}
+		if cleaned := normalizeInlineWhitespace(sdBuf.String()); cleaned != "" && cleaned != title {
+			return cleaned, labels
+		}
+	}
+
+	// 3b. 若存在显式副标题节点（font.subtitle / div.torrent-subtitle / span.subtitle 等），优先取完整 title 属性或文本
 	for _, sel := range []string{`font.subtitle`, `div.torrent-subtitle`, `span.torrent-subtitle`, `div.subtitle`, `span.subtitle`, `p.subtitle`, `div[class*="subtitle"]`, `span[class*="subtitle"]`} {
 		for _, el := range queryAllCSS(titleCell, sel) {
 			attrTitle := strings.TrimSpace(getAttr(el, "title"))
@@ -714,7 +788,7 @@ func extractNexusSemanticSubtitleAndLabels(row *html.Node, title string) (string
 		}
 	}
 
-	// 4. DOM 精准剥离：跳过 details.php 主标题锚点、下载/收藏图标链接、促销倒计时节点，保留干净副标题与标签语义
+	// 4. DOM 精准剥离：跳过 details.php 主标题锚点、下载/收藏图标链接、促销倒计时节点与已采集的站点标签节点，保留干净副标题
 	var b strings.Builder
 	var walk func(*html.Node)
 	walk = func(cur *html.Node) {
@@ -730,6 +804,21 @@ func extractNexusSemanticSubtitleAndLabels(row *html.Node, title string) (string
 				b.WriteByte('\n')
 				return
 			}
+			cls := strings.ToLower(getAttr(cur, "class"))
+			if strings.Contains(cls, "pro_") ||
+				strings.Contains(cls, "torrent-pro") ||
+				strings.Contains(cls, "sticky") ||
+				strings.Contains(cls, "countdown") ||
+				strings.Contains(cls, "torrent-tag") ||
+				strings.Contains(cls, "torrent-icon") {
+				return
+			}
+			if (tag == "span" || tag == "a") && (strings.Contains(cls, "tag") || strings.Contains(cls, "label")) {
+				txt := strings.TrimSpace(nodeText(cur))
+				if txt == "" || len([]rune(txt)) <= 16 {
+					return
+				}
+			}
 			if tag == "a" {
 				href := strings.ToLower(strings.TrimSpace(getAttr(cur, "href")))
 				// 详情页主标题链接（含截断可见文本 `...S01E1..`）、下载链接、收藏/书签/评论图标链接全部跳过
@@ -741,13 +830,9 @@ func extractNexusSemanticSubtitleAndLabels(row *html.Node, title string) (string
 					return
 				}
 			}
-			cls := strings.ToLower(getAttr(cur, "class"))
-			if strings.Contains(cls, "pro_") || strings.Contains(cls, "sticky") || strings.Contains(cls, "countdown") {
-				return
-			}
 			if tag == "span" || tag == "font" || tag == "div" {
 				txt := strings.TrimSpace(nodeText(cur))
-				if txt != "" && (strings.Contains(txt, "剩余时间") || strings.Contains(txt, "剩餘時間")) && len([]rune(txt)) <= 36 {
+				if txt != "" && (strings.Contains(txt, "剩余时间") || strings.Contains(txt, "剩餘時間") || strings.HasPrefix(txt, "(限时") || strings.HasPrefix(txt, "(限時")) && len([]rune(txt)) <= 36 {
 					return
 				}
 			}
@@ -773,6 +858,179 @@ func extractNexusSemanticSubtitleAndLabels(row *html.Node, title string) (string
 	}
 	walk(titleCell)
 	return strings.TrimSpace(b.String()), labels
+}
+
+// stripInvisibleChars 清除网页文本中的软连字符（&shy; / \u00ad）、零宽空格（\u200b）与首尾空白。
+func stripInvisibleChars(s string) string {
+	if s == "" {
+		return ""
+	}
+	r := strings.NewReplacer("\u00ad", "", "\u200b", "", "\u200c", "", "\u200d", "", "\ufeff", "")
+	return normalizeInlineWhitespace(r.Replace(s))
+}
+
+// sanitizeLabelsAndDescPrefix 去除被外层容器拼合出来的复合假标签（如观众站 "官方中字官字组DIY"），
+// 并剥离粘连在副标题开头的重复标签前缀，使副标题与标签清晰分离。
+func sanitizeLabelsAndDescPrefix(rawLabels []string, desc string) ([]string, string) {
+	if len(rawLabels) == 0 {
+		return rawLabels, desc
+	}
+	// 1. 清洗去重
+	cleaned := make([]string, 0, len(rawLabels))
+	seen := make(map[string]struct{}, len(rawLabels))
+	for _, lb := range rawLabels {
+		t := stripInvisibleChars(lb)
+		if t == "" {
+			continue
+		}
+		k := strings.ToLower(t)
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		cleaned = append(cleaned, t)
+	}
+	// 2. 剔除由其他原子标签无缝拼接而成的容器假标签（例如 "官方中字官字组DIY" 由 "官方"+"中字"+"官字组"+"DIY" 组成）
+	atomic := make([]string, 0, len(cleaned))
+	for _, cand := range cleaned {
+		rem := cand
+		matchedCount := 0
+		for _, other := range cleaned {
+			if other == cand || len(other) >= len(cand) {
+				continue
+			}
+			if strings.Contains(rem, other) {
+				rem = strings.ReplaceAll(rem, other, "")
+				matchedCount++
+			}
+		}
+		if matchedCount >= 2 && strings.TrimSpace(rem) == "" {
+			continue
+		}
+		atomic = append(atomic, cand)
+	}
+	// 3. 剥离粘在 desc 开头的前置标签（如 "官方中字官字组DIY寄宿学校..." -> "寄宿学校..."）
+	d := stripInvisibleChars(desc)
+	if d != "" && len(cleaned) > 0 {
+		// 先尝试剔除复合串联前缀，再循环剥离原子标签前缀
+		for _, comp := range cleaned {
+			if len(comp) > 0 && strings.HasPrefix(d, comp) && len(d) > len(comp) {
+				d = strings.TrimSpace(strings.TrimPrefix(d, comp))
+			}
+		}
+		for {
+			stripped := false
+			for _, lb := range atomic {
+				if len(lb) > 0 && strings.HasPrefix(d, lb) && len(d) > len(lb) {
+					d = strings.TrimSpace(strings.TrimPrefix(d, lb))
+					stripped = true
+				}
+			}
+			if !stripped {
+				break
+			}
+		}
+	}
+	return atomic, d
+}
+
+// extractSemanticRowDate 从种子行内提取 <time title="YYYY-MM-DD ..."> 或标准日期属性，补全 U2 等仅输出相对时间的站点。
+func extractSemanticRowDate(row *html.Node) (stdDate, relText string) {
+	if row == nil {
+		return "", ""
+	}
+	for _, el := range queryAllCSS(row, `time[title], span[title]`) {
+		tv := stripInvisibleChars(getAttr(el, "title"))
+		if reStdDatePrefix.MatchString(tv) {
+			return tv, stripInvisibleChars(nodeText(el))
+		}
+	}
+	return "", ""
+}
+
+// extractSemanticCategory 从种子行首分类列自动提取分类名（如 U2 的 BDRip/BDMV、春天的 Movies(电影)）。
+func extractSemanticCategory(row *html.Node) string {
+	if row == nil {
+		return ""
+	}
+	for _, a := range queryAllCSS(row, `td a[href*="cat="]`) {
+		if txt := stripInvisibleChars(nodeText(a)); txt != "" && len([]rune(txt)) <= 24 {
+			return txt
+		}
+		for _, img := range queryAllCSS(a, `img[alt], img[title]`) {
+			if alt := stripInvisibleChars(firstNonEmpty(getAttr(img, "alt"), getAttr(img, "title"))); alt != "" && len([]rune(alt)) <= 32 {
+				return alt
+			}
+		}
+	}
+	return ""
+}
+
+// detectSemanticVolumeFactor 针对现代 NexusPHP（如春天 torrent-pro-*）与 U2（span.halfdown/free/twoupfree 等）提供精准促销因子兜底识别。
+func detectSemanticVolumeFactor(row *html.Node) (dl, ul float64, ok bool) {
+	if row == nil {
+		return 1.0, 1.0, false
+	}
+	// 1. 现代 NexusPHP 促销徽章类（春天 springsunday 等）
+	for _, el := range queryAllCSS(row, `[class*="torrent-pro-"], img[class*="pro_"], span[class*="pro_"]`) {
+		cls := " " + strings.ToLower(getAttr(el, "class")) + " "
+		switch {
+		case strings.Contains(cls, "torrent-pro-twoupfree") || strings.Contains(cls, "pro_free2up"):
+			return 0.0, 2.0, true
+		case strings.Contains(cls, "torrent-pro-free") || strings.Contains(cls, "pro_free"):
+			return 0.0, 1.0, true
+		case strings.Contains(cls, "torrent-pro-twouphalfdown") || strings.Contains(cls, "pro_50pctdown2up"):
+			return 0.5, 2.0, true
+		case strings.Contains(cls, "torrent-pro-halfdown") || strings.Contains(cls, "pro_50pctdown"):
+			return 0.5, 1.0, true
+		case strings.Contains(cls, "torrent-pro-thirtypercent") || strings.Contains(cls, "pro_30pctdown"):
+			return 0.3, 1.0, true
+		case strings.Contains(cls, "torrent-pro-twoup") || strings.Contains(cls, "pro_2up"):
+			return 1.0, 2.0, true
+		}
+	}
+	// 2. U2 动漫花园等在 table.torrentname 内使用 <span class="free|twoupfree|halfdown|thirtypercent|twoup|twouphalfdown">
+	for _, el := range queryAllCSS(row, `table.torrentname span`) {
+		cls := strings.ToLower(strings.TrimSpace(getAttr(el, "class")))
+		if cls == "" {
+			continue
+		}
+		tokens := strings.Fields(cls)
+		for _, tok := range tokens {
+			switch tok {
+			case "twoupfree", "free2up":
+				return 0.0, 2.0, true
+			case "free":
+				return 0.0, 1.0, true
+			case "twouphalfdown", "halfdown2up":
+				return 0.5, 2.0, true
+			case "halfdown":
+				return 0.5, 1.0, true
+			case "thirtypercent", "30pctdown":
+				return 0.3, 1.0, true
+			case "twoup":
+				return 1.0, 2.0, true
+			}
+		}
+	}
+	return 1.0, 1.0, false
+}
+
+// extractSemanticPromoRemaining 提取种子行内的促销剩余限时文案（如春天 `(限时 19时17分)`）。
+func extractSemanticPromoRemaining(row *html.Node) string {
+	if row == nil {
+		return ""
+	}
+	for _, el := range queryAllCSS(row, `div.torrent-title span, table.torrentname span`) {
+		txt := stripInvisibleChars(nodeText(el))
+		if txt == "" || len([]rune(txt)) > 48 {
+			continue
+		}
+		if m := reInlineLimit.FindStringSubmatch(txt); len(m) >= 2 {
+			return normalizeInlineWhitespace(m[1])
+		}
+	}
+	return ""
 }
 
 func normalizeInlineWhitespace(s string) string {
@@ -1387,15 +1645,15 @@ func resolveNexusRowMetrics(row *html.Node) (sizeBytes int64, seeders, peers, gr
 		grabIdx = sizeIdx + 3
 	}
 	if timeIdx >= 0 && timeIdx < len(tds) {
-		// 优先读取 <span title="2025-11-11 22:52:53"> 的完整时间戳，回退单元格文本
-		for _, span := range queryAllCSS(tds[timeIdx], "span[title]") {
-			if tv := strings.TrimSpace(getAttr(span, "title")); tv != "" {
+		// 优先读取 <time title="2026-12-13 12:01:30"> / <span title="2025-11-11 22:52:53"> 的完整时间戳，回退单元格文本
+		for _, el := range queryAllCSS(tds[timeIdx], "time[title], span[title]") {
+			if tv := stripInvisibleChars(getAttr(el, "title")); tv != "" {
 				pubDate = tv
 				break
 			}
 		}
 		if pubDate == "" {
-			pubDate = nodeText(tds[timeIdx])
+			pubDate = stripInvisibleChars(nodeText(tds[timeIdx]))
 		}
 	}
 	if seedIdx >= 0 && seedIdx < len(tds) {

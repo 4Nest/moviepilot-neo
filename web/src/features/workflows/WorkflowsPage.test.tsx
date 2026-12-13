@@ -74,7 +74,7 @@ describe('WorkflowsPage 交互、防呆与无障碍整改', () => {
 
     await screen.findByText('新番追更')
     expect(screen.getByRole('textbox', { name: '搜索工作流' })).toBeTruthy()
-    expect(screen.getByRole('button', { name: '刷新工作流' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '更多工作流操作' })).toBeTruthy()
     expect(screen.getByRole('button', { name: '立即执行：新番追更' })).toBeTruthy()
 
     const moreBtn = screen.getByRole('button', { name: '更多操作：新番追更' })

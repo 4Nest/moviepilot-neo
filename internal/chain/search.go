@@ -23,6 +23,7 @@ type SearchChainParams struct {
 	FilterProfileNames []string
 	MediaCategory      string
 	DisableFilter      bool
+	PreserveOrder      bool
 	MaxPagesPerSite   int
 	MaxConcurrency    int
 	SearchIMDBID      bool
@@ -118,6 +119,7 @@ func (c *SearchChain) SearchStream(ctx context.Context, params SearchChainParams
 		FilterProfileName:  params.FilterProfileName,
 		FilterProfileNames: params.FilterProfileNames,
 		DisableFilter:      params.DisableFilter,
+		PreserveOrder:      params.PreserveOrder,
 		RequireSeason:     params.Season,
 		RequireEpisode:    params.Episode,
 		ExpectedTMDBID:    expectedTMDB,

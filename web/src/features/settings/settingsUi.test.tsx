@@ -1547,9 +1547,10 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
       </QueryClientProvider>,
     )
 
-    // 1. 剧集进度保护：绝不出现 已完成 10 / 5
-    expect(await screen.findByText('已完成 10 / 10')).toBeTruthy()
-    expect(screen.queryByText(/已完成 10 \/ 5/)).toBeNull()
+    // 1. 剧集进度保护：绝不出现 10 / 5，且不显示冗余「已完成」字样
+    expect(await screen.findByText('10 / 10')).toBeTruthy()
+    expect(screen.queryByText(/10 \/ 5/)).toBeNull()
+    expect(screen.queryByText(/已完成\s*10/)).toBeNull()
 
     // 2. 在途角标压缩 + 悬停完整 title + 防溢出 class
     const inFlightTextEl = screen.getByText('在途 E01–E20, E25–E64 等 159 集')

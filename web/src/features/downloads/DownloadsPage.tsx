@@ -18,7 +18,6 @@ import {
   Play,
   Plus,
   RefreshCw,
-  Search,
   Trash2,
   Tv,
 } from 'lucide-react'
@@ -40,8 +39,8 @@ import {
   DropdownMenuTrigger,
   EmptyState,
   HeaderTab,
-  Input,
   ProgressiveGrid,
+  SearchInput,
   Skeleton,
   cn,
   formatBytes,
@@ -109,9 +108,9 @@ function isTaskPaused(state?: string): boolean {
   return s.includes('pause') || s.includes('stop') || s.includes('queue') || (s.includes('stalled') && s.includes('stop'))
 }
 
-function getTaskBucket(task: ExtendedDownloadingTask): 'paused' | 'seeding' | 'downloading' {
+function getTaskBucket(task: ExtendedDownloadingTask): 'paused' | 'pending' | 'downloading' {
   if (isTaskPaused(task.state)) return 'paused'
-  if (normalizeProgress(task.progress) >= 100) return 'seeding'
+  if (normalizeProgress(task.progress) >= 100) return 'pending'
   return 'downloading'
 }
 
@@ -231,16 +230,22 @@ function DownloadingCard({ task, busy, deleting, onToggle, onRequestDelete }: Do
                   'rounded-full px-2 py-[3px] text-[11px] font-medium inline-flex items-center gap-1.5 shrink-0 leading-none',
                   paused
                     ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
-                    : 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]',
+                    : pct >= 100
+                      ? 'bg-[var(--status-info-soft)] text-[var(--status-info)]'
+                      : 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]',
                 )}
               >
                 <span
                   className={cn(
                     'h-[6px] w-[6px] rounded-full shrink-0',
-                    paused ? 'bg-[var(--status-warn)]' : 'bg-[var(--status-ok)] mp-dot-pulse',
+                    paused
+                      ? 'bg-[var(--status-warn)]'
+                      : pct >= 100
+                        ? 'bg-[var(--status-info)]'
+                        : 'bg-[var(--status-ok)] mp-dot-pulse',
                   )}
                 />
-                {paused ? '已暂停' : pct >= 100 ? '做种中' : '下载中'}
+                {paused ? '已暂停' : pct >= 100 ? '待整理' : '下载中'}
               </span>
             </div>
 
@@ -375,7 +380,7 @@ function DownloadingCard({ task, busy, deleting, onToggle, onRequestDelete }: Do
 export default function DownloadsPage() {
   const queryClient = useQueryClient()
   const [activeClient, setActiveClient] = useState<string>('')
-  const [stateFilter, setStateFilter] = useState<'all' | 'downloading' | 'seeding' | 'paused'>('all')
+  const [stateFilter, setStateFilter] = useState<'all' | 'downloading' | 'pending' | 'paused'>('all')
   const [filterText, setFilterText] = useState('')
   const [deletingHashes, setDeletingHashes] = useState<Record<string, boolean>>({})
   const [optimisticRemoved, setOptimisticRemoved] = useState<Record<string, number>>({})
@@ -417,7 +422,7 @@ export default function DownloadsPage() {
       const reqVer = mutationVersion
       const res = await api.get<ExtendedDownloadingTask[]>('download/', {
         name: activeClient || undefined,
-        status: 'all',
+        status: 'active',
       })
       const list = Array.isArray(res) ? res : []
       return { list, reqVer }
@@ -546,31 +551,33 @@ export default function DownloadsPage() {
 
   const counts = useMemo(() => {
     let downloading = 0
-    let seeding = 0
+    let pending = 0
     let paused = 0
     for (const t of rawTasks) {
       const bucket = getTaskBucket(t)
       if (bucket === 'paused') paused += 1
-      else if (bucket === 'seeding') seeding += 1
+      else if (bucket === 'pending') pending += 1
       else downloading += 1
     }
     return {
       all: rawTasks.length,
       downloading,
-      seeding,
+      pending,
       paused,
     }
   }, [rawTasks])
 
-  // 顶栏主维度为任务状态切换（全部 / 下载中 / 做种中 / 已暂停），消除两层嵌套 Tab
+  // 顶栏主维度为进行中任务状态切换（已下载整理完成的种子不在下载管理中显示）
   const stateTabItems = useMemo(
     () => [
       { value: 'all', label: '全部', badge: counts.all },
       { value: 'downloading', label: '下载中', badge: counts.downloading },
-      { value: 'seeding', label: '做种中', badge: counts.seeding },
+      ...(counts.pending > 0 || stateFilter === 'pending'
+        ? [{ value: 'pending', label: '待整理', badge: counts.pending }]
+        : []),
       { value: 'paused', label: '已暂停', badge: counts.paused },
     ],
-    [counts],
+    [counts, stateFilter],
   )
 
   useEffect(() => {
@@ -579,10 +586,10 @@ export default function DownloadsPage() {
 
   const tasks = useMemo(() => {
     const q = filterText.trim().toLowerCase()
-    const bucketRank: Record<'downloading' | 'paused' | 'seeding', number> = {
+    const bucketRank: Record<'downloading' | 'paused' | 'pending', number> = {
       downloading: 0,
       paused: 1,
-      seeding: 2,
+      pending: 2,
     }
     return rawTasks
       .filter(t => {
@@ -607,6 +614,16 @@ export default function DownloadsPage() {
         onChange={v => setStateFilter(v as typeof stateFilter)}
         append={
           <>
+            {(rawTasks.length > 0 || filterText) && (
+              <SearchInput
+                size="sm"
+                value={filterText}
+                onValueChange={setFilterText}
+                placeholder="筛选任务..."
+                aria-label="筛选种子名称、站点或路径"
+                className="w-full sm:w-44 lg:w-52"
+              />
+            )}
             {clients.length > 1 && (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
@@ -670,22 +687,6 @@ export default function DownloadsPage() {
           </>
         }
       />
-
-      {/* 轻量页内搜索框（仅在有任务或正在筛选时展示） */}
-      {(rawTasks.length > 0 || filterText) && (
-        <div className="flex items-center justify-end">
-          <div className="relative w-full sm:w-64">
-            <Search className="h-3.5 w-3.5 text-[var(--fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <Input
-              value={filterText}
-              onChange={e => setFilterText(e.target.value)}
-              placeholder="筛选种子名称、站点或路径..."
-              aria-label="筛选种子名称、站点或路径"
-              className="pl-8 h-8 text-xs"
-            />
-          </div>
-        </div>
-      )}
 
       {/* 下载任务自适应卡片网格 */}
       {tasksQ.isLoading ? (
