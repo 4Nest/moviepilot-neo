@@ -627,8 +627,10 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			database: database,
 		},
 		Download: &workflowDownloadGateway{
-			dlMgr:     dlMgr,
-			dlAdapter: dlAdapter,
+			dlMgr:      dlMgr,
+			dlAdapter:  dlAdapter,
+			bus:        bus,
+			recognizer: recognizer,
 		},
 		Subscribe: &workflowSubscribeGateway{
 			subChain: subChain,
@@ -3422,8 +3424,10 @@ func (g *workflowRSSGateway) FetchRSS(ctx context.Context, req workflow.RSSReque
 }
 
 type workflowDownloadGateway struct {
-	dlMgr     *downloader.MultiManager
-	dlAdapter *chain.DownloaderDispatcherAdapter
+	dlMgr      *downloader.MultiManager
+	dlAdapter  *chain.DownloaderDispatcherAdapter
+	bus        domain.EventPublisher
+	recognizer domain.MediaRecognizer
 }
 
 var _ workflow.DownloadGateway = (*workflowDownloadGateway)(nil)
@@ -3481,7 +3485,129 @@ func (g *workflowDownloadGateway) DownloadSingle(ctx context.Context, req workfl
 	if err != nil {
 		return "", err
 	}
+	// 新推送成功（非下载器已存在/拦截跳过）时广播 EventDownloadAdded，与订阅/Web 手动下载通知链路保持一致
+	if hash != "" && g.bus != nil {
+		g.publishWorkflowDownloadAdded(ctx, req, sub, hash)
+	}
 	return hash, nil
+}
+
+func (g *workflowDownloadGateway) publishWorkflowDownloadAdded(ctx context.Context, req workflow.DownloadAddRequest, sub *chain.SubscribeRecord, _ string) {
+	tor := req.Torrent.TorrentInfo
+	if tor == nil {
+		return
+	}
+	media := req.Torrent.MediaInfo
+	meta := req.Torrent.MetaInfo
+	cleanTitle := strings.TrimSpace(tor.Title)
+	mediaName := cleanTitle
+	mediaYear := ""
+	mediaType := ""
+	categoryText := strings.TrimSpace(tor.Category)
+	imgURL := ""
+	tmdbID := 0
+	doubanID := ""
+	bangumiID := 0
+	if media != nil {
+		if t := strings.TrimSpace(media.Title); t != "" {
+			mediaName = t
+		}
+		mediaYear = strings.TrimSpace(media.Year)
+		mediaType = string(media.Type)
+		if c := strings.TrimSpace(media.Category); c != "" {
+			categoryText = c
+		}
+		imgURL = strings.TrimSpace(media.BackdropPath)
+		if imgURL == "" {
+			imgURL = strings.TrimSpace(media.PosterPath)
+		}
+		tmdbID = media.TMDBID
+		doubanID = strings.TrimSpace(media.DoubanID)
+		bangumiID = media.BangumiID
+	} else if sub != nil {
+		if t := strings.TrimSpace(sub.Name); t != "" {
+			mediaName = t
+		}
+		mediaYear = strings.TrimSpace(sub.Year)
+		mediaType = string(sub.Type)
+		imgURL = strings.TrimSpace(sub.Backdrop)
+		if imgURL == "" {
+			imgURL = strings.TrimSpace(sub.Poster)
+		}
+		tmdbID = sub.TMDBID
+	}
+	titleYear := mediaName
+	if mediaYear != "" && !strings.Contains(titleYear, mediaYear) {
+		titleYear = fmt.Sprintf("%s (%s)", mediaName, mediaYear)
+	}
+	if meta == nil && g.recognizer != nil && cleanTitle != "" {
+		if parsed, perr := g.recognizer.Parse(ctx, cleanTitle, tor.Description, nil, false); perr == nil {
+			meta = parsed
+		}
+	}
+	seasonFmt := ""
+	if sub != nil && sub.Type == domain.MediaTypeTV && sub.Season > 0 {
+		seasonFmt = fmt.Sprintf("S%02d", sub.Season)
+	} else if meta != nil && meta.BeginSeason != nil && *meta.BeginSeason > 0 {
+		seasonFmt = fmt.Sprintf("S%02d", *meta.BeginSeason)
+	}
+	dlEps := ""
+	if meta != nil {
+		if eps := extractEpisodesFromParsed(meta); len(eps) > 0 {
+			dlEps = chain.FormatEpisodesRange(eps)
+		}
+	}
+	seasonEp := strings.TrimSpace(seasonFmt + dlEps)
+	resTerm := ""
+	webSource := ""
+	if meta != nil {
+		var parts []string
+		for _, p := range []string{meta.ResourcePix, meta.ResourceType, meta.VideoEncode, meta.AudioEncode} {
+			if t := strings.TrimSpace(p); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		resTerm = strings.Join(parts, " ")
+		webSource = strings.TrimSpace(meta.WebSource)
+	}
+	hrText := ""
+	if tor.HitAndRun {
+		hrText = "是"
+	}
+	payload := map[string]any{
+		"title_year":        titleYear,
+		"type":              mediaType,
+		"category":          categoryText,
+		"season_fmt":        seasonFmt,
+		"season_episode":    seasonEp,
+		"download_episodes": dlEps,
+		"site_name":         strings.TrimSpace(tor.SiteName),
+		"webSource":         webSource,
+		"resource_term":     resTerm,
+		"size":              indexer.FormatTorrentSizeForDisplay(tor.Size),
+		"original_name":     cleanTitle,
+		"torrent_title":     cleanTitle,
+		"page_url":          strings.TrimSpace(tor.PageURL),
+		"description":       indexer.CleanTorrentDescriptionForDisplay(tor.Description, cleanTitle, mediaName),
+		"seeders":           tor.Seeders,
+		"volume_factor":     strings.TrimSpace(tor.Freeleech),
+		"hit_and_run":       hrText,
+		"labels":            strings.Join(tor.Labels, ", "),
+		"pubdate":           indexer.NormalizeRSSPubDate(tor.PubDate),
+		"freedate":          indexer.NormalizeRSSPubDate(tor.FreeDate),
+		"image":             imgURL,
+		"username":          "工作流",
+	}
+	if tmdbID > 0 {
+		payload["tmdbid"] = tmdbID
+	}
+	if doubanID != "" {
+		payload["doubanid"] = doubanID
+	}
+	if bangumiID > 0 {
+		payload["bangumiid"] = bangumiID
+	}
+	g.bus.Publish(ctx, domain.EventDownloadAdded, payload)
 }
 
 func (g *workflowDownloadGateway) ListTorrents(ctx context.Context, hashes []string, downloaderName string) ([]workflow.DownloadTask, error) {
@@ -3992,10 +4118,30 @@ func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.Fi
 	}
 	parsed, media, err := g.mediaChain.Recognize(ctx, filepath.Base(item.Path), "", buildDirChainForFile(item.Path, ""), true)
 	if err != nil && media == nil {
+		reason := fmt.Sprintf("工作流整理识别媒体失败：%v", err)
+		g.transferChain.RecordBlockedFailure(ctx, chain.TransferTask{
+			SrcStorage:      srcStorage,
+			SrcPath:         item.Path,
+			SrcRemoteFileID: item.FileID,
+			SrcPickCode:     item.PickCode,
+			DestStorage:     "local",
+			Parsed:          parsed,
+			FileSize:        item.Size,
+		}, reason)
 		return err
 	}
 	if media == nil {
-		return fmt.Errorf("无法识别媒体信息: %s", item.Path)
+		reason := fmt.Sprintf("无法识别媒体信息: %s", item.Path)
+		g.transferChain.RecordBlockedFailure(ctx, chain.TransferTask{
+			SrcStorage:      srcStorage,
+			SrcPath:         item.Path,
+			SrcRemoteFileID: item.FileID,
+			SrcPickCode:     item.PickCode,
+			DestStorage:     "local",
+			Parsed:          parsed,
+			FileSize:        item.Size,
+		}, reason)
+		return errors.New(reason)
 	}
 	if media.Category == "" && g.catMatcher != nil {
 		media.Category = g.catMatcher.MatchMediaInfo(media)
@@ -4003,6 +4149,18 @@ func (g *workflowTransferGateway) Transfer(ctx context.Context, item workflow.Fi
 	dirPol := resolveDirectoryRuleForMediaSource(ctx, g.database, item.Path, media.Type, media.Category, g.defaultMediaRoot)
 	rel, relErr := buildStandardMediaRelPath(ctx, g.database, g.catMatcher, parsed, media, item.Path)
 	if relErr != nil {
+		g.transferChain.RecordBlockedFailure(ctx, chain.TransferTask{
+			SrcStorage:      srcStorage,
+			SrcPath:         item.Path,
+			SrcRemoteFileID: item.FileID,
+			SrcPickCode:     item.PickCode,
+			DestStorage:     dirPol.DestStorage,
+			DestRoot:        dirPol.DestRoot,
+			Mode:            dirPol.Mode,
+			Media:           media,
+			Parsed:          parsed,
+			FileSize:        item.Size,
+		}, fmt.Sprintf("工作流整理路径校验失败：%v", relErr))
 		return relErr
 	}
 	season := 0

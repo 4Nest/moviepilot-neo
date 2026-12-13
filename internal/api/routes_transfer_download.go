@@ -1538,9 +1538,17 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 					webSource = strings.TrimSpace(parsed.WebSource)
 				}
 			}
+			dlCategory := ""
+			if req.MediaIn != nil {
+				dlCategory = strings.TrimSpace(string(req.MediaIn.Category))
+			}
+			if dlCategory == "" && req.TorrentIn != nil {
+				dlCategory = strings.TrimSpace(string(req.TorrentIn.Category))
+			}
 			dlPayload := map[string]any{
 				"title_year":        titleYear,
 				"type":              mediaType,
+				"category":          dlCategory,
 				"season_fmt":        seasons,
 				"season_episode":    seasonEp,
 				"download_episodes": episodes,
@@ -2571,6 +2579,26 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				if qKey != "" && s.deps.TransferChain != nil {
 					s.deps.TransferChain.RemovePendingTask(qKey)
+				}
+				if s.deps.TransferChain != nil {
+					s.deps.TransferChain.RecordBlockedFailure(itemCtx, chain.TransferTask{
+						Mode:            mode,
+						SrcStorage:      srcStorage,
+						SrcPath:         effectiveSrcPath,
+						SrcRemoteFileID: remoteFileID,
+						DestStorage:     itemDestStorage,
+						DestRoot:        itemDestRoot,
+						StorageSlug:     "u115",
+						Parsed:          parsed,
+						Media:           media,
+						SubscribeID:     req.SubscribeID,
+						Season:          season,
+						HasSeason:       hasSeason,
+						Episodes:        episodes,
+						EpisodeGroup:    episodeGroup,
+						FileSize:        fileSize,
+						DownloadHash:    strings.ToLower(strings.TrimSpace(req.DownloadHash)),
+					}, "目标路径校验失败："+err.Error())
 				}
 				failedMsgs = append(failedMsgs, filepath.Base(effectiveSrcPath)+": "+err.Error())
 				if transferLog != nil {

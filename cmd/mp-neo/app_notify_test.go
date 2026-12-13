@@ -12,7 +12,10 @@ import (
 
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
+	"github.com/4Nest/moviepilot-neo-go/internal/eventbus"
 	"github.com/4Nest/moviepilot-neo-go/internal/metadata"
+	"github.com/4Nest/moviepilot-neo-go/internal/workflow"
 )
 
 func TestResolveTelegramAPIURLNeverFallsBackToStaleKey(t *testing.T) {
@@ -434,6 +437,137 @@ func TestMetadataClientsProxyDomainInjectionAndHotReload(t *testing.T) {
 
 	if eff := resolveEffectiveProxyURL(ctx, app.Config, app.DB); eff != "" {
 		t.Fatalf("显式清空 PROXY_HOST 后应返回空字符串，实际=%q", eff)
+	}
+}
+
+type stubWFDownloadDriver struct {
+	alreadyExists bool
+}
+
+func (d *stubWFDownloadDriver) Name() string                      { return "Main" }
+func (d *stubWFDownloadDriver) Type() string                      { return downloader.TypeQBittorrent }
+func (d *stubWFDownloadDriver) Ping(context.Context) (string, error) { return "v5.0.0", nil }
+func (d *stubWFDownloadDriver) ListTorrents(context.Context, downloader.ListFilter) ([]downloader.TorrentItem, error) {
+	return nil, nil
+}
+func (d *stubWFDownloadDriver) AddTorrent(context.Context, downloader.AddOptions) (*downloader.AddResult, error) {
+	return &downloader.AddResult{
+		Hash:          "a72ba19f5eca3af9f790efaf840a0c92ca4565d2",
+		Name:          "Aoashi S02E11 2026 1080p CR WEB-DL H264 AAC-AnimeS@ADWeb",
+		AlreadyExists: d.alreadyExists,
+	}, nil
+}
+func (d *stubWFDownloadDriver) StartTorrents(context.Context, []string) error { return nil }
+func (d *stubWFDownloadDriver) StopTorrents(context.Context, []string) error  { return nil }
+func (d *stubWFDownloadDriver) RemoveTorrents(context.Context, []string, bool) (*downloader.DeleteResult, error) {
+	return &downloader.DeleteResult{}, nil
+}
+func (d *stubWFDownloadDriver) SetTorrentTags(context.Context, []string, []string, bool) error {
+	return nil
+}
+func (d *stubWFDownloadDriver) SetTorrentCategory(context.Context, []string, string) error {
+	return nil
+}
+func (d *stubWFDownloadDriver) SetSpeedLimit(context.Context, downloader.SpeedLimit) error {
+	return nil
+}
+func (d *stubWFDownloadDriver) GetTransferStats(context.Context) (*downloader.TransferStats, error) {
+	return &downloader.TransferStats{}, nil
+}
+func (d *stubWFDownloadDriver) GetTorrentFiles(context.Context, string) ([]downloader.TorrentFile, error) {
+	return nil, nil
+}
+func (d *stubWFDownloadDriver) SetWantedFiles(context.Context, string, []int, []int) error {
+	return nil
+}
+func (d *stubWFDownloadDriver) Reannounce(context.Context, []string) error { return nil }
+
+func TestWorkflowDownloadPublishesDownloadAddedEventOnce(t *testing.T) {
+	ctx := context.Background()
+	bus := eventbus.New(16)
+	defer bus.Close()
+
+	var (
+		mu       sync.Mutex
+		payloads []map[string]any
+	)
+	unsub := bus.Subscribe(domain.EventDownloadAdded, func(_ context.Context, ev domain.Event) {
+		if m, ok := ev.Payload.(map[string]any); ok {
+			mu.Lock()
+			payloads = append(payloads, m)
+			mu.Unlock()
+		}
+	})
+	defer unsub()
+
+	dlMgr := downloader.NewMultiManager(nil)
+	drv := &stubWFDownloadDriver{}
+	dlMgr.RegisterDriver(downloader.InstanceConfig{Name: "Main", Type: downloader.TypeQBittorrent, Default: true, Enabled: true}, drv)
+
+	gw := &workflowDownloadGateway{
+		dlMgr:     dlMgr,
+		dlAdapter: chain.NewDownloaderDispatcherAdapter(dlMgr),
+		bus:       bus,
+	}
+
+	s2 := 2
+	e11 := 11
+	req := workflow.DownloadAddRequest{
+		Downloader: "Main",
+		SavePath:   "/media/Raw/Anime/2026年10月新番",
+		Torrent: workflow.TorrentContext{
+			TorrentInfo: &domain.TorrentInfo{
+				Title:     "Aoashi S02E11 2026 1080p CR WEB-DL H264 AAC-AnimeS@ADWeb",
+				Enclosure: "magnet:?xt=urn:btih:a72ba19f5eca3af9f790efaf840a0c92ca4565d2",
+				SiteName:  "观众",
+				Size:      1234567890,
+				Seeders:   42,
+				Freeleech: "免费",
+			},
+			MetaInfo: &domain.ParsedMedia{
+				Title:        "Aoashi",
+				BeginSeason:  &s2,
+				BeginEpisode: &e11,
+				ResourcePix:  "1080p",
+				ResourceType: "WEB-DL",
+				WebSource:    "CR",
+			},
+			MediaInfo: &domain.MediaInfo{
+				Title:      "青之芦苇",
+				Year:       "2022",
+				Type:       domain.MediaTypeTV,
+				Category:   "日番",
+				TMDBID:     126506,
+				PosterPath: "https://image.tmdb.org/t/p/w500/aoashi.jpg",
+			},
+		},
+	}
+
+	// 1. 新推成功：必须发布 EventDownloadAdded 且字段齐全
+	if _, err := gw.DownloadSingle(ctx, req); err != nil {
+		t.Fatalf("工作流推送下载应成功: %v", err)
+	}
+	waitUntil(t, 2*time.Second, "等待工作流 EventDownloadAdded 事件", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(payloads) == 1
+	})
+	mu.Lock()
+	got := payloads[0]
+	mu.Unlock()
+	if got["title_year"] != "青之芦苇 (2022)" || got["season_episode"] != "S02E11" || got["category"] != "日番" || got["username"] != "工作流" {
+		t.Fatalf("工作流下载通知载荷字段不完整: %+v", got)
+	}
+
+	// 2. 种子已存在于下载器时：不得重复发布 EventDownloadAdded 通知
+	drv.alreadyExists = true
+	_, _ = gw.DownloadSingle(ctx, req)
+	time.Sleep(120 * time.Millisecond)
+	mu.Lock()
+	total := len(payloads)
+	mu.Unlock()
+	if total != 1 {
+		t.Fatalf("下载器已有种子不得重复发送下载通知，实际=%d", total)
 	}
 }
 
