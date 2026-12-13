@@ -1192,7 +1192,7 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
     const userEl = screen.getByText('Nest115')
     expect(userEl.className).toContain('mp-privacy')
     expect(screen.getByText('双通道')).toBeTruthy()
-    expect(screen.getByText('P0 直链 2')).toBeTruthy()
+    expect(screen.queryByText(/P0 直链/)).toBeNull()
     cleanup()
 
     // 3. MediaRecommendHeroWidget 解析 TMDB 相对路径为完整 URL，且空数据错误时提供重试按钮

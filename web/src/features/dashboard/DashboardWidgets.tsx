@@ -618,21 +618,13 @@ export function Cloud115Widget({
             </div>
           )}
 
-          {/* CloudGuard 队列与冷却提示 */}
-          <div className="pt-2 border-t border-[var(--mp-hairline)] flex items-center justify-between gap-2 text-[11px] text-[var(--fg-muted)] font-mono tabular-nums">
-            {guardState === 'cooldown' ? (
-              <span className="inline-flex items-center gap-1 text-[var(--status-err)] font-sans truncate">
-                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">{guard?.reason || '429 风控冷却保护中'}</span>
-              </span>
-            ) : (
-              <>
-                <span>P0 直链 {guard?.p0_queue ?? 0}</span>
-                <span>P1 整理 {guard?.p1_queue ?? 0}</span>
-                <span>P2 巡检 {guard?.p2_queue ?? 0}</span>
-              </>
-            )}
-          </div>
+          {/* 仅在触发 429 风控冷却保护时显示告警提示，常态移除底层 P0/P1/P2 队列调试计数 */}
+          {guardState === 'cooldown' && (
+            <div className="pt-2 border-t border-[var(--mp-hairline)] flex items-center gap-2 text-[11px] text-[var(--status-err)]">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">{guard?.reason || '429 风控冷却保护中'}</span>
+            </div>
+          )}
         </div>
       )}
     </DashboardCard>
