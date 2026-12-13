@@ -89,9 +89,11 @@ var builtinReleaseGroups = []string{
 	"ANi", "HYSUB", "KTXP", "LoliHouse", "MCE", "Nekomoe kissaten", "SweetSub", "MingY",
 	"Lilith-Raws", "NC-Raws", "VCB-Studio", "SubsPlease", "Erai-raws", "Nix-Raws",
 	"DBD-Raws", "GM-Team", "AI-Raws", "7³ACG", "MagicStar", "ANK-Raws",
+	"SBSUB", "smzase", "OPFansMaplesnow", "Sakurato", "Haruhana", "KitaujiSub", "Studio GreenTea",
 	"织梦字幕组", "枫叶字幕组", "猎户手抄部", "喵萌奶茶屋", "漫猫字幕社",
 	"霜庭云花Sub", "北宇治字幕组", "氢气烤肉架", "云歌字幕组", "萌樱字幕组", "极影字幕社",
 	"悠哈璃羽字幕社", "❀拨雪寻春❀", "沸羊羊制作", "沸羊羊字幕组", "桜都字幕组", "樱都字幕组",
+	"银色子弹字幕组", "三明治摆烂组", "OPFans枫雪动漫", "绿茶字幕组",
 }
 
 // ReleaseGroupResult 表达双轨官组还原结果：

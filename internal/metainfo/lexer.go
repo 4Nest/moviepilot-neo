@@ -693,28 +693,53 @@ func stripZeroWidthChars(s string) string {
 }
 
 // titleCaseENName 英文片名首字母大写，仅在非字母数字边界大写首字符，
-// 避免 Se7en 变成 Se7En，且完整保留标点如 `A.I.C.O. Incarnation`、`Tantei Wa Mou, Shindeiru.`。
+// 避免 Se7en 变成 Se7En，且保留原全大写罗马数字（II/III/IV 等）与标点如 `A.I.C.O. Incarnation`、`Tantei Wa Mou, Shindeiru.`。
 func titleCaseENName(value string) string {
 	if value == "" {
 		return ""
 	}
 	var b strings.Builder
 	b.Grow(len(value))
-	newWord := true
-	for _, r := range value {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			if newWord {
-				b.WriteRune(unicode.ToUpper(r))
-			} else {
-				b.WriteRune(unicode.ToLower(r))
-			}
-			newWord = false
-		} else {
+	for i := 0; i < len(value); {
+		r, size := utf8.DecodeRuneInString(value[i:])
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
 			b.WriteRune(r)
-			newWord = true
+			i += size
+			continue
+		}
+		// 扫描完整字母/数字词段
+		start := i
+		for i < len(value) {
+			cr, csize := utf8.DecodeRuneInString(value[i:])
+			if !unicode.IsLetter(cr) && !unicode.IsDigit(cr) {
+				break
+			}
+			i += csize
+		}
+		word := value[start:i]
+		if isUpperRomanNumeralToken(word) {
+			b.WriteString(word)
+			continue
+		}
+		first := true
+		for _, wr := range word {
+			if first {
+				b.WriteRune(unicode.ToUpper(wr))
+				first = false
+			} else {
+				b.WriteRune(unicode.ToLower(wr))
+			}
 		}
 	}
 	return b.String()
+}
+
+func isUpperRomanNumeralToken(word string) bool {
+	switch word {
+	case "II", "III", "IV", "VI", "VII", "VIII", "IX", "XI", "XII":
+		return true
+	}
+	return false
 }
 
 func containsJapaneseKana(s string) bool {

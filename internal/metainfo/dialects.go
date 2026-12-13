@@ -87,7 +87,7 @@ var (
 	reSceneAKA             = regexp.MustCompile(`(?i)[\s._]+AKA[\s._]+`)
 	reSceneTrail3D         = regexp.MustCompile(`(?i)[\s._]+3D[\s._]*$`)
 	reAudioChanSpaceFix    = regexp.MustCompile(`([12567])\s+([01])`)
-	reAudioCodecChanGlue   = regexp.MustCompile(`(?i)(AAC|DDPA|DDP|DD\+|DD|AC3|EAC3|FLAC|DTS-?X(?:MA)?|DTSHDMA|DTS|TrueHD|LPCM|PCM|OPUS|MP2|ALAC|AV3A|AVSA|MA|HR)([12567]\.[01])`)
+	reAudioCodecChanGlue   = regexp.MustCompile(`(?i)(AAC|DDPA|DDP|DD\+|DD|AC3|EAC3|FLAC|DTS-?X(?:MA)?|DTS-?HD(?:MA|HR)|DTS|TrueHD|LPCM|PCM|OPUS|MP2|ALAC|AV3A|AVSA|MA|HR)([12567]\.[01])`)
 	reBracketDecimalOnly   = regexp.MustCompile(`^0*\d{1,4}\.[1-9]\d?$`)
 	reBracketSeasonPack    = regexp.MustCompile(`(?i)^S0*(\d{1,2})(?:\s*(?:[-~～–—]|(?:\+))\s*S?0*(\d{1,2}))?(?:\s*(?:\+\s*(?:OAD\d*s?|OVA\d*s?|SP\d*s?|Specials?|S\d+(?:-S?\d+)?)|Reseed|Fin|End|完[结結]|合集|全集|Rev|BD|Batch|v\d+))*$`)
 	reSeasonItemInBracket  = regexp.MustCompile(`(?i)S0*(\d{1,2})(?:\s*[-~～–—]\s*S?0*(\d{1,2}))?`)
@@ -129,9 +129,9 @@ var (
 	reRangeFin       = regexp.MustCompile(`(?i)(?:^|[^0-9])\[?\s*(\d{1,4})\s*[-~～–—至]\s*(\d{1,4})\s*(?:(?:Fin|End)(?:$|[^A-Za-z0-9])|完[结結])`)
 	reBracketEpPack  = regexp.MustCompile(`(?i)[\[【]\s*(\d{1,4})\s*[-~～–—至]\s*(\d{1,4})\s*(?:Fin|End|完[结結]|合集|全集)?(?:\s*\+\s*(?:OVA|OAD|SP|特典|番外|剧场版|劇場版)(?:x\d+)?)?\s*[\]】]`)
 	rePlusBonusPack  = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9\-])(\d{1,4})\s*[-~～–—至]\s*(\d{1,4})\s*\+\s*(?:SP|OVA|OAD|OAV|NCOP|NCED|特典|番外|剧场版|劇場版)(?:x\d+)?`)
-	reBracketEpOne        = regexp.MustCompile(`(?i)^(?:EP?0*(\d{1,4})(?:v\d{1,2})?(?:\s*(?:Fin|End|完[结結]|合集|全集))?|(?:TV\s+)?0*(\d{1,4})(?:v\d{1,2})?(?:\s*(?:Fin|End|完[结結]))?)$`)
-	reBracketEpRange      = regexp.MustCompile(`(?i)^(?:EP?|TV\s+)?0*(\d{1,4})\s*[-~～–—至]\s*(?:EP?)?0*(\d{1,4})(?:v\d{1,2})?(?:\s*(?:Fin|End|完[结結]|合集|全集))?$`)
-	reDashAnimeEp         = regexp.MustCompile(`(?i)\s+-\s+(?:EP?)?0*(\d{1,4})(?:v\d{1,2})?(?:\s*[-~～–—]\s*(?:EP?)?0*(\d{1,4})(?:v\d{1,2})?)?(?:\s*(?:Fin|End|完[结結]))?(?:\s+|[\[【(（]|$)`)
+	reBracketEpOne        = regexp.MustCompile(`(?i)^(?:EP?0*(\d{1,4})(?:v\d{1,2})?(?:[\s._\-]*(?:Fin|End|完[结結]|合集|全集))?|(?:TV\s+)?0*(\d{1,4})(?:v\d{1,2})?(?:[\s._\-]*(?:Fin|End|完[结結]))?)$`)
+	reBracketEpRange      = regexp.MustCompile(`(?i)^(?:EP?|TV\s+)?0*(\d{1,4})\s*[-~～–—至]\s*(?:EP?)?0*(\d{1,4})(?:v\d{1,2})?(?:[\s._\-]*(?:Fin|End|完[结結]|合集|全集))?$`)
+	reDashAnimeEp         = regexp.MustCompile(`(?i)\s+-\s+(?:EP?)?0*(\d{1,4})(?:v\d{1,2})?(?:\s*[-~～–—]\s*(?:EP?)?0*(\d{1,4})(?:v\d{1,2})?)?(?:[\s._\-]*(?:Fin|End|完[结結]))?(?:\s+|[\[【(（]|$)`)
 	reAnimeMovieTag       = regexp.MustCompile(`(?i)(?:^|[\s\[【(（])(?:MOVIE(?:\s+Fin)?|剧场版|劇場版)(?:$|[\s\]】)）])`)
 	rePureMovieTagBracket = regexp.MustCompile(`(?i)^(?:MOVIE(?:\s+Fin)?|剧场版|劇場版)$`)
 	reNumberedExtraPart   = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(Extra|Plus|Pure|Bonus|Special|Preview)[\s._\-]*0*(\d{1,2})(?:$|[^A-Za-z0-9])`)
@@ -165,7 +165,7 @@ var (
 	// Anime 宣传/分类/字幕壳节点检测（同时覆盖简体与繁体）
 	reAnimePromoBracket = regexp.MustCompile(
 		`(?i)^[★☆\s]*(?:(?:\d{2,4}年)?(?:\d{1,2}月|月)?新?番|(?:\d{2,4}年)?(?:[春夏秋冬]季)?(?:大河剧|大河劇|晨间剧|晨間劇|特摄|特攝|国创|國創|国漫|國漫|日漫|美漫|日剧|日劇|美剧|美劇|韩剧|韓劇|国剧|國劇|港剧|港劇|台剧|台劇|动画片?|動畫片?|动漫|動漫|番剧|番劇|综艺|綜藝|纪录片|紀錄片)(?:连载|連載|合集|全集|完结|完結)?|` +
-			`招募.*|(?:整理|个人|個人|自用|补档|補檔|合集|全集|转发|轉發)?(?:搬运|搬運|转载|轉載)(?:自.*)?|检索用[:：].*|檢索用[:：].*|TV|TV\s*Series|Animations?(?:\([^)]*\))?|Movies?|Anime|WEB-DL|WebRip|BDRip|HEVC|AVC|H\.?26[45]|x26[45]|MP4|MKV|GB|BIG5|CHS|CHT|SC|TC|简繁.*|簡繁.*|简体.*|簡體.*|繁体.*|繁體.*|简日.*|簡日.*|繁日.*|中日.*|中英.*|双语.*|雙語.*|内封.*|內封.*|外挂.*|外掛.*|粤语.*|粵語.*|国语.*|國語.*|无字幕|無字幕|TVB粤语|TVB粵語)[★☆\s]*$`,
+			`招募.*|(?:整理|个人|個人|自用|补档|補檔|合集|全集|转发|轉發)?(?:搬运|搬運|转载|轉載)(?:自.*)?|检索用[:：].*|檢索用[:：].*|Fin|END|OVA|OAD|OAV|TV|TV\s*Series|Animations?(?:\([^)]*\))?|Movies?|Anime|WEB-DL|WebRip|BDRip|HEVC|AVC|H\.?26[45]|x26[45]|MP4|MKV|GB|BIG5|CHS|CHT|SC|TC|简繁.*|簡繁.*|简体.*|簡體.*|繁体.*|繁體.*|简日.*|簡日.*|繁日.*|中日.*|中英.*|双语.*|雙語.*|内封.*|內封.*|外挂.*|外掛.*|粤语.*|粵語.*|国语.*|國語.*|无字幕|無字幕|TVB粤语|TVB粵語)[★☆\s]*$`,
 	)
 	reTrailingRSSSub = regexp.MustCompile(`\[([^\[\]]+)\](?:\[([^\[\]]*)\])?$`)
 )
@@ -1277,8 +1277,10 @@ func normalizeAudioString(raw string) string {
 			out = append(out, "DTS")
 		case "DTS-HD":
 			out = append(out, "DTS-HD")
-		case "DTSHDMA":
+		case "DTSHDMA", "DTS-HDMA":
 			out = append(out, "DTS-HD", "MA")
+		case "DTSHDHR", "DTS-HDHR":
+			out = append(out, "DTS-HD", "HR")
 		case "DTS:X", "DTS-X", "DTSX":
 			out = append(out, "DTS:X")
 		case "DTS-XMA", "DTSXMA":
@@ -1608,10 +1610,13 @@ func parseDialectBAnime(tree LexTree, _ string, opts ParseOptions) dialectEviden
 			}
 		}
 
-		// 检查是否为方括号特典单集 `[SP01]` / `[SP01-03]` / `[OVA01]` / `[OAD01]` -> S00E01（双字符零分配快速守卫）
-		if !isMovie && len(inner) >= 3 {
+		// 检查是否为方括号特典单集 `[SP01]` / `[SP01-03]` / `[OVA01]` / `[OVA(1)]` / `[13(OVA)]` / `[OVA]` -> S00Exx（快速字节守卫）
+		if !isMovie && len(inner) >= 2 {
 			b0, b1 := inner[0]|0x20, inner[1]|0x20
-			if ((b0 == 's' && b1 == 'p') || (b0 == 'o' && (b1 == 'v' || b1 == 'a'))) && parseAnimeBracketSpecialEpisode(inner, &ev) {
+			maybeSpecial := (b0 == 's' && b1 == 'p') ||
+				(b0 == 'o' && (b1 == 'v' || b1 == 'a')) ||
+				(inner[0] >= '0' && inner[0] <= '9' && (containsFoldASCII(inner, "ova") || containsFoldASCII(inner, "oad") || containsFoldASCII(inner, "oav") || containsFoldASCII(inner, "sp")))
+			if maybeSpecial && parseAnimeBracketSpecialEpisode(inner, &ev) {
 				roles[i] = roleEpisode
 				if firstEpisodeNodeEnd < 0 {
 					firstEpisodeNodeEnd = node.EndByte
@@ -1912,10 +1917,12 @@ func parseAnimeBracketSeason(inner string, ev *dialectEvidence) bool {
 func parseAnimeBracketSpecialEpisode(inner string, ev *dialectEvidence) bool {
 	s := strings.TrimSpace(inner)
 	n := len(s)
-	if n < 3 {
+	if n < 2 {
 		return false
 	}
-	// 纯零分配字节级解析：(?:SP|OVA|OAD|OAV)[\s._-]*0*(\d{1,3})(?:v\d{1,2})?(?:\s*[-~～–—]\s*(?:prefix)?0*(\d{1,3})(?:v\d{1,2})?)?
+	// 纯零分配字节级解析：
+	// 1. 前缀式: `(?:SP|OVA|OAD|OAV)(?:[\s._-]*\(?\s*0*(\d{1,3})(?:v\d{1,2})?(?:\s*[-~～–—]\s*(?:prefix)?0*(\d{1,3})(?:v\d{1,2})?)?\s*\)?)?`
+	// 2. 数字前置式: `0*(\d{1,3})[\s._-]*\(?\s*(?:OVA|OAD|OAV|SP)\s*\)?`（如 `13(OVA)` / `01 OVA`）
 	consumePrefix := func(str string, pos int) (int, bool) {
 		rem := len(str) - pos
 		if rem >= 2 && (str[pos]|0x20) == 's' && (str[pos+1]|0x20) == 'p' {
@@ -1970,69 +1977,124 @@ func parseAnimeBracketSpecialEpisode(inner string, ev *dialectEvidence) bool {
 		return val, pos, true
 	}
 
+	applySpecial := func(hasEp bool, e1 int, hasE2 bool, e2 int) bool {
+		// 显式特典节点将季号归入 Specials (S00)，优先于前置正片季号（如 `Season 2 [OVA(1)]`）
+		s0 := 0
+		ev.BeginSeason = &s0
+		ev.EndSeason = nil
+		ev.TotalSeason = 1
+		if hasEp && ev.BeginEpisode == nil {
+			ev.BeginEpisode = &e1
+			ev.TotalEpisode = 1
+			if hasE2 && e2 >= e1 && e2 < 1900 {
+				ev.EndEpisode = &e2
+				ev.TotalEpisode = e2 - e1 + 1
+			}
+		}
+		if ev.Type == domain.MediaTypeUnknown {
+			ev.Type = domain.MediaTypeTV
+		}
+		return true
+	}
+
+	// 形态 2：数字前置式 `13(OVA)` / `01(OAD)` / `01 OVA`
+	if s[0] >= '0' && s[0] <= '9' {
+		e1, pos, ok := readDigits(s, 0)
+		if !ok || e1 < 0 || e1 >= 1900 {
+			return false
+		}
+		pos = skipSep(s, pos)
+		hasParen := false
+		if pos < n && s[pos] == '(' {
+			hasParen = true
+			pos++
+			pos = skipSep(s, pos)
+		}
+		pos, tokOK := consumePrefix(s, pos)
+		if !tokOK {
+			return false
+		}
+		pos = skipSep(s, pos)
+		if hasParen {
+			if pos >= n || s[pos] != ')' {
+				return false
+			}
+			pos++
+		}
+		if pos != n {
+			return false
+		}
+		return applySpecial(true, e1, false, 0)
+	}
+
+	// 形态 1：前缀式 `OVA01` / `OVA(1)` / `OAD(01-02)` / 纯 `OVA` / `OAD`
 	pos, ok := consumePrefix(s, 0)
 	if !ok {
 		return false
 	}
+	if pos == n {
+		// 纯 `[OVA]` / `[OAD]` / `[OAV]` 仅在尚未提取到正片集号时归 S00（避免 `[Show S2][01-12][OVA]` 这类附赠合集误覆写 S02）
+		if n >= 3 && ev.BeginEpisode == nil {
+			return applySpecial(false, 0, false, 0)
+		}
+		return false
+	}
 	pos = skipSep(s, pos)
+	openParen := false
+	if pos < n && s[pos] == '(' {
+		openParen = true
+		pos++
+		pos = skipSep(s, pos)
+	}
 	e1, pos, ok := readDigits(s, pos)
 	if !ok || e1 < 0 || e1 >= 1900 {
 		return false
 	}
 	hasE2 := false
 	e2 := 0
-	if pos < n {
+	for pos < n && (s[pos] == ' ' || s[pos] == '\t') {
+		pos++
+	}
+	if pos < n && !(openParen && s[pos] == ')') {
 		// 检查区间分隔符 [-~～–—]
+		switch {
+		case s[pos] == '-' || s[pos] == '~':
+			pos++
+		case strings.HasPrefix(s[pos:], "～"):
+			pos += len("～")
+		case strings.HasPrefix(s[pos:], "–"):
+			pos += len("–")
+		case strings.HasPrefix(s[pos:], "—"):
+			pos += len("—")
+		default:
+			return false
+		}
 		for pos < n && (s[pos] == ' ' || s[pos] == '\t') {
 			pos++
 		}
-		if pos < n {
-			switch {
-			case s[pos] == '-' || s[pos] == '~':
-				pos++
-			case strings.HasPrefix(s[pos:], "～"):
-				pos += len("～")
-			case strings.HasPrefix(s[pos:], "–"):
-				pos += len("–")
-			case strings.HasPrefix(s[pos:], "—"):
-				pos += len("—")
-			default:
-				return false
-			}
-			for pos < n && (s[pos] == ' ' || s[pos] == '\t') {
-				pos++
-			}
-			if np, pok := consumePrefix(s, pos); pok {
-				pos = skipSep(s, np)
-			}
-			var ok2 bool
-			e2, pos, ok2 = readDigits(s, pos)
-			if !ok2 || pos != n {
-				return false
-			}
-			hasE2 = true
+		if np, pok := consumePrefix(s, pos); pok {
+			pos = skipSep(s, np)
 		}
+		var ok2 bool
+		e2, pos, ok2 = readDigits(s, pos)
+		if !ok2 {
+			return false
+		}
+		hasE2 = true
+	}
+	for pos < n && (s[pos] == ' ' || s[pos] == '\t') {
+		pos++
+	}
+	if openParen {
+		if pos >= n || s[pos] != ')' {
+			return false
+		}
+		pos++
 	}
 	if pos != n {
 		return false
 	}
-	s0 := 0
-	if ev.BeginSeason == nil {
-		ev.BeginSeason = &s0
-		ev.TotalSeason = 1
-	}
-	if ev.BeginEpisode == nil {
-		ev.BeginEpisode = &e1
-		ev.TotalEpisode = 1
-		if hasE2 && e2 >= e1 && e2 < 1900 {
-			ev.EndEpisode = &e2
-			ev.TotalEpisode = e2 - e1 + 1
-		}
-	}
-	if ev.Type == domain.MediaTypeUnknown {
-		ev.Type = domain.MediaTypeTV
-	}
-	return true
+	return applySpecial(true, e1, hasE2, e2)
 }
 
 func parseAnimeBracketEpisode(inner string, ev *dialectEvidence) bool {
@@ -2677,7 +2739,78 @@ func extractAndStripAliasSeason(alias string, ev *dialectEvidence) string {
 			}
 		}
 	}
+	// 5. 动漫英文/罗马音片名尾部严格全大写罗马数字季号（II/III/IV/V），仅在尚未解析出季号且已有集号时触发，
+	//    并对固有含罗马数字的经典作品名（如 Lupin III / Final Fantasy 等）做白名单保护。
+	if ev.BeginSeason == nil && ev.BeginEpisode != nil {
+		if stripped, s, ok := stripTrailingRomanSeason(alias); ok {
+			ev.BeginSeason = &s
+			ev.TotalSeason = 1
+			alias = stripped
+		}
+	}
 	return strings.TrimSpace(alias)
+}
+
+var romanSeasonTitleAllowlist = []string{
+	"lupin",
+	"lupin the",
+	"arsene lupin",
+	"final fantasy",
+	"dragon quest",
+	"rocky",
+	"godfather",
+	"star wars",
+	"chapter",
+	"part",
+	"act",
+	"volume",
+	"vol",
+	"phase",
+	"mark",
+	"type",
+	"world war",
+	"henry",
+	"richard",
+	"edward",
+	"george",
+	"louis",
+	"elizabeth",
+	"charlemagne",
+	"diablo",
+	"persona",
+}
+
+func stripTrailingRomanSeason(alias string) (string, int, bool) {
+	trimmed := strings.TrimSpace(alias)
+	idx := strings.LastIndexByte(trimmed, ' ')
+	if idx <= 0 {
+		return alias, 0, false
+	}
+	suffix := trimmed[idx+1:]
+	var season int
+	switch suffix {
+	case "II":
+		season = 2
+	case "III":
+		season = 3
+	case "IV":
+		season = 4
+	case "V":
+		season = 5
+	default:
+		return alias, 0, false
+	}
+	prefix := strings.TrimSpace(trimmed[:idx])
+	if prefix == "" || isAllASCIIDigits(prefix) {
+		return alias, 0, false
+	}
+	lowPrefix := strings.ToLower(prefix)
+	for _, keep := range romanSeasonTitleAllowlist {
+		if lowPrefix == keep || strings.HasSuffix(lowPrefix, " "+keep) || strings.HasPrefix(lowPrefix, keep+" ") {
+			return alias, 0, false
+		}
+	}
+	return prefix, season, true
 }
 
 func extractAnimeTitleFromBracketNodes(nodes []BracketNode, roles []animeNodeRole, isMovie bool, firstEpisodeNodeEnd int, hasBracketTitleBeforeEp bool, ev *dialectEvidence) {
@@ -4542,7 +4675,7 @@ func isNonTitleMetaBracket(s string) bool {
 		"ost", "single", "album", "cd", "flac", "wav", "mp3", "alac", "hi-res", "hires",
 		"pgs", "sup", "ass", "srt", "ssa", "vobsub", "sub", "subs", "raw", "raws",
 		"nhk", "nhk bsp", "nhk bsp4k", "nhk bs4k", "nhk g", "bs11", "at-x", "tokyo mx", "wowow", "tver", "abema",
-		"menu", "ncop", "nced", "pv", "cm", "sp", "ova", "oad", "special", "specials", "bonus", "extra", "extras",
+		"menu", "ncop", "nced", "pv", "cm", "sp", "special", "specials", "bonus", "extra", "extras",
 		"batch", "unofficial batch", "multi subs", "multi-sub", "multi-subs", "multi audio", "dual audio", "dual-audio",
 		"dual-audio, multi-sub", "english dub", "eng dub", "eng sub", "nf", "cc", "as-dl", "cr", "amzn", "dsnp", "hmax",
 		"atvp", "baha", "b-global", "fixed", "repack", "proper", "jpn", "eng", "uk", "usa", "ger", "fra", "ita":

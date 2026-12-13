@@ -64,6 +64,21 @@ func init() {
 		{"8k", tkResolution, "4320p", true, false, ""},
 		{"4k", tkResolution, "2160p", true, false, ""},
 		{"2k", tkResolution, "1080p", true, false, ""},
+		{"８k", tkResolution, "4320p", true, false, ""},
+		{"８ｋ", tkResolution, "4320p", true, false, ""},
+		{"８Ｋ", tkResolution, "4320p", true, false, ""},
+		{"8ｋ", tkResolution, "4320p", true, false, ""},
+		{"8Ｋ", tkResolution, "4320p", true, false, ""},
+		{"４k", tkResolution, "2160p", true, false, ""},
+		{"４ｋ", tkResolution, "2160p", true, false, ""},
+		{"４Ｋ", tkResolution, "2160p", true, false, ""},
+		{"4ｋ", tkResolution, "2160p", true, false, ""},
+		{"4Ｋ", tkResolution, "2160p", true, false, ""},
+		{"２k", tkResolution, "1080p", true, false, ""},
+		{"２ｋ", tkResolution, "1080p", true, false, ""},
+		{"２Ｋ", tkResolution, "1080p", true, false, ""},
+		{"2ｋ", tkResolution, "1080p", true, false, ""},
+		{"2Ｋ", tkResolution, "1080p", true, false, ""},
 
 		// 片源
 		{"uhd bluray", tkSource, "UHD BluRay", true, false, ""},
@@ -183,6 +198,41 @@ func init() {
 		{"cht", tkSubtitleTag, "中字", true, false, ""},
 		{"jpsc", tkSubtitleTag, "中字", true, false, ""},
 		{"jptc", tkSubtitleTag, "中字", true, false, ""},
+		{"jpchs", tkSubtitleTag, "中字", true, false, ""},
+		{"jpcht", tkSubtitleTag, "中字", true, false, ""},
+		{"jpgb", tkSubtitleTag, "中字", true, false, ""},
+		{"jpbig5", tkSubtitleTag, "中字", true, false, ""},
+		{"jpn_sc", tkSubtitleTag, "中字", true, false, ""},
+		{"jp_sc", tkSubtitleTag, "中字", true, false, ""},
+		{"jap_sc", tkSubtitleTag, "中字", true, false, ""},
+		{"jpn&sc", tkSubtitleTag, "中字", true, false, ""},
+		{"jp&sc", tkSubtitleTag, "中字", true, false, ""},
+		{"jpn sc", tkSubtitleTag, "中字", true, false, ""},
+		{"jp sc", tkSubtitleTag, "中字", true, false, ""},
+		{"jpn_tc", tkSubtitleTag, "中字", true, false, ""},
+		{"jp_tc", tkSubtitleTag, "中字", true, false, ""},
+		{"jap_tc", tkSubtitleTag, "中字", true, false, ""},
+		{"jpn&tc", tkSubtitleTag, "中字", true, false, ""},
+		{"jp&tc", tkSubtitleTag, "中字", true, false, ""},
+		{"jpn tc", tkSubtitleTag, "中字", true, false, ""},
+		{"jp tc", tkSubtitleTag, "中字", true, false, ""},
+		{"sc_jpn", tkSubtitleTag, "中字", true, false, ""},
+		{"sc_jp", tkSubtitleTag, "中字", true, false, ""},
+		{"sc_jap", tkSubtitleTag, "中字", true, false, ""},
+		{"sc&jpn", tkSubtitleTag, "中字", true, false, ""},
+		{"sc&jp", tkSubtitleTag, "中字", true, false, ""},
+		{"tc_jpn", tkSubtitleTag, "中字", true, false, ""},
+		{"tc_jp", tkSubtitleTag, "中字", true, false, ""},
+		{"tc_jap", tkSubtitleTag, "中字", true, false, ""},
+		{"tc&jpn", tkSubtitleTag, "中字", true, false, ""},
+		{"tc&jp", tkSubtitleTag, "中字", true, false, ""},
+		{"sc_tc", tkSubtitleTag, "中字", true, false, ""},
+		{"sc&tc", tkSubtitleTag, "中字", true, false, ""},
+		{"sc＆tc", tkSubtitleTag, "中字", true, false, ""},
+		{"tc_sc", tkSubtitleTag, "中字", true, false, ""},
+		{"tc&sc", tkSubtitleTag, "中字", true, false, ""},
+		{"sc_cht", tkSubtitleTag, "中字", true, false, ""},
+		{"chs_tc", tkSubtitleTag, "中字", true, false, ""},
 		{"big5", tkSubtitleTag, "中字", true, false, ""},
 		{"gb", tkSubtitleTag, "中字", true, false, ""},
 		{"国语", tkAudioTag, "国语", false, false, ""},
@@ -198,6 +248,9 @@ func init() {
 		// 音频编码触发词
 		{"truehd", tkAudioCodec, "TrueHD", false, false, ""},
 		{"dtshdma", tkAudioCodec, "DTS-HD MA", false, false, ""},
+		{"dts-hdma", tkAudioCodec, "DTS-HD MA", false, false, ""},
+		{"dtshdhr", tkAudioCodec, "DTS-HD HR", false, false, ""},
+		{"dts-hdhr", tkAudioCodec, "DTS-HD HR", false, false, ""},
 		{"dtsxma", tkAudioCodec, "DTS:X MA", false, false, ""},
 		{"dtsx", tkAudioCodec, "DTS:X", false, false, ""},
 		{"dts", tkAudioCodec, "DTS", false, false, ""},
@@ -322,8 +375,8 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 		switch e.kind {
 		case tkResolution:
 			if hasASCIIWordBoundary(scope, start, end) {
-				// 跳过 `4K.REMASTERED` / `4K Remastered` 修复版宣传标记，不误当成实际视频分辨率
-				if (e.raw == "4k" || e.raw == "2k" || e.raw == "8k") && isFollowedByRemastered(scope, end) {
+				// 跳过 `4K.REMASTERED` / `4K Remastered`（含全角４Ｋ）修复版宣传标记，不误当成实际视频分辨率
+				if isKResolutionToken(e.raw) && isFollowedByRemastered(scope, end) {
 					return true
 				}
 				if firstPixPos < 0 || start < firstPixPos {
@@ -631,6 +684,14 @@ func extractTechSpecsFast(scope string, ev *dialectEvidence) {
 	if firstPlatformVal != "" {
 		ev.WebSource = firstPlatformVal
 	}
+}
+
+func isKResolutionToken(raw string) bool {
+	switch raw {
+	case "4k", "2k", "8k", "４k", "４ｋ", "４Ｋ", "4ｋ", "4Ｋ", "２k", "２ｋ", "２Ｋ", "2ｋ", "2Ｋ", "８k", "８ｋ", "８Ｋ", "8ｋ", "8Ｋ":
+		return true
+	}
+	return false
 }
 
 func isFollowedByRemastered(scope string, end int) bool {
@@ -1563,7 +1624,21 @@ func parseAnimeBracketEpisodeFast(inner string, ev *dialectEvidence) (matched bo
 		ev.HasDecimalEpisode = true
 		return true, true
 	}
-	// `01-12` 或 `01-12Fin` / `01-12End`
+	// `01_Fin` / `01-Fin` / `01_END` / `01 Fin` 单集完结标记
+	if (nxt == '_' || nxt == ' ' || nxt == '-') && p <= 4 {
+		tail := strings.TrimSpace(strings.TrimLeft(inner[p:], " \t._-"))
+		if strings.EqualFold(tail, "fin") || strings.EqualFold(tail, "end") || tail == "完结" || tail == "完結" {
+			e1, _ := parseSmallPositiveInt(inner[:p])
+			if e1 >= 0 && e1 < 1900 && !isPixNumericFast(inner[:p]) {
+				if ev.BeginEpisode == nil {
+					ev.BeginEpisode = &e1
+					ev.TotalEpisode = 1
+				}
+				return true, true
+			}
+		}
+	}
+	// `01-12` 或 `01-12Fin` / `01-12_Fin` / `01-12End`
 	if (nxt == '-' || nxt == '~') && p <= 4 {
 		q := p + 1
 		e2Start := q
@@ -1571,7 +1646,7 @@ func parseAnimeBracketEpisodeFast(inner string, ev *dialectEvidence) (matched bo
 			q++
 		}
 		if q > e2Start && q-e2Start <= 4 {
-			tail := strings.TrimSpace(inner[q:])
+			tail := strings.TrimSpace(strings.TrimLeft(inner[q:], " \t._-"))
 			if tail == "" || strings.EqualFold(tail, "fin") || strings.EqualFold(tail, "end") || tail == "完结" || tail == "完結" || tail == "合集" || tail == "全集" {
 				e1, _ := parseSmallPositiveInt(inner[:p])
 				e2, _ := parseSmallPositiveInt(inner[e2Start:q])
