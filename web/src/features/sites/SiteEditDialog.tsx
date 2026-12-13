@@ -206,17 +206,17 @@ export function SiteEditDialog({
                 )}
               </div>
 
-              <div className="min-h-[168px]">
+              <div className="min-h-[224px]">
                 {authModeTab === 'cookie' ? (
                   <div key="site-auth-cookie" className="space-y-3 mp-anim-tab-in">
                     <div>
                       <Label>Cookie</Label>
                       <Textarea
-                        rows={3}
+                        rows={6}
                         value={editing.cookie || ''}
                         onChange={e => onChange({ ...editing, cookie: e.target.value })}
                         placeholder="留空则由 CookieCloud 同步"
-                        className="font-mono text-xs mp-privacy"
+                        className="font-mono text-xs min-h-[132px] leading-relaxed mp-privacy"
                       />
                     </div>
                     <div>

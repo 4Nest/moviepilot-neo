@@ -1148,5 +1148,47 @@ func TestBTPT500SiteAdaptersAndFallbacks(t *testing.T) {
 	}
 }
 
+func TestAudiencesNewUserbarParsing(t *testing.T) {
+	// 复现 audiences.me 新版顶部用户栏（指标封装在 data-uploader-stats 属性与 mytorrent 链接中，页面正文其他数字会误污染普通正则）
+	rawHTML := `<html><body>
+	<div class="site-userbar"
+		data-uploader-label="群鸟逐孤雁"
+		data-uploader-badge="(总版主)Moderator"
+		data-uploader-meta-primary="UID 17318"
+		data-uploader-stats="[{&quot;label&quot;:&quot;上传量：&quot;,&quot;value&quot;:&quot;757.544 TB&quot;,&quot;icon&quot;:&quot;fal fa-upload&quot;,&quot;tone&quot;:&quot;uploaded&quot;},{&quot;label&quot;:&quot;爆米花：&quot;,&quot;value&quot;:&quot;5,550,351&quot;,&quot;icon&quot;:&quot;fal fa-popcorn&quot;,&quot;tone&quot;:&quot;bonus&quot;},{&quot;label&quot;:&quot;下载量：&quot;,&quot;value&quot;:&quot;30.122 TB&quot;,&quot;icon&quot;:&quot;fal fa-download&quot;,&quot;tone&quot;:&quot;downloaded&quot;},{&quot;label&quot;:&quot;做种积分：&quot;,&quot;value&quot;:&quot;3,613,424.5&quot;,&quot;icon&quot;:&quot;fal fa-seedling&quot;,&quot;tone&quot;:&quot;seeding-bonus&quot;},{&quot;label&quot;:&quot;活跃&quot;,&quot;value&quot;:&quot;↑ 404 / ↓ 5&quot;,&quot;icon&quot;:&quot;fal fa-signal&quot;,&quot;tone&quot;:&quot;active&quot;}]">
+		<a href="torrents.php?mytorrent=seeding">↑ 404</a>
+		<a href="torrents.php?mytorrent=leeching">↓ 5</a>
+	</div>
+	<div>公告：爆米花 17420678539 做种 2</div>
+	</body></html>`
+
+	ude := NewUserDataEngine(nil)
+	rs := &ResolvedSite{
+		Def:     SiteDefinition{Domain: "audiences.me", Name: "观众", Schema: "NexusAudiences"},
+		Runtime: RuntimeSiteConfig{ID: 3, Name: "观众"},
+	}
+	ud, err := ude.ParsePayload("NexusAudiences", []byte(rawHTML), rs)
+	if err != nil || ud == nil {
+		t.Fatalf("解析 audiences 新版用户栏失败: err=%v ud=%+v", err, ud)
+	}
+	if ud.Username != "群鸟逐孤雁" || ud.UserID != "17318" || ud.UserLevel != "(总版主)Moderator" {
+		t.Fatalf("基础用户身份字段提取异常: %+v", ud)
+	}
+	wantUp := ParseFileSizeBytes("757.544 TB")
+	wantDown := ParseFileSizeBytes("30.122 TB")
+	if ud.Upload != wantUp || ud.Download != wantDown {
+		t.Fatalf("上传/下载解析错误: got=(%d,%d) want=(%d,%d)", ud.Upload, ud.Download, wantUp, wantDown)
+	}
+	if ud.Ratio < 25.0 || ud.Ratio > 25.3 {
+		t.Fatalf("分享率应由上传/下载算出约 25.15，实际=%.4f", ud.Ratio)
+	}
+	if ud.Seeding != 404 || ud.Leeching != 5 {
+		t.Fatalf("做种/下载中解析错误: got=(%d,%d) want=(404,5)", ud.Seeding, ud.Leeching)
+	}
+	if ud.Bonus != 5550351 {
+		t.Fatalf("爆米花应精准为 5550351（不被正文数字污染），实际=%.2f", ud.Bonus)
+	}
+}
+
 
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"regexp"
@@ -281,6 +282,14 @@ var (
 	reLevelText    = regexp.MustCompile(`(?i)(?:等级|用户组|Class|Level)\s*[:：]?\s*([A-Za-z0-9_\-\s\p{Han}]{2,24})`)
 	reUsernameHTML = regexp.MustCompile(`userdetails\.php\?id=\d+[^>]*>(?:<[^>]+>)*([^<]{1,40})`)
 	reHTMLTags     = regexp.MustCompile(`<[^>]+>`)
+	// 适配新版 NexusPHP / Audiences 现代化顶部用户栏（指标封装在 data-uploader-* 属性与 mytorrent 链接中）
+	reDataUploaderStats = regexp.MustCompile(`(?i)data-uploader-stats="([^"]+)"`)
+	reDataUploaderLabel = regexp.MustCompile(`(?i)data-uploader-label="([^"]+)"`)
+	reDataUploaderBadge = regexp.MustCompile(`(?i)data-uploader-badge="([^"]+)"`)
+	reDataUploaderUID   = regexp.MustCompile(`(?i)data-uploader-meta-primary="[^"]*?UID\s*(\d+)[^"]*"`)
+	reMyTorrentSeeding  = regexp.MustCompile(`(?i)mytorrent=seeding[^>]*>[^0-9<]*([\d,]+)`)
+	reMyTorrentLeeching = regexp.MustCompile(`(?i)mytorrent=leeching[^>]*>[^0-9<]*([\d,]+)`)
+	reActiveUpDown      = regexp.MustCompile(`↑\s*([\d,]+)\s*/\s*↓\s*([\d,]+)`)
 )
 
 type htmlUserDataParser struct {
@@ -305,44 +314,144 @@ func (p *htmlUserDataParser) ParseHTMLOrJSON(body []byte, site *ResolvedSite) (*
 		out.SiteName = firstNonEmpty(site.Runtime.Name, site.Def.Name)
 	}
 
-	if m := reUserIDHref.FindStringSubmatch(rawHTML); len(m) > 1 {
-		out.UserID = m[1]
+	// 优先解析新版 NexusPHP / Audiences 顶部栏结构化属性（避免标签剥离导致上传/下载归零及页面正文数字误污染爆米花/做种数）
+	var (
+		gotUpload   bool
+		gotDownload bool
+		gotRatio    bool
+		gotBonus    bool
+		gotSeeding  bool
+		gotLeeching bool
+	)
+	if m := reDataUploaderUID.FindStringSubmatch(rawHTML); len(m) > 1 {
+		out.UserID = strings.TrimSpace(m[1])
 	}
-	if m := reUsernameHTML.FindStringSubmatch(rawHTML); len(m) > 1 {
-		out.Username = strings.TrimSpace(m[1])
+	if m := reDataUploaderLabel.FindStringSubmatch(rawHTML); len(m) > 1 {
+		out.Username = strings.TrimSpace(html.UnescapeString(m[1]))
 	}
-	if m := reUploadText.FindStringSubmatch(plain); len(m) > 1 {
-		out.Upload = ParseFileSizeBytes(m[1])
+	if m := reDataUploaderBadge.FindStringSubmatch(rawHTML); len(m) > 1 {
+		out.UserLevel = strings.TrimSpace(html.UnescapeString(m[1]))
 	}
-	if m := reDownloadText.FindStringSubmatch(plain); len(m) > 1 {
-		out.Download = ParseFileSizeBytes(m[1])
-	}
-	if m := reRatioText.FindStringSubmatch(plain); len(m) > 1 {
-		r := strings.TrimSpace(m[1])
-		if r == "无限" || strings.EqualFold(r, "inf") || r == "∞" {
-			out.Ratio = 999.0
-		} else {
-			out.Ratio, _ = strconv.ParseFloat(strings.ReplaceAll(r, ",", ""), 64)
+	if m := reDataUploaderStats.FindStringSubmatch(rawHTML); len(m) > 1 {
+		var stats []struct {
+			Label string `json:"label"`
+			Value string `json:"value"`
+			Tone  string `json:"tone"`
 		}
-	} else if out.Download > 0 {
+		if json.Unmarshal([]byte(html.UnescapeString(m[1])), &stats) == nil {
+			for _, st := range stats {
+				tone := strings.ToLower(strings.TrimSpace(st.Tone))
+				label := strings.TrimSpace(st.Label)
+				val := strings.TrimSpace(st.Value)
+				switch {
+				case tone == "uploaded" || strings.Contains(label, "上传"):
+					out.Upload = ParseFileSizeBytes(val)
+					gotUpload = true
+				case tone == "downloaded" || strings.Contains(label, "下载"):
+					out.Download = ParseFileSizeBytes(val)
+					gotDownload = true
+				case tone == "ratio" || strings.Contains(label, "分享率"):
+					if val == "无限" || strings.EqualFold(val, "inf") || val == "∞" {
+						out.Ratio = 999.0
+					} else {
+						out.Ratio, _ = strconv.ParseFloat(strings.ReplaceAll(val, ",", ""), 64)
+					}
+					gotRatio = true
+				case tone == "bonus" || strings.Contains(label, "爆米花") || strings.Contains(label, "魔力"):
+					if !strings.Contains(label, "做种积分") {
+						out.Bonus, _ = strconv.ParseFloat(strings.ReplaceAll(val, ",", ""), 64)
+						gotBonus = true
+					}
+				case tone == "active" || strings.Contains(label, "活跃"):
+					if am := reActiveUpDown.FindStringSubmatch(val); len(am) > 2 {
+						out.Seeding, _ = strconv.Atoi(strings.ReplaceAll(am[1], ",", ""))
+						out.Leeching, _ = strconv.Atoi(strings.ReplaceAll(am[2], ",", ""))
+						gotSeeding = true
+						gotLeeching = true
+					}
+				}
+			}
+		}
+	}
+	if !gotSeeding {
+		if m := reMyTorrentSeeding.FindStringSubmatch(rawHTML); len(m) > 1 {
+			out.Seeding, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
+			gotSeeding = true
+		}
+	}
+	if !gotLeeching {
+		if m := reMyTorrentLeeching.FindStringSubmatch(rawHTML); len(m) > 1 {
+			out.Leeching, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
+			gotLeeching = true
+		}
+	}
+
+	if out.UserID == "" {
+		if m := reUserIDHref.FindStringSubmatch(rawHTML); len(m) > 1 {
+			out.UserID = m[1]
+		}
+	}
+	if out.Username == "" {
+		if m := reUsernameHTML.FindStringSubmatch(rawHTML); len(m) > 1 {
+			out.Username = strings.TrimSpace(m[1])
+		}
+	}
+	if !gotUpload {
+		if m := reUploadText.FindStringSubmatch(plain); len(m) > 1 {
+			out.Upload = ParseFileSizeBytes(m[1])
+		}
+	}
+	if !gotDownload {
+		if m := reDownloadText.FindStringSubmatch(plain); len(m) > 1 {
+			out.Download = ParseFileSizeBytes(m[1])
+		}
+	}
+	if !gotRatio {
+		if m := reRatioText.FindStringSubmatch(plain); len(m) > 1 && !gotUpload && !gotDownload {
+			r := strings.TrimSpace(m[1])
+			if r == "无限" || strings.EqualFold(r, "inf") || r == "∞" {
+				out.Ratio = 999.0
+			} else {
+				out.Ratio, _ = strconv.ParseFloat(strings.ReplaceAll(r, ",", ""), 64)
+			}
+		} else if out.Download > 0 {
+			out.Ratio = float64(out.Upload) / float64(out.Download)
+		} else if m := reRatioText.FindStringSubmatch(plain); len(m) > 1 {
+			r := strings.TrimSpace(m[1])
+			if r == "无限" || strings.EqualFold(r, "inf") || r == "∞" {
+				out.Ratio = 999.0
+			} else {
+				out.Ratio, _ = strconv.ParseFloat(strings.ReplaceAll(r, ",", ""), 64)
+			}
+		}
+	}
+	if out.Ratio == 0 && out.Download > 0 && out.Upload > 0 {
 		out.Ratio = float64(out.Upload) / float64(out.Download)
 	}
 
-	bonusRe := regexp.MustCompile(`(?i)(?:` + p.bonusRegex + `)\s*[:：]?\s*([\d,.]+)`)
-	if m := bonusRe.FindStringSubmatch(plain); len(m) > 1 {
-		out.Bonus, _ = strconv.ParseFloat(strings.ReplaceAll(m[1], ",", ""), 64)
+	if !gotBonus {
+		bonusRe := regexp.MustCompile(`(?i)(?:` + p.bonusRegex + `)\s*[:：]?\s*([\d,.]+)`)
+		if m := bonusRe.FindStringSubmatch(plain); len(m) > 1 {
+			out.Bonus, _ = strconv.ParseFloat(strings.ReplaceAll(m[1], ",", ""), 64)
+		}
 	}
-	if m := reSeedingText.FindStringSubmatch(plain); len(m) > 1 {
-		out.Seeding, _ = strconv.Atoi(m[1])
+	if !gotSeeding {
+		if m := reSeedingText.FindStringSubmatch(plain); len(m) > 1 {
+			out.Seeding, _ = strconv.Atoi(m[1])
+		}
 	}
-	if m := reLeechingText.FindStringSubmatch(plain); len(m) > 1 {
-		out.Leeching, _ = strconv.Atoi(m[1])
+	if !gotLeeching {
+		if m := reLeechingText.FindStringSubmatch(plain); len(m) > 1 {
+			out.Leeching, _ = strconv.Atoi(m[1])
+		}
 	}
 	if m := reUnreadText.FindStringSubmatch(plain); len(m) > 1 {
 		out.MessageUnread, _ = strconv.Atoi(m[1])
 	}
-	if m := reLevelText.FindStringSubmatch(plain); len(m) > 1 {
-		out.UserLevel = strings.TrimSpace(m[1])
+	if out.UserLevel == "" {
+		if m := reLevelText.FindStringSubmatch(plain); len(m) > 1 {
+			out.UserLevel = strings.TrimSpace(m[1])
+		}
 	}
 	return out, nil
 }

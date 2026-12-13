@@ -200,7 +200,7 @@ export function SiteCard({
                     target="_blank"
                     rel="noreferrer"
                     onClick={e => e.stopPropagation()}
-                    className="text-[11.5px] font-mono text-[var(--fg-muted)] hover:text-[var(--fg-primary)] truncate transition-colors mp-privacy"
+                    className="text-[11.5px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] truncate transition-colors mp-privacy"
                     title={site.url}
                   >
                     {displayHost}
@@ -208,7 +208,7 @@ export function SiteCard({
                   {typeof site.pri === 'number' && site.pri > 0 && sortMode && (
                     <span
                       title={`优先级 ${site.pri}：数字越小，搜索与下载时越优先使用该站点`}
-                      className="font-mono text-[10.5px] px-1 rounded bg-[var(--tile-bg)] text-[var(--fg-muted)] tabular-nums shrink-0"
+                      className="text-[10.5px] px-1 rounded bg-[var(--tile-bg)] text-[var(--fg-muted)] tabular-nums shrink-0"
                     >
                       #{site.pri}
                     </span>
@@ -220,7 +220,7 @@ export function SiteCard({
             {/* 右上角：状态微点 + 延迟胶囊 */}
             <div
               className={cn(
-                'inline-flex items-center gap-1.5 h-[22px] px-2 rounded-full text-[11px] font-mono font-medium tabular-nums shrink-0',
+                'inline-flex items-center gap-1.5 h-[22px] px-2 rounded-full text-[11px] font-medium tabular-nums shrink-0',
                 latencyBadgeCls,
               )}
               title={
@@ -257,32 +257,34 @@ export function SiteCard({
           ) : (
             <div className="w-full rounded-[9px] bg-[var(--surface-recessed)] border border-[var(--border-subtle)] px-3 py-2.5 grid grid-cols-[1fr_auto] items-center gap-3 mp-privacy">
               {/* 左侧主指标：上传 / 下载流量对比 */}
-              <div className="grid grid-cols-2 gap-2.5 min-w-0">
+              <div className="grid grid-cols-2 gap-2.5 min-w-0 tabular-nums">
                 <div className="min-w-0" title="上传量">
-                  <div className="flex items-center gap-1 text-[10.5px] text-[var(--fg-muted)] leading-none mb-1.5">
+                  <div className="h-3.5 flex items-center gap-1 text-[10.5px] text-[var(--fg-muted)] leading-none mb-1.5">
                     <ArrowUp className="h-2.5 w-2.5 text-[var(--status-ok)] shrink-0" />
                     <span>上传</span>
                   </div>
-                  <div className="text-[13.5px] font-mono font-semibold tracking-[-0.02em] text-[var(--fg-primary)] truncate tabular-nums leading-none">
+                  <div className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate leading-none">
                     {userData ? formatBytes(userData.upload || 0) : '—'}
                   </div>
                 </div>
                 <div className="min-w-0" title="下载量">
-                  <div className="flex items-center gap-1 text-[10.5px] text-[var(--fg-muted)] leading-none mb-1.5">
+                  <div className="h-3.5 flex items-center gap-1 text-[10.5px] text-[var(--fg-muted)] leading-none mb-1.5">
                     <ArrowDown className="h-2.5 w-2.5 text-[var(--status-info)] shrink-0" />
                     <span>下载</span>
                   </div>
-                  <div className="text-[13.5px] font-mono font-medium tracking-[-0.02em] text-[var(--fg-secondary)] truncate tabular-nums leading-none">
+                  <div className="text-[13.5px] font-medium text-[var(--fg-secondary)] truncate leading-none">
                     {userData ? formatBytes(userData.download || 0) : '—'}
                   </div>
                 </div>
               </div>
 
               {/* 右侧竖隔双指标：分享率 + 做种数 */}
-              <div className="pl-3 border-l border-[var(--border-subtle)] flex items-center gap-3 shrink-0 font-mono tabular-nums">
+              <div className="pl-3 border-l border-[var(--border-subtle)] flex items-center gap-3.5 shrink-0 tabular-nums">
                 <div className="text-right" title="分享率">
-                  <div className="text-[10.5px] font-sans text-[var(--fg-muted)] leading-none mb-1.5">分享率</div>
-                  <div className={cn('text-[13px] font-semibold leading-none', ratioToneCls)}>
+                  <div className="h-3.5 flex items-center justify-end text-[10.5px] text-[var(--fg-muted)] leading-none mb-1.5">
+                    <span>分享率</span>
+                  </div>
+                  <div className={cn('text-[13.5px] font-semibold leading-none', ratioToneCls)}>
                     {formatRatio(userData?.ratio)}
                   </div>
                 </div>
@@ -290,11 +292,11 @@ export function SiteCard({
                   className="text-right"
                   title={userData?.seeding_size ? `做种 ${userData.seeding} · 保种体积 ${formatBytes(userData.seeding_size)}` : '做种数'}
                 >
-                  <div className="inline-flex items-center gap-0.5 text-[10.5px] font-sans text-[var(--fg-muted)] leading-none mb-1.5">
+                  <div className="h-3.5 flex items-center justify-end gap-0.5 text-[10.5px] text-[var(--fg-muted)] leading-none mb-1.5">
                     <Sprout className="h-2.5 w-2.5 shrink-0" />
                     <span>做种</span>
                   </div>
-                  <div className="text-[13px] font-semibold text-[var(--fg-primary)] leading-none">
+                  <div className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-none">
                     {userData ? userData.seeding : '—'}
                   </div>
                 </div>
