@@ -1196,12 +1196,15 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if s.deps.Bus != nil {
-		s.deps.Bus.Publish(ctx, domain.EventWebhookReceived, ev)
-	}
 	var confirm *mediaserver.DeleteConfirmRecord
 	if s.deps.WebhookProc != nil {
 		confirm, _ = s.deps.WebhookProc.HandleWebhook(ctx, ev)
+		// 仅在 WebhookProc 未注入 Publisher 时由路由兜底发布一次，杜绝 EventWebhookReceived 双重广播
+		if s.deps.WebhookProc.Publisher == nil && s.deps.Bus != nil && ev != nil {
+			s.deps.Bus.Publish(ctx, domain.EventWebhookReceived, ev)
+		}
+	} else if s.deps.Bus != nil && ev != nil {
+		s.deps.Bus.Publish(ctx, domain.EventWebhookReceived, ev)
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Data: confirm})
 }

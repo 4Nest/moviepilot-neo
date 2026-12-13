@@ -69,6 +69,19 @@ func (c *EmbyJellyfinClient) endpoint(path string, query url.Values) string {
 	return u
 }
 
+func (c *EmbyJellyfinClient) applyAuthHeaders(req *http.Request) {
+	if c.cfg.APIKey != "" {
+		req.Header.Set("X-Emby-Token", c.cfg.APIKey)
+	}
+	if c.cfg.Type == ServerTypeJellyfin {
+		authVal := `MediaBrowser Client="MoviePilot", Device="Server", DeviceId="mp-neo-go", Version="2.0"`
+		if c.cfg.APIKey != "" {
+			authVal += fmt.Sprintf(`, Token="%s"`, c.cfg.APIKey)
+		}
+		req.Header.Set("Authorization", authVal)
+	}
+}
+
 func (c *EmbyJellyfinClient) doJSON(ctx context.Context, method, path string, query url.Values, body any, out any) (int, error) {
 	var bodyReader io.Reader
 	if body != nil {
@@ -82,7 +95,7 @@ func (c *EmbyJellyfinClient) doJSON(ctx context.Context, method, path string, qu
 	if err != nil {
 		return 0, err
 	}
-	req.Header.Set("X-Emby-Token", c.cfg.APIKey)
+	c.applyAuthHeaders(req)
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -106,6 +119,51 @@ func (c *EmbyJellyfinClient) doJSON(ctx context.Context, method, path string, qu
 		}
 	}
 	return resp.StatusCode, nil
+}
+
+// FetchImage 拉取 Emby / Jellyfin 条目图片（自动复用去重后的 apiPrefix 与认证头，
+// 兼容 Jellyfin 无 /emby 前缀及 Emby Host 已含 /emby 后缀的场景）。
+func (c *EmbyJellyfinClient) FetchImage(ctx context.Context, itemID, imgType string, maxWidth int) (body []byte, contentType string, statusCode int, err error) {
+	safeID, err := SanitizeItemID(itemID)
+	if err != nil {
+		return nil, "", http.StatusBadRequest, err
+	}
+	switch strings.TrimSpace(imgType) {
+	case "Primary", "Backdrop", "Thumb", "Banner", "Logo":
+		imgType = strings.TrimSpace(imgType)
+	default:
+		imgType = "Primary"
+	}
+	if maxWidth <= 0 {
+		maxWidth = 400
+	}
+	q := url.Values{}
+	q.Set("maxWidth", strconv.Itoa(maxWidth))
+	q.Set("quality", "88")
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint("/Items/"+safeID+"/Images/"+imgType, q), nil)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	c.applyAuthHeaders(req)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return nil, "", resp.StatusCode, err
+	}
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "image/jpeg"
+	}
+	if resp.StatusCode != http.StatusOK {
+		return data, ct, resp.StatusCode, fmt.Errorf("%s image HTTP %d", c.cfg.Type, resp.StatusCode)
+	}
+	return data, ct, resp.StatusCode, nil
 }
 
 func (c *EmbyJellyfinClient) ensureUserID(ctx context.Context) (string, error) {
@@ -201,7 +259,9 @@ func (c *EmbyJellyfinClient) AuthenticateUser(ctx context.Context, username, pas
 		return "", "", "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Emby-Authorization", `MediaBrowser Client="MoviePilot", Device="Server", DeviceId="mp-neo-go", Version="2.0"`)
+	const mbAuth = `MediaBrowser Client="MoviePilot", Device="Server", DeviceId="mp-neo-go", Version="2.0"`
+	req.Header.Set("X-Emby-Authorization", mbAuth)
+	req.Header.Set("Authorization", mbAuth)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -236,28 +296,68 @@ func (c *EmbyJellyfinClient) GetLibraries(ctx context.Context) ([]Library, error
 		return nil, err
 	}
 
-	// 读取虚拟目录物理路径映射
-	pathsByID := make(map[string][]string)
-	var vfResp struct {
-		Items []struct {
-			ItemID         string `json:"ItemId"`
-			LibraryOptions struct {
-				PathInfos []struct {
-					Path        string `json:"Path"`
-					NetworkPath string `json:"NetworkPath"`
-				} `json:"PathInfos"`
-			} `json:"LibraryOptions"`
-		} `json:"Items"`
+	// 读取虚拟目录物理路径映射：
+	// - Jellyfin 直接查询 /Library/VirtualFolders（顶层 JSON 数组）；
+	// - Emby 先查 /Library/VirtualFolders/Query，遇 404/405 或空/解码失败时自动降级查询 /Library/VirtualFolders。
+	type virtualFolderEntry struct {
+		ItemID         string   `json:"ItemId"`
+		Name           string   `json:"Name"`
+		Locations      []string `json:"Locations"`
+		LibraryOptions struct {
+			PathInfos []struct {
+				Path        string `json:"Path"`
+				NetworkPath string `json:"NetworkPath"`
+			} `json:"PathInfos"`
+		} `json:"LibraryOptions"`
 	}
-	if _, err := c.doJSON(ctx, http.MethodGet, "/Library/VirtualFolders/Query", nil, nil, &vfResp); err == nil {
-		for _, vf := range vfResp.Items {
-			for _, pi := range vf.LibraryOptions.PathInfos {
-				if pi.Path != "" {
-					pathsByID[vf.ItemID] = append(pathsByID[vf.ItemID], pi.Path)
-				}
-				if pi.NetworkPath != "" && pi.NetworkPath != pi.Path {
-					pathsByID[vf.ItemID] = append(pathsByID[vf.ItemID], pi.NetworkPath)
-				}
+	var vfEntries []virtualFolderEntry
+	if c.cfg.Type == ServerTypeJellyfin {
+		_, _ = c.doJSON(ctx, http.MethodGet, "/Library/VirtualFolders", nil, nil, &vfEntries)
+	} else {
+		var vfResp struct {
+			Items []virtualFolderEntry `json:"Items"`
+		}
+		if _, err := c.doJSON(ctx, http.MethodGet, "/Library/VirtualFolders/Query", nil, nil, &vfResp); err == nil && len(vfResp.Items) > 0 {
+			vfEntries = vfResp.Items
+		} else {
+			_, _ = c.doJSON(ctx, http.MethodGet, "/Library/VirtualFolders", nil, nil, &vfEntries)
+		}
+	}
+
+	pathsByID := make(map[string][]string)
+	pathsByName := make(map[string][]string)
+	appendUniquePath := func(dst []string, cand string) []string {
+		cand = strings.TrimSpace(cand)
+		if cand == "" {
+			return dst
+		}
+		for _, exist := range dst {
+			if exist == cand {
+				return dst
+			}
+		}
+		return append(dst, cand)
+	}
+	for _, vf := range vfEntries {
+		var paths []string
+		for _, loc := range vf.Locations {
+			paths = appendUniquePath(paths, loc)
+		}
+		for _, pi := range vf.LibraryOptions.PathInfos {
+			paths = appendUniquePath(paths, pi.Path)
+			paths = appendUniquePath(paths, pi.NetworkPath)
+		}
+		if len(paths) == 0 {
+			continue
+		}
+		if vf.ItemID != "" {
+			for _, p := range paths {
+				pathsByID[vf.ItemID] = appendUniquePath(pathsByID[vf.ItemID], p)
+			}
+		}
+		if vf.Name != "" {
+			for _, p := range paths {
+				pathsByName[vf.Name] = appendUniquePath(pathsByName[vf.Name], p)
 			}
 		}
 	}
@@ -271,6 +371,10 @@ func (c *EmbyJellyfinClient) GetLibraries(ctx context.Context) ([]Library, error
 		case "tvshows":
 			mType = string(domain.MediaTypeTV)
 		}
+		libPaths := pathsByID[it.ID]
+		if len(libPaths) == 0 {
+			libPaths = pathsByName[it.Name]
+		}
 		out = append(out, Library{
 			Server:     c.cfg.Name,
 			ServerType: c.cfg.Type,
@@ -278,7 +382,7 @@ func (c *EmbyJellyfinClient) GetLibraries(ctx context.Context) ([]Library, error
 			ID:         it.ID,
 			Name:       it.Name,
 			Type:       mType,
-			Paths:      pathsByID[it.ID],
+			Paths:      libPaths,
 			Link:       c.BuildLibraryURL(it.ID, it.CollectionType, it.Type, it.ServerID),
 		})
 	}
@@ -456,7 +560,7 @@ func (c *EmbyJellyfinClient) GetItemsPage(ctx context.Context, parentID string, 
 	}
 	items := make([]MediaItem, 0, len(resp.Items))
 	for _, it := range resp.Items {
-		tmdb, _ := strconv.Atoi(it.ProviderIds["Tmdb"])
+		tmdb, _ := strconv.Atoi(lookupProviderID(it.ProviderIds, "Tmdb"))
 		yr := ""
 		if it.ProductionYear > 0 {
 			yr = strconv.Itoa(it.ProductionYear)
@@ -470,8 +574,8 @@ func (c *EmbyJellyfinClient) GetItemsPage(ctx context.Context, parentID string, 
 			OriginalTitle: it.OriginalTitle,
 			Year:          yr,
 			TMDBID:        tmdb,
-			IMDBID:        it.ProviderIds["Imdb"],
-			TVDBID:        it.ProviderIds["Tvdb"],
+			IMDBID:        lookupProviderID(it.ProviderIds, "Imdb"),
+			TVDBID:        lookupProviderID(it.ProviderIds, "Tvdb"),
 			Path:          it.Path,
 		})
 	}
@@ -653,7 +757,7 @@ func (c *EmbyJellyfinClient) GetPlayingItems(ctx context.Context, limit int) ([]
 			if it.ProductionYear > 0 {
 				yr = strconv.Itoa(it.ProductionYear)
 			}
-			tmdb, _ := strconv.Atoi(it.ProviderIds["Tmdb"])
+			tmdb, _ := strconv.Atoi(lookupProviderID(it.ProviderIds, "Tmdb"))
 			out = append(out, PlayingItem{
 				Server:     c.cfg.Name,
 				ID:         it.ID,
@@ -722,7 +826,7 @@ func (c *EmbyJellyfinClient) GetPlayingItems(ctx context.Context, limit int) ([]
 			if it.ProductionYear > 0 {
 				yr = strconv.Itoa(it.ProductionYear)
 			}
-			tmdb, _ := strconv.Atoi(it.ProviderIds["Tmdb"])
+			tmdb, _ := strconv.Atoi(lookupProviderID(it.ProviderIds, "Tmdb"))
 			out = append(out, PlayingItem{
 				Server:   c.cfg.Name,
 				ID:       it.ID,

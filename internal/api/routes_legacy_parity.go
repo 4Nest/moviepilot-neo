@@ -797,7 +797,7 @@ func (s *Server) collectExistingLibraryState(ctx context.Context, q mediaServerC
 		seasonSets[season][ep] = struct{}{}
 	}
 
-	// 1. 查询 mediaserveritem
+	// 1. 查询 mediaserveritem（按 q.MediaType 严格隔离 item_type，防同 TMDB ID 电影/剧集串台）
 	var msWhere string
 	var msArgs []any
 	switch {
@@ -817,6 +817,12 @@ func (s *Server) collectExistingLibraryState(ctx context.Context, q mediaServerC
 		}
 	}
 	if msWhere != "" {
+		switch q.MediaType {
+		case domain.MediaTypeMovie:
+			msWhere += ` AND LOWER(COALESCE(item_type,'')) IN ('movie', '电影')`
+		case domain.MediaTypeTV:
+			msWhere += ` AND LOWER(COALESCE(item_type,'')) IN ('series', '电视剧', 'tv', 'show')`
+		}
 		if rows, err := s.deps.DB.Query(ctx, `SELECT COALESCE(item_type,''), COALESCE(CAST(seasoninfo AS TEXT),'') FROM mediaserveritem WHERE `+msWhere, msArgs...); err == nil {
 			defer rows.Close()
 			for rows.Next() {
@@ -825,7 +831,7 @@ func (s *Server) collectExistingLibraryState(ctx context.Context, q mediaServerC
 					continue
 				}
 				normType := domain.NormalizeMediaType(itemType)
-				if normType == domain.MediaTypeMovie || q.MediaType == domain.MediaTypeMovie {
+				if normType == domain.MediaTypeMovie {
 					movieExists = true
 				}
 				if strings.TrimSpace(seasonInfo) != "" {
@@ -844,7 +850,7 @@ func (s *Server) collectExistingLibraryState(ctx context.Context, q mediaServerC
 		}
 	}
 
-	// 2. 查询 transferhistory (仅成功记录 status = 1)
+	// 2. 查询 transferhistory (仅成功记录 status = 1，并按 q.MediaType 严格隔离 type)
 	var thWhere string
 	var thArgs []any
 	switch {
@@ -864,6 +870,12 @@ func (s *Server) collectExistingLibraryState(ctx context.Context, q mediaServerC
 		}
 	}
 	if thWhere != "" {
+		switch q.MediaType {
+		case domain.MediaTypeMovie:
+			thWhere += ` AND LOWER(COALESCE(type,'')) IN ('movie', '电影')`
+		case domain.MediaTypeTV:
+			thWhere += ` AND LOWER(COALESCE(type,'')) IN ('series', '电视剧', 'tv', 'show')`
+		}
 		if rows, err := s.deps.DB.Query(ctx, `SELECT COALESCE(type,''), COALESCE(seasons,''), COALESCE(episodes,''), COALESCE(dest,'') FROM transferhistory WHERE `+thWhere, thArgs...); err == nil {
 			defer rows.Close()
 			for rows.Next() {
@@ -872,7 +884,7 @@ func (s *Server) collectExistingLibraryState(ctx context.Context, q mediaServerC
 					continue
 				}
 				normType := domain.NormalizeMediaType(tp)
-				if normType == domain.MediaTypeMovie || q.MediaType == domain.MediaTypeMovie {
+				if normType == domain.MediaTypeMovie {
 					movieExists = true
 				}
 				seasons := parseNumberRangeString(seasonsRaw, true)

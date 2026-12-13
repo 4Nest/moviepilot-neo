@@ -35,23 +35,29 @@ type itemSourceMapping struct {
 	UpdatedAt        time.Time
 }
 
-// handlePlaybackInfo 处理 POST (/emby)?/Items/{id}/PlaybackInfo：
+// handlePlaybackInfo 处理 POST/GET (/emby)?/Items/{id}/PlaybackInfo：
 // 1. 请求侧阻断 ffprobe：命中 strm_mediainfo_cache 时置 AutoOpenLiveStream=false / EnableTranscoding=false / EnableDirectStream=true；
-// 2. 响应侧跳过 LiveTV，对每个多版本 MediaSource.Id 独立映射专属 pick_code 并回填完整 MediaStreams / Container / Size / RunTimeTicks；
-// 3. 分别签发独立 HMAC neo_sig 写入各版本 DirectStreamUrl，后续 /Videos/{id}/stream 0 次回查 Emby API。
+// 2. GET 请求跳过请求体 JSON 读改，直接透传改写后的 Query 并走完整响应改写流程；
+// 3. 响应侧跳过 LiveTV，对每个多版本 MediaSource.Id 独立映射专属 pick_code 并回填完整 MediaStreams / Container / Size / RunTimeTicks；
+// 4. 分别签发独立 HMAC neo_sig 写入各版本 DirectStreamUrl，后续 /Videos/{id}/stream 0 次回查 Emby API。
 func (p *Proxy) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, itemID string) {
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
-	if err != nil {
-		http.Error(w, "failed to read request body", http.StatusBadRequest)
-		return
+	isGet := r.Method == http.MethodGet
+	var bodyBytes []byte
+	if !isGet {
+		var err error
+		bodyBytes, err = io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		if err != nil {
+			http.Error(w, "failed to read request body", http.StatusBadRequest)
+			return
+		}
+		_ = r.Body.Close()
 	}
-	_ = r.Body.Close()
 
 	// 请求侧判断是否命中 strm_mediainfo_cache 且非 LiveTV -> 主动阻断 Emby 现场 ffprobe；
 	// 对带 DeviceProfile 的 Web 浏览器保留编码转码协商（只阻断 AutoOpenLiveStream），避免 H265/EAC3/TrueHD 硬塞直连报「没有兼容的流」
 	reqQuery := r.URL.Query()
 	outBody := bodyBytes
-	browserProfile := isWebBrowserPlayback(r, bodyBytes)
+	browserProfile := !isGet && isWebBrowserPlayback(r, bodyBytes)
 	if p.cfg.BlockFFprobeOnHit && p.shouldBlockFFprobeOnRequest(r.Context(), itemID, reqQuery) {
 		forceDirectOnly := p.cfg.DisableTranscodeForStrm && !browserProfile
 		reqQuery.Set("AutoOpenLiveStream", "false")
@@ -60,12 +66,18 @@ func (p *Proxy) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, itemI
 			reqQuery.Set("EnableDirectStream", "true")
 			reqQuery.Set("EnableDirectPlay", "true")
 		}
-		outBody = patchPlaybackRequestJSON(bodyBytes, forceDirectOnly)
+		if !isGet {
+			outBody = patchPlaybackRequestJSON(bodyBytes, forceDirectOnly)
+		}
 		p.metrics.ffprobeBlocked.Add(1)
 	}
 
 	upURL := p.buildUpstreamURL(r.URL.Path, reqQuery.Encode())
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, upURL, bytes.NewReader(outBody))
+	var upBody io.Reader
+	if !isGet {
+		upBody = bytes.NewReader(outBody)
+	}
+	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, upURL, upBody)
 	if err != nil {
 		http.Error(w, "upstream request build error", http.StatusBadGateway)
 		return
@@ -838,18 +850,32 @@ func writeRawResponse(w http.ResponseWriter, resp *http.Response, body []byte) {
 }
 
 // extractEmbyAuthToken 完整兼容 Emby / Jellyfin 全鉴权格式：
-// X-Emby-Token / X-MediaBrowser-Token / Authorization: MediaBrowser Token="..." / ?api_key= / ?ApiKey=
+// X-Emby-Token / X-MediaBrowser-Token / Authorization / X-Emby-Authorization (Token="...") / ?api_key= / ?ApiKey=
 func extractEmbyAuthToken(r *http.Request) string {
 	for _, h := range []string{"X-Emby-Token", "X-MediaBrowser-Token"} {
 		if v := strings.TrimSpace(r.Header.Get(h)); v != "" {
 			return v
 		}
 	}
-	if auth := r.Header.Get("Authorization"); auth != "" {
+	for _, h := range []string{"Authorization", "X-Emby-Authorization"} {
+		auth := strings.TrimSpace(r.Header.Get(h))
+		if auth == "" {
+			continue
+		}
 		for _, field := range strings.Split(auth, ",") {
 			kv := strings.SplitN(strings.TrimSpace(field), "=", 2)
-			if len(kv) == 2 && strings.EqualFold(strings.TrimSpace(kv[0]), "Token") {
-				return strings.Trim(strings.TrimSpace(kv[1]), `"`)
+			if len(kv) != 2 {
+				continue
+			}
+			key := strings.TrimSpace(kv[0])
+			// 兼容首段包含认证方案前缀（如 `MediaBrowser Token="abc"` 或 `Emby Token="abc"`）
+			if idx := strings.LastIndexAny(key, " \t"); idx >= 0 {
+				key = strings.TrimSpace(key[idx+1:])
+			}
+			if strings.EqualFold(key, "Token") {
+				if tok := strings.Trim(strings.TrimSpace(kv[1]), `"`); tok != "" {
+					return tok
+				}
 			}
 		}
 	}

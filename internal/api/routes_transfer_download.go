@@ -3730,18 +3730,26 @@ func (s *Server) handleMediaServerExists(w http.ResponseWriter, r *http.Request)
 	var err error
 	if tmdbID > 0 {
 		if len(itemTypes) == 2 {
-			// 同时兼容英文/中文 item_type 并直接命中 (tmdbid, item_type) 复合索引
+			// 调用方显式指定媒体类型时严格隔离 item_type，禁止回退宽泛查询导致同 TMDB ID 电影/剧集串台
 			err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE tmdbid = ? AND item_type IN (?, ?) LIMIT 1`, tmdbID, itemTypes[0], itemTypes[1]).Scan(&server, &itemID, &itemPath)
-		}
-		if itemID == "" {
+		} else {
 			err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE tmdbid = ? LIMIT 1`, tmdbID).Scan(&server, &itemID, &itemPath)
 		}
 	} else if title != "" {
-		if year != "" {
-			err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE title = ? AND year = ? LIMIT 1`, title, year).Scan(&server, &itemID, &itemPath)
-		}
-		if itemID == "" {
-			err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE title = ? LIMIT 1`, title).Scan(&server, &itemID, &itemPath)
+		if len(itemTypes) == 2 {
+			if year != "" {
+				err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE title = ? AND year = ? AND item_type IN (?, ?) LIMIT 1`, title, year, itemTypes[0], itemTypes[1]).Scan(&server, &itemID, &itemPath)
+			}
+			if itemID == "" {
+				err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE title = ? AND item_type IN (?, ?) LIMIT 1`, title, itemTypes[0], itemTypes[1]).Scan(&server, &itemID, &itemPath)
+			}
+		} else {
+			if year != "" {
+				err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE title = ? AND year = ? LIMIT 1`, title, year).Scan(&server, &itemID, &itemPath)
+			}
+			if itemID == "" {
+				err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE title = ? LIMIT 1`, title).Scan(&server, &itemID, &itemPath)
+			}
 		}
 	}
 	if err != nil || itemID == "" {
@@ -4010,6 +4018,21 @@ func (s *Server) handleMediaServerImageProxy(w http.ResponseWriter, r *http.Requ
 		_, _ = io.Copy(w, io.LimitReader(body, 8<<20))
 		return
 	}
+	if ejCli, ok := cli.(*mediaserver.EmbyJellyfinClient); ok {
+		body, ct, statusCode, ferr := ejCli.FetchImage(r.Context(), itemID, imgType, maxWidth)
+		if ferr != nil || statusCode != http.StatusOK {
+			http.NotFound(w, r)
+			return
+		}
+		if ct == "" {
+			ct = "image/jpeg"
+		}
+		w.Header().Set("Content-Type", ct)
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+		return
+	}
 	if len(itemID) > 64 {
 		http.NotFound(w, r)
 		return
@@ -4026,7 +4049,13 @@ func (s *Server) handleMediaServerImageProxy(w http.ResponseWriter, r *http.Requ
 		http.NotFound(w, r)
 		return
 	}
-	upstream := baseURL + "/emby/Items/" + itemID + "/Images/" + imgType + "?maxWidth=" + strconv.Itoa(maxWidth) + "&quality=88"
+	apiPrefix := "/emby"
+	if strings.EqualFold(cfg.Type, mediaserver.ServerTypeJellyfin) {
+		apiPrefix = ""
+	} else if len(baseURL) >= len(apiPrefix) && strings.EqualFold(baseURL[len(baseURL)-len(apiPrefix):], apiPrefix) {
+		baseURL = strings.TrimRight(baseURL[:len(baseURL)-len(apiPrefix)], "/")
+	}
+	upstream := baseURL + apiPrefix + "/Items/" + itemID + "/Images/" + imgType + "?maxWidth=" + strconv.Itoa(maxWidth) + "&quality=88"
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, upstream, nil)
 	if err != nil {
 		http.NotFound(w, r)

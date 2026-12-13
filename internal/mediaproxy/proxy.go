@@ -255,8 +255,8 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 4. POST /Items/{id}/PlaybackInfo -> 请求侧阻断 ffprobe + 响应侧回填 + 多版本独立 neo_sig
-	if r.Method == http.MethodPost {
+	// 4. POST/GET /Items/{id}/PlaybackInfo -> 请求侧阻断 ffprobe + 响应侧回填 + 多版本独立 neo_sig
+	if r.Method == http.MethodPost || r.Method == http.MethodGet {
 		if m := rePlaybackInfoPath.FindStringSubmatch(reqPath); len(m) > 1 {
 			p.handlePlaybackInfo(w, r, m[1])
 			return

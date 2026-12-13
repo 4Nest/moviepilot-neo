@@ -114,13 +114,58 @@ func ParseHTTPWebhook(r *http.Request) (*WebhookEvent, error) {
 		return ev, nil
 	}
 
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+
+	// POST multipart/form-data：使用 MultipartReader 流式逐 part 读取，
+	// 跳过 Plex >2MB thumb 等大二进制 part，同时兼容 Emby 4.8 带 filename 的文件型 data part。
+	if strings.Contains(ct, "multipart/form-data") {
+		mr, err := r.MultipartReader()
+		if err != nil {
+			return nil, err
+		}
+		const maxJSONPartBytes = 2 << 20
+		for {
+			part, err := mr.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return nil, err
+			}
+			name := strings.ToLower(strings.TrimSpace(part.FormName()))
+			if name == "data" || name == "payload" {
+				partData, rerr := io.ReadAll(io.LimitReader(part, maxJSONPartBytes+1))
+				_ = part.Close()
+				if rerr != nil {
+					return nil, rerr
+				}
+				if len(partData) > maxJSONPartBytes {
+					return nil, fmt.Errorf("webhook %s 字段超过 2MB 上限", name)
+				}
+				if len(strings.TrimSpace(string(partData))) > 0 {
+					return parseWebhookJSON(partData, source)
+				}
+				continue
+			}
+			_, _ = io.Copy(io.Discard, part)
+			_ = part.Close()
+		}
+		if r.URL.RawQuery != "" {
+			ev, err := ParseEmbyGetRawQuery(r.URL.RawQuery)
+			if err == nil && ev != nil && source != "" {
+				ev.ServerName = source
+			}
+			return ev, err
+		}
+		return nil, nil
+	}
+
 	body, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
 	if err != nil {
 		return nil, err
 	}
-	ct := strings.ToLower(r.Header.Get("Content-Type"))
 
-	// POST form / multipart 中的 data=<json>
+	// POST x-www-form-urlencoded 中的 data=<json> 或 payload=<json>
 	if strings.Contains(ct, "application/x-www-form-urlencoded") {
 		if vals, err := url.ParseQuery(string(body)); err == nil {
 			if data := vals.Get("data"); data != "" {
@@ -128,17 +173,6 @@ func ParseHTTPWebhook(r *http.Request) (*WebhookEvent, error) {
 			}
 			if payload := vals.Get("payload"); payload != "" {
 				return parseWebhookJSON([]byte(payload), source)
-			}
-		}
-	}
-	if strings.Contains(ct, "multipart/form-data") {
-		r.Body = io.NopCloser(strings.NewReader(string(body)))
-		if err := r.ParseMultipartForm(2 << 20); err == nil && r.MultipartForm != nil {
-			if vals := r.MultipartForm.Value["data"]; len(vals) > 0 {
-				return parseWebhookJSON([]byte(vals[0]), source)
-			}
-			if vals := r.MultipartForm.Value["payload"]; len(vals) > 0 {
-				return parseWebhookJSON([]byte(vals[0]), source)
 			}
 		}
 	}
@@ -266,14 +300,28 @@ func parseWebhookJSON(raw []byte, source string) (*WebhookEvent, error) {
 
 	// Jellyfin 格式（NotificationType）
 	if nt, ok := msg["NotificationType"].(string); ok && nt != "" {
+		itemName := strFromMap(msg, "Name")
+		seriesName := strFromMap(msg, "SeriesName")
+		mediaType := strFromMap(msg, "ItemType")
+		if seriesName != "" {
+			if itemName == "" {
+				itemName = seriesName
+			} else if strings.EqualFold(mediaType, "Episode") && !strings.HasPrefix(itemName, seriesName) {
+				itemName = fmt.Sprintf("%s %s", seriesName, itemName)
+			}
+		}
 		ev := &WebhookEvent{
 			Channel:    ServerTypeJellyfin,
 			ServerName: firstNonEmpty(source, strFromMap(msg, "ServerName")),
 			Event:      nt,
 			ItemID:     strFromMap(msg, "ItemId"),
-			ItemName:   strFromMap(msg, "Name"),
-			MediaType:  strFromMap(msg, "ItemType"),
-			TMDBID:     strFromMap(msg, "Provider_tmdb"),
+			ItemName:   itemName,
+			MediaType:  mediaType,
+			ItemPath:   firstNonEmpty(strFromMap(msg, "ItemPath"), strFromMap(msg, "Path"), strFromMap(msg, "FilePath")),
+			TMDBID:     firstNonEmpty(lookupProviderIDAny(msg, "Provider_tmdb"), strFromMap(msg, "Provider_tmdb")),
+			SeriesID:   firstNonEmpty(strFromMap(msg, "SeriesId"), strFromMap(msg, "SeriesID")),
+			SeasonID:   firstNonEmpty(strFromMap(msg, "SeasonNumber"), strFromMap(msg, "SeasonNumber00"), strFromMap(msg, "SeasonId")),
+			EpisodeID:  firstNonEmpty(strFromMap(msg, "EpisodeNumber"), strFromMap(msg, "EpisodeNumber00"), strFromMap(msg, "EpisodeId")),
 			UserName:   strFromMap(msg, "NotificationUsername"),
 			Client:     strFromMap(msg, "ClientName"),
 			DeviceName: strFromMap(msg, "DeviceName"),
@@ -325,13 +373,13 @@ func parseWebhookJSON(raw []byte, source string) (*WebhookEvent, error) {
 				ev.ItemName = strFromMap(item, "Name")
 			}
 			if pids, ok := item["ProviderIds"].(map[string]any); ok {
-				ev.TMDBID = strFromMap(pids, "Tmdb")
+				ev.TMDBID = lookupProviderIDAny(pids, "Tmdb")
 			}
 		}
 		return ev, nil
 	}
 
-	// Plex Webhook 格式（event + Metadata）
+	// Plex Webhook 格式（event + Metadata + Server + Account + Player）
 	if eventType, ok := msg["event"].(string); ok && eventType != "" {
 		ev := &WebhookEvent{
 			Channel:    ServerTypePlex,
@@ -339,10 +387,38 @@ func parseWebhookJSON(raw []byte, source string) (*WebhookEvent, error) {
 			Event:      eventType,
 			Raw:        msg,
 		}
+		if srv, ok := msg["Server"].(map[string]any); ok && ev.ServerName == "" {
+			ev.ServerName = strFromMap(srv, "title")
+		}
+		if acc, ok := msg["Account"].(map[string]any); ok {
+			ev.UserName = strFromMap(acc, "title")
+		}
+		if player, ok := msg["Player"].(map[string]any); ok {
+			playerTitle := strFromMap(player, "title")
+			ev.DeviceName = playerTitle
+			ev.Client = playerTitle
+			ev.IP = strFromMap(player, "publicAddress")
+		}
 		if md, ok := msg["Metadata"].(map[string]any); ok {
 			ev.ItemID = strFromMap(md, "ratingKey")
 			ev.ItemName = strFromMap(md, "title")
 			ev.MediaType = strFromMap(md, "type")
+			ev.SeasonID = strFromMap(md, "parentIndex")
+			ev.EpisodeID = strFromMap(md, "index")
+			switch strings.ToLower(strings.TrimSpace(ev.MediaType)) {
+			case "episode", "show", "season":
+				ev.ItemType = "TV"
+				if gp := strFromMap(md, "grandparentTitle"); gp != "" && ev.ItemName != "" && !strings.HasPrefix(ev.ItemName, gp) {
+					ev.ItemName = fmt.Sprintf("%s %s", gp, ev.ItemName)
+				}
+			case "track", "album", "artist":
+				ev.ItemType = "AUD"
+			default:
+				if ev.MediaType != "" {
+					ev.ItemType = "MOV"
+				}
+			}
+			ev.TMDBID = extractPlexMetadataTMDB(md)
 		}
 		return ev, nil
 	}
@@ -358,12 +434,8 @@ func IsEmbyDeleteEvent(ev *WebhookEvent) bool {
 	return le == "library.deleted" || le == "item.deleted" || le == "itemdeleted" || le == "media_del" || le == "onmediaitemremoved"
 }
 
-func isVirtualDeleteEvent(ev *WebhookEvent) bool {
-	if ev == nil || len(ev.Raw) == 0 {
-		return false
-	}
-	raw, ok := ev.Raw["item_isvirtual"]
-	if !ok || raw == nil {
+func isTruthyFlag(raw any) bool {
+	if raw == nil {
 		return false
 	}
 	switch v := raw.(type) {
@@ -375,6 +447,50 @@ func isVirtualDeleteEvent(ev *WebhookEvent) bool {
 	default:
 		return false
 	}
+}
+
+func extractPlexMetadataTMDB(md map[string]any) string {
+	if md == nil {
+		return ""
+	}
+	if guidList, ok := md["Guid"].([]any); ok {
+		for _, g := range guidList {
+			if gm, ok := g.(map[string]any); ok {
+				if idStr := strFromMap(gm, "id"); idStr != "" {
+					if m := rePlexGUIDTMDB.FindStringSubmatch(idStr); len(m) >= 2 {
+						return m[1]
+					}
+				}
+			}
+		}
+	}
+	if primary := strFromMap(md, "guid"); primary != "" {
+		if m := rePlexGUIDTMDB.FindStringSubmatch(primary); len(m) >= 2 {
+			return m[1]
+		}
+	}
+	return ""
+}
+
+func isVirtualDeleteEvent(ev *WebhookEvent) bool {
+	if ev == nil || len(ev.Raw) == 0 {
+		return false
+	}
+	if isTruthyFlag(ev.Raw["item_isvirtual"]) || isTruthyFlag(ev.Raw["IsVirtualItem"]) {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(strFromMap(ev.Raw, "LocationType")), "Virtual") {
+		return true
+	}
+	if item, ok := ev.Raw["Item"].(map[string]any); ok && item != nil {
+		if isTruthyFlag(item["IsVirtualItem"]) {
+			return true
+		}
+		if strings.EqualFold(strings.TrimSpace(strFromMap(item, "LocationType")), "Virtual") {
+			return true
+		}
+	}
+	return false
 }
 
 func mapEmbyPathToLocal(itemPath, embyPrefix, localRoot string) string {

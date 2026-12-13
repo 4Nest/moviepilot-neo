@@ -7,7 +7,9 @@ package mediaserver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
+	"path"
 	"regexp"
 	"strings"
 	"sync"
@@ -31,6 +33,12 @@ var (
 	ErrDeleteNotPending  = errors.New("mediaserver: 该删片确认记录已处理或不存在")
 )
 
+// PathMapping 定义本地路径前缀与媒体服务器容器内路径前缀的映射规则。
+type PathMapping struct {
+	LocalPrefix  string `json:"local_prefix"`
+	RemotePrefix string `json:"remote_prefix"`
+}
+
 // ServerConfig 定义单个媒体服务器实例配置（严禁将 APIKey/Token 打印至日志）。
 type ServerConfig struct {
 	Name            string        `json:"name"`
@@ -40,6 +48,7 @@ type ServerConfig struct {
 	APIKey          string        `json:"-"` // Emby/Jellyfin API Key 或 Plex Token
 	Username        string        `json:"username,omitempty"`
 	SyncLibraries   []string      `json:"sync_libraries,omitempty"`
+	PathMappings    []PathMapping `json:"path_mappings,omitempty"`
 	Enabled         bool          `json:"enabled"`
 	RefreshDebounce time.Duration `json:"refresh_debounce,omitempty"` // Emby/Jellyfin 防抖窗口，默认 30s
 	RequestTimeout  time.Duration `json:"request_timeout,omitempty"`
@@ -265,4 +274,121 @@ func standardizeBaseURL(host string) string {
 		h = "http://" + h
 	}
 	return strings.TrimRight(h, "/")
+}
+
+// MapLocalPathToServer 按最长前缀匹配将本机路径转换为指定媒体服务器容器内可见路径。
+// 未命中任何映射规则或 mappings 为空时，原样返回 localPath。
+func MapLocalPathToServer(localPath string, mappings []PathMapping) string {
+	trimmed := strings.TrimSpace(localPath)
+	if trimmed == "" || len(mappings) == 0 {
+		return localPath
+	}
+	normTarget := normalizeMappingPath(trimmed)
+	var (
+		bestLocal  string
+		bestRemote string
+	)
+	for _, mp := range mappings {
+		lp := normalizeMappingPath(mp.LocalPrefix)
+		rp := normalizeMappingPath(mp.RemotePrefix)
+		if lp == "" || rp == "" {
+			continue
+		}
+		matched := false
+		if lp == "/" {
+			matched = strings.HasPrefix(normTarget, "/")
+		} else if normTarget == lp || strings.HasPrefix(normTarget, lp+"/") {
+			matched = true
+		}
+		if matched && len(lp) > len(bestLocal) {
+			bestLocal = lp
+			bestRemote = rp
+		}
+	}
+	if bestLocal == "" {
+		return localPath
+	}
+	if normTarget == bestLocal {
+		return bestRemote
+	}
+	var suffix string
+	if bestLocal == "/" {
+		suffix = strings.TrimPrefix(normTarget, "/")
+	} else {
+		suffix = strings.TrimPrefix(normTarget, bestLocal+"/")
+	}
+	if bestRemote == "/" {
+		return "/" + suffix
+	}
+	return bestRemote + "/" + suffix
+}
+
+func normalizeMappingPath(p string) string {
+	s := strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	if s == "" {
+		return ""
+	}
+	cleaned := path.Clean(s)
+	if cleaned != "/" {
+		cleaned = strings.TrimSuffix(cleaned, "/")
+	}
+	return cleaned
+}
+
+// isSyncAllLibraries 判断 SyncLibraries 配置是否等价于「不限制分库（同步全部）」：
+// 空列表或包含通配符 "all" / "*"（大小写不敏感）时返回 true。
+func isSyncAllLibraries(syncLibraries []string) bool {
+	if len(syncLibraries) == 0 {
+		return true
+	}
+	hasValid := false
+	for _, raw := range syncLibraries {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			continue
+		}
+		if strings.EqualFold(t, "all") || t == "*" {
+			return true
+		}
+		hasValid = true
+	}
+	return !hasValid
+}
+
+// lookupProviderID 大小写不敏感地从 ProviderIds 映射中提取外部 ID（如 Tmdb/Imdb/Tvdb）。
+func lookupProviderID(ids map[string]string, want string) string {
+	if len(ids) == 0 || want == "" {
+		return ""
+	}
+	if v, ok := ids[want]; ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	for k, v := range ids {
+		if strings.EqualFold(strings.TrimSpace(k), want) {
+			if tv := strings.TrimSpace(v); tv != "" {
+				return tv
+			}
+		}
+	}
+	return ""
+}
+
+// lookupProviderIDAny 大小写不敏感地从 map[string]any（如 Webhook JSON）提取外部 ID。
+func lookupProviderIDAny(ids map[string]any, want string) string {
+	if len(ids) == 0 || want == "" {
+		return ""
+	}
+	if v, ok := ids[want]; ok && v != nil {
+		if s := strings.TrimSpace(fmt.Sprint(v)); s != "" {
+			return s
+		}
+	}
+	for k, v := range ids {
+		if strings.EqualFold(strings.TrimSpace(k), want) && v != nil {
+			if s := strings.TrimSpace(fmt.Sprint(v)); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
 }

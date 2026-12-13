@@ -671,7 +671,7 @@ func (c *PlexClient) GetShowSeasonEpisodes(ctx context.Context, ratingKey string
 }
 
 func (c *PlexClient) allowedSyncSections(secs []PlexSection) []PlexSection {
-	if len(c.cfg.SyncLibraries) == 0 {
+	if isSyncAllLibraries(c.cfg.SyncLibraries) {
 		return secs
 	}
 	allowed := make(map[string]struct{}, len(c.cfg.SyncLibraries))

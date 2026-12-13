@@ -37,16 +37,24 @@ func (p *Proxy) handleVideoStream(w http.ResponseWriter, r *http.Request, itemID
 	var fallbackErr string
 	if neoSig != "" {
 		if payload, err := VerifyNeoSig(p.cfg.SigningSecret, neoSig, time.Now()); err == nil {
-			storageSlug = payload.StorageSlug
-			pickCode = payload.PickCode
-			shareCode = payload.ShareCode
-			shareReceiveCode = payload.ShareReceiveCode
-			remoteFileID = payload.RemoteFileID
-			cloudPath = payload.CloudPath
-			fileSize = payload.FileSize
-			container = payload.Container
-			resolved = true
-			p.metrics.neoSigFastPath.Add(1)
+			payloadMSID := NormalizeMediaSourceID(payload.MediaSourceID)
+			switch {
+			case payload.ItemID == "" || payload.ItemID != itemID:
+				fallbackErr = fmt.Sprintf("neo_sig item_id mismatch: token=%q req=%q", payload.ItemID, itemID)
+			case reqMSID != "" && payloadMSID != "" && payloadMSID != reqMSID:
+				fallbackErr = fmt.Sprintf("neo_sig media_source_id mismatch: token=%q req=%q", payloadMSID, reqMSID)
+			default:
+				storageSlug = payload.StorageSlug
+				pickCode = payload.PickCode
+				shareCode = payload.ShareCode
+				shareReceiveCode = payload.ShareReceiveCode
+				remoteFileID = payload.RemoteFileID
+				cloudPath = payload.CloudPath
+				fileSize = payload.FileSize
+				container = payload.Container
+				resolved = true
+				p.metrics.neoSigFastPath.Add(1)
+			}
 		} else {
 			fallbackErr = err.Error()
 		}

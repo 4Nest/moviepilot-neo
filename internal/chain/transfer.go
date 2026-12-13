@@ -1869,7 +1869,7 @@ func (c *TransferChain) executeCloud115BlurayDir(
 	ctx context.Context,
 	task TransferTask,
 	rel domain.MediaRelPath,
-	_ domain.PathProjector,
+	proj domain.PathProjector,
 	storageSlug, _ string,
 	cloudPath, trackKey string,
 	outcome *TransferOutcome,
@@ -2084,11 +2084,24 @@ func (c *TransferChain) executeCloud115BlurayDir(
 	outcome.Status = true
 
 	if c.deps.Refresher != nil {
-		mtype := domain.MediaTypeUnknown
-		if task.Media != nil {
-			mtype = task.Media.Type
+		// BDMV 上传 115 后仅传入本地 STRM 映射路径（若有），绝不把 115 云端虚拟路径直接传给媒体服
+		refreshTarget := strings.TrimSpace(outcome.StrmPath)
+		if refreshTarget == "" && !isStagingPath(cloudPath, task.StagingPrefixes) {
+			if c.deps.StrmPathResolver != nil {
+				if resolved := strings.TrimSpace(c.deps.StrmPathResolver(cloudPath, rel, proj)); resolved != "" && resolved != cloudPath {
+					refreshTarget = resolved
+				}
+			} else if strmRoot := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(proj.StrmRoot), "\\", "/"), "/"); strmRoot != "" {
+				refreshTarget = path.Join(strmRoot, rel.String())
+			}
 		}
-		_ = c.deps.Refresher.ScheduleRefresh(ctx, task.ServerName, cloudPath, mtype)
+		if refreshTarget != "" {
+			mtype := domain.MediaTypeUnknown
+			if task.Media != nil {
+				mtype = task.Media.Type
+			}
+			_ = c.deps.Refresher.ScheduleRefresh(ctx, task.ServerName, refreshTarget, mtype)
+		}
 	}
 	if c.deps.Logger != nil {
 		c.deps.Logger.InfoContext(ctx, fmt.Sprintf("BDMV 原盘整目录整理至 115 完成（%s，共 %d 文件，已补齐标准结构）：%s → %s",

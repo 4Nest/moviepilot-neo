@@ -127,18 +127,9 @@ func (c *EmbyJellyfinClient) FindMediaPresence(
 		}
 		items := make([]MediaItem, 0, len(resp.Items))
 		for _, it := range resp.Items {
-			tid, _ := strconv.Atoi(strings.TrimSpace(it.ProviderIds["Tmdb"]))
-			if tid == 0 {
-				tid, _ = strconv.Atoi(strings.TrimSpace(it.ProviderIds["tmdb"]))
-			}
-			iid := strings.TrimSpace(it.ProviderIds["Imdb"])
-			if iid == "" {
-				iid = strings.TrimSpace(it.ProviderIds["imdb"])
-			}
-			tvid := strings.TrimSpace(it.ProviderIds["Tvdb"])
-			if tvid == "" {
-				tvid = strings.TrimSpace(it.ProviderIds["tvdb"])
-			}
+			tid, _ := strconv.Atoi(lookupProviderID(it.ProviderIds, "Tmdb"))
+			iid := lookupProviderID(it.ProviderIds, "Imdb")
+			tvid := lookupProviderID(it.ProviderIds, "Tvdb")
 			yr := ""
 			if it.ProductionYear > 0 {
 				yr = strconv.Itoa(it.ProductionYear)
@@ -237,9 +228,11 @@ func (c *EmbyJellyfinClient) ListAllMediaItemsWithSeasons(ctx context.Context) (
 		return nil, err
 	}
 	allowed := make(map[string]struct{}, len(c.cfg.SyncLibraries))
-	for _, id := range c.cfg.SyncLibraries {
-		if trimmed := strings.TrimSpace(id); trimmed != "" {
-			allowed[trimmed] = struct{}{}
+	if !isSyncAllLibraries(c.cfg.SyncLibraries) {
+		for _, id := range c.cfg.SyncLibraries {
+			if trimmed := strings.TrimSpace(id); trimmed != "" {
+				allowed[trimmed] = struct{}{}
+			}
 		}
 	}
 

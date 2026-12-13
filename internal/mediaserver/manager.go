@@ -203,14 +203,15 @@ func (m *Manager) ScheduleRefresh(ctx context.Context, serverName string, target
 	logger := m.activeLogger()
 	for _, cli := range targets {
 		cfg := cli.Config()
+		mappedPath := MapLocalPathToServer(targetPath, cfg.PathMappings)
 		if cfg.Type == ServerTypePlex {
 			startAt := time.Now()
-			err := cli.RefreshByPaths(ctx, []string{targetPath})
+			err := cli.RefreshByPaths(ctx, []string{mappedPath})
 			elapsedMs := time.Since(startAt).Milliseconds()
 			if err != nil {
 				if logger != nil {
 					logger.WarnContext(ctx, fmt.Sprintf("Plex[%s]局部刷新失败", cfg.Name),
-						"server", cfg.Name, "type", cfg.Type, "count", 1, "paths", []string{targetPath},
+						"server", cfg.Name, "type", cfg.Type, "count", 1, "paths", []string{mappedPath},
 						"span_ms", elapsedMs, "error", err.Error())
 				}
 				if firstErr == nil {
@@ -218,15 +219,15 @@ func (m *Manager) ScheduleRefresh(ctx context.Context, serverName string, target
 				}
 			} else if logger != nil {
 				logger.InfoContext(ctx, fmt.Sprintf("Plex[%s]精准局部刷新完成", cfg.Name),
-					"server", cfg.Name, "type", cfg.Type, "count", 1, "paths", []string{targetPath},
+					"server", cfg.Name, "type", cfg.Type, "count", 1, "paths", []string{mappedPath},
 					"span_ms", elapsedMs)
 			}
 			continue
 		}
-		m.debouncer.Add(cfg.Name, targetPath)
+		m.debouncer.Add(cfg.Name, mappedPath)
 		if logger != nil {
 			logger.DebugContext(ctx, fmt.Sprintf("媒体服[%s]路径已进入 30s 防抖局部刷新队列", cfg.Name),
-				"server", cfg.Name, "type", cfg.Type, "path", targetPath)
+				"server", cfg.Name, "type", cfg.Type, "path", mappedPath)
 		}
 	}
 	return firstErr
