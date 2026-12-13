@@ -152,7 +152,8 @@ describe('Dashboard 仪表板首屏与数据一致性', () => {
     expect(screen.getByText('115 25.0%')).toBeInTheDocument()
 
     const hero = container.querySelector('section.group\\/hero')
-    expect(hero?.className).toContain('lg:h-[218px]')
+    expect(hero?.className).toContain('h-full')
+    expect(hero?.className).toContain('min-h-[260px]')
   })
 
   it('DashboardPage 不再固定展示顶部态势带，且绝不覆盖用户已保存布局', async () => {

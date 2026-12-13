@@ -5,6 +5,7 @@ import {
   ArrowUpDown,
   Check,
   CheckSquare,
+  ChevronDown,
   ClipboardList,
   Film,
   History,
@@ -35,7 +36,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
   EmptyState,
-  HeaderTab,
   Input,
   Popover,
   PopoverContent,
@@ -151,8 +151,7 @@ function getApiFailureMessage(res: unknown, fallback: string): string | null {
 
 function mapDefaultMediaType(defaultMediaType?: 'movie' | 'tv'): SubscribeMediaTypeFilter {
   if (defaultMediaType === 'movie') return '电影'
-  if (defaultMediaType === 'tv') return '电视剧'
-  return 'all'
+  return '电视剧'
 }
 
 function useIsMobileViewport(): boolean {
@@ -754,20 +753,13 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
     return { all: allSubs.length, movie, tv }
   }, [allSubs])
 
-  const headerTabItems = useMemo(
-    () => [
-      { value: 'all', label: '全部', badge: mediaTypeCounts.all },
-      { value: '电影', label: '电影', icon: <Film />, badge: mediaTypeCounts.movie },
-      { value: '电视剧', label: '剧集', icon: <Tv />, badge: mediaTypeCounts.tv },
-    ],
-    [mediaTypeCounts],
-  )
+  const isMovieView = mediaTypeFilter === '电影'
+  const currentTypeTitle = isMovieView ? '电影订阅' : '剧集订阅'
+  const currentTypeCount = isMovieView ? mediaTypeCounts.movie : mediaTypeCounts.tv
 
-  const handleMediaTypeTabChange = (next: string) => {
-    const typed = (next === '电影' || next === '电视剧' ? next : 'all') as SubscribeMediaTypeFilter
-    setMediaTypeFilter(typed)
-    const targetPath = typed === '电影' ? '/subscribe/movie' : typed === '电视剧' ? '/subscribe/tv' : '/subscribe'
-    navigate(targetPath, { replace: true })
+  const handleSwitchMediaType = (next: '电影' | '电视剧') => {
+    setMediaTypeFilter(next)
+    navigate(next === '电影' ? '/subscribe/movie' : '/subscribe/tv', { replace: true })
   }
 
   const activeDecisionInFlight = activeDecisionSub ? getInFlightEpisodes(activeDecisionSub) : []
@@ -775,15 +767,75 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
 
   return (
     <div className="space-y-4">
-      {/* 顶栏三段媒体类型切换（全部 / 电影 / 剧集，自动联动侧边栏与移动端底部订阅入口） */}
-      <HeaderTab
-        title="订阅"
-        items={headerTabItems}
-        value={mediaTypeFilter}
-        onChange={handleMediaTypeTabChange}
-        append={
-          <div className="inline-flex items-center gap-1.5">
-            {/* 筛选与排序 Popover */}
+      {/* 精简独立页头：电影与剧集订阅彻底分离（桌面端与左侧边栏一对一，移除冗余顶栏 Tab；移动端标题下拉切换） */}
+      <div className="flex items-center justify-between gap-2.5 min-w-0">
+        {/* 桌面端（>=xl 有侧边栏直接分栏）：静态页面标题 + 计数 */}
+        <div className="hidden xl:flex items-center gap-2 min-w-0">
+          <span className="h-8 w-8 rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
+            {isMovieView ? <Film className="h-4 w-4" /> : <Tv className="h-4 w-4" />}
+          </span>
+          <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-6 truncate">
+            {currentTypeTitle}
+          </h1>
+          <span className="px-2 h-[20px] rounded-md bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11.5px] font-medium tabular-nums inline-flex items-center justify-center shrink-0">
+            {currentTypeCount}
+          </span>
+        </div>
+
+        {/* 移动/平板端（<xl 无左侧边栏）：轻量标题下拉切换电影 / 剧集，不占额外 Tab 行 */}
+        <div className="flex xl:hidden items-center min-w-0">
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button
+                type="button"
+                aria-label="切换订阅类型"
+                className="inline-flex items-center gap-2 h-9 pl-1.5 pr-2.5 rounded-[10px] hover:bg-[var(--tile-bg)] transition-colors cursor-pointer min-w-0"
+              >
+                <span className="h-7 w-7 rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
+                  {isMovieView ? <Film className="h-3.5 w-3.5" /> : <Tv className="h-3.5 w-3.5" />}
+                </span>
+                <span className="text-[17px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-6 truncate">
+                  {currentTypeTitle}
+                </span>
+                <span className="px-1.5 h-[19px] rounded-md bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums inline-flex items-center justify-center shrink-0">
+                  {currentTypeCount}
+                </span>
+                <ChevronDown className="h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0" />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start" className="min-w-[172px]">
+              <DropdownMenuItem
+                onSelect={() => handleSwitchMediaType('电影')}
+                className="justify-between"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Film className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
+                  <span>电影订阅</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5 text-[11px] tabular-nums text-[var(--fg-muted)]">
+                  <span>{mediaTypeCounts.movie}</span>
+                  {isMovieView && <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
+                </span>
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onSelect={() => handleSwitchMediaType('电视剧')}
+                className="justify-between"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Tv className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
+                  <span>剧集订阅</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5 text-[11px] tabular-nums text-[var(--fg-muted)]">
+                  <span>{mediaTypeCounts.tv}</span>
+                  {!isMovieView && <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
+                </span>
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+
+        <div className="inline-flex items-center gap-1.5 shrink-0">
+          {/* 筛选与排序 Popover */}
             <Popover open={filterOpen} onOpenChange={setFilterOpen}>
               <PopoverTrigger asChild>
                 <Button
@@ -938,9 +990,8 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
-          </div>
-        }
-      />
+        </div>
+      </div>
 
       {/* 拖拽排序提示条 */}
       {sortMode && (

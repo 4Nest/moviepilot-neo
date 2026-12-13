@@ -711,9 +711,9 @@ export default function SitesPage() {
 
           {/* 站点主体区：默认卡片视图 / 可切紧凑表格视图 */}
           {sitesQ.isLoading ? (
-            <ProgressiveGrid minItemWidth={268} gap={14}>
+            <ProgressiveGrid minItemWidth={296} gap={14}>
               {Array.from({ length: 8 }).map((_, i) => (
-                <Skeleton key={i} className="h-[140px] rounded-xl" />
+                <Skeleton key={i} className="h-[168px] rounded-[13px]" />
               ))}
             </ProgressiveGrid>
           ) : filteredSites.length === 0 ? (
@@ -767,7 +767,7 @@ export default function SitesPage() {
               onDelete={setDeleteTarget}
             />
           ) : (
-            <ProgressiveGrid minItemWidth={268} gap={14}>
+            <ProgressiveGrid minItemWidth={296} gap={14}>
               {filteredSites.map(site => (
                 <SiteCard
                   key={site.id}

@@ -93,14 +93,14 @@ interface PersistedGridLayout {
 }
 
 const DEFAULT_WIDGET_SPANS: Partial<Record<BentoWidgetId, WidgetColSpan>> = {
-  mediaRecommend: 12,
+  storage: 4,
+  mediaStatistic: 8,
+  mediaRecommend: 8,
+  recentImports: 4,
+  cloud115: 4,
+  neowarp: 8,
   speed: 4,
   scheduler: 8,
-  storage: 4,
-  cloud115: 4,
-  recentImports: 4,
-  mediaStatistic: 6,
-  neowarp: 6,
   library: 12,
   latest: 12,
   playing: 12,
@@ -134,14 +134,14 @@ const LEGACY_WIDGET_SPANS: Partial<Record<BentoWidgetId, WidgetColSpan>> = {
 }
 
 const DEFAULT_LAYOUT_ORDER: BentoWidgetId[] = [
+  'storage',
+  'mediaStatistic',
   'mediaRecommend',
+  'recentImports',
+  'cloud115',
+  'neowarp',
   'speed',
   'scheduler',
-  'storage',
-  'cloud115',
-  'recentImports',
-  'mediaStatistic',
-  'neowarp',
   'library',
   'latest',
   'playing',
@@ -163,14 +163,14 @@ const LAYOUT_PRESETS: Array<{
     id: 'default',
     label: '默认均衡',
     visible: [
+      'storage',
+      'mediaStatistic',
       'mediaRecommend',
+      'recentImports',
+      'cloud115',
+      'neowarp',
       'speed',
       'scheduler',
-      'storage',
-      'cloud115',
-      'recentImports',
-      'mediaStatistic',
-      'neowarp',
       'library',
       'latest',
     ],
@@ -261,11 +261,25 @@ function autoArrangeWidgets(
   visibleIds: BentoWidgetId[],
   currentSpans: Partial<Record<BentoWidgetId, WidgetColSpan>>,
 ): { order: BentoWidgetId[]; spans: Partial<Record<BentoWidgetId, WidgetColSpan>> } {
-  const remaining = visibleIds.map(id => ({
-    id,
-    span: (currentSpans[id] ?? DEFAULT_WIDGET_SPANS[id] ?? 4) as WidgetColSpan,
-  }))
   const rows: Array<Array<{ id: BentoWidgetId; span: WidgetColSpan }>> = []
+  const pinnedTop = new Set<BentoWidgetId>()
+
+  // 顶行核心概览约定：若「存储空间」与「媒体统计」均可见，自动排版优先将两者配对置顶（4 + 8 = 12 列）
+  if (visibleIds.includes('storage') && visibleIds.includes('mediaStatistic')) {
+    rows.push([
+      { id: 'storage', span: 4 },
+      { id: 'mediaStatistic', span: 8 },
+    ])
+    pinnedTop.add('storage')
+    pinnedTop.add('mediaStatistic')
+  }
+
+  const remaining = visibleIds
+    .filter(id => !pinnedTop.has(id))
+    .map(id => ({
+      id,
+      span: (currentSpans[id] ?? DEFAULT_WIDGET_SPANS[id] ?? 4) as WidgetColSpan,
+    }))
 
   while (remaining.length > 0) {
     const first = remaining.shift()!
@@ -1153,7 +1167,7 @@ export default function DashboardPage() {
                 className={cn(
                   'relative flex flex-col min-w-0 transition-all duration-150',
                   getColSpanClass(span),
-                  (hasCustomHeight || w.id === 'mediaRecommend') && 'self-start',
+                  hasCustomHeight && 'self-start',
                   editLayout &&
                     'rounded-[14px] p-1.5 bg-[var(--surface-recessed)] border border-dashed border-[var(--border-strong)] cursor-grab active:cursor-grabbing',
                   isDragging && 'opacity-45 scale-[0.985]',

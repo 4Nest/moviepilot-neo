@@ -156,22 +156,26 @@ describe('SubscribePage 与 Go 后端契约对齐验证', () => {
 
     renderWithProviders(<SubscribePage />)
 
-    // 状态、进度、在途集数、备注（绝无 [object Object]）
+    // 状态、进度、在途集数、备注（绝无 [object Object]）；默认展示剧集订阅（电影独立在 /subscribe/movie）
     expect(await screen.findByText('葬送的芙莉莲')).toBeInTheDocument()
     expect(screen.getByText('已完成 4 / 28')).toBeInTheDocument()
     expect(screen.getByText('在途 E05–E06')).toBeInTheDocument()
     expect(screen.getByText('备注：优先 ANi 简繁')).toBeInTheDocument()
-    expect(screen.getAllByText('已暂停').length).toBeGreaterThanOrEqual(1)
     expect(screen.getByText('完结洗版待机')).toBeInTheDocument()
+    expect(screen.queryByText('沙丘 2')).not.toBeInTheDocument()
     expect(screen.queryByText(/\[object Object\]/)).not.toBeInTheDocument()
 
-    // 暂停/恢复严格切换 S ↔ R
+    // 暂停切换 R -> S
     const pauseButtons = screen.getAllByTitle('暂停订阅')
     fireEvent.click(pauseButtons[0])
     await waitFor(() => {
       expect(putSpy).toHaveBeenCalledWith('subscribe/status/101', null, { params: { state: 'S' } })
     })
 
+    // 切换至电影订阅页验证已暂停电影并恢复 S -> R
+    renderWithProviders(<SubscribePage defaultMediaType="movie" />)
+    expect(await screen.findByText('沙丘 2')).toBeInTheDocument()
+    expect(screen.getAllByText('已暂停').length).toBeGreaterThanOrEqual(1)
     const resumeButton = screen.getByTitle('恢复订阅')
     fireEvent.click(resumeButton)
     await waitFor(() => {
@@ -179,7 +183,7 @@ describe('SubscribePage 与 Go 后端契约对齐验证', () => {
     })
 
     // 从「更多」菜单点击「刷新订阅」调用 subscribe/refresh
-    fireEvent.keyDown(screen.getByRole('button', { name: '订阅工具菜单' }), { key: 'Enter' })
+    fireEvent.keyDown(screen.getAllByRole('button', { name: '订阅工具菜单' })[0], { key: 'Enter' })
     fireEvent.click(await screen.findByRole('menuitem', { name: /刷新订阅/ }))
     await waitFor(() => {
       expect(getSpy).toHaveBeenCalledWith('subscribe/refresh')

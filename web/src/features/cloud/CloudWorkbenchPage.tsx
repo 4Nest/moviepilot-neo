@@ -49,6 +49,7 @@ import {
 import { api } from '@/lib/api/client'
 import { formatCloudChannelLabel, formatTransferStateLabel } from '@/lib/displayLabels'
 import { formatPercentSafe, normalizeNeoWarpMetrics, type RawNeoWarpMetrics } from '@/lib/formatMetrics'
+import { resolveCloud115AvatarUrl } from '@/lib/mediaImage'
 import type {
   CloudGuardStatus,
   EmbyDeleteConfirmItem,
@@ -304,7 +305,8 @@ export default function CloudWorkbenchPage() {
     navigate({ pathname: location.pathname, search: qs ? `?${qs}` : '', hash: '' }, { replace: true })
   }
 
-  // 115 授权弹窗状态
+  // 115 授权弹窗状态与头像加载失败回退
+  const [avatarErr, setAvatarErr] = useState(false)
   const [qrModal, setQrModal] = useState<{ open: boolean; mode: Cloud115QrMode }>({
     open: false,
     mode: 'oauth',
@@ -1076,14 +1078,14 @@ export default function CloudWorkbenchPage() {
               {/* 左段：115 账号身份 */}
               {account ? (
                 <div className="flex items-center gap-3.5 min-w-0">
-                  {account.avatar ? (
-                    <div className="h-11 w-11 rounded-full overflow-hidden ring-2 ring-[var(--border-subtle)] shrink-0">
+                  {account.avatar && !avatarErr ? (
+                    <div className="h-11 w-11 rounded-full overflow-hidden ring-2 ring-[var(--border-subtle)] bg-[var(--accent-soft)] shrink-0">
                       <img
-                        src={account.avatar}
+                        src={resolveCloud115AvatarUrl(account.avatar) || account.avatar}
                         alt={account.user_name || '115 账号'}
                         loading="lazy"
                         decoding="async"
-                        referrerPolicy="no-referrer"
+                        onError={() => setAvatarErr(true)}
                         className="h-full w-full object-cover mp-privacy-media"
                       />
                     </div>

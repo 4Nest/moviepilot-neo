@@ -59,7 +59,7 @@ import {
 } from '@/design-system'
 import { formatCloudChannelLabel, formatGenreName, formatMediaTypeLabel } from '@/lib/displayLabels'
 import { formatPercentSafe, type NormalizedNeoWarpMetrics } from '@/lib/formatMetrics'
-import { resolveMediaImageUrl } from '@/lib/mediaImage'
+import { resolveCloud115AvatarUrl, resolveMediaImageUrl } from '@/lib/mediaImage'
 import type {
   Cloud115AccountInfo,
   CloudGuardStatus,
@@ -554,11 +554,10 @@ export function Cloud115Widget({
               <div className="h-9 w-9 rounded-full overflow-hidden border border-[var(--border-subtle)] bg-[var(--status-info-soft)] text-[var(--status-info)] flex items-center justify-center shrink-0">
                 {effectiveAccount?.avatar && !avatarErr ? (
                   <img
-                    src={effectiveAccount.avatar}
+                    src={resolveCloud115AvatarUrl(effectiveAccount.avatar) || effectiveAccount.avatar}
                     alt={effectiveAccount.user_name || '115'}
                     loading="lazy"
                     decoding="async"
-                    referrerPolicy="no-referrer"
                     onError={() => setAvatarErr(true)}
                     className="h-full w-full object-cover mp-privacy-media"
                   />
@@ -833,7 +832,7 @@ export function MediaRecommendHeroWidget({
         'group/hero mp-card w-full min-w-0 relative overflow-hidden bg-[var(--media-stage-bg)] isolate',
         hasCustomHeight
           ? 'h-full min-h-0 flex-1'
-          : 'h-[208px] sm:h-[214px] lg:h-[218px] min-h-[208px]',
+          : 'h-full min-h-[260px] flex-1',
       )}
     >
       {/* 顶部悬浮栏：常驻柔和可见，避免打开 Radix 下拉菜单时失去 hover 导致消失 */}

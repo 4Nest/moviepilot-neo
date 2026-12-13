@@ -1,4 +1,21 @@
 const DOUBAN_IMG_HOST_RE = /^https?:\/\/[^/]*doubanio\.com\//i
+const CLOUD115_AVATAR_HOST_RE = /^https?:\/\/[^/]*(?:\.115\.com|\.115cdn\.net)\//i
+
+/**
+ * 解析 115 网盘账号头像 URL：
+ * - `*.115.com` / `*.115cdn.net` 域名经由后端 `/api/v1/cloud/115/avatar` 智能代理与 6h 缓存返回，
+ *   避免局域网 DNS 解析到失效 CDN 节点导致头像黑圈超时；
+ * - 其余站内或测试地址原样透传。
+ */
+export function resolveCloud115AvatarUrl(raw?: string | null): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  if (CLOUD115_AVATAR_HOST_RE.test(trimmed)) {
+    return `/api/v1/cloud/115/avatar?src=${encodeURIComponent(trimmed)}`
+  }
+  return trimmed
+}
 
 /**
  * 统一解析影视海报、剧照与演职员头像 URL：

@@ -1558,16 +1558,12 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     expect(inFlightBadge?.getAttribute('title')).toBe('在途 E01–E20, E25–E64, E113–E211')
     expect(inFlightBadge?.className).toMatch(/max-w-/)
 
-    // 3. 电影与剧集洗版图标 Tooltip 区分 + 卡片副信息展示首个过滤规则组名
-    expect(screen.getByTitle('洗版已开启')).toBeTruthy()
+    // 3. 电影与剧集订阅独立分离：默认剧集视图展示剧集洗版与规则组；切换至电影视图展示电影洗版与规则组
     expect(screen.getByTitle('分集洗版已开启')).toBeTruthy()
     expect(screen.getByText('国漫 4K 优选 +1')).toBeTruthy()
-    expect(screen.getByText('4K Remux 收藏')).toBeTruthy()
+    expect(screen.queryByRole('tab', { name: /全部|电影|剧集|播出日历/ })).toBeNull()
 
-    // 4. 订阅页不再内嵌重复的「播出日历」Tab（已独立迁至左侧发现 -> /calendar）
-    expect(screen.queryByRole('tab', { name: /播出日历/ })).toBeNull()
-
-    // 5. 订阅历史接口显式传 count=200（收进「更多」菜单后先展开菜单再点击）
+    // 4. 订阅历史接口显式传 count=200（收进「更多」菜单后先展开菜单再点击）
     fireEvent.keyDown(screen.getByRole('button', { name: '订阅工具菜单' }), { key: 'Enter' })
     fireEvent.click(await screen.findByRole('menuitem', { name: /订阅历史/ }))
     await waitFor(() => {
@@ -1576,6 +1572,18 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
         expect.objectContaining({ count: 200 }),
       )
     })
+
+    // 5. 独立渲染电影订阅页，验证电影洗版 Tooltip 与规则组名
+    const qcMovie = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qcMovie}>
+        <MemoryRouter initialEntries={['/subscribe/movie']}>
+          <SubscribePage defaultMediaType="movie" />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+    expect(await screen.findByTitle('洗版已开启')).toBeTruthy()
+    expect(screen.getByText('4K Remux 收藏')).toBeTruthy()
   })
 
   it('AppShell 未登录时不发需鉴权请求、侧栏底部带 pb-4、其它弹窗按 Escape 关闭后回焦不误弹搜索联想下拉', async () => {

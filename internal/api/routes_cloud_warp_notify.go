@@ -8,8 +8,10 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
@@ -24,6 +26,7 @@ import (
 
 func (s *Server) registerCloudWarpNotifyRoutes() {
 	// /api/v1/cloud/*（115 双通道、CloudGuard、离线、分享树转存、STRM 索引/审计、LifeEvent、Emby 删片确认）
+	s.mux.HandleFunc("GET /api/v1/cloud/115/avatar", s.requireUserOrResource(s.handleCloud115Avatar))
 	s.mux.HandleFunc("GET /api/v1/cloud/guard", s.RequireAdmin(s.handleCloudGuard))
 	s.mux.HandleFunc("GET /api/v1/cloud/status", s.RequireAdmin(s.handleCloudGuard))
 	s.mux.HandleFunc("POST /api/v1/cloud/auth/oauth/url", s.RequireInteractiveAdmin(s.handleCloud115OAuthURL))
@@ -1250,4 +1253,140 @@ func (s *Server) handleTelegramWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, APIResponse{Success: true})
+}
+
+type cloud115AvatarCacheEntry struct {
+	url         string
+	contentType string
+	data        []byte
+	fetchedAt   time.Time
+}
+
+var (
+	cloud115AvatarCacheMu sync.RWMutex
+	cloud115AvatarCache   cloud115AvatarCacheEntry
+)
+
+// handleCloud115Avatar 代理并缓存当前 115 账号头像，自动回退公共 DNS 绕过局域网失效 CDN 节点。
+func (s *Server) handleCloud115Avatar(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Cloud115 == nil || !s.deps.Cloud115.HasOpenAPIChannel() {
+		http.NotFound(w, r)
+		return
+	}
+	uCtx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+	info, err := s.deps.Cloud115.AccountInfo(uCtx)
+	cancel()
+	if err != nil || info == nil || strings.TrimSpace(info.Avatar) == "" {
+		http.NotFound(w, r)
+		return
+	}
+	rawURL := strings.TrimSpace(info.Avatar)
+
+	cloud115AvatarCacheMu.RLock()
+	cached := cloud115AvatarCache
+	cloud115AvatarCacheMu.RUnlock()
+	if cached.url == rawURL && len(cached.data) > 0 && time.Since(cached.fetchedAt) < 6*time.Hour {
+		w.Header().Set("Content-Type", cached.contentType)
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		_, _ = w.Write(cached.data)
+		return
+	}
+
+	data, ct, fetchErr := s.fetchCloud115AvatarBytes(r.Context(), rawURL)
+	if fetchErr != nil || len(data) == 0 {
+		http.Error(w, "avatar unavailable", http.StatusBadGateway)
+		return
+	}
+
+	cloud115AvatarCacheMu.Lock()
+	cloud115AvatarCache = cloud115AvatarCacheEntry{
+		url:         rawURL,
+		contentType: ct,
+		data:        data,
+		fetchedAt:   time.Now(),
+	}
+	cloud115AvatarCacheMu.Unlock()
+
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "public, max-age=3600")
+	_, _ = w.Write(data)
+}
+
+func (s *Server) fetchCloud115AvatarBytes(ctx context.Context, rawURL string) ([]byte, string, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return nil, "", http.ErrNotSupported
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if !strings.HasSuffix(host, ".115.com") && host != "115.com" && !strings.HasSuffix(host, ".115cdn.net") {
+		return nil, "", http.ErrNotSupported
+	}
+
+	tryFetch := func(tr *http.Transport, timeout time.Duration) ([]byte, string, error) {
+		defer tr.CloseIdleConnections()
+		cli := &http.Client{Transport: tr, Timeout: timeout}
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if rErr != nil {
+			return nil, "", rErr
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
+		req.Header.Set("Referer", "https://115.com/")
+		resp, doErr := cli.Do(req)
+		if doErr != nil {
+			return nil, "", doErr
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, "", http.ErrBodyNotAllowed
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+		if readErr != nil || len(body) == 0 {
+			return nil, "", readErr
+		}
+		ct := strings.TrimSpace(resp.Header.Get("Content-Type"))
+		if ct == "" || !strings.HasPrefix(strings.ToLower(ct), "image/") {
+			ct = http.DetectContentType(body)
+		}
+		return body, ct, nil
+	}
+
+	// 1. 优先尝试系统默认网络（2.5s 快速失败，避免撞死黑洞 CDN IP 拖慢首屏）
+	if data, ct, err := tryFetch(&http.Transport{
+		DialContext: (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
+	}, 3*time.Second); err == nil {
+		return data, ct, nil
+	}
+
+	// 2. 回退国内公共 DNS（阿里 223.5.5.5 / 腾讯 119.29.29.29）做标准 TLS 证书校验直连，绕开软路由失效 CDN 解析
+	for _, dnsAddr := range []string{"223.5.5.5:53", "119.29.29.29:53"} {
+		resolver := &net.Resolver{
+			PreferGo: true,
+			Dial: func(dCtx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(dCtx, "udp", dnsAddr)
+			},
+		}
+		dialer := &net.Dialer{Timeout: 2500 * time.Millisecond, Resolver: resolver}
+		tr := &http.Transport{DialContext: dialer.DialContext}
+		if data, ct, err := tryFetch(tr, 4*time.Second); err == nil {
+			return data, ct, nil
+		}
+	}
+
+	// 3. 最后兜底尝试已配置的全局代理（若存在）
+	if s.deps.Config != nil {
+		if rawProxy, ok := s.deps.Config.GetRuntimeEnv(ctx, "PROXY_HOST"); ok && rawProxy != nil {
+			if proxyStr, ok := rawProxy.(string); ok && strings.TrimSpace(proxyStr) != "" {
+				if pURL, pErr := url.Parse(strings.TrimSpace(proxyStr)); pErr == nil {
+					tr := &http.Transport{
+						Proxy:       http.ProxyURL(pURL),
+						DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext,
+					}
+					if data, ct, err := tryFetch(tr, 5*time.Second); err == nil {
+						return data, ct, nil
+					}
+				}
+			}
+		}
+	}
+	return nil, "", context.DeadlineExceeded
 }

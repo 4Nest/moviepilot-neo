@@ -178,7 +178,7 @@ const ALL_NAV_ITEMS: NavItem[] = NAV_GROUPS.flatMap(g => g.items)
 
 const MOBILE_PRIMARY_TABS: NavItem[] = [
   { to: '/', label: '仪表板', icon: Home, exact: true },
-  { to: '/subscribe', label: '订阅', icon: Tv, matchPrefixes: ['/subscribe'] },
+  { to: '/subscribe/tv', label: '订阅', icon: Tv, matchPrefixes: ['/subscribe'] },
   { to: '/downloads', label: '下载', icon: Download },
   { to: '/history', label: '整理', icon: Clapperboard },
 ]
