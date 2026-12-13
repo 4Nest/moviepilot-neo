@@ -207,7 +207,7 @@ export function SubscribeCard({
           className={cn(
             'inline-flex items-center justify-center rounded-[6px] transition-colors cursor-pointer shrink-0 focus:outline-none',
             mobileTrigger
-              ? 'h-10 w-10 text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] focus-visible:ring-1 focus-visible:ring-[var(--border-strong)]'
+              ? 'h-7 w-7 text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] focus-visible:ring-1 focus-visible:ring-[var(--border-strong)]'
               : 'h-[28px] w-[28px] text-[var(--sub-card-fg-secondary)] hover:bg-[var(--sub-card-btn-hover)] hover:text-[var(--sub-card-fg)] focus-visible:ring-1 focus-visible:ring-[var(--border-strong)]',
           )}
         >
@@ -507,13 +507,13 @@ export function SubscribeCard({
           </div>
 
           {/* 中部 surface 底栏 */}
-          <div className="flex-1 flex flex-col justify-between bg-[var(--bg-surface)] px-2 py-1 gap-1">
+          <div className="flex-1 flex flex-col justify-between bg-[var(--bg-surface)] px-2 py-1.5 gap-1">
             <div className="flex items-center justify-between gap-1 min-w-0">
-              <div className="flex items-center gap-1.5 min-w-0 text-[12px] font-semibold tabular-nums">
+              <div className="flex items-center gap-1.5 min-w-0 text-[11.5px] font-semibold tabular-nums">
                 <StatusDot status={stateMeta.dot} pulse={stateMeta.pulse} />
                 {sub.type !== '电影' && safeTotal > 0 ? (
-                  <span className="text-[var(--fg-primary)] truncate">
-                    {progress.completed} / {safeTotal}
+                  <span className="text-[var(--fg-primary)] whitespace-nowrap" title={`${progress.completed} / ${safeTotal}`}>
+                    {progress.completed}/{safeTotal}
                   </span>
                 ) : (
                   <span className="text-[var(--fg-secondary)] truncate">{stateMeta.label}</span>
@@ -525,9 +525,9 @@ export function SubscribeCard({
                   title={stateMeta.isPaused ? '恢复订阅' : '暂停订阅'}
                   aria-label={stateMeta.isPaused ? '恢复订阅' : '暂停订阅'}
                   onClick={() => onToggleState(sub)}
-                  className="h-10 w-10 rounded-[8px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer"
+                  className="h-7 w-7 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer"
                 >
-                  {stateMeta.isPaused ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}
+                  {stateMeta.isPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
                 </button>
                 {renderActionMenu(true)}
               </div>

@@ -197,8 +197,12 @@ export function normalizeSearchProgress(payload: any, prev: SearchProgressState)
     typeof rawPct === 'number' && Number.isFinite(rawPct) ? Math.max(0, Math.min(100, rawPct)) : prev.percent || 45
 
   let sites = prev.sites
-  if (Array.isArray(payload?.sites)) {
-    sites = payload.sites
+  if (Array.isArray(payload?.sites) && payload.sites.length > 0) {
+    sites = payload.sites.map((s: any) => ({
+      site_name: String(s?.site_name || s?.domain || '').trim() || '未知站点',
+      status: s?.status === 'error' ? 'error' : s?.status === 'done' ? 'done' : 'pending',
+      count: typeof s?.count === 'number' && Number.isFinite(s.count) ? s.count : 0,
+    }))
   } else if (typeof payload?.site === 'string' && payload.site.trim()) {
     const name = payload.site.trim()
     const count = typeof payload.total === 'number' && Number.isFinite(payload.total) ? payload.total : 0

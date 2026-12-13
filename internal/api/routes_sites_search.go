@@ -319,6 +319,25 @@ func (s *Server) handleSiteStatistics(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusInternalServerError, "查询站点统计失败")
 		return
 	}
+	// 默认仅保留当前仍存在于站点列表中的统计记录，避免早已删除的历史僵尸站点在仪表盘常驻「站点异常」红灯
+	if !parseBoolParam(r.URL.Query().Get("include_orphans")) {
+		if sites, sErr := s.deps.DB.ListSites(r.Context()); sErr == nil {
+			activeDomains := make(map[string]struct{}, len(sites))
+			for _, st := range sites {
+				dom := strings.ToLower(strings.TrimSpace(st.Domain))
+				if dom != "" {
+					activeDomains[dom] = struct{}{}
+				}
+			}
+			filtered := make([]db.SiteStatisticRow, 0, len(list))
+			for _, row := range list {
+				if _, ok := activeDomains[strings.ToLower(strings.TrimSpace(row.Domain))]; ok {
+					filtered = append(filtered, row)
+				}
+			}
+			list = filtered
+		}
+	}
 	writeJSON(w, http.StatusOK, list)
 }
 

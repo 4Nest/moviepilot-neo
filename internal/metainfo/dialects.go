@@ -1006,8 +1006,8 @@ func extractSeasonEpisodeFromScene(full, scope string, ev *dialectEvidence) {
 				}
 			}
 		}
-		// 点/下划线/空格分隔的明确编号特别篇（如 .SP02. / .OVA01. / _OAD03_ -> S00Exx）
-		if ev.BeginEpisode == nil && ev.BeginSeason == nil && specialTagHintAC.ContainsAny(scope) {
+		// 点/下划线/空格分隔的明确编号特别篇（如 .SP02. / S01.SP01 / .OVA01. / _OAD03_ -> S00Exx）
+		if ev.BeginEpisode == nil && specialTagHintAC.ContainsAny(scope) {
 			if m := reSpecialNumberedTag.FindStringSubmatch(scope); m != nil {
 				_ = parseAnimeBracketSpecialEpisode(m[1], ev)
 			}

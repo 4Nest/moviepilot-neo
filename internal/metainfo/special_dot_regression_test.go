@@ -62,6 +62,13 @@ func TestParseDotSeparatedSpecialTags(t *testing.T) {
 			wantSeas:  0,
 			wantEp:    2,
 		},
+		{
+			name:      "带季号点分特别篇S01.SP01",
+			raw:       "Frieren.Beyond.Journeys.End.S01.SP01.1080p.BluRay.x265.mkv",
+			wantTitle: "Frieren Beyond Journeys End",
+			wantSeas:  0,
+			wantEp:    1,
+		},
 	}
 
 	for _, tc := range cases {

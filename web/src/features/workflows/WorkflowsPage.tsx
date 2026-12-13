@@ -1415,15 +1415,22 @@ export default function WorkflowsPage() {
   return (
     <div className="space-y-4">
       <HeaderTab
-        items={[{ value: 'list', label: '全部工作流', icon: <WorkflowIcon />, badge: workflows.length || undefined }]}
-        value="list"
-        onChange={() => {}}
+        title="工作流"
+        items={[
+          { value: 'all', label: '全部', badge: stateCounts.all },
+          { value: 'R', label: '运行中', badge: stateCounts.R },
+          { value: 'W', label: '就绪', badge: stateCounts.W + stateCounts.S },
+          { value: 'F', label: '失败', badge: stateCounts.F },
+          { value: 'P', label: '已暂停', badge: stateCounts.P },
+        ]}
+        value={stateFilter}
+        onChange={v => setStateFilter(v as typeof stateFilter)}
         append={
           <>
             <Button
               size="icon"
               variant="secondary"
-              className="h-10 w-10 sm:h-8 sm:w-8"
+              className="h-9 w-9 sm:h-8 sm:w-8"
               onClick={() => void listQ.refetch()}
               title="刷新工作流"
               aria-label="刷新工作流"
@@ -1433,7 +1440,7 @@ export default function WorkflowsPage() {
             <Button
               size="sm"
               variant="secondary"
-              className="h-10 w-10 px-0 sm:h-8 sm:w-auto sm:px-2.5"
+              className="h-9 w-9 px-0 sm:h-8 sm:w-auto sm:px-2.5"
               aria-label="导入工作流"
               onClick={() => {
                 setImportJsonText('')
@@ -1447,7 +1454,7 @@ export default function WorkflowsPage() {
               <Button
                 size="sm"
                 variant="secondary"
-                className="h-10 w-10 px-0 sm:h-8 sm:w-auto sm:px-2.5"
+                className="h-9 w-9 px-0 sm:h-8 sm:w-auto sm:px-2.5"
                 aria-label="导出工作流"
                 onClick={() => openExportWorkflows(workflows)}
               >
@@ -1455,14 +1462,14 @@ export default function WorkflowsPage() {
                 <span className="hidden sm:inline">导出</span>
               </Button>
             )}
-            <Button size="sm" variant="secondary" className="h-10 sm:h-8" onClick={() => setTemplateDialogOpen(true)}>
+            <Button size="sm" variant="secondary" className="h-9 sm:h-8" onClick={() => setTemplateDialogOpen(true)}>
               <Sparkles className="h-3.5 w-3.5" />
-              模板创建
+              <span className="hidden xs:inline sm:inline">模板</span>
             </Button>
             <Button
               size="sm"
               variant="primary"
-              className="h-10 sm:h-8"
+              className="h-9 sm:h-8"
               onClick={() =>
                 openMetaDialog({
                   name: '',
@@ -1479,60 +1486,31 @@ export default function WorkflowsPage() {
         }
       />
 
-      {/* 页内筛选条 */}
+      {/* 页内触发方式与关键词筛选条（状态分段已并入顶栏 HeaderTab，消除重复双层 Tab） */}
       {workflows.length > 0 && (
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <div className="mp-tab-groove inline-flex items-center gap-0.5 overflow-x-auto max-w-full mp-no-scrollbar self-start">
-            {(
-              [
-                { id: 'all', label: '全部', count: stateCounts.all },
-                { id: 'R', label: '运行中', count: stateCounts.R },
-                { id: 'W', label: '就绪', count: stateCounts.W + stateCounts.S },
-                { id: 'F', label: '失败', count: stateCounts.F },
-                { id: 'P', label: '已暂停', count: stateCounts.P },
-              ] as const
-            ).map(item => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setStateFilter(item.id)}
-                className={cn(
-                  'h-10 sm:h-[26px] px-3 sm:px-2.5 rounded-[6px] text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-all cursor-pointer border',
-                  stateFilter === item.id
-                    ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
-                    : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                )}
-              >
-                <span>{item.label}</span>
-                <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">{item.count}</span>
-              </button>
-            ))}
+        <div className="flex items-center justify-end gap-2">
+          <div className="w-[112px] shrink-0">
+            <Select
+              value={triggerFilter}
+              onValueChange={v => setTriggerFilter(v as typeof triggerFilter)}
+              options={[
+                { value: 'all', label: '全部触发' },
+                { value: 'timer', label: '定时触发' },
+                { value: 'event', label: '事件触发' },
+                { value: 'manual', label: '手动触发' },
+              ]}
+              className="h-9 sm:h-8 text-xs"
+            />
           </div>
-
-          <div className="flex items-center gap-2">
-            <div className="w-[108px]">
-              <Select
-                value={triggerFilter}
-                onValueChange={v => setTriggerFilter(v as typeof triggerFilter)}
-                options={[
-                  { value: 'all', label: '全部触发' },
-                  { value: 'timer', label: '定时触发' },
-                  { value: 'event', label: '事件触发' },
-                  { value: 'manual', label: '手动触发' },
-                ]}
-                className="h-10 sm:h-8 text-xs"
-              />
-            </div>
-            <div className="relative w-44 sm:w-56">
-              <Search className="h-3.5 w-3.5 text-[var(--fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <Input
-                value={search}
-                onChange={e => setSearch(e.target.value)}
-                placeholder="搜索工作流..."
-                aria-label="搜索工作流"
-                className="pl-8 h-10 sm:h-8 text-xs"
-              />
-            </div>
+          <div className="relative flex-1 sm:flex-none sm:w-56 min-w-0">
+            <Search className="h-3.5 w-3.5 text-[var(--fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Input
+              value={search}
+              onChange={e => setSearch(e.target.value)}
+              placeholder="搜索工作流..."
+              aria-label="搜索工作流"
+              className="pl-8 h-9 sm:h-8 text-xs"
+            />
           </div>
         </div>
       )}

@@ -1695,12 +1695,12 @@ export default function HistoryPage() {
                 <div key={item.id} className="mp-card p-3 space-y-2.5">
                   <div className="grid grid-cols-[1fr_40px] gap-2.5 items-start">
                     <div className="min-w-0">
-                      <div className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-[1.4] break-words">
-                        <span>{item.title || '未识别'}</span>
+                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[13.5px] font-semibold text-[var(--fg-primary)] leading-[1.4] break-words">
+                        <span className="min-w-0">{item.title || '未识别'}</span>
                         {episodeMeta.full && (
                           <span
                             title={episodeMeta.full}
-                            className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono text-[11px] font-semibold leading-[1.4] tabular-nums"
+                            className="inline-flex items-center max-w-[140px] truncate px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono text-[11px] font-semibold leading-[1.4] tabular-nums shrink-0"
                           >
                             {episodeMeta.short || episodeMeta.full}
                           </span>

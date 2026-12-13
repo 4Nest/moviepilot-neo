@@ -392,6 +392,7 @@ export default function DownloadsPage() {
   // 下载历史弹窗（支持分页累加加载与 64×96 海报缩略图）
   const [historyOpen, setHistoryOpen] = useState(false)
   const [historyItems, setHistoryItems] = useState<DownloadHistoryItem[]>([])
+  const [visibleCount, setVisibleCount] = useState(36)
   const [historyPage, setHistoryPage] = useState(1)
   const [historyHasMore, setHistoryHasMore] = useState(true)
   const [historyLoading, setHistoryLoading] = useState(false)
@@ -416,11 +417,16 @@ export default function DownloadsPage() {
       const reqVer = mutationVersion
       const res = await api.get<ExtendedDownloadingTask[]>('download/', {
         name: activeClient || undefined,
+        status: 'all',
       })
       const list = Array.isArray(res) ? res : []
       return { list, reqVer }
     },
-    refetchInterval: 3000,
+    refetchInterval: query => {
+      const list = query.state.data?.list || []
+      const hasActiveDownloading = list.some(t => getTaskBucket(t) === 'downloading')
+      return hasActiveDownloading ? 3000 : 10000
+    },
   })
 
   const loadHistoryPage = async (targetPage: number, reset = false) => {
@@ -567,16 +573,30 @@ export default function DownloadsPage() {
     [counts],
   )
 
+  useEffect(() => {
+    setVisibleCount(36)
+  }, [activeClient, stateFilter, filterText])
+
   const tasks = useMemo(() => {
     const q = filterText.trim().toLowerCase()
-    return rawTasks.filter(t => {
-      if (stateFilter !== 'all' && getTaskBucket(t) !== stateFilter) return false
-      if (!q) return true
-      return `${t.title} ${t.name || ''} ${t.save_path || ''} ${t.site_name || ''} ${(t.tags || []).join(' ')}`
-        .toLowerCase()
-        .includes(q)
-    })
+    const bucketRank: Record<'downloading' | 'paused' | 'seeding', number> = {
+      downloading: 0,
+      paused: 1,
+      seeding: 2,
+    }
+    return rawTasks
+      .filter(t => {
+        if (stateFilter !== 'all' && getTaskBucket(t) !== stateFilter) return false
+        if (!q) return true
+        return `${t.title} ${t.name || ''} ${t.save_path || ''} ${t.site_name || ''} ${(t.tags || []).join(' ')}`
+          .toLowerCase()
+          .includes(q)
+      })
+      .sort((a, b) => bucketRank[getTaskBucket(a)] - bucketRank[getTaskBucket(b)])
   }, [rawTasks, filterText, stateFilter])
+
+  const visibleTasks = useMemo(() => tasks.slice(0, visibleCount), [tasks, visibleCount])
+  const remainingTasks = Math.max(0, tasks.length - visibleTasks.length)
 
   return (
     <div className="space-y-4">
@@ -711,27 +731,40 @@ export default function DownloadsPage() {
           />
         </div>
       ) : (
-        <ProgressiveGrid minItemWidth={340} gap={14}>
-          {tasks.map(task => (
-            <DownloadingCard
-              key={`${task.downloader || ''}-${task.hash}`}
-              task={task}
-              busy={actionMut.isPending}
-              deleting={Boolean(deletingHashes[task.hash])}
-              onToggle={(t, paused) =>
-                actionMut.mutate({
-                  hash: t.hash,
-                  action: paused ? 'start' : 'stop',
-                  downloader: t.downloader,
-                })
-              }
-              onRequestDelete={t => {
-                setDeleteFiles(false)
-                setDeleteTarget(t)
-              }}
-            />
-          ))}
-        </ProgressiveGrid>
+        <div className="space-y-3">
+          <ProgressiveGrid minItemWidth={340} gap={14}>
+            {visibleTasks.map(task => (
+              <DownloadingCard
+                key={`${task.downloader || ''}-${task.hash}`}
+                task={task}
+                busy={actionMut.isPending}
+                deleting={Boolean(deletingHashes[task.hash])}
+                onToggle={(t, paused) =>
+                  actionMut.mutate({
+                    hash: t.hash,
+                    action: paused ? 'start' : 'stop',
+                    downloader: t.downloader,
+                  })
+                }
+                onRequestDelete={t => {
+                  setDeleteFiles(false)
+                  setDeleteTarget(t)
+                }}
+              />
+            ))}
+          </ProgressiveGrid>
+          {remainingTasks > 0 && (
+            <div className="flex justify-center pt-1">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setVisibleCount(c => c + 36)}
+              >
+                加载更多任务（剩余 {remainingTasks} 条）
+              </Button>
+            </div>
+          )}
+        </div>
       )}
 
       {/* 删除任务确认弹窗 */}

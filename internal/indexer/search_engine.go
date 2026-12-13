@@ -33,14 +33,24 @@ type SearchResultItem struct {
 	Decision *domain.FilterDecision `json:"filter_decision,omitempty"`
 }
 
+// SearchSiteProgress 描述单站在多站聚合搜索中的实时进度快照。
+type SearchSiteProgress struct {
+	SiteName string `json:"site_name"`
+	Domain   string `json:"domain,omitempty"`
+	Status   string `json:"status"` // pending / done / error
+	Count    int    `json:"count"`
+}
+
 // SearchSSEEvent 描述推送给前端的单帧 SSE 事件。
 type SearchSSEEvent struct {
-	Event    SSEEventType       `json:"event"`
-	Progress int                `json:"progress,omitempty"`
-	Text     string             `json:"text,omitempty"`
-	Items    []SearchResultItem `json:"items,omitempty"`
-	Total    int                `json:"total,omitempty"`
-	Site     string             `json:"site,omitempty"`
+	Event      SSEEventType         `json:"event"`
+	Progress   int                  `json:"progress,omitempty"`
+	Text       string               `json:"text,omitempty"`
+	Items      []SearchResultItem   `json:"items,omitempty"`
+	Total      int                  `json:"total,omitempty"`
+	Site       string               `json:"site,omitempty"`
+	TotalSites int                  `json:"total_sites,omitempty"`
+	Sites      []SearchSiteProgress `json:"sites,omitempty"`
 }
 
 // SearchRequest 定义跨站并发聚合搜索请求。
@@ -298,10 +308,38 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 		})
 	}
 
+	// 初始化所有待搜站点进度快照，保证前端首帧即准确展示 N/M 站与单站命中数
+	siteProgress := make([]SearchSiteProgress, 0, len(req.Sites))
+	siteProgressIdx := make(map[string]int, len(req.Sites))
+	for _, st := range req.Sites {
+		if st == nil {
+			continue
+		}
+		dom := strings.ToLower(strings.TrimSpace(st.Def.Domain))
+		name := strings.TrimSpace(st.Def.Name)
+		if name == "" {
+			name = dom
+		}
+		siteProgressIdx[dom] = len(siteProgress)
+		siteProgress = append(siteProgress, SearchSiteProgress{
+			SiteName: name,
+			Domain:   dom,
+			Status:   "pending",
+			Count:    0,
+		})
+	}
+	snapshotSites := func() []SearchSiteProgress {
+		out := make([]SearchSiteProgress, len(siteProgress))
+		copy(out, siteProgress)
+		return out
+	}
+
 	emit(SearchSSEEvent{
-		Event:    SSEEventProgress,
-		Progress: 0,
-		Text:     "开始多站并发搜索...",
+		Event:      SSEEventProgress,
+		Progress:   0,
+		Text:       "开始多站并发搜索...",
+		TotalSites: len(siteProgress),
+		Sites:      snapshotSites(),
 	})
 
 	// 定时 1s 刷盘协程，保证低速站点也有平滑 SSE 输出
@@ -390,13 +428,23 @@ func (e *SearchEngine) Search(ctx context.Context, req SearchRequest, emit func(
 			}
 			flushLocked(false)
 			doneSites++
+			if idx, ok := siteProgressIdx[strings.ToLower(strings.TrimSpace(st.Def.Domain))]; ok {
+				stStatus := "done"
+				if outcome.errMsg != "" && outcome.rawCount == 0 && len(outcome.items) == 0 {
+					stStatus = "error"
+				}
+				siteProgress[idx].Status = stStatus
+				siteProgress[idx].Count = len(outcome.items)
+			}
 			pct := int(float64(doneSites) / float64(totalSites) * 95.0)
 			emit(SearchSSEEvent{
-				Event:    SSEEventProgress,
-				Progress: pct,
-				Site:     st.Def.Domain,
-				Text:     st.Def.Name + " 搜索完成",
-				Total:    len(allItems),
+				Event:      SSEEventProgress,
+				Progress:   pct,
+				Site:       st.Def.Domain,
+				Text:       st.Def.Name + " 搜索完成",
+				Total:      len(allItems),
+				TotalSites: len(siteProgress),
+				Sites:      snapshotSites(),
 			})
 			mu.Unlock()
 		}(site)

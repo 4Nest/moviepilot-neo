@@ -99,11 +99,15 @@ func (s *Server) handleDashboardStatistic(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, payload)
 }
 
-func (s *Server) handleDashboardStorage(w http.ResponseWriter, r *http.Request) {
-	targetPath := "/"
+func (s *Server) resolveLocalStorageUsagePath() string {
 	if s.deps.Config != nil && s.deps.Config.Bootstrap != nil && s.deps.Config.Bootstrap.ConfigDir != "" {
-		targetPath = s.deps.Config.Bootstrap.ConfigDir
+		return s.deps.Config.Bootstrap.ConfigDir
 	}
+	return "/"
+}
+
+func (s *Server) handleDashboardStorage(w http.ResponseWriter, r *http.Request) {
+	targetPath := s.resolveLocalStorageUsagePath()
 	total, used := diskUsageBytes(targetPath)
 	resp := map[string]any{
 		"total_storage": total,

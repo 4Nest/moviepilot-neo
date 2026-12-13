@@ -3648,7 +3648,7 @@ func (s *Server) handleStorageUsage(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"total": 0, "available": 0, "used": 0, "configured": false})
 		return
 	}
-	total, used := diskUsageBytes("/")
+	total, used := diskUsageBytes(s.resolveLocalStorageUsagePath())
 	avail := uint64(0)
 	if total >= used {
 		avail = total - used

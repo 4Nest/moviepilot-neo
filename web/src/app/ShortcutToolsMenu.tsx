@@ -33,11 +33,12 @@ export function ShortcutToolsMenu({
 
   return (
     <div className={cn('items-center gap-0.5', className ?? 'inline-flex')}>
-      {/* 已固定的外显快捷工具图标按钮（默认：名称识别 / 自定义词表 / 规则测试） */}
+      {/* 已固定的外显快捷工具图标按钮（桌面端全部展示；移动端展示前 2 项如「名称识别」直达，避免顶栏拥挤） */}
       {pinnedTools.length > 0 && (
-        <div className="hidden md:inline-flex items-center gap-0.5 mr-0.5">
-          {pinnedTools.map(tool => {
+        <div className="inline-flex items-center gap-0.5 mr-0.5">
+          {pinnedTools.map((tool, idx) => {
             const Icon = tool.icon
+            const hideOnMobile = idx >= 2
             return (
               <Tooltip key={tool.id}>
                 <TooltipTrigger asChild>
@@ -46,7 +47,10 @@ export function ShortcutToolsMenu({
                     onClick={() => onRunTool(tool)}
                     title={tool.label}
                     aria-label={`打开${tool.label}`}
-                    className="h-[34px] w-[34px] rounded-[8px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+                    className={cn(
+                      'h-9 w-9 sm:h-[34px] sm:w-[34px] rounded-[8px] items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer',
+                      hideOnMobile ? 'hidden md:inline-flex' : 'inline-flex',
+                    )}
                   >
                     <Icon className="h-[17px] w-[17px]" />
                   </button>
@@ -66,13 +70,13 @@ export function ShortcutToolsMenu({
             aria-label="工具菜单"
             title="全部快捷工具与自定义顶栏"
             className={cn(
-              'h-[34px] rounded-[8px] inline-flex items-center gap-1 text-[13px] font-medium text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] data-[state=open]:bg-[var(--tile-hover-bg)] data-[state=open]:text-[var(--fg-primary)] transition-colors cursor-pointer',
-              pinnedTools.length > 0 ? 'px-2' : 'pl-2.5 pr-2',
+              'h-9 w-9 sm:h-[34px] sm:w-auto rounded-[8px] inline-flex items-center justify-center gap-1 text-[13px] font-medium text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] data-[state=open]:bg-[var(--tile-hover-bg)] data-[state=open]:text-[var(--fg-primary)] transition-colors cursor-pointer',
+              pinnedTools.length > 0 ? 'sm:px-2' : 'sm:pl-2.5 sm:pr-2',
             )}
           >
             <Wrench className="h-[16px] w-[16px]" />
-            <span className={pinnedTools.length > 0 ? 'hidden xl:inline' : 'inline'}>工具</span>
-            <ChevronDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
+            <span className={pinnedTools.length > 0 ? 'hidden xl:inline' : 'hidden sm:inline'}>工具</span>
+            <ChevronDown className="hidden sm:inline h-3.5 w-3.5 text-[var(--fg-muted)]" />
           </button>
         </PopoverTrigger>
         <PopoverContent align="end" className="w-[min(336px,calc(100vw-24px))] p-1.5">

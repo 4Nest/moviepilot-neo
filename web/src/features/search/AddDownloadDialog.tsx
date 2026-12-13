@@ -1077,16 +1077,16 @@ export function AddDownloadDialog({
                 <button
                   type="button"
                   onClick={() => setAdvancedOpen(v => !v)}
-                  className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer transition-colors"
+                  className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left text-xs font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer transition-colors"
                 >
-                  <span className="inline-flex items-center gap-1.5">
+                  <span className="inline-flex items-center gap-1.5 min-w-0 leading-snug">
                     <ChevronRight
                       className={cn(
-                        'h-3.5 w-3.5 transition-transform duration-200 ease-[cubic-bezier(0.2,0,0,1)]',
+                        'h-3.5 w-3.5 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.2,0,0,1)]',
                         advancedOpen && 'rotate-90 text-[var(--accent-text)]',
                       )}
                     />
-                    高级媒体绑定（手动指定 TMDB / 豆瓣 / Bangumi ID）
+                    <span className="min-w-0">高级媒体绑定（手动指定 TMDB / 豆瓣 / Bangumi ID）</span>
                   </span>
                   {mediaId.trim() && (
                     <Badge tone="accent" className="font-mono">

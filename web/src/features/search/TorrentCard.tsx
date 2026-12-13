@@ -178,8 +178,9 @@ function TechChipCluster({
       {keyChips.map((chip, idx) => (
         <span
           key={`key-${chip.label}-${idx}`}
+          title={chip.label}
           className={cn(
-            'inline-flex items-center px-1.5 rounded-[5px] text-[11px] font-medium tabular-nums leading-none',
+            'inline-block px-1.5 rounded-[5px] text-[11px] font-medium tabular-nums leading-[19px] max-w-[128px] truncate align-middle',
             chipHeightClass,
             getKeyChipClass(chip.category),
           )}
@@ -191,7 +192,8 @@ function TechChipCluster({
       {visibleSecondary.map((chip, idx) => (
         <span
           key={`sec-${chip.label}-${idx}`}
-          className="inline-flex items-center px-1 text-[11px] leading-none text-[var(--fg-muted)] tabular-nums"
+          title={chip.label}
+          className="inline-block px-1 text-[11px] leading-[19px] text-[var(--fg-muted)] tabular-nums max-w-[110px] truncate align-middle"
         >
           {chip.label}
         </span>
@@ -241,7 +243,8 @@ function collectTechChips(ctx: SearchResultContext): TechChip[] {
   const seen = new Set<string>()
   const pushUnique = (val?: string | null, fallback: TechChipCategory = 'neutral', forceCategory?: TechChipCategory) => {
     const trimmed = typeof val === 'string' ? val.trim() : ''
-    if (!trimmed) return
+    // 过滤异常超长整句标签（部分站点会把副标题整段写入 labels，导致标签行被撑爆折行）
+    if (!trimmed || trimmed.length > 16) return
     const norm = trimmed.toLowerCase()
     if (seen.has(norm)) return
     seen.add(norm)

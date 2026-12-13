@@ -2237,8 +2237,8 @@ export function AppShell() {
 
             {/* 顶栏右侧动作区：带文字标签「工具」下拉 + 实时日志 + 隐私模式 + 通知中心 + 用户头像菜单 */}
             <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-              {/* 1. 「工具」下拉（收纳名称识别 / 自定义词表 / 规则测试 / 网络测试 / 缓存管理 / 定时服务 / 系统健康 / STRM） */}
-              <ShortcutToolsMenu onRunTool={runShortcutTool} className="hidden sm:inline-flex" />
+              {/* 1. 「工具」下拉与自定义固定图标（桌面端外显全部 Pin，移动端外显前 2 个 Pin + 工具扳手菜单） */}
+              <ShortcutToolsMenu onRunTool={runShortcutTool} className="inline-flex" />
 
               {/* 2. 实时日志弹窗 */}
               <IconTooltip label="实时日志">

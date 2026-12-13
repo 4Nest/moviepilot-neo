@@ -3302,7 +3302,7 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 	if payload.SubscribeID <= 0 {
 		if c.deps.Logger != nil {
 			if transientCancel {
-				c.deps.Logger.InfoContext(ctx, "整理因上下文取消中断（不拉黑坏种）",
+				c.deps.Logger.InfoContext(ctx, "整理因环境或中断故障中止（不拉黑坏种）",
 					"title", payload.SrcPath,
 					"hash", fp,
 					"reason", reason,
@@ -3388,7 +3388,7 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 	}
 	if c.deps.Logger != nil {
 		if transientCancel {
-			c.deps.Logger.InfoContext(opCtx, "整理因上下文取消撤回完成集（不拉黑坏种）",
+			c.deps.Logger.InfoContext(opCtx, "整理因环境或中断故障撤回完成集（不拉黑坏种）",
 				"sub_id", sub.ID,
 				"name", sub.Name,
 				"season", sub.Season,
@@ -3412,6 +3412,8 @@ func (c *SubscribeChain) HandleTransferFailed(ctx context.Context, payload Trans
 	return c.rebaseAndSaveWithSnapshotLocked(opCtx, sub, initSnap, nil)
 }
 
+// isTransientCancellationFailure 判断整理失败是否属于任务取消或目标侧环境 IO 故障（磁盘满/权限不足/只读/锁冲突/网络超时）。
+// 这类故障并非种子本身损坏，应撤回完成集与租约但绝不将正常种子拉黑进坏种黑名单。
 func isTransientCancellationFailure(ctx context.Context, reason string) bool {
 	if ctx != nil && ctx.Err() != nil {
 		return true
@@ -3420,9 +3422,28 @@ func isTransientCancellationFailure(ctx context.Context, reason string) bool {
 	if low == "" {
 		return false
 	}
-	return strings.Contains(low, "context canceled") ||
-		strings.Contains(low, "context deadline exceeded") ||
-		strings.Contains(low, "operation was canceled")
+	for _, marker := range []string{
+		"context canceled",
+		"context deadline exceeded",
+		"operation was canceled",
+		"no space left on device",
+		"permission denied",
+		"read-only file system",
+		"input/output error",
+		"too many open files",
+		"i/o timeout",
+		"connection refused",
+		"connection reset by peer",
+		"broken pipe",
+		"rate limit",
+		"too many requests",
+		"获取路径锁失败",
+	} {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // ReapStalledDownloads 升级 5：巡检下载器连续停滞超阈值（默认 6h 且 0 进度）的死种，

@@ -756,13 +756,6 @@ export default function SearchPage() {
           </div>
         ) : (
           <div className="flex items-center gap-1.5 flex-wrap shrink-0">
-            {searching && (
-              <Button variant="danger" size="sm" onClick={stopSearch}>
-                <Square className="h-3.5 w-3.5" />
-                停止
-              </Button>
-            )}
-
             {/* 过滤规则组快切重搜下拉 */}
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
@@ -883,17 +876,24 @@ export default function SearchPage() {
               </button>
             </div>
 
-            {/* 重新搜索图标按钮 */}
-            <Button
-              size="icon"
-              variant="secondary"
-              title="重新搜索"
-              aria-label="重新搜索"
-              disabled={searching || !canResearch}
-              onClick={handleRefreshSearch}
-            >
-              <RefreshCw className={cn('h-3.5 w-3.5', searching && 'animate-spin')} />
-            </Button>
+            {/* 搜索中显示「停止」，常态原位显示「重新搜索」，避免移动端多出一个按钮折成孤岛 */}
+            {searching ? (
+              <Button variant="danger" size="sm" onClick={stopSearch}>
+                <Square className="h-3.5 w-3.5" />
+                停止
+              </Button>
+            ) : (
+              <Button
+                size="icon"
+                variant="secondary"
+                title="重新搜索"
+                aria-label="重新搜索"
+                disabled={!canResearch}
+                onClick={handleRefreshSearch}
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+              </Button>
+            )}
           </div>
         )}
       </div>

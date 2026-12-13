@@ -11,7 +11,6 @@ import {
   MoreHorizontal,
   Pause,
   Play,
-  Plus,
   RefreshCw,
   Search,
   SlidersHorizontal,
@@ -783,20 +782,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         value={mediaTypeFilter}
         onChange={handleMediaTypeTabChange}
         append={
-          <>
-            <Button
-              variant="primary"
-              size="sm"
-              onClick={() => {
-                setCreateMedia(undefined)
-                setCreateOpen(true)
-              }}
-            >
-              <Plus className="h-3.5 w-3.5" />
-              <span>新建订阅</span>
-            </Button>
-
-            <div className="inline-flex items-center gap-1.5">
+          <div className="inline-flex items-center gap-1.5">
             {/* 筛选与排序 Popover */}
             <Popover open={filterOpen} onOpenChange={setFilterOpen}>
               <PopoverTrigger asChild>
@@ -952,8 +938,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
-            </div>
-          </>
+          </div>
         }
       />
 
@@ -1041,7 +1026,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
             description={
               allSubs.length > 0 && (searchKeyword.trim() || stateFilter !== 'all')
                 ? '可尝试清空关键词或切换订阅状态筛选'
-                : '可前往发现页找片，或点击右上角「新建订阅」手动添加'
+                : '可前往「探索」或「搜索」页找片后一键添加订阅'
             }
             action={
               allSubs.length > 0 && (searchKeyword.trim() || stateFilter !== 'all') ? (

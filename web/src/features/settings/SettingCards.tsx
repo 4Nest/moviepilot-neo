@@ -172,7 +172,7 @@ export function SettingSectionCard({
             {subtitle && <p className="mt-0.5 text-xs text-[var(--fg-muted)] leading-4 truncate">{subtitle}</p>}
           </div>
         </div>
-        {actions && <div className="flex items-center gap-1.5 flex-wrap shrink-0">{actions}</div>}
+        {actions && <div className="flex items-center gap-1.5 flex-wrap shrink-0 ml-auto">{actions}</div>}
       </header>
       <div className="p-4 sm:p-[18px] flex-1">{children}</div>
     </section>
