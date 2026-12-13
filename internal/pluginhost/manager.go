@@ -602,12 +602,138 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-// ListPlugins 实现 domain.PluginHostGateway，返回全部插件运行态摘要。
+// pluginRuntimeSnapshot 是纯内存轻快照，供 Cron 调度、侧栏导航、工作流动作与 MCP 工具发现使用，零 DB、零磁盘 I/O。
+type pluginRuntimeSnapshot struct {
+	id              string
+	name            string
+	version         string
+	description     string
+	order           int
+	state           string
+	enabled         bool
+	storageNS       string
+	permissions     []string
+	hasESM          bool
+	esmEntry        string
+	grantStatus     string
+	workflowActions []pluginsdk.WorkflowActionSpec
+	mcpTools        []pluginsdk.MCPToolSpec
+	sidebarNav      []pluginsdk.SidebarNavItem
+	cronJobs        []pluginsdk.CronJobSpec
+}
+
+// resolvePluginAssetsCached 懒探测并缓存插件静态 UI 资源与版本哈希，避免高频读取重复 os.Stat 与 SHA-256。
+func resolvePluginAssetsCached(mp *managedPlugin) (hasESM bool, esmEntry, esmCSS, assetsVer, icon string) {
+	mp.mu.RLock()
+	if mp.assetsCached {
+		hasESM = mp.cachedHasESM
+		esmEntry = mp.cachedESMEntry
+		esmCSS = mp.cachedESMCSS
+		assetsVer = mp.cachedAssetsV
+		icon = mp.cachedIcon
+		mp.mu.RUnlock()
+		return
+	}
+	manifest := mp.manifest
+	pluginDir := mp.dir
+	mp.mu.RUnlock()
+
+	if manifest.UI.ESMEntry != "" {
+		if _, err := os.Stat(filepath.Join(pluginDir, filepath.FromSlash(manifest.UI.ESMEntry))); err == nil {
+			hasESM = true
+			esmEntry = "/api/v1/plugin/assets/" + manifest.ID + "/" + manifest.UI.ESMEntry
+		}
+	}
+	if manifest.UI.ESMCSS != "" {
+		if _, err := os.Stat(filepath.Join(pluginDir, filepath.FromSlash(manifest.UI.ESMCSS))); err == nil {
+			esmCSS = "/api/v1/plugin/assets/" + manifest.ID + "/" + manifest.UI.ESMCSS
+		}
+	}
+	assetsVer = ComputePluginAssetsVersion(pluginDir, manifest.Version, manifest.UI.ESMEntry, manifest.UI.ESMCSS)
+	icon = resolvePluginIcon(pluginDir, manifest.Icon)
+
+	mp.mu.Lock()
+	mp.cachedHasESM = hasESM
+	mp.cachedESMEntry = esmEntry
+	mp.cachedESMCSS = esmCSS
+	mp.cachedAssetsV = assetsVer
+	mp.cachedIcon = icon
+	mp.assetsCached = true
+	mp.mu.Unlock()
+	return
+}
+
+func (m *Manager) listPluginRuntimeSnapshots() []pluginRuntimeSnapshot {
+	m.mu.RLock()
+	list := make([]*managedPlugin, 0, len(m.plugins))
+	for _, mp := range m.plugins {
+		list = append(list, mp)
+	}
+	m.mu.RUnlock()
+
+	out := make([]pluginRuntimeSnapshot, 0, len(list))
+	for _, mp := range list {
+		mp.mu.RLock()
+		manifest := mp.manifest
+		state := mp.state
+		enabled := mp.enabled
+		grants := mp.grants
+		sidebarNav := append([]pluginsdk.SidebarNavItem(nil), mp.sidebarNav...)
+		cronJobs := append([]pluginsdk.CronJobSpec(nil), mp.cronJobs...)
+		cachedHasESM := mp.cachedHasESM
+		cachedESMEntry := mp.cachedESMEntry
+		assetsCached := mp.assetsCached
+		mp.mu.RUnlock()
+
+		hasESM, esmEntry := cachedHasESM, cachedESMEntry
+		if !assetsCached {
+			hasESM, esmEntry, _, _, _ = resolvePluginAssetsCached(mp)
+		}
+		grantStatus, _, _ := computeGrantState(manifest, grants)
+		out = append(out, pluginRuntimeSnapshot{
+			id:              manifest.ID,
+			name:            manifest.Name,
+			version:         manifest.Version,
+			description:     manifest.Description,
+			order:           manifest.Order,
+			state:           state,
+			enabled:         enabled,
+			storageNS:       manifest.StorageNamespace,
+			permissions:     append([]string(nil), manifest.Permissions...),
+			hasESM:          hasESM,
+			esmEntry:        esmEntry,
+			grantStatus:     grantStatus,
+			workflowActions: append([]pluginsdk.WorkflowActionSpec(nil), manifest.WorkflowActions...),
+			mcpTools:        append([]pluginsdk.MCPToolSpec(nil), manifest.MCPTools...),
+			sidebarNav:      sidebarNav,
+			cronJobs:        cronJobs,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].order != out[j].order {
+			return out[i].order < out[j].order
+		}
+		return out[i].id < out[j].id
+	})
+	return out
+}
+
+// ListPlugins 实现 domain.PluginHostGateway，返回全部插件运行态摘要（纯内存零 DB/磁盘开销）。
 func (m *Manager) ListPlugins(_ context.Context) []domain.PluginInfo {
-	details := m.ListPluginDetails()
-	out := make([]domain.PluginInfo, 0, len(details))
-	for _, d := range details {
-		out = append(out, d.PluginInfo)
+	snaps := m.listPluginRuntimeSnapshots()
+	out := make([]domain.PluginInfo, 0, len(snaps))
+	for _, s := range snaps {
+		out = append(out, domain.PluginInfo{
+			ID:               s.id,
+			Name:             s.name,
+			Version:          s.version,
+			Description:      s.description,
+			State:            s.state,
+			Permissions:      s.permissions,
+			HasESMUI:         s.hasESM,
+			ESMEntry:         s.esmEntry,
+			StorageNamespace: s.storageNS,
+		})
 	}
 	return out
 }
@@ -672,7 +798,6 @@ func resolvePluginIcon(pluginDir, icon string) string {
 func (m *Manager) buildPluginDetail(mp *managedPlugin) PluginDetail {
 	mp.mu.RLock()
 	manifest := mp.manifest
-	pluginDir := mp.dir
 	state := mp.state
 	enabled := mp.enabled
 	grants := mp.grants
@@ -684,22 +809,7 @@ func (m *Manager) buildPluginDetail(mp *managedPlugin) PluginDetail {
 	lastErr := mp.lastError
 	mp.mu.RUnlock()
 
-	esmEntry := ""
-	esmCSS := ""
-	hasESM := false
-	if manifest.UI.ESMEntry != "" {
-		if _, err := os.Stat(filepath.Join(pluginDir, filepath.FromSlash(manifest.UI.ESMEntry))); err == nil {
-			hasESM = true
-			esmEntry = "/api/v1/plugin/assets/" + manifest.ID + "/" + manifest.UI.ESMEntry
-		}
-	}
-	if manifest.UI.ESMCSS != "" {
-		if _, err := os.Stat(filepath.Join(pluginDir, filepath.FromSlash(manifest.UI.ESMCSS))); err == nil {
-			esmCSS = "/api/v1/plugin/assets/" + manifest.ID + "/" + manifest.UI.ESMCSS
-		}
-	}
-
-	assetsVer := ComputePluginAssetsVersion(pluginDir, manifest.Version, manifest.UI.ESMEntry, manifest.UI.ESMCSS)
+	hasESM, esmEntry, esmCSS, assetsVer, icon := resolvePluginAssetsCached(mp)
 	trustLevel := meta.TrustLevel
 	if trustLevel == "" {
 		if isBuiltinOfficialPlugin(manifest.ID) {
@@ -746,7 +856,7 @@ func (m *Manager) buildPluginDetail(mp *managedPlugin) PluginDetail {
 		Runtime:            manifest.Runtime,
 		Author:             manifest.Author,
 		AuthorURL:          manifest.AuthorURL,
-		Icon:               resolvePluginIcon(pluginDir, manifest.Icon),
+		Icon:               icon,
 		Label:              manifest.Label,
 		Order:              manifest.Order,
 		AuthLevel:          manifest.AuthLevel,
@@ -779,20 +889,20 @@ func (m *Manager) buildPluginDetail(mp *managedPlugin) PluginDetail {
 	}
 }
 
-// GetSidebarNav 聚合已启用运行中插件声明的侧栏导航项（非超管自动过滤 admin/manage 与 system 分组）。
+// GetSidebarNav 聚合已启用运行中插件声明的侧栏导航项（纯内存读取，非超管自动过滤 admin/manage 与 system 分组）。
 func (m *Manager) GetSidebarNav(isSuperuser bool) []SidebarNavEntry {
-	details := m.ListPluginDetails()
+	snaps := m.listPluginRuntimeSnapshots()
 	var items []SidebarNavEntry
-	for _, d := range details {
-		if d.State != StateRunning || !d.Enabled {
+	for _, s := range snaps {
+		if s.state != StateRunning || !s.enabled {
 			continue
 		}
-		for _, nav := range d.SidebarNav {
+		for _, nav := range s.sidebarNav {
 			if !isSuperuser && (nav.Permission == "admin" || nav.Permission == "manage" || nav.Section == "system") {
 				continue
 			}
 			items = append(items, SidebarNavEntry{
-				PluginID:       d.ID,
+				PluginID:       s.id,
 				SidebarNavItem: nav,
 			})
 		}
@@ -808,18 +918,18 @@ func (m *Manager) GetSidebarNav(isSuperuser bool) []SidebarNavEntry {
 
 // ---------------- L3 工作流与 L4 MCP 生态挂点 ----------------
 
-// ListWorkflowActions 返回全部已安装插件声明的工作流自定义动作（节点类型：plugin.<ID>.<ActionID>）。
+// ListWorkflowActions 返回全部已安装插件声明的工作流自定义动作（纯内存读取，节点类型：plugin.<ID>.<ActionID>）。
 func (m *Manager) ListWorkflowActions() []RegisteredWorkflowAction {
-	details := m.ListPluginDetails()
+	snaps := m.listPluginRuntimeSnapshots()
 	var out []RegisteredWorkflowAction
-	for _, d := range details {
-		for _, spec := range d.WorkflowActions {
+	for _, s := range snaps {
+		for _, spec := range s.workflowActions {
 			out = append(out, RegisteredWorkflowAction{
-				Type:       "plugin." + d.ID + "." + spec.ID,
-				PluginID:   d.ID,
-				PluginName: d.Name,
-				Running:    d.State == StateRunning,
-				Enabled:    d.State == StateRunning && d.Enabled,
+				Type:       "plugin." + s.id + "." + spec.ID,
+				PluginID:   s.id,
+				PluginName: s.name,
+				Running:    s.state == StateRunning,
+				Enabled:    s.state == StateRunning && s.enabled,
 				Spec:       spec,
 			})
 		}
@@ -883,20 +993,20 @@ func (m *Manager) InvokeWorkflowAction(ctx context.Context, pluginID, actionID s
 	return map[string]any{"raw": string(respRaw)}, nil
 }
 
-// ListMCPTools 返回全部已运行插件声明的 MCP 工具列表（名称严格符合 [a-zA-Z0-9_-] 且 ≤ 64 字符）。
+// ListMCPTools 返回全部已运行插件声明的 MCP 工具列表（纯内存读取，名称严格符合 [a-zA-Z0-9_-] 且 ≤ 64 字符）。
 func (m *Manager) ListMCPTools() []RegisteredMCPTool {
-	details := m.ListPluginDetails()
+	snaps := m.listPluginRuntimeSnapshots()
 	var out []RegisteredMCPTool
-	for _, d := range details {
-		if d.State != StateRunning || !d.Enabled {
+	for _, s := range snaps {
+		if s.state != StateRunning || !s.enabled {
 			continue
 		}
-		fullyGranted := d.GrantStatus == GrantStatusGranted
-		for _, spec := range d.MCPTools {
+		fullyGranted := s.grantStatus == GrantStatusGranted
+		for _, spec := range s.mcpTools {
 			out = append(out, RegisteredMCPTool{
-				FullName:       pluginsdk.FormatMCPToolName(d.ID, spec.Name),
-				PluginID:       d.ID,
-				PluginName:     d.Name,
+				FullName:       pluginsdk.FormatMCPToolName(s.id, spec.Name),
+				PluginID:       s.id,
+				PluginName:     s.name,
 				Running:        true,
 				Enabled:        true,
 				ReadOnly:       spec.ReadOnly,
@@ -1346,12 +1456,12 @@ func (m *Manager) runCronLoop(ctx context.Context) {
 			return
 		case now := <-ticker.C:
 			minuteKey := now.Format("200601021504")
-			details := m.ListPluginDetails()
-			for _, d := range details {
-				if d.State != StateRunning || !d.Enabled {
+			snaps := m.listPluginRuntimeSnapshots()
+			for _, s := range snaps {
+				if s.state != StateRunning || !s.enabled {
 					continue
 				}
-				for _, job := range d.CronJobs {
+				for _, job := range s.cronJobs {
 					if strings.TrimSpace(job.Expr) == "" {
 						continue
 					}
@@ -1359,7 +1469,7 @@ func (m *Manager) runCronLoop(ctx context.Context) {
 					if err != nil || !sched.Matches(now) {
 						continue
 					}
-					fireKey := d.ID + ":" + job.ID
+					fireKey := s.id + ":" + job.ID
 					if lastFiredMinute[fireKey] == minuteKey {
 						continue
 					}
@@ -1373,7 +1483,7 @@ func (m *Manager) runCronLoop(ctx context.Context) {
 								"error":  err.Error(),
 							})
 						}
-					}(d.ID, job.ID)
+					}(s.id, job.ID)
 				}
 			}
 		}

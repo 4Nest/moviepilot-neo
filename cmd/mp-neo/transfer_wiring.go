@@ -1068,6 +1068,27 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 
 	transferredFiles := 0
 	failedFiles := 0
+	// 批量预加载全部待整理种子的 transferhistory 查重状态与 downloadhistory 映射（2N 次全表扫 -> 2 次批量索引查）
+	var (
+		batchTransferStates map[string]db.TransferHashState
+		batchDownloadHist   map[string]db.DownloadHistoryRow
+	)
+	if len(queue) > 0 && deps.DB != nil {
+		allHashes := make([]string, 0, len(queue))
+		for _, it := range queue {
+			if h := strings.ToLower(strings.TrimSpace(it.tor.Hash)); h != "" {
+				allHashes = append(allHashes, h)
+			}
+		}
+		if len(allHashes) > 0 {
+			if stMap, err := deps.DB.BatchGetTransferHashStates(ctx, allHashes); err == nil {
+				batchTransferStates = stMap
+			}
+			if hm, err := deps.DB.GetDownloadHistoryByHashes(ctx, allHashes); err == nil {
+				batchDownloadHist = hm
+			}
+		}
+	}
 	// 跨种子内存正缓存：同批次相同 (type, tmdbid) 复用已刮削完整的 MediaInfo（绝不缓存 nil 失败结果）
 	boundMediaCache := make(map[string]*domain.MediaInfo)
 	for idx, item := range queue {
@@ -1079,8 +1100,19 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		// Step 3: 按 download_hash 查重跳过已成功或已处理失败的种子（防已整理或已失败种子每 5 分钟死循环自动重试；仅上下文取消允许重新整理）
 		// 若历史上已整理成功，同时给下载器种子补打「已整理」标签、释放残余在途租约并同步回填订阅已完成集，彻底阻断状态脱节死循环。
 		if torHash != "" && deps.DB != nil {
-			if handled, herr := deps.DB.HasHandledTransferByHash(ctx, torHash); herr == nil && handled {
-				if succeeded, serr := deps.DB.HasSuccessfulTransferByHash(ctx, torHash); serr == nil && succeeded {
+			var handled, succeeded bool
+			if batchTransferStates != nil {
+				st := batchTransferStates[torHash]
+				handled = st.Handled
+				succeeded = st.Succeeded
+			} else {
+				handled, _ = deps.DB.HasHandledTransferByHash(ctx, torHash)
+				if handled {
+					succeeded, _ = deps.DB.HasSuccessfulTransferByHash(ctx, torHash)
+				}
+			}
+			if handled {
+				if succeeded {
 					if drv, derr := deps.Downloader.Get(item.dlName); derr == nil && drv != nil {
 						_ = drv.SetTorrentTags(ctx, []string{torHash}, []string{"已整理"}, true)
 					}
@@ -1126,7 +1158,12 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		// 若 downloadhistory 存在该种子的历史记录，先读取副标题与已绑定的 TMDBID/类型/SubscribeID，协助 BDMV/DVD 多集与多碟精确识别
 		var dlHistRow *db.DownloadHistoryRow
 		if torHash != "" && deps.DB != nil {
-			if hm, herr := deps.DB.GetDownloadHistoryByHashes(ctx, []string{torHash}); herr == nil {
+			if batchDownloadHist != nil {
+				if row, ok := batchDownloadHist[torHash]; ok {
+					rCopy := row
+					dlHistRow = &rCopy
+				}
+			} else if hm, herr := deps.DB.GetDownloadHistoryByHashes(ctx, []string{torHash}); herr == nil {
 				if row, ok := hm[torHash]; ok {
 					rCopy := row
 					dlHistRow = &rCopy

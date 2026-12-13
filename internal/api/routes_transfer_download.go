@@ -435,7 +435,7 @@ func (s *Server) handleListDownloads(w http.ResponseWriter, r *http.Request) {
 		if !includeAllTags {
 			listFilter.Tags = s.deps.Downloader.RequiredTags()
 		}
-		if statusQuery != "" && statusQuery != "all" && statusQuery != "downloading" {
+		if statusQuery != "" && statusQuery != "all" {
 			listFilter.Status = statusQuery
 		}
 		items, err := s.deps.Downloader.ListTorrents(r.Context(), n, listFilter)
@@ -3718,19 +3718,20 @@ func (s *Server) handleMediaServerExists(w http.ResponseWriter, r *http.Request)
 	if mtype == domain.MediaTypeUnknown {
 		mtype = domain.NormalizeMediaType(r.URL.Query().Get("type"))
 	}
-	var itemTypeFilter string
+	var itemTypes []string
 	switch mtype {
 	case domain.MediaTypeMovie:
-		itemTypeFilter = "Movie"
+		itemTypes = []string{"Movie", "电影"}
 	case domain.MediaTypeTV:
-		itemTypeFilter = "Series"
+		itemTypes = []string{"Series", "电视剧"}
 	}
 
 	var server, itemID, itemPath string
 	var err error
 	if tmdbID > 0 {
-		if itemTypeFilter != "" {
-			err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE tmdbid = ? AND LOWER(COALESCE(item_type,'')) = LOWER(?) LIMIT 1`, tmdbID, itemTypeFilter).Scan(&server, &itemID, &itemPath)
+		if len(itemTypes) == 2 {
+			// 同时兼容英文/中文 item_type 并直接命中 (tmdbid, item_type) 复合索引
+			err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE tmdbid = ? AND item_type IN (?, ?) LIMIT 1`, tmdbID, itemTypes[0], itemTypes[1]).Scan(&server, &itemID, &itemPath)
 		}
 		if itemID == "" {
 			err = s.deps.DB.QueryRow(ctx, `SELECT COALESCE(server,''), COALESCE(item_id,''), COALESCE(path,'') FROM mediaserveritem WHERE tmdbid = ? LIMIT 1`, tmdbID).Scan(&server, &itemID, &itemPath)

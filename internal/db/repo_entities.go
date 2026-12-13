@@ -177,8 +177,21 @@ type SiteRow struct {
 	Downloader    string         `json:"downloader,omitempty"`
 }
 
-// ListSites 按优先级顺序列出全部站点。
-func (d *DB) ListSites(ctx context.Context) ([]SiteRow, error) {
+func cloneSiteRow(r SiteRow) SiteRow {
+	if r.Note != nil {
+		cp := make(map[string]any, len(r.Note))
+		for k, v := range r.Note {
+			cp[k] = cloneConfigValue(v)
+		}
+		r.Note = cp
+	}
+	return r
+}
+
+func (d *DB) loadSiteSnapshot(ctx context.Context) (*siteCacheSnapshot, error) {
+	if snap := d.siteCache.Load(); snap != nil {
+		return snap, nil
+	}
 	const q = `SELECT id, name, COALESCE(domain,''), url, COALESCE(pri,1), COALESCE(rss,''),
 		COALESCE(cookie,''), COALESCE(ua,''), COALESCE(apikey,''), COALESCE(token,''),
 		COALESCE(proxy,0), COALESCE(filter,''), COALESCE(render,0), COALESCE(public,0),
@@ -190,7 +203,8 @@ func (d *DB) ListSites(ctx context.Context) ([]SiteRow, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make([]SiteRow, 0)
+	out := make([]SiteRow, 0, 32)
+	byID := make(map[int64]int, 32)
 	for rows.Next() {
 		var r SiteRow
 		var noteRaw sql.NullString
@@ -208,24 +222,42 @@ func (d *DB) ListSites(ctx context.Context) ([]SiteRow, error) {
 		if v, ok := decodeJSONValue(noteRaw).(map[string]any); ok {
 			r.Note = v
 		}
+		byID[r.ID] = len(out)
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	snap := &siteCacheSnapshot{list: out, byID: byID}
+	d.siteCache.Store(snap)
+	return snap, nil
 }
 
-// GetSiteByID 按主键查询站点。
-func (d *DB) GetSiteByID(ctx context.Context, id int64) (*SiteRow, error) {
-	sites, err := d.ListSites(ctx)
+// ListSites 按优先级顺序列出全部站点（命中进程内原子快照缓存，写操作自动失效）。
+func (d *DB) ListSites(ctx context.Context) ([]SiteRow, error) {
+	snap, err := d.loadSiteSnapshot(ctx)
 	if err != nil {
 		return nil, err
 	}
-	for i := range sites {
-		if sites[i].ID == id {
-			cp := sites[i]
-			return &cp, nil
-		}
+	out := make([]SiteRow, len(snap.list))
+	for i := range snap.list {
+		out[i] = cloneSiteRow(snap.list[i])
 	}
-	return nil, nil
+	return out, nil
+}
+
+// GetSiteByID 按主键 O(1) 查询站点（命中进程内原子快照缓存，消除 170 万次全表扫描）。
+func (d *DB) GetSiteByID(ctx context.Context, id int64) (*SiteRow, error) {
+	snap, err := d.loadSiteSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	idx, ok := snap.byID[id]
+	if !ok {
+		return nil, nil
+	}
+	cp := cloneSiteRow(snap.list[idx])
+	return &cp, nil
 }
 
 // UpsertSite 新增或更新站点记录。
@@ -623,14 +655,87 @@ func (d *DB) DeleteTransferHistory(ctx context.Context, id int64) error {
 	return err
 }
 
-// HasSuccessfulTransferByHash 检查指定种子 download_hash 是否已存在成功整理记录（防重复整理）。
+// TransferHashState 描述单个种子 download_hash 在 transferhistory 中的汇总状态。
+type TransferHashState struct {
+	Handled   bool
+	Succeeded bool
+}
+
+// BatchGetTransferHashStates 一次索引查询批量获取多个 download_hash 的已处理/成功状态，将 JobTransfer 2N 次全表扫描压缩为 1 次索引查找。
+func (d *DB) BatchGetTransferHashStates(ctx context.Context, hashes []string) (map[string]TransferHashState, error) {
+	out := make(map[string]TransferHashState, len(hashes))
+	uniq := make([]string, 0, len(hashes))
+	seen := make(map[string]struct{}, len(hashes))
+	for _, h := range hashes {
+		norm := strings.ToLower(strings.TrimSpace(h))
+		if norm == "" {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		uniq = append(uniq, norm)
+	}
+	if len(uniq) == 0 {
+		return out, nil
+	}
+	// 分块每批 500 个 hash，兼容 SQLite 变量上限并稳定命中 download_hash 索引
+	const chunkSize = 500
+	for start := 0; start < len(uniq); start += chunkSize {
+		end := start + chunkSize
+		if end > len(uniq) {
+			end = len(uniq)
+		}
+		chunk := uniq[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, h := range chunk {
+			placeholders[i] = "?"
+			args[i] = h
+		}
+		q := `SELECT download_hash, status, COALESCE(errmsg, '') FROM transferhistory WHERE download_hash IN (` + strings.Join(placeholders, ",") + `)`
+		rows, err := d.Query(ctx, q, args...)
+		if err != nil {
+			return out, err
+		}
+		for rows.Next() {
+			var dh, errMsg string
+			var status bool
+			if err := rows.Scan(&dh, &status, &errMsg); err != nil {
+				_ = rows.Close()
+				return out, err
+			}
+			key := strings.ToLower(strings.TrimSpace(dh))
+			st := out[key]
+			if status {
+				st.Succeeded = true
+				st.Handled = true
+			} else {
+				lowErr := strings.ToLower(errMsg)
+				if !strings.Contains(lowErr, "context canceled") && !strings.Contains(lowErr, "context deadline exceeded") {
+					st.Handled = true
+				}
+			}
+			out[key] = st
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return out, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
+// HasSuccessfulTransferByHash 检查指定种子 download_hash 是否已存在成功整理记录（直接命中 download_hash 索引，移除 LOWER() 全表扫）。
 func (d *DB) HasSuccessfulTransferByHash(ctx context.Context, downloadHash string) (bool, error) {
 	norm := strings.ToLower(strings.TrimSpace(downloadHash))
 	if norm == "" {
 		return false, nil
 	}
 	var exists int
-	err := d.QueryRow(ctx, `SELECT 1 FROM transferhistory WHERE LOWER(download_hash) = ? AND status = ? LIMIT 1`, norm, true).Scan(&exists)
+	err := d.QueryRow(ctx, `SELECT 1 FROM transferhistory WHERE download_hash = ? AND status = ? LIMIT 1`, norm, true).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -640,8 +745,7 @@ func (d *DB) HasSuccessfulTransferByHash(ctx context.Context, downloadHash strin
 	return true, nil
 }
 
-// HasHandledTransferByHash 检查指定种子 download_hash 是否已产生过整理记录（成功或非取消类失败），
-// 防止定时整理巡检对已整理失败的种子每隔几分钟死循环自动重试；人工删除失败历史或手动点击「重新整理」可重新触发。
+// HasHandledTransferByHash 检查指定种子 download_hash 是否已产生过整理记录（成功或非取消类失败，直接命中 download_hash 索引）。
 func (d *DB) HasHandledTransferByHash(ctx context.Context, downloadHash string) (bool, error) {
 	norm := strings.ToLower(strings.TrimSpace(downloadHash))
 	if norm == "" {
@@ -649,7 +753,7 @@ func (d *DB) HasHandledTransferByHash(ctx context.Context, downloadHash string) 
 	}
 	var exists int
 	err := d.QueryRow(ctx, `SELECT 1 FROM transferhistory
-		WHERE LOWER(download_hash) = ?
+		WHERE download_hash = ?
 		  AND (status = ? OR (LOWER(COALESCE(errmsg, '')) NOT LIKE '%context canceled%' AND LOWER(COALESCE(errmsg, '')) NOT LIKE '%context deadline exceeded%'))
 		LIMIT 1`, norm, true).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -756,7 +860,7 @@ func (d *DB) GetDownloadHistoryByHashes(ctx context.Context, hashes []string) (m
 		 COALESCE(downloader,''), COALESCE(download_hash,''),
 		 COALESCE(torrent_name,''), COALESCE(torrent_description,''), COALESCE(torrent_site,''),
 		 COALESCE(username,''), COALESCE(channel,''), COALESCE(date,''), subscribe_id
-		 FROM downloadhistory WHERE LOWER(download_hash) IN (` + strings.Join(placeholders, ",") + `) ORDER BY id DESC`
+		 FROM downloadhistory WHERE download_hash IN (` + strings.Join(placeholders, ",") + `) ORDER BY id DESC`
 	rows, err := d.Query(ctx, q, args...)
 	if err != nil {
 		return result, err
@@ -823,6 +927,7 @@ func (d *DB) InsertDownloadHistory(ctx context.Context, r *DownloadHistoryRow) (
 	if strings.TrimSpace(r.Date) == "" {
 		r.Date = time.Now().Format("2006-01-02 15:04:05")
 	}
+	r.DownloadHash = strings.ToLower(strings.TrimSpace(r.DownloadHash))
 	const cols = `path, type, title, year, tmdbid, seasons, episodes, image, poster, downloader, download_hash,
 		torrent_name, torrent_description, torrent_site, username, channel, date, subscribe_id`
 	args := []any{
@@ -908,6 +1013,71 @@ func scanWorkflowRow(row interface{ Scan(...any) error }) (*WorkflowRow, error) 
 
 const workflowSelectCols = `id, name, description, timer, COALESCE(trigger_type,'timer'), event_type, event_conditions,
 	COALESCE(state,'W'), current_action, result, COALESCE(run_count,0), actions, flows, context, execution_config, execution_state, add_time, last_time`
+
+// workflowSummaryCols 列表摘要查询列：严格排除 context 与 execution_state 两个 PostgreSQL TOAST 大字段，消除百兆级 I/O 读放大。
+const workflowSummaryCols = `id, name, description, timer, COALESCE(trigger_type,'timer'), event_type, event_conditions,
+	COALESCE(state,'W'), current_action, result, COALESCE(run_count,0), actions, flows, execution_config, add_time, last_time`
+
+// ListWorkflowSummaries 查询工作流列表摘要（不读取 context/execution_state 大字段）。
+func (d *DB) ListWorkflowSummaries(ctx context.Context) ([]WorkflowRow, error) {
+	rows, err := d.Query(ctx, `SELECT `+workflowSummaryCols+` FROM workflow ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]WorkflowRow, 0)
+	for rows.Next() {
+		var w WorkflowRow
+		var desc, timer, evType, curAct, res, addT, lastT sql.NullString
+		var evCondRaw, actionsRaw, flowsRaw, cfgRaw sql.NullString
+		if err := rows.Scan(
+			&w.ID, &w.Name, &desc, &timer, &w.TriggerType, &evType, &evCondRaw,
+			&w.State, &curAct, &res, &w.RunCount, &actionsRaw, &flowsRaw, &cfgRaw, &addT, &lastT,
+		); err != nil {
+			return nil, err
+		}
+		w.Description = desc.String
+		w.Timer = timer.String
+		w.EventType = evType.String
+		w.CurrentAction = curAct.String
+		w.Result = res.String
+		w.AddTime = addT.String
+		w.LastTime = lastT.String
+		w.EventConditions = asMap(decodeJSONValue(evCondRaw))
+		w.Actions = asSlice(decodeJSONValue(actionsRaw))
+		w.Flows = asSlice(decodeJSONValue(flowsRaw))
+		w.ExecutionConfig = asMap(decodeJSONValue(cfgRaw))
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+// WorkflowActionRef 表示工作流引用扫描所需的最小投影（仅 id/name/actions）。
+type WorkflowActionRef struct {
+	ID      int64
+	Name    string
+	Actions []any
+}
+
+// ListWorkflowActionRefs 仅查询工作流动作定义，供插件引用反查使用，避免触发 TOAST 全行拉取。
+func (d *DB) ListWorkflowActionRefs(ctx context.Context) ([]WorkflowActionRef, error) {
+	rows, err := d.Query(ctx, `SELECT id, name, actions FROM workflow ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]WorkflowActionRef, 0)
+	for rows.Next() {
+		var r WorkflowActionRef
+		var actionsRaw sql.NullString
+		if err := rows.Scan(&r.ID, &r.Name, &actionsRaw); err != nil {
+			return nil, err
+		}
+		r.Actions = asSlice(decodeJSONValue(actionsRaw))
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
 
 func (d *DB) ListWorkflows(ctx context.Context) ([]WorkflowRow, error) {
 	rows, err := d.Query(ctx, `SELECT `+workflowSelectCols+` FROM workflow ORDER BY id ASC`)
@@ -1001,7 +1171,12 @@ func (d *DB) UpdateWorkflowStateOnly(ctx context.Context, id int64, state string
 }
 
 // UpdateWorkflowProgress 仅更新工作流运行状态与当前节点名称，避免运行中反复改写巨型 execution_state。
+// UpdateWorkflowProgress 更新工作流当前执行节点进度；若 state 为空则仅更新未建索引的 current_action 以保留 PostgreSQL HOT Update。
 func (d *DB) UpdateWorkflowProgress(ctx context.Context, id int64, state, curAction string) error {
+	if strings.TrimSpace(state) == "" {
+		_, err := d.Exec(ctx, `UPDATE workflow SET current_action = ? WHERE id = ?`, curAction, id)
+		return err
+	}
 	_, err := d.Exec(ctx, `UPDATE workflow SET state = ?, current_action = ? WHERE id = ?`, state, curAction, id)
 	return err
 }

@@ -129,22 +129,30 @@ func TestNeoLogV2CoreCapabilities(t *testing.T) {
 		t.Fatalf("突发重复日志未被折叠汇总: %+v", subRes.Items)
 	}
 
-	// 5. 验证 zstd 归档轮转 + 诊断包 zip 导出
+	// 5. 验证 zstd 异步归档轮转 + 诊断包 zip 导出
 	for i := 0; i < 20; i++ {
 		subLog.Info("rotation padding event payload for testing zstd archive generation", "idx", i)
 	}
-	entries, err := os.ReadDir(filepath.Join(tmpDir, "scopes"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	hasZst := false
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".jsonl.zst") {
-			hasZst = true
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		entries, err := os.ReadDir(filepath.Join(tmpDir, "scopes"))
+		if err != nil {
+			t.Fatal(err)
 		}
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".jsonl.zst") {
+				hasZst = true
+				break
+			}
+		}
+		if hasZst {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if !hasZst {
-		t.Fatalf("超过 RotateMaxBytes 后应生成 .jsonl.zst 归档文件")
+		t.Fatalf("超过 RotateMaxBytes 后应异步生成 .jsonl.zst 归档文件")
 	}
 
 	var zipBuf bytes.Buffer

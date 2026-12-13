@@ -1053,7 +1053,7 @@ func (a *pluginWorkflowRefAdapter) FindPluginWorkflowRefs(ctx context.Context, p
 	if a.db == nil || strings.TrimSpace(pluginID) == "" {
 		return nil, nil
 	}
-	list, err := a.db.ListWorkflows(ctx)
+	list, err := a.db.ListWorkflowActionRefs(ctx)
 	if err != nil {
 		return nil, err
 	}

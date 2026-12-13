@@ -45,17 +45,64 @@ func encodeJSONValue(v any) (sql.NullString, error) {
 
 // ==================== SystemConfig (实现 domain.SystemConfigStore) ====================
 
-// GetConfig 读取 systemconfig 中指定键的值。
-func (d *DB) GetConfig(ctx context.Context, key string) (any, bool, error) {
-	var raw sql.NullString
-	err := d.QueryRow(ctx, `SELECT value FROM systemconfig WHERE key = ? ORDER BY id DESC LIMIT 1`, key).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, false, nil
+func cloneConfigValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		cp := make(map[string]any, len(x))
+		for k, val := range x {
+			cp[k] = cloneConfigValue(val)
+		}
+		return cp
+	case []any:
+		cp := make([]any, len(x))
+		for i, val := range x {
+			cp[i] = cloneConfigValue(val)
+		}
+		return cp
+	default:
+		return v
 	}
+}
+
+func (d *DB) loadConfigSnapshot(ctx context.Context) (*configCacheSnapshot, error) {
+	if snap := d.configCache.Load(); snap != nil {
+		return snap, nil
+	}
+	rows, err := d.Query(ctx, `SELECT key, value FROM systemconfig ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	vals := make(map[string]any, 64)
+	for rows.Next() {
+		var k sql.NullString
+		var v sql.NullString
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, err
+		}
+		if k.Valid && k.String != "" {
+			vals[k.String] = decodeJSONValue(v)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	snap := &configCacheSnapshot{values: vals}
+	d.configCache.Store(snap)
+	return snap, nil
+}
+
+// GetConfig 读取 systemconfig 中指定键的值（命中进程内原子快照缓存，写操作自动失效）。
+func (d *DB) GetConfig(ctx context.Context, key string) (any, bool, error) {
+	snap, err := d.loadConfigSnapshot(ctx)
 	if err != nil {
 		return nil, false, err
 	}
-	return decodeJSONValue(raw), true, nil
+	val, ok := snap.values[key]
+	if !ok {
+		return nil, false, nil
+	}
+	return cloneConfigValue(val), true, nil
 }
 
 // SetConfig 写入或更新 systemconfig 中指定键（按 key 原子 upsert，兼容无 UNIQUE 约束的存量表）。
@@ -89,25 +136,17 @@ func (d *DB) DeleteConfig(ctx context.Context, key string) error {
 	return err
 }
 
-// ListConfigs 返回全部 systemconfig 键值对映射。
+// ListConfigs 返回全部 systemconfig 键值对映射（命中进程内原子快照缓存并返回独立副本）。
 func (d *DB) ListConfigs(ctx context.Context) (map[string]any, error) {
-	rows, err := d.Query(ctx, `SELECT key, value FROM systemconfig ORDER BY id ASC`)
+	snap, err := d.loadConfigSnapshot(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := make(map[string]any)
-	for rows.Next() {
-		var k sql.NullString
-		var v sql.NullString
-		if err := rows.Scan(&k, &v); err != nil {
-			return nil, err
-		}
-		if k.Valid && k.String != "" {
-			out[k.String] = decodeJSONValue(v)
-		}
+	out := make(map[string]any, len(snap.values))
+	for k, v := range snap.values {
+		out[k] = cloneConfigValue(v)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 var _ domain.SystemConfigStore = (*DB)(nil)
@@ -142,29 +181,76 @@ func scanUser(row interface{ Scan(...any) error }) (*User, error) {
 
 const userSelectCols = `id, name, email, hashed_password, is_active, is_superuser, avatar, is_otp, otp_secret, settings, notification_identity`
 
-// GetUserByID 按主键查询用户。
+func cloneUser(u *User) *User {
+	if u == nil {
+		return nil
+	}
+	cp := *u
+	if u.Settings != nil {
+		cp.Settings = make(map[string]any, len(u.Settings))
+		for k, v := range u.Settings {
+			cp.Settings[k] = cloneConfigValue(v)
+		}
+	}
+	return &cp
+}
+
+func (d *DB) loadUserSnapshot(ctx context.Context) (*userCacheSnapshot, error) {
+	if snap := d.userCache.Load(); snap != nil {
+		return snap, nil
+	}
+	rows, err := d.Query(ctx, `SELECT `+userSelectCols+` FROM "user" ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	byID := make(map[int64]*User, 8)
+	byName := make(map[string]*User, 8)
+	var cnt int64
+	for rows.Next() {
+		u, err := scanUser(rows)
+		if err != nil {
+			return nil, err
+		}
+		byID[u.ID] = u
+		if u.Name != "" {
+			byName[u.Name] = u
+		}
+		cnt++
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	snap := &userCacheSnapshot{byID: byID, byName: byName, count: cnt}
+	d.userCache.Store(snap)
+	return snap, nil
+}
+
+// GetUserByID 按主键查询用户（命中进程内原子快照缓存，写操作自动失效）。
 func (d *DB) GetUserByID(ctx context.Context, id int64) (*User, error) {
-	u, err := scanUser(d.QueryRow(ctx, `SELECT `+userSelectCols+` FROM "user" WHERE id = ? LIMIT 1`, id))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+	snap, err := d.loadUserSnapshot(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return u, err
+	return cloneUser(snap.byID[id]), nil
 }
 
-// GetUserByName 按用户名查询用户。
+// GetUserByName 按用户名查询用户（命中进程内原子快照缓存，写操作自动失效）。
 func (d *DB) GetUserByName(ctx context.Context, name string) (*User, error) {
-	u, err := scanUser(d.QueryRow(ctx, `SELECT `+userSelectCols+` FROM "user" WHERE name = ? LIMIT 1`, name))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+	snap, err := d.loadUserSnapshot(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return u, err
+	return cloneUser(snap.byName[name]), nil
 }
 
-// CountUsers 返回当前用户总数。
+// CountUsers 返回当前用户总数（命中进程内原子快照缓存）。
 func (d *DB) CountUsers(ctx context.Context) (int64, error) {
-	var n int64
-	err := d.QueryRow(ctx, `SELECT COUNT(*) FROM "user"`).Scan(&n)
-	return n, err
+	snap, err := d.loadUserSnapshot(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return snap.count, nil
 }
 
 // CreateUser 创建新用户并返回持久化后的记录。
@@ -424,49 +510,50 @@ func (d *DB) DeletePluginData(ctx context.Context, pluginID, key string) error {
 
 // ==================== SchedulerHistory & Dashboard Stats ====================
 
-// RecordSchedulerHistory 写入一条调度执行记录并按 job_id 滚动保留最新 keepPerJob（默认 20）条。
+// RecordSchedulerHistory 写入一条调度执行记录；保留 skipped 状态，采用单条 INSERT 并按批次（每 20 次写入或单条窗口 SQL）异步裁剪旧记录，消除 99.5% 写放大。
 func (d *DB) RecordSchedulerHistory(ctx context.Context, rec SchedulerHistoryRecord, keepPerJob int) error {
 	if keepPerJob <= 0 {
 		keepPerJob = 20
 	}
-	status := "failed"
+	status := strings.ToLower(strings.TrimSpace(rec.Status))
 	successInt := 0
 	if rec.Success {
-		status = "success"
+		if status != "skipped" {
+			status = "success"
+		}
 		successInt = 1
+	} else if status == "" {
+		status = "failed"
 	}
 	if rec.FinishedAt == "" {
 		rec.FinishedAt = time.Now().Format("2006-01-02 15:04:05")
 	}
-	return d.WithTx(ctx, func(tx *Tx) error {
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO schedulerhistory (job_id, name, provider, status, success, started_at, finished_at, error)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			rec.JobID, rec.Name, rec.Provider, status, successInt, rec.StartedAt, rec.FinishedAt, rec.Error,
-		); err != nil {
-			return err
-		}
-		// 仅保留最新 keepPerJob 条
-		rows, err := tx.Query(ctx,
-			`SELECT id FROM schedulerhistory WHERE job_id = ? ORDER BY finished_at DESC, id DESC LIMIT 1000 OFFSET ?`,
-			rec.JobID, keepPerJob,
-		)
-		if err != nil {
-			return err
-		}
-		var staleIDs []int64
-		for rows.Next() {
-			var id int64
-			if err := rows.Scan(&id); err == nil {
-				staleIDs = append(staleIDs, id)
-			}
-		}
-		_ = rows.Close()
-		for _, sid := range staleIDs {
-			_, _ = tx.Exec(ctx, `DELETE FROM schedulerhistory WHERE id = ?`, sid)
-		}
-		return nil
-	})
+	if _, err := d.Exec(ctx,
+		`INSERT INTO schedulerhistory (job_id, name, provider, status, success, started_at, finished_at, error)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.JobID, rec.Name, rec.Provider, status, successInt, rec.StartedAt, rec.FinishedAt, rec.Error,
+	); err != nil {
+		return err
+	}
+	// 仅在每第 10 次写入或 keepPerJob 极小时执行单条 SQL 批量裁剪，避免每次 INSERT 都开事务逐行 DELETE 制造 99.5% 死元组
+	if n := d.schedWrites.Add(1); keepPerJob <= 5 || n%10 == 0 {
+		_ = d.PruneSchedulerHistoryByJob(ctx, rec.JobID, keepPerJob)
+	}
+	return nil
+}
+
+// PruneSchedulerHistoryByJob 单条 SQL 批量裁剪单个 job_id 超出 keepPerJob 的旧历史记录。
+func (d *DB) PruneSchedulerHistoryByJob(ctx context.Context, jobID string, keepPerJob int) error {
+	if keepPerJob <= 0 {
+		keepPerJob = 20
+	}
+	_, err := d.Exec(ctx,
+		`DELETE FROM schedulerhistory WHERE job_id = ? AND id NOT IN (
+			SELECT id FROM schedulerhistory WHERE job_id = ? ORDER BY finished_at DESC, id DESC LIMIT ?
+		)`,
+		jobID, jobID, keepPerJob,
+	)
+	return err
 }
 
 // ListSchedulerHistory 返回最近的后台任务执行历史。

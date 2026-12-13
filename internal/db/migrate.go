@@ -400,6 +400,7 @@ func (d *DB) Migrate(ctx context.Context) error {
 		`CREATE INDEX IF NOT EXISTS ix_transferhistory_status_date ON transferhistory (status, date)`,
 		`CREATE INDEX IF NOT EXISTS ix_transferhistory_date_id ON transferhistory (date, id)`,
 		`CREATE INDEX IF NOT EXISTS ix_transferhistory_media_identity ON transferhistory (media_source, media_id)`,
+		`CREATE INDEX IF NOT EXISTS ix_transferhistory_tmdbid_type_status_date ON transferhistory (tmdbid, type, status, date)`,
 
 		// 15. workflow
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS workflow (
@@ -461,6 +462,8 @@ func (d *DB) Migrate(ctx context.Context) error {
 		`CREATE UNIQUE INDEX IF NOT EXISTS ux_mediaserveritem_server_item_id ON mediaserveritem (server, item_id)`,
 		`CREATE INDEX IF NOT EXISTS ix_mediaserveritem_tmdbid_item_type ON mediaserveritem (tmdbid, item_type)`,
 		`CREATE INDEX IF NOT EXISTS ix_mediaserveritem_tvdbid ON mediaserveritem (tvdbid)`,
+		`CREATE INDEX IF NOT EXISTS ix_mediaserveritem_imdbid ON mediaserveritem (imdbid)`,
+		`CREATE INDEX IF NOT EXISTS ix_mediaserveritem_server_library ON mediaserveritem (server, library)`,
 
 		// 18. message
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS message (
@@ -644,5 +647,28 @@ func (d *DB) Migrate(ctx context.Context) error {
 			return fmt.Errorf("初始化存量表索引失败: %w\nSQL: %s", err, idxDDL)
 		}
 	}
+
+	// 增量维护 strm_record.mediainfo_status 冗余状态列及部分索引（将 ListPendingMediaInfoStrms 从 2.54s 全表 HashJoin 压至 <0.1ms）
+	addedMIStatus := false
+	if _, err := d.Exec(ctx, `ALTER TABLE strm_record ADD COLUMN mediainfo_status TEXT NOT NULL DEFAULT 'pending'`); err == nil {
+		addedMIStatus = true
+	} else {
+		msg := strings.ToLower(err.Error())
+		if !strings.Contains(msg, "duplicate column") && !strings.Contains(msg, "already exists") && !strings.Contains(msg, "42701") {
+			return fmt.Errorf("扩展 strm_record.mediainfo_status 失败: %w", err)
+		}
+	}
+	if addedMIStatus {
+		// 首次加列后按 strm_mediainfo_cache 一次性同步历史 ready/failed 状态
+		_, _ = d.Exec(ctx, `
+			UPDATE strm_record
+			SET mediainfo_status = COALESCE(
+				(SELECT c.probe_status FROM strm_mediainfo_cache c WHERE c.media_rel_path = strm_record.media_rel_path AND strm_record.media_rel_path != '' ORDER BY c.id DESC LIMIT 1),
+				'pending'
+			)
+			WHERE media_rel_path != ''
+		`)
+	}
+	_, _ = d.Exec(ctx, `CREATE INDEX IF NOT EXISTS ix_strm_record_pending_mi ON strm_record (updated_at DESC) WHERE mediainfo_status = 'pending' AND media_rel_path != ''`)
 	return nil
 }

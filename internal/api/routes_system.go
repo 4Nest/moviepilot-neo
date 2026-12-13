@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
@@ -1198,14 +1199,42 @@ func BuildImageProxyCandidates(rawURL string) []string {
 	return out
 }
 
+type cachedImageEntry struct {
+	contentType string
+	etag        string
+	body        []byte
+	expiresAt   time.Time
+}
+
+var (
+	imgProxyPoolMu      sync.RWMutex
+	imgProxyPoolClients = make(map[string]*http.Client)
+
+	imgMemCacheMu    sync.RWMutex
+	imgMemCache      = make(map[string]cachedImageEntry)
+	imgMemCacheBytes int64
+)
+
+const (
+	imgMemCacheMaxBytes = 32 * 1024 * 1024 // 32MB 有界海报热缓存
+	imgMemCacheMaxItem  = 2 * 1024 * 1024  // 单张 <= 2MB 入热缓存
+	imgMemCacheTTL      = 6 * time.Hour
+)
+
 func (s *Server) getImageProxyClient(ctx context.Context) *http.Client {
-	if s != nil && s.imgProxyClient != nil {
-		return s.imgProxyClient
-	}
 	if s != nil {
+		// 优先按当前系统 PROXY_HOST 复用长连接池（修复先前被 s.imgProxyClient 遮蔽的代理配置死代码）
 		if proxyStr := s.resolveProxyURL(ctx); proxyStr != "" {
+			imgProxyPoolMu.RLock()
+			if cli, ok := imgProxyPoolClients[proxyStr]; ok && cli != nil {
+				imgProxyPoolMu.RUnlock()
+				return cli
+			}
+			imgProxyPoolMu.RUnlock()
 			if pu, err := url.Parse(proxyStr); err == nil && pu.Host != "" {
 				tr := http.DefaultTransport.(*http.Transport).Clone()
+				tr.MaxIdleConnsPerHost = 16
+				tr.IdleConnTimeout = 90 * time.Second
 				tr.Proxy = func(req *http.Request) (*url.URL, error) {
 					if req != nil && req.URL != nil {
 						h := strings.ToLower(strings.Trim(req.URL.Hostname(), "[]"))
@@ -1215,8 +1244,18 @@ func (s *Server) getImageProxyClient(ctx context.Context) *http.Client {
 					}
 					return pu, nil
 				}
-				return &http.Client{Timeout: 10 * time.Second, Transport: tr}
+				cli := &http.Client{Timeout: 10 * time.Second, Transport: tr}
+				imgProxyPoolMu.Lock()
+				if len(imgProxyPoolClients) > 8 {
+					clear(imgProxyPoolClients)
+				}
+				imgProxyPoolClients[proxyStr] = cli
+				imgProxyPoolMu.Unlock()
+				return cli
 			}
+		}
+		if s.imgProxyClient != nil {
+			return s.imgProxyClient
 		}
 	}
 	return notify.NewSSRFSafeHTTPClient(10*time.Second, false)
@@ -1233,6 +1272,26 @@ func (s *Server) handleSystemImageProxy(w http.ResponseWriter, r *http.Request) 
 	}
 	if err := notify.ValidateExternalURL(r.Context(), imgURL, false); err != nil {
 		writeDetailError(w, http.StatusForbidden, "目标图片地址被安全策略拦截")
+		return
+	}
+
+	// 命中内存海报热缓存（支持 ETag 304 零字节返回，消除滚屏海报墙重复穿透 TMDB CDN）
+	now := time.Now()
+	imgMemCacheMu.RLock()
+	cached, hit := imgMemCache[imgURL]
+	imgMemCacheMu.RUnlock()
+	if hit && now.Before(cached.expiresAt) {
+		w.Header().Set("Content-Type", cached.contentType)
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		if cached.etag != "" {
+			w.Header().Set("ETag", cached.etag)
+			if r.Header.Get("If-None-Match") == cached.etag {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(cached.body)
 		return
 	}
 
@@ -1272,14 +1331,58 @@ func (s *Server) handleSystemImageProxy(w http.ResponseWriter, r *http.Request) 
 			lastErrMsg = "目标响应非有效图片"
 			continue
 		}
-		defer resp.Body.Close()
+		data, rerr := io.ReadAll(io.LimitReader(resp.Body, 15*1024*1024))
+		resp.Body.Close()
+		if rerr != nil || len(data) == 0 {
+			lastErrStatus = http.StatusBadGateway
+			lastErrMsg = "读取远程图片失败"
+			continue
+		}
+		etag := fmt.Sprintf(`"%x-%d"`, fnv32aBytes(data), len(data))
+		if len(data) <= imgMemCacheMaxItem {
+			imgMemCacheMu.Lock()
+			if imgMemCacheBytes+int64(len(data)) > imgMemCacheMaxBytes {
+				// 优先清理过期或半数旧条目维持 32MB 预算上限
+				for k, v := range imgMemCache {
+					delete(imgMemCache, k)
+					imgMemCacheBytes -= int64(len(v.body))
+					if imgMemCacheBytes+int64(len(data)) <= imgMemCacheMaxBytes/2 {
+						break
+					}
+				}
+				if imgMemCacheBytes < 0 {
+					imgMemCacheBytes = 0
+				}
+			}
+			if old, exists := imgMemCache[imgURL]; exists {
+				imgMemCacheBytes -= int64(len(old.body))
+			}
+			imgMemCache[imgURL] = cachedImageEntry{
+				contentType: ct,
+				etag:        etag,
+				body:        data,
+				expiresAt:   time.Now().Add(imgMemCacheTTL),
+			}
+			imgMemCacheBytes += int64(len(data))
+			imgMemCacheMu.Unlock()
+		}
 		w.Header().Set("Content-Type", ct)
 		w.Header().Set("Cache-Control", "public, max-age=86400")
+		w.Header().Set("ETag", etag)
 		w.WriteHeader(resp.StatusCode)
-		_, _ = io.Copy(w, io.LimitReader(resp.Body, 15*1024*1024))
+		_, _ = w.Write(data)
 		return
 	}
 	writeDetailError(w, lastErrStatus, lastErrMsg)
+}
+
+func fnv32aBytes(b []byte) uint32 {
+	var h uint32 = 2166136261
+	for _, c := range b {
+		h ^= uint32(c)
+		h *= 16777619
+	}
+	return h
 }
 
 // ==================== Setup Wizard v2（状态智能判定 / 回显 / 无损落盘 / 连通性测活） ====================

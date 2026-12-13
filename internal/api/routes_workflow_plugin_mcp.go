@@ -174,7 +174,7 @@ func trimAndSanitizeListWorkflowContext(ctxMap map[string]any) map[string]any {
 	out := make(map[string]any)
 	for k, v := range ctxMap {
 		switch strings.ToLower(strings.TrimSpace(k)) {
-		case "torrents", "medias", "fileitems", "downloads", "sites", "subscribes", "node_outputs", "artifacts", "execute_history":
+		case "torrents", "medias", "fileitems", "downloads", "sites", "subscribes", "node_outputs", "artifacts", "execute_history", "runtime_state", "current_action_runtime", "last_outputs":
 			// 列表视图裁剪重型上下文载荷，避免大包与冗余数据拖垮列表接口
 			continue
 		}
@@ -194,6 +194,87 @@ func trimAndSanitizeListWorkflowContext(ctxMap map[string]any) map[string]any {
 	return out
 }
 
+// buildPersistedWorkflowContextMap 构建落盘摘要上下文（剔除大体积中间切片、嵌套 runtime_state 与演员/推荐明细，保留运行历史、进度与计数），将单行 PostgreSQL TOAST 从 21MB 压降至 <30KB。
+func buildPersistedWorkflowContextMap(ac *workflow.ActionContext) map[string]any {
+	if ac == nil {
+		return nil
+	}
+	out := map[string]any{
+		"progress": ac.Progress,
+	}
+	if len(ac.ExecuteHistory) > 0 {
+		hist := ac.ExecuteHistory
+		if len(hist) > 64 {
+			hist = hist[len(hist)-64:]
+		}
+		out["execute_history"] = hist
+	}
+	if len(ac.WorkflowContext) > 0 {
+		out["workflow_context"] = sanitizeWorkflowMap(ac.WorkflowContext)
+	}
+	if len(ac.RuntimeState) > 0 {
+		rt := make(map[string]any, 8)
+		for k, v := range ac.RuntimeState {
+			switch k {
+			case "current_action_runtime", "last_outputs":
+				continue
+			default:
+				rt[k] = sanitizeWorkflowValue(v)
+			}
+		}
+		if len(rt) > 0 {
+			out["runtime_state"] = rt
+		}
+	}
+	summary := map[string]int{
+		"torrents":   len(ac.Torrents),
+		"medias":     len(ac.Medias),
+		"fileitems":  len(ac.FileItems),
+		"downloads":  len(ac.Downloads),
+		"subscribes": len(ac.Subscribes),
+		"sites":      len(ac.Sites),
+	}
+	out["summary_counts"] = summary
+	return out
+}
+
+// buildPersistedWorkflowStateMap 构建落盘摘要执行态（完整保留 Incremental 去重水位线、ActionCache、Nodes 状态与 Errors，剥离巨型 Outputs 与套娃 Runtime 字段）。
+func buildPersistedWorkflowStateMap(st *workflow.ExecutionState) map[string]any {
+	if st == nil {
+		return nil
+	}
+	compact := map[string]any{
+		"version": st.Version,
+	}
+	if len(st.Nodes) > 0 {
+		compact["nodes"] = st.Nodes
+	}
+	if len(st.Errors) > 0 {
+		compact["errors"] = st.Errors
+	}
+	if len(st.Incremental) > 0 {
+		compact["incremental"] = st.Incremental
+	}
+	if len(st.ActionCache) > 0 {
+		compact["action_cache"] = st.ActionCache
+	}
+	if len(st.Runtime) > 0 {
+		rt := make(map[string]any, 8)
+		for k, v := range st.Runtime {
+			switch k {
+			case "current_action_runtime", "last_outputs":
+				continue
+			default:
+				rt[k] = sanitizeWorkflowValue(v)
+			}
+		}
+		if len(rt) > 0 {
+			compact["runtime"] = rt
+		}
+	}
+	return compact
+}
+
 func sanitizeWorkflowRow(row *db.WorkflowRow) {
 	if row == nil {
 		return
@@ -204,21 +285,12 @@ func sanitizeWorkflowRow(row *db.WorkflowRow) {
 	row.ExecutionConfig = sanitizeWorkflowMap(row.ExecutionConfig)
 }
 
+// sanitizeExecuteResult 对执行结果执行就地字段级脱敏，避免重复多轮 JSON Marshal/Unmarshal 与整树深拷贝。
 func sanitizeExecuteResult(res *workflow.ExecuteResult) {
 	if res == nil {
 		return
 	}
 	if res.Context != nil {
-		if m, err := structToMapAny(res.Context); err == nil {
-			if sm := sanitizeWorkflowMap(m); sm != nil {
-				if b, merr := json.Marshal(sm); merr == nil {
-					var cleanCtx workflow.ActionContext
-					if json.Unmarshal(b, &cleanCtx) == nil {
-						res.Context = &cleanCtx
-					}
-				}
-			}
-		}
 		for i := range res.Context.Torrents {
 			if res.Context.Torrents[i].TorrentInfo != nil {
 				res.Context.Torrents[i].TorrentInfo.SiteCookie = ""
@@ -226,17 +298,28 @@ func sanitizeExecuteResult(res *workflow.ExecuteResult) {
 				res.Context.Torrents[i].TorrentInfo.PageURL = sanitizeWorkflowURLString(res.Context.Torrents[i].TorrentInfo.PageURL)
 			}
 		}
+		if len(res.Context.WorkflowContext) > 0 {
+			res.Context.WorkflowContext = sanitizeWorkflowMap(res.Context.WorkflowContext)
+		}
+		if len(res.Context.RuntimeState) > 0 {
+			delete(res.Context.RuntimeState, "current_action_runtime")
+			res.Context.RuntimeState = sanitizeWorkflowMap(res.Context.RuntimeState)
+		}
+		if len(res.Context.NodeOutputs) > 0 {
+			for nid, out := range res.Context.NodeOutputs {
+				res.Context.NodeOutputs[nid] = sanitizeWorkflowMap(out)
+			}
+		}
 	}
 	if res.ExecutionState != nil {
-		if m, err := structToMapAny(res.ExecutionState); err == nil {
-			if sm := sanitizeWorkflowMap(m); sm != nil {
-				if b, merr := json.Marshal(sm); merr == nil {
-					var cleanState workflow.ExecutionState
-					if json.Unmarshal(b, &cleanState) == nil {
-						res.ExecutionState = &cleanState
-					}
-				}
+		if len(res.ExecutionState.Outputs) > 0 {
+			for nid, out := range res.ExecutionState.Outputs {
+				res.ExecutionState.Outputs[nid] = sanitizeWorkflowMap(out)
 			}
+		}
+		if len(res.ExecutionState.Runtime) > 0 {
+			delete(res.ExecutionState.Runtime, "current_action_runtime")
+			res.ExecutionState.Runtime = sanitizeWorkflowMap(res.ExecutionState.Runtime)
 		}
 	}
 }
@@ -309,7 +392,7 @@ func ExecuteAndPersistWorkflow(
 			_ = database.UpdateWorkflowProgress(context.Background(), row.ID, "R", "准备执行...")
 		}
 	}
-	stepCB := func(act workflow.Action, _ *workflow.ActionContext, _ *workflow.ExecutionState, _ bool) {
+	progressCB := func(act workflow.Action, _ bool) {
 		if database == nil || row.ID <= 0 {
 			return
 		}
@@ -324,11 +407,12 @@ func ExecuteAndPersistWorkflow(
 		}
 		stepMu.Unlock()
 		if changed {
-			_ = database.UpdateWorkflowProgress(context.Background(), row.ID, "R", label)
+			// onStart 已写入 state='R'，节点进度仅更新无索引列 current_action 以保留 PostgreSQL HOT Update
+			_ = database.UpdateWorkflowProgress(context.Background(), row.ID, "", label)
 		}
 	}
 
-	res := engine.ExecuteWithHooks(ctx, wf, fromBegin, onStart, stepCB)
+	res := engine.ExecuteWithProgressHook(ctx, wf, fromBegin, onStart, progressCB)
 	if errors.Is(res.Err, workflow.ErrWorkflowAlreadyRunning) {
 		return res, res.Err
 	}
@@ -345,22 +429,18 @@ func ExecuteAndPersistWorkflow(
 		}
 	}
 
+	sanitizeExecuteResult(&res)
 	ctxMap := row.Context
 	if res.Context != nil {
-		if m, merr := structToMapAny(res.Context); merr == nil {
-			ctxMap = sanitizeWorkflowMap(m)
-		}
+		ctxMap = buildPersistedWorkflowContextMap(res.Context)
 	}
 	stateMap := row.ExecutionState
 	if res.ExecutionState != nil {
-		if m, merr := structToMapAny(res.ExecutionState); merr == nil {
-			stateMap = sanitizeWorkflowMap(m)
-		}
+		stateMap = buildPersistedWorkflowStateMap(res.ExecutionState)
 	}
 	if database != nil {
 		_ = database.UpdateWorkflowRuntimeState(ctx, row.ID, finalState, curAction, res.ErrMsg, row.RunCount+1, ctxMap, stateMap)
 	}
-	sanitizeExecuteResult(&res)
 	return res, nil
 }
 
@@ -651,15 +731,29 @@ func (s *Server) syncWorkflowTriggerByID(ctx context.Context, id int64) {
 // ==================== /api/v1/workflow/* ====================
 
 func (s *Server) handleListWorkflows(w http.ResponseWriter, r *http.Request) {
-	list, err := s.deps.DB.ListWorkflows(r.Context())
+	includeDetails := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_details")), "true")
+	var (
+		list []db.WorkflowRow
+		err  error
+	)
+	if includeDetails {
+		list, err = s.deps.DB.ListWorkflows(r.Context())
+	} else {
+		// 列表默认走数据库列投影，绝不拖回 25-55MB context/execution_state TOAST 数据
+		list, err = s.deps.DB.ListWorkflowSummaries(r.Context())
+	}
 	if err != nil {
 		writeDetailError(w, http.StatusInternalServerError, "查询工作流列表失败")
 		return
 	}
 	for i := range list {
-		// 列表视图裁剪 execution_state 大字段（规避 25MB+ 载荷），并清理脱敏运行上下文
-		list[i].ExecutionState = nil
-		list[i].Context = trimAndSanitizeListWorkflowContext(list[i].Context)
+		if !includeDetails {
+			list[i].ExecutionState = nil
+			list[i].Context = nil
+		} else {
+			list[i].ExecutionState = sanitizeWorkflowMap(list[i].ExecutionState)
+			list[i].Context = trimAndSanitizeListWorkflowContext(list[i].Context)
+		}
 		list[i].EventConditions = sanitizeWorkflowMap(list[i].EventConditions)
 		list[i].ExecutionConfig = sanitizeWorkflowMap(list[i].ExecutionConfig)
 	}

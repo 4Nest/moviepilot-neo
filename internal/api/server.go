@@ -169,9 +169,10 @@ func NewServer(deps Dependencies) *Server {
 	}
 	s.registerSPAFallback()
 
-	// 外层全局中间件链（外 -> 内）：Trace/Recover -> CORS -> MCP mpm_ REST 403 硬隔离
+	// 外层全局中间件链（外 -> 内）：Trace/Recover -> CORS -> Gzip -> MCP mpm_ REST 403 硬隔离
 	h := http.Handler(s.mux)
 	h = s.mcpRESTGuardMiddleware(h)
+	h = s.gzipMiddleware(h)
 	h = s.corsMiddleware(h)
 	h = s.traceAndRecoverMiddleware(h)
 	s.root = h

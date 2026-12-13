@@ -62,7 +62,9 @@ ENV TZ=Asia/Shanghai \
     UMASK=022 \
     HOST=0.0.0.0 \
     PORT=3000 \
-    CONFIG_DIR=/config
+    CONFIG_DIR=/config \
+    GOMEMLIMIT=384MiB \
+    GOGC=100
 
 WORKDIR /app
 COPY --from=go-builder /out/mp-neo /app/mp-neo

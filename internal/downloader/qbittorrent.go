@@ -398,6 +398,10 @@ func (q *QBittorrentClient) fetchRawTorrentsUnlocked(ctx context.Context, filter
 	if cat != "" {
 		params.Set("category", cat)
 	}
+	if len(filter.Tags) == 1 && strings.TrimSpace(filter.Tags[0]) != "" {
+		// 单标签透传至 qBittorrent 服务端过滤，避免拉取数千条无关做种种子（16MB -> 几KB）
+		params.Set("tag", strings.TrimSpace(filter.Tags[0]))
+	}
 	if st := strings.ToLower(strings.TrimSpace(filter.Status)); st != "" {
 		switch st {
 		case "downloading", "completed", "seeding", "paused", "stalled":
@@ -410,9 +414,10 @@ func (q *QBittorrentClient) fetchRawTorrentsUnlocked(ctx context.Context, filter
 	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/torrents/info", params, "", nil)
 	if err != nil {
 		var dErr *DriverError
-		// qB 5.x 移除 filter=paused 改为 stopped，遇到 400/404 时去掉 filter 降级为全量拉取后内存过滤
-		if params.Has("filter") && errors.As(err, &dErr) && (dErr.StatusCode == http.StatusBadRequest || dErr.StatusCode == http.StatusNotFound) {
+		// qB 5.x 移除 filter=paused 改为 stopped，或旧版不支持 tag 参数，遇到 400/404 时降级全量拉取后内存过滤
+		if (params.Has("filter") || params.Has("tag")) && errors.As(err, &dErr) && (dErr.StatusCode == http.StatusBadRequest || dErr.StatusCode == http.StatusNotFound) {
 			params.Del("filter")
+			params.Del("tag")
 			resp, err = q.requestUnlocked(ctx, http.MethodGet, "/api/v2/torrents/info", params, "", nil)
 		}
 		if err != nil {

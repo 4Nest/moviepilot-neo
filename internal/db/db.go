@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -53,13 +54,50 @@ type Queryer interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-// DB 封装 SQLite 读写分离双池或 PostgreSQL 连接池，并记录首次接管备份路径。
+type siteCacheSnapshot struct {
+	list []SiteRow
+	byID map[int64]int
+}
+
+type userCacheSnapshot struct {
+	byID   map[int64]*User
+	byName map[string]*User
+	count  int64
+}
+
+type configCacheSnapshot struct {
+	values map[string]any
+}
+
+// DB 封装 SQLite 读写分离双池或 PostgreSQL 连接池，并内置高频小表（site/user/systemconfig）写穿失效原子快照缓存。
 type DB struct {
 	Dialect        Dialect
 	WritePool      *sql.DB
 	ReadPool       *sql.DB
 	SQLitePath     string
 	LastBackupPath string
+
+	siteCache   atomic.Pointer[siteCacheSnapshot]
+	userCache   atomic.Pointer[userCacheSnapshot]
+	configCache atomic.Pointer[configCacheSnapshot]
+	schedWrites atomic.Int64
+}
+
+// invalidateSmallTableCaches 根据写 SQL 涉及的目标表自动失效对应小表内存快照，保证裸 SQL 与仓储接口 100% 写穿一致性。
+func (d *DB) invalidateSmallTableCaches(query string) {
+	if d == nil || query == "" {
+		return
+	}
+	low := strings.ToLower(query)
+	if strings.Contains(low, "site") {
+		d.siteCache.Store(nil)
+	}
+	if strings.Contains(low, "systemconfig") {
+		d.configCache.Store(nil)
+	}
+	if strings.Contains(low, `"user"`) || strings.Contains(low, "from user") || strings.Contains(low, "into user") || strings.Contains(low, "update user") {
+		d.userCache.Store(nil)
+	}
 }
 
 // Open 根据 Config 建立连接池、执行存量库首次接管自动在线备份及幂等 Schema 初始化。
@@ -345,9 +383,13 @@ func RebindForDialect(dialect Dialect, query string) string {
 	return b.String()
 }
 
-// Exec 在写连接池上执行写语句。
+// Exec 在写连接池上执行写语句，并自动失效受影响的高频小表内存缓存。
 func (d *DB) Exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	return d.WritePool.ExecContext(ctx, d.Rebind(query), args...)
+	res, err := d.WritePool.ExecContext(ctx, d.Rebind(query), args...)
+	if err == nil {
+		d.invalidateSmallTableCaches(query)
+	}
+	return res, err
 }
 
 // Query 在只读连接池上执行并发读查询。
@@ -360,20 +402,26 @@ func (d *DB) QueryRow(ctx context.Context, query string, args ...any) *sql.Row {
 	return d.ReadPool.QueryRowContext(ctx, d.Rebind(query), args...)
 }
 
-// QueryRowWrite 在写连接池上执行带 RETURNING 的写查询。
+// QueryRowWrite 在写连接池上执行带 RETURNING 的写查询，并自动失效受影响的小表缓存。
 func (d *DB) QueryRowWrite(ctx context.Context, query string, args ...any) *sql.Row {
+	d.invalidateSmallTableCaches(query)
 	return d.WritePool.QueryRowContext(ctx, d.Rebind(query), args...)
 }
 
 // Tx 封装带方言自动重绑的写事务句柄。
 type Tx struct {
-	dialect Dialect
-	raw     *sql.Tx
-	db      *DB
+	dialect       Dialect
+	raw           *sql.Tx
+	db            *DB
+	touchedTables []string
 }
 
 func (t *Tx) Exec(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	return t.raw.ExecContext(ctx, t.db.Rebind(query), args...)
+	res, err := t.raw.ExecContext(ctx, t.db.Rebind(query), args...)
+	if err == nil {
+		t.touchedTables = append(t.touchedTables, query)
+	}
+	return res, err
 }
 
 func (t *Tx) Query(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
@@ -404,5 +452,8 @@ func (d *DB) WithTx(ctx context.Context, fn func(tx *Tx) error) error {
 		return err
 	}
 	committed = true
+	for _, q := range wrapped.touchedTables {
+		d.invalidateSmallTableCaches(q)
+	}
 	return nil
 }

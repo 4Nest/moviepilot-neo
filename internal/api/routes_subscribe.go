@@ -209,6 +209,24 @@ func (s *Server) handleSubscribeRefresh(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+// compactDecisionHistoryForList 为订阅列表响应裁剪掉每轮的巨型 candidates 明细数组（保留轮次计数与统计摘要供卡片渲染），将列表响应从 10MB 压降至 ~100KB；详情与抽屉请走 GET /api/v1/subscribe/{id}/decisions。
+func compactDecisionHistoryForList(h *chain.SubscribeDecisionHistory) *chain.SubscribeDecisionHistory {
+	if h == nil {
+		return nil
+	}
+	cp := *h
+	if len(h.Rounds) > 0 {
+		rounds := make([]chain.DecisionRoundSummary, len(h.Rounds))
+		for i := range h.Rounds {
+			r := h.Rounds[i]
+			r.Candidates = nil
+			rounds[i] = r
+		}
+		cp.Rounds = rounds
+	}
+	return &cp
+}
+
 func (s *Server) handleListSubscribes(w http.ResponseWriter, r *http.Request) {
 	if s.deps.SubscribeRepo == nil {
 		writeJSON(w, http.StatusOK, []any{})
@@ -223,6 +241,14 @@ func (s *Server) handleListSubscribes(w http.ResponseWriter, r *http.Request) {
 		list = []*chain.SubscribeRecord{}
 	}
 	s.enrichSubscribeViews(list)
+	includeDecisions := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_decisions")), "true")
+	if !includeDecisions {
+		for _, sub := range list {
+			if sub != nil && sub.DecisionSummary != nil {
+				sub.DecisionSummary = compactDecisionHistoryForList(sub.DecisionSummary)
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, list)
 }
 

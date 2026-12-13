@@ -237,10 +237,11 @@ type ExecuteOptions struct {
 	Deps         *ActionDeps
 	Locker       *RunLocker
 	OnStart      func()
-	StepCallback StepCallback
-	CancelToken  *CancelToken
-	FromBegin    bool // true 表示忽略旧 execution_state 从头执行，false 表示断点恢复
-	Logger       *slog.Logger
+	StepCallback     StepCallback
+	ProgressCallback func(action Action, completed bool) // 轻量进度回调：无需深拷贝 ActionContext 与 ExecutionState
+	CancelToken      *CancelToken
+	FromBegin        bool // true 表示忽略旧 execution_state 从头执行，false 表示断点恢复
+	Logger           *slog.Logger
 }
 
 // Engine 是面向 L4 / 外部装配层的无状态门面，持有默认注册表、依赖与按 workflow_id 的运行互斥锁。
@@ -279,6 +280,15 @@ func (e *Engine) Execute(ctx context.Context, wf *Workflow, fromBegin bool, cb S
 
 // ExecuteWithHooks 执行指定工作流并在获取运行锁后回调 onStart 以便调用方持久化运行态 'R'。
 func (e *Engine) ExecuteWithHooks(ctx context.Context, wf *Workflow, fromBegin bool, onStart func(), cb StepCallback) ExecuteResult {
+	return e.executeWithOptions(ctx, wf, fromBegin, onStart, cb, nil)
+}
+
+// ExecuteWithProgressHook 执行指定工作流并通过轻量回调上报节点进度，跳过每节点结束时的整树 JSON 深拷贝。
+func (e *Engine) ExecuteWithProgressHook(ctx context.Context, wf *Workflow, fromBegin bool, onStart func(), progressCB func(action Action, completed bool)) ExecuteResult {
+	return e.executeWithOptions(ctx, wf, fromBegin, onStart, nil, progressCB)
+}
+
+func (e *Engine) executeWithOptions(ctx context.Context, wf *Workflow, fromBegin bool, onStart func(), cb StepCallback, progressCB func(action Action, completed bool)) ExecuteResult {
 	token := NewCancelToken(ctx)
 	if wf != nil && wf.ID > 0 {
 		e.mu.Lock()
@@ -293,13 +303,14 @@ func (e *Engine) ExecuteWithHooks(ctx context.Context, wf *Workflow, fromBegin b
 		}()
 	}
 	return ExecuteWorkflow(ctx, wf, ExecuteOptions{
-		Registry:     e.Registry,
-		Deps:         e.Deps,
-		Locker:       e.Locker,
-		OnStart:      onStart,
-		StepCallback: cb,
-		CancelToken:  token,
-		FromBegin:    fromBegin,
+		Registry:         e.Registry,
+		Deps:             e.Deps,
+		Locker:           e.Locker,
+		OnStart:          onStart,
+		StepCallback:     cb,
+		ProgressCallback: progressCB,
+		CancelToken:      token,
+		FromBegin:        fromBegin,
 	})
 }
 
@@ -358,11 +369,12 @@ func ExecuteWorkflow(ctx context.Context, wf *Workflow, opts ExecuteOptions) Exe
 }
 
 type dagExecutor struct {
-	wf           *Workflow
-	registry     *Registry
-	deps         *ActionDeps
-	stepCallback StepCallback
-	cancelToken  *CancelToken
+	wf               *Workflow
+	registry         *Registry
+	deps             *ActionDeps
+	stepCallback     StepCallback
+	progressCallback func(action Action, completed bool)
+	cancelToken      *CancelToken
 	stateAccess  *StateAccess
 	logger       *slog.Logger
 	fromBegin    bool
@@ -525,6 +537,7 @@ func newDAGExecutor(wf *Workflow, opts ExecuteOptions) *dagExecutor {
 		registry:              opts.Registry,
 		deps:                  opts.Deps,
 		stepCallback:          opts.StepCallback,
+		progressCallback:      opts.ProgressCallback,
 		cancelToken:           opts.CancelToken,
 		stateAccess:           sa,
 		logger:                opts.Logger,
@@ -896,8 +909,13 @@ func (e *dagExecutor) onNodeComplete(action Action, res ActionResult, nodeElapse
 					"action", action.Type, "attempts", logAttempts, "span_ms", nodeElapsedMs)
 			}
 		}
-		if shouldCallback && e.stepCallback != nil {
-			e.stepCallback(action, cbCtx, cbState, cbCompleted)
+		if shouldCallback {
+			if e.progressCallback != nil {
+				e.progressCallback(action, cbCompleted)
+			}
+			if e.stepCallback != nil {
+				e.stepCallback(action, cbCtx, cbState, cbCompleted)
+			}
 		}
 	}()
 
@@ -952,8 +970,10 @@ func (e *dagExecutor) onNodeComplete(action Action, res ActionResult, nodeElapse
 		}
 		shouldCallback = true
 		cbCompleted = false
-		cbCtx = cloneViaJSON(e.ctx)
-		cbState = e.buildExecutionStateLocked()
+		if e.stepCallback != nil {
+			cbCtx = cloneViaJSON(e.ctx)
+			cbState = e.buildExecutionStateLocked()
+		}
 		return
 	}
 
@@ -974,8 +994,10 @@ func (e *dagExecutor) onNodeComplete(action Action, res ActionResult, nodeElapse
 
 	shouldCallback = true
 	cbCompleted = true
-	cbCtx = cloneViaJSON(e.ctx)
-	cbState = e.buildExecutionStateLocked()
+	if e.stepCallback != nil {
+		cbCtx = cloneViaJSON(e.ctx)
+		cbState = e.buildExecutionStateLocked()
+	}
 }
 
 func (e *dagExecutor) popDispatchableNodeLocked() string {
@@ -1240,11 +1262,21 @@ func (e *dagExecutor) buildActionRuntimeLocked(action Action) map[string]any {
 	if e.wf.ExecutionConfig != nil {
 		cfg = cloneViaJSON(e.wf.ExecutionConfig)
 	}
+	// 仅拷贝轻标量运行态，严禁嵌套 current_action_runtime 或大对象 last_outputs，彻底消除多层套娃膨胀
+	lightRT := make(map[string]any, 8)
+	for k, v := range e.ctx.RuntimeState {
+		switch k {
+		case "current_action_runtime", "last_outputs":
+			continue
+		default:
+			lightRT[k] = v
+		}
+	}
 	return map[string]any{
 		"workflow_id":      e.wf.ID,
 		"action_id":        action.ID,
 		"execution_config": cfg,
-		"runtime_state":    deepCloneMap(e.ctx.RuntimeState),
+		"runtime_state":    deepCloneMap(lightRT),
 	}
 }
 
@@ -1268,7 +1300,7 @@ func (e *dagExecutor) mergeContextPartitionsLocked(rc *ActionContext) {
 		e.ctx.WorkflowContext[k] = v
 	}
 	for k, v := range rc.RuntimeState {
-		if k == "node_states" || k == "attempts" || k == "errors" || k == "progress" || k == "finished_actions" || k == "running_tasks" {
+		if k == "node_states" || k == "attempts" || k == "errors" || k == "progress" || k == "finished_actions" || k == "running_tasks" || k == "current_action_runtime" || k == "last_outputs" {
 			continue
 		}
 		e.ctx.RuntimeState[k] = v

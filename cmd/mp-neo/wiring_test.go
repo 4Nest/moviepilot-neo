@@ -1544,11 +1544,11 @@ func TestSubscribeDecisionSanitizeHistoryLimitAndRefreshArray(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. 检查 GET /api/v1/subscribe/{id}/decisions 与 GET /api/v1/subscribe 返回均已脱敏且折叠空白
+	// 1. 检查 GET /api/v1/subscribe/{id}/decisions、/api/v1/subscribe/{id} 与 /api/v1/subscribe?include_decisions=true 返回均已脱敏且折叠空白
 	for _, ep := range []string{
 		"/api/v1/subscribe/" + strconv.FormatInt(subID, 10) + "/decisions",
 		"/api/v1/subscribe/" + strconv.FormatInt(subID, 10),
-		"/api/v1/subscribe",
+		"/api/v1/subscribe?include_decisions=true",
 	} {
 		resp := authReq(http.MethodGet, ep, nil)
 		bodyBytes, _ := io.ReadAll(resp.Body)
@@ -1567,6 +1567,16 @@ func TestSubscribeDecisionSanitizeHistoryLimitAndRefreshArray(t *testing.T) {
 		}
 		if !strings.Contains(bodyStr, "id=5566") {
 			t.Fatalf("接口 %s 脱敏应保留非敏感参数 id=5566: %s", ep, bodyStr)
+		}
+	}
+	// 1b. 默认列表 GET /api/v1/subscribe 裁剪巨型 candidates 明细数组（保留轮次统计摘要），避免 10MB 列表载荷膨胀
+	{
+		resp := authReq(http.MethodGet, "/api/v1/subscribe", nil)
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		bodyStr := string(bodyBytes)
+		if !strings.Contains(bodyStr, "r-san-1") || strings.Contains(bodyStr, "SUPERSECRET999") || strings.Contains(bodyStr, `"candidates":[`) {
+			t.Fatalf("默认 /api/v1/subscribe 应保留轮次摘要并裁剪 candidates 数组，实际=%s", bodyStr)
 		}
 	}
 

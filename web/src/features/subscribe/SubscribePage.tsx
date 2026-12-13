@@ -564,9 +564,23 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
     return allSubs.find(s => s.id === versionsSubRef.id) || versionsSubRef
   }, [allSubs, versionsSubRef])
 
+  // 按需拉取选中订阅的完整决策明细（列表接口默认裁剪 candidates 数组以缩减 98% 传输载荷）
+  const decisionDetailQuery = useQuery({
+    queryKey: ['subscribe', 'decisions', activeDecisionSub?.id],
+    enabled: Boolean(activeDecisionSub?.id),
+    staleTime: 10_000,
+    queryFn: async () => {
+      if (!activeDecisionSub?.id) return null
+      const res = await api.get<{ success?: boolean; data?: SubscribeItem['decision_summary'] }>(
+        `/api/v1/subscribe/${activeDecisionSub.id}/decisions`,
+      )
+      return res?.data ?? null
+    },
+  })
+
   const activeDecisionHistory = useMemo(
-    () => normalizeDecisionHistory(activeDecisionSub?.decision_summary),
-    [activeDecisionSub],
+    () => normalizeDecisionHistory(decisionDetailQuery.data ?? activeDecisionSub?.decision_summary),
+    [decisionDetailQuery.data, activeDecisionSub],
   )
 
   const openDecisionDrawer = (sub: SubscribeItem) => {

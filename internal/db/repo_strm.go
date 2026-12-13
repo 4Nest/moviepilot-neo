@@ -333,6 +333,10 @@ func (d *DB) UpsertStrmMediaInfo(ctx context.Context, info *domain.StrmMediaInfo
 		info.Container, info.RuntimeTicks, info.VideoRange, info.DVProfile, compressed,
 		info.ProbedSource, info.ProbeStatus, info.LastError, now,
 	)
+	if err == nil && strings.TrimSpace(info.MediaRelPath) != "" {
+		// 同步更新 strm_record.mediainfo_status 维护部分索引一致性
+		_, _ = d.Exec(ctx, `UPDATE strm_record SET mediainfo_status = ? WHERE media_rel_path = ?`, info.ProbeStatus, info.MediaRelPath)
+	}
 	return err
 }
 
@@ -412,20 +416,20 @@ func (d *DB) GetStrmByID(ctx context.Context, id int64) (*domain.StrmRecord, err
 	return r, err
 }
 
-// ListPendingMediaInfoStrms 查询尚未探测或未就绪 MediaInfo 缓存的 STRM 记录（供 P2 后台补全队列限速探测）。
+// ListPendingMediaInfoStrms 查询尚未探测或未就绪 MediaInfo 缓存的 STRM 记录（直接命中 strm_record 部分索引 ix_strm_record_pending_mi，消除 7 万行全表 Hash Join）。
 func (d *DB) ListPendingMediaInfoStrms(ctx context.Context, limit int) ([]domain.StrmRecord, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 20
 	}
 	q := `
-		SELECT r.id, r.strm_path, r.media_rel_path, r.storage_slug, r.remote_file_id, r.pick_code,
-		       r.share_code, r.share_receive_code, r.cloud_path, r.file_size, r.sha1, r.source,
-		       r.transfer_id, r.cloud_uploaded, r.play_ok_count, r.play_fail_count, r.last_play_at, r.updated_at
-		FROM strm_record r
-		LEFT JOIN strm_mediainfo_cache c ON c.media_rel_path = r.media_rel_path AND r.media_rel_path != ''
-		WHERE (r.pick_code != '' OR (r.share_code != '' AND r.remote_file_id != ''))
-		  AND (c.probe_status IS NULL OR c.probe_status = 'pending')
-		ORDER BY r.updated_at DESC
+		SELECT id, strm_path, media_rel_path, storage_slug, remote_file_id, pick_code,
+		       share_code, share_receive_code, cloud_path, file_size, sha1, source,
+		       transfer_id, cloud_uploaded, play_ok_count, play_fail_count, last_play_at, updated_at
+		FROM strm_record
+		WHERE mediainfo_status = 'pending'
+		  AND media_rel_path != ''
+		  AND (pick_code != '' OR (share_code != '' AND remote_file_id != ''))
+		ORDER BY updated_at DESC
 		LIMIT ?
 	`
 	rows, err := d.Query(ctx, q, limit)
@@ -441,6 +445,50 @@ func (d *DB) ListPendingMediaInfoStrms(ctx context.Context, limit int) ([]domain
 		}
 		if r != nil {
 			out = append(out, *r)
+		}
+	}
+	return out, rows.Err()
+}
+
+// LoadAllStrmRecords 一次性批量加载全部 STRM 记录（供全盘审计内存 HashMap 差集比对，将 3.5 万次 N+1 查询降为 1 次）。
+func (d *DB) LoadAllStrmRecords(ctx context.Context) ([]domain.StrmRecord, error) {
+	rows, err := d.Query(ctx, `SELECT `+strmRecordCols+` FROM strm_record`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]domain.StrmRecord, 0, 1024)
+	for rows.Next() {
+		r, serr := scanStrmRecord(rows)
+		if serr != nil {
+			return nil, serr
+		}
+		if r != nil {
+			out = append(out, *r)
+		}
+	}
+	return out, rows.Err()
+}
+
+// LoadAllCloudFileCache 一次性批量加载指定存储全部非目录云盘文件缓存（供全盘审计内存 Map 比对）。
+func (d *DB) LoadAllCloudFileCache(ctx context.Context, storageSlug string) ([]CloudFileCacheRecord, error) {
+	rows, err := d.Query(ctx, `
+		SELECT `+cloudFileCacheCols+`
+		FROM cloud_file_cache
+		WHERE storage_slug = ? AND is_dir = ?
+	`, storageSlug, false)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]CloudFileCacheRecord, 0, 1024)
+	for rows.Next() {
+		c, serr := scanCloudFileCache(rows)
+		if serr != nil {
+			return nil, serr
+		}
+		if c != nil {
+			out = append(out, *c)
 		}
 	}
 	return out, rows.Err()
