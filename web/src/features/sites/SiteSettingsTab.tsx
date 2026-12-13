@@ -92,7 +92,6 @@ export function SiteSettingsTab({
   const [ccKey, setCcKey] = useState('')
   const [ccPassword, setCcPassword] = useState('')
   const [ccInterval, setCcInterval] = useState(1440)
-  const [ccEnableLocal, setCcEnableLocal] = useState(false)
   const [ccOnlyOnInvalid, setCcOnlyOnInvalid] = useState(true)
   const [globalUa, setGlobalUa] = useState('')
   const [failThreshold, setFailThreshold] = useState(3)
@@ -113,7 +112,6 @@ export function SiteSettingsTab({
     setCcKey(String(env.COOKIECLOUD_KEY ?? ''))
     setCcPassword(String(env.COOKIECLOUD_PASSWORD ?? ''))
     setCcInterval(Number(env.COOKIECLOUD_INTERVAL) || 1440)
-    setCcEnableLocal(Boolean(env.COOKIECLOUD_ENABLE_LOCAL))
     setGlobalUa(String(env.USER_AGENT ?? ''))
   }, [envQ.data])
 
@@ -170,7 +168,7 @@ export function SiteSettingsTab({
           COOKIECLOUD_KEY: ccKey.trim(),
           COOKIECLOUD_PASSWORD: ccPassword,
           COOKIECLOUD_INTERVAL: Math.max(5, ccInterval || 1440),
-          COOKIECLOUD_ENABLE_LOCAL: ccEnableLocal,
+          COOKIECLOUD_ONLY_ON_INVALID: ccOnlyOnInvalid,
           USER_AGENT: globalUa.trim(),
         }),
         api.post<unknown>('system/setting/SiteNetwork', {
@@ -344,11 +342,7 @@ export function SiteSettingsTab({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <label className="mp-switch-card flex items-center justify-between min-h-[38px] px-3.5 cursor-pointer select-none">
-                <span className="text-xs font-medium text-[var(--fg-primary)]">启用内置本地 CookieCloud 服务</span>
-                <Switch checked={ccEnableLocal} onCheckedChange={setCcEnableLocal} />
-              </label>
+            <div>
               <label className="mp-switch-card flex items-center justify-between min-h-[38px] px-3.5 cursor-pointer select-none">
                 <span className="text-xs font-medium text-[var(--fg-primary)]">仅在 Cookie 失效时同步覆盖</span>
                 <Switch checked={ccOnlyOnInvalid} onCheckedChange={setCcOnlyOnInvalid} />

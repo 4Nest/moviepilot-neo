@@ -854,6 +854,32 @@ html[data-privacy="true"] .mp-privacy-block:focus-within {
   }
 }
 
+/* 窄屏视口同步放大 NumberInput 步进触控热区，兼顾触屏设备与移动浏览器仿真 */
+@media (max-width: 767px) {
+  .mp-number-input {
+    min-height: 40px;
+  }
+
+  .mp-number-input-stack {
+    flex-direction: row-reverse;
+    width: auto;
+  }
+
+  .mp-number-input-stack > button {
+    width: 36px;
+    min-height: 38px;
+    border-top: 0;
+  }
+
+  .mp-number-input-stack > button + button {
+    border-right: 1px solid var(--mp-hairline);
+  }
+
+  .mp-number-input-step {
+    width: 40px;
+  }
+}
+
 /* iOS 26 Standalone PWA 适配：
    1. 为顶部灵动岛与 Liquid Glass 状态栏渐变模糊留出额外 6px 缓冲，彻底杜绝顶栏被模糊遮挡；
    2. 锁定纵轴 overscroll 避免橡皮筋回弹拖出顶栏外露色带。 */

@@ -200,7 +200,7 @@ export function SiteCard({
                   target="_blank"
                   rel="noreferrer"
                   onClick={e => e.stopPropagation()}
-                  className="text-[11.5px] font-mono text-[var(--fg-muted)] hover:text-[var(--fg-primary)] truncate transition-colors mp-privacy"
+                  className="mp-touch-target text-[11.5px] font-mono text-[var(--fg-muted)] hover:text-[var(--fg-primary)] truncate transition-colors mp-privacy"
                   title={site.url}
                 >
                   {displayHost}
@@ -277,7 +277,7 @@ export function SiteCard({
           {!sortMode && (
             <div
               onClick={e => e.stopPropagation()}
-              className="hidden sm:flex [@media(hover:none)]:!hidden items-center gap-0.5 px-1 py-1 rounded-lg bg-[var(--bg-elevated)]/96 border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] absolute right-2 top-1/2 -translate-y-1/2 opacity-0 translate-y-[-44%] pointer-events-none group-hover:opacity-100 group-hover:-translate-y-1/2 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:-translate-y-1/2 group-focus-within:pointer-events-auto transition-all duration-150 motion-reduce:transition-none"
+              className="hidden sm:flex [@media(hover:none)]:!hidden items-center gap-0.5 px-1 py-1 rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] absolute right-2 top-1/2 -translate-y-1/2 opacity-0 translate-y-[-44%] pointer-events-none group-hover:opacity-100 group-hover:-translate-y-1/2 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:-translate-y-1/2 group-focus-within:pointer-events-auto transition-all duration-150 motion-reduce:transition-none"
             >
               <Button
                 size="icon-sm"

@@ -2349,9 +2349,9 @@ export default function SettingsPage() {
     return map
   }, [filterProfiles])
 
-  // 全局配置搜索跳板框（挂载于 HeaderTab 右侧 append，高 32px）
+  // 全局配置搜索跳板框（挂载于 HeaderTab 右侧 append，高 32px；移动端占满整行不截断）
   const searchJumpAppend = (
-    <div ref={searchBoxRef} className="relative w-44 sm:w-60">
+    <div ref={searchBoxRef} className="relative w-full sm:w-60">
       <Search className="h-3.5 w-3.5 text-[var(--fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
       <input
         type="text"
