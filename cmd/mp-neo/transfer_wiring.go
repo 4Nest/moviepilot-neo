@@ -1410,6 +1410,37 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			}
 			episodes = extractEpisodesFromParsed(parsed)
 
+			// 若该种子绑定了配置「集数偏移（EpisodeOffset）」的剧集订阅（典型如 S02+ 番剧延续绝对集数 - 11 / - 25），
+			// 在渲染标准入库路径与回消订阅前自动应用偏移，避免落盘成 S02E11 导致命名错位与缺集无法回消。
+			if boundType == domain.MediaTypeTV && !isSpecialExtra && leaseSub != nil &&
+				strings.TrimSpace(leaseSub.EpisodeOffset) != "" && len(episodes) > 0 {
+				alreadySeasonLocal := parsed.BeginSeason != nil &&
+					leaseSub.Season > 0 &&
+					*parsed.BeginSeason == leaseSub.Season &&
+					leaseSub.TotalEpisode > 0 &&
+					episodes[len(episodes)-1] <= leaseSub.TotalEpisode
+				if !alreadySeasonLocal {
+					if mapped := chain.ApplyEpisodeOffset(leaseSub.EpisodeOffset, episodes); len(mapped) > 0 {
+						episodes = mapped
+						bEp := mapped[0]
+						parsed.BeginEpisode = &bEp
+						if len(mapped) > 1 {
+							eEp := mapped[len(mapped)-1]
+							parsed.EndEpisode = &eEp
+						} else {
+							parsed.EndEpisode = nil
+						}
+						parsed.EpisodeList = append([]int(nil), mapped...)
+						parsed.TotalEpisode = len(mapped)
+						if leaseSub.Season > 0 {
+							season = leaseSub.Season
+							sn := season
+							parsed.BeginSeason = &sn
+						}
+					}
+				}
+			}
+
 			if len(matchedLeases) > 0 {
 				subID = matchedLeases[0].Key.SubscribeID
 				versionID = matchedLeases[0].Key.VersionID

@@ -4600,7 +4600,8 @@ func evalEpisodeOffsetFormula(expr string, ep int) (int, bool) {
 	return val, true
 }
 
-func applyEpisodeOffset(expr string, eps []int) []int {
+// ApplyEpisodeOffset 对原始集号列表应用订阅集数偏移公式（如 EP-10 / EP+1 / 2*EP-1），过滤非正数并去重升序返回。
+func ApplyEpisodeOffset(expr string, eps []int) []int {
 	if strings.TrimSpace(expr) == "" || len(eps) == 0 {
 		return eps
 	}
@@ -4616,6 +4617,10 @@ func applyEpisodeOffset(expr string, eps []int) []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+func applyEpisodeOffset(expr string, eps []int) []int {
+	return ApplyEpisodeOffset(expr, eps)
 }
 
 var (
@@ -5073,7 +5078,7 @@ func textExplicitlyMentionsSeason(text string, season int) bool {
 		6: "六", 7: "七", 8: "八", 9: "九", 10: "十",
 	}
 	patterns := []string{
-		fmt.Sprintf(`(?i)\bS0?%d\b`, season),
+		fmt.Sprintf(`(?i)(?:^|[^A-Za-z0-9])S0?%d(?:$|[^A-Za-z0-9]|E\d)`, season),
 		fmt.Sprintf(`(?i)\bSeason[\s._-]*0?%d\b`, season),
 		fmt.Sprintf(`第\s*0?%d\s*[季部]`, season),
 	}
@@ -5088,6 +5093,30 @@ func textExplicitlyMentionsSeason(text string, season int) bool {
 	return false
 }
 
+func extractRawParsedEpisodes(parsed *domain.ParsedMedia) []int {
+	if parsed == nil {
+		return nil
+	}
+	if len(parsed.EpisodeList) > 0 {
+		out := append([]int(nil), parsed.EpisodeList...)
+		sort.Ints(out)
+		return out
+	}
+	if parsed.BeginEpisode != nil && *parsed.BeginEpisode > 0 {
+		start := *parsed.BeginEpisode
+		end := start
+		if parsed.EndEpisode != nil && *parsed.EndEpisode >= start {
+			end = *parsed.EndEpisode
+		}
+		out := make([]int, 0, end-start+1)
+		for ep := start; ep <= end; ep++ {
+			out = append(out, ep)
+		}
+		return out
+	}
+	return nil
+}
+
 func checkSeasonOnly(sub *SubscribeRecord, tor domain.TorrentInfo, parsed *domain.ParsedMedia) (bool, string) {
 	if sub == nil || sub.Type != domain.MediaTypeTV || parsed == nil {
 		return true, ""
@@ -5096,6 +5125,29 @@ func checkSeasonOnly(sub *SubscribeRecord, tor domain.TorrentInfo, parsed *domai
 	if !isS00Sub && sub.Season <= 0 {
 		return true, ""
 	}
+	full := tor.Title + " " + tor.Description
+	hasEpisodeOffset := strings.TrimSpace(sub.EpisodeOffset) != ""
+	// 当 S02+ 订阅配置了实质性的绝对集数归位偏移（典型如 EP-10 / -12 / -24，使原始绝对集数向下映射至本季有效正集号 1 <= mapped < rawEp）时，
+	// 放行未标注季号的绝对集数候选；同时严格拦截恒等/零偏移（如 EP+0）、前季旧集（mapped <= 0）以及无集号合集。
+	canMatchByAbsoluteEpisodeOffset := func() bool {
+		if !hasEpisodeOffset || sub.Season <= 1 {
+			return false
+		}
+		rawEps := extractRawParsedEpisodes(parsed)
+		if len(rawEps) == 0 {
+			return false
+		}
+		for _, rawEp := range rawEps {
+			mapped, ok := evalEpisodeOffsetFormula(sub.EpisodeOffset, rawEp)
+			if !ok {
+				return false
+			}
+			if mapped >= 1 && mapped < rawEp {
+				return true
+			}
+		}
+		return false
+	}
 	if parsed.BeginSeason != nil && *parsed.BeginSeason >= 0 {
 		startS := *parsed.BeginSeason
 		endS := startS
@@ -5103,11 +5155,13 @@ func checkSeasonOnly(sub *SubscribeRecord, tor domain.TorrentInfo, parsed *domai
 			endS = *parsed.EndSeason
 		}
 		if sub.Season < startS || sub.Season > endS {
+			if startS == 1 && endS == 1 && !textExplicitlyMentionsSeason(full, 1) && canMatchByAbsoluteEpisodeOffset() {
+				return true, ""
+			}
 			return false, fmt.Sprintf("季号不匹配（订阅 S%02d，候选 S%02d）", sub.Season, startS)
 		}
 		return true, ""
 	}
-	full := tor.Title + " " + tor.Description
 	if isS00Sub {
 		if !textExplicitlyMentionsSeason(full, 0) {
 			return false, "候选未标注 S00/特别篇，与 S00 特别篇订阅不符"
@@ -5115,6 +5169,9 @@ func checkSeasonOnly(sub *SubscribeRecord, tor domain.TorrentInfo, parsed *domai
 		return true, ""
 	}
 	if sub.Season > 1 && !textExplicitlyMentionsSeason(full, sub.Season) {
+		if canMatchByAbsoluteEpisodeOffset() {
+			return true, ""
+		}
 		return false, fmt.Sprintf("候选未标注季号（默认视为 S01，与订阅 S%02d 不符）", sub.Season)
 	}
 	return true, ""
