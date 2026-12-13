@@ -280,7 +280,7 @@ var (
 	reLeechingText = regexp.MustCompile(`(?i)(?:当前下载数|當前下載數|当前下载|當前下載|下载数|下載數|下载中|下載中|Torrents\s*leeching|Leeching)\]?\s*[:：]?\s*([\d,]+)`)
 	reUnreadText   = regexp.MustCompile(`(?i)(?:未读消息|未讀消息|新短讯|新短訊|Unread)\]?\s*[:：]?\s*([\d,]+)`)
 	reLevelText    = regexp.MustCompile(`(?i)(?:等级|等級|用户组|用戶組|Class|Level)\]?\s*[:：]?\s*([A-Za-z0-9_\-\s\p{Han}]{2,24})`)
-	reUsernameHTML = regexp.MustCompile(`userdetails\.php\?id=\d+[^>]*>(?:<[^>]+>)*([^<]{1,40})`)
+	reUsernameHTML = regexp.MustCompile(`userdetails\.php\?id=\d+(?:["']|\s)[^>]*>(?:<[^>]+>)*([^<]{1,40})`)
 	reScriptStyle  = regexp.MustCompile(`(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)>`)
 	reImgAltTitle  = regexp.MustCompile(`(?i)<img\b[^>]*?\b(?:title|alt)="([^"]{1,32})"[^>]*>`)
 	reHTMLTags     = regexp.MustCompile(`<[^>]+>`)
@@ -298,7 +298,7 @@ var (
 func extractUserbarSection(cleanHTML string) string {
 	for _, marker := range []string{`id="info_block"`, `id='info_block'`, `id="user-info-scroll"`, `class="site-userbar`} {
 		if idx := strings.Index(cleanHTML, marker); idx >= 0 {
-			start := max(0, idx-400)
+			start := max(0, idx-1200)
 			end := min(len(cleanHTML), idx+8000)
 			return cleanHTML[start:end]
 		}
