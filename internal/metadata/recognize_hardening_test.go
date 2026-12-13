@@ -125,3 +125,69 @@ func TestRecognizeEngine_SequelTypeAndYearHardening(t *testing.T) {
 		t.Fatalf("简体片名应自动生成安全繁体回退搜索词，实际 fallbacks=%v", fallbacks)
 	}
 }
+
+func TestRecognizeEngine_RomajiPlaceholderCannotHijackCanonicalAnime(t *testing.T) {
+	// 复现真实线上故障：搜索日漫罗马音 "Kimi ga Shinu made Koi wo Shitai" (2026) 时，
+	// TMDB 返回无年份/无海报/0 投票的野鸡重复条目 #338046（标题恰好字面等于罗马音）与真正主条目 #285574《与你相恋到生命尽头》(2026)，
+	// 引擎绝不可因 #338046 标题精确匹配触发早停，必须通过 alternative_titles 核验正确命中 #285574。
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/search/tv"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{
+						"id":                338046,
+						"name":              "Kimi ga Shinu made Koi wo Shitai",
+						"original_name":     "Kimi ga Shinu made Koi wo Shitai",
+						"first_air_date":    "",
+						"poster_path":       "",
+						"vote_count":        0,
+						"original_language": "pt",
+						"origin_country":    []string{"BR"},
+					},
+					{
+						"id":                285574,
+						"name":              "与你相恋到生命尽头",
+						"original_name":     "きみが死ぬまで恋をしたい",
+						"first_air_date":    "2026-07-04",
+						"poster_path":       "/poster-285574.jpg",
+						"vote_count":        20,
+						"vote_average":      8.2,
+						"original_language": "ja",
+						"origin_country":    []string{"JP"},
+					},
+				},
+			})
+		case strings.Contains(r.URL.Path, "/tv/285574/alternative_titles"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"iso_3166_1": "JP", "title": "Kimi ga Shinu made Koi wo Shitai"},
+					{"iso_3166_1": "US", "title": "I Want to Love You Till Your Dying Day"},
+				},
+			})
+		case strings.Contains(r.URL.Path, "/tv/338046/alternative_titles"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+		}
+	}))
+	defer srv.Close()
+
+	tmdbCli := NewTMDBClient(TMDBConfig{APIKeyOrToken: "0123456789abcdef0123456789abcdef", BaseURL: srv.URL + "/3", HTTPClient: srv.Client()})
+	agg := NewAggregator(AggregatorConfig{TMDB: tmdbCli})
+	best, err := agg.resolveBestTMDBCandidate(context.Background(), ScrapeQuery{
+		Title:         "Kimi Ga Shinu Made Koi Wo Shitai",
+		ENName:        "Kimi Ga Shinu Made Koi Wo Shitai",
+		Year:          "2026",
+		Season:        1,
+		MediaType:     domain.MediaTypeTV,
+		RecognizeMode: true,
+	})
+	if err != nil || best == nil {
+		t.Fatalf("期望识别成功，实际 best=%+v err=%v", best, err)
+	}
+	if best.TMDBID != 285574 {
+		t.Fatalf("无年份无海报占位条目 #338046 不得劫持正式主条目 #285574，实际=%d (%s)", best.TMDBID, best.Title)
+	}
+}

@@ -500,9 +500,11 @@ func scoreDiscoverCandidate(it DiscoverItem, normKeywords []string, extraAliases
 		total -= 12.0
 	}
 
-	// 2. 年份匹配分（完整兼容续季 S02+ 播出年 >= 首播年，强化电影跨年惩罚防止高人气老片反杀新片！）
+	// 2. 年份匹配分（完整兼容续季 S02+ 播出年 >= 首播年，强化电影跨年惩罚；明确带年份时惩罚无年份空壳占位条目）
 	candYear, _ := strconv.Atoi(extractYearStr(it.Year))
-	if wantYear > 0 && candYear > 0 {
+	if wantYear > 0 && candYear == 0 {
+		total -= 4.0
+	} else if wantYear > 0 && candYear > 0 {
 		diff := candYear - wantYear
 		absDiff := diff
 		if absDiff < 0 {
@@ -558,6 +560,9 @@ func scoreDiscoverCandidate(it DiscoverItem, normKeywords []string, extraAliases
 	}
 	if it.PosterPath != "" {
 		total += 0.5
+	} else if it.VoteCount == 0 {
+		// 既无海报又零投票的典型 TMDB 未完善空壳/重复占位条目扣分，避免字面命中罗马音反杀正式主条目
+		total -= 3.0
 	}
 	return total, titleScore
 }
@@ -656,11 +661,43 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 		return best, bestScore, bestTitleScore
 	}
 
+	isWeakPlaceholder := func(it *DiscoverItem) bool {
+		if it == nil {
+			return false
+		}
+		if wantYear > 0 && extractYearStr(it.Year) == "" {
+			return true
+		}
+		return it.PosterPath == "" && it.VoteCount == 0
+	}
+
+	hasRicherPeer := func(best *DiscoverItem) bool {
+		if best == nil || len(pool) <= 1 {
+			return false
+		}
+		for _, slot := range pool {
+			if slot.item.TMDBID == best.TMDBID && slot.item.Type == best.Type {
+				continue
+			}
+			if wantType != "" && wantType != domain.MediaTypeUnknown && slot.item.Type != wantType {
+				continue
+			}
+			if !isWeakPlaceholder(&slot.item) {
+				return true
+			}
+		}
+		return false
+	}
+
 	isConfidentEarlyStop := func(best *DiscoverItem, sc, ts float64) bool {
 		if best == nil || ts < 18 || sc < 24 {
 			return false
 		}
 		if wantType != "" && wantType != domain.MediaTypeUnknown && best.Type != wantType {
+			return false
+		}
+		// 若当前领先者缺年份或属于无海报/零投票空壳占位，且池中仍有更完整候选，禁止早停截胡官方别名核验
+		if isWeakPlaceholder(best) && (wantYear > 0 || hasRicherPeer(best)) {
 			return false
 		}
 		if wantType == domain.MediaTypeMovie && wantYear > 0 {
@@ -867,11 +904,12 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 		wg.Wait()
 	}
 
-	// 若已有候选但标题尚未命中官方别名，优先核验 alternative_titles（避免无谓回退 /search/multi）
+	// 若已有候选但标题尚未命中官方别名，或当前领先者为缺年份/无海报零投票占位条目而池中存在更完整候选，
+	// 优先核验高潜候选的 alternative_titles（如日漫主条目的官方罗马音别名），防止空壳占位条目反杀正主
 	if !aborted {
-		if _, _, ts := pickFromPool(); len(pool) > 0 && ts < 8 {
+		if curBest, _, ts := pickFromPool(); len(pool) > 0 && (ts < 8 || (isWeakPlaceholder(curBest) && hasRicherPeer(curBest))) {
 			enrichAltTitles()
-			if best, sc, bts := pickFromPool(); best != nil && bts >= 18 && sc >= 24 {
+			if best, sc, bts := pickFromPool(); best != nil && bts >= 18 && sc >= 24 && !isWeakPlaceholder(best) {
 				return best, "", nil
 			}
 		}
@@ -899,10 +937,10 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 		}
 	}
 
-	// 若官方别名核验后仍未命中有效标题匹配，且查询含非 CJK 罗马音且非明确电影，通过 AniList / Bangumi 桥接原名与译名
+	// 若官方别名核验后仍未命中有效标题匹配（或仅命中空壳占位），且查询含非 CJK 罗马音且非明确电影，通过 AniList / Bangumi 桥接原名与译名
 	bangumiSearchedKW := ""
 	if !aborted && searchCalls < maxSearchCalls {
-		if _, _, ts := pickFromPool(); ts < 8 && wantType != domain.MediaTypeMovie && (a.anilist != nil || a.bangumi != nil) {
+		if curBest, _, ts := pickFromPool(); (ts < 8 || isWeakPlaceholder(curBest)) && wantType != domain.MediaTypeMovie && (a.anilist != nil || a.bangumi != nil) {
 			asciiPrimary := ""
 			for _, kw := range keywords {
 				if isASCII(kw) {
