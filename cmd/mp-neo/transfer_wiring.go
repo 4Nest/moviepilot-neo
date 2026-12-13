@@ -365,9 +365,17 @@ type strmWriterAdapter struct {
 	writer *strm.Writer
 }
 
-var _ chain.StrmWriter = (*strmWriterAdapter)(nil)
+var (
+	_ chain.StrmWriter      = (*strmWriterAdapter)(nil)
+	_ chain.StrmForceWriter = (*strmWriterAdapter)(nil)
+	_ chain.StrmDeleter     = (*strmWriterAdapter)(nil)
+)
 
 func (w *strmWriterAdapter) WriteAtomicStrm(ctx context.Context, targetStrmPath string, rec *domain.StrmRecord) error {
+	return w.WriteAtomicStrmForce(ctx, targetStrmPath, rec, false)
+}
+
+func (w *strmWriterAdapter) WriteAtomicStrmForce(ctx context.Context, targetStrmPath string, rec *domain.StrmRecord, forceOverwrite bool) error {
 	if w == nil || w.writer == nil {
 		return errors.New("strm.Writer 未初始化")
 	}
@@ -392,8 +400,16 @@ func (w *strmWriterAdapter) WriteAtomicStrm(ctx context.Context, targetStrmPath 
 		Source:           rec.Source,
 		TransferID:       rec.TransferID,
 		CloudUploaded:    rec.CloudUploaded,
+		ForceOverwrite:   forceOverwrite,
 	})
 	return err
+}
+
+func (w *strmWriterAdapter) SafeDeleteStrm(ctx context.Context, strmPath string) error {
+	if w == nil || w.writer == nil {
+		return errors.New("strm.Writer 未初始化")
+	}
+	return w.writer.SafeDeleteStrm(ctx, strmPath)
 }
 
 // ==================== 4. 115 云端整理执行器适配器 ====================

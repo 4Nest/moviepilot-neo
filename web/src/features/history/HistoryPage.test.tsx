@@ -170,28 +170,47 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     fireEvent.click(screen.getByRole('button', { name: /重新整理/ }))
 
     const dialog = await screen.findByRole('dialog')
-    // 批量重新整理不沿用首条旧 TMDB ID、季号与集数
+    // 批量重新整理不沿用首条旧 TMDB ID、季号与集数，默认开启「清理原目标」
     expect(within(dialog).queryByDisplayValue('338046')).toBeNull()
     expect(within(dialog).queryByDisplayValue('01')).toBeNull()
+    const cleanupLabel = within(dialog).getByText('清理原目标')
+    expect(cleanupLabel).toBeTruthy()
     // 多文件右栏采用独立「实时预览 / 待整理 (2)」标签页，点击可完整查看待整理清单
     const queueTab = within(dialog).getByRole('tab', { name: /待整理 \(2\)/ })
     fireEvent.click(queueTab)
     expect(within(dialog).getByTestId('reorganize-queue-list')).toBeTruthy()
     expect(within(dialog).getByText('Show.S01E02.mkv')).toBeTruthy()
 
-    // 点击「加入整理队列」以 background: true 后台整理，提交时不锁死旧 ID
+    // 点击「加入整理队列」以 background: true + cleanup_old_dest: true 后台整理，提交时不锁死旧 ID
     fireEvent.click(within(dialog).getByRole('button', { name: /加入整理队列/ }))
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith(
         'transfer/manual',
         expect.objectContaining({
           background: true,
+          cleanup_old_dest: true,
           tmdbid: undefined,
           media_id: undefined,
           season: undefined,
           episodes: undefined,
           episode_detail: undefined,
           logids: [301, 302],
+        }),
+      )
+    })
+
+    // 再次打开弹窗并关闭「清理原目标」，验证透传 cleanup_old_dest: false
+    fireEvent.click(screen.getAllByRole('checkbox')[1])
+    fireEvent.click(screen.getByRole('button', { name: /重新整理/ }))
+    const dialog2 = await screen.findByRole('dialog')
+    fireEvent.click(within(dialog2).getByText('清理原目标'))
+    fireEvent.click(within(dialog2).getByRole('button', { name: /执行整理/ }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenLastCalledWith(
+        'transfer/manual',
+        expect.objectContaining({
+          cleanup_old_dest: false,
+          reorganize: true,
         }),
       )
     })

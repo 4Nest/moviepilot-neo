@@ -403,6 +403,7 @@ export function ReorganizeDialog({
   const [libraryCategoryFolder, setLibraryCategoryFolder] = useState(true)
   const [scrapeEnabled, setScrapeEnabled] = useState(true)
   const [fromHistory, setFromHistory] = useState(false)
+  const [cleanupOldDest, setCleanupOldDest] = useState(true)
   const [dryRunOnlyFailed, setDryRunOnlyFailed] = useState(false)
   const [posterBroken, setPosterBroken] = useState(false)
 
@@ -486,6 +487,7 @@ export function ReorganizeDialog({
       setLibraryCategoryFolder(true)
       setScrapeEnabled(true)
       setFromHistory(true)
+      setCleanupOldDest(true)
     } else {
       setTargetStorage(defaultStorage)
       setTargetPath(defaultTargetPath)
@@ -504,6 +506,7 @@ export function ReorganizeDialog({
       setLibraryCategoryFolder(true)
       setScrapeEnabled(true)
       setFromHistory(false)
+      setCleanupOldDest(false)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, isFromHistory, isBatchHistory, historySeedKey, itemsSeedKey, defaultStorage, defaultTargetPath, defaultTmdbId, defaultMediaType])
@@ -720,6 +723,7 @@ export function ReorganizeDialog({
         scrape: scrapeEnabled,
         from_history: fromHistory,
         reorganize: isFromHistory,
+        cleanup_old_dest: isFromHistory ? cleanupOldDest : undefined,
         background: !preview && background ? true : undefined,
         preview,
         dry_run: preview,
@@ -1120,6 +1124,15 @@ export function ReorganizeDialog({
                     <span>从历史记录读取</span>
                     <Switch checked={fromHistory} onCheckedChange={setFromHistory} />
                   </label>
+                  {isFromHistory && (
+                    <label
+                      className="flex items-center justify-between gap-2 text-xs text-[var(--fg-secondary)] cursor-pointer"
+                      title="成功后删除旧目标与旧 STRM"
+                    >
+                      <span>清理原目标</span>
+                      <Switch checked={cleanupOldDest} onCheckedChange={setCleanupOldDest} />
+                    </label>
+                  )}
                 </div>
 
                 {/* 组 4：低频高级参数按需折叠（偏移 / 格式 / 分卷 / 最小体积），默认不挤占首屏 */}

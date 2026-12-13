@@ -63,10 +63,23 @@ type TransferTask struct {
 	ServerName               string                  `json:"server_name,omitempty"`
 	TransferSource           string                  `json:"transfer_source,omitempty"` // organize | life_event | share_mount
 	StagingPrefixes          []string                `json:"staging_prefixes,omitempty"` // 禁止对其生成 STRM 的中转源目录（默认 /BT, /AnimeBT）
-	NonRapidStrategyOverride domain.NonRapidStrategy `json:"non_rapid_strategy,omitempty"` // 可选：单次整理覆写 115 非秒传策略
-	AsyncUpload              bool                    `json:"async_upload,omitempty"`       // 为 true 时未命中秒传即转后台异步队列并返回 Queued
-	ReplaceLogIDs            []int64                 `json:"replace_log_ids,omitempty"`    // 重新整理完成后需额外清理的旧历史 ID
-	ReplaceCloudFileID       string                  `json:"-"`                            // 覆盖洗版前云端旧文件 ID，新版本成功落盘后删除以防同名双份残留
+	NonRapidStrategyOverride domain.NonRapidStrategy  `json:"non_rapid_strategy,omitempty"` // 可选：单次整理覆写 115 非秒传策略
+	AsyncUpload              bool                     `json:"async_upload,omitempty"`       // 为 true 时未命中秒传即转后台异步队列并返回 Queued
+	ReplaceLogIDs            []int64                  `json:"replace_log_ids,omitempty"`    // 重新整理完成后需额外清理的旧历史 ID
+	ReplaceCloudFileID       string                   `json:"-"`                            // 覆盖洗版前云端旧文件 ID，新版本成功落盘后删除以防同名双份残留
+	ReplaceOldTargets        []ReplacedTargetSnapshot `json:"-"`                            // 重新整理前记录的旧目标快照，仅在新目标成功落盘后按需安全清理
+	ForceStrmOverwrite       bool                     `json:"-"`                            // 同路径重新整理或覆写时强制重写 .strm 文件
+}
+
+// ReplacedTargetSnapshot 描述重新整理前旧历史对应的物理/云端目标与 STRM 快照（先新后旧防丢片）。
+type ReplacedTargetSnapshot struct {
+	LogID        int64  `json:"log_id,omitempty"`
+	Dest         string `json:"dest,omitempty"`
+	DestStorage  string `json:"dest_storage,omitempty"`
+	RemoteFileID string `json:"remote_file_id,omitempty"`
+	CloudPath    string `json:"cloud_path,omitempty"`
+	StrmPath     string `json:"strm_path,omitempty"`
+	AdoptedAsSrc bool   `json:"adopted_as_src,omitempty"` // 2A 降级接管：源文件已缺失，改用本旧目标作为本次上传源
 }
 
 // CompanionFile 表示需随主视频文件同步改名/移动的伴生字幕或元数据文件。
@@ -236,6 +249,21 @@ type TransferHistoryDeleter interface {
 // StrmWriter 抽象原子 .strm 写入（由 L4 注入 internal/strm）。
 type StrmWriter interface {
 	WriteAtomicStrm(ctx context.Context, strmPath string, rec *domain.StrmRecord) error
+}
+
+// StrmForceWriter 是 StrmWriter 的可选增强接口，支持在同路径重新整理时透传 ForceOverwrite 强制覆写 .strm。
+type StrmForceWriter interface {
+	WriteAtomicStrmForce(ctx context.Context, strmPath string, rec *domain.StrmRecord, forceOverwrite bool) error
+}
+
+// StrmDeleter 是 StrmWriter 的可选增强接口，用于重新整理完成后安全删除旧 .strm 文件与关联索引（严格保护伴生字幕）。
+type StrmDeleter interface {
+	SafeDeleteStrm(ctx context.Context, strmPath string) error
+}
+
+// CloudFileCacheDeleter 是 StrmStore 的可选增强接口，删除 115 旧文件后同步清理 cloud_file_cache。
+type CloudFileCacheDeleter interface {
+	DeleteCloudFileCache(ctx context.Context, storageSlug, remoteFileID string) error
 }
 
 // LocalMediaProber 抽象本地 5ms 快速媒体头探测（由 L4 注入 internal/metainfo/probe.go）。
@@ -814,6 +842,21 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 				}
 			}
 		}
+		// 若重新整理的新旧 115 云路径一致，补全 ReplaceCloudFileID 并强制覆写 .strm
+		normTargetCloud := normalizeCloudPathStr(cloudPath)
+		for _, old := range task.ReplaceOldTargets {
+			if !isCloudStorageName(old.DestStorage) && strings.TrimSpace(old.CloudPath) == "" {
+				continue
+			}
+			oldCloud := normalizeCloudPathStr(firstNonEmptyStr(old.CloudPath, old.Dest))
+			if oldCloud != "" && oldCloud == normTargetCloud {
+				if !isBlurayDir && task.ReplaceCloudFileID == "" && strings.TrimSpace(old.RemoteFileID) != "" {
+					task.ReplaceCloudFileID = strings.TrimSpace(old.RemoteFileID)
+				}
+				task.ForceStrmOverwrite = true
+				break
+			}
+		}
 
 		if isBlurayDir {
 			if pendingCloudDelete != nil {
@@ -1027,25 +1070,49 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		targetBaseName := rel.Base()
 		targetCloudDir := path.Dir(cloudPath)
 		cloudOpStart := time.Now()
+		normSrcCloud := normalizeCloudPathStr(task.SrcPath)
+		normTargetCloud := normalizeCloudPathStr(cloudPath)
+		sameCloudTarget := normSrcCloud != "" && normSrcCloud == normTargetCloud
 
-		// Step 1: 先云端改名主视频文件
-		if err := c.deps.CloudExec.RenameCloudFile(ctx, storageSlug, task.SrcRemoteFileID, targetBaseName); err != nil {
-			return c.failTask(ctx, task, outcome, fmt.Errorf("云端改名主文件失败: %w", err), startedAt)
-		}
-		// Step 2: 同步云端改名并秒移伴生字幕/NFO 文件
-		for _, comp := range task.CompanionFiles {
-			if comp.RemoteFileID == "" || comp.TargetName == "" {
-				continue
+		var (
+			finalCloudPath = normTargetCloud
+			mvRes          = &CloudUploadResult{
+				RemoteFileID: task.SrcRemoteFileID,
+				PickCode:     task.SrcPickCode,
+				CloudPath:    normTargetCloud,
+				FileSize:     task.FileSize,
 			}
-			_ = c.deps.CloudExec.RenameCloudFile(ctx, storageSlug, comp.RemoteFileID, comp.TargetName)
-			_, _ = c.deps.CloudExec.MoveCloudFile(ctx, storageSlug, comp.RemoteFileID, targetCloudDir)
+		)
+		if sameCloudTarget {
+			// 2A 场景或同路径重整理：新旧云路径完全相同，跳过云端改名与移动，直接强制刷新 STRM 与历史
+			task.ForceStrmOverwrite = true
+			if c.deps.Logger != nil {
+				c.deps.Logger.InfoContext(ctx, fmt.Sprintf("云端目标路径未变更，跳过移动并刷新 STRM：%s", finalCloudPath),
+					"cloud_path", finalCloudPath, "remote_file_id", task.SrcRemoteFileID)
+			}
+		} else {
+			// Step 1: 先云端改名主视频文件
+			if err := c.deps.CloudExec.RenameCloudFile(ctx, storageSlug, task.SrcRemoteFileID, targetBaseName); err != nil {
+				return c.failTask(ctx, task, outcome, fmt.Errorf("云端改名主文件失败: %w", err), startedAt)
+			}
+			// Step 2: 同步云端改名并秒移伴生字幕/NFO 文件
+			for _, comp := range task.CompanionFiles {
+				if comp.RemoteFileID == "" || comp.TargetName == "" {
+					continue
+				}
+				_ = c.deps.CloudExec.RenameCloudFile(ctx, storageSlug, comp.RemoteFileID, comp.TargetName)
+				_, _ = c.deps.CloudExec.MoveCloudFile(ctx, storageSlug, comp.RemoteFileID, targetCloudDir)
+			}
+			// Step 3: 后执行云端秒移至最终媒体库目录
+			moved, merr := c.deps.CloudExec.MoveCloudFile(ctx, storageSlug, task.SrcRemoteFileID, targetCloudDir)
+			if merr != nil {
+				return c.failTask(ctx, task, outcome, fmt.Errorf("云端秒移主文件失败: %w", merr), startedAt)
+			}
+			if moved != nil {
+				mvRes = moved
+			}
+			finalCloudPath = firstNonEmptyStr(mvRes.CloudPath, cloudPath)
 		}
-		// Step 3: 后执行云端秒移至最终媒体库目录
-		mvRes, merr := c.deps.CloudExec.MoveCloudFile(ctx, storageSlug, task.SrcRemoteFileID, targetCloudDir)
-		if merr != nil {
-			return c.failTask(ctx, task, outcome, fmt.Errorf("云端秒移主文件失败: %w", merr), startedAt)
-		}
-		finalCloudPath := firstNonEmptyStr(mvRes.CloudPath, cloudPath)
 		if err := domain.AssertNotHTTPURL(finalCloudPath); err != nil {
 			return c.failTask(ctx, task, outcome, err, startedAt)
 		}
@@ -1060,7 +1127,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		if resolvedSize > 0 {
 			task.FileSize = resolvedSize
 		}
-		if c.deps.Logger != nil {
+		if c.deps.Logger != nil && !sameCloudTarget {
 			c.deps.Logger.InfoContext(ctx, fmt.Sprintf("云端改名并移动完成：%s → %s", srcBase, finalCloudPath),
 				"cloud_path", finalCloudPath,
 				"pick_code", firstNonEmptyStr(mvRes.PickCode, task.SrcPickCode),
@@ -1081,6 +1148,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			return c.failTask(ctx, task, outcome, herr, startedAt)
 		}
 		outcome.TransferID = tid
+		c.deleteReplacedHistoryIDs(ctx, task.ReplaceLogIDs, tid)
 
 		strmPath := c.resolveStrmPath(finalCloudPath, rel, proj)
 		rec := &domain.StrmRecord{
@@ -1103,7 +1171,7 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			}
 		}
 		if c.deps.StrmWriter != nil {
-			if err := c.deps.StrmWriter.WriteAtomicStrm(ctx, strmPath, rec); err != nil {
+			if err := c.writeAtomicStrm(ctx, strmPath, rec, task.ForceStrmOverwrite); err != nil {
 				return c.failTask(ctx, task, outcome, err, startedAt)
 			}
 			if c.deps.Logger != nil {
@@ -1113,26 +1181,30 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 		}
 		outcome.StrmPath = strmPath
 		outcome.Status = true
+		c.cleanupReplacedOldTargets(ctx, task, proj, storageSlug, finalCloudPath, finalCloudPath, outcome.RemoteFileID, strmPath)
 
 	default:
 		// 本地硬链 / 复制 / 移动整理（先校验覆盖策略，再整理主视频或整盘 BDMV 目录）
 		destPath := proj.LocalPath(rel)
-		if skip, skipReason := shouldSkipByOverwriteMode(task.SrcPath, destPath, task.OverwriteMode); skip {
-			if c.deps.Logger != nil {
-				c.deps.Logger.InfoContext(ctx, fmt.Sprintf("目标路径已存在，按覆盖策略跳过：%s（%s）", destPath, skipReason),
-					"src", task.SrcPath, "dest", destPath, "overwrite_mode", task.OverwriteMode)
+		sameLocalDest := sameLocalPathString(task.SrcPath, destPath)
+		if !sameLocalDest {
+			if skip, skipReason := shouldSkipByOverwriteMode(task.SrcPath, destPath, task.OverwriteMode); skip {
+				if c.deps.Logger != nil {
+					c.deps.Logger.InfoContext(ctx, fmt.Sprintf("目标路径已存在，按覆盖策略跳过：%s（%s）", destPath, skipReason),
+						"src", task.SrcPath, "dest", destPath, "overwrite_mode", task.OverwriteMode)
+				}
+				tid, herr := c.recordHistory(ctx, task, destPath, "local", true, "")
+				if herr != nil {
+					return c.failTask(ctx, task, outcome, herr, startedAt)
+				}
+				outcome.DestPath = destPath
+				outcome.TransferID = tid
+				outcome.Skipped = true
+				outcome.Status = true
+				break
 			}
-			tid, herr := c.recordHistory(ctx, task, destPath, "local", true, "")
-			if herr != nil {
-				return c.failTask(ctx, task, outcome, herr, startedAt)
-			}
-			outcome.DestPath = destPath
-			outcome.TransferID = tid
-			outcome.Skipped = true
-			outcome.Status = true
-			break
 		}
-		if c.deps.LocalExec != nil {
+		if c.deps.LocalExec != nil && !sameLocalDest {
 			// BDMV 原盘整目录覆盖前安全清理旧目标目录，防止新旧版本的 m2ts/mpls 混杂导致播放异常
 			if isBlurayDir && !sameLocalPath(task.SrcPath, destPath) {
 				if dstSt, serr := os.Stat(destPath); serr == nil && dstSt.IsDir() {
@@ -1196,7 +1268,9 @@ func (c *TransferChain) Execute(ctx context.Context, task TransferTask) (*Transf
 			return c.failTask(ctx, task, outcome, herr, startedAt)
 		}
 		outcome.TransferID = tid
+		c.deleteReplacedHistoryIDs(ctx, task.ReplaceLogIDs, tid)
 		outcome.Status = true
+		c.cleanupReplacedOldTargets(ctx, task, proj, storageSlug, destPath, "", "", "")
 	}
 
 	// 触发媒体服精准局部刷新（Emby 30s 防抖 / Plex 最长前缀）
@@ -1589,6 +1663,8 @@ func (c *TransferChain) finalizeCloud115Upload(
 			if derr := ovHelper.DeleteCloudFile(ctx, storageSlug, task.ReplaceCloudFileID, finalCloudPath, false); derr != nil && c.deps.Logger != nil {
 				c.deps.Logger.WarnContext(ctx, "清理 115 被覆盖同名旧文件失败",
 					"old_file_id", task.ReplaceCloudFileID, "new_file_id", upRes.RemoteFileID, "cloud_path", finalCloudPath, "error", derr.Error())
+			} else if cacheDel, ok := c.deps.StrmStore.(CloudFileCacheDeleter); ok {
+				_ = cacheDel.DeleteCloudFileCache(ctx, storageSlug, task.ReplaceCloudFileID)
 			}
 		}
 	}
@@ -1616,15 +1692,7 @@ func (c *TransferChain) finalizeCloud115Upload(
 		return c.failTask(ctx, task, outcome, herr, startedAt)
 	}
 	outcome.TransferID = tid
-	if len(task.ReplaceLogIDs) > 0 {
-		if del, ok := c.deps.HistoryStore.(TransferHistoryDeleter); ok {
-			for _, oldID := range task.ReplaceLogIDs {
-				if oldID > 0 && oldID != tid {
-					_ = del.DeleteTransferHistoryByID(ctx, oldID)
-				}
-			}
-		}
-	}
+	c.deleteReplacedHistoryIDs(ctx, task.ReplaceLogIDs, tid)
 
 	// Step E: 写 strm_record(transfer_id, cloud_uploaded=true) 并原子落盘最终 115 云盘 .strm（覆盖任何临时本地 STRM）
 	strmPath := c.resolveStrmPath(finalCloudPath, rel, proj)
@@ -1648,7 +1716,7 @@ func (c *TransferChain) finalizeCloud115Upload(
 		}
 	}
 	if c.deps.StrmWriter != nil && !isStagingPath(finalCloudPath, task.StagingPrefixes) {
-		if err := c.deps.StrmWriter.WriteAtomicStrm(ctx, strmPath, rec); err != nil {
+		if err := c.writeAtomicStrm(ctx, strmPath, rec, task.ForceStrmOverwrite); err != nil {
 			return c.failTask(ctx, task, outcome, err, startedAt)
 		}
 		if c.deps.Logger != nil {
@@ -1688,6 +1756,7 @@ func (c *TransferChain) finalizeCloud115Upload(
 	}
 	outcome.StrmPath = strmPath
 	outcome.Status = true
+	c.cleanupReplacedOldTargets(ctx, task, proj, storageSlug, finalCloudPath, finalCloudPath, outcome.RemoteFileID, strmPath)
 
 	// 触发媒体服精准局部刷新
 	if c.deps.Refresher != nil {
@@ -2131,16 +2200,9 @@ func (c *TransferChain) executeCloud115BlurayDir(
 		return c.failTask(ctx, task, outcome, herr, startedAt)
 	}
 	outcome.TransferID = tid
-	if len(task.ReplaceLogIDs) > 0 {
-		if del, ok := c.deps.HistoryStore.(TransferHistoryDeleter); ok {
-			for _, oldID := range task.ReplaceLogIDs {
-				if oldID > 0 && oldID != tid {
-					_ = del.DeleteTransferHistoryByID(ctx, oldID)
-				}
-			}
-		}
-	}
+	c.deleteReplacedHistoryIDs(ctx, task.ReplaceLogIDs, tid)
 	outcome.Status = true
+	c.cleanupReplacedOldTargets(ctx, task, proj, storageSlug, cloudPath, cloudPath, outcome.RemoteFileID, outcome.StrmPath)
 
 	if c.deps.Refresher != nil {
 		// BDMV 上传 115 后仅传入本地 STRM 映射路径（若有），绝不把 115 云端虚拟路径直接传给媒体服
@@ -2183,6 +2245,254 @@ func (c *TransferChain) resolveStrmPath(cloudPath string, rel domain.MediaRelPat
 		}
 	}
 	return proj.StrmPath(rel)
+}
+
+func (c *TransferChain) writeAtomicStrm(ctx context.Context, strmPath string, rec *domain.StrmRecord, forceOverwrite bool) error {
+	if c.deps.StrmWriter == nil {
+		return nil
+	}
+	if forceOverwrite {
+		if fw, ok := c.deps.StrmWriter.(StrmForceWriter); ok {
+			return fw.WriteAtomicStrmForce(ctx, strmPath, rec, true)
+		}
+	}
+	return c.deps.StrmWriter.WriteAtomicStrm(ctx, strmPath, rec)
+}
+
+func (c *TransferChain) deleteReplacedHistoryIDs(ctx context.Context, replaceLogIDs []int64, newTransferID int64) {
+	if len(replaceLogIDs) == 0 || c.deps.HistoryStore == nil {
+		return
+	}
+	del, ok := c.deps.HistoryStore.(TransferHistoryDeleter)
+	if !ok {
+		return
+	}
+	for _, oldID := range replaceLogIDs {
+		if oldID > 0 && oldID != newTransferID {
+			_ = del.DeleteTransferHistoryByID(ctx, oldID)
+		}
+	}
+}
+
+func isCloudStorageName(storage string) bool {
+	s := strings.ToLower(strings.TrimSpace(storage))
+	return s == "u115" || s == "115"
+}
+
+func normalizeCloudPathStr(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	cleaned := path.Clean("/" + strings.TrimLeft(strings.ReplaceAll(trimmed, "\\", "/"), "/"))
+	if cleaned == "/" || cleaned == "." {
+		return ""
+	}
+	return cleaned
+}
+
+// sameLocalPathString 仅比较归一化后的绝对文件路径（不使用 os.SameFile），
+// 防止本地硬链接因与源文件/新目标共享同一 inode 而被误判为同一路径导致旧硬链残留。
+func sameLocalPathString(a, b string) bool {
+	ta := strings.TrimSpace(a)
+	tb := strings.TrimSpace(b)
+	if ta == "" || tb == "" {
+		return false
+	}
+	absA, err1 := filepath.Abs(ta)
+	absB, err2 := filepath.Abs(tb)
+	if err1 == nil && err2 == nil {
+		return filepath.Clean(absA) == filepath.Clean(absB)
+	}
+	return filepath.Clean(ta) == filepath.Clean(tb)
+}
+
+// cleanupReplacedOldTargets 在重新整理新目标确认落盘成功后，按快照安全清理旧目标文件、旧 STRM 与云端缓存；
+// 失败或取消路径绝不调用本方法，保证先新后旧不丢片。
+func (c *TransferChain) cleanupReplacedOldTargets(
+	ctx context.Context,
+	task TransferTask,
+	proj domain.PathProjector,
+	storageSlug, newDestPath, newCloudPath, newRemoteFileID, newStrmPath string,
+) {
+	if len(task.ReplaceOldTargets) == 0 {
+		return
+	}
+	normNewCloud := normalizeCloudPathStr(newCloudPath)
+	newFID := strings.TrimSpace(newRemoteFileID)
+	mtype := domain.MediaTypeUnknown
+	if task.Media != nil {
+		mtype = task.Media.Type
+	}
+	seenCloud := make(map[string]bool, len(task.ReplaceOldTargets))
+	seenStrm := make(map[string]bool, len(task.ReplaceOldTargets))
+	seenLocal := make(map[string]bool, len(task.ReplaceOldTargets))
+
+	for _, old := range task.ReplaceOldTargets {
+		oldIsCloud := isCloudStorageName(old.DestStorage) || strings.TrimSpace(old.CloudPath) != ""
+		// 1. 清理旧 115 云端目标文件（异路径且不同 fileid 时删除，同路径由 ReplaceCloudFileID 处理）
+		if oldIsCloud {
+			oldCloud := normalizeCloudPathStr(firstNonEmptyStr(old.CloudPath, old.Dest))
+			oldFID := strings.TrimSpace(old.RemoteFileID)
+			cloudKey := oldCloud + "|" + oldFID
+			if oldCloud != "" && oldCloud != normNewCloud && (oldFID == "" || oldFID != newFID) && !seenCloud[cloudKey] {
+				seenCloud[cloudKey] = true
+				if ovHelper, ok := c.deps.CloudExec.(CloudOverwriteHelper); ok {
+					if derr := ovHelper.DeleteCloudFile(ctx, storageSlug, oldFID, oldCloud, false); derr != nil {
+						if c.deps.Logger != nil {
+							c.deps.Logger.WarnContext(ctx, "重新整理清理旧 115 目标文件失败",
+								"old_cloud_path", oldCloud, "old_file_id", oldFID, "error", derr.Error())
+						}
+					} else {
+						if oldFID != "" {
+							if cacheDel, ok := c.deps.StrmStore.(CloudFileCacheDeleter); ok {
+								_ = cacheDel.DeleteCloudFileCache(ctx, storageSlug, oldFID)
+							}
+						}
+						if c.deps.Logger != nil {
+							c.deps.Logger.InfoContext(ctx, fmt.Sprintf("重新整理已清理旧 115 目标：%s", oldCloud),
+								"old_cloud_path", oldCloud, "old_file_id", oldFID)
+						}
+					}
+				}
+			}
+		}
+
+		// 2. 清理旧 STRM 文件与旧 strm_record，并触发旧路径媒体服局部刷新
+		oldStrm := strings.TrimSpace(old.StrmPath)
+		if oldStrm != "" && !sameLocalPathString(oldStrm, newStrmPath) {
+			cleanOldStrm := filepath.Clean(oldStrm)
+			if !seenStrm[cleanOldStrm] {
+				seenStrm[cleanOldStrm] = true
+				var strmErr error
+				if deleter, ok := c.deps.StrmWriter.(StrmDeleter); ok {
+					strmErr = deleter.SafeDeleteStrm(ctx, cleanOldStrm)
+				} else if strings.HasSuffix(strings.ToLower(cleanOldStrm), ".strm") {
+					if err := os.Remove(cleanOldStrm); err != nil && !os.IsNotExist(err) {
+						strmErr = err
+					} else {
+						cleanupEmptyLocalParents(filepath.Dir(cleanOldStrm), proj.StrmRoot)
+						if c.deps.StrmStore != nil {
+							_ = c.deps.StrmStore.DeleteStrmByPath(ctx, cleanOldStrm)
+						}
+					}
+				}
+				if strmErr != nil {
+					if c.deps.Logger != nil {
+						c.deps.Logger.WarnContext(ctx, "重新整理清理旧 STRM 失败",
+							"old_strm_path", cleanOldStrm, "error", strmErr.Error())
+					}
+				} else {
+					if c.deps.Logger != nil {
+						c.deps.Logger.InfoContext(ctx, fmt.Sprintf("重新整理已清理旧 STRM：%s", cleanOldStrm),
+							"old_strm_path", cleanOldStrm)
+					}
+					if c.deps.Refresher != nil {
+						_ = c.deps.Refresher.ScheduleRefresh(ctx, task.ServerName, cleanOldStrm, mtype)
+					}
+				}
+			}
+		}
+
+		// 3. 清理旧本地目标文件/BDMV 目录（不动下载源文件；2A 场景旧目标被接管为上传 115 源且目标已上云时允许清理）
+		if !oldIsCloud && strings.TrimSpace(old.Dest) != "" {
+			oldDest := filepath.Clean(strings.TrimSpace(old.Dest))
+			if seenLocal[oldDest] {
+				continue
+			}
+			// 若旧目标与新目标相同路径，绝不删除
+			if newDestPath != "" && !isCloudStorageName(task.DestStorage) && sameLocalPathString(oldDest, newDestPath) {
+				continue
+			}
+			// 保护源文件：仅当并非同一路径，或该旧目标本就是 2A 接管后上传到 115 的旧媒体库文件时才允许删除
+			if sameLocalPathString(oldDest, task.SrcPath) && !(old.AdoptedAsSrc && isCloudStorageName(task.DestStorage)) {
+				continue
+			}
+			seenLocal[oldDest] = true
+			if err := safeRemoveReplacedLocalTarget(oldDest, proj.LocalRoot); err != nil {
+				if c.deps.Logger != nil {
+					c.deps.Logger.WarnContext(ctx, "重新整理清理旧本地目标失败",
+						"old_dest", oldDest, "error", err.Error())
+				}
+			} else {
+				if c.deps.Logger != nil {
+					c.deps.Logger.InfoContext(ctx, fmt.Sprintf("重新整理已清理旧本地目标：%s", oldDest),
+						"old_dest", oldDest)
+				}
+				if c.deps.Refresher != nil {
+					_ = c.deps.Refresher.ScheduleRefresh(ctx, task.ServerName, oldDest, mtype)
+				}
+			}
+		}
+	}
+}
+
+func safeRemoveReplacedLocalTarget(oldDest, localRoot string) error {
+	clean := filepath.Clean(strings.TrimSpace(oldDest))
+	if !filepath.IsAbs(clean) || clean == "/" || clean == "." {
+		return fmt.Errorf("拒绝清理非法路径: %s", oldDest)
+	}
+	parts := strings.Split(strings.Trim(filepath.ToSlash(clean), "/"), "/")
+	if len(parts) < 2 {
+		return fmt.Errorf("拒绝清理顶层目录: %s", clean)
+	}
+	if strings.TrimSpace(localRoot) != "" && sameLocalPathString(clean, localRoot) {
+		return fmt.Errorf("拒绝清理媒体库根目录本身: %s", clean)
+	}
+	fi, err := os.Lstat(clean)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if fi.IsDir() {
+		if !IsLocalBlurayDir(clean) || !isSafeToCleanBlurayDest(clean, localRoot) {
+			return fmt.Errorf("拒绝递归删除非受控旧目录: %s", clean)
+		}
+		if err := os.RemoveAll(clean); err != nil {
+			return err
+		}
+		cleanupEmptyLocalParents(filepath.Dir(clean), localRoot)
+		return nil
+	}
+	if err := os.Remove(clean); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	cleanupEmptyLocalParents(filepath.Dir(clean), localRoot)
+	return nil
+}
+
+func cleanupEmptyLocalParents(dir, stopRoot string) {
+	cur := filepath.Clean(strings.TrimSpace(dir))
+	root := ""
+	if strings.TrimSpace(stopRoot) != "" {
+		root = filepath.Clean(strings.TrimSpace(stopRoot))
+	}
+	for i := 0; i < 6; i++ {
+		if cur == "" || cur == "/" || cur == "." {
+			return
+		}
+		if root != "" && sameLocalPathString(cur, root) {
+			return
+		}
+		parts := strings.Split(strings.Trim(filepath.ToSlash(cur), "/"), "/")
+		if len(parts) < 2 {
+			return
+		}
+		entries, err := os.ReadDir(cur)
+		if err != nil || len(entries) > 0 {
+			return
+		}
+		if err := os.Remove(cur); err != nil {
+			return
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return
+		}
+		cur = parent
+	}
 }
 
 func isLocalSubtitleExt(ext string) bool {
