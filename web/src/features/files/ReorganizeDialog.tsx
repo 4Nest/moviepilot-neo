@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowDown,
   CheckCircle2,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Cloud,
@@ -359,6 +360,7 @@ export function ReorganizeDialog({
   const [sampleIndex, setSampleIndex] = useState(0)
   const [rightTab, setRightTab] = useState<'preview' | 'queue'>('preview')
   const [queueFilter, setQueueFilter] = useState('')
+  const [advancedOpen, setAdvancedOpen] = useState(false)
 
   const activeEntries = useMemo(() => {
     if (removedIndices.length === 0) {
@@ -444,6 +446,7 @@ export function ReorganizeDialog({
     setSampleIndex(0)
     setRightTab('preview')
     setQueueFilter('')
+    setAdvancedOpen(false)
 
     if (isFromHistory && firstHistory) {
       if (isBatchHistory) {
@@ -852,6 +855,15 @@ export function ReorganizeDialog({
       ? `${isFromHistory ? '重新整理 · ' : ''}已选 ${effectiveItems.length} 个项目`
       : `${isFromHistory ? '重新整理 · ' : ''}${firstItem?.path || firstHistory?.title || '—'}`
 
+  const advancedFilledCount = useMemo(() => {
+    let n = 0
+    if (episodeOffset.trim()) n += 1
+    if (episodeFormat.trim()) n += 1
+    if (part.trim()) n += 1
+    if (minFileSize.trim() && Number(minFileSize) > 0) n += 1
+    return n
+  }, [episodeOffset, episodeFormat, part, minFileSize])
+
   const handleCopyPreview = async () => {
     if (!fullLiveTargetPreview) return
     const ok = await copyTextToClipboard(fullLiveTargetPreview)
@@ -865,7 +877,7 @@ export function ReorganizeDialog({
   return (
     <>
       <Dialog open={open} onOpenChange={next => (!transferMut.isPending ? onOpenChange(next) : undefined)}>
-        <DialogContent size="xl" className="max-w-5xl lg:h-[min(680px,calc(100dvh-48px))]">
+        <DialogContent size="xl" className="max-w-5xl lg:max-h-[min(820px,calc(100dvh-48px))]">
           <DialogHeader>
             <div className="flex items-center gap-2.5 min-w-0">
               <span className="h-8 w-8 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
@@ -878,12 +890,12 @@ export function ReorganizeDialog({
             </div>
           </DialogHeader>
 
-          <DialogBody className="p-0 flex-1 min-h-0 overflow-y-auto lg:overflow-hidden">
-            <div className="grid grid-cols-1 lg:grid-cols-12 lg:h-full divide-y lg:divide-y-0 lg:divide-x divide-[var(--border-subtle)]">
-              {/* ==================== 左栏：整理参数表单（桌面端独立滚动，不拉扯右栏） ==================== */}
-              <div className="lg:col-span-7 p-5 space-y-4 min-w-0 lg:h-full lg:overflow-y-auto">
-                {/* 存储 / 整理方式 / 目标目录 */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <DialogBody className="p-0 flex-1 min-h-0 flex flex-col overflow-y-auto lg:overflow-hidden">
+            <div className="grid grid-cols-1 lg:grid-cols-12 lg:flex-1 lg:min-h-0 divide-y lg:divide-y-0 lg:divide-x divide-[var(--border-subtle)]">
+              {/* ==================== 左栏：严格统一 2 列轴线，高频直出一屏无滚，低频参数按需折叠 ==================== */}
+              <div className="lg:col-span-7 px-5 py-4 space-y-4 min-w-0 lg:min-h-0 lg:overflow-y-auto">
+                {/* 组 1：目标存储 / 整理方式 / 目标目录 / 115 策略 */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-3.5 gap-y-3">
                   <div>
                     <Label>目标存储</Label>
                     <Select
@@ -906,24 +918,6 @@ export function ReorganizeDialog({
                       options={TRANSFER_TYPE_OPTIONS}
                     />
                   </div>
-
-                  {targetStorage === 'u115' && (firstItem?.storage || 'local') !== 'u115' && (
-                    <div className="sm:col-span-2">
-                      <Label>115 秒传未命中方案</Label>
-                      <Select
-                        value={nonRapidStrategy}
-                        onValueChange={v =>
-                          setNonRapidStrategy(v as '' | 'direct' | 'delay_then_upload' | 'rapid_only')
-                        }
-                        options={[
-                          { value: '', label: '跟随全局策略（设置 → 115 与云盘）' },
-                          { value: 'direct', label: '未命中立即上传（带实时进度条）' },
-                          { value: 'delay_then_upload', label: '延迟等待并轮询秒传，超时再上传' },
-                          { value: 'rapid_only', label: '仅允许秒传（未命中跳过，不占上行）' },
-                        ]}
-                      />
-                    </div>
-                  )}
 
                   <div className="sm:col-span-2 relative">
                     <Label>目标目录</Label>
@@ -990,86 +984,97 @@ export function ReorganizeDialog({
                       </Button>
                     </div>
                   </div>
-                </div>
 
-                {/* 媒体识别绑定：类型 + 4 源 + MediaIdSelector + 剧集组（细分割线统一节奏，避免孤立套盒） */}
-                <div className="pt-4 border-t border-[var(--mp-hairline)] space-y-3">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <Label>媒体类型</Label>
+                  {targetStorage === 'u115' && (firstItem?.storage || 'local') !== 'u115' && (
+                    <div className="sm:col-span-2">
+                      <Label>115 秒传未命中方案</Label>
                       <Select
-                        value={mediaType}
-                        onValueChange={v => setMediaType(v as '' | '电影' | '电视剧')}
+                        value={nonRapidStrategy}
+                        onValueChange={v =>
+                          setNonRapidStrategy(v as '' | 'direct' | 'delay_then_upload' | 'rapid_only')
+                        }
                         options={[
-                          { value: '', label: '自动识别' },
-                          { value: '电影', label: '电影' },
-                          { value: '电视剧', label: '电视剧 / 番剧' },
+                          { value: '', label: '跟随全局策略（设置 → 115 与云盘）' },
+                          { value: 'direct', label: '未命中立即上传（带实时进度条）' },
+                          { value: 'delay_then_upload', label: '延迟等待并轮询秒传，超时再上传' },
+                          { value: 'rapid_only', label: '仅允许秒传（未命中跳过，不占上行）' },
                         ]}
                       />
                     </div>
-                    <div>
-                      <Label>识别数据源</Label>
-                      <Select
-                        value={mediaSource}
-                        onValueChange={v => {
-                          setMediaSource(v as MediaDataSource)
-                          setMediaId('')
-                          setEpisodeGroup('')
-                        }}
-                        options={MEDIA_SOURCE_OPTIONS}
-                      />
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <Label>{getMediaIdLabel(mediaSource)}</Label>
-                      <MediaIdField
-                        source={mediaSource}
-                        value={mediaId}
-                        onChange={setMediaId}
-                        placeholder={isBatchHistory ? '批量留空逐项自动识别' : undefined}
-                        initialSearchKeyword={(!isBatchHistory ? firstHistory?.title : '') || livePreview.parsed?.title || ''}
-                        onSelectMedia={item => {
-                          const resolved = normalizeMediaTypeValue(item.type)
-                          if (resolved) setMediaType(resolved)
-                        }}
-                      />
-                    </div>
-
-                    {mediaType !== '电影' && (
-                      <div>
-                        <div className="flex items-center justify-between mb-1.5">
-                          <Label className="mb-0">剧集组</Label>
-                          {episodeGroupsQ.isFetching && (
-                            <span className="text-[11px] text-[var(--fg-muted)]">加载中...</span>
-                          )}
-                        </div>
-                        {episodeGroupOptions.length > 1 ? (
-                          <Select
-                            value={episodeGroup}
-                            onValueChange={setEpisodeGroup}
-                            options={episodeGroupOptions}
-                          />
-                        ) : (
-                          <Input
-                            value={episodeGroup}
-                            onChange={e => setEpisodeGroup(e.target.value)}
-                            placeholder={
-                              validTmdbIdNum > 0 && !episodeGroupsQ.isFetching
-                                ? '该剧暂无额外剧集组（使用默认播出季）'
-                                : '输入 TMDB ID 自动加载剧集组'
-                            }
-                            className="text-xs"
-                          />
-                        )}
-                      </div>
-                    )}
-                  </div>
+                  )}
                 </div>
 
-                {/* 季号 / 指定集数 / 偏移 / 格式 / Part / 最小体积 */}
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                {/* 组 2：媒体识别绑定与季集定位（全 2 列轴线齐平） */}
+                <div className="pt-3.5 border-t border-[var(--mp-hairline)] grid grid-cols-1 sm:grid-cols-2 gap-x-3.5 gap-y-3">
+                  <div>
+                    <Label>媒体类型</Label>
+                    <Select
+                      value={mediaType}
+                      onValueChange={v => setMediaType(v as '' | '电影' | '电视剧')}
+                      options={[
+                        { value: '', label: '自动识别' },
+                        { value: '电影', label: '电影' },
+                        { value: '电视剧', label: '电视剧 / 番剧' },
+                      ]}
+                    />
+                  </div>
+                  <div>
+                    <Label>识别数据源</Label>
+                    <Select
+                      value={mediaSource}
+                      onValueChange={v => {
+                        setMediaSource(v as MediaDataSource)
+                        setMediaId('')
+                        setEpisodeGroup('')
+                      }}
+                      options={MEDIA_SOURCE_OPTIONS}
+                    />
+                  </div>
+
+                  <div>
+                    <Label>{getMediaIdLabel(mediaSource)}</Label>
+                    <MediaIdField
+                      source={mediaSource}
+                      value={mediaId}
+                      onChange={setMediaId}
+                      placeholder={isBatchHistory ? '批量留空逐项自动识别' : undefined}
+                      initialSearchKeyword={(!isBatchHistory ? firstHistory?.title : '') || livePreview.parsed?.title || ''}
+                      onSelectMedia={item => {
+                        const resolved = normalizeMediaTypeValue(item.type)
+                        if (resolved) setMediaType(resolved)
+                      }}
+                    />
+                  </div>
+
+                  {mediaType !== '电影' && (
+                    <div>
+                      <div className="flex items-center justify-between mb-1.5">
+                        <Label className="mb-0">剧集组</Label>
+                        {episodeGroupsQ.isFetching && (
+                          <span className="text-[11px] text-[var(--fg-muted)]">加载中...</span>
+                        )}
+                      </div>
+                      {episodeGroupOptions.length > 1 ? (
+                        <Select
+                          value={episodeGroup}
+                          onValueChange={setEpisodeGroup}
+                          options={episodeGroupOptions}
+                        />
+                      ) : (
+                        <Input
+                          value={episodeGroup}
+                          onChange={e => setEpisodeGroup(e.target.value)}
+                          placeholder={
+                            validTmdbIdNum > 0 && !episodeGroupsQ.isFetching
+                              ? '该剧暂无额外剧集组（使用默认播出季）'
+                              : '输入 TMDB ID 自动加载剧集组'
+                          }
+                          className="text-xs"
+                        />
+                      )}
+                    </div>
+                  )}
+
                   {mediaType !== '电影' && (
                     <>
                       <div>
@@ -1093,50 +1098,12 @@ export function ReorganizeDialog({
                           className="font-mono text-xs"
                         />
                       </div>
-                      <div>
-                        <Label>集数偏移</Label>
-                        <Input
-                          value={episodeOffset}
-                          onChange={e => setEpisodeOffset(e.target.value)}
-                          placeholder="如 EP-12 / EP+1"
-                          className="font-mono text-xs"
-                        />
-                      </div>
-                      <div>
-                        <Label>集数格式</Label>
-                        <Input
-                          value={episodeFormat}
-                          onChange={e => setEpisodeFormat(e.target.value)}
-                          placeholder="如 [{ep}]"
-                          className="font-mono text-xs"
-                        />
-                      </div>
                     </>
                   )}
-                  <div>
-                    <Label>分卷标识（Part）</Label>
-                    <Input
-                      value={part}
-                      onChange={e => setPart(e.target.value)}
-                      placeholder="如 CD1 / Part1"
-                      className="font-mono text-xs"
-                    />
-                  </div>
-                  <div>
-                    <Label>最小文件体积 (MB)</Label>
-                    <Input
-                      type="number"
-                      min={0}
-                      value={minFileSize}
-                      onChange={e => setMinFileSize(e.target.value)}
-                      placeholder="0 表示不限制"
-                      className="font-mono text-xs"
-                    />
-                  </div>
                 </div>
 
-                {/* 开关配置组 */}
-                <div className="mp-well px-3.5 py-2.5 grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2.5">
+                {/* 组 3：入库开关（与上方 2 列轴线严格对齐） */}
+                <div className="mp-well px-3.5 py-2.5 grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-2">
                   <label className="flex items-center justify-between gap-2 text-xs text-[var(--fg-secondary)] cursor-pointer">
                     <span>按类型分类目录</span>
                     <Switch checked={libraryTypeFolder} onCheckedChange={setLibraryTypeFolder} />
@@ -1154,12 +1121,87 @@ export function ReorganizeDialog({
                     <Switch checked={fromHistory} onCheckedChange={setFromHistory} />
                   </label>
                 </div>
+
+                {/* 组 4：低频高级参数按需折叠（偏移 / 格式 / 分卷 / 最小体积），默认不挤占首屏 */}
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    aria-expanded={advancedOpen}
+                    onClick={() => setAdvancedOpen(v => !v)}
+                    className="w-full flex items-center justify-between gap-2 py-1.5 text-xs text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-2 font-medium">
+                      <span>高级参数</span>
+                      <span className="text-[11px] font-normal text-[var(--fg-muted)]">
+                        {mediaType !== '电影' ? '集数偏移 · 格式 · 分卷 · 最小体积' : '分卷标识 · 最小体积'}
+                      </span>
+                      {advancedFilledCount > 0 && (
+                        <Badge tone="accent" className="text-[10.5px] py-0 tabular-nums">
+                          已填 {advancedFilledCount}
+                        </Badge>
+                      )}
+                    </span>
+                    <ChevronDown
+                      className={cn(
+                        'h-3.5 w-3.5 text-[var(--fg-muted)] transition-transform duration-150',
+                        advancedOpen && 'rotate-180',
+                      )}
+                    />
+                  </button>
+                  {advancedOpen && (
+                    <div className="pt-2.5 grid grid-cols-1 sm:grid-cols-2 gap-x-3.5 gap-y-3">
+                      {mediaType !== '电影' && (
+                        <>
+                          <div>
+                            <Label>集数偏移</Label>
+                            <Input
+                              value={episodeOffset}
+                              onChange={e => setEpisodeOffset(e.target.value)}
+                              placeholder="如 EP-12 / EP+1"
+                              className="font-mono text-xs"
+                            />
+                          </div>
+                          <div>
+                            <Label>集数格式</Label>
+                            <Input
+                              value={episodeFormat}
+                              onChange={e => setEpisodeFormat(e.target.value)}
+                              placeholder="如 [{ep}]"
+                              className="font-mono text-xs"
+                            />
+                          </div>
+                        </>
+                      )}
+                      <div>
+                        <Label>分卷标识（Part）</Label>
+                        <Input
+                          value={part}
+                          onChange={e => setPart(e.target.value)}
+                          placeholder="如 CD1 / Part1"
+                          className="font-mono text-xs"
+                        />
+                      </div>
+                      <div>
+                        <Label>最小文件体积 (MB)</Label>
+                        <Input
+                          type="number"
+                          min={0}
+                          value={minFileSize}
+                          onChange={e => setMinFileSize(e.target.value)}
+                          placeholder="0 表示不限制"
+                          className="font-mono text-xs"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
 
-              {/* ==================== 右栏：定高独立滚动的预览 / 待整理列表面板 ==================== */}
-              <div className="lg:col-span-5 bg-[var(--surface-recessed)]/45 flex flex-col min-w-0 lg:h-full lg:overflow-hidden">
-                {/* 固定顶栏：单文件显示预览标题，多文件提供「实时预览 / 待整理(N)」轻量切换，避免底部堆叠挤压 */}
-                <div className="px-5 py-3.5 border-b border-[var(--border-hairline)] flex items-center justify-between gap-2 shrink-0">
+              {/* ==================== 右栏：桌面端锚定左栏高度（切 Tab 零高度跳动），内部独立滚动 ==================== */}
+              <div className="lg:col-span-5 bg-[var(--surface-recessed)]/45 min-w-0 lg:relative lg:min-h-[420px]">
+                <div className="flex flex-col min-w-0 lg:absolute lg:inset-0">
+                {/* 统一单行顶条：融合视图切换、样本步进器与复制动作，去掉割裂横线与重复套盒 */}
+                <div className="px-5 pt-4 pb-2 flex items-center justify-between gap-2 shrink-0">
                   {dryRunList ? (
                     <>
                       <div className="flex items-center gap-2 text-xs font-semibold text-[var(--fg-primary)]">
@@ -1214,17 +1256,50 @@ export function ReorganizeDialog({
                           待整理 ({effectiveItems.length})
                         </button>
                       </div>
-                      {rightTab === 'preview' && fullLiveTargetPreview && (
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="ghost"
-                          className="h-6 px-2 text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] shrink-0"
-                          onClick={() => void handleCopyPreview()}
-                        >
-                          <Copy className="h-3 w-3" />
-                          复制
-                        </Button>
+                      {rightTab === 'preview' && (
+                        <div className="inline-flex items-center gap-1 shrink-0">
+                          {livePreview.loading && (
+                            <Loader2 className="h-3 w-3 animate-spin text-[var(--fg-muted)] mr-0.5" />
+                          )}
+                          <div className="inline-flex items-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] h-6 px-1 gap-0.5 text-[11px] font-mono text-[var(--fg-secondary)] tabular-nums">
+                            <button
+                              type="button"
+                              aria-label="上一个预览样本"
+                              title="上一个预览样本"
+                              disabled={safeSampleIndex <= 0}
+                              onClick={() => setSampleIndex(i => Math.max(0, i - 1))}
+                              className="h-4.5 w-4.5 rounded inline-flex items-center justify-center hover:bg-[var(--tile-hover-bg)] disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
+                            >
+                              <ChevronLeft className="h-3 w-3" />
+                            </button>
+                            <span className="px-1">
+                              {safeSampleIndex + 1}/{effectiveItems.length}
+                            </span>
+                            <button
+                              type="button"
+                              aria-label="下一个预览样本"
+                              title="下一个预览样本"
+                              disabled={safeSampleIndex >= effectiveItems.length - 1}
+                              onClick={() => setSampleIndex(i => Math.min(effectiveItems.length - 1, i + 1))}
+                              className="h-4.5 w-4.5 rounded inline-flex items-center justify-center hover:bg-[var(--tile-hover-bg)] disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
+                            >
+                              <ChevronRight className="h-3 w-3" />
+                            </button>
+                          </div>
+                          {fullLiveTargetPreview && (
+                            <Button
+                              type="button"
+                              size="icon"
+                              variant="ghost"
+                              title="复制目标路径"
+                              aria-label="复制目标路径"
+                              className="h-6 w-6 text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                              onClick={() => void handleCopyPreview()}
+                            >
+                              <Copy className="h-3 w-3" />
+                            </Button>
+                          )}
+                        </div>
                       )}
                     </>
                   ) : (
@@ -1262,7 +1337,7 @@ export function ReorganizeDialog({
                 </div>
 
                 {/* 右栏内容滚动容器 */}
-                <div className="flex-1 min-h-0 p-5 flex flex-col gap-4 lg:overflow-y-auto">
+                <div className="flex-1 min-h-0 px-5 pt-2 pb-5 flex flex-col gap-3.5 lg:overflow-y-auto">
                 {/* 批量/目录全量干跑结果视图（独占右栏滚动区） */}
                 {dryRunList ? (
                   <div className="flex-1 flex flex-col min-h-0 space-y-2.5">
@@ -1423,37 +1498,6 @@ export function ReorganizeDialog({
                   </div>
                 ) : (
                   <>
-                    {/* 多文件模式：顶部极简样本切换条，支持快速切看任意文件预览而不挤占主体空间 */}
-                    {effectiveItems.length > 1 && (
-                      <div className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] px-2.5 py-1.5 text-[11px] shrink-0">
-                        <span className="text-[var(--fg-muted)] tabular-nums shrink-0 inline-flex items-center gap-1.5">
-                          <span>
-                            预览样本 {safeSampleIndex + 1} / {effectiveItems.length}
-                          </span>
-                          {livePreview.loading && <Loader2 className="h-3 w-3 animate-spin" />}
-                        </span>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            aria-label="上一个预览样本"
-                            disabled={safeSampleIndex <= 0}
-                            onClick={() => setSampleIndex(i => Math.max(0, i - 1))}
-                            className="h-5 w-5 rounded inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
-                          >
-                            <ChevronLeft className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            aria-label="下一个预览样本"
-                            disabled={safeSampleIndex >= effectiveItems.length - 1}
-                            onClick={() => setSampleIndex(i => Math.min(effectiveItems.length - 1, i + 1))}
-                            className="h-5 w-5 rounded inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] disabled:opacity-35 disabled:pointer-events-none cursor-pointer"
-                          >
-                            <ChevronRight className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    )}
                     {/* 区块 1：紧凑媒体身份卡 */}
                     {(displayTitle || livePreview.parsed) && (
                       <div className="flex items-start gap-3">
@@ -1669,23 +1713,41 @@ export function ReorganizeDialog({
                   </>
                 )}
                 </div>
+                </div>
               </div>
             </div>
           </DialogBody>
 
-          <DialogFooter className="flex-wrap justify-between gap-2">
-            <Button variant="ghost" size="sm" disabled={transferMut.isPending} onClick={() => onOpenChange(false)}>
-              取消
-            </Button>
-            <div className="flex flex-wrap items-center justify-end gap-2">
+          <DialogFooter className="flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-2">
+            <div className="flex items-center justify-between sm:justify-start gap-2 w-full sm:w-auto">
+              <Button variant="ghost" size="sm" disabled={transferMut.isPending} onClick={() => onOpenChange(false)}>
+                取消
+              </Button>
               {isBatchOrDirMode && (
                 <Button
                   variant="ghost"
                   size="sm"
+                  className="sm:hidden"
                   loading={transferMut.isPending && transferMut.variables?.preview === true}
                   disabled={effectiveItems.length === 0 || transferMut.isPending}
                   onClick={() => transferMut.mutate({ preview: true })}
                 >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  预览全部文件
+                </Button>
+              )}
+            </div>
+            <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center justify-end gap-2 w-full sm:w-auto">
+              {isBatchOrDirMode && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="hidden sm:inline-flex"
+                  loading={transferMut.isPending && transferMut.variables?.preview === true}
+                  disabled={effectiveItems.length === 0 || transferMut.isPending}
+                  onClick={() => transferMut.mutate({ preview: true })}
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
                   预览全部文件
                 </Button>
               )}
