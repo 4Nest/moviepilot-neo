@@ -1474,7 +1474,7 @@ func TranspilePlainTemplateToRichHTML(templateType, plainTemplate string) string
 	for _, it := range errorItems {
 		ek := html.EscapeString(it.key)
 		ev := escapeJinjaTextForHTML(it.val)
-		eBlock := fmt.Sprintf("<details><summary>%s</summary><p>%s</p></details>", ek, ev)
+		eBlock := fmt.Sprintf("<hr/>\n<p><b>%s</b><br>%s</p>", ek, ev)
 		if it.cond != "" {
 			blocks = append(blocks, fmt.Sprintf("{%%- if %s -%%}\n%s\n{%%- endif -%%}", it.cond, eBlock))
 		} else {

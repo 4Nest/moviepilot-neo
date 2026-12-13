@@ -598,17 +598,25 @@ func NewDBTransferHistoryStore(database *db.DB) *DBTransferHistoryStore {
 
 func (s *DBTransferHistoryStore) InsertTransferHistory(ctx context.Context, rec *TransferHistoryRecord) (int64, error) {
 	// 对齐老 Neo TransferHistoryOper.add_force：同一源文件（src + src_storage）再次整理或重新整理时，
-	// 自动清理历史旧记录后再写入最新记录，避免同一文件在整理记录页重复堆叠。
+	// 仅在本次成功（status=true）时清理全部旧记录避免重复堆叠；
+	// 若本次失败（status=false），仅覆盖同源旧失败记录，绝不删除既有的成功入库历史（保留旧目标快照以便后续重试与清理）。
 	srcTrim := strings.TrimSpace(rec.Src)
 	if srcTrim != "" {
 		normSrcStorage := strings.ToLower(strings.TrimSpace(rec.SrcStorage))
 		if normSrcStorage == "" {
 			normSrcStorage = "local"
 		}
-		_, _ = s.db.Exec(ctx,
-			`DELETE FROM transferhistory WHERE src = ? AND COALESCE(NULLIF(LOWER(TRIM(src_storage)), ''), 'local') = ?`,
-			srcTrim, normSrcStorage,
-		)
+		if rec.Status {
+			_, _ = s.db.Exec(ctx,
+				`DELETE FROM transferhistory WHERE src = ? AND COALESCE(NULLIF(LOWER(TRIM(src_storage)), ''), 'local') = ?`,
+				srcTrim, normSrcStorage,
+			)
+		} else {
+			_, _ = s.db.Exec(ctx,
+				`DELETE FROM transferhistory WHERE src = ? AND COALESCE(NULLIF(LOWER(TRIM(src_storage)), ''), 'local') = ? AND status = ?`,
+				srcTrim, normSrcStorage, false,
+			)
+		}
 	}
 	var srcItemJSON, destItemJSON sql.NullString
 	if len(rec.SrcFileItem) > 0 {

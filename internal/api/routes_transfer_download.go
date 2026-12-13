@@ -2012,7 +2012,9 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if rerr == nil && strings.TrimSpace(rendered) != "" {
-				useTypeDir, useCatDir := s.resolveDirectoryFolderFlags(runCtx, itemDestRoot, req.LibraryTypeFolder, req.LibraryCategoryFolder)
+				useTypeDir, useCatDir := s.resolveDirectoryFolderFlagsForItem(
+					runCtx, srcPath, mType, media.Category, itemDestRoot, req.LibraryTypeFolder, req.LibraryCategoryFolder,
+				)
 				rawTarget = applyFolderPrefixes(rendered, mType, media.Category, useTypeDir, useCatDir)
 			}
 		}
@@ -2390,7 +2392,8 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 					EpisodeGroup:    episodeGroup,
 					FileSize:        fileSize,
 					DownloadHash:    strings.ToLower(strings.TrimSpace(req.DownloadHash)),
-					ReplaceLogIDs:   itemReplaceLogIDs,
+					// 拦截失败绝不替换/删除原成功历史记录，保留旧目标快照供后续重新整理
+					ReplaceLogIDs: nil,
 				}
 				tid := s.deps.TransferChain.RecordBlockedFailure(itemCtx, blockedTask, reason)
 				if tid == 0 && s.deps.DB != nil {
@@ -2400,7 +2403,6 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				}
 				if tid > 0 {
 					newTransferIDs[tid] = true
-					handledOldLogIDs = append(handledOldLogIDs, itemReplaceLogIDs...)
 				}
 				if qKey != "" && s.deps.TransferChain != nil {
 					s.deps.TransferChain.RemovePendingTask(qKey)
@@ -2495,25 +2497,22 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 				ReplaceLogIDs:            itemReplaceLogIDs,
 				ReplaceOldTargets:        replaceOldTargets,
 			})
-			if outcome != nil && outcome.TransferID > 0 {
-				newTransferIDs[outcome.TransferID] = true
-				handledOldLogIDs = append(handledOldLogIDs, itemReplaceLogIDs...)
-			}
 			if err != nil {
 				failedMsgs = append(failedMsgs, filepath.Base(it.Path)+": "+err.Error())
 				continue
 			}
+			// 仅当本次整理真正成功（或进入异步上传队列）时，才记录并清理被替换的旧历史记录；失败绝不误删旧历史
+			if outcome != nil && outcome.Status && outcome.TransferID > 0 {
+				newTransferIDs[outcome.TransferID] = true
+				handledOldLogIDs = append(handledOldLogIDs, itemReplaceLogIDs...)
+			}
 			outcomes = append(outcomes, outcome)
 		}
 
-		// 重新整理收尾：若前端传入了原历史 logid/logids，显式清理已被替换的旧记录（与底层按 src 去重双保险）
-		cleanupIDs := oldLogIDs
-		if perItemOldLogID {
-			cleanupIDs = handledOldLogIDs
-		}
-		if len(cleanupIDs) > 0 && s.deps.DB != nil && len(newTransferIDs) > 0 {
-			seenDel := make(map[int64]bool, len(cleanupIDs))
-			for _, oldID := range cleanupIDs {
+		// 重新整理收尾：仅清理已真正成功替换的旧历史记录（与底层按 src 去重双保险），绝不删除失败项的原历史
+		if len(handledOldLogIDs) > 0 && s.deps.DB != nil && len(newTransferIDs) > 0 {
+			seenDel := make(map[int64]bool, len(handledOldLogIDs))
+			for _, oldID := range handledOldLogIDs {
 				if oldID > 0 && !seenDel[oldID] && !newTransferIDs[oldID] {
 					seenDel[oldID] = true
 					_ = s.deps.DB.DeleteTransferHistory(runCtx, oldID)
@@ -3009,6 +3008,10 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 	rendered := ""
 	category := ""
 	var renderErr string
+	resolvedUseTypeDir := false
+	resolvedUseCatDir := true
+	resolvedDestRoot := destRoot
+	resolvedDestStorage := ""
 	if parsed != nil {
 		// 支持前端手动整理实时预览覆写季号、指定集数、集数偏移、Part 与剧集组，与实际执行共用同一覆写逻辑
 		var reqSeason *int
@@ -3062,6 +3065,13 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 		}
 		category = strings.TrimSpace(media.Category)
 
+		if ruleSt, ruleRoot, ok := s.matchDirectoryRuleForManual(ctx, filename, mType, category); ok {
+			resolvedDestStorage = ruleSt
+			if resolvedDestRoot == "" {
+				resolvedDestRoot = ruleRoot
+			}
+		}
+
 		tpl := customFmt
 		if tpl == "" {
 			tpl = s.loadConfiguredRenameFormat(ctx, mType)
@@ -3070,7 +3080,9 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 		if out, err := metainfo.RenderRenamePath(tpl, ctxMap, ""); err != nil {
 			renderErr = err.Error()
 		} else {
-			useTypeDir, useCatDir := s.resolveDirectoryFolderFlags(ctx, destRoot, reqTypeDir, reqCatDir)
+			useTypeDir, useCatDir := s.resolveDirectoryFolderFlagsForItem(ctx, filename, mType, category, resolvedDestRoot, reqTypeDir, reqCatDir)
+			resolvedUseTypeDir = useTypeDir
+			resolvedUseCatDir = useCatDir
 			rendered = applyFolderPrefixes(out, mType, category, useTypeDir, useCatDir)
 			if isBlurayPreview {
 				if renderedRel, rerr := domain.NewMediaRelPath(rendered); rerr == nil {
@@ -3085,12 +3097,16 @@ func (s *Server) handleTransferNamePreview(w http.ResponseWriter, r *http.Reques
 		Success: renderErr == "",
 		Message: renderErr,
 		Data: map[string]any{
-			"filename":      filename,
-			"name":          rendered,
-			"category":      category,
-			"is_bluray_dir": isBlurayPreview,
-			"parsed":        parsed,
-			"media":         media,
+			"filename":                filename,
+			"name":                    rendered,
+			"category":                category,
+			"dest_root":               resolvedDestRoot,
+			"dest_storage":            resolvedDestStorage,
+			"library_type_folder":     resolvedUseTypeDir,
+			"library_category_folder": resolvedUseCatDir,
+			"is_bluray_dir":           isBlurayPreview,
+			"parsed":                  parsed,
+			"media":                   media,
 		},
 	})
 }
@@ -4680,26 +4696,91 @@ func (s *Server) resolveManualItemDestStorageAndRoot(
 	return destStorage, destRoot
 }
 
+// resolveDirectoryFolderFlagsForItem 结合具体源路径、媒体类型、二级分类与目标根目录，
+// 精准解析该条目对应的「按类型目录 / 按二级分类目录」开关，避免空 destRoot 时误退回到第 0 条目录规则造成套娃路径。
+func (s *Server) resolveDirectoryFolderFlagsForItem(
+	ctx context.Context,
+	srcPath string,
+	mediaType domain.MediaType,
+	mediaCategory string,
+	destRoot string,
+	reqType, reqCat *bool,
+) (useTypeFolder bool, useCategoryFolder bool) {
+	if reqType != nil && reqCat != nil {
+		return *reqType, *reqCat
+	}
+	if chosen := s.matchDirectoryRuleEntryForManual(ctx, srcPath, mediaType, mediaCategory, destRoot); chosen != nil {
+		useTypeFolder = false
+		useCategoryFolder = true
+		if v, exists := chosen["library_type_folder"]; exists {
+			if b, isB := v.(bool); isB {
+				useTypeFolder = b
+			}
+		}
+		if v, exists := chosen["library_category_folder"]; exists {
+			if b, isB := v.(bool); isB {
+				useCategoryFolder = b
+			}
+		}
+		if reqType != nil {
+			useTypeFolder = *reqType
+		}
+		if reqCat != nil {
+			useCategoryFolder = *reqCat
+		}
+		return useTypeFolder, useCategoryFolder
+	}
+	return s.resolveDirectoryFolderFlags(ctx, destRoot, reqType, reqCat)
+}
+
 func (s *Server) matchDirectoryRuleForManual(
 	ctx context.Context,
 	srcPath string,
 	mediaType domain.MediaType,
 	mediaCategory string,
 ) (storage string, root string, ok bool) {
-	if s.deps.DB == nil {
+	chosen := s.matchDirectoryRuleEntryForManual(ctx, srcPath, mediaType, mediaCategory, "")
+	if chosen == nil {
 		return "", "", false
+	}
+	strField := func(m map[string]any, keys ...string) string {
+		for _, k := range keys {
+			if v, has := m[k]; has && v != nil {
+				sv := strings.TrimSpace(fmt.Sprint(v))
+				if sv != "" && sv != "<nil>" {
+					return sv
+				}
+			}
+		}
+		return ""
+	}
+	st := normalizeManualStorageSlug(strField(chosen, "library_storage", "dir_dest_storage"))
+	lp := strField(chosen, "library_path", "dir_dest_path")
+	return st, lp, st != "" || lp != ""
+}
+
+func (s *Server) matchDirectoryRuleEntryForManual(
+	ctx context.Context,
+	srcPath string,
+	mediaType domain.MediaType,
+	mediaCategory string,
+	destRoot string,
+) map[string]any {
+	if s.deps.DB == nil {
+		return nil
 	}
 	raw, exists, err := s.deps.DB.GetConfig(ctx, "Directories")
 	if err != nil || !exists || raw == nil {
-		return "", "", false
+		return nil
 	}
 	arr, isArr := raw.([]any)
 	if !isArr || len(arr) == 0 {
-		return "", "", false
+		return nil
 	}
 	cleanSrc := filepath.Clean(strings.TrimSpace(srcPath))
 	mt := strings.TrimSpace(string(mediaType))
 	mc := strings.TrimSpace(mediaCategory)
+	normDest := strings.TrimRight(strings.TrimSpace(destRoot), "/")
 
 	strField := func(m map[string]any, keys ...string) string {
 		for _, k := range keys {
@@ -4728,6 +4809,10 @@ func (s *Server) matchDirectoryRuleForManual(
 	}
 
 	var (
+		exactDestEntry map[string]any
+		exactDestSpec  = -1
+		exactDestPrio  = 0
+
 		bestEntry map[string]any
 		bestLen   = -1
 		bestSpec  = -1
@@ -4772,6 +4857,17 @@ func (s *Server) matchDirectoryRuleForManual(
 		}
 		prio := intPriority(m["priority"])
 
+		if normDest != "" {
+			lp := strings.TrimRight(strField(m, "library_path", "dir_dest_path"), "/")
+			if lp != "" && lp == normDest {
+				if specScore > exactDestSpec || (specScore == exactDestSpec && (exactDestEntry == nil || prio < exactDestPrio)) {
+					exactDestSpec = specScore
+					exactDestPrio = prio
+					exactDestEntry = m
+				}
+			}
+		}
+
 		dlPath := strField(m, "download_path", "dir_src_path")
 		if dlPath != "" && cleanSrc != "" && cleanSrc != "." {
 			cleanDL := filepath.Clean(dlPath)
@@ -4795,16 +4891,13 @@ func (s *Server) matchDirectoryRuleForManual(
 			mediaFallback = m
 		}
 	}
-	chosen := bestEntry
-	if chosen == nil {
-		chosen = mediaFallback
+	if exactDestEntry != nil {
+		return exactDestEntry
 	}
-	if chosen == nil {
-		return "", "", false
+	if bestEntry != nil {
+		return bestEntry
 	}
-	st := normalizeManualStorageSlug(strField(chosen, "library_storage", "dir_dest_storage"))
-	lp := strField(chosen, "library_path", "dir_dest_path")
-	return st, lp, st != "" || lp != ""
+	return mediaFallback
 }
 
 // unused strconv guard

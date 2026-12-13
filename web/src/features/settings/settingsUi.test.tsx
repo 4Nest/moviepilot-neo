@@ -1120,6 +1120,81 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
     expect(screen.queryByRole('button', { name: '预览重命名' })).toBeNull()
   })
 
+  it('ReorganizeDialog 打开未手动修改目录开关时不强传覆盖值，自动同步后端 Directories 规则开关', async () => {
+    const getCalls: Array<{ url: string; params: Record<string, unknown> }> = []
+    const postCalls: Array<{ url: string; payload: Record<string, unknown> }> = []
+
+    vi.spyOn(api, 'get').mockImplementation((async (url: string, params?: Record<string, unknown>) => {
+      getCalls.push({ url, params: params || {} })
+      if (url === 'system/setting/public/Storages') {
+        return { data: { value: [{ type: 'u115', name: '115 网盘' }] } }
+      }
+      if (url === 'system/setting/Directories') return { data: { value: [] } }
+      if (url.startsWith('media/groups/')) return []
+      if (url === 'transfer/name') {
+        return {
+          success: true,
+          data: {
+            name: '与你相恋到生命尽头 (2026) {tmdb-285574}/Season 01/与你相恋到生命尽头 - S01E01.mkv',
+            category: '日番',
+            dest_root: '/media/Anime/日番',
+            dest_storage: 'u115',
+            library_type_folder: false,
+            library_category_folder: false,
+            media: { title: '与你相恋到生命尽头', year: '2026', type: '电视剧', tmdb_id: 285574, category: '日番' },
+            parsed: { title: 'Kimi', season_episode: 'S01E01' },
+          },
+        }
+      }
+      return {}
+    }) as any)
+
+    vi.spyOn(api, 'post').mockImplementation((async (url: string, payload?: Record<string, unknown>) => {
+      postCalls.push({ url, payload: payload || {} })
+      return { success: true, message: 'ok' }
+    }) as any)
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <ReorganizeDialog
+          open
+          onOpenChange={() => undefined}
+          historyItems={[
+            {
+              logid: 99,
+              src: '/media/Raw/Anime/Kimi.S01E01.mkv',
+              src_storage: 'local',
+              dest_storage: 'u115',
+              type: '电视剧',
+              tmdbid: 285574,
+              seasons: 'S01',
+              episodes: 'E01',
+              title: '与你相恋到生命尽头',
+            },
+          ]}
+        />
+      </QueryClientProvider>,
+    )
+
+    // 等待 transfer/name 预览返回并同步「扁平存放」与真实根目录 /media/Anime/日番
+    expect(await screen.findByText('/media/Anime/日番')).toBeTruthy()
+    expect(screen.getByText('扁平存放')).toBeTruthy()
+
+    const nameCall = getCalls.find(c => c.url === 'transfer/name')
+    expect(nameCall?.params.library_type_folder).toBeUndefined()
+    expect(nameCall?.params.library_category_folder).toBeUndefined()
+
+    // 直接点击「执行整理」，提交载荷不强传 library_type_folder / library_category_folder
+    fireEvent.click(screen.getByRole('button', { name: '执行整理' }))
+    await waitFor(() => {
+      expect(postCalls.some(c => c.url === 'transfer/manual')).toBe(true)
+    })
+    const manualCall = postCalls.find(c => c.url === 'transfer/manual')
+    expect(manualCall?.payload.library_type_folder).toBeUndefined()
+    expect(manualCall?.payload.library_category_folder).toBeUndefined()
+  })
+
   it('SubscribeFormDialog「包含衍生内容变体」仅针对综艺节目显示，普通剧集与电影隐藏', async () => {
     vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
       if (url === 'site/') return []

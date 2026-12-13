@@ -487,7 +487,12 @@ func tryRenderStructuredKVHTML(text, torrentLink string) (string, bool) {
 		case (hint == "时间" || hint == "日期" || hint == "time" || hint == "date") && len([]rune(v)) <= 36:
 			footerLines = append(footerLines, k+"："+v)
 		case strings.Contains(hint, "错误") || strings.Contains(hint, "失败") || strings.Contains(hint, "异常") || strings.Contains(hint, "原因") || strings.Contains(hint, "error"):
-			detailRows = append(detailRows, kvPair{key: k, val: v})
+			// 失败原因/错误信息默认直接外显，避免通知卡片需要手动点开折叠块才能看到原因；仅超长堆栈日志折进 details。
+			if len([]rune(v)) > 360 {
+				detailRows = append(detailRows, kvPair{key: k, val: v})
+			} else {
+				summaryRows = append(summaryRows, kvPair{key: k, val: v})
+			}
 		case (strings.Contains(hint, "路径") || strings.Contains(hint, "目录") || strings.Contains(hint, "path")) && len([]rune(v)) >= 36:
 			detailRows = append(detailRows, kvPair{key: k, val: v})
 		case strings.Contains(hint, "简介") || strings.Contains(hint, "剧情") || strings.Contains(hint, "描述") || strings.Contains(hint, "副标题") || strings.Contains(hint, "overview"):

@@ -3437,6 +3437,11 @@ func isTransientCancellationFailure(ctx context.Context, reason string) bool {
 		"broken pipe",
 		"rate limit",
 		"too many requests",
+		"http 429",
+		"cloudguard",
+		"风控冷却",
+		"触发限流",
+		"访问上限",
 		"获取路径锁失败",
 	} {
 		if strings.Contains(low, marker) {

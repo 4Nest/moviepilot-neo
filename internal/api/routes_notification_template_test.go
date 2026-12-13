@@ -239,8 +239,8 @@ func TestNotificationTemplateFiveEndpointsAndRandomCachedPosters(t *testing.T) {
 		t.Fatalf("transpile 失败: code=%d body=%v", code, transResp)
 	}
 	transRich := transResp["data"].(map[string]any)["rich_html"].(string)
-	if !strings.Contains(transRich, "<details><summary>") {
-		t.Fatalf("organizeSuccess 转译结果缺少失败折叠块: %s", transRich)
+	if !strings.Contains(transRich, "<b>⚠️ 处理失败</b>") || strings.Contains(transRich, "<details") {
+		t.Fatalf("organizeSuccess 转译结果应直接外显处理失败信息而不折叠: %s", transRich)
 	}
 
 	// 6. POST save（门禁拦 422 + 合法落库 + 广播 EventConfigUpdated + GET 读回 rich_is_generated=false）

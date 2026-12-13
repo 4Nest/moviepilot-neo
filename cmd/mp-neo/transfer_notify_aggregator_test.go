@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -140,5 +142,72 @@ func TestTransferNotifyAggregator_SeparatesDifferentSeasonsAndFlushesOnClose(t *
 	}
 	if gotBySeason[1] != 2 || gotBySeason[2] != 1 {
 		t.Fatalf("各季聚合数量不符: %+v", gotBySeason)
+	}
+}
+
+func TestTransferFailNotifyAggregator_CoalescesAndUnfoldsReason(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		emitted []*aggregatedTransferFailBatch
+	)
+	agg := newTransferFailNotifyAggregator(
+		40*time.Millisecond,
+		2*time.Second,
+		func(_ context.Context, b *aggregatedTransferFailBatch) {
+			mu.Lock()
+			emitted = append(emitted, b)
+			mu.Unlock()
+		},
+	)
+	defer agg.CloseAndFlush()
+
+	// 模拟整季 13 集因 115 风控冷却连续失败
+	for ep := 1; ep <= 13; ep++ {
+		agg.Add(chain.TransferFailedEventPayload{
+			TMDBID:    285574,
+			Title:     "与你相恋到生命尽头",
+			MediaType: domain.MediaTypeTV,
+			Season:    1,
+			Episodes:  []int{ep},
+			SrcPath:   fmt.Sprintf("/media/Raw/Anime/Kimi.S01E%02d.mkv", ep),
+			Reason:    "115 接口触发限流或风控冷却中 token=secret123",
+		})
+	}
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(emitted)
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	time.Sleep(80 * time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(emitted) != 1 {
+		t.Fatalf("期望 13 集连续失败合并为 1 条汇总通知，实际发出 %d 条", len(emitted))
+	}
+
+	msg := buildTransferFailedNotification(emitted[0], time.Date(2026, 12, 13, 15, 30, 0, 0, time.UTC))
+	if !strings.Contains(msg.Title, "与你相恋到生命尽头") || !strings.Contains(msg.Title, "S01E01-E13") || !strings.Contains(msg.Title, "共 13 个文件") {
+		t.Fatalf("汇总失败标题不符合预期: %s", msg.Title)
+	}
+	if strings.Contains(msg.RichHTML, "<details") || strings.Contains(msg.RichHTML, "<summary") {
+		t.Fatalf("整理失败原因必须直接外显，严禁折叠进 <details>: %s", msg.RichHTML)
+	}
+	for _, forbidden := range []string{"<h1", "<h2", "<h3", "<blockquote"} {
+		if strings.Contains(strings.ToLower(msg.RichHTML), forbidden) {
+			t.Fatalf("RichHTML 包含禁止标签 %q: %s", forbidden, msg.RichHTML)
+		}
+	}
+	if !strings.Contains(msg.RichHTML, "115 接口触发限流或风控冷却中") {
+		t.Fatalf("RichHTML 缺少明文失败原因: %s", msg.RichHTML)
+	}
+	if strings.Contains(msg.RichHTML, "secret123") || strings.Contains(msg.Text, "secret123") {
+		t.Fatalf("失败通知严禁泄漏凭据明文: text=%s html=%s", msg.Text, msg.RichHTML)
 	}
 }

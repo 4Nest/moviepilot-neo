@@ -2393,6 +2393,21 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 	if transferChain != nil {
 		pendingChecker = transferChain.HasPendingTransferForGroup
 	}
+	transferFailAgg := newTransferFailNotifyAggregator(
+		defaultTransferFailNotifyDebounce,
+		defaultTransferFailNotifyMaxWait,
+		func(_ context.Context, batch *aggregatedTransferFailBatch) {
+			if batch == nil {
+				return
+			}
+			msg := buildTransferFailedNotification(batch, time.Now())
+			if strings.TrimSpace(msg.Title) == "" {
+				return
+			}
+			enqueue(msg)
+		},
+	)
+
 	transferAgg := newTransferNotifyAggregator(
 		defaultTransferNotifyDebounce,
 		defaultTransferNotifyRecheck,
@@ -2649,28 +2664,7 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 			if !ok {
 				return
 			}
-			name := strings.TrimSpace(p.Title)
-			if name == "" && strings.TrimSpace(p.SrcPath) != "" {
-				name = filepath.Base(strings.TrimSpace(p.SrcPath))
-			}
-			if name == "" {
-				name = "未知媒体文件"
-			}
-			title := fmt.Sprintf("⚠️ 整理失败：%s", name)
-			var lines []string
-			if se := formatSeasonEpisodesText(p.Season, p.Episodes); se != "" {
-				lines = append(lines, "季集："+se)
-			}
-			reason := sanitizeNotificationReason(p.Reason)
-			if reason == "" {
-				reason = "执行整理时发生未知错误"
-			}
-			lines = append(lines, "原因："+reason)
-			enqueue(domain.NotificationMessage{
-				MType: "整理入库",
-				Title: title,
-				Text:  strings.Join(lines, "\n"),
-			})
+			transferFailAgg.Add(p)
 		}),
 		bus.Subscribe(domain.EventWebhookReceived, func(_ context.Context, ev domain.Event) {
 			wh, ok := extractWebhookEventPayload(ev.Payload)
@@ -2741,6 +2735,7 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 			}
 		}
 		transferAgg.CloseAndFlush()
+		transferFailAgg.CloseAndFlush()
 	}
 }
 

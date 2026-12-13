@@ -36,6 +36,12 @@ func TestTelegramRichHTMLNoBlockquoteNoHeadingAndBalancedSplit(t *testing.T) {
 			t.Fatalf("Rich HTML 包含禁止标签 %q: %s", forbidden, card)
 		}
 	}
+	if strings.Contains(lower, "<details") {
+		t.Fatalf("短错误/原因应直接外显，不应被自动折叠进 <details>: %s", card)
+	}
+	if !strings.Contains(card, "连接超时详情") {
+		t.Fatalf("短错误详情未直接展示: %s", card)
+	}
 
 	// 即使显式 HTML 或 Markdown 输入带 <h1> / <blockquote> / > 引用，也必须被彻底消除
 	sanitized := BuildRichHTMLCard("标题", "<h1>大标题</h1><blockquote>引用正文</blockquote>", RichRenderOptions{ExplicitHTML: true})

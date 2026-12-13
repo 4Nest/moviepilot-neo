@@ -97,6 +97,8 @@ interface DirectoryCandidate {
   storage?: string
   transferType?: string
   scraping?: boolean
+  libraryTypeFolder?: boolean
+  libraryCategoryFolder?: boolean
 }
 
 interface PreviewItem {
@@ -115,6 +117,10 @@ interface TransferNamePreviewResp {
     filename?: string
     name?: string
     category?: string
+    dest_root?: string
+    dest_storage?: string
+    library_type_folder?: boolean
+    library_category_folder?: boolean
     parsed?: ParsedMetaInfo
     media?: MediaItem
   }
@@ -211,6 +217,10 @@ function extractTargetDirectoryCandidates(res: unknown): DirectoryCandidate[] {
           : undefined
     const transferType = typeof rec.transfer_type === 'string' ? rec.transfer_type.trim() : undefined
     const scraping = typeof rec.scraping === 'boolean' ? rec.scraping : undefined
+    const libraryTypeFolder =
+      typeof rec.library_type_folder === 'boolean' ? rec.library_type_folder : undefined
+    const libraryCategoryFolder =
+      typeof rec.library_category_folder === 'boolean' ? rec.library_category_folder : undefined
 
     if (libPath && !byPath.has(libPath)) {
       byPath.set(libPath, {
@@ -219,6 +229,8 @@ function extractTargetDirectoryCandidates(res: unknown): DirectoryCandidate[] {
         storage,
         transferType,
         scraping,
+        libraryTypeFolder,
+        libraryCategoryFolder,
       })
     }
     if (dlPath && !byPath.has(dlPath)) {
@@ -228,6 +240,8 @@ function extractTargetDirectoryCandidates(res: unknown): DirectoryCandidate[] {
         storage: typeof rec.storage === 'string' ? rec.storage.trim() : storage,
         transferType,
         scraping,
+        libraryTypeFolder,
+        libraryCategoryFolder,
       })
     }
   }
@@ -399,8 +413,9 @@ export function ReorganizeDialog({
   const [episodeFormat, setEpisodeFormat] = useState('')
   const [part, setPart] = useState('')
   const [minFileSize, setMinFileSize] = useState('0')
-  const [libraryTypeFolder, setLibraryTypeFolder] = useState(true)
+  const [libraryTypeFolder, setLibraryTypeFolder] = useState(false)
   const [libraryCategoryFolder, setLibraryCategoryFolder] = useState(true)
+  const [folderFlagsTouched, setFolderFlagsTouched] = useState(false)
   const [scrapeEnabled, setScrapeEnabled] = useState(true)
   const [fromHistory, setFromHistory] = useState(false)
   const [cleanupOldDest, setCleanupOldDest] = useState(true)
@@ -412,6 +427,8 @@ export function ReorganizeDialog({
     loading: boolean
     name: string
     category?: string
+    destRoot?: string
+    destStorage?: string
     parsed?: ParsedMetaInfo
     media?: MediaItem
     error?: string
@@ -483,8 +500,9 @@ export function ReorganizeDialog({
       setEpisodeFormat('')
       setPart('')
       setMinFileSize('0')
-      setLibraryTypeFolder(true)
+      setLibraryTypeFolder(false)
       setLibraryCategoryFolder(true)
+      setFolderFlagsTouched(false)
       setScrapeEnabled(true)
       setFromHistory(true)
       setCleanupOldDest(true)
@@ -502,8 +520,9 @@ export function ReorganizeDialog({
       setEpisodeFormat('')
       setPart('')
       setMinFileSize('0')
-      setLibraryTypeFolder(true)
+      setLibraryTypeFolder(false)
       setLibraryCategoryFolder(true)
+      setFolderFlagsTouched(false)
       setScrapeEnabled(true)
       setFromHistory(false)
       setCleanupOldDest(false)
@@ -627,13 +646,14 @@ export function ReorganizeDialog({
       api
         .get<TransferNamePreviewResp>('transfer/name', {
           filename: sampleFileName,
+          dest_root: targetPath.trim() || undefined,
           filetype: mediaType || undefined,
           tmdbid: validTmdbIdNum > 0 ? validTmdbIdNum : undefined,
           season: season.trim() || undefined,
           episode: previewFirstEpisode || undefined,
           part: part.trim() || undefined,
-          library_type_folder: libraryTypeFolder,
-          library_category_folder: libraryCategoryFolder,
+          library_type_folder: folderFlagsTouched ? libraryTypeFolder : undefined,
+          library_category_folder: folderFlagsTouched ? libraryCategoryFolder : undefined,
         })
         .then(res => {
           if (cancelled) return
@@ -642,10 +662,20 @@ export function ReorganizeDialog({
             return
           }
           setPosterBroken(false)
+          if (!folderFlagsTouched) {
+            if (typeof res?.data?.library_type_folder === 'boolean') {
+              setLibraryTypeFolder(res.data.library_type_folder)
+            }
+            if (typeof res?.data?.library_category_folder === 'boolean') {
+              setLibraryCategoryFolder(res.data.library_category_folder)
+            }
+          }
           setLivePreview({
             loading: false,
             name: res?.data?.name || '',
             category: res?.data?.category,
+            destRoot: res?.data?.dest_root || undefined,
+            destStorage: res?.data?.dest_storage || undefined,
             parsed: res?.data?.parsed,
             media: res?.data?.media,
           })
@@ -662,11 +692,13 @@ export function ReorganizeDialog({
   }, [
     open,
     sampleFileName,
+    targetPath,
     mediaType,
     validTmdbIdNum,
     season,
     previewFirstEpisode,
     part,
+    folderFlagsTouched,
     libraryTypeFolder,
     libraryCategoryFolder,
   ])
@@ -676,6 +708,9 @@ export function ReorganizeDialog({
     if (dir.storage) setTargetStorage(dir.storage.toLowerCase())
     if (dir.transferType) setTransferType(normalizeTransferType(dir.transferType))
     if (typeof dir.scraping === 'boolean') setScrapeEnabled(dir.scraping)
+    if (typeof dir.libraryTypeFolder === 'boolean') setLibraryTypeFolder(dir.libraryTypeFolder)
+    if (typeof dir.libraryCategoryFolder === 'boolean') setLibraryCategoryFolder(dir.libraryCategoryFolder)
+    setFolderFlagsTouched(false)
     setDirSuggestOpen(false)
   }
 
@@ -717,8 +752,8 @@ export function ReorganizeDialog({
         episode_format: episodeFormat.trim() || undefined,
         episode_part: part.trim() || undefined,
         min_filesize: Number.isFinite(parsedMinSize) && parsedMinSize > 0 ? parsedMinSize : 0,
-        library_type_folder: libraryTypeFolder,
-        library_category_folder: libraryCategoryFolder,
+        library_type_folder: folderFlagsTouched ? libraryTypeFolder : undefined,
+        library_category_folder: folderFlagsTouched ? libraryCategoryFolder : undefined,
         non_rapid_strategy: nonRapidStrategy || undefined,
         scrape: scrapeEnabled,
         from_history: fromHistory,
@@ -768,21 +803,31 @@ export function ReorganizeDialog({
     onError: err => toast.error(err instanceof Error ? err.message : '整理执行失败'),
   })
 
+  const effectivePreviewRoot = useMemo(() => {
+    const manual = targetPath.trim().replace(/\/+$/, '')
+    if (manual) return manual
+    return (livePreview.destRoot || '').trim().replace(/\/+$/, '')
+  }, [targetPath, livePreview.destRoot])
+
   const fullLiveTargetPreview = useMemo(() => {
     if (!livePreview.name) return ''
-    const root = targetPath.trim().replace(/\/+$/, '')
-    return root ? `${root}/${livePreview.name.replace(/^\/+/, '')}` : livePreview.name
-  }, [livePreview.name, targetPath])
+    return effectivePreviewRoot
+      ? `${effectivePreviewRoot}/${livePreview.name.replace(/^\/+/, '')}`
+      : livePreview.name
+  }, [livePreview.name, effectivePreviewRoot])
 
   const sourceParts = useMemo(() => splitPathDisplay(sampleFileName), [sampleFileName])
   const targetParts = useMemo(() => splitPathDisplay(fullLiveTargetPreview), [fullLiveTargetPreview])
 
   const targetDirCrumbs = useMemo(() => {
     const cleanRoot = targetPath.trim().replace(/\/+$/, '')
+    const autoRoot = (livePreview.destRoot || '').trim().replace(/\/+$/, '')
     const relParts = splitPathDisplay(livePreview.name).segments
     const crumbs: Array<{ label: string; isRoot?: boolean; isAuto?: boolean }> = []
     if (cleanRoot) {
       crumbs.push({ label: cleanRoot, isRoot: true })
+    } else if (autoRoot) {
+      crumbs.push({ label: autoRoot, isRoot: true })
     } else if (relParts.length > 0) {
       crumbs.push({ label: '自动根目录', isAuto: true })
     }
@@ -790,7 +835,7 @@ export function ReorganizeDialog({
       crumbs.push({ label: seg })
     }
     return crumbs
-  }, [targetPath, livePreview.name])
+  }, [targetPath, livePreview.destRoot, livePreview.name])
 
   const displayTitle =
     livePreview.media?.title ||
@@ -1110,11 +1155,23 @@ export function ReorganizeDialog({
                 <div className="mp-well px-3.5 py-2.5 grid grid-cols-1 sm:grid-cols-2 gap-x-5 gap-y-2">
                   <label className="flex items-center justify-between gap-2 text-xs text-[var(--fg-secondary)] cursor-pointer">
                     <span>按类型分类目录</span>
-                    <Switch checked={libraryTypeFolder} onCheckedChange={setLibraryTypeFolder} />
+                    <Switch
+                      checked={libraryTypeFolder}
+                      onCheckedChange={v => {
+                        setFolderFlagsTouched(true)
+                        setLibraryTypeFolder(v)
+                      }}
+                    />
                   </label>
                   <label className="flex items-center justify-between gap-2 text-xs text-[var(--fg-secondary)] cursor-pointer">
                     <span>按二级分类目录</span>
-                    <Switch checked={libraryCategoryFolder} onCheckedChange={setLibraryCategoryFolder} />
+                    <Switch
+                      checked={libraryCategoryFolder}
+                      onCheckedChange={v => {
+                        setFolderFlagsTouched(true)
+                        setLibraryCategoryFolder(v)
+                      }}
+                    />
                   </label>
                   <label className="flex items-center justify-between gap-2 text-xs text-[var(--fg-secondary)] cursor-pointer">
                     <span>整理后自动刮削</span>
