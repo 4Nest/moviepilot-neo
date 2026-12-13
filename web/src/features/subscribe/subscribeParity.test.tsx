@@ -331,7 +331,7 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     expect(screen.getAllByText(/缺集|缺失/).length).toBeGreaterThan(0)
   })
 
-  it('SubscribeFormDialog 高级 Tab 提供可视化多版本卡片表单（替代裸 JSON）并保留折叠原始 JSON 高级排查', async () => {
+  it('SubscribeFormDialog 高级 Tab 提供可视化多版本卡片表单（支持复制版本、浏览目录，不暴露原始 JSON）', async () => {
     vi.spyOn(api, 'get').mockResolvedValue([])
     const putSpy = vi.spyOn(api, 'put').mockResolvedValue({ success: true })
 
@@ -340,17 +340,15 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     )
 
     fireEvent.click(screen.getByRole('tab', { name: /高级/ }))
-    // 可视化版本规则卡片默认直接展示，而非裸 JSON 文本框
+    // 可视化版本规则卡片默认直接展示，不展示多余的原始 JSON 排查入口
     expect(await screen.findByDisplayValue('1080p 追番版')).toBeInTheDocument()
-    expect(screen.queryByPlaceholderText(/"version_id":/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /查看原始 JSON/ })).not.toBeInTheDocument()
 
-    // 新增一个可视化版本规则卡片
+    // 新增与复制可视化版本规则卡片
     fireEvent.click(screen.getByRole('button', { name: '新增版本' }))
     expect(await screen.findByDisplayValue('版本 3')).toBeInTheDocument()
-
-    // 折叠原始 JSON 排查可按需展开
-    fireEvent.click(screen.getByRole('button', { name: /查看原始 JSON/ }))
-    expect(await screen.findByRole('button', { name: '从 JSON 同步到可视化卡片' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '复制版本 1080p 追番版' }))
+    expect(await screen.findByDisplayValue('1080p 追番版 副本')).toBeInTheDocument()
 
     fireEvent.click(screen.getByRole('button', { name: '保存修改' }))
     await waitFor(() => {
@@ -360,6 +358,7 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
           id: 301,
           version_rules: expect.arrayContaining([
             expect.objectContaining({ name: '版本 3' }),
+            expect.objectContaining({ name: '1080p 追番版 副本' }),
           ]),
         }),
       )

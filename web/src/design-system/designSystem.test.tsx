@@ -225,3 +225,29 @@ describe('tokens.css 对比度与热区底线', () => {
     expect(css).toContain('min-width: 40px')
   })
 })
+
+describe('Button loading 图标替换防挤压', () => {
+  it('纯图标按钮在 loading 时仅渲染单个居中转圈图标，不与原图标并排挤压', async () => {
+    const { Button } = await import('./components/Primitives')
+    const { RefreshCw } = await import('lucide-react')
+    const { container } = render(
+      <Button size="icon-sm" loading aria-label="刷新">
+        <RefreshCw className="h-3.5 w-3.5" />
+      </Button>,
+    )
+    expect(container.querySelectorAll('svg')).toHaveLength(1)
+  })
+
+  it('带前置图标文字按钮在 loading 时用转圈原地替换前置图标并保留文案', async () => {
+    const { Button } = await import('./components/Primitives')
+    const { RefreshCw } = await import('lucide-react')
+    const { container } = render(
+      <Button size="sm" loading>
+        <RefreshCw className="h-3.5 w-3.5" />
+        刷新数据
+      </Button>,
+    )
+    expect(container.querySelectorAll('svg')).toHaveLength(1)
+    expect(screen.getByRole('button', { name: '刷新数据' })).toBeDisabled()
+  })
+})

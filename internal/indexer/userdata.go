@@ -100,18 +100,18 @@ func NewUserDataEngine(cli *http.Client) *UserDataEngine {
 		schema   string
 		bonusKey string
 	}{
-		{"NexusPhp", "魔力|魔力值|Bonus|Karma|积分"},
-		{"NexusProject", "魔力|Bonus|积分"},
-		{"NexusRabbit", "胡萝卜|魔力|Bonus"},
-		{"NexusHhanclub", "憨豆|魔力|Bonus"},
-		{"NexusAudiences", "爆米花|魔力|Bonus"},
-		{"Small Horse", "积分|魔力|Bonus"},
-		{"DiscuzX", "积分|威望|金钱"},
+		{"NexusPhp", "魔力值?|Bonus|Karma|积分|積分"},
+		{"NexusProject", "魔力值?|Bonus|积分|積分"},
+		{"NexusRabbit", "胡萝卜|胡蘿蔔|魔力值?|Bonus"},
+		{"NexusHhanclub", "憨豆|魔力值?|Bonus"},
+		{"NexusAudiences", "爆米花|魔力值?|Bonus"},
+		{"Small Horse", "积分|積分|魔力值?|Bonus"},
+		{"DiscuzX", "积分|積分|威望|金钱|金錢"},
 		{"IPTorrents", "Bonus|Points"},
 		{"FileList", "FLCoins|Bonus"},
 		{"TorrentLeech", "TL Points|Bonus"},
-		{"Zhixing", "积分|魔力|Bonus"},
-		{"Bitpt", "积分|魔力|Bonus"},
+		{"Zhixing", "积分|積分|魔力值?|Bonus"},
+		{"Bitpt", "积分|積分|魔力值?|Bonus"},
 	}
 	for _, hs := range htmlSchemas {
 		e.register(&htmlUserDataParser{schemaName: hs.schema, bonusRegex: hs.bonusKey})
@@ -273,14 +273,16 @@ func buildUserDataRequest(site *ResolvedSite, schema string) (targetURL, method 
 
 var (
 	reUserIDHref   = regexp.MustCompile(`userdetails\.php\?id=(\d+)`)
-	reUploadText   = regexp.MustCompile(`(?i)(?:上传量|上传|Uploaded|UL)\s*[:：]?\s*([\d,.]+\s*(?:TB|TiB|GB|GiB|MB|MiB|KB|KiB|B))`)
-	reDownloadText = regexp.MustCompile(`(?i)(?:下载量|下载|Downloaded|DL)\s*[:：]?\s*([\d,.]+\s*(?:TB|TiB|GB|GiB|MB|MiB|KB|KiB|B))`)
-	reRatioText    = regexp.MustCompile(`(?i)(?:分享率|比率|Ratio)\s*[:：]?\s*(无限|Inf|∞|[\d,.]+)`)
-	reSeedingText  = regexp.MustCompile(`(?i)(?:当前做种|做种数|做种|Seeding|Active\s*Seed)\s*[:：]?\s*(\d+)`)
-	reLeechingText = regexp.MustCompile(`(?i)(?:当前下载|下载中|Leeching)\s*[:：]?\s*(\d+)`)
-	reUnreadText   = regexp.MustCompile(`(?i)(?:未读消息|新短讯|Unread)\s*[:：]?\s*(\d+)`)
-	reLevelText    = regexp.MustCompile(`(?i)(?:等级|用户组|Class|Level)\s*[:：]?\s*([A-Za-z0-9_\-\s\p{Han}]{2,24})`)
+	reUploadText   = regexp.MustCompile(`(?i)(?:上传量|上傳量|上传|上傳|Uploaded|UL)\]?\s*[:：]?\s*([\d,.]+\s*(?:TB|TiB|GB|GiB|MB|MiB|KB|KiB|B))`)
+	reDownloadText = regexp.MustCompile(`(?i)(?:下载量|下載量|下载|下載|Downloaded|DL)\]?\s*[:：]?\s*([\d,.]+\s*(?:TB|TiB|GB|GiB|MB|MiB|KB|KiB|B))`)
+	reRatioText    = regexp.MustCompile(`(?i)(?:分享率|比率|Ratio)\]?\s*[:：]?\s*(无限|無限|Inf|∞|[\d,.]+)`)
+	reSeedingText  = regexp.MustCompile(`(?i)(?:当前做种数|當前做種數|当前做种|當前做種|做种数|做種數|做种|做種|Torrents\s*seeding|Seeding|Active\s*Seed)\]?\s*[:：]?\s*([\d,]+)`)
+	reLeechingText = regexp.MustCompile(`(?i)(?:当前下载数|當前下載數|当前下载|當前下載|下载数|下載數|下载中|下載中|Torrents\s*leeching|Leeching)\]?\s*[:：]?\s*([\d,]+)`)
+	reUnreadText   = regexp.MustCompile(`(?i)(?:未读消息|未讀消息|新短讯|新短訊|Unread)\]?\s*[:：]?\s*([\d,]+)`)
+	reLevelText    = regexp.MustCompile(`(?i)(?:等级|等級|用户组|用戶組|Class|Level)\]?\s*[:：]?\s*([A-Za-z0-9_\-\s\p{Han}]{2,24})`)
 	reUsernameHTML = regexp.MustCompile(`userdetails\.php\?id=\d+[^>]*>(?:<[^>]+>)*([^<]{1,40})`)
+	reScriptStyle  = regexp.MustCompile(`(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)>`)
+	reImgAltTitle  = regexp.MustCompile(`(?i)<img\b[^>]*?\b(?:title|alt)="([^"]{1,32})"[^>]*>`)
 	reHTMLTags     = regexp.MustCompile(`<[^>]+>`)
 	// 适配新版 NexusPHP / Audiences 现代化顶部用户栏（指标封装在 data-uploader-* 属性与 mytorrent 链接中）
 	reDataUploaderStats = regexp.MustCompile(`(?i)data-uploader-stats="([^"]+)"`)
@@ -292,6 +294,50 @@ var (
 	reActiveUpDown      = regexp.MustCompile(`↑\s*([\d,]+)\s*/\s*↓\s*([\d,]+)`)
 )
 
+// extractUserbarSection 优先截取 NexusPHP / 现代站点顶部用户栏 HTML 片段，避免页面正文公告与种子列表数字误污染指标。
+func extractUserbarSection(cleanHTML string) string {
+	for _, marker := range []string{`id="info_block"`, `id='info_block'`, `id="user-info-scroll"`, `class="site-userbar`} {
+		if idx := strings.Index(cleanHTML, marker); idx >= 0 {
+			start := max(0, idx-400)
+			end := min(len(cleanHTML), idx+8000)
+			return cleanHTML[start:end]
+		}
+	}
+	return ""
+}
+
+// htmlToReadablePlain 将 HTML 转为可读纯文本，保留 <img alt/title> 图标语义标签（适配 HHanclub / OpenCD / TJUPT 等图标指标栏）并解码 &nbsp; 等实体。
+func htmlToReadablePlain(raw string) string {
+	expanded := reImgAltTitle.ReplaceAllString(raw, " $1 ")
+	stripped := reHTMLTags.ReplaceAllString(expanded, " ")
+	unescaped := html.UnescapeString(stripped)
+	unescaped = strings.ReplaceAll(unescaped, "\u00a0", " ")
+	return strings.Join(strings.Fields(unescaped), " ")
+}
+
+func extractCleanUsernameFromHTML(cleanHTML string) string {
+	matches := reUsernameHTML.FindAllStringSubmatch(cleanHTML, 12)
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		name := strings.TrimSpace(html.UnescapeString(m[1]))
+		if name == "" {
+			continue
+		}
+		// 跳过明显为脚本碎片、标点或通用功能按钮文本的链接
+		if strings.ContainsAny(name, "{};()<>=") {
+			continue
+		}
+		switch name {
+		case "个人中心", "個人中心", "我的", "详情", "詳情", "查看", "访问网络":
+			continue
+		}
+		return name
+	}
+	return ""
+}
+
 type htmlUserDataParser struct {
 	schemaName string
 	bonusRegex string
@@ -300,9 +346,22 @@ type htmlUserDataParser struct {
 func (p *htmlUserDataParser) Schema() string { return p.schemaName }
 
 func (p *htmlUserDataParser) ParseHTMLOrJSON(body []byte, site *ResolvedSite) (*SiteUserData, error) {
-	rawHTML := string(body)
-	plain := reHTMLTags.ReplaceAllString(rawHTML, " ")
-	plain = strings.Join(strings.Fields(plain), " ")
+	rawHTML := reScriptStyle.ReplaceAllString(string(body), " ")
+	userbarHTML := extractUserbarSection(rawHTML)
+	userbarPlain := ""
+	if userbarHTML != "" {
+		userbarPlain = htmlToReadablePlain(userbarHTML)
+	}
+	fullPlain := htmlToReadablePlain(rawHTML)
+	// 指标优先在用户栏切片中匹配（防止正文公告/种子列表污染），未命中再回退整页
+	findMetric := func(re *regexp.Regexp) []string {
+		if userbarPlain != "" {
+			if m := re.FindStringSubmatch(userbarPlain); len(m) > 1 {
+				return m
+			}
+		}
+		return re.FindStringSubmatch(fullPlain)
+	}
 
 	out := &SiteUserData{
 		Schema:      p.schemaName,
@@ -392,33 +451,36 @@ func (p *htmlUserDataParser) ParseHTMLOrJSON(body []byte, site *ResolvedSite) (*
 		}
 	}
 	if out.Username == "" {
-		if m := reUsernameHTML.FindStringSubmatch(rawHTML); len(m) > 1 {
-			out.Username = strings.TrimSpace(m[1])
+		if userbarHTML != "" {
+			out.Username = extractCleanUsernameFromHTML(userbarHTML)
+		}
+		if out.Username == "" {
+			out.Username = extractCleanUsernameFromHTML(rawHTML)
 		}
 	}
 	if !gotUpload {
-		if m := reUploadText.FindStringSubmatch(plain); len(m) > 1 {
+		if m := findMetric(reUploadText); len(m) > 1 {
 			out.Upload = ParseFileSizeBytes(m[1])
 		}
 	}
 	if !gotDownload {
-		if m := reDownloadText.FindStringSubmatch(plain); len(m) > 1 {
+		if m := findMetric(reDownloadText); len(m) > 1 {
 			out.Download = ParseFileSizeBytes(m[1])
 		}
 	}
 	if !gotRatio {
-		if m := reRatioText.FindStringSubmatch(plain); len(m) > 1 && !gotUpload && !gotDownload {
+		if m := findMetric(reRatioText); len(m) > 1 && !gotUpload && !gotDownload {
 			r := strings.TrimSpace(m[1])
-			if r == "无限" || strings.EqualFold(r, "inf") || r == "∞" {
+			if r == "无限" || r == "無限" || strings.EqualFold(r, "inf") || r == "∞" {
 				out.Ratio = 999.0
 			} else {
 				out.Ratio, _ = strconv.ParseFloat(strings.ReplaceAll(r, ",", ""), 64)
 			}
 		} else if out.Download > 0 {
 			out.Ratio = float64(out.Upload) / float64(out.Download)
-		} else if m := reRatioText.FindStringSubmatch(plain); len(m) > 1 {
+		} else if m := findMetric(reRatioText); len(m) > 1 {
 			r := strings.TrimSpace(m[1])
-			if r == "无限" || strings.EqualFold(r, "inf") || r == "∞" {
+			if r == "无限" || r == "無限" || strings.EqualFold(r, "inf") || r == "∞" {
 				out.Ratio = 999.0
 			} else {
 				out.Ratio, _ = strconv.ParseFloat(strings.ReplaceAll(r, ",", ""), 64)
@@ -430,26 +492,26 @@ func (p *htmlUserDataParser) ParseHTMLOrJSON(body []byte, site *ResolvedSite) (*
 	}
 
 	if !gotBonus {
-		bonusRe := regexp.MustCompile(`(?i)(?:` + p.bonusRegex + `)\s*[:：]?\s*([\d,.]+)`)
-		if m := bonusRe.FindStringSubmatch(plain); len(m) > 1 {
+		bonusRe := regexp.MustCompile(`(?i)(?:` + p.bonusRegex + `)\]?\s*(?:\[[^\]]*\])?\s*[:：]?\s*([\d,.]+)`)
+		if m := findMetric(bonusRe); len(m) > 1 {
 			out.Bonus, _ = strconv.ParseFloat(strings.ReplaceAll(m[1], ",", ""), 64)
 		}
 	}
 	if !gotSeeding {
-		if m := reSeedingText.FindStringSubmatch(plain); len(m) > 1 {
-			out.Seeding, _ = strconv.Atoi(m[1])
+		if m := findMetric(reSeedingText); len(m) > 1 {
+			out.Seeding, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
 		}
 	}
 	if !gotLeeching {
-		if m := reLeechingText.FindStringSubmatch(plain); len(m) > 1 {
-			out.Leeching, _ = strconv.Atoi(m[1])
+		if m := findMetric(reLeechingText); len(m) > 1 {
+			out.Leeching, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
 		}
 	}
-	if m := reUnreadText.FindStringSubmatch(plain); len(m) > 1 {
-		out.MessageUnread, _ = strconv.Atoi(m[1])
+	if m := findMetric(reUnreadText); len(m) > 1 {
+		out.MessageUnread, _ = strconv.Atoi(strings.ReplaceAll(m[1], ",", ""))
 	}
 	if out.UserLevel == "" {
-		if m := reLevelText.FindStringSubmatch(plain); len(m) > 1 {
+		if m := findMetric(reLevelText); len(m) > 1 {
 			out.UserLevel = strings.TrimSpace(m[1])
 		}
 	}

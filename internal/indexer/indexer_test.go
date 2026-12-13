@@ -1190,5 +1190,61 @@ func TestAudiencesNewUserbarParsing(t *testing.T) {
 	}
 }
 
+func TestHHanclubOpenCDAndTjuptUserbarParsing(t *testing.T) {
+	ude := NewUserDataEngine(nil)
+
+	// 1. hhanclub.net：指标标签在 <img alt="上传|下载|憨豆|做种数"> 与 [分享率]:&nbsp;4.265 中
+	hhHTML := `<html><body>
+	<a href="https://hhanclub.net/userdetails.php?id=627"><b class="rainbow">群鸟逐孤雁</b></a>
+	<div id="user-info-scroll">
+		<div><img src="icon-ratio.svg" alt="分享率"><div>[分享率]:&nbsp;4.265</div></div>
+		<div><img src="icon-bean.svg" alt="憨豆"><a href="mybonus.php"><div>71,552</div></a></div>
+		<div><img src="icon-user-upload.svg" alt="上传">&nbsp;44.629 TB</div>
+		<a href="userdetails.php?id=627&action=2"><div><img src="icon-now-upload.svg" alt="做种数">&nbsp;4</div></a>
+		<div><img src="icon-user-download.svg" alt="下载">&nbsp;10.464 TB</div>
+		<a href="userdetails.php?id=627&action=3"><div><img src="icon-downloading.svg" alt="下载数">&nbsp;0</div></a>
+	</div>
+	<div>正文干扰：憨豆 100000 做种 72</div>
+	</body></html>`
+	hhUD, err := ude.ParsePayload("NexusHhanclub", []byte(hhHTML), &ResolvedSite{Def: SiteDefinition{Domain: "hhanclub.net", Name: "憨憨"}})
+	if err != nil || hhUD == nil {
+		t.Fatalf("hhanclub 解析失败: err=%v", err)
+	}
+	if hhUD.Upload != ParseFileSizeBytes("44.629 TB") || hhUD.Download != ParseFileSizeBytes("10.464 TB") || hhUD.Seeding != 4 || hhUD.Bonus != 71552 || hhUD.Username != "群鸟逐孤雁" {
+		t.Fatalf("hhanclub 字段解析异常: %+v", hhUD)
+	}
+
+	// 2. open.cd：繁体 上傳量 / 下載量 / 當前做種 + 头像链接排在用户名链接前
+	ocHTML := `<html><body>
+	<table id="info_block"><tr>
+		<td><a href="/userdetails.php?id=78496"><div class="user-avatar"><img src="nest.gif" alt="avatar" /></div></a></td>
+		<td>
+			<a href="userdetails.php?id=78496"><b>群鸟逐孤雁</b></a>
+			[<font class='color_bonus'>魔力值 </font>: 176,066.7]
+			<font class="color_ratio">分享率：</font>21.263
+			<font class='color_uploaded'>上傳量：</font>3.051 TB
+			<font class='color_downloaded'>下載量：</font>146.91 GB
+			<a href="/torrents.php?option-torrents=3"><img class="arrowup" alt="Torrents seeding" title="當前做種" src="pic/trans.gif" />0</a>
+			<a href="/torrents.php?option-torrents=5"><img class="arrowdown" alt="Torrents leeching" title="當前下載" src="pic/trans.gif" />0</a>
+		</td>
+	</tr></table>
+	</body></html>`
+	ocUD, err := ude.ParsePayload("NexusPhp", []byte(ocHTML), &ResolvedSite{Def: SiteDefinition{Domain: "open.cd", Name: "皇后"}})
+	if err != nil || ocUD == nil {
+		t.Fatalf("open.cd 解析失败: err=%v", err)
+	}
+	if ocUD.Username != "群鸟逐孤雁" || ocUD.Upload != ParseFileSizeBytes("3.051 TB") || ocUD.Download != ParseFileSizeBytes("146.91 GB") || ocUD.Bonus != 176066.7 {
+		t.Fatalf("open.cd 字段解析异常: %+v", ocUD)
+	}
+
+	// 3. script 内含 userdetails.php 绝不可污染用户名（qingwapt 回归）
+	scriptHTML := `<html><head><script>function f(){ let a = document.createElement("a"); a.href="userdetails.php?id=1"; }</script></head>
+	<body><table id="info_block"><a href="userdetails.php?id=99"><b>正常用户名</b></a> 上传量：1.5 TB 下载量：100 GB</table></body></html>`
+	scUD, err := ude.ParsePayload("NexusPhp", []byte(scriptHTML), &ResolvedSite{Def: SiteDefinition{Domain: "qingwapt.com", Name: "青蛙"}})
+	if err != nil || scUD == nil || scUD.Username != "正常用户名" {
+		t.Fatalf("script 块不得污染用户名，实际=%+v err=%v", scUD, err)
+	}
+}
+
 
 

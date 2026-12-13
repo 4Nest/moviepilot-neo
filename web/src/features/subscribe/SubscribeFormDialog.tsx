@@ -7,7 +7,7 @@ import {
   ChevronRight,
   ChevronUp,
   ClipboardList,
-  Code2,
+  Copy,
   Film,
   Folder,
   Layers,
@@ -390,6 +390,7 @@ export function SubscribeFormDialog({
   const [episodeGroupTipExpanded, setEpisodeGroupTipExpanded] = useState(true)
   const [dirPopoverOpen, setDirPopoverOpen] = useState(false)
   const [pathPickerOpen, setPathPickerOpen] = useState(false)
+  const [versionPathPickerIndex, setVersionPathPickerIndex] = useState<number | null>(null)
   const [recentSavePaths, setRecentSavePaths] = useState<string[]>(() => loadRecentSavePaths())
   const savePathInputRef = useRef<HTMLInputElement | null>(null)
   const [downloader, setDownloader] = useState('')
@@ -415,8 +416,6 @@ export function SubscribeFormDialog({
   const [variantTypes, setVariantTypes] = useState<string[]>(['Plus', 'Pure', 'Special'])
   const [customWords, setCustomWords] = useState('')
   const [versionRules, setVersionRules] = useState<SubscribeVersionRule[]>([])
-  const [rawJsonExpanded, setRawJsonExpanded] = useState(false)
-  const [versionRulesJson, setVersionRulesJson] = useState('')
   const [hadInitialVersions, setHadInitialVersions] = useState(false)
 
   const defaultConfigKey =
@@ -490,11 +489,11 @@ export function SubscribeFormDialog({
     setEpisodeGroupTipExpanded(true)
     setDirPopoverOpen(false)
     setPathPickerOpen(false)
+    setVersionPathPickerIndex(null)
     setRecentSavePaths(loadRecentSavePaths())
     setFilterPopoverOpen(false)
     setFilterSearch('')
     setDeleteConfirmOpen(false)
-    setRawJsonExpanded(false)
 
     if (defaultConfigMode) {
       return
@@ -547,7 +546,6 @@ export function SubscribeFormDialog({
         ? [...normalizedVersions, createEmptyVersionRule(normalizedVersions.length)]
         : normalizedVersions
       setVersionRules(nextVersions)
-      setVersionRulesJson(nextVersions.length ? JSON.stringify(nextVersions, null, 2) : '')
     } else if (media) {
       const mType = normalizeMediaTypeValue(media.type)
       const initSeason = media.season !== undefined && media.season > 0 ? media.season : 1
@@ -582,7 +580,6 @@ export function SubscribeFormDialog({
       setCustomWords('')
       setHadInitialVersions(false)
       setVersionRules([])
-      setVersionRulesJson('')
     } else {
       const initType: '电视剧' | '电影' = defaultMediaType === 'movie' ? '电影' : '电视剧'
       setManualName('')
@@ -616,7 +613,6 @@ export function SubscribeFormDialog({
       setCustomWords('')
       setHadInitialVersions(false)
       setVersionRules([])
-      setVersionRulesJson('')
     }
   }, [open, extSub, media, defaultMediaType, defaultConfigMode, addVersionOnOpen, highlightVersionId])
 
@@ -733,7 +729,6 @@ export function SubscribeFormDialog({
 
   const syncVersionRules = (next: SubscribeVersionRule[]) => {
     setVersionRules(next)
-    setVersionRulesJson(next.length > 0 ? JSON.stringify(next, null, 2) : '')
   }
 
   const updateVersionRule = (index: number, patch: Partial<SubscribeVersionRule>) => {
@@ -752,29 +747,25 @@ export function SubscribeFormDialog({
     syncVersionRules([...versionRules, createEmptyVersionRule(versionRules.length)])
   }
 
-  const removeVersionRuleCard = (index: number) => {
-    syncVersionRules(versionRules.filter((_, idx) => idx !== index))
+  const duplicateVersionRuleCard = (index: number) => {
+    const src = versionRules[index]
+    if (!src) return
+    const base = createEmptyVersionRule(versionRules.length)
+    const cloned: SubscribeVersionRule = {
+      ...src,
+      id: base.id,
+      version_id: base.version_id,
+      name: `${(src.name || `版本 ${index + 1}`).trim()} 副本`,
+      filter_groups: Array.isArray(src.filter_groups) ? [...src.filter_groups] : [],
+      sites: Array.isArray(src.sites) ? [...src.sites] : [],
+    }
+    const next = [...versionRules]
+    next.splice(index + 1, 0, cloned)
+    syncVersionRules(next)
   }
 
-  const applyRawJsonToVisual = () => {
-    const trimmed = versionRulesJson.trim()
-    if (!trimmed) {
-      setVersionRules([])
-      toast.success('已清空多版本规则')
-      return
-    }
-    try {
-      const parsed = JSON.parse(trimmed)
-      if (!Array.isArray(parsed)) {
-        toast.error('多版本规则 JSON 必须为数组格式')
-        return
-      }
-      const normalized = normalizeVersionRulesList(parsed as SubscribeVersionRule[])
-      syncVersionRules(normalized)
-      toast.success(`已同步 ${normalized.length} 条可视化版本规则`)
-    } catch {
-      toast.error('JSON 语法无效，请检查后重试')
-    }
+  const removeVersionRuleCard = (index: number) => {
+    syncVersionRules(versionRules.filter((_, idx) => idx !== index))
   }
 
   // 自动探测番剧多剧集组
@@ -1074,21 +1065,7 @@ export function SubscribeFormDialog({
       }
 
       let parsedVersionRules: SubscribeVersionRule[] | undefined = undefined
-      if (rawJsonExpanded && versionRulesJson.trim()) {
-        try {
-          const parsed = JSON.parse(versionRulesJson)
-          if (!Array.isArray(parsed)) {
-            throw new Error('多版本规则 JSON 必须为数组')
-          }
-          parsedVersionRules = normalizeVersionRulesList(parsed as SubscribeVersionRule[])
-        } catch (err) {
-          throw new Error(
-            err instanceof Error && err.message.includes('数组')
-              ? err.message
-              : '多版本规则 JSON 格式无效，请检查语法',
-          )
-        }
-      } else if (versionRules.length > 0) {
+      if (versionRules.length > 0) {
         parsedVersionRules = versionRules.map((r, idx) => ({
           ...r,
           id: r.version_id || r.id || `v-${idx + 1}`,
@@ -2510,7 +2487,7 @@ export function SubscribeFormDialog({
                 />
               </div>
 
-              {/* 可视化多版本独立规则编辑器（彻底告别裸 JSON 盲写，保留折叠原始 JSON 高级排查） */}
+              {/* 可视化多版本独立规则编辑器 */}
               {!defaultConfigMode && (
                 <div className="mp-well p-3.5 space-y-3">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -2527,154 +2504,170 @@ export function SubscribeFormDialog({
 
                   {versionRules.length === 0 ? (
                     <div className="text-[11.5px] text-[var(--fg-muted)] leading-5">
-                      当前为单版本监控；点击「新增版本」可为同一作品配置多个并行版本（如 4K HDR 收藏 + 1080P 追更）。
+                      当前为单版本监控；点击「新增版本」可为同一作品并行追更多个版本（如 4K HDR 收藏 + 1080p 追更）。
                     </div>
                   ) : (
-                    <div className="space-y-2.5">
+                    <div className="space-y-3">
                       {versionRules.map((rule, idx) => {
                         const vid = rule.version_id || rule.id || `v-${idx + 1}`
                         const isHighlighted = Boolean(highlightVersionId && highlightVersionId === vid)
                         const ruleGroups = Array.isArray(rule.filter_groups) ? rule.filter_groups : []
+                        const isEnabled = rule.enabled !== false
                         return (
                           <div
                             key={vid}
                             className={cn(
-                              'rounded-lg bg-[var(--bg-surface)] border p-3 space-y-2.5',
+                              'rounded-lg bg-[var(--bg-surface)] border p-3 space-y-3 transition-opacity',
+                              !isEnabled && 'opacity-70',
                               isHighlighted
                                 ? 'border-[var(--accent-primary)] ring-1 ring-[var(--accent-primary)]/40'
-                                : 'border-[var(--mp-hairline)]',
+                                : 'border-[var(--border-subtle)]',
                             )}
                           >
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex items-center gap-2 flex-1 min-w-0">
-                                <Badge tone="neutral" className="font-mono shrink-0">
+                            {/* 顶栏：序号 + 版本名 + 启用/独立洗版/复制/删除 */}
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <div className="flex items-center gap-2 flex-1 min-w-[160px]">
+                                <span className="h-6 px-1.5 rounded bg-[var(--tile-bg)] text-[11px] font-medium text-[var(--fg-muted)] inline-flex items-center tabular-nums shrink-0">
                                   #{idx + 1}
-                                </Badge>
+                                </span>
                                 <Input
                                   value={rule.name}
                                   onChange={e => updateVersionRule(idx, { name: e.target.value })}
                                   placeholder={`版本 ${idx + 1}（如 4K 收藏）`}
-                                  className="h-7.5 text-xs font-medium"
+                                  className="h-8 text-xs font-medium"
                                 />
                               </div>
-                              <div className="flex items-center gap-2 shrink-0">
-                                <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--fg-secondary)] cursor-pointer">
+                              <div className="flex items-center gap-2.5 shrink-0">
+                                <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--fg-secondary)] cursor-pointer select-none">
+                                  <span>独立洗版</span>
+                                  <Switch
+                                    checked={Boolean(rule.best_version)}
+                                    onCheckedChange={checked => updateVersionRule(idx, { best_version: checked })}
+                                  />
+                                </label>
+                                <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--fg-secondary)] cursor-pointer select-none">
                                   <span>启用</span>
                                   <Switch
-                                    checked={rule.enabled !== false}
+                                    checked={isEnabled}
                                     onCheckedChange={checked => updateVersionRule(idx, { enabled: checked })}
                                   />
                                 </label>
-                                <button
-                                  type="button"
-                                  title="移除此版本"
-                                  aria-label={`移除版本 ${rule.name || idx + 1}`}
-                                  onClick={() => removeVersionRuleCard(idx)}
-                                  className="h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--status-err-soft)] hover:text-[var(--status-err)] cursor-pointer transition-colors"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </button>
+                                <div className="flex items-center gap-0.5 pl-1 border-l border-[var(--border-subtle)]">
+                                  <button
+                                    type="button"
+                                    title="复制此版本"
+                                    aria-label={`复制版本 ${rule.name || idx + 1}`}
+                                    onClick={() => duplicateVersionRuleCard(idx)}
+                                    className="h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-bg)] hover:text-[var(--fg-primary)] cursor-pointer transition-colors"
+                                  >
+                                    <Copy className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="移除此版本"
+                                    aria-label={`移除版本 ${rule.name || idx + 1}`}
+                                    onClick={() => removeVersionRuleCard(idx)}
+                                    className="h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--status-err-soft)] hover:text-[var(--status-err)] cursor-pointer transition-colors"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
                               </div>
                             </div>
 
+                            {/* 中部两列：制作组正则 + 独立保存路径（带目录浏览按钮） */}
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                               <div>
                                 <Label className="text-[11px]">制作组 / 字幕组正则</Label>
                                 <Input
                                   value={rule.release_group || ''}
                                   onChange={e => updateVersionRule(idx, { release_group: e.target.value })}
-                                  placeholder="留空不限，如 ANi|FRDS"
-                                  className="h-7.5 text-xs"
+                                  placeholder="留空不限，如 ANi|FRDS|绿茶字幕组"
+                                  className="h-8 text-xs"
                                 />
                               </div>
                               <div>
                                 <Label className="text-[11px]">独立保存路径</Label>
-                                <Input
-                                  value={rule.save_path || ''}
-                                  onChange={e => updateVersionRule(idx, { save_path: e.target.value || null })}
-                                  placeholder="留空继承主订阅路径"
-                                  className="h-7.5 text-xs font-mono"
-                                />
+                                <div className="flex items-center gap-1.5">
+                                  <Input
+                                    value={rule.save_path || ''}
+                                    onChange={e => updateVersionRule(idx, { save_path: e.target.value || null })}
+                                    placeholder="留空继承主订阅路径"
+                                    className="h-8 text-xs font-mono flex-1 min-w-0"
+                                  />
+                                  <Button
+                                    type="button"
+                                    size="icon"
+                                    variant="secondary"
+                                    title="浏览选择目录"
+                                    aria-label={`为版本 ${rule.name || idx + 1} 选择保存路径`}
+                                    onClick={() => {
+                                      setVersionPathPickerIndex(idx)
+                                      setPathPickerOpen(true)
+                                    }}
+                                    className="h-8 w-8 shrink-0"
+                                  >
+                                    <Folder className="h-3.5 w-3.5" />
+                                  </Button>
+                                </div>
                               </div>
                             </div>
 
-                            <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
-                              <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className="text-[11px] text-[var(--fg-muted)]">规则组：</span>
-                                {allProfileNames.length > 0 ? (
-                                  allProfileNames.map(gName => {
+                            {/* 规则组多选区：高对比选中态 + 一键清空继承 */}
+                            <div className="space-y-1.5 pt-0.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] text-[var(--fg-muted)]">
+                                  规则组
+                                  {ruleGroups.length > 0 ? (
+                                    <span className="ml-1.5 text-[var(--accent-text)] font-medium">
+                                      已选 {ruleGroups.length} 项
+                                    </span>
+                                  ) : (
+                                    <span className="ml-1.5">未选则继承主订阅规则</span>
+                                  )}
+                                </span>
+                                {ruleGroups.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => updateVersionRule(idx, { filter_groups: [] })}
+                                    className="text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer transition-colors"
+                                  >
+                                    清空
+                                  </button>
+                                )}
+                              </div>
+                              {allProfileNames.length > 0 ? (
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  {allProfileNames.map(gName => {
                                     const active = ruleGroups.includes(gName)
                                     return (
                                       <button
                                         key={gName}
                                         type="button"
+                                        aria-pressed={active}
                                         onClick={() => toggleVersionRuleFilterGroup(idx, gName)}
                                         className={cn(
-                                          'mp-tile h-6 px-2 rounded-md text-[11px] inline-flex items-center gap-1 cursor-pointer',
-                                          active && 'is-selected text-[var(--accent-text)] font-medium',
+                                          'h-7 px-2.5 rounded-md text-[11.5px] inline-flex items-center gap-1 cursor-pointer border transition-colors',
+                                          active
+                                            ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/45 text-[var(--accent-text)] font-medium'
+                                            : 'bg-[var(--surface-recessed)] border-[var(--border-subtle)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:border-[var(--border-strong)]',
                                         )}
                                       >
-                                        <Check
-                                          className={cn(
-                                            'h-2.5 w-2.5 shrink-0 transition-opacity',
-                                            active ? 'opacity-100' : 'opacity-25',
-                                          )}
-                                        />
+                                        {active && <Check className="h-3 w-3 shrink-0" />}
                                         {gName}
                                       </button>
                                     )
-                                  })
-                                ) : (
-                                  <span className="text-[11px] text-[var(--fg-muted)]">继承默认规则</span>
-                                )}
-                              </div>
-
-                              <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--fg-secondary)] cursor-pointer shrink-0">
-                                <span>独立洗版</span>
-                                <Switch
-                                  checked={Boolean(rule.best_version)}
-                                  onCheckedChange={checked => updateVersionRule(idx, { best_version: checked })}
-                                />
-                              </label>
+                                  })}
+                                </div>
+                              ) : (
+                                <div className="text-[11px] text-[var(--fg-muted)]">暂无可选规则组，将继承默认规则</div>
+                              )}
                             </div>
                           </div>
                         )
                       })}
                     </div>
                   )}
-
-                  {/* 可折叠原始 JSON 排查区 */}
-                  <div className="pt-1 border-t border-[var(--mp-hairline)]">
-                    <button
-                      type="button"
-                      onClick={() => setRawJsonExpanded(v => !v)}
-                      className="inline-flex items-center gap-1 text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
-                    >
-                      {rawJsonExpanded ? (
-                        <ChevronDown className="h-3 w-3" />
-                      ) : (
-                        <ChevronRight className="h-3 w-3" />
-                      )}
-                      <Code2 className="h-3 w-3" />
-                      <span>查看原始 JSON（高级排查）</span>
-                    </button>
-                    {rawJsonExpanded && (
-                      <div className="mt-2 space-y-2">
-                        <Textarea
-                          rows={4}
-                          value={versionRulesJson}
-                          onChange={e => setVersionRulesJson(e.target.value)}
-                          className="font-mono text-xs"
-                          placeholder='[{"version_id":"4k","name":"4K 收藏","filter_groups":[],"sites":[]}]'
-                        />
-                        <div className="flex justify-end">
-                          <Button type="button" size="xs" variant="secondary" onClick={applyRawJsonToVisual}>
-                            从 JSON 同步到可视化卡片
-                          </Button>
-                        </div>
-                      </div>
-                    )}
-                  </div>
                 </div>
               )}
             </div>
@@ -2715,12 +2708,19 @@ export function SubscribeFormDialog({
       </DialogContent>
     </Dialog>
 
-      {/* 保存路径实时目录浏览器（本地存储 / 115 网盘） */}
+      {/* 保存路径实时目录浏览器（本地存储 / 115 网盘，主订阅与多版本独立路径共用） */}
       <StoragePathPickerDialog
         open={pathPickerOpen}
-        onOpenChange={setPathPickerOpen}
+        onOpenChange={next => {
+          setPathPickerOpen(next)
+          if (!next) setVersionPathPickerIndex(null)
+        }}
         storage={targetStorage || 'local'}
-        initialPath={savePath || '/'}
+        initialPath={
+          versionPathPickerIndex !== null
+            ? versionRules[versionPathPickerIndex]?.save_path || savePath || '/'
+            : savePath || '/'
+        }
         storageOptions={[
           { value: 'local', label: '本地存储' },
           { value: 'u115', label: '115 网盘' },
@@ -2730,10 +2730,15 @@ export function SubscribeFormDialog({
           label: d.label,
           storage: d.storage || 'local',
         }))}
-        title="选择保存路径"
+        title={versionPathPickerIndex !== null ? '选择版本独立保存路径' : '选择保存路径'}
         description="浏览本地存储或 115 网盘目录，单击选中文件夹，双击进入下级目录。"
         allowClear
         onSelect={({ path: pickedPath }) => {
+          if (versionPathPickerIndex !== null) {
+            updateVersionRule(versionPathPickerIndex, { save_path: pickedPath.trim() || null })
+            setVersionPathPickerIndex(null)
+            return
+          }
           setSavePath(pickedPath)
           if (pickedPath.trim()) {
             setRecentSavePaths(recordRecentSavePath(pickedPath))

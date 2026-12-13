@@ -59,10 +59,35 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
         </Slot>
       )
     }
+    const isIconOnly = size === 'icon' || size === 'icon-sm' || size === 'icon-xs'
+    let content: React.ReactNode = children
+    if (loading) {
+      if (isIconOnly) {
+        // 纯图标按钮在 loading 时用单个居中 Loader2 替换原图标，防止固定正方形内双图标挤压变形
+        content = null
+      } else {
+        // 带前置图标的文字按钮在 loading 时原地替换首个图标子节点，避免出现「转圈 + 原图标 + 文案」双图标重叠
+        let replacedFirstIcon = false
+        content = React.Children.toArray(children).filter(child => {
+          if (!replacedFirstIcon && React.isValidElement(child)) {
+            const elemType = child.type
+            const elemProps = child.props as { children?: React.ReactNode } | null
+            const hasChildren = elemProps?.children !== undefined && elemProps?.children !== null
+            const isIconLike =
+              elemType === 'svg' || (!hasChildren && (typeof elemType === 'object' || typeof elemType === 'function'))
+            if (isIconLike) {
+              replacedFirstIcon = true
+              return false
+            }
+          }
+          return true
+        })
+      }
+    }
     return (
       <button ref={ref} type={type} disabled={disabled || loading} className={classes} {...props}>
         {loading && <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />}
-        {children}
+        {content}
       </button>
     )
   },

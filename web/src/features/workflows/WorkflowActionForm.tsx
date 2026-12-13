@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Check, ChevronDown, ChevronRight, Code2, Search, X } from 'lucide-react'
+import { Check, ChevronDown, Search, X } from 'lucide-react'
 import { Input, Label, Popover, PopoverContent, PopoverTrigger, Select, StatusDot, Switch, Textarea, cn, toast } from '@/design-system'
 import { api } from '@/lib/api/client'
 import type { PluginInfo, SiteItem } from '@/lib/api/types'
@@ -445,18 +445,15 @@ export interface WorkflowActionFormProps {
 
 /**
  * 工作流节点可视化参数编辑器：
- * 为 15 种内置工作流动作提供动态拉取业务实体的结构化表单，同时提供可折叠的高级 JSON 源码双向编辑。
+ * 为 15 种内置工作流动作提供动态拉取业务实体的结构化表单。
  */
 export function WorkflowActionForm({ nodeId, actionType, params, onChange }: WorkflowActionFormProps) {
   const canonicalType = normalizeActionType(actionType)
-  const [showRawJson, setShowRawJson] = useState(false)
-  const [rawJsonDraft, setRawJsonDraft] = useState(() => JSON.stringify(params || {}, null, 2))
   const [pluginParamsDraft, setPluginParamsDraft] = useState(() =>
     JSON.stringify((params?.action_params && typeof params.action_params === 'object' ? params.action_params : {}), null, 2),
   )
 
   useEffect(() => {
-    setRawJsonDraft(JSON.stringify(params || {}, null, 2))
     setPluginParamsDraft(
       JSON.stringify((params?.action_params && typeof params.action_params === 'object' ? params.action_params : {}), null, 2),
     )
@@ -1237,48 +1234,5 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
     }
   }
 
-  return (
-    <div className="space-y-3">
-      {renderFields()}
-
-      {/* 可折叠高级 JSON 源码编辑器 */}
-      <div className="pt-2 border-t border-[var(--mp-hairline)]">
-        <button
-          type="button"
-          onClick={() => setShowRawJson(v => !v)}
-          className="w-full flex items-center justify-between text-xs font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] py-1 cursor-pointer"
-        >
-          <span className="inline-flex items-center gap-1.5">
-            <Code2 className="h-3.5 w-3.5" />
-            高级 JSON 源码
-          </span>
-          {showRawJson ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-        </button>
-
-        {showRawJson && (
-          <div className="mt-2 space-y-1.5">
-            <Textarea
-              rows={8}
-              value={rawJsonDraft}
-              onChange={e => setRawJsonDraft(e.target.value)}
-              onBlur={() => {
-                try {
-                  const parsed = JSON.parse(rawJsonDraft || '{}')
-                  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-                    toast.warning('节点参数必须是 JSON 对象')
-                    return
-                  }
-                  onChange(parsed)
-                } catch {
-                  toast.warning('参数 JSON 语法有误')
-                }
-              }}
-              className="font-mono text-xs"
-            />
-            <p className="text-[11px] text-[var(--fg-muted)]">失焦后自动同步到上方可视化表单与画布节点。</p>
-          </div>
-        )}
-      </div>
-    </div>
-  )
+  return <div className="space-y-3">{renderFields()}</div>
 }
