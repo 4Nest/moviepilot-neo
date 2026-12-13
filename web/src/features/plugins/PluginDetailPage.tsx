@@ -159,7 +159,7 @@ export default function PluginDetailPage() {
                 {title}
               </h1>
               {plugin?.version && (
-                <span className="text-xs font-mono tabular-nums text-[var(--fg-muted)] shrink-0">
+                <span className="text-xs tabular-nums text-[var(--fg-muted)] shrink-0">
                   v{plugin.version}
                 </span>
               )}

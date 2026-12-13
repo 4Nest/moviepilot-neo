@@ -1159,7 +1159,7 @@ export default function DashboardPage() {
                             <span className="text-xs font-medium text-[var(--fg-primary)] group-hover/add:text-[var(--accent-text)] truncate">
                               {w.label}
                             </span>
-                            <span className="text-[11px] font-mono text-[var(--fg-muted)] tabular-nums">
+                            <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">
                               推荐 {getColSpanLabel(recommendedSpan)}
                             </span>
                           </div>
@@ -1282,7 +1282,7 @@ export default function DashboardPage() {
                               updateWidgetSpan(w.id, opt.value)
                             }}
                             className={cn(
-                              'h-6 min-w-6 px-1.5 rounded-[4px] text-[11px] font-mono tabular-nums cursor-pointer transition-colors',
+                              'h-6 min-w-6 px-1.5 rounded-[4px] text-[11px] tabular-nums cursor-pointer transition-colors',
                               span === opt.value
                                 ? 'bg-[var(--accent-primary)] text-[var(--accent-fg)] font-semibold'
                                 : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
@@ -1360,7 +1360,7 @@ export default function DashboardPage() {
                 {isResizingThis && (
                   <span
                     data-testid="dashboard-resize-height-badge"
-                    className="pointer-events-none absolute right-4 bottom-10 z-20 inline-flex items-center px-2 py-0.5 rounded-full bg-[var(--accent-primary)] text-[var(--accent-fg)] font-mono text-[11px] font-semibold leading-tight tabular-nums shadow"
+                    className="pointer-events-none absolute right-4 bottom-10 z-20 inline-flex items-center px-2 py-0.5 rounded-full bg-[var(--accent-primary)] text-[var(--accent-fg)] text-[11px] font-semibold leading-tight tabular-nums shadow"
                   >
                     {explicitHeight}px
                   </span>
@@ -1412,7 +1412,7 @@ export default function DashboardPage() {
                         aria-label={hasCustomHeight ? `恢复 ${w.label} 自动高度` : `${w.label} 当前自动高度`}
                         title={hasCustomHeight ? '点击恢复自动高度' : '当前自动高度'}
                         className={cn(
-                          'h-6 min-w-[44px] px-1.5 rounded-[4px] font-mono text-[11px] tabular-nums transition-colors',
+                          'h-6 min-w-[44px] px-1.5 rounded-[4px] text-[11px] tabular-nums transition-colors',
                           hasCustomHeight
                             ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] hover:bg-[var(--accent-primary)] hover:text-[var(--accent-fg)] cursor-pointer font-semibold'
                             : 'text-[var(--fg-muted)] cursor-default',

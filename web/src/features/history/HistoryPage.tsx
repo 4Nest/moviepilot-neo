@@ -683,7 +683,7 @@ export default function HistoryPage() {
                 {episodeMeta.full ? (
                   <span
                     title={episodeMeta.full}
-                    className="inline-block max-w-[140px] truncate align-middle px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono text-[11.5px] font-semibold leading-[1.4] tabular-nums"
+                    className="inline-block max-w-[140px] truncate align-middle px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11.5px] font-semibold leading-[1.4] tabular-nums"
                   >
                     {episodeMeta.short || episodeMeta.full}
                   </span>
@@ -700,7 +700,7 @@ export default function HistoryPage() {
                 {episodeMeta.full && (
                   <span
                     title={episodeMeta.full}
-                    className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono text-[11px] font-semibold leading-[1.4] tabular-nums"
+                    className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-semibold leading-[1.4] tabular-nums"
                   >
                     {episodeMeta.short || episodeMeta.full}
                   </span>
@@ -1001,7 +1001,7 @@ export default function HistoryPage() {
               {episodeMeta.full && (
                 <span
                   title={episodeMeta.full}
-                  className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono text-[11px] font-semibold leading-[1.4] tabular-nums"
+                  className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-semibold leading-[1.4] tabular-nums"
                 >
                   {episodeMeta.short || episodeMeta.full}
                 </span>
@@ -1268,7 +1268,7 @@ export default function HistoryPage() {
               <Hourglass className="h-3.5 w-3.5" />
               整理队列
               {activeQueueItems.length > 0 && (
-                <span className="ml-0.5 px-1.5 h-[18px] rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono text-[11px] font-semibold tabular-nums inline-flex items-center">
+                <span className="ml-0.5 px-1.5 h-[18px] rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-semibold tabular-nums inline-flex items-center">
                   {activeQueueItems.length}
                 </span>
               )}
@@ -1633,7 +1633,7 @@ export default function HistoryPage() {
                         {episodeMeta.full && (
                           <span
                             title={episodeMeta.full}
-                            className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono text-[11px] font-semibold leading-[1.4] tabular-nums"
+                            className="ml-1.5 inline-block max-w-[140px] truncate align-[-3px] px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-semibold leading-[1.4] tabular-nums"
                           >
                             {episodeMeta.short || episodeMeta.full}
                           </span>
@@ -1723,7 +1723,7 @@ export default function HistoryPage() {
                         {episodeMeta.full && (
                           <span
                             title={episodeMeta.full}
-                            className="inline-flex items-center max-w-[140px] truncate px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono text-[11px] font-semibold leading-[1.4] tabular-nums shrink-0"
+                            className="inline-flex items-center max-w-[140px] truncate px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-semibold leading-[1.4] tabular-nums shrink-0"
                           >
                             {episodeMeta.short || episodeMeta.full}
                           </span>
@@ -1896,7 +1896,7 @@ export default function HistoryPage() {
                 >
                   上一页
                 </Button>
-                <span className="text-xs font-mono tabular-nums text-[var(--fg-secondary)]">
+                <span className="text-xs tabular-nums text-[var(--fg-secondary)]">
                   {page} / {totalPages}
                 </span>
                 <Button
@@ -2033,7 +2033,7 @@ export default function HistoryPage() {
                                   {ep ? ` ${ep}` : ''}
                                 </span>
                               </div>
-                              <span className="text-[11px] font-mono text-[var(--fg-muted)] shrink-0">
+                              <span className="text-[11px] text-[var(--fg-muted)] shrink-0">
                                 {getModeLabel(it.mode)}
                               </span>
                             </div>
@@ -2096,7 +2096,7 @@ export default function HistoryPage() {
                           <div className="flex items-center gap-1.5">
                             <span className="text-[13px] font-medium text-[var(--fg-primary)]">同时删除源文件</span>
                             {deleteSummary.srcCount > 0 && (
-                              <span className="text-[11px] font-mono text-[var(--fg-muted)]">
+                              <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
                                 {deleteSummary.srcStorageText} · {deleteSummary.srcCount} 项
                               </span>
                             )}
@@ -2148,7 +2148,7 @@ export default function HistoryPage() {
                           <div className="flex items-center gap-1.5">
                             <span className="text-[13px] font-medium text-[var(--fg-primary)]">同时删除媒体库文件</span>
                             {deleteSummary.destCount > 0 && (
-                              <span className="text-[11px] font-mono text-[var(--fg-muted)]">
+                              <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
                                 {deleteSummary.destStorageText} · {deleteSummary.destCount} 项
                               </span>
                             )}

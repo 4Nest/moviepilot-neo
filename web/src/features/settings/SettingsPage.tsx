@@ -496,7 +496,7 @@ function OrderedRuleGroupPicker({
           {help && <FieldHelpTip label={label} summary={help.summary} recommended={help.recommended} />}
         </div>
         <div className="flex items-center gap-2 shrink-0">
-          <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
+          <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
             {value.length > 0 ? `${value.length}/${allOptions.length}` : hint || '不限'}
           </span>
           {!allSelected && allOptions.length > 1 && (
@@ -573,7 +573,7 @@ function OrderedRuleGroupPicker({
                     className="h-3.5 w-3.5 text-[var(--fg-muted)]/60 group-hover:text-[var(--fg-secondary)] shrink-0 transition-colors"
                   />
                 )}
-                <span className="w-5 text-right font-mono text-[11px] font-semibold tabular-nums text-[var(--accent-text)] shrink-0">
+                <span className="w-5 text-right text-[11px] font-semibold tabular-nums text-[var(--accent-text)] shrink-0">
                   {String(idx + 1).padStart(2, '0')}
                 </span>
                 <span className="font-medium text-[var(--fg-primary)] truncate shrink-0 max-w-[68%]" title={name}>
@@ -3270,7 +3270,7 @@ export default function SettingsPage() {
                         <span
                           aria-hidden={!active || undefined}
                           className={cn(
-                            'h-4 w-4 rounded text-[11px] font-mono inline-flex items-center justify-center shrink-0 transition-colors',
+                            'h-4 w-4 rounded text-[11px] tabular-nums inline-flex items-center justify-center shrink-0 transition-colors',
                             active
                               ? 'bg-[var(--accent-primary)] text-white'
                               : 'border border-[var(--border-strong)] text-transparent',
@@ -3385,7 +3385,7 @@ export default function SettingsPage() {
                         <span
                           aria-hidden={!active || undefined}
                           className={cn(
-                            'h-4 w-4 rounded text-[11px] font-mono inline-flex items-center justify-center shrink-0 transition-colors',
+                            'h-4 w-4 rounded text-[11px] tabular-nums inline-flex items-center justify-center shrink-0 transition-colors',
                             active
                               ? 'bg-[var(--accent-primary)] text-white'
                               : 'border border-[var(--border-strong)] text-transparent',
@@ -3794,7 +3794,7 @@ export default function SettingsPage() {
                       {instantSavedMap.backfill ? '✓ 已保存' : '即时生效'}
                     </span>
                   </div>
-                  <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
+                  <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
                     {backfillFields.length > 0 ? `已选 ${backfillFields.length}/${SUBSCRIBE_BACKFILL_OPTIONS.length}` : '未开启'}
                   </span>
                 </div>
@@ -4024,7 +4024,7 @@ export default function SettingsPage() {
                     type="time"
                     value={cfg.notify_start_time}
                     onChange={e => setField('notify_start_time', e.target.value)}
-                    className="font-mono"
+                    className="tabular-nums"
                   />
                 </div>
                 <div>
@@ -4034,7 +4034,7 @@ export default function SettingsPage() {
                     type="time"
                     value={cfg.notify_end_time}
                     onChange={e => setField('notify_end_time', e.target.value)}
-                    className="font-mono"
+                    className="tabular-nums"
                   />
                 </div>
               </div>
@@ -4088,7 +4088,7 @@ export default function SettingsPage() {
                             {job.name}
                           </div>
                           <div
-                            className="mt-0.5 font-mono text-[11px] text-[var(--fg-muted)] tabular-nums truncate"
+                            className="mt-0.5 text-[11px] text-[var(--fg-muted)] tabular-nums truncate"
                             title={job.next_run}
                           >
                             {job.next_run || '—'}
@@ -4114,7 +4114,7 @@ export default function SettingsPage() {
                 <div className="space-y-2 pt-2 border-t border-[var(--mp-hairline)]">
                   <div className="flex items-center justify-between px-0.5">
                     <span className="text-[11.5px] font-medium text-[var(--fg-muted)]">最近执行记录</span>
-                    <span className="text-[11px] font-mono text-[var(--fg-muted)] tabular-nums">
+                    <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">
                       最近 {(scheduleHistoryQ.data || []).length} 条
                     </span>
                   </div>
@@ -4153,7 +4153,7 @@ export default function SettingsPage() {
                               )}
                             </div>
                           </div>
-                          <div className="flex items-center gap-2 shrink-0 font-mono text-[11px] text-[var(--fg-muted)] tabular-nums">
+                          <div className="flex items-center gap-2 shrink-0 text-[11px] text-[var(--fg-muted)] tabular-nums">
                             {typeof row.duration_ms === 'number' && <span>{row.duration_ms}ms</span>}
                             <span>{row.finished_at || row.started_at || '—'}</span>
                           </div>
@@ -4246,7 +4246,7 @@ export default function SettingsPage() {
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
                         {typeof st?.latencyMs === 'number' && (
-                          <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
+                          <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
                             {st.latencyMs}ms
                           </span>
                         )}

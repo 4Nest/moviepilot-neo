@@ -808,7 +808,7 @@ export function FilterRuleGroupModal({
                               ) : (
                                 <ChevronRight className="h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0" />
                               )}
-                              <Badge tone="accent" className="shrink-0 font-mono">
+                              <Badge tone="accent" className="shrink-0 tabular-nums">
                                 T{idx + 1}
                               </Badge>
                               <span className="text-xs font-semibold text-[var(--fg-primary)] truncate">

@@ -832,7 +832,7 @@ export function Cloud115QrPanel({
             </span>
             {session && <Badge tone={statusTone}>{statusLabel}</Badge>}
             {remainingSec !== null && (
-              <span className="inline-flex items-center gap-1 rounded-md bg-[var(--tile-bg)] px-1.5 py-0.5 text-[11px] font-mono tabular-nums text-[var(--fg-secondary)]">
+              <span className="inline-flex items-center gap-1 rounded-md bg-[var(--tile-bg)] px-1.5 py-0.5 text-[11px] tabular-nums text-[var(--fg-secondary)]">
                 <Clock className="h-3 w-3 text-[var(--fg-muted)]" />
                 {formatCountdown(remainingSec)}
               </span>

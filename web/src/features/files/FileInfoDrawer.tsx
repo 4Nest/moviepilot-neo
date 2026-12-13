@@ -107,9 +107,9 @@ export function FileInfoDrawer({
               <span className="break-all">{item.name}</span>
             </InfoRow>
             <InfoRow label="大小">
-              <span className="font-mono tabular-nums">{formatBytes(item.size || 0)}</span>
+              <span className="tabular-nums">{formatBytes(item.size || 0)}</span>
               {typeof item.size === 'number' && item.size > 0 && (
-                <span className="ml-1.5 font-mono tabular-nums text-[var(--fg-muted)]">
+                <span className="ml-1.5 tabular-nums text-[var(--fg-muted)]">
                   （{item.size.toLocaleString()} 字节）
                 </span>
               )}
@@ -136,7 +136,7 @@ export function FileInfoDrawer({
               </div>
             </InfoRow>
             <InfoRow label="修改时间">
-              <span className="font-mono tabular-nums">{formatFullDate(item.modify_time)}</span>
+              <span className="tabular-nums">{formatFullDate(item.modify_time)}</span>
             </InfoRow>
             <InfoRow label="存储">{storageName}</InfoRow>
             {ext && (

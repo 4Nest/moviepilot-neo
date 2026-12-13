@@ -992,7 +992,7 @@ export default function ProfilePage() {
                     value={expiresDays}
                     onChange={e => setExpiresDays(e.target.value)}
                     placeholder="留空永不过期"
-                    className="font-mono"
+                    className="tabular-nums"
                   />
                 </div>
               </>

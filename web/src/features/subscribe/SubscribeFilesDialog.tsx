@@ -298,7 +298,7 @@ export function SubscribeFilesDialog({ open, onOpenChange, subscribe }: Subscrib
                       </span>
                       {!isMovie && missingLabel && (
                         <span
-                          className="text-[11px] font-mono text-[var(--status-warn)] truncate"
+                          className="text-[11px] tabular-nums text-[var(--status-warn)] truncate"
                           title={missingLabel}
                         >
                           {missingLabel}
@@ -373,10 +373,10 @@ export function SubscribeFilesDialog({ open, onOpenChange, subscribe }: Subscrib
                         >
                           <div className="flex items-center gap-2 min-w-0">
                             <StatusDot status={dotStatus} />
-                            <span className="font-mono text-xs font-semibold shrink-0">{slot.label}</span>
+                            <span className="text-xs font-semibold tabular-nums shrink-0">{slot.label}</span>
                             <span className="text-xs truncate">{slot.title}</span>
                           </div>
-                          <span className="text-[10.5px] font-mono tabular-nums text-[var(--fg-muted)] shrink-0">
+                          <span className="text-[10.5px] tabular-nums text-[var(--fg-muted)] shrink-0">
                             库 {slot.library.length} · 下 {slot.download.length}
                           </span>
                         </button>
@@ -390,7 +390,7 @@ export function SubscribeFilesDialog({ open, onOpenChange, subscribe }: Subscrib
                       <>
                         <div className="flex items-center justify-between gap-2 flex-wrap border-b border-[var(--mp-hairline)] pb-2.5">
                           <div className="flex items-center gap-2 min-w-0">
-                            <Badge tone="accent" className="font-mono">
+                            <Badge tone="accent" className="tabular-nums">
                               {activeSlot.label}
                             </Badge>
                             <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate">

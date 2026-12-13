@@ -258,7 +258,7 @@ export function OpsStatusStrip({
         </span>
         <div className="min-w-0 flex-1">
           <div className="text-[11px] font-medium text-[var(--fg-muted)] leading-tight">实时速率</div>
-          <div className="mt-0.5 flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[12.5px] font-semibold font-mono tabular-nums text-[var(--fg-primary)]">
+          <div className="mt-0.5 flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[12.5px] font-semibold tabular-nums text-[var(--fg-primary)]">
             <span className="inline-flex items-center gap-0.5 text-[var(--status-info)] whitespace-nowrap">
               <ArrowUp className="h-3 w-3 shrink-0" />
               {formatSpeed(upSpeed)}
@@ -343,7 +343,7 @@ export function OpsStatusStrip({
         </span>
         <div className="min-w-0 flex-1">
           <div className="text-[11px] font-medium text-[var(--fg-muted)] leading-tight">存储水位</div>
-          <div className="mt-0.5 flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[12.5px] font-semibold font-mono tabular-nums text-[var(--fg-primary)]">
+          <div className="mt-0.5 flex items-center flex-wrap gap-x-1.5 gap-y-0.5 text-[12.5px] font-semibold tabular-nums text-[var(--fg-primary)]">
             <span className="whitespace-nowrap">本地 {localPct !== null ? `${localPct.toFixed(1)}%` : '—'}</span>
             {cPct !== null && (
               <>
@@ -415,7 +415,7 @@ export function StorageWidget({
             </div>
             <div className="mt-1 flex items-center justify-between text-[12.5px] text-[var(--fg-secondary)] tabular-nums">
               <span>已使用 {formatBytes(localUsed)}</span>
-              <span className="font-mono font-medium">{localPct.toFixed(1)}%</span>
+              <span className="font-medium">{localPct.toFixed(1)}%</span>
             </div>
             <div className="mt-2 h-[6px] w-full rounded-full bg-[var(--tile-hover-bg)] overflow-hidden">
               <div
@@ -439,7 +439,7 @@ export function StorageWidget({
                   <Cloud className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                   115 云盘
                 </span>
-                <span className="text-[var(--fg-muted)] font-mono">
+                <span className="text-[var(--fg-muted)] tabular-nums">
                   {formatBytes(cUsed)} / {formatBytes(cTotal)}
                 </span>
               </div>
@@ -574,7 +574,7 @@ export function Cloud115Widget({
                   </span>
                   {effectiveAccount?.vip_level && <Badge tone="info">{effectiveAccount.vip_level}</Badge>}
                 </div>
-                <div className="mt-0.5 text-[11px] font-mono text-[var(--fg-muted)] truncate tabular-nums">
+                <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] truncate tabular-nums">
                   {effectiveAccount?.user_id && <span className="mp-privacy">UID {effectiveAccount.user_id}</span>}
                   {effectiveAccount?.user_id && expireText ? ' · ' : ''}
                   {expireText && <span className="mp-privacy">至 {expireText}</span>}
@@ -596,7 +596,7 @@ export function Cloud115Widget({
                 <div className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-tight">
                   {effectiveAccount?.total_format || formatBytes(total)}
                 </div>
-                <span className="text-[12px] font-mono text-[var(--fg-muted)]">
+                <span className="text-[12px] text-[var(--fg-muted)]">
                   剩余 {effectiveAccount?.remain_format || formatBytes(available)}
                 </span>
               </div>
@@ -615,7 +615,7 @@ export function Cloud115Widget({
               </div>
               <div className="flex items-center justify-between text-[12px] text-[var(--fg-secondary)] tabular-nums">
                 <span>已用 {effectiveAccount?.used_format || formatBytes(used)}</span>
-                <span className="font-mono font-medium">{pct.toFixed(1)}%</span>
+                <span className="font-medium">{pct.toFixed(1)}%</span>
               </div>
             </div>
           )}
@@ -1086,12 +1086,12 @@ function RecentImportRow({ item }: { item: TransferHistoryItem }) {
             {metaText || (item.dest ? <span className="mp-privacy">{item.dest}</span> : '—')}
           </span>
           {resolution && (
-            <span className="inline-flex items-center h-[18px] px-1.5 rounded-[5px] bg-[var(--tile-bg)] border border-[var(--mp-hairline)] text-[11px] font-mono font-semibold text-[var(--fg-secondary)] tabular-nums shrink-0">
+            <span className="inline-flex items-center h-[18px] px-1.5 rounded-[5px] bg-[var(--tile-bg)] border border-[var(--mp-hairline)] text-[11px] font-semibold text-[var(--fg-secondary)] tabular-nums shrink-0">
               {resolution}
             </span>
           )}
           {range && (
-            <span className="inline-flex items-center h-[18px] px-1.5 rounded-[5px] bg-[var(--accent-soft)] text-[11px] font-mono font-semibold text-[var(--accent-text)] tabular-nums shrink-0">
+            <span className="inline-flex items-center h-[18px] px-1.5 rounded-[5px] bg-[var(--accent-soft)] text-[11px] font-semibold text-[var(--accent-text)] tabular-nums shrink-0">
               {range}
             </span>
           )}
@@ -1175,7 +1175,7 @@ export function SpeedWidget({ dl, loading }: { dl?: DownloaderInfo; loading: boo
               <span className="h-[34px] w-[34px] rounded-[9px] bg-[var(--status-info-soft)] text-[var(--status-info)] flex items-center justify-center">
                 <Upload className="h-4 w-4" />
               </span>
-              <span className="text-[21px] font-semibold font-mono tracking-[-0.02em] tabular-nums text-[var(--fg-primary)] truncate">
+              <span className="text-[21px] font-semibold tracking-[-0.02em] tabular-nums text-[var(--fg-primary)] truncate">
                 {formatSpeed(dl?.upload_speed)}
               </span>
               <span className="text-xs text-[var(--fg-muted)]">上传</span>
@@ -1185,7 +1185,7 @@ export function SpeedWidget({ dl, loading }: { dl?: DownloaderInfo; loading: boo
               <span className="h-[34px] w-[34px] rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent-text)] flex items-center justify-center">
                 <Download className="h-4 w-4" />
               </span>
-              <span className="text-[21px] font-semibold font-mono tracking-[-0.02em] tabular-nums text-[var(--fg-primary)] truncate">
+              <span className="text-[21px] font-semibold tracking-[-0.02em] tabular-nums text-[var(--fg-primary)] truncate">
                 {formatSpeed(dl?.download_speed)}
               </span>
               <span className="text-xs text-[var(--fg-muted)]">下载</span>
@@ -1208,7 +1208,7 @@ export function SpeedWidget({ dl, loading }: { dl?: DownloaderInfo; loading: boo
                     </span>
                     <span className="text-[12.5px] text-[var(--fg-secondary)]">{row.label}</span>
                   </div>
-                  <span className="text-[13.5px] font-semibold font-mono tabular-nums text-[var(--fg-primary)]">
+                  <span className="text-[13.5px] font-semibold tabular-nums text-[var(--fg-primary)]">
                     {row.value}
                   </span>
                 </div>
@@ -1855,7 +1855,7 @@ export function PlayingWidget({ items }: { items: MediaServerPlayingItem[] }) {
                   }}
                 />
                 {/* 右上进度药丸 */}
-                <span className="absolute top-2.5 right-2.5 h-[26px] min-w-[52px] px-2 rounded-full bg-black/65 border border-white/16 text-white text-[12px] font-mono font-semibold tabular-nums inline-flex items-center justify-center">
+                <span className="absolute top-2.5 right-2.5 h-[26px] min-w-[52px] px-2 rounded-full bg-black/65 border border-white/16 text-white text-[12px] font-semibold tabular-nums inline-flex items-center justify-center">
                   {pct > 0 ? `${Math.round(pct)}%` : '未看'}
                 </span>
                 {/* 右下 40px 白色圆形播放键 */}
@@ -1952,7 +1952,7 @@ export function WeeklyOverviewWidget({
         <div className="flex-1 flex flex-col justify-end pt-3">
           <div className="flex items-stretch gap-2">
             {/* 左 Y 轴刻度 */}
-            <div className="w-7 pb-2 flex flex-col justify-between text-right text-[11px] font-mono tabular-nums text-[var(--fg-muted)] select-none shrink-0">
+            <div className="w-7 pb-2 flex flex-col justify-between text-right text-[11px] tabular-nums text-[var(--fg-muted)] select-none shrink-0">
               <span>{niceMax}</span>
               <span>{midTick}</span>
               <span>0</span>
@@ -1974,7 +1974,7 @@ export function WeeklyOverviewWidget({
                       title={`${dayLabels[idx]}：入库 ${val} 项`}
                       className="group h-full flex flex-col items-center justify-end gap-1"
                     >
-                      <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)] group-hover:text-[var(--fg-primary)] transition-colors">
+                      <span className="text-[11px] tabular-nums text-[var(--fg-muted)] group-hover:text-[var(--fg-primary)] transition-colors">
                         {val > 0 ? val : ''}
                       </span>
                       <div
@@ -1993,7 +1993,7 @@ export function WeeklyOverviewWidget({
             </div>
           </div>
 
-          <div className="pt-2 pl-9 grid grid-cols-7 text-center text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
+          <div className="pt-2 pl-9 grid grid-cols-7 text-center text-[11px] tabular-nums text-[var(--fg-muted)]">
             {dayLabels.map(d => (
               <span key={d}>{d}</span>
             ))}
@@ -2075,7 +2075,7 @@ function InteractiveSvgAreaChart({
   return (
     <div className="flex items-stretch gap-2 select-none">
       {/* 左侧 Y 轴 3 档刻度 */}
-      <div className="w-11 py-1 flex flex-col justify-between text-right text-[11px] font-mono tabular-nums text-[var(--fg-muted)] shrink-0 leading-none">
+      <div className="w-11 py-1 flex flex-col justify-between text-right text-[11px] tabular-nums text-[var(--fg-muted)] shrink-0 leading-none">
         <span className="truncate">{formatY(effectiveMax)}</span>
         <span className="truncate">{formatY(effectiveMax / 2)}</span>
         <span className="truncate">{formatY(0)}</span>
@@ -2153,7 +2153,7 @@ function InteractiveSvgAreaChart({
             style={{
               left: `${Math.min(Math.max(tooltipLeftPct, 16), 84)}%`,
             }}
-            className="pointer-events-none absolute top-1 -translate-x-1/2 z-10 rounded-[7px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] px-2 py-1 text-[11px] font-mono tabular-nums whitespace-nowrap space-y-0.5"
+            className="pointer-events-none absolute top-1 -translate-x-1/2 z-10 rounded-[7px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] px-2 py-1 text-[11px] tabular-nums whitespace-nowrap space-y-0.5"
           >
             {normalizedSeries.map((s, idx) => {
               const pt = s.coords[hoverIdx]
@@ -2195,7 +2195,7 @@ export function CpuWidget({ history, className }: { history: number[]; className
       title="CPU 占用"
       className={cn('lg:col-span-4 min-h-[256px]', className)}
       append={
-        <span className="text-[20px] font-semibold font-mono tabular-nums text-[var(--fg-primary)]">
+        <span className="text-[20px] font-semibold tabular-nums text-[var(--fg-primary)]">
           {latest.toFixed(1)}%
         </span>
       }
@@ -2211,7 +2211,7 @@ export function CpuWidget({ history, className }: { history: number[]; className
             <Cpu className="h-3.5 w-3.5 text-[var(--status-ok)]" />
             <span>均值</span>
           </span>
-          <div className="flex items-center gap-3 font-mono">
+          <div className="flex items-center gap-3 tabular-nums">
             {averages.map(avg => (
               <span key={avg.label} className="inline-flex items-baseline gap-1">
                 <strong className="font-semibold text-[var(--fg-primary)]">{avg.value}%</strong>
@@ -2245,7 +2245,7 @@ export function MemoryWidget({
       title="内存占用"
       className={cn('lg:col-span-4 min-h-[256px]', className)}
       append={
-        <span className="text-[20px] font-semibold font-mono tabular-nums text-[var(--fg-primary)]">
+        <span className="text-[20px] font-semibold tabular-nums text-[var(--fg-primary)]">
           {typeof pct === 'number' && Number.isFinite(pct) && pct > 0
             ? `${pct.toFixed(1)}%`
             : formatBytes(latest?.process_memory)}
@@ -2300,7 +2300,7 @@ export function NetworkWidget({
       title="网络流量"
       className={cn('lg:col-span-4 min-h-[256px]', className)}
       append={
-        <span className="text-[16px] font-semibold font-mono tabular-nums text-[var(--fg-primary)]">
+        <span className="text-[16px] font-semibold tabular-nums text-[var(--fg-primary)]">
           {formatSpeed(downNow)}
         </span>
       }
@@ -2314,7 +2314,7 @@ export function NetworkWidget({
             { label: '下行', points: downHistory, stroke: 'var(--status-info)', fillOpacity: 0.16 },
           ]}
         />
-        <div className="pt-2.5 border-t border-[var(--mp-hairline)] flex items-center justify-between gap-2 text-[12px] text-[var(--fg-secondary)] tabular-nums font-mono">
+        <div className="pt-2.5 border-t border-[var(--mp-hairline)] flex items-center justify-between gap-2 text-[12px] text-[var(--fg-secondary)] tabular-nums">
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full bg-[var(--status-warn)]" />
             上行 {formatSpeed(upNow)}
@@ -2399,13 +2399,13 @@ export function SystemInfoWidget({ sys, loading }: { sys?: DashboardSystemPayloa
             </div>
             <div className="sm:px-3 min-w-0">
               <div className="text-[12px] text-[var(--fg-muted)]">操作系统</div>
-              <div className="mt-1 text-[13px] font-semibold font-mono text-[var(--fg-primary)] truncate">
+              <div className="mt-1 text-[13px] font-semibold text-[var(--fg-primary)] truncate">
                 {[sys?.os, sys?.arch].filter(Boolean).join('/') || '—'}
               </div>
             </div>
             <div className="sm:pl-3 min-w-0">
               <div className="text-[12px] text-[var(--fg-muted)]">运行时间</div>
-              <div className="mt-1 text-[13px] font-semibold font-mono tabular-nums text-[var(--fg-primary)] truncate">
+              <div className="mt-1 text-[13px] font-semibold tabular-nums text-[var(--fg-primary)] truncate">
                 {formatDuration(sys?.uptime_seconds)}
               </div>
             </div>
@@ -2415,9 +2415,9 @@ export function SystemInfoWidget({ sys, loading }: { sys?: DashboardSystemPayloa
             <span className="inline-flex items-center gap-1.5 text-[var(--fg-muted)]">
               <Server className="h-3.5 w-3.5 text-[var(--accent-text)]" />
               <span>版本</span>
-              <span className="font-mono font-semibold text-[var(--fg-primary)]">{sys?.version || 'Neo-Go'}</span>
+              <span className="font-semibold tabular-nums text-[var(--fg-primary)]">{sys?.version || 'Neo-Go'}</span>
             </span>
-            <span className="font-mono text-[11px] text-[var(--fg-muted)]">{sys?.go_version || ''}</span>
+            <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">{sys?.go_version || ''}</span>
           </div>
         </div>
       )}

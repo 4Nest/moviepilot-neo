@@ -574,7 +574,7 @@ export default function SitesPage() {
                         <Filter className="h-3.5 w-3.5" />
                         <span>{activeStatusLabel}</span>
                         {statusFilter !== 'all' && (
-                          <span className="font-mono text-[11px] tabular-nums">({filterCounts[statusFilter]})</span>
+                          <span className="text-[11px] tabular-nums">({filterCounts[statusFilter]})</span>
                         )}
                         <ChevronDown className="h-3 w-3 opacity-70" />
                       </Button>
@@ -598,7 +598,7 @@ export default function SitesPage() {
                             />
                             {opt.label}
                           </span>
-                          <span className="font-mono text-[11px] text-[var(--fg-muted)] tabular-nums">
+                          <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">
                             {filterCounts[opt.value]}
                           </span>
                         </DropdownMenuItem>
@@ -720,21 +720,21 @@ export default function SitesPage() {
               <div className="flex items-center gap-3 flex-wrap">
                 <span className="inline-flex items-center gap-1.5 text-[var(--fg-secondary)]">
                   <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
-                  正常 <strong className="font-mono text-[var(--fg-primary)] tabular-nums">{filterCounts.connected}</strong>
+                  正常 <strong className="text-[var(--fg-primary)] tabular-nums">{filterCounts.connected}</strong>
                 </span>
                 {filterCounts.slow > 0 && (
                   <span className="inline-flex items-center gap-1.5 text-[var(--status-warn)]">
-                    较慢 <strong className="font-mono tabular-nums">{filterCounts.slow}</strong>
+                    较慢 <strong className="tabular-nums">{filterCounts.slow}</strong>
                   </span>
                 )}
                 {filterCounts.failed > 0 && (
                   <span className="inline-flex items-center gap-1.5 text-[var(--status-err)]">
-                    异常 <strong className="font-mono tabular-nums">{filterCounts.failed}</strong>
+                    异常 <strong className="tabular-nums">{filterCounts.failed}</strong>
                   </span>
                 )}
               </div>
 
-              <div className="flex items-center gap-4 flex-wrap font-mono text-[11.5px] tabular-nums mp-privacy">
+              <div className="flex items-center gap-4 flex-wrap text-[11.5px] tabular-nums mp-privacy">
                 <span className="inline-flex items-center gap-1 text-[var(--fg-secondary)]">
                   <ArrowUp className="h-3 w-3 text-[var(--status-ok)]" />
                   <strong className="text-[var(--fg-primary)]">{formatBytes(totals.upload)}</strong>

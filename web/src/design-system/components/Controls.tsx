@@ -442,7 +442,7 @@ export function Slider({
         style={{ left: `${percent}%` }}
       >
         {showTip && formatTooltip && (
-          <span className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 px-1.5 py-0.5 rounded-md bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] mp-text-ui font-mono font-semibold tabular-nums text-[var(--fg-primary)] whitespace-nowrap mp-anim-tooltip-in">
+          <span className="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 px-1.5 py-0.5 rounded-md bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] mp-text-ui font-semibold tabular-nums text-[var(--fg-primary)] whitespace-nowrap mp-anim-tooltip-in">
             {formatTooltip(clamped)}
           </span>
         )}
@@ -612,7 +612,7 @@ export function NumberInput({
           }
         }}
         className={cn(
-          'min-w-0 flex-1 bg-transparent font-mono tabular-nums text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] outline-none',
+          'min-w-0 flex-1 bg-transparent tabular-nums text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] outline-none',
           controls === 'stepper' ? 'px-2 text-center' : size === 'sm' ? 'px-1.5' : 'px-2.5',
           size === 'sm' ? 'text-xs' : 'text-[13px]',
           inputClassName,

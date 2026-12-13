@@ -1502,7 +1502,7 @@ export default function FilesPage() {
                       </span>
                     )}
                     {(u115UsageQ.data.total || 0) > 0 && (
-                      <span className="font-mono tabular-nums text-[var(--fg-muted)]">
+                      <span className="tabular-nums text-[var(--fg-muted)]">
                         剩余 {u115UsageQ.data.remain_format || formatBytes(u115UsageQ.data.available || 0)} /{' '}
                         {u115UsageQ.data.total_format || formatBytes(u115UsageQ.data.total || 0)}
                       </span>
@@ -1777,7 +1777,7 @@ export default function FilesPage() {
                         </div>
 
                         {/* 大小 */}
-                        <div className="hidden sm:block w-[100px] text-right text-xs font-mono tabular-nums text-[var(--fg-muted)] shrink-0">
+                        <div className="hidden sm:block w-[100px] text-right text-xs tabular-nums text-[var(--fg-muted)] shrink-0">
                           {item.type === 'dir' ? '—' : formatBytes(item.size)}
                         </div>
 
@@ -1991,9 +1991,9 @@ export default function FilesPage() {
         }
         if (previewPaths) {
           impacts.push(
-            <span className="font-mono text-xs break-all">
-              {previewPaths}
-              {deleteTargets.length > 3 ? ` 等 ${deleteTargets.length} 项` : ''}
+            <span className="text-xs break-all">
+              <span className="font-mono">{previewPaths}</span>
+              {deleteTargets.length > 3 ? <span className="tabular-nums">{` 等 ${deleteTargets.length} 项`}</span> : ''}
             </span>,
           )
         }
@@ -2087,7 +2087,7 @@ export default function FilesPage() {
                     </div>
                     <div>
                       <span className="text-[var(--fg-muted)]">季集：</span>
-                      <span className="font-mono text-[var(--accent-text)]">
+                      <span className="tabular-nums text-[var(--accent-text)]">
                         {recognizeData.meta_info.season_episode || '—'}
                       </span>
                     </div>
@@ -2101,7 +2101,7 @@ export default function FilesPage() {
                     </div>
                     <div>
                       <span className="text-[var(--fg-muted)]">制作组：</span>
-                      <span className="font-mono text-[var(--fg-secondary)]">
+                      <span className="text-[var(--fg-secondary)]">
                         {recognizeData.meta_info.resource_team || recognizeData.meta_info.release_group || '—'}
                       </span>
                     </div>

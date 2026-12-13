@@ -201,7 +201,7 @@ export function WorkflowActionNode({ data, selected }: NodeProps<Node<WorkflowNo
               >
                 {catMeta.shortLabel}
               </span>
-              <span className="font-mono text-[11px] text-[var(--fg-muted)] truncate">
+              <span className={cn('text-[11px] text-[var(--fg-muted)] truncate', !catalog && 'font-mono')}>
                 {catalog ? catalog.name : data.actionType}
               </span>
             </div>
@@ -244,13 +244,13 @@ export function WorkflowActionNode({ data, selected }: NodeProps<Node<WorkflowNo
               </span>
             )}
             {policy.max_attempts > 0 && (
-              <span className="inline-flex items-center gap-0.5 font-mono tabular-nums">
+              <span className="inline-flex items-center gap-0.5 tabular-nums">
                 <RotateCw className="h-2.5 w-2.5" />
                 重试 {policy.max_attempts}×
               </span>
             )}
             {policy.timeout > 0 && (
-              <span className="inline-flex items-center gap-0.5 font-mono tabular-nums">
+              <span className="inline-flex items-center gap-0.5 tabular-nums">
                 <Timer className="h-2.5 w-2.5" />
                 {policy.timeout}s
               </span>
@@ -378,7 +378,7 @@ export function WorkflowNodePalette({ onAddNode, onClose }: WorkflowNodePaletteP
                   <span className={cn('h-1.5 w-1.5 rounded-full', group.meta.dotClass)} />
                   {group.meta.label}
                 </span>
-                <span className="text-[11px] font-mono text-[var(--fg-muted)] tabular-nums">{group.items.length}</span>
+                <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">{group.items.length}</span>
               </div>
 
               <div className="space-y-1">

@@ -550,7 +550,7 @@ export function SubscribeSeasonDialog({
                     {/* 季元信息与状态 */}
                     <div className="min-w-0 flex-1 space-y-1.5">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-mono text-xs font-semibold text-[var(--accent-text)]">
+                        <span className="text-xs font-semibold tabular-nums text-[var(--accent-text)]">
                           S{String(season.season_number).padStart(2, '0')}
                         </span>
                         <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate">

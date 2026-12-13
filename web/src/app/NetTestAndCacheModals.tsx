@@ -306,7 +306,7 @@ export function NetTestModal({ open, onOpenChange }: { open: boolean; onOpenChan
                     {typeof row.latencyMs === 'number' && (
                       <span
                         className={cn(
-                          'h-6 px-2 rounded-[6px] bg-[var(--tile-bg)] text-[11.5px] font-mono font-semibold tabular-nums inline-flex items-center',
+                          'h-6 px-2 rounded-[6px] bg-[var(--tile-bg)] text-[11.5px] font-semibold tabular-nums inline-flex items-center',
                           getLatencyColorClass(row.latencyMs),
                         )}
                       >
@@ -452,7 +452,7 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
               ].map(card => (
                 <Well key={card.label} padding="sm" className="space-y-1">
                   <div className="text-[11px] text-[var(--fg-muted)]">{card.label}</div>
-                  <div className={cn('text-[16px] font-semibold font-mono tabular-nums truncate', card.tone)}>
+                  <div className={cn('text-[16px] font-semibold tabular-nums truncate', card.tone)}>
                     {card.value}
                   </div>
                 </Well>
@@ -737,7 +737,7 @@ export function ModuleHealthCheckPanel({ active }: { active: boolean }) {
               </div>
               <div className="flex items-center gap-1.5 shrink-0">
                 {typeof mod.latencyMs === 'number' && (
-                  <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">{mod.latencyMs}ms</span>
+                  <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">{mod.latencyMs}ms</span>
                 )}
                 <Badge
                   tone={

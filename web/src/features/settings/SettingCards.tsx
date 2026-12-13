@@ -404,7 +404,7 @@ export function DownloaderCard({
         <DragHandleIcon visible={dragProps?.draggable} />
         <div
           className={cn(
-            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex flex-col items-center justify-center font-mono text-[11px] font-bold tracking-tight',
+            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex flex-col items-center justify-center text-[11px] font-bold tracking-tight',
             meta.toneClass,
           )}
         >
@@ -455,7 +455,7 @@ export function DownloaderCard({
             )}
           >
             {enabled && stats && (stats.upload_speed || stats.download_speed) ? (
-              <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono tabular-nums text-[var(--fg-secondary)]">
+              <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 tabular-nums text-[var(--fg-secondary)]">
                 <span className="whitespace-nowrap" aria-label={`上传 ${formatSpeed(stats.upload_speed)}`}>
                   ↑ {formatSpeed(stats.upload_speed)}
                 </span>
@@ -467,7 +467,7 @@ export function DownloaderCard({
               <>
                 <span className="shrink-0">{meta.label}</span>
                 <span>·</span>
-                <span className="truncate font-mono text-[11px] mp-privacy">{host || (enabled ? '待填写地址' : '未启用')}</span>
+                <span className={cn('truncate text-[11px] mp-privacy', host && 'font-mono')}>{host || (enabled ? '待填写地址' : '未启用')}</span>
               </>
             )}
             {hasSecret && <Lock className="h-2.5 w-2.5 shrink-0 opacity-75" aria-label="凭据已掩码" />}
@@ -508,7 +508,7 @@ export function MediaServerCard({
         <DragHandleIcon visible={dragProps?.draggable} />
         <div
           className={cn(
-            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex flex-col items-center justify-center font-mono text-[11px] font-bold tracking-tight',
+            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex flex-col items-center justify-center text-[11px] font-bold tracking-tight',
             meta.toneClass,
           )}
         >
@@ -550,7 +550,7 @@ export function MediaServerCard({
           <div className="mt-1 flex items-center gap-1.5 text-[11.5px] text-[var(--fg-muted)] truncate">
             <span className="shrink-0">{meta.label}</span>
             <span>·</span>
-            <span className="truncate font-mono text-[11px] mp-privacy">{host || (enabled ? '待填写地址' : '未启用')}</span>
+            <span className={cn('truncate text-[11px] mp-privacy', host && 'font-mono')}>{host || (enabled ? '待填写地址' : '未启用')}</span>
             {hasSecret && <Lock className="h-2.5 w-2.5 shrink-0 opacity-75" aria-label="API Key 已掩码" />}
           </div>
         </div>
@@ -608,7 +608,7 @@ export function StorageCard({
         <DragHandleIcon visible={dragProps?.draggable} />
         <div
           className={cn(
-            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex flex-col items-center justify-center font-mono text-[11px] font-bold',
+            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex flex-col items-center justify-center text-[11px] font-bold',
             meta.toneClass,
           )}
         >
@@ -650,7 +650,7 @@ export function StorageCard({
 
           <div className="mt-1 flex items-center gap-1.5 text-[11.5px] text-[var(--fg-muted)] truncate">
             {total > 0 ? (
-              <span className="font-mono tabular-nums text-[var(--fg-secondary)] truncate">
+              <span className="tabular-nums text-[var(--fg-secondary)] truncate">
                 {typeKey === 'u115' && account?.user_name ? <span className="mp-privacy">{account.user_name}</span> : null}
                 {typeKey === 'u115' && account?.user_name ? ' · ' : ''}
                 {formatBytes(used)} / {formatBytes(total)} · {pct}%
@@ -661,7 +661,7 @@ export function StorageCard({
                   {typeKey === 'u115' && account?.user_name ? account.user_name : meta.label}
                 </span>
                 <span>·</span>
-                <span className="truncate font-mono text-[11px] mp-privacy">
+                <span className={cn('truncate text-[11px] mp-privacy', pathHint && 'font-mono')}>
                   {pathHint || (isConfigured ? '已就绪' : '点击配置授权')}
                 </span>
               </>
@@ -705,7 +705,7 @@ export function NotificationChannelCard({
         <DragHandleIcon visible={dragProps?.draggable} />
         <div
           className={cn(
-            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex flex-col items-center justify-center font-mono text-[11px] font-bold',
+            'h-[38px] w-[38px] rounded-[9px] shrink-0 flex flex-col items-center justify-center text-[11px] font-bold',
             meta.toneClass,
           )}
         >
@@ -1053,7 +1053,7 @@ export function DirectoryCard({
               <GripVertical className="h-4 w-4" />
             </span>
           )}
-          <span className="h-5 min-w-5 px-1 rounded-md bg-[var(--tile-bg)] text-[11px] font-mono font-semibold text-[var(--fg-muted)] tabular-nums inline-flex items-center justify-center shrink-0">
+          <span className="h-5 min-w-5 px-1 rounded-md bg-[var(--tile-bg)] text-[11px] font-semibold text-[var(--fg-muted)] tabular-nums inline-flex items-center justify-center shrink-0">
             #{index + 1}
           </span>
           <div className="h-8 w-8 rounded-lg bg-[var(--status-info-soft)] text-[var(--status-info)] flex items-center justify-center shrink-0">

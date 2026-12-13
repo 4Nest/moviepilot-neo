@@ -731,7 +731,7 @@ export function LogConsolePanel({
                         {errCount > 0 ? (
                           <span
                             title={`未读错误：${errCount}`}
-                            className="inline-flex items-center gap-1 text-[11px] font-mono font-semibold text-[var(--status-err)]"
+                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--status-err)]"
                           >
                             <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-err)]" />
                             <span className="sr-only">错误 </span>
@@ -740,7 +740,7 @@ export function LogConsolePanel({
                         ) : warnCount > 0 ? (
                           <span
                             title={`近期警告：${warnCount}`}
-                            className="inline-flex items-center gap-1 text-[11px] font-mono font-medium text-[var(--status-warn)]"
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--status-warn)]"
                           >
                             <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-warn)]" />
                             <span className="sr-only">警告 </span>
@@ -748,7 +748,7 @@ export function LogConsolePanel({
                           </span>
                         ) : (
                           item.file_size > 0 && (
-                            <span className="hidden lg:inline text-[11px] font-mono text-[var(--fg-muted)]">
+                            <span className="hidden lg:inline text-[11px] text-[var(--fg-muted)]">
                               {formatBytes(item.file_size, 0)}
                             </span>
                           )
@@ -765,7 +765,7 @@ export function LogConsolePanel({
           <div className="hidden lg:block px-3.5 py-2.5 border-t border-[var(--mp-hairline)] space-y-1.5 shrink-0">
             <div className="flex items-center justify-between text-[11.5px] tabular-nums">
               <span className="text-[var(--fg-muted)]">日志配额</span>
-              <span className="font-mono text-[var(--fg-secondary)]">
+              <span className="text-[var(--fg-secondary)]">
                 {formatBytes(totalSize, 1)} / {totalQuotaMb} MB
               </span>
             </div>
@@ -822,7 +822,7 @@ export function LogConsolePanel({
                   title={lvl === 'ALL' ? '筛选级别：显示全部日志' : `筛选级别：仅显示 ${lvl} 日志`}
                   onClick={() => setLevelFilter(lvl)}
                   className={cn(
-                    'mp-touch-target h-[26px] px-2 rounded-[5px] text-[11.5px] font-mono font-semibold cursor-pointer transition-all border',
+                    'mp-touch-target h-[26px] px-2 rounded-[5px] text-[11.5px] font-semibold cursor-pointer transition-all border',
                     active
                       ? 'bg-[var(--mp-tab-active-bg)] border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
                       : 'border-transparent opacity-75 hover:opacity-100',
@@ -841,7 +841,7 @@ export function LogConsolePanel({
               value={levelFilter}
               onValueChange={setLevelFilter}
               options={LEVEL_SEGMENTS.map(l => ({ value: l, label: l === 'ALL' ? '全部' : l }))}
-              className="h-7 text-xs font-mono"
+              className="h-7 text-xs"
             />
           </div>
 
@@ -1039,7 +1039,7 @@ export function LogConsolePanel({
                         <Bug className="h-3 w-3" />
                         调试采集（30分钟）
                       </span>
-                      <span className="font-mono text-[11px]">
+                      <span className="text-[11px] tabular-nums">
                         {activeScopeMeta.level === 'DEBUG' ? debugRemaining || '已开启' : '关闭'}
                       </span>
                     </Button>
@@ -1099,13 +1099,13 @@ export function LogConsolePanel({
               <span className="text-[var(--fg-primary)] truncate">
                 {scope === 'all' ? '全站近期未处理' : `「${activeScopeMeta.name}」近期未处理`}：
                 {activeErrCount > 0 && (
-                  <strong className="ml-1 font-mono font-semibold text-[var(--status-err)]">
+                  <strong className="ml-1 font-semibold tabular-nums text-[var(--status-err)]">
                     {activeErrCount} 条错误
                   </strong>
                 )}
                 {activeErrCount > 0 && activeWarnCount > 0 && <span className="mx-1 text-[var(--fg-muted)]">·</span>}
                 {activeWarnCount > 0 && (
-                  <strong className="font-mono font-medium text-[var(--status-warn)]">
+                  <strong className="font-medium tabular-nums text-[var(--status-warn)]">
                     {activeWarnCount} 条警告
                   </strong>
                 )}
@@ -1213,7 +1213,7 @@ export function LogConsolePanel({
                           ))}
                         </div>
                       </div>
-                      <div className="flex items-center gap-3 shrink-0 font-mono text-[11px] tabular-nums text-[var(--fg-muted)]">
+                      <div className="flex items-center gap-3 shrink-0 text-[11px] tabular-nums text-[var(--fg-muted)]">
                         <span>{group.items.length} 条</span>
                         {group.totalSpanMs > 0 && <span>{formatTimeMs(group.totalSpanMs)}</span>}
                       </div>
@@ -1579,7 +1579,7 @@ export function LogConsolePanel({
               当前板块：<strong className="text-[var(--fg-secondary)] font-medium">{activeScopeMeta.name}</strong>
               {activeScopeMeta.description ? ` · ${activeScopeMeta.description}` : ''}
             </span>
-            <span className="font-mono tabular-nums shrink-0">
+            <span className="tabular-nums shrink-0">
               {collapseRepeats && displayRows.length < filteredRecords.length
                 ? `${displayRows.length} 行 · 共 ${filteredRecords.length} 条记录`
                 : `${filteredRecords.length} 条记录`}

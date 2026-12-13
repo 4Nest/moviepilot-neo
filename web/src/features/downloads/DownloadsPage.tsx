@@ -912,7 +912,7 @@ export default function DownloadsPage() {
 
                           {(seLabel || item.torrent_site || item.downloader) && (
                             <div className="flex items-center gap-1.5 flex-wrap">
-                              {seLabel && <Badge tone="accent" className="font-mono">{seLabel}</Badge>}
+                              {seLabel && <Badge tone="accent" className="tabular-nums">{seLabel}</Badge>}
                               {item.torrent_site && <Badge tone="neutral">{item.torrent_site}</Badge>}
                               {item.downloader && (
                                 <Badge tone="neutral" className="text-[11px]">

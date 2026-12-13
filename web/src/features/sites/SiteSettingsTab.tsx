@@ -373,7 +373,7 @@ export function SiteSettingsTab({
                   {siteAuthQ.data?.in_grace_period && <Badge tone="warn">离线宽限中</Badge>}
                 </div>
                 {siteAuthQ.data?.primary_site && (
-                  <div className="text-[11px] text-[var(--fg-muted)] font-mono mt-0.5 truncate">
+                  <div className="text-[11px] text-[var(--fg-muted)] tabular-nums mt-0.5 truncate">
                     {siteAuthQ.data.primary_site}
                     {siteAuthQ.data.last_verified_at ? ` · ${formatRelativeTime(siteAuthQ.data.last_verified_at)}` : ''}
                   </div>

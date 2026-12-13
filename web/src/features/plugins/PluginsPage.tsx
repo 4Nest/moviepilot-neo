@@ -295,7 +295,7 @@ export default function PluginsPage() {
         <div className="flex items-center gap-2.5 min-w-0">
           <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)]">插件</h1>
           {plugins.length > 0 && (
-            <span className="h-5 px-2 rounded-full bg-[var(--tile-bg)] text-[11px] font-mono tabular-nums text-[var(--fg-secondary)] inline-flex items-center">
+            <span className="h-5 px-2 rounded-full bg-[var(--tile-bg)] text-[11px] tabular-nums text-[var(--fg-secondary)] inline-flex items-center">
               {enabledCount}/{plugins.length} 运行中
             </span>
           )}
@@ -426,7 +426,7 @@ export default function PluginsPage() {
                           </Link>
                         </h2>
                         {plugin.version && (
-                          <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)] shrink-0">
+                          <span className="text-[11px] tabular-nums text-[var(--fg-muted)] shrink-0">
                             v{plugin.version}
                           </span>
                         )}

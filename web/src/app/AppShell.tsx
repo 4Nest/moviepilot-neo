@@ -1660,7 +1660,7 @@ function AboutModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v: b
               ].map(([k, v]) => (
                 <div key={k} className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-2">
                   <span className="text-[var(--fg-muted)]">{k}</span>
-                  <span className="font-mono text-[var(--fg-primary)] tabular-nums">{v}</span>
+                  <span className="text-[var(--fg-primary)] tabular-nums">{v}</span>
                 </div>
               ))}
             </Well>
@@ -1861,11 +1861,11 @@ function SiteAuthQuickModal({ open, onOpenChange }: { open: boolean; onOpenChang
               </div>
               <div className="py-2 flex items-center justify-between gap-2">
                 <span className="text-[var(--fg-muted)]">主认证站点</span>
-                <span className="font-mono text-[var(--fg-primary)]">{status?.primary_site || '—'}</span>
+                <span className="text-[var(--fg-primary)]">{status?.primary_site || '—'}</span>
               </div>
               <div className="py-2 last:pb-0 flex items-center justify-between gap-2">
                 <span className="text-[var(--fg-muted)]">上次验证</span>
-                <span className="font-mono text-[var(--fg-primary)] tabular-nums">
+                <span className="text-[var(--fg-primary)] tabular-nums">
                   {status?.last_verified_at ? formatRelativeTime(status.last_verified_at) : '—'}
                 </span>
               </div>

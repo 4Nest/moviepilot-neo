@@ -939,7 +939,7 @@ export default function SearchPage() {
                 </button>
               )}
             </div>
-            <div className="flex items-center gap-2 shrink-0 font-mono text-xs tabular-nums">
+            <div className="flex items-center gap-2 shrink-0 text-xs tabular-nums">
               <span className="text-[var(--fg-muted)]">{results.length} 条</span>
               <span className="font-semibold text-[var(--accent-text)]">{Math.round(progress.percent)}%</span>
             </div>
@@ -953,7 +953,7 @@ export default function SearchPage() {
                 <span
                   key={st.site_name}
                   className={cn(
-                    'inline-flex items-center gap-1 rounded-[5px] px-2 py-0.5 text-[11px] font-mono tabular-nums',
+                    'inline-flex items-center gap-1 rounded-[5px] px-2 py-0.5 text-[11px] tabular-nums',
                     st.status === 'error'
                       ? 'bg-[var(--status-err-soft)] text-[var(--status-err)]'
                       : st.status === 'done'
@@ -1288,7 +1288,7 @@ export default function SearchPage() {
                       className="inline-flex items-center gap-1.5 h-6 px-2 rounded-[6px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] tabular-nums"
                     >
                       <span className="font-medium text-[var(--fg-primary)]">{site}</span>
-                      <span className="font-mono text-[11px] text-[var(--fg-muted)]">{count}</span>
+                      <span className="text-[11px] text-[var(--fg-muted)]">{count}</span>
                     </span>
                   ))}
                 </div>
@@ -1307,7 +1307,7 @@ export default function SearchPage() {
                       className="inline-flex items-center gap-1.5 h-6 px-2 rounded-[6px] bg-[var(--status-warn-soft)] text-[var(--status-warn)] tabular-nums"
                     >
                       <span className="truncate max-w-[260px]">{reason}</span>
-                      <span className="font-mono text-[11px] font-semibold">{count}</span>
+                      <span className="text-[11px] font-semibold">{count}</span>
                     </span>
                   ))}
                 </div>

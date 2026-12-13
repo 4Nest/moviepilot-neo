@@ -431,25 +431,25 @@ export function SiteStatsDialog({
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 mp-privacy">
             <div className="mp-well p-3">
               <div className="text-[11px] text-[var(--fg-muted)]">总上传</div>
-              <div className="mt-1 text-base font-semibold font-mono text-[var(--status-ok)] tabular-nums">
+              <div className="mt-1 text-base font-semibold text-[var(--status-ok)] tabular-nums">
                 {formatBytes(totals.upload)}
               </div>
             </div>
             <div className="mp-well p-3">
               <div className="text-[11px] text-[var(--fg-muted)]">总下载</div>
-              <div className="mt-1 text-base font-semibold font-mono text-[var(--status-info)] tabular-nums">
+              <div className="mt-1 text-base font-semibold text-[var(--status-info)] tabular-nums">
                 {formatBytes(totals.download)}
               </div>
             </div>
             <div className="mp-well p-3">
               <div className="text-[11px] text-[var(--fg-muted)]">总做种数</div>
-              <div className="mt-1 text-base font-semibold font-mono text-[var(--fg-primary)] tabular-nums">
+              <div className="mt-1 text-base font-semibold text-[var(--fg-primary)] tabular-nums">
                 {totals.seeding}
               </div>
             </div>
             <div className="mp-well p-3">
               <div className="text-[11px] text-[var(--fg-muted)]">保种体积</div>
-              <div className="mt-1 text-base font-semibold font-mono text-[var(--fg-primary)] tabular-nums">
+              <div className="mt-1 text-base font-semibold text-[var(--fg-primary)] tabular-nums">
                 {formatBytes(totals.seedingSize)}
               </div>
             </div>
@@ -467,7 +467,7 @@ export function SiteStatsDialog({
                     </span>
                     {u.user_level && <Badge tone="neutral">{u.user_level}</Badge>}
                   </div>
-                  <div className="flex items-center gap-3 font-mono text-[11.5px] tabular-nums shrink-0">
+                  <div className="flex items-center gap-3 text-[11.5px] tabular-nums shrink-0">
                     <span className="text-[var(--status-ok)]">↑ {formatBytes(u.upload || 0)}</span>
                     <span className="text-[var(--status-info)]">↓ {formatBytes(u.download || 0)}</span>
                     <span className="text-[var(--fg-primary)]">R {formatRatio(u.ratio)}</span>

@@ -1311,7 +1311,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                             </span>
                           )}
                           {item.year && (
-                            <span className="text-[11px] font-mono text-[var(--fg-muted)] tabular-nums">
+                            <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">
                               ({item.year})
                             </span>
                           )}

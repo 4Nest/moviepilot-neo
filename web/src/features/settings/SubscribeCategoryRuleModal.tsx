@@ -325,7 +325,7 @@ export function SubscribeCategoryRuleModal({
             <section className="mp-well p-3.5 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-[var(--fg-primary)]">适用分类</span>
-                <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
+                <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
                   已选 {draft.categories.length} 个二级分类
                 </span>
               </div>
@@ -452,7 +452,7 @@ export function SubscribeCategoryRuleModal({
                 <div>
                   <div className="flex items-center justify-between mb-1">
                     <Label className="mb-0">订阅站点</Label>
-                    <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
+                    <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
                       {selectedSites.length > 0 ? `已选 ${selectedSites.length} 站` : '跟随系统默认'}
                     </span>
                   </div>
@@ -512,7 +512,7 @@ export function SubscribeCategoryRuleModal({
                                 )
                               })}
                               {selectedSites.length > 3 && (
-                                <span className="inline-flex items-center h-[22px] px-1.5 rounded-md text-[11px] font-mono tabular-nums bg-[var(--tile-bg)] text-[var(--fg-secondary)]">
+                                <span className="inline-flex items-center h-[22px] px-1.5 rounded-md text-[11px] tabular-nums bg-[var(--tile-bg)] text-[var(--fg-secondary)]">
                                   +{selectedSites.length - 3}
                                 </span>
                               )}
@@ -653,7 +653,7 @@ export function SubscribeCategoryRuleModal({
                 <div>
                   <div className="flex items-center justify-between mb-1">
                     <Label className="mb-0">过滤规则组（可多选）</Label>
-                    <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
+                    <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
                       {selectedGroups.length > 0 ? `已选 ${selectedGroups.length} 组` : '跟随全局默认'}
                     </span>
                   </div>
@@ -688,7 +688,7 @@ export function SubscribeCategoryRuleModal({
                                   key={name}
                                   className="inline-flex items-center gap-1 h-[22px] pl-1.5 pr-1 rounded-md text-[11.5px] font-medium bg-[var(--accent-soft)] text-[var(--accent-text)] max-w-full"
                                 >
-                                  <span className="font-mono text-[10px] opacity-80">{idx + 1}.</span>
+                                  <span className="text-[10px] tabular-nums opacity-80">{idx + 1}.</span>
                                   <span className="truncate">{name}</span>
                                   <button
                                     type="button"
@@ -704,7 +704,7 @@ export function SubscribeCategoryRuleModal({
                                 </span>
                               ))}
                               {selectedGroups.length > 3 && (
-                                <span className="inline-flex items-center h-[22px] px-1.5 rounded-md text-[11px] font-mono tabular-nums bg-[var(--tile-bg)] text-[var(--fg-secondary)]">
+                                <span className="inline-flex items-center h-[22px] px-1.5 rounded-md text-[11px] tabular-nums bg-[var(--tile-bg)] text-[var(--fg-secondary)]">
                                   +{selectedGroups.length - 3}
                                 </span>
                               )}
@@ -776,7 +776,7 @@ export function SubscribeCategoryRuleModal({
                                   </span>
                                 </span>
                                 {active && (
-                                  <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--accent-primary)]/15 text-[var(--accent-text)] font-semibold tabular-nums shrink-0">
+                                  <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--accent-primary)]/15 text-[var(--accent-text)] font-semibold tabular-nums shrink-0">
                                     #{orderIdx + 1}
                                   </span>
                                 )}

@@ -253,7 +253,7 @@ export function ScrapeDialog({
                 value={year}
                 onChange={e => setYear(e.target.value)}
                 placeholder="如 2024"
-                className="font-mono text-xs"
+                className="tabular-nums text-xs"
               />
             </div>
             {mediaType !== '电影' && (
@@ -265,7 +265,7 @@ export function ScrapeDialog({
                   value={season}
                   onChange={e => setSeason(e.target.value)}
                   placeholder="自动"
-                  className="font-mono text-xs"
+                  className="tabular-nums text-xs"
                 />
               </div>
             )}
@@ -278,7 +278,7 @@ export function ScrapeDialog({
                   value={episode}
                   onChange={e => setEpisode(e.target.value)}
                   placeholder="单文件可指定集号"
-                  className="font-mono text-xs"
+                  className="tabular-nums text-xs"
                 />
               </div>
             )}

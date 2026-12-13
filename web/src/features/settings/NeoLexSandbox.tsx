@@ -64,12 +64,12 @@ export function NeoLexSandbox() {
             {result.meta.resource_team && <Badge tone="neutral">{result.meta.resource_team}</Badge>}
             {result.meta.content_variant && <Badge tone="warn">{result.meta.content_variant}</Badge>}
             {typeof result.elapsed_ms === 'number' && Number.isFinite(result.elapsed_ms) && (
-              <span className="font-mono text-[11px] text-[var(--fg-muted)] tabular-nums ml-auto">
+              <span className="text-[11px] text-[var(--fg-muted)] tabular-nums ml-auto">
                 {result.elapsed_ms.toFixed(0)}ms
               </span>
             )}
           </div>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 font-mono text-[11px] bg-[var(--bg-surface)]/80 rounded-lg p-3">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-[11px] tabular-nums bg-[var(--bg-surface)]/80 rounded-lg p-3">
             <div>
               <span className="text-[var(--fg-muted)]">片名：</span>
               <span className="text-[var(--fg-primary)]">{result.meta.cn_name || result.meta.en_name || result.meta.title || '—'}</span>

@@ -327,7 +327,7 @@ export function PluginRegistryDrawer({
                               {entry.name}
                             </span>
                             {entry.version && (
-                              <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
+                              <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
                                 v{entry.version}
                               </span>
                             )}

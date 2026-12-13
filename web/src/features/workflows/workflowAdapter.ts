@@ -593,7 +593,7 @@ export function buildStyledWorkflowEdge(
       fill: simState === 'matched' ? 'var(--status-ok)' : isSelected ? 'var(--accent-primary)' : 'var(--fg-primary)',
       fontSize: 11,
       fontWeight: 500,
-      fontFamily: 'var(--font-mono)',
+      fontFamily: 'var(--font-sans)',
     },
     labelBgStyle: {
       fill: 'var(--bg-surface)',

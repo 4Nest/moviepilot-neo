@@ -1373,7 +1373,7 @@ export function SubscribeFormDialog({
                                       {item.title || item.original_title || '未命名'}
                                     </span>
                                     {item.year && (
-                                      <span className="text-[11px] font-mono text-[var(--fg-muted)] shrink-0">
+                                      <span className="text-[11px] tabular-nums text-[var(--fg-muted)] shrink-0">
                                         {item.year}
                                       </span>
                                     )}
@@ -1388,7 +1388,7 @@ export function SubscribeFormDialog({
                                       </span>
                                     ) : null}
                                     {item.vote_average && item.vote_average > 0 ? (
-                                      <span className="inline-flex items-center gap-0.5 text-[10px] font-mono text-[var(--fg-secondary)]">
+                                      <span className="inline-flex items-center gap-0.5 text-[10px] tabular-nums text-[var(--fg-secondary)]">
                                         <Star className="h-2.5 w-2.5 text-[var(--status-warn)]" />
                                         {item.vote_average.toFixed(1)}
                                       </span>
@@ -1419,9 +1419,9 @@ export function SubscribeFormDialog({
                           <div className="text-xs font-medium text-[var(--fg-primary)] truncate">
                             已绑定：{pickedMedia.title} {pickedMedia.year ? `(${pickedMedia.year})` : ''}
                           </div>
-                          <div className="text-[11px] font-mono text-[var(--fg-secondary)] flex items-center gap-2 flex-wrap">
+                          <div className="text-[11px] text-[var(--fg-secondary)] flex items-center gap-2 flex-wrap">
                             <span>{normalizeMediaTypeValue(pickedMedia.type)}</span>
-                            {pickedMedia.tmdb_id ? <span>TMDB #{pickedMedia.tmdb_id}</span> : null}
+                            {pickedMedia.tmdb_id ? <span className="font-mono">TMDB #{pickedMedia.tmdb_id}</span> : null}
                             {episodeGroupsQuery.isFetching && <span>正在探测剧集组...</span>}
                           </div>
                         </div>
@@ -2146,7 +2146,7 @@ export function SubscribeFormDialog({
                                 key={name}
                                 className="inline-flex items-center gap-0.5 h-[22px] pl-1.5 pr-1 rounded-md text-[11.5px] font-medium bg-[var(--accent-soft)] text-[var(--accent-text)] max-w-full"
                               >
-                                <span className="font-mono text-[10.5px] opacity-85 shrink-0">{idx + 1}.</span>
+                                <span className="text-[10.5px] tabular-nums opacity-85 shrink-0">{idx + 1}.</span>
                                 <span className="truncate px-0.5">{name}</span>
                                 {filterGroups.length > 1 && (
                                   <>
@@ -2266,7 +2266,7 @@ export function SubscribeFormDialog({
                                         <span className="truncate">{name}</span>
                                       </span>
                                       {active && (
-                                        <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--accent-primary)]/15 text-[var(--accent-text)] font-semibold tabular-nums shrink-0">
+                                        <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--accent-primary)]/15 text-[var(--accent-text)] font-semibold tabular-nums shrink-0">
                                           #{orderIdx + 1}
                                         </span>
                                       )}
@@ -2310,7 +2310,7 @@ export function SubscribeFormDialog({
                                         <span className="truncate">{name}</span>
                                       </span>
                                       {active && (
-                                        <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--accent-primary)]/15 text-[var(--accent-text)] font-semibold tabular-nums shrink-0">
+                                        <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--accent-primary)]/15 text-[var(--accent-text)] font-semibold tabular-nums shrink-0">
                                           #{orderIdx + 1}
                                         </span>
                                       )}

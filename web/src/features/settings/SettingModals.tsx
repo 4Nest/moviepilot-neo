@@ -754,14 +754,14 @@ export function StorageModal({
                                   : 'Cookie 已连接'}
                             </Badge>
                           </div>
-                          <div className="text-[11px] text-[var(--fg-muted)] font-mono mt-0.5 flex items-center gap-2 flex-wrap">
+                          <div className="text-[11px] text-[var(--fg-muted)] tabular-nums mt-0.5 flex items-center gap-2 flex-wrap">
                             {u115Info.user_id && <span>UID: {u115Info.user_id}</span>}
                             {u115ExpireDate && <span>VIP 到期：{u115ExpireDate}</span>}
                           </div>
                         </div>
                       </div>
                       {u115Total > 0 && (
-                        <div className="text-right text-[11px] font-mono tabular-nums text-[var(--fg-secondary)]">
+                        <div className="text-right text-[11px] tabular-nums text-[var(--fg-secondary)]">
                           <div>
                             已用 {u115Info.used_format || formatBytes(u115Used)} /{' '}
                             {u115Info.total_format || formatBytes(u115Total)}

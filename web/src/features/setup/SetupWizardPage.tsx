@@ -542,7 +542,7 @@ export default function SetupWizardPage() {
               <SkipForward className="h-3.5 w-3.5" />
               跳过引导，直接进入
             </Button>
-            <Badge tone="accent" className="font-mono">
+            <Badge tone="accent" className="tabular-nums">
               {step} / 4
             </Badge>
           </div>

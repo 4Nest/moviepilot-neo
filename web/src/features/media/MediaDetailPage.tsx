@@ -1128,7 +1128,7 @@ export default function MediaDetailPage() {
               {certification && (
                 <span
                   className={cn(
-                    'inline-flex items-center h-[22px] px-2 rounded-full text-[11px] font-mono font-semibold',
+                    'inline-flex items-center h-[22px] px-2 rounded-full text-[11px] font-semibold tabular-nums',
                     hasBackdrop ? 'bg-white/12 text-white/85' : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
                   )}
                 >
@@ -1458,7 +1458,7 @@ export default function MediaDetailPage() {
                               ) : (
                                 <ChevronRight className="h-4 w-4 text-[var(--fg-muted)] shrink-0" />
                               )}
-                              <span className="font-mono text-xs font-semibold text-[var(--accent-text)] shrink-0">
+                              <span className="text-xs font-semibold tabular-nums text-[var(--accent-text)] shrink-0">
                                 S{String(season.season_number).padStart(2, '0')}
                               </span>
                               <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate">
@@ -1521,7 +1521,7 @@ export default function MediaDetailPage() {
                                       >
                                         <div className="min-w-0 flex-1 space-y-1">
                                           <div className="flex items-center gap-2 flex-wrap">
-                                            <span className="font-mono text-xs font-semibold text-[var(--accent-text)]">
+                                            <span className="text-xs font-semibold tabular-nums text-[var(--accent-text)]">
                                               E{String(ep.episode_number).padStart(2, '0')}
                                             </span>
                                             <span className="text-[13px] font-semibold text-[var(--fg-primary)]">
@@ -1535,7 +1535,7 @@ export default function MediaDetailPage() {
                                             )}
                                             {ep.air_date && <Badge tone="neutral">{ep.air_date}</Badge>}
                                             {typeof ep.vote_average === 'number' && ep.vote_average > 0 && (
-                                              <span className="inline-flex items-center gap-0.5 text-[11px] font-mono text-amber-400 tabular-nums">
+                                              <span className="inline-flex items-center gap-0.5 text-[11px] text-amber-400 tabular-nums">
                                                 <Star className="h-3 w-3 fill-current" />
                                                 {ep.vote_average.toFixed(1)}
                                               </span>
@@ -1573,7 +1573,7 @@ export default function MediaDetailPage() {
                                       <span
                                         key={ep.episode_number}
                                         className={cn(
-                                          'h-7 min-w-[48px] px-2 rounded-[6px] text-xs font-mono tabular-nums inline-flex items-center justify-center gap-1',
+                                          'h-7 min-w-[48px] px-2 rounded-[6px] text-xs tabular-nums inline-flex items-center justify-center gap-1',
                                           epExists
                                             ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)] font-semibold'
                                             : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
@@ -1613,7 +1613,7 @@ export default function MediaDetailPage() {
                   </dt>
                   <dd className="text-[12.5px] font-medium text-[var(--fg-primary)] text-right break-all tabular-nums inline-flex items-center justify-end gap-1.5">
                     {row.badge && (
-                      <span className="px-1.5 h-[18px] rounded-[4px] bg-[var(--tile-bg)] text-[11px] font-mono font-semibold text-[var(--fg-secondary)] inline-flex items-center">
+                      <span className="px-1.5 h-[18px] rounded-[4px] bg-[var(--tile-bg)] text-[11px] font-semibold tabular-nums text-[var(--fg-secondary)] inline-flex items-center">
                         {row.badge}
                       </span>
                     )}

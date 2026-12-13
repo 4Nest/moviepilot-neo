@@ -534,7 +534,7 @@ export function SubscribeDecisionDialog({
                   <Download className="h-3.5 w-3.5 text-[var(--status-info)] shrink-0" />
                   <span>以下集数正在下载中，完成入库前不会重复推送</span>
                 </span>
-                <Badge tone="info" className="font-mono shrink-0">
+                <Badge tone="info" className="tabular-nums shrink-0">
                   {inFlightLabel}
                 </Badge>
               </div>
@@ -666,7 +666,7 @@ export function SubscribeDecisionDialog({
                               <Badge tone="neutral">综合 {cand.l3_score} 分</Badge>
                             )}
                           </div>
-                          <span className="text-[11.5px] font-mono tabular-nums text-[var(--fg-muted)] shrink-0">
+                          <span className="text-[11.5px] tabular-nums text-[var(--fg-muted)] shrink-0">
                             {cand.size && cand.size > 1 ? formatBytes(cand.size) : '未知体积'} · {cand.seeders} 做种
                           </span>
                         </div>
@@ -735,7 +735,7 @@ export function SubscribeDecisionDialog({
                                       {tr.delta !== undefined && tr.delta !== 0 ? (
                                         <span
                                           className={cn(
-                                            'font-mono tabular-nums font-semibold shrink-0',
+                                            'tabular-nums font-semibold shrink-0',
                                             tr.delta > 0 ? 'text-[var(--status-ok)]' : 'text-[var(--status-err)]',
                                           )}
                                         >

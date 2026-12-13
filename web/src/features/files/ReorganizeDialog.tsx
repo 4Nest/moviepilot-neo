@@ -1135,7 +1135,7 @@ export function ReorganizeDialog({
                           value={season}
                           onChange={e => setSeason(e.target.value)}
                           placeholder="自动"
-                          className="font-mono text-xs"
+                          className="tabular-nums text-xs"
                         />
                       </div>
                       <div>
@@ -1144,7 +1144,7 @@ export function ReorganizeDialog({
                           value={episodeDetail}
                           onChange={e => setEpisodeDetail(e.target.value)}
                           placeholder="如 1-12 或 1,3,5"
-                          className="font-mono text-xs"
+                          className="tabular-nums text-xs"
                         />
                       </div>
                     </>
@@ -1259,7 +1259,7 @@ export function ReorganizeDialog({
                           value={minFileSize}
                           onChange={e => setMinFileSize(e.target.value)}
                           placeholder="0 表示不限制"
-                          className="font-mono text-xs"
+                          className="tabular-nums text-xs"
                         />
                       </div>
                     </div>
@@ -1331,7 +1331,7 @@ export function ReorganizeDialog({
                           {livePreview.loading && (
                             <Loader2 className="h-3 w-3 animate-spin text-[var(--fg-muted)] mr-0.5" />
                           )}
-                          <div className="inline-flex items-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] h-6 px-1 gap-0.5 text-[11px] font-mono text-[var(--fg-secondary)] tabular-nums">
+                          <div className="inline-flex items-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] h-6 px-1 gap-0.5 text-[11px] text-[var(--fg-secondary)] tabular-nums">
                             <button
                               type="button"
                               aria-label="上一个预览样本"
@@ -1526,7 +1526,7 @@ export function ReorganizeDialog({
                               className="flex-1 min-w-0 text-left flex items-start gap-2 cursor-pointer"
                               title={`预览 ${displayName}`}
                             >
-                              <span className="text-[11px] font-mono text-[var(--fg-muted)] tabular-nums w-5 shrink-0 pt-[1px]">
+                              <span className="text-[11px] text-[var(--fg-muted)] tabular-nums w-5 shrink-0 pt-[1px]">
                                 {entry.listIdx + 1}.
                               </span>
                               <div className="min-w-0 flex-1 space-y-0.5">
@@ -1592,7 +1592,7 @@ export function ReorganizeDialog({
                               {displayTitle || '待识别媒体'}
                             </span>
                             {displayYear && (
-                              <span className="text-xs font-mono text-[var(--fg-muted)]">({displayYear})</span>
+                              <span className="text-xs tabular-nums text-[var(--fg-muted)]">({displayYear})</span>
                             )}
                           </div>
 
@@ -1605,7 +1605,7 @@ export function ReorganizeDialog({
                               <span className="text-[var(--fg-primary)] font-medium">{displayCategory}</span>
                             )}
                             {livePreview.parsed?.season_episode && (
-                              <Badge tone="accent" className="font-mono text-[11px] py-0">
+                              <Badge tone="accent" className="tabular-nums text-[11px] py-0">
                                 {livePreview.parsed.season_episode}
                               </Badge>
                             )}
@@ -1621,7 +1621,7 @@ export function ReorganizeDialog({
                               {techBadges.map(tag => (
                                 <span
                                   key={tag}
-                                  className="px-1.5 py-[1px] rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)]/60 text-[11px] font-mono text-[var(--fg-muted)]"
+                                  className="px-1.5 py-[1px] rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)]/60 text-[11px] tabular-nums text-[var(--fg-muted)]"
                                 >
                                   {tag}
                                 </span>
@@ -1644,7 +1644,7 @@ export function ReorganizeDialog({
                             <FileVideo className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)]" />
                             源文件
                           </span>
-                          <span className="inline-flex items-center gap-1 font-mono text-[11px]">
+                          <span className="inline-flex items-center gap-1 text-[11px]">
                             {(activeSampleItem?.storage || firstItem?.storage || 'local') === 'u115' ? (
                               <Cloud className="h-3 w-3 text-[var(--accent-text)]" />
                             ) : (

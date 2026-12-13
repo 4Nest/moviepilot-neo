@@ -199,7 +199,7 @@ export function SiteTableView({
                     />
                   </td>
                   <td
-                    className="px-2 py-2 align-middle font-mono text-[11px] text-[var(--fg-muted)] tabular-nums"
+                    className="px-2 py-2 align-middle text-[11px] text-[var(--fg-muted)] tabular-nums"
                     title={site.pri ? `优先级 ${site.pri}（数字越小越优先）` : undefined}
                   >
                     {site.pri ?? '—'}
@@ -228,7 +228,7 @@ export function SiteTableView({
                     </div>
                   </td>
                   <td className="px-3 py-2 align-middle">
-                    <div className="inline-flex items-center gap-1.5 font-mono text-[11px] tabular-nums">
+                    <div className="inline-flex items-center gap-1.5 text-[11px] tabular-nums">
                       <span className={cn('h-2 w-2 rounded-full shrink-0', dotCls)} />
                       {stat?.circuit_open ? (
                         <span
@@ -250,17 +250,17 @@ export function SiteTableView({
                       )}
                     </div>
                   </td>
-                  <td className="px-3 py-2 align-middle text-right font-mono tabular-nums text-[var(--fg-primary)] mp-privacy">
+                  <td className="px-3 py-2 align-middle text-right tabular-nums text-[var(--fg-primary)] mp-privacy">
                     {isPublic || !ud ? '—' : formatBytes(ud.upload || 0)}
                   </td>
-                  <td className="px-3 py-2 align-middle text-right font-mono tabular-nums text-[var(--fg-secondary)] mp-privacy">
+                  <td className="px-3 py-2 align-middle text-right tabular-nums text-[var(--fg-secondary)] mp-privacy">
                     {isPublic || !ud ? '—' : formatBytes(ud.download || 0)}
                   </td>
-                  <td className="px-3 py-2 align-middle text-right font-mono tabular-nums text-[var(--fg-primary)] mp-privacy">
+                  <td className="px-3 py-2 align-middle text-right tabular-nums text-[var(--fg-primary)] mp-privacy">
                     {isPublic ? '—' : formatRatio(ud?.ratio)}
                   </td>
                   <td
-                    className="px-3 py-2 align-middle text-right font-mono tabular-nums text-[var(--fg-secondary)] mp-privacy"
+                    className="px-3 py-2 align-middle text-right tabular-nums text-[var(--fg-secondary)] mp-privacy"
                     title={ud?.seeding_size ? `保种体积 ${formatBytes(ud.seeding_size)}` : undefined}
                   >
                     {isPublic || !ud ? '—' : ud.seeding}

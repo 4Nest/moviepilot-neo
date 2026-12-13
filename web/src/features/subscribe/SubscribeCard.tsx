@@ -532,7 +532,7 @@ export function SubscribeCard({
               <div className="text-[13px] font-semibold leading-[1.3] text-white line-clamp-2 [text-shadow:0_1px_3px_rgba(0,0,0,0.88)]">
                 <span>{sub.name}</span>
                 {seasonBadge && (
-                  <span className="ml-1 text-[11px] font-mono font-medium text-white/80">{seasonBadge}</span>
+                  <span className="ml-1 text-[11px] font-medium tabular-nums text-white/80">{seasonBadge}</span>
                 )}
                 {showMultiVersion && (
                   <span className="ml-1 inline-flex items-center gap-0.5 rounded-[5px] bg-[var(--media-pill-hover-bg)] border border-white/16 px-1 text-[11px] font-semibold text-white align-middle">
@@ -777,7 +777,7 @@ export function SubscribeCard({
               >
                 <span>{sub.name}</span>
                 {seasonBadge && (
-                  <span className="ml-1.5 text-[11.5px] font-mono font-medium text-[var(--sub-card-fg-secondary)]">{seasonBadge}</span>
+                  <span className="ml-1.5 text-[11.5px] font-medium tabular-nums text-[var(--sub-card-fg-secondary)]">{seasonBadge}</span>
                 )}
               </div>
 

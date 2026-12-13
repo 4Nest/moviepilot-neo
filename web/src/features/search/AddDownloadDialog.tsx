@@ -705,7 +705,7 @@ export function AddDownloadDialog({
                         <div className="flex items-center justify-between mb-1.5">
                           <Label className="mb-0">种子 / 磁力链接（支持每行一条批量添加）</Label>
                           {manualUrlLines.length > 0 && (
-                            <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
+                            <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
                               {manualUrlLines.length} 条
                             </span>
                           )}
@@ -795,7 +795,7 @@ export function AddDownloadDialog({
                                   <div className="font-medium text-[var(--fg-primary)] truncate" title={tf.name}>
                                     {tf.name}
                                   </div>
-                                  <div className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
+                                  <div className="text-[11px] tabular-nums text-[var(--fg-muted)]">
                                     {formatBytes(tf.size)}
                                   </div>
                                 </div>
@@ -873,7 +873,7 @@ export function AddDownloadDialog({
                               <span className="text-[11px] text-[var(--fg-muted)]">{t.site_name}</span>
                             )}
                             {m?.season_episode && (
-                              <span className="px-1.5 py-0 rounded bg-[var(--tile-bg)] text-[11px] font-mono text-[var(--fg-secondary)]">
+                              <span className="px-1.5 py-0 rounded bg-[var(--tile-bg)] text-[11px] tabular-nums text-[var(--fg-secondary)]">
                                 {m.season_episode}
                               </span>
                             )}
@@ -889,7 +889,7 @@ export function AddDownloadDialog({
                             )}
                           </div>
                         </div>
-                        <span className="font-mono text-[11px] tabular-nums text-[var(--fg-secondary)] shrink-0">
+                        <span className="text-[11px] tabular-nums text-[var(--fg-secondary)] shrink-0">
                           {formatSize(t.size)}
                         </span>
                       </div>

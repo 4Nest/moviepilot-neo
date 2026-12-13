@@ -1039,7 +1039,7 @@ export default function DiscoverPage() {
                       formatTooltip={v => (v > 0 ? `≥ ${v.toFixed(1)}` : '不限')}
                       className="flex-1"
                     />
-                    <span className="text-[12px] font-mono tabular-nums text-[var(--fg-secondary)] w-11 text-right shrink-0">
+                    <span className="text-[12px] tabular-nums text-[var(--fg-secondary)] w-11 text-right shrink-0">
                       {minScore > 0 ? `≥ ${minScore.toFixed(1)}` : '不限'}
                     </span>
                   </div>

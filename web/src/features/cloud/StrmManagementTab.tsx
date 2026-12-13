@@ -348,7 +348,7 @@ export function StrmManagementTab({
           <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
             <FolderSync className="h-4 w-4 text-[var(--accent-text)] shrink-0" />
             <h2 className="text-[14px] font-semibold text-[var(--fg-primary)]">STRM 生成与同步</h2>
-            <span className="text-xs text-[var(--fg-muted)] font-mono tabular-nums">
+            <span className="text-xs text-[var(--fg-muted)] tabular-nums">
               上次增量同步 {formatRelativeTime(lastSyncAt)}
             </span>
           </div>
@@ -424,7 +424,7 @@ export function StrmManagementTab({
           <div className="py-2 sm:py-0.5 sm:pr-4">
             <div className="text-[11px] text-[var(--fg-muted)]">STRM 文件总数</div>
             <div className="mt-1 flex items-baseline justify-between gap-2">
-              <span className="text-lg font-semibold font-mono tabular-nums text-[var(--fg-primary)]">
+              <span className="text-lg font-semibold tabular-nums text-[var(--fg-primary)]">
                 {totalStrm}
               </span>
               <span
@@ -439,10 +439,10 @@ export function StrmManagementTab({
             <div className="text-[11px] text-[var(--fg-muted)]">MediaInfo 秒开就绪</div>
             <div className="mt-1 flex items-center justify-between gap-2">
               <div className="flex items-baseline gap-2">
-                <span className="text-lg font-semibold font-mono tabular-nums text-[var(--status-ok)]">
+                <span className="text-lg font-semibold tabular-nums text-[var(--status-ok)]">
                   {miReady}
                 </span>
-                <span className="text-[11px] font-mono text-[var(--fg-muted)]">{miRate}%</span>
+                <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">{miRate}%</span>
               </div>
               {miPending > 0 ? (
                 <button
@@ -461,7 +461,7 @@ export function StrmManagementTab({
           <div className="py-2 sm:py-0.5 sm:pl-4">
             <div className="text-[11px] text-[var(--fg-muted)]">健康巡检（死链 / 孤立）</div>
             <div className="mt-1 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 font-mono tabular-nums">
+              <div className="flex items-center gap-2 tabular-nums">
                 <StatusDot status={auditSummary.dead > 0 ? 'err' : auditSummary.orphaned > 0 ? 'warn' : 'ok'} />
                 <span className="text-lg font-semibold text-[var(--fg-primary)]">
                   {auditSummary.dead} / {auditSummary.orphaned}
@@ -497,7 +497,7 @@ export function StrmManagementTab({
                   </span>
                 )}
               </div>
-              <div className="font-mono text-[11px] tabular-nums text-[var(--fg-secondary)] flex items-center gap-2.5 flex-wrap">
+              <div className="text-[11px] tabular-nums text-[var(--fg-secondary)] flex items-center gap-2.5 flex-wrap">
                 <span className="text-[var(--status-ok)]">新建 {gen.created}</span>
                 <span>更新 {gen.updated}</span>
                 <span>未变 {gen.unchanged}</span>
@@ -665,16 +665,16 @@ export function StrmManagementTab({
                         </Badge>
                       </div>
                       <div
-                        className="flex items-center gap-2 font-mono text-[11px] text-[var(--fg-muted)] min-w-0"
+                        className="flex items-center gap-2 text-[11px] text-[var(--fg-muted)] min-w-0"
                         title={rec.cloud_path}
                       >
                         <span className="shrink-0 text-[var(--fg-secondary)]">{formatStrmSourceLabel(rec.source)}</span>
                         <span className="opacity-40 shrink-0">·</span>
-                        <span className="truncate mp-privacy">{rec.cloud_path}</span>
+                        <span className="font-mono truncate mp-privacy">{rec.cloud_path}</span>
                       </div>
                     </div>
                     <div className="flex items-center gap-1.5 shrink-0">
-                      <span className="font-mono text-[11px] tabular-nums text-[var(--fg-secondary)] mr-1">
+                      <span className="text-[11px] tabular-nums text-[var(--fg-secondary)] mr-1">
                         {formatBytes(rec.file_size)}
                       </span>
                       {miStatus !== 'ready' && (
@@ -718,7 +718,7 @@ export function StrmManagementTab({
               })}
               </div>
               <div className="px-4 py-2.5 border-t border-[var(--mp-hairline)] bg-[var(--surface-recessed)]/45 flex items-center justify-between gap-2 text-xs">
-                <span className="text-[11.5px] text-[var(--fg-muted)] font-mono tabular-nums">
+                <span className="text-[11.5px] text-[var(--fg-muted)] tabular-nums">
                   第 {strmPage + 1} 页 · 本页 {strmItems.length} 条{totalStrm > 0 && !strmSearch.trim() && statusFilter === 'all' ? ` / 共 ${totalStrm} 条` : ''}
                 </span>
                 <div className="flex items-center gap-1.5">

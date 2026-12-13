@@ -725,7 +725,7 @@ html[data-density="compact"] {
 }
 .react-flow__edge-text {
   fill: var(--fg-secondary) !important;
-  font-family: var(--font-mono) !important;
+  font-family: var(--font-sans) !important;
   font-size: 11px !important;
 }
 .react-flow__attribution {

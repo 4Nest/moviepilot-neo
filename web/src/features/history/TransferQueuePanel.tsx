@@ -250,7 +250,7 @@ export function TransferQueueList({
 
               <div className="flex items-center gap-1.5 shrink-0">
                 {isUploading && (
-                  <span className="font-mono text-xs font-semibold tabular-nums text-[var(--fg-primary)]">
+                  <span className="text-xs font-semibold tabular-nums text-[var(--fg-primary)]">
                     {pct.toFixed(1)}%
                   </span>
                 )}
@@ -312,7 +312,7 @@ export function TransferQueueList({
             </div>
 
             {/* 第三行：速率、字节、分片或等待秒传倒计时详情 */}
-            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] font-mono text-[var(--fg-muted)] tabular-nums">
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] text-[var(--fg-muted)] tabular-nums">
               <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 min-w-0">
                 {hasBytes && (
                   <span>
@@ -376,7 +376,7 @@ export function TransferQueueNavbarIndicator() {
         title="查看 115 上传与秒传队列进度"
         aria-label="查看 115 上传与秒传队列进度"
         className={cn(
-          'h-[32px] px-2.5 rounded-[8px] inline-flex items-center gap-1.5 text-xs font-mono tabular-nums transition-colors cursor-pointer border',
+          'h-[32px] px-2.5 rounded-[8px] inline-flex items-center gap-1.5 text-xs tabular-nums transition-colors cursor-pointer border',
           uploadingItem
             ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/35 text-[var(--accent-text)] font-medium'
             : 'bg-[var(--status-warn-soft)] border-[var(--status-warn)]/30 text-[var(--status-warn)] font-medium',

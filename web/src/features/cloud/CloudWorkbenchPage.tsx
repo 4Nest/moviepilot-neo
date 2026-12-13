@@ -1144,7 +1144,7 @@ export default function CloudWorkbenchPage() {
                       </span>
                       {account.vip_level && <Badge tone="info">{account.vip_level}</Badge>}
                     </div>
-                    <div className="text-xs font-mono text-[var(--fg-muted)] mp-privacy">
+                    <div className="text-xs tabular-nums text-[var(--fg-muted)] mp-privacy">
                       {account.user_id ? `UID ${account.user_id}` : '115 OpenAPI'}
                       {(() => {
                         const ts = account.vip_expire
@@ -1215,7 +1215,7 @@ export default function CloudWorkbenchPage() {
                   </span>
                 </button>
 
-                <span className="inline-flex items-center gap-2 px-2 h-6 rounded-full bg-[var(--surface-recessed)] text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
+                <span className="inline-flex items-center gap-2 px-2 h-6 rounded-full bg-[var(--surface-recessed)] text-[11px] tabular-nums text-[var(--fg-muted)]">
                   <StatusDot status={guardStatusTone} pulse={guardTripped} label={guardStatusLabel} />
                   <span className="hidden sm:inline" title={channelQueueTitle}>
                     {channelQueueSummary}
@@ -1227,7 +1227,7 @@ export default function CloudWorkbenchPage() {
               <div className="flex flex-col sm:flex-row sm:items-center justify-end gap-3.5 shrink-0">
                 {account && (account.total || 0) > 0 && (
                   <div className="min-w-[200px] sm:w-[228px] space-y-1.5">
-                    <div className="flex items-baseline justify-between gap-2 text-xs font-mono tabular-nums">
+                    <div className="flex items-baseline justify-between gap-2 text-xs tabular-nums">
                       <span className="text-[var(--fg-primary)] font-semibold">
                         {account.used_format || formatBytes(account.used || 0)}
                         <span className="text-[var(--fg-muted)] font-normal">
@@ -1295,7 +1295,7 @@ export default function CloudWorkbenchPage() {
                 </div>
                 <div className="flex items-center gap-2.5 shrink-0">
                   {guardCooldownText && (
-                    <span className="font-mono tabular-nums text-[11px]">冷却至 {guardCooldownText}</span>
+                    <span className="tabular-nums text-[11px]">冷却至 {guardCooldownText}</span>
                   )}
                   <Button
                     size="xs"
@@ -1429,7 +1429,7 @@ export default function CloudWorkbenchPage() {
                               />
                               <span className="truncate text-[var(--fg-primary)]">{node.name}</span>
                             </div>
-                            <span className="font-mono tabular-nums text-[var(--fg-muted)] shrink-0">
+                            <span className="tabular-nums text-[var(--fg-muted)] shrink-0">
                               {node.is_dir ? '目录' : formatBytes(node.size)}
                             </span>
                           </label>
@@ -1506,7 +1506,7 @@ export default function CloudWorkbenchPage() {
                         <ProgressBar value={task.percent} tone={task.transfer_state === 'failed' ? 'err' : 'accent'} />
                         {task.last_error && <p className="text-xs text-[var(--status-err)]">{task.last_error}</p>}
                       </div>
-                      <div className="flex items-center gap-2 shrink-0 text-xs font-mono tabular-nums text-[var(--fg-muted)]">
+                      <div className="flex items-center gap-2 shrink-0 text-xs tabular-nums text-[var(--fg-muted)]">
                         <span>{Number.isFinite(task.percent) ? `${task.percent.toFixed(0)}%` : '—'}</span>
                         {task.transfer_state === 'failed' && (
                           <Button
@@ -1556,7 +1556,7 @@ export default function CloudWorkbenchPage() {
                     <h2 className="text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
                       Neo-Warp 302 反代
                     </h2>
-                    <Badge tone={warp?.enabled ? 'ok' : 'neutral'} className="font-mono">
+                    <Badge tone={warp?.enabled ? 'ok' : 'neutral'} className="tabular-nums">
                       {warp?.enabled ? (warp.listen_port ? `:${warp.listen_port}` : '运行中') : '已停止'}
                     </Badge>
                   </div>
@@ -1599,31 +1599,31 @@ export default function CloudWorkbenchPage() {
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
                 <div className="mp-well px-3 py-2.5">
                   <div className="text-[11px] text-[var(--fg-muted)]">今日 302</div>
-                  <div className="mt-1 text-base font-semibold font-mono tabular-nums text-[var(--fg-primary)]">
+                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--fg-primary)]">
                     {warp?.requests_today ?? 0}
                   </div>
                 </div>
                 <div className="mp-well px-3 py-2.5">
                   <div className="text-[11px] text-[var(--fg-muted)]">缓存命中率</div>
-                  <div className="mt-1 text-base font-semibold font-mono tabular-nums text-[var(--fg-primary)]">
+                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--fg-primary)]">
                     {formatPercentSafe(warp?.redirect_hit_rate)}
                   </div>
                 </div>
                 <div className="mp-well px-3 py-2.5">
                   <div className="text-[11px] text-[var(--fg-muted)]">预热命中率</div>
-                  <div className="mt-1 text-base font-semibold font-mono tabular-nums text-[var(--status-ok)]">
+                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--status-ok)]">
                     {formatPercentSafe(warp?.preheat_hit_rate)}
                   </div>
                 </div>
                 <div className="mp-well px-3 py-2.5">
                   <div className="text-[11px] text-[var(--fg-muted)]">平均起播</div>
-                  <div className="mt-1 text-base font-semibold font-mono tabular-nums text-[var(--accent-text)]">
+                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--accent-text)]">
                     {warp && warp.avg_latency_ms !== null ? formatTimeMs(warp.avg_latency_ms) : '—'}
                   </div>
                 </div>
                 <div className="mp-well px-3 py-2.5">
                   <div className="text-[11px] text-[var(--fg-muted)]">MediaInfo 缓存</div>
-                  <div className="mt-1 text-base font-semibold font-mono tabular-nums text-[var(--fg-primary)]">
+                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--fg-primary)]">
                     {warp?.mediainfo_cached ?? 0}
                     {warp && warp.mediainfo_pending > 0 ? (
                       <span className="text-xs text-[var(--fg-muted)] ml-1">/{warp.mediainfo_pending}</span>
@@ -1632,7 +1632,7 @@ export default function CloudWorkbenchPage() {
                 </div>
                 <div className="mp-well px-3 py-2.5">
                   <div className="text-[11px] text-[var(--fg-muted)]">阻断探测</div>
-                  <div className="mt-1 text-base font-semibold font-mono tabular-nums text-[var(--fg-primary)]">
+                  <div className="mt-1 text-base font-semibold tabular-nums text-[var(--fg-primary)]">
                     {warp?.ffprobe_blocked_today ?? 0}
                   </div>
                 </div>
@@ -1904,7 +1904,7 @@ export default function CloudWorkbenchPage() {
 
                     <div className="min-w-0">
                       <div className="text-[11px] text-[var(--fg-muted)]">AppID</div>
-                      <div className="mt-0.5 font-mono text-[var(--fg-primary)] truncate">
+                      <div className={cn('mt-0.5 text-[var(--fg-primary)] truncate', openApiAppId && 'font-mono')}>
                         {openApiAppId || (hasOpenAPI ? '默认公用应用' : '—')}
                       </div>
                     </div>
@@ -1912,7 +1912,7 @@ export default function CloudWorkbenchPage() {
 
                   {(account?.total || 0) > 0 ? (
                     <div className="space-y-1.5 pt-1 border-t border-[var(--mp-hairline)]">
-                      <div className="flex items-center justify-between gap-2 font-mono text-[11px] tabular-nums">
+                      <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
                         <span className="text-[var(--fg-secondary)]">
                           剩余 <strong className="text-[var(--fg-primary)]">{account?.remain_format || formatBytes(account?.available || 0)}</strong>
                         </span>
@@ -2084,7 +2084,7 @@ export default function CloudWorkbenchPage() {
                       <span className="text-[var(--status-err)] truncate">{guard.reason}</span>
                     )}
                   </div>
-                  <div className="flex items-center gap-2.5 font-mono text-[11px] text-[var(--fg-muted)] tabular-nums shrink-0">
+                  <div className="flex items-center gap-2.5 text-[11px] text-[var(--fg-muted)] tabular-nums shrink-0">
                     {guardTripped && guardCooldownText && (
                       <span className="text-[var(--status-err)]">冷却至 {guardCooldownText}</span>
                     )}
@@ -2384,7 +2384,7 @@ export default function CloudWorkbenchPage() {
                 </div>
 
                 {strmRewriteResult ? (
-                  <div className="pt-2 border-t border-[var(--mp-hairline)] text-[11px] font-mono tabular-nums text-[var(--fg-secondary)] flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <div className="pt-2 border-t border-[var(--mp-hairline)] text-[11px] tabular-nums text-[var(--fg-secondary)] flex flex-wrap items-center gap-x-3 gap-y-1">
                     <span>
                       转换完成（{formatTimeMs(strmRewriteResult.duration_ms)}，保 mtime）：
                     </span>

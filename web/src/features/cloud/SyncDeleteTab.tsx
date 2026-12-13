@@ -387,7 +387,7 @@ export function SyncDeleteTab({ records, onRefreshRecords, onDirtyChange }: Sync
                           <Badge tone="err">连接失败</Badge>
                         )}
                         {srv.plugin_version && (
-                          <span className="font-mono text-[11px] text-[var(--fg-muted)]">v{srv.plugin_version}</span>
+                          <span className="tabular-nums text-[11px] text-[var(--fg-muted)]">v{srv.plugin_version}</span>
                         )}
                         {srv.other_action_count > 0 && (
                           <Badge tone="neutral">共存 {srv.other_action_count} 条其他脚本</Badge>

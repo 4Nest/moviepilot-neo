@@ -561,7 +561,7 @@ function WorkflowCanvasWorkspace({
               <Maximize2 className="h-3.5 w-3.5" />
             </Button>
 
-            <span className="hidden md:inline-flex items-center gap-1.5 ml-1 px-2 py-0.5 rounded-md bg-[var(--surface-recessed)] text-[11px] text-[var(--fg-muted)] font-mono tabular-nums">
+            <span className="hidden md:inline-flex items-center gap-1.5 ml-1 px-2 py-0.5 rounded-md bg-[var(--surface-recessed)] text-[11px] text-[var(--fg-muted)] tabular-nums">
               {nodes.length} 节点 · {edges.length} 连线
             </span>
           </div>
@@ -673,7 +673,7 @@ function WorkflowCanvasWorkspace({
               <Badge tone={simResult.success ? 'ok' : 'err'}>{formatSimScenarioLabel(simResult.scenario)}</Badge>
               <span className="text-[var(--fg-primary)] truncate">{simResult.summary}</span>
             </div>
-            <span className="font-mono text-[11px] text-[var(--fg-muted)] shrink-0 tabular-nums">
+            <span className="text-[11px] text-[var(--fg-muted)] shrink-0 tabular-nums">
               {simResult.execution_order.length} 步
             </span>
           </div>
@@ -838,7 +838,7 @@ function WorkflowCanvasWorkspace({
                           max={10}
                           value={policy.max_attempts}
                           onChange={e => updatePolicy({ max_attempts: Math.max(0, Number(e.target.value) || 0) })}
-                          className="font-mono text-xs"
+                          className="tabular-nums text-xs"
                         />
                       </div>
                       <div>
@@ -848,7 +848,7 @@ function WorkflowCanvasWorkspace({
                           min={0}
                           value={policy.retry_interval}
                           onChange={e => updatePolicy({ retry_interval: Math.max(0, Number(e.target.value) || 0) })}
-                          className="font-mono text-xs"
+                          className="tabular-nums text-xs"
                         />
                       </div>
                       <div>
@@ -859,7 +859,7 @@ function WorkflowCanvasWorkspace({
                           value={policy.timeout}
                           onChange={e => updatePolicy({ timeout: Math.max(0, Number(e.target.value) || 0) })}
                           placeholder="默认"
-                          className="font-mono text-xs"
+                          className="tabular-nums text-xs"
                         />
                       </div>
                     </div>
@@ -1029,19 +1029,24 @@ function WorkflowCanvasWorkspace({
               {editorWf.description && <div className="leading-5">{editorWf.description}</div>}
               <div className="pt-1 flex items-center justify-between text-[11.5px] border-t border-[var(--mp-hairline)]">
                 <span className="text-[var(--fg-muted)]">触发方式</span>
-                <span className="font-mono text-[var(--fg-primary)] truncate max-w-[190px]">
+                <span
+                  className={cn(
+                    'text-[var(--fg-primary)] truncate max-w-[190px]',
+                    editorWf.trigger_type === 'timer' && editorWf.timer && 'font-mono',
+                  )}
+                >
                   {getTriggerLabel(editorWf).detail}
                 </span>
               </div>
               <div className="flex items-center justify-between text-[11.5px] tabular-nums">
                 <span className="text-[var(--fg-muted)]">画布规模</span>
-                <span className="font-mono text-[var(--fg-primary)]">
+                <span className="text-[var(--fg-primary)]">
                   {nodes.length} 节点 · {edges.length} 连线
                 </span>
               </div>
               <div className="flex items-center justify-between text-[11.5px] tabular-nums">
                 <span className="text-[var(--fg-muted)]">累计运行</span>
-                <span className="font-mono text-[var(--fg-primary)]">{editorWf.run_count ?? 0} 次</span>
+                <span className="text-[var(--fg-primary)]">{editorWf.run_count ?? 0} 次</span>
               </div>
             </div>
 
@@ -1058,7 +1063,7 @@ function WorkflowCanvasWorkspace({
                       <span className={cn('h-2 w-2 rounded-full', meta.dotClass)} />
                       {meta.label}
                     </span>
-                    <span className="font-mono font-semibold text-[var(--fg-primary)] tabular-nums">{count}</span>
+                    <span className="font-semibold text-[var(--fg-primary)] tabular-nums">{count}</span>
                   </div>
                 ))}
               </div>
@@ -1672,7 +1677,7 @@ export default function WorkflowsPage() {
                         <span
                           className={cn(
                             'text-[11.5px] text-[var(--fg-muted)] truncate',
-                            trig.icon === 'timer' && 'font-mono',
+                            trig.icon === 'timer' && wf.timer && 'font-mono',
                           )}
                           title={trig.title || trig.detail}
                         >
@@ -1749,7 +1754,7 @@ export default function WorkflowsPage() {
                           </span>
                         )}
                       </span>
-                      <span className="font-mono">
+                      <span className="tabular-nums">
                         {preview.total} 节点 · {preview.flowCount} 连线
                       </span>
                     </div>
@@ -1792,7 +1797,7 @@ export default function WorkflowsPage() {
                           )
                         })}
                         {overflowSteps > 0 && (
-                          <span className="px-1.5 py-[3px] rounded-md text-[11px] font-mono font-medium bg-[var(--tile-bg)] text-[var(--fg-muted)] leading-none">
+                          <span className="px-1.5 py-[3px] rounded-md text-[11px] font-medium tabular-nums bg-[var(--tile-bg)] text-[var(--fg-muted)] leading-none">
                             +{overflowSteps}
                           </span>
                         )}
@@ -1819,7 +1824,7 @@ export default function WorkflowsPage() {
                             {wf.last_time ? formatRelativeTime(wf.last_time) : '从未执行'}
                           </span>
                           <span className="opacity-40">·</span>
-                          <span className="font-mono shrink-0">{wf.run_count ?? 0} 次</span>
+                          <span className="tabular-nums shrink-0">{wf.run_count ?? 0} 次</span>
                         </span>
                       )}
                     </div>
@@ -1990,7 +1995,7 @@ export default function WorkflowsPage() {
                     </div>
                     <div className="mp-well p-3.5">
                       <div className="text-[11px] text-[var(--fg-muted)]">累计运行</div>
-                      <div className="mt-1 text-sm font-semibold font-mono tabular-nums text-[var(--fg-primary)]">
+                      <div className="mt-1 text-sm font-semibold tabular-nums text-[var(--fg-primary)]">
                         {editorWf.run_count ?? 0} 次
                       </div>
                     </div>
@@ -2028,7 +2033,7 @@ export default function WorkflowsPage() {
                           return (
                             <div key={nodeId} className="py-2 flex items-center justify-between gap-2 text-xs">
                               <div className="flex items-center gap-2 min-w-0">
-                                <span className="font-mono text-[11px] text-[var(--fg-muted)]">#{idx + 1}</span>
+                                <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">#{idx + 1}</span>
                                 <span className="font-medium text-[var(--fg-primary)] truncate">{nodeRes.name}</span>
                                 <span className="text-[var(--fg-muted)] truncate">{nodeRes.message}</span>
                               </div>
@@ -2111,7 +2116,7 @@ export default function WorkflowsPage() {
                       <div className="rounded-lg bg-[var(--surface-recessed)] px-2.5 py-1.5 text-[11.5px] space-y-0.5">
                         <div className="text-[var(--fg-primary)] font-medium">{cronPreview.description}</div>
                         {cronPreview.nextRunText && (
-                          <div className="text-[var(--fg-muted)] font-mono text-[11px] tabular-nums">
+                          <div className="text-[var(--fg-muted)] text-[11px] tabular-nums">
                             下次触发：{cronPreview.nextRunText}
                           </div>
                         )}

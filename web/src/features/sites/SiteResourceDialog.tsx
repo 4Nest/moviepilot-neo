@@ -338,11 +338,11 @@ export function SiteResourceDialog({
                     {!site.public && userData && (
                       <>
                         <span aria-hidden="true" className="opacity-45">·</span>
-                        <span className="hidden sm:inline font-mono tabular-nums">
+                        <span className="hidden sm:inline tabular-nums">
                           上传 {formatBytes(userData.upload || 0)}
                         </span>
                         <span aria-hidden="true" className="hidden sm:inline opacity-45">·</span>
-                        <span className="hidden sm:inline font-mono tabular-nums">
+                        <span className="hidden sm:inline tabular-nums">
                           分享率 {formatRatio(userData.ratio)}
                         </span>
                       </>
@@ -423,7 +423,7 @@ export function SiteResourceDialog({
                 >
                   <span>仅 Free</span>
                   {promoStats.freeCount > 0 && (
-                    <span className="text-[11px] font-mono tabular-nums opacity-75">{promoStats.freeCount}</span>
+                    <span className="text-[11px] tabular-nums opacity-75">{promoStats.freeCount}</span>
                   )}
                 </button>
 
@@ -632,7 +632,7 @@ export function SiteResourceDialog({
                               )}
 
                               {/* 窄屏内联补充元信息 */}
-                              <div className="flex sm:hidden items-center flex-wrap gap-x-3 gap-y-0.5 pt-0.5 text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
+                              <div className="flex sm:hidden items-center flex-wrap gap-x-3 gap-y-0.5 pt-0.5 text-[11px] tabular-nums text-[var(--fg-muted)]">
                                 <span>{t.size ? formatBytes(t.size) : '—'}</span>
                                 <span className="text-[var(--status-ok)]">↑ {t.seeders ?? 0}</span>
                                 <span className="text-[var(--status-warn)]">↓ {t.peers ?? 0}</span>
@@ -644,7 +644,7 @@ export function SiteResourceDialog({
                           <td className="px-3 py-3 align-middle hidden md:table-cell">
                             <span
                               title={timeInfo.full || undefined}
-                              className="inline-flex items-center gap-1 text-[11.5px] font-mono text-[var(--fg-muted)] tabular-nums whitespace-nowrap"
+                              className="inline-flex items-center gap-1 text-[11.5px] text-[var(--fg-muted)] tabular-nums whitespace-nowrap"
                             >
                               <Clock className="h-3 w-3 shrink-0 opacity-65" />
                               <span>{timeInfo.display}</span>
@@ -652,7 +652,7 @@ export function SiteResourceDialog({
                           </td>
 
                           <td className="px-3 py-3 align-middle text-right hidden sm:table-cell">
-                            <div className="flex flex-col items-end gap-1 font-mono text-[11.5px] tabular-nums">
+                            <div className="flex flex-col items-end gap-1 text-[11.5px] tabular-nums">
                               <span className="inline-flex items-center gap-1 text-[var(--fg-primary)] font-medium whitespace-nowrap">
                                 <HardDrive className="h-3 w-3 text-[var(--fg-muted)] shrink-0" />
                                 {t.size ? formatBytes(t.size) : '—'}

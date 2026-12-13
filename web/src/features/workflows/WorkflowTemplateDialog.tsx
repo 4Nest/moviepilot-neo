@@ -420,16 +420,22 @@ export function WorkflowTemplateDialog({
             <div className="text-xs text-[var(--fg-muted)] space-y-1 pb-1">
               <div>
                 触发方式：
-                <span className="font-mono text-[var(--fg-primary)]">
-                  {selected.trigger_type === 'timer'
-                    ? `定时 (${selected.timer})`
-                    : selected.trigger_type === 'event'
-                      ? `事件 (${selected.event_type})`
-                      : '手动'}
+                <span className="text-[var(--fg-primary)]">
+                  {selected.trigger_type === 'timer' ? (
+                    <>
+                      定时 (<span className="font-mono">{selected.timer}</span>)
+                    </>
+                  ) : selected.trigger_type === 'event' ? (
+                    <>
+                      事件 (<span className="font-mono">{selected.event_type}</span>)
+                    </>
+                  ) : (
+                    '手动'
+                  )}
                 </span>
               </div>
               <div>
-                预置步骤：<span className="font-mono text-[var(--fg-primary)]">{selected.actions.length} 个动作节点</span>
+                预置步骤：<span className="text-[var(--fg-primary)] tabular-nums">{selected.actions.length} 个动作节点</span>
               </div>
             </div>
           </div>

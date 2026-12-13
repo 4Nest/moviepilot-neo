@@ -178,7 +178,7 @@ function CompactMultiCombobox({
     <div className="space-y-1.5">
       <div className="flex items-center justify-between gap-2">
         <Label className="mb-0">{label}</Label>
-        <span className="text-[11px] font-mono tabular-nums text-[var(--fg-muted)]">
+        <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
           {selected.length > 0 ? `已选 ${selected.length}/${options.length}` : `共 ${options.length} ${unit}`}
         </span>
       </div>
@@ -217,7 +217,7 @@ function CompactMultiCombobox({
                         key={val}
                         className="inline-flex items-center gap-1 h-[22px] pl-2 pr-1 rounded-md text-[11.5px] font-medium bg-[var(--accent-soft)] text-[var(--accent-text)] max-w-full"
                       >
-                        {ordered && <span className="font-mono text-[10px] opacity-80">{idx + 1}.</span>}
+                        {ordered && <span className="text-[10px] tabular-nums opacity-80">{idx + 1}.</span>}
                         <span className="truncate">{text}</span>
                         <button
                           type="button"
@@ -234,7 +234,7 @@ function CompactMultiCombobox({
                     )
                   })}
                   {overflowCount > 0 && (
-                    <span className="inline-flex items-center h-[22px] px-1.5 rounded-md text-[11px] font-mono tabular-nums bg-[var(--tile-bg)] text-[var(--fg-secondary)]">
+                    <span className="inline-flex items-center h-[22px] px-1.5 rounded-md text-[11px] tabular-nums bg-[var(--tile-bg)] text-[var(--fg-secondary)]">
                       +{overflowCount}
                     </span>
                   )}
@@ -325,7 +325,7 @@ function CompactMultiCombobox({
                   {group.name && (
                     <div className="px-2 pt-1.5 pb-0.5 text-[10.5px] font-medium text-[var(--fg-muted)] flex items-center justify-between">
                       <span>{group.name}</span>
-                      <span className="font-mono tabular-nums">{group.items.length}</span>
+                      <span className="tabular-nums">{group.items.length}</span>
                     </div>
                   )}
                   {group.items.map(opt => {
@@ -370,7 +370,7 @@ function CompactMultiCombobox({
                             </span>
                           )}
                           {ordered && active && (
-                            <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--accent-primary)]/15 text-[var(--accent-text)] font-semibold tabular-nums">
+                            <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--accent-primary)]/15 text-[var(--accent-text)] font-semibold tabular-nums">
                               #{orderIdx + 1}
                             </span>
                           )}
@@ -595,7 +595,7 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
                   min={1}
                   value={params?.timeout ?? 15}
                   onChange={e => patch('timeout', Number(e.target.value) || 15)}
-                  className="font-mono text-xs"
+                  className="tabular-nums text-xs"
                 />
               </div>
               <div>
@@ -713,7 +713,7 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
                       value={String(params?.year ?? '')}
                       onChange={e => patch('year', e.target.value || null)}
                       placeholder="2024"
-                      className="font-mono text-xs"
+                      className="tabular-nums text-xs"
                     />
                   </div>
                   <div>
@@ -724,7 +724,7 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
                       value={params?.season ?? ''}
                       onChange={e => patch('season', e.target.value === '' ? null : Number(e.target.value))}
                       placeholder="不限"
-                      className="font-mono text-xs"
+                      className="tabular-nums text-xs"
                     />
                   </div>
                 </div>
@@ -828,7 +828,7 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
                   value={String(params?.size ?? '')}
                   onChange={e => patch('size', e.target.value || null)}
                   placeholder="500-20000"
-                  className="font-mono text-xs"
+                  className="tabular-nums text-xs"
                 />
               </div>
               <div>
@@ -839,7 +839,7 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
                   value={params?.max_age_hours ?? ''}
                   onChange={e => patch('max_age_hours', e.target.value === '' ? null : Number(e.target.value))}
                   placeholder="不限"
-                  className="font-mono text-xs"
+                  className="tabular-nums text-xs"
                 />
               </div>
             </div>
@@ -885,7 +885,7 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
                   value={params?.max_downloads ?? ''}
                   onChange={e => patch('max_downloads', e.target.value === '' ? null : Number(e.target.value))}
                   placeholder="不限"
-                  className="font-mono text-xs"
+                  className="tabular-nums text-xs"
                 />
               </div>
             </div>
@@ -988,7 +988,7 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
                   value={params?.vote ?? params?.min_vote ?? ''}
                   onChange={e => patch('vote', e.target.value === '' ? null : Number(e.target.value))}
                   placeholder="7.0"
-                  className="font-mono text-xs"
+                  className="tabular-nums text-xs"
                 />
               </div>
               <div>
@@ -997,7 +997,7 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
                   value={String(params?.year ?? '')}
                   onChange={e => patch('year', e.target.value || null)}
                   placeholder="2025"
-                  className="font-mono text-xs"
+                  className="tabular-nums text-xs"
                 />
               </div>
             </div>
@@ -1030,7 +1030,7 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
                   min={5}
                   value={params?.loop_interval ?? 60}
                   onChange={e => patch('loop_interval', Number(e.target.value) || 0)}
-                  className="font-mono text-xs"
+                  className="tabular-nums text-xs"
                 />
               </div>
             )}

@@ -313,18 +313,18 @@ export function FilterTracePanel({ trace }: { trace?: FilterTrace }) {
         {trace.l2_tier && <Badge tone="accent">品质分档（L2）· {trace.l2_tier}</Badge>}
         <span className="text-[11.5px] font-semibold tabular-nums text-[var(--fg-primary)]">
           特征加权（L3）
-          <span className="font-mono ml-1">{trace.l3_score >= 0 ? `+${trace.l3_score}` : trace.l3_score}</span>
+          <span className="ml-1">{trace.l3_score >= 0 ? `+${trace.l3_score}` : trace.l3_score}</span>
         </span>
-        <span className="font-mono text-[11px] tabular-nums text-[var(--fg-muted)]">
+        <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
           综合优先级 {trace.encoded_priority}
         </span>
         {typeof trace.per_episode_gb === 'number' && Number.isFinite(trace.per_episode_gb) && (
-          <span className="font-mono text-[11px] tabular-nums text-[var(--fg-muted)]">
+          <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
             单集 {trace.per_episode_gb.toFixed(2)} GB
           </span>
         )}
         {trace.upgrade_delta !== undefined && trace.upgrade_delta !== null && (
-          <span className="font-mono text-[11px] tabular-nums text-[var(--status-info)]">
+          <span className="text-[11px] tabular-nums text-[var(--status-info)]">
             洗版分差 {trace.upgrade_delta >= 0 ? `+${trace.upgrade_delta}` : trace.upgrade_delta}
           </span>
         )}
@@ -359,7 +359,7 @@ export function FilterTracePanel({ trace }: { trace?: FilterTrace }) {
               </div>
               <span
                 className={cn(
-                  'font-mono font-semibold tabular-nums shrink-0',
+                  'font-semibold tabular-nums shrink-0',
                   item.delta > 0
                     ? 'text-[var(--status-ok)]'
                     : item.delta < 0
@@ -652,7 +652,7 @@ export function TorrentCard({
                   title="展开规则评分明细（L1-L3）"
                   aria-expanded={traceExpanded}
                   className={cn(
-                    'inline-flex items-center gap-1 h-[22px] px-1.5 rounded-[6px] text-[11px] font-mono font-semibold tabular-nums cursor-pointer transition-colors border shrink-0',
+                    'inline-flex items-center gap-1 h-[22px] px-1.5 rounded-[6px] text-[11px] font-semibold tabular-nums cursor-pointer transition-colors border shrink-0',
                     traceExpanded
                       ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--tile-selected-border)]'
                       : !ft.l1_passed
@@ -992,7 +992,7 @@ export function TorrentRowItem({
                   title="展开规则评分明细（L1-L3）"
                   aria-expanded={traceExpanded}
                   className={cn(
-                    'inline-flex items-center gap-1 h-[26px] px-2 rounded-[6px] text-[11px] font-mono font-semibold tabular-nums cursor-pointer transition-colors border',
+                    'inline-flex items-center gap-1 h-[26px] px-2 rounded-[6px] text-[11px] font-semibold tabular-nums cursor-pointer transition-colors border',
                     traceExpanded
                       ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--tile-selected-border)]'
                       : !ft.l1_passed
@@ -1102,7 +1102,7 @@ export function MoreSourcesDialog({
                     {downloaded && <Badge tone="ok">已下载</Badge>}
                     {ctx.filter_trace?.l2_tier && <Badge tone="accent">品质分档（L2）· {ctx.filter_trace.l2_tier}</Badge>}
                     {ctx.filter_trace && (
-                      <span className="font-mono text-[11px] text-[var(--fg-secondary)] tabular-nums">
+                      <span className="text-[11px] text-[var(--fg-secondary)] tabular-nums">
                         加权（L3）{ctx.filter_trace.l3_score >= 0 ? `+${ctx.filter_trace.l3_score}` : ctx.filter_trace.l3_score}
                       </span>
                     )}

@@ -370,7 +370,7 @@ export function SubscribeVersionsDialog({
                                 : '等待匹配下载'
                               : `已完成 ${completedEps} / ${totalEp} 集`}
                           </span>
-                          <span className="font-mono">{pct}%</span>
+                          <span className="tabular-nums">{pct}%</span>
                         </div>
                         <ProgressBar value={pct} tone={enabled ? 'ok' : 'warn'} />
                       </div>

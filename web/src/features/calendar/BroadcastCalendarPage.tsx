@@ -226,7 +226,7 @@ function SchedulePosterCard({
         </h3>
 
         {item.episodeBadge && (
-          <span className="inline-flex items-center w-fit h-[22px] px-2 rounded-[6px] bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono text-[11.5px] font-semibold tracking-tight tabular-nums">
+          <span className="inline-flex items-center w-fit h-[22px] px-2 rounded-[6px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11.5px] font-semibold tracking-tight tabular-nums">
             {item.episodeBadge}
           </span>
         )}
@@ -533,7 +533,7 @@ export function BroadcastCalendarPage() {
                           ? `${day.primaryLabel} · ${day.monthNum}月${day.dayNum}日 ${day.weekdayLabel}`
                           : `${day.monthNum}月${day.dayNum}日 · ${day.weekdayLabel}`}
                       </h2>
-                      <span className="hidden sm:inline text-xs font-mono text-[var(--fg-muted)] tabular-nums">
+                      <span className="hidden sm:inline text-xs text-[var(--fg-muted)] tabular-nums">
                         {day.dateKey}
                       </span>
                       {day.isToday && (

@@ -447,7 +447,7 @@ function RecognizeModal({
                         {seasonEpisodeText && <Badge tone="ok">{seasonEpisodeText}</Badge>}
                         {meta.content_variant && <Badge tone="warn">变体: {meta.content_variant}</Badge>}
                       </div>
-                      <div className="flex items-center gap-2 text-[11px] font-mono text-[var(--fg-muted)] tabular-nums">
+                      <div className="flex items-center gap-2 text-[11px] text-[var(--fg-muted)] tabular-nums">
                         {meta.dialect && <Badge tone="neutral">方言:{meta.dialect}</Badge>}
                         {typeof meta.overall_confidence === 'number' && meta.overall_confidence > 0 && (
                           <Badge tone="ok">置信 {(meta.overall_confidence * 100).toFixed(0)}%</Badge>
@@ -489,14 +489,14 @@ function RecognizeModal({
                       <Tag className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                       <span>识别前后对比</span>
                     </div>
-                    <div className="space-y-1.5 font-mono text-[11.5px]">
+                    <div className="space-y-1.5 text-[11.5px]">
                       <div className="flex items-start gap-2">
                         <span className="text-[var(--fg-muted)] shrink-0 w-14">原始输入</span>
-                        <span className="text-[var(--fg-secondary)] break-all">{title.trim()}</span>
+                        <span className="font-mono text-[var(--fg-secondary)] break-all">{title.trim()}</span>
                       </div>
                       <div className="flex items-start gap-2">
                         <span className="text-[var(--fg-muted)] shrink-0 w-14">清洗结果</span>
-                        <span className="text-[var(--fg-primary)] break-all">
+                        <span className="font-mono text-[var(--fg-primary)] break-all">
                           {meta.org_string || meta.title || '—'}
                         </span>
                       </div>
@@ -946,7 +946,7 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
                 </div>
 
                 {activeKey === 'CustomIdentifiers' && syntaxHelpOpen && (
-                  <Well padding="sm" className="shrink-0 text-[11.5px] text-[var(--fg-secondary)] space-y-1 font-mono leading-5">
+                  <Well padding="sm" className="shrink-0 text-[11.5px] text-[var(--fg-secondary)] space-y-1 leading-5">
                     <div>
                       <strong className="text-[var(--fg-primary)]">1. 屏蔽词：</strong>直接填写正则或关键字（如 <code>某广告前缀</code>）
                     </div>
@@ -1154,7 +1154,7 @@ function RuleTestModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v
                     )}
                   </div>
                   {typeof result.priority === 'number' && (
-                    <span className="font-mono text-xs font-semibold text-[var(--fg-primary)] tabular-nums">
+                    <span className="text-xs font-semibold text-[var(--fg-primary)] tabular-nums">
                       编码优先级 #{result.priority}
                     </span>
                   )}
@@ -1180,7 +1180,7 @@ function RuleTestModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v
                             {tr.reason && <div className="text-[11px] text-[var(--fg-muted)] truncate">{tr.reason}</div>}
                           </div>
                         </div>
-                        <div className="flex items-center gap-2 shrink-0 font-mono tabular-nums">
+                        <div className="flex items-center gap-2 shrink-0 tabular-nums">
                           {typeof tr.delta === 'number' && tr.delta !== 0 && (
                             <span className={tr.delta > 0 ? 'text-[var(--status-ok)] font-semibold' : 'text-[var(--status-err)] font-semibold'}>
                               {tr.delta > 0 ? `+${tr.delta}` : tr.delta}
@@ -1375,7 +1375,7 @@ function SystemHealthModal({
                   ].map(([k, v]) => (
                     <div key={k} className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-2">
                       <span className="text-[var(--fg-muted)]">{k}</span>
-                      <span className="font-mono text-[var(--fg-primary)] tabular-nums">{v}</span>
+                      <span className="text-[var(--fg-primary)] tabular-nums">{v}</span>
                     </div>
                   ))}
                 </Well>
