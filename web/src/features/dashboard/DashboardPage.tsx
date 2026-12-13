@@ -1325,12 +1325,17 @@ export default function DashboardPage() {
                   )}
                 >
                   {renderWidgetContent(w.id, hasCustomHeight)}
-                  {isResizingThis && (
-                    <span className="absolute right-2.5 bottom-2.5 z-20 px-2 py-0.5 rounded-full bg-[var(--accent-primary)] text-[var(--accent-fg)] font-mono text-[11px] font-semibold tabular-nums shadow">
-                      {explicitHeight}px
-                    </span>
-                  )}
                 </div>
+
+                {/* 拖拽调高实时像素浮标：挂载在卡片外层容器，避免被内容区 [&>*]:!h-full 规则拉成竖条 */}
+                {isResizingThis && (
+                  <span
+                    data-testid="dashboard-resize-height-badge"
+                    className="pointer-events-none absolute right-4 bottom-10 z-20 inline-flex items-center px-2 py-0.5 rounded-full bg-[var(--accent-primary)] text-[var(--accent-fg)] font-mono text-[11px] font-semibold leading-tight tabular-nums shadow"
+                  >
+                    {explicitHeight}px
+                  </span>
+                )}
 
                 {/* 编辑态底部高度调节条：按住上下拖拉自由调高 + ±32px 快捷步进 + 一键恢复自动 */}
                 {editLayout && (

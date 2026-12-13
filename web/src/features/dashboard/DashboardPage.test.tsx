@@ -211,5 +211,14 @@ describe('Dashboard 仪表板首屏与数据一致性', () => {
     // 点 - 降低高度同步更新
     fireEvent.click(screen.getByRole('button', { name: '降低 推荐媒体 高度' }))
     expect(bodyBox.style.height).toBe('320px')
+
+    // 拖拽调节高度时，实时像素浮标挂载在 bodyBox 外部，不受 [&>*]:!h-full 拉伸影响
+    fireEvent.pointerDown(resizeBar, { pointerId: 1, clientY: 200 })
+    const badge = screen.getByTestId('dashboard-resize-height-badge')
+    expect(badge).toBeInTheDocument()
+    expect(badge.parentElement).not.toBe(bodyBox)
+    expect(badge.className).toContain('pointer-events-none')
+    fireEvent.pointerUp(window, { pointerId: 1 })
+    expect(screen.queryByTestId('dashboard-resize-height-badge')).toBeNull()
   })
 })
