@@ -32,6 +32,8 @@ type TransmissionClient struct {
 
 	mu                sync.RWMutex
 	sessionID         string
+	rpcVersion        int
+	rpcVersionKnown   bool
 	freeSpaceCached   int64
 	freeSpaceKnown    bool
 	freeSpaceCachedAt time.Time
@@ -167,19 +169,47 @@ func (t *TransmissionClient) callRPC(ctx context.Context, method string, args ma
 	}
 }
 
-// Ping 通过 session-get 获取版本号，并按配置同步 rename-partial-files。
+// Ping 通过 session-get 获取版本号与 RPC 协议版本，并按配置同步 rename-partial-files。
 func (t *TransmissionClient) Ping(ctx context.Context) (string, error) {
 	var resp struct {
 		Version            string `json:"version"`
+		RPCVersion         int    `json:"rpc-version"`
 		RenamePartialFiles *bool  `json:"rename-partial-files"`
 	}
 	if err := t.callRPC(ctx, "session-get", nil, &resp); err != nil {
 		return "", err
 	}
+	if resp.RPCVersion > 0 {
+		t.mu.Lock()
+		t.rpcVersion = resp.RPCVersion
+		t.rpcVersionKnown = true
+		t.mu.Unlock()
+	}
 	if t.cfg.RenamePartialFiles && resp.RenamePartialFiles != nil && !*resp.RenamePartialFiles {
 		_ = t.callRPC(ctx, "session-set", map[string]any{"rename-partial-files": true}, nil)
 	}
 	return strings.TrimSpace(resp.Version), nil
+}
+
+func (t *TransmissionClient) getRPCVersion(ctx context.Context) (int, bool) {
+	t.mu.RLock()
+	ver, known := t.rpcVersion, t.rpcVersionKnown
+	t.mu.RUnlock()
+	if known {
+		return ver, true
+	}
+
+	var resp struct {
+		RPCVersion int `json:"rpc-version"`
+	}
+	if err := t.callRPC(ctx, "session-get", map[string]any{"fields": []string{"rpc-version"}}, &resp); err != nil || resp.RPCVersion <= 0 {
+		return 0, false
+	}
+	t.mu.Lock()
+	t.rpcVersion = resp.RPCVersion
+	t.rpcVersionKnown = true
+	t.mu.Unlock()
+	return resp.RPCVersion, true
 }
 
 type trRawTorrent struct {
@@ -341,7 +371,8 @@ func (t *TransmissionClient) AddTorrent(ctx context.Context, opts AddOptions) (*
 	if opts.Paused {
 		args["paused"] = true
 	}
-	if tags := NormalizeTags(opts.Tags); len(tags) > 0 {
+	tags := NormalizeTags(opts.Tags)
+	if len(tags) > 0 {
 		args["labels"] = tags
 	}
 	if opts.Cookie != "" {
@@ -367,8 +398,18 @@ func (t *TransmissionClient) AddTorrent(ctx context.Context, opts AddOptions) (*
 		return nil, err
 	}
 	if resp.TorrentAdded != nil {
+		hash := NormalizeHash(resp.TorrentAdded.HashString)
+		// Transmission 3.x (RPC < 17) 的 torrent-add 会忽略 labels 参数，需显式补调 SetTorrentTags 写入标签
+		if hash != "" && len(tags) > 0 {
+			ver, known := t.getRPCVersion(ctx)
+			if !known || ver < 17 {
+				if err := t.SetTorrentTags(ctx, []string{hash}, tags, true); err != nil {
+					return nil, err
+				}
+			}
+		}
 		return &AddResult{
-			Hash:          NormalizeHash(resp.TorrentAdded.HashString),
+			Hash:          hash,
 			Name:          resp.TorrentAdded.Name,
 			AlreadyExists: false,
 		}, nil

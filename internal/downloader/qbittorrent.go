@@ -13,10 +13,22 @@ import (
 	"net/http/cookiejar"
 	"net/textproto"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+)
+
+const qbTagsCacheTTL = 60 * time.Second
+
+type qbControlStyle uint8
+
+const (
+	qbControlStyleUnknown qbControlStyle = iota
+	qbControlStyleV5                     // qB 5.x: /api/v2/torrents/start & /stop
+	qbControlStyleV4                     // qB 4.x: /api/v2/torrents/resume & /pause
+	qbControlStyleLegacy                 // 旧版 qB: /command/resume & /command/pause
 )
 
 // QBittorrentClient 实现兼容 qBittorrent 4.x / 5.x / 旧版 Web API 的原生 Go 驱动。
@@ -31,6 +43,11 @@ type QBittorrentClient struct {
 	freeSpaceCached   int64
 	freeSpaceKnown    bool
 	freeSpaceCachedAt time.Time
+	tagsCached        []string
+	tagsKnown         bool
+	tagsCachedAt      time.Time
+	startStyle        qbControlStyle
+	stopStyle         qbControlStyle
 }
 
 // NewQBittorrentClient 构造 qBittorrent 驱动实例。
@@ -223,9 +240,31 @@ type qbAttempt struct {
 	path   string
 	params url.Values
 	form   url.Values
+	style  qbControlStyle
 }
 
-func (q *QBittorrentClient) requestWithFallbackUnlocked(ctx context.Context, attempts []qbAttempt) (qbResponse, error) {
+func reorderAttemptsByStyle(attempts []qbAttempt, preferred qbControlStyle) []qbAttempt {
+	if preferred == qbControlStyleUnknown || len(attempts) <= 1 {
+		return attempts
+	}
+	reordered := make([]qbAttempt, 0, len(attempts))
+	for _, att := range attempts {
+		if att.style == preferred {
+			reordered = append(reordered, att)
+		}
+	}
+	if len(reordered) == 0 {
+		return attempts
+	}
+	for _, att := range attempts {
+		if att.style != preferred {
+			reordered = append(reordered, att)
+		}
+	}
+	return reordered
+}
+
+func (q *QBittorrentClient) requestWithFallbackUnlocked(ctx context.Context, attempts []qbAttempt) (qbResponse, qbControlStyle, error) {
 	var lastErr *DriverError
 	tried := make([]string, 0, len(attempts))
 
@@ -248,7 +287,7 @@ func (q *QBittorrentClient) requestWithFallbackUnlocked(ctx context.Context, att
 		}
 		resp, err := q.requestUnlocked(ctx, method, p, att.params, contentType, body)
 		if err == nil {
-			return resp, nil
+			return resp, att.style, nil
 		}
 		var dErr *DriverError
 		if errors.As(err, &dErr) {
@@ -256,18 +295,18 @@ func (q *QBittorrentClient) requestWithFallbackUnlocked(ctx context.Context, att
 			if dErr.StatusCode == http.StatusBadRequest || dErr.StatusCode == http.StatusNotFound || dErr.StatusCode == http.StatusMethodNotAllowed {
 				continue
 			}
-			return qbResponse{}, dErr
+			return qbResponse{}, qbControlStyleUnknown, dErr
 		}
-		return qbResponse{}, err
+		return qbResponse{}, qbControlStyleUnknown, err
 	}
 	if lastErr != nil {
-		return qbResponse{}, &DriverError{
+		return qbResponse{}, qbControlStyleUnknown, &DriverError{
 			Driver:     TypeQBittorrent,
 			Message:    fmt.Sprintf("%s（已尝试: %s）", lastErr.Message, strings.Join(tried, " -> ")),
 			StatusCode: lastErr.StatusCode,
 		}
 	}
-	return qbResponse{}, &DriverError{Driver: TypeQBittorrent, Message: "无可用请求端点"}
+	return qbResponse{}, qbControlStyleUnknown, &DriverError{Driver: TypeQBittorrent, Message: "无可用请求端点"}
 }
 
 // Ping 返回 qBittorrent 版本号。
@@ -313,12 +352,36 @@ func isQBPausedState(state string) bool {
 
 func isQBSeedingState(state string) bool {
 	s := strings.ToLower(strings.TrimSpace(state))
-	return strings.HasSuffix(s, "up") || s == "uploading" || s == "stalledup" || s == "queuedup" || s == "forcedup"
+	if isQBPausedState(s) {
+		return false
+	}
+	switch s {
+	case "uploading", "stalledup", "queuedup", "forcedup", "checkingup":
+		return true
+	default:
+		return false
+	}
 }
 
 func isQBStalledState(state string) bool {
 	s := strings.ToLower(strings.TrimSpace(state))
 	return s == "stalleddl" || s == "metadl" || s == "missingfiles" || s == "error"
+}
+
+// resolveQBContentPath 在 qB 4.3.0/4.3.1 等老版本缺失 content_path 时，安全回退为 save_path + name（兼容 POSIX 与 Windows 路径）。
+func resolveQBContentPath(contentPath, savePath, name string) string {
+	if cp := strings.TrimSpace(contentPath); cp != "" {
+		return cp
+	}
+	sp := strings.TrimSpace(savePath)
+	n := strings.TrimSpace(name)
+	if sp == "" || n == "" {
+		return ""
+	}
+	if strings.Contains(sp, "\\") && !strings.Contains(sp, "/") {
+		return strings.TrimRight(sp, "\\") + "\\" + strings.TrimLeft(n, "\\/")
+	}
+	return path.Join(strings.ReplaceAll(sp, "\\", "/"), strings.ReplaceAll(n, "\\", "/"))
 }
 
 func (q *QBittorrentClient) rawToItem(r qbRawTorrent) TorrentItem {
@@ -359,7 +422,7 @@ func (q *QBittorrentClient) rawToItem(r qbRawTorrent) TorrentItem {
 		State:         normState,
 		RawState:      rawState,
 		SavePath:      r.SavePath,
-		ContentPath:   r.ContentPath,
+		ContentPath:   resolveQBContentPath(r.ContentPath, r.SavePath, r.Name),
 		Category:      strings.TrimSpace(r.Category),
 		Tags:          NormalizeTags([]string{r.Tags}),
 		Ratio:         r.Ratio,
@@ -378,6 +441,57 @@ func (q *QBittorrentClient) rawToItem(r qbRawTorrent) TorrentItem {
 	}
 }
 
+func (q *QBittorrentClient) invalidateTagsCacheUnlocked() {
+	q.tagsCached = nil
+	q.tagsKnown = false
+	q.tagsCachedAt = time.Time{}
+}
+
+func (q *QBittorrentClient) fetchServerTagsUnlocked(ctx context.Context) ([]string, bool) {
+	if q.tagsKnown && time.Since(q.tagsCachedAt) < qbTagsCacheTTL {
+		return q.tagsCached, true
+	}
+	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/torrents/tags", nil, "", nil)
+	if err != nil {
+		return nil, false
+	}
+	var tags []string
+	if err := json.Unmarshal(resp.body, &tags); err != nil {
+		return nil, false
+	}
+	q.tagsCached = tags
+	q.tagsKnown = true
+	q.tagsCachedAt = time.Now()
+	return tags, true
+}
+
+func (q *QBittorrentClient) resolveSingleTagParamUnlocked(ctx context.Context, targetTag string) (string, bool) {
+	target := strings.TrimSpace(targetTag)
+	if target == "" {
+		return "", false
+	}
+	serverTags, ok := q.fetchServerTagsUnlocked(ctx)
+	if !ok {
+		return "", false
+	}
+	var matches []string
+	seenExact := make(map[string]struct{}, 2)
+	for _, st := range serverTags {
+		trimmed := strings.TrimSpace(st)
+		if trimmed == "" || !strings.EqualFold(trimmed, target) {
+			continue
+		}
+		if _, dup := seenExact[trimmed]; !dup {
+			seenExact[trimmed] = struct{}{}
+			matches = append(matches, trimmed)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], true
+	}
+	return "", false
+}
+
 func (q *QBittorrentClient) fetchRawTorrentsUnlocked(ctx context.Context, filter ListFilter) ([]qbRawTorrent, error) {
 	params := url.Values{}
 	if len(filter.Hashes) > 0 {
@@ -391,30 +505,29 @@ func (q *QBittorrentClient) fetchRawTorrentsUnlocked(ctx context.Context, filter
 			params.Set("hashes", strings.Join(norm, "|"))
 		}
 	}
-	cat := strings.TrimSpace(filter.Category)
-	if cat == "" {
-		cat = strings.TrimSpace(q.cfg.Category)
-	}
-	if cat != "" {
+	// 实例默认 Category 仅在 AddTorrent 写入时使用，查询时仅显式传入 filter.Category 才下推过滤
+	if cat := strings.TrimSpace(filter.Category); cat != "" {
 		params.Set("category", cat)
 	}
-	if len(filter.Tags) == 1 && strings.TrimSpace(filter.Tags[0]) != "" {
-		// 单标签透传至 qBittorrent 服务端过滤，避免拉取数千条无关做种种子（16MB -> 几KB）
-		params.Set("tag", strings.TrimSpace(filter.Tags[0]))
+	if normTags := NormalizeTags(filter.Tags); len(normTags) == 1 {
+		// qB 服务端 tag 参数严格区分大小写：仅当服务端标签表按 EqualFold 唯一命中 1 个原串时下推，否则拉全量本地过滤
+		if matched, ok := q.resolveSingleTagParamUnlocked(ctx, normTags[0]); ok {
+			params.Set("tag", matched)
+		}
 	}
 	if st := strings.ToLower(strings.TrimSpace(filter.Status)); st != "" {
 		switch st {
-		case "downloading", "completed", "seeding", "paused", "stalled":
-			if st != "stalled" {
-				params.Set("filter", st)
-			}
+		case "downloading", "completed", "seeding":
+			params.Set("filter", st)
+		case "paused", "stopped", "stalled":
+			// qB 5.0 移除 filter=paused 后可能静默返回 200 []，不在服务端盲推，统一在本地按 isQBPausedState / isQBStalledState 精准过滤
 		}
 	}
 
 	resp, err := q.requestUnlocked(ctx, http.MethodGet, "/api/v2/torrents/info", params, "", nil)
 	if err != nil {
 		var dErr *DriverError
-		// qB 5.x 移除 filter=paused 改为 stopped，或旧版不支持 tag 参数，遇到 400/404 时降级全量拉取后内存过滤
+		// 旧版 qB 不支持部分 filter 或 tag 参数遇到 400/404 时，降级全量拉取后本地内存过滤
 		if (params.Has("filter") || params.Has("tag")) && errors.As(err, &dErr) && (dErr.StatusCode == http.StatusBadRequest || dErr.StatusCode == http.StatusNotFound) {
 			params.Del("filter")
 			params.Del("tag")
@@ -549,6 +662,9 @@ func (q *QBittorrentClient) AddTorrent(ctx context.Context, opts AddOptions) (*A
 	}
 	if opts.AutoTMM != nil {
 		_ = mw.WriteField("autoTMM", strconv.FormatBool(*opts.AutoTMM))
+	} else if savePath != "" {
+		// 指定保存路径且未显式指定 AutoTMM 时强制关闭 autoTMM，防止开启自动管理的 qB 忽略 savepath
+		_ = mw.WriteField("autoTMM", "false")
 	}
 	if opts.Sequential || q.cfg.Sequential {
 		_ = mw.WriteField("sequentialDownload", "true")
@@ -599,6 +715,9 @@ func (q *QBittorrentClient) AddTorrent(ctx context.Context, opts AddOptions) (*A
 			accepted = true
 			alreadyExists = true
 		}
+	}
+	if accepted {
+		q.invalidateTagsCacheUnlocked()
 	}
 	q.mu.Unlock()
 
@@ -684,7 +803,7 @@ func (q *QBittorrentClient) torrentExistsUnlocked(ctx context.Context, hash stri
 	return false
 }
 
-// StartTorrents 启动/恢复种子（自动在 qB 5.x /start <-> qB 4.x /resume <-> 旧版 /command/resume 三级回退）。
+// StartTorrents 启动/恢复种子（自动在 qB 5.x /start <-> qB 4.x /resume <-> 旧版 /command/resume 三级回退并缓存已探测风格）。
 func (q *QBittorrentClient) StartTorrents(ctx context.Context, hashes []string) error {
 	clean := normalizeHashes(hashes)
 	if len(clean) == 0 {
@@ -693,22 +812,25 @@ func (q *QBittorrentClient) StartTorrents(ctx context.Context, hashes []string) 
 	pipe := strings.Join(clean, "|")
 	csv := strings.Join(clean, ",")
 	attempts := []qbAttempt{
-		{method: http.MethodPost, path: "/api/v2/torrents/start", form: url.Values{"hashes": {pipe}}},
-		{method: http.MethodPost, path: "/api/v2/torrents/start/", form: url.Values{"hashes": {pipe}}},
-		{method: http.MethodPost, path: "/api/v2/torrents/resume", form: url.Values{"hashes": {pipe}}},
-		{method: http.MethodPost, path: "/api/v2/torrents/resume/", form: url.Values{"hashes": {pipe}}},
-		{method: http.MethodPost, path: "/command/resume", form: url.Values{"hashes": {pipe}}},
-		{method: http.MethodPost, path: "/command/resume", form: url.Values{"hashes": {csv}}},
-		{method: http.MethodGet, path: "/command/resume", params: url.Values{"hashes": {pipe}}},
-		{method: http.MethodPost, path: "/command/resume", form: url.Values{"hash": {pipe}}},
+		{method: http.MethodPost, path: "/api/v2/torrents/start", form: url.Values{"hashes": {pipe}}, style: qbControlStyleV5},
+		{method: http.MethodPost, path: "/api/v2/torrents/start/", form: url.Values{"hashes": {pipe}}, style: qbControlStyleV5},
+		{method: http.MethodPost, path: "/api/v2/torrents/resume", form: url.Values{"hashes": {pipe}}, style: qbControlStyleV4},
+		{method: http.MethodPost, path: "/api/v2/torrents/resume/", form: url.Values{"hashes": {pipe}}, style: qbControlStyleV4},
+		{method: http.MethodPost, path: "/command/resume", form: url.Values{"hashes": {pipe}}, style: qbControlStyleLegacy},
+		{method: http.MethodPost, path: "/command/resume", form: url.Values{"hashes": {csv}}, style: qbControlStyleLegacy},
+		{method: http.MethodGet, path: "/command/resume", params: url.Values{"hashes": {pipe}}, style: qbControlStyleLegacy},
+		{method: http.MethodPost, path: "/command/resume", form: url.Values{"hash": {pipe}}, style: qbControlStyleLegacy},
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	_, err := q.requestWithFallbackUnlocked(ctx, attempts)
+	_, style, err := q.requestWithFallbackUnlocked(ctx, reorderAttemptsByStyle(attempts, q.startStyle))
+	if err == nil && style != qbControlStyleUnknown {
+		q.startStyle = style
+	}
 	return err
 }
 
-// StopTorrents 停止/暂停种子（自动在 qB 5.x /stop <-> qB 4.x /pause <-> 旧版 /command/pause 三级回退）。
+// StopTorrents 停止/暂停种子（自动在 qB 5.x /stop <-> qB 4.x /pause <-> 旧版 /command/pause 三级回退并缓存已探测风格）。
 func (q *QBittorrentClient) StopTorrents(ctx context.Context, hashes []string) error {
 	clean := normalizeHashes(hashes)
 	if len(clean) == 0 {
@@ -717,18 +839,21 @@ func (q *QBittorrentClient) StopTorrents(ctx context.Context, hashes []string) e
 	pipe := strings.Join(clean, "|")
 	csv := strings.Join(clean, ",")
 	attempts := []qbAttempt{
-		{method: http.MethodPost, path: "/api/v2/torrents/stop", form: url.Values{"hashes": {pipe}}},
-		{method: http.MethodPost, path: "/api/v2/torrents/stop/", form: url.Values{"hashes": {pipe}}},
-		{method: http.MethodPost, path: "/api/v2/torrents/pause", form: url.Values{"hashes": {pipe}}},
-		{method: http.MethodPost, path: "/api/v2/torrents/pause/", form: url.Values{"hashes": {pipe}}},
-		{method: http.MethodPost, path: "/command/pause", form: url.Values{"hashes": {pipe}}},
-		{method: http.MethodPost, path: "/command/pause", form: url.Values{"hashes": {csv}}},
-		{method: http.MethodGet, path: "/command/pause", params: url.Values{"hashes": {pipe}}},
-		{method: http.MethodPost, path: "/command/pause", form: url.Values{"hash": {pipe}}},
+		{method: http.MethodPost, path: "/api/v2/torrents/stop", form: url.Values{"hashes": {pipe}}, style: qbControlStyleV5},
+		{method: http.MethodPost, path: "/api/v2/torrents/stop/", form: url.Values{"hashes": {pipe}}, style: qbControlStyleV5},
+		{method: http.MethodPost, path: "/api/v2/torrents/pause", form: url.Values{"hashes": {pipe}}, style: qbControlStyleV4},
+		{method: http.MethodPost, path: "/api/v2/torrents/pause/", form: url.Values{"hashes": {pipe}}, style: qbControlStyleV4},
+		{method: http.MethodPost, path: "/command/pause", form: url.Values{"hashes": {pipe}}, style: qbControlStyleLegacy},
+		{method: http.MethodPost, path: "/command/pause", form: url.Values{"hashes": {csv}}, style: qbControlStyleLegacy},
+		{method: http.MethodGet, path: "/command/pause", params: url.Values{"hashes": {pipe}}, style: qbControlStyleLegacy},
+		{method: http.MethodPost, path: "/command/pause", form: url.Values{"hash": {pipe}}, style: qbControlStyleLegacy},
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	_, err := q.requestWithFallbackUnlocked(ctx, attempts)
+	_, style, err := q.requestWithFallbackUnlocked(ctx, reorderAttemptsByStyle(attempts, q.stopStyle))
+	if err == nil && style != qbControlStyleUnknown {
+		q.stopStyle = style
+	}
 	return err
 }
 
@@ -747,7 +872,8 @@ func (q *QBittorrentClient) RemoveTorrents(ctx context.Context, hashes []string,
 		rows, err := q.fetchRawTorrentsUnlocked(ctx, ListFilter{Hashes: clean})
 		if err == nil {
 			for _, r := range rows {
-				cleanupDirs = append(cleanupDirs, collectCleanupCandidates(r.ContentPath, r.SavePath, q.cfg.PathMappings)...)
+				contentPath := resolveQBContentPath(r.ContentPath, r.SavePath, r.Name)
+				cleanupDirs = append(cleanupDirs, collectCleanupCandidates(contentPath, r.SavePath, q.cfg.PathMappings)...)
 			}
 		}
 	}
@@ -767,7 +893,7 @@ func (q *QBittorrentClient) RemoveTorrents(ctx context.Context, hashes []string,
 		{method: http.MethodPost, path: legacyCmd, form: url.Values{"hashes": {csv}}},
 		{method: http.MethodGet, path: legacyCmd, params: url.Values{"hashes": {pipe}}},
 	}
-	if _, err := q.requestWithFallbackUnlocked(ctx, attempts); err != nil {
+	if _, _, err := q.requestWithFallbackUnlocked(ctx, attempts); err != nil {
 		return nil, err
 	}
 
@@ -816,7 +942,10 @@ func (q *QBittorrentClient) SetTorrentTags(ctx context.Context, hashes []string,
 			}
 			if len(toRemove) > 0 {
 				rmForm := url.Values{"hashes": {pipe}, "tags": {strings.Join(toRemove, ",")}}
-				_, _ = q.requestUnlocked(ctx, http.MethodPost, "/api/v2/torrents/removeTags", nil, "application/x-www-form-urlencoded", []byte(rmForm.Encode()))
+				if _, err := q.requestUnlocked(ctx, http.MethodPost, "/api/v2/torrents/removeTags", nil, "application/x-www-form-urlencoded", []byte(rmForm.Encode())); err != nil {
+					return err
+				}
+				q.invalidateTagsCacheUnlocked()
 			}
 		}
 	}
@@ -826,6 +955,9 @@ func (q *QBittorrentClient) SetTorrentTags(ctx context.Context, hashes []string,
 	}
 	addForm := url.Values{"hashes": {pipe}, "tags": {strings.Join(normTags, ",")}}
 	_, err := q.requestUnlocked(ctx, http.MethodPost, "/api/v2/torrents/addTags", nil, "application/x-www-form-urlencoded", []byte(addForm.Encode()))
+	if err == nil {
+		q.invalidateTagsCacheUnlocked()
+	}
 	return err
 }
 
@@ -1023,7 +1155,7 @@ func (q *QBittorrentClient) Reannounce(ctx context.Context, hashes []string) err
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	_, err := q.requestWithFallbackUnlocked(ctx, attempts)
+	_, _, err := q.requestWithFallbackUnlocked(ctx, attempts)
 	return err
 }
 
