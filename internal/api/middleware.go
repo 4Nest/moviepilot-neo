@@ -1,8 +1,10 @@
 package api
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -12,6 +14,69 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/logging"
 )
+
+type detailErrorRecorder interface {
+	SetErrorDetail(detail string)
+}
+
+type apiStatusObserverWriter struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+	errDetail   string
+}
+
+func (w *apiStatusObserverWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.status = code
+		w.wroteHeader = true
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *apiStatusObserverWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.status = http.StatusOK
+		w.wroteHeader = true
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *apiStatusObserverWriter) SetErrorDetail(detail string) {
+	w.errDetail = strings.TrimSpace(detail)
+}
+
+func (w *apiStatusObserverWriter) Flush() {
+	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
+func (w *apiStatusObserverWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if hj, ok := w.ResponseWriter.(http.Hijacker); ok {
+		return hj.Hijack()
+	}
+	return nil, nil, errors.New("http.Hijacker unsupported")
+}
+
+func (w *apiStatusObserverWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func recordResponseErrorDetail(w http.ResponseWriter, detail string) {
+	cur := w
+	for cur != nil {
+		if rec, ok := cur.(detailErrorRecorder); ok {
+			rec.SetErrorDetail(detail)
+			return
+		}
+		u, ok := cur.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return
+		}
+		cur = u.Unwrap()
+	}
+}
 
 type authCtxKey int
 
@@ -35,13 +100,16 @@ func PrincipalFromContext(ctx context.Context) (*Principal, bool) {
 
 func (s *Server) traceAndRecoverMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startAt := time.Now()
 		traceID := strings.TrimSpace(r.Header.Get("X-Trace-ID"))
 		if traceID == "" || len(traceID) > 64 {
 			traceID = logging.NewTraceID()
 		}
 		ctx := logging.WithTraceID(r.Context(), traceID)
-		ctx = logging.WithSpanStart(ctx, time.Now())
+		ctx = logging.WithSpanStart(ctx, startAt)
 		w.Header().Set("X-Trace-ID", traceID)
+
+		obs := &apiStatusObserverWriter{ResponseWriter: w, status: http.StatusOK}
 
 		defer func() {
 			if rec := recover(); rec != nil {
@@ -52,11 +120,35 @@ func (s *Server) traceAndRecoverMiddleware(next http.Handler) http.Handler {
 						"panic", rec,
 					)
 				}
-				writeDetailError(w, http.StatusInternalServerError, "服务器内部错误")
+				writeDetailError(obs, http.StatusInternalServerError, "服务器内部错误")
+				return
+			}
+			// 统一记录 /api/ 端点的 400/403/422 与 5xx 失败日志，杜绝“前端弹出报错但日志中心一片空白”
+			if s.deps.Logs != nil && strings.HasPrefix(r.URL.Path, "/api/") {
+				st := obs.status
+				spanMs := time.Since(startAt).Milliseconds()
+				switch {
+				case st >= 500:
+					s.deps.Logs.Logger(domain.ScopeSystem).ErrorContext(ctx, "API 请求异常",
+						"method", r.Method,
+						"path", r.URL.Path,
+						"status", st,
+						"detail", obs.errDetail,
+						"span_ms", spanMs,
+					)
+				case st == http.StatusBadRequest || st == http.StatusUnprocessableEntity || st == http.StatusForbidden:
+					s.deps.Logs.Logger(domain.ScopeSystem).WarnContext(ctx, "API 请求被拒",
+						"method", r.Method,
+						"path", r.URL.Path,
+						"status", st,
+						"detail", obs.errDetail,
+						"span_ms", spanMs,
+					)
+				}
 			}
 		}()
 
-		next.ServeHTTP(w, r.WithContext(ctx))
+		next.ServeHTTP(obs, r.WithContext(ctx))
 	})
 }
 

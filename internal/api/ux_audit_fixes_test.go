@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
+	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
 	"github.com/4Nest/moviepilot-neo-go/internal/logging"
 )
 
@@ -162,5 +164,108 @@ func TestSecurityImageDomainsAndLogRotateHotUpdate(t *testing.T) {
 	mgr.SetRotateMaxBytes(999 * 1024 * 1024)
 	if got := mgr.RotateMaxBytes(); got != 200*1024*1024 {
 		t.Fatalf("过大阈值应钳位为 200MB: got=%d", got)
+	}
+}
+
+func TestHandleAddDownload_FlexiblePayloadAndErrorLogging(t *testing.T) {
+	ctx := context.Background()
+	logMgr, err := logging.NewManager(logging.Config{LogDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logMgr.Close(ctx)
+
+	dlMgr := downloader.NewMultiManager(nil)
+	dlMgr.RegisterDriver(downloader.InstanceConfig{
+		Name:    "Main",
+		Type:    downloader.TypeQBittorrent,
+		Default: true,
+		Enabled: true,
+	}, &stubOverlayDownloadDriver{})
+
+	srv := &Server{
+		deps: Dependencies{
+			Downloader: dlMgr,
+			Logs:       logMgr,
+		},
+	}
+
+	// 1. 传入常见异构字段（seasons 对象、字符串 tmdbid/season/size/seeders、逗号分隔 labels、数字 volume_factor）不得再报 400
+	heteroPayload := map[string]any{
+		"downloader": "Main",
+		"enclosure":  "magnet:?xt=urn:btih:1234567890abcdef1234567890abcdef12345678",
+		"labels":     []string{"新番", "测试"},
+		"tags":       "TAG1,TAG2",
+		"torrent_in": map[string]any{
+			"title":         "Blue Box S02E26 2026 1080p NF WEB-DL x264 DDP5.1-ADWeb",
+			"enclosure":     "magnet:?xt=urn:btih:1234567890abcdef1234567890abcdef12345678",
+			"site":          "3",
+			"site_name":     "观众",
+			"site_proxy":    1,
+			"size":          "1028978114",
+			"seeders":       "14",
+			"volume_factor": 0,
+			"labels":        "官方,中字,动画",
+			"pubdate":       1791488732,
+		},
+		"media_in": map[string]any{
+			"title":   "青之箱",
+			"year":    2024,
+			"type":    "电视剧",
+			"tmdbid":  "207347",
+			"tmdb_id": "207347",
+			"season":  "2",
+			"seasons": map[string]any{"1": []int{1, 2, 3}},
+		},
+	}
+	raw, _ := json.Marshal(heteroPayload)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/download/add", bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.traceAndRecoverMiddleware(http.HandlerFunc(srv.handleAddDownload)).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("异构下载参数应宽容解码成功，实际 status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. 传入真正畸形 JSON 时，响应 detail 应包含具体解析错误，且 ScopeDownload 与 ScopeSystem 均记录 WARN 日志
+	badReq := httptest.NewRequest(http.MethodPost, "/api/v1/download/add", strings.NewReader(`{"enclosure":`))
+	badReq.Header.Set("Content-Type", "application/json")
+	badRec := httptest.NewRecorder()
+	srv.traceAndRecoverMiddleware(http.HandlerFunc(srv.handleAddDownload)).ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("畸形 JSON 应返回 400，实际 status=%d body=%s", badRec.Code, badRec.Body.String())
+	}
+	if !strings.Contains(badRec.Body.String(), "下载参数无效:") {
+		t.Fatalf("400 响应应附带具体解析失败原因，实际 body=%s", badRec.Body.String())
+	}
+
+	dlLogs, err := logMgr.Query(domain.LogQueryParams{Scope: domain.ScopeDownload, Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundDL := false
+	for _, it := range dlLogs.Items {
+		if strings.Contains(it.Message, "手动推送下载请求参数解析失败") {
+			foundDL = true
+			break
+		}
+	}
+	if !foundDL {
+		t.Fatalf("download 日志应记录参数解析失败 WARN，实际 items=%+v", dlLogs.Items)
+	}
+
+	sysLogs, err := logMgr.Query(domain.LogQueryParams{Scope: domain.ScopeSystem, Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundSys := false
+	for _, it := range sysLogs.Items {
+		if strings.Contains(it.Message, "API 请求被拒") && it.Fields["path"] == "/api/v1/download/add" {
+			foundSys = true
+			break
+		}
+	}
+	if !foundSys {
+		t.Fatalf("system 日志应由全局中间件捕获 400 API 请求被拒，实际 items=%+v", sysLogs.Items)
 	}
 }

@@ -712,6 +712,115 @@ func (s *flexJSONString) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+type flexJSONInt int
+
+func (n *flexJSONInt) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*n = 0
+		return nil
+	}
+	var iv int
+	if err := json.Unmarshal(trimmed, &iv); err == nil {
+		*n = flexJSONInt(iv)
+		return nil
+	}
+	var fv float64
+	if err := json.Unmarshal(trimmed, &fv); err == nil {
+		*n = flexJSONInt(int(fv))
+		return nil
+	}
+	var sv string
+	if err := json.Unmarshal(trimmed, &sv); err == nil {
+		sv = strings.TrimSpace(sv)
+		if sv == "" {
+			*n = 0
+			return nil
+		}
+		if parsed, err := strconv.Atoi(sv); err == nil {
+			*n = flexJSONInt(parsed)
+			return nil
+		}
+		if fv2, err := strconv.ParseFloat(sv, 64); err == nil {
+			*n = flexJSONInt(int(fv2))
+			return nil
+		}
+	}
+	*n = 0
+	return nil
+}
+
+type flexJSONFloat64 float64
+
+func (f *flexJSONFloat64) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*f = 0
+		return nil
+	}
+	var fv float64
+	if err := json.Unmarshal(trimmed, &fv); err == nil {
+		*f = flexJSONFloat64(fv)
+		return nil
+	}
+	var sv string
+	if err := json.Unmarshal(trimmed, &sv); err == nil {
+		sv = strings.TrimSpace(sv)
+		if sv == "" {
+			*f = 0
+			return nil
+		}
+		if parsed, err := strconv.ParseFloat(sv, 64); err == nil {
+			*f = flexJSONFloat64(parsed)
+			return nil
+		}
+	}
+	*f = 0
+	return nil
+}
+
+type flexJSONStringSlice []string
+
+func (ss *flexJSONStringSlice) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*ss = nil
+		return nil
+	}
+	var arr []string
+	if err := json.Unmarshal(trimmed, &arr); err == nil {
+		*ss = arr
+		return nil
+	}
+	var anyArr []any
+	if err := json.Unmarshal(trimmed, &anyArr); err == nil {
+		out := make([]string, 0, len(anyArr))
+		for _, item := range anyArr {
+			if item == nil {
+				continue
+			}
+			if s := strings.TrimSpace(fmt.Sprint(item)); s != "" {
+				out = append(out, s)
+			}
+		}
+		*ss = out
+		return nil
+	}
+	var sv string
+	if err := json.Unmarshal(trimmed, &sv); err == nil {
+		var out []string
+		for _, part := range strings.FieldsFunc(sv, func(r rune) bool { return r == ',' || r == '，' }) {
+			if p := strings.TrimSpace(part); p != "" {
+				out = append(out, p)
+			}
+		}
+		*ss = out
+		return nil
+	}
+	*ss = nil
+	return nil
+}
+
 func isMaskedSecretValue(raw string) bool {
 	return strings.Contains(strings.TrimSpace(raw), "******")
 }
@@ -894,58 +1003,58 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type torrentInPayload struct {
-		Title          string       `json:"title"`
-		Description    string       `json:"description"`
-		Enclosure      string       `json:"enclosure"`
-		PageURL        string       `json:"page_url"`
-		Site           any          `json:"site"`
-		SiteName       string       `json:"site_name"`
-		SiteCookie     string       `json:"site_cookie"`
-		SiteUA         string       `json:"site_ua"`
-		SiteProxy      flexJSONBool `json:"site_proxy"`
-		SitePublic     flexJSONBool `json:"site_public"`
-		SiteDownloader string       `json:"site_downloader"`
-		Size           float64      `json:"size"`
-		Seeders        int          `json:"seeders"`
-		VolumeFactor   string       `json:"volume_factor"`
-		HitAndRun      flexJSONBool `json:"hit_and_run"`
-		Labels         []string     `json:"labels"`
-		PubDate        string       `json:"pubdate"`
-		FreeDate       string       `json:"freedate"`
-		Category       string       `json:"category"`
-		TorrentContent string       `json:"torrent_content"`
+		Title          flexJSONString      `json:"title"`
+		Description    flexJSONString      `json:"description"`
+		Enclosure      flexJSONString      `json:"enclosure"`
+		PageURL        flexJSONString      `json:"page_url"`
+		Site           any                 `json:"site"`
+		SiteName       flexJSONString      `json:"site_name"`
+		SiteCookie     flexJSONString      `json:"site_cookie"`
+		SiteUA         flexJSONString      `json:"site_ua"`
+		SiteProxy      flexJSONBool        `json:"site_proxy"`
+		SitePublic     flexJSONBool        `json:"site_public"`
+		SiteDownloader flexJSONString      `json:"site_downloader"`
+		Size           flexJSONFloat64     `json:"size"`
+		Seeders        flexJSONInt         `json:"seeders"`
+		VolumeFactor   flexJSONString      `json:"volume_factor"`
+		HitAndRun      flexJSONBool        `json:"hit_and_run"`
+		Labels         flexJSONStringSlice `json:"labels"`
+		PubDate        flexJSONString      `json:"pubdate"`
+		FreeDate       flexJSONString      `json:"freedate"`
+		Category       flexJSONString      `json:"category"`
+		TorrentContent flexJSONString      `json:"torrent_content"`
 	}
 	type mediaInPayload struct {
-		Title        string         `json:"title"`
+		Title        flexJSONString `json:"title"`
 		Year         flexJSONString `json:"year"`
-		Type         string         `json:"type"`
-		Category     string         `json:"category"`
-		TMDBID       int            `json:"tmdbid"`
-		TMDBIDAlt    int            `json:"tmdb_id"`
-		Season       *int           `json:"season"`
+		Type         flexJSONString `json:"type"`
+		Category     flexJSONString `json:"category"`
+		TMDBID       flexJSONInt    `json:"tmdbid"`
+		TMDBIDAlt    flexJSONInt    `json:"tmdb_id"`
+		Season       *flexJSONInt   `json:"season"`
 		Seasons      flexJSONString `json:"seasons"`
 		Episodes     flexJSONString `json:"episodes"`
-		PosterPath   string         `json:"poster_path"`
-		BackdropPath string         `json:"backdrop_path"`
-		Poster       string         `json:"poster"`
-		Image        string         `json:"image"`
+		PosterPath   flexJSONString `json:"poster_path"`
+		BackdropPath flexJSONString `json:"backdrop_path"`
+		Poster       flexJSONString `json:"poster"`
+		Image        flexJSONString `json:"image"`
 	}
 	var req struct {
-		Downloader     string            `json:"downloader"`
-		Enclosure      string            `json:"enclosure"`
-		URL            string            `json:"url"`
-		Magnet         string            `json:"magnet"`
-		TorrentContent string            `json:"torrent_content"`
-		FileName       string            `json:"filename"`
-		SavePath       string            `json:"save_path"`
-		Category       string            `json:"category"`
-		Tags           []string          `json:"tags"`
-		Labels         string            `json:"labels"`
-		TName          string            `json:"tname"`
-		Title          string            `json:"title"`
-		Username       string            `json:"username"`
-		TorrentIn      *torrentInPayload `json:"torrent_in"`
-		MediaIn        *mediaInPayload   `json:"media_in"`
+		Downloader     flexJSONString      `json:"downloader"`
+		Enclosure      flexJSONString      `json:"enclosure"`
+		URL            flexJSONString      `json:"url"`
+		Magnet         flexJSONString      `json:"magnet"`
+		TorrentContent flexJSONString      `json:"torrent_content"`
+		FileName       flexJSONString      `json:"filename"`
+		SavePath       flexJSONString      `json:"save_path"`
+		Category       flexJSONString      `json:"category"`
+		Tags           flexJSONStringSlice `json:"tags"`
+		Labels         flexJSONStringSlice `json:"labels"`
+		TName          flexJSONString      `json:"tname"`
+		Title          flexJSONString      `json:"title"`
+		Username       flexJSONString      `json:"username"`
+		TorrentIn      *torrentInPayload   `json:"torrent_in"`
+		MediaIn        *mediaInPayload     `json:"media_in"`
 	}
 
 	var uploadedTorrentBytes []byte
@@ -954,21 +1063,30 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 	if strings.HasPrefix(ct, "multipart/form-data") {
 		if err := r.ParseMultipartForm(32 << 20); err != nil {
-			writeDetailError(w, http.StatusBadRequest, "解析上传表单失败")
+			if s.deps.Logs != nil {
+				s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载解析上传表单失败", "error", err.Error())
+			}
+			writeDetailError(w, http.StatusBadRequest, "解析上传表单失败: "+err.Error())
 			return
 		}
-		req.Downloader = strings.TrimSpace(r.FormValue("downloader"))
-		req.Enclosure = strings.TrimSpace(r.FormValue("enclosure"))
-		req.URL = strings.TrimSpace(r.FormValue("url"))
-		req.Magnet = strings.TrimSpace(r.FormValue("magnet"))
-		req.TorrentContent = strings.TrimSpace(r.FormValue("torrent_content"))
-		req.FileName = strings.TrimSpace(r.FormValue("filename"))
-		req.SavePath = strings.TrimSpace(r.FormValue("save_path"))
-		req.Category = strings.TrimSpace(r.FormValue("category"))
-		req.Labels = strings.TrimSpace(r.FormValue("labels"))
-		req.TName = strings.TrimSpace(r.FormValue("tname"))
-		req.Title = strings.TrimSpace(r.FormValue("title"))
-		req.Username = strings.TrimSpace(r.FormValue("username"))
+		req.Downloader = flexJSONString(strings.TrimSpace(r.FormValue("downloader")))
+		req.Enclosure = flexJSONString(strings.TrimSpace(r.FormValue("enclosure")))
+		req.URL = flexJSONString(strings.TrimSpace(r.FormValue("url")))
+		req.Magnet = flexJSONString(strings.TrimSpace(r.FormValue("magnet")))
+		req.TorrentContent = flexJSONString(strings.TrimSpace(r.FormValue("torrent_content")))
+		req.FileName = flexJSONString(strings.TrimSpace(r.FormValue("filename")))
+		req.SavePath = flexJSONString(strings.TrimSpace(r.FormValue("save_path")))
+		req.Category = flexJSONString(strings.TrimSpace(r.FormValue("category")))
+		if rawLabels := strings.TrimSpace(r.FormValue("labels")); rawLabels != "" {
+			for _, p := range strings.FieldsFunc(rawLabels, func(r rune) bool { return r == ',' || r == '，' }) {
+				if tp := strings.TrimSpace(p); tp != "" {
+					req.Labels = append(req.Labels, tp)
+				}
+			}
+		}
+		req.TName = flexJSONString(strings.TrimSpace(r.FormValue("tname")))
+		req.Title = flexJSONString(strings.TrimSpace(r.FormValue("title")))
+		req.Username = flexJSONString(strings.TrimSpace(r.FormValue("username")))
 		if rawTags := strings.TrimSpace(r.FormValue("tags")); rawTags != "" {
 			if err := json.Unmarshal([]byte(rawTags), &req.Tags); err != nil {
 				for _, p := range strings.Split(rawTags, ",") {
@@ -996,7 +1114,10 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 				data, rerr := io.ReadAll(io.LimitReader(f, 16<<20))
 				_ = f.Close()
 				if rerr != nil {
-					writeDetailError(w, http.StatusBadRequest, "读取上传种子文件失败")
+					if s.deps.Logs != nil {
+						s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载读取上传种子文件失败", "field", field, "error", rerr.Error())
+					}
+					writeDetailError(w, http.StatusBadRequest, "读取上传种子文件失败: "+rerr.Error())
 					return
 				}
 				uploadedTorrentBytes = data
@@ -1008,20 +1129,26 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		if err := decodeJSONBody(r, &req); err != nil {
-			writeDetailError(w, http.StatusBadRequest, "下载参数无效")
+			if s.deps.Logs != nil {
+				s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载请求参数解析失败", "error", err.Error())
+			}
+			writeDetailError(w, http.StatusBadRequest, "下载参数无效: "+err.Error())
 			return
 		}
 	}
 
 	// 支持 JSON torrent_content（或 torrent_in.torrent_content）Base64 编码上传 .torrent
 	if len(uploadedTorrentBytes) == 0 {
-		rawB64 := strings.TrimSpace(req.TorrentContent)
+		rawB64 := strings.TrimSpace(string(req.TorrentContent))
 		if rawB64 == "" && req.TorrentIn != nil {
-			rawB64 = strings.TrimSpace(req.TorrentIn.TorrentContent)
+			rawB64 = strings.TrimSpace(string(req.TorrentIn.TorrentContent))
 		}
 		if rawB64 != "" {
 			decoded, derr := decodeTorrentBase64Payload(rawB64)
 			if derr != nil || len(decoded) == 0 {
+				if s.deps.Logs != nil {
+					s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载 torrent_content 解码失败")
+				}
 				writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "torrent_content 解码失败，请提供有效的 Base64 .torrent 内容"})
 				return
 			}
@@ -1032,23 +1159,29 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	if len(uploadedTorrentBytes) > 0 {
 		trimmed := bytes.TrimSpace(uploadedTorrentBytes)
 		if len(trimmed) == 0 || trimmed[0] != 'd' {
+			if s.deps.Logs != nil {
+				s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载上传内容非有效 Bencode 种子文件", "bytes", len(uploadedTorrentBytes))
+			}
 			writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "上传的内容不是有效的 .torrent 文件"})
 			return
 		}
 	}
 
 	// 1. 统一解包种子链接（兼容旧版嵌套 torrent_in、扁平字段与直接上传 .torrent 字节）
-	uri := strings.TrimSpace(req.Enclosure)
+	uri := strings.TrimSpace(string(req.Enclosure))
 	if uri == "" {
-		uri = strings.TrimSpace(req.URL)
+		uri = strings.TrimSpace(string(req.URL))
 	}
 	if uri == "" {
-		uri = strings.TrimSpace(req.Magnet)
+		uri = strings.TrimSpace(string(req.Magnet))
 	}
 	if uri == "" && req.TorrentIn != nil {
-		uri = strings.TrimSpace(req.TorrentIn.Enclosure)
+		uri = strings.TrimSpace(string(req.TorrentIn.Enclosure))
 	}
 	if uri == "" && len(uploadedTorrentBytes) == 0 {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载缺少种子链接或种子文件")
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "缺少种子链接、磁力链接或 .torrent 文件"})
 		return
 	}
@@ -1059,8 +1192,8 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	var pageURLHint string
 	if req.TorrentIn != nil {
 		siteIDRaw = req.TorrentIn.Site
-		siteNameHint = req.TorrentIn.SiteName
-		pageURLHint = req.TorrentIn.PageURL
+		siteNameHint = string(req.TorrentIn.SiteName)
+		pageURLHint = string(req.TorrentIn.PageURL)
 	}
 	siteRow := s.matchSiteForDownload(r.Context(), uri, pageURLHint, siteIDRaw, siteNameHint)
 
@@ -1073,30 +1206,32 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.TorrentIn != nil {
 		if siteDownloader == "" {
-			siteDownloader = strings.TrimSpace(req.TorrentIn.SiteDownloader)
+			siteDownloader = strings.TrimSpace(string(req.TorrentIn.SiteDownloader))
 		}
 		if req.TorrentIn.SitePublic {
 			sitePublic = true
 		}
 	}
-	dlName, btSavePath := s.deps.Downloader.ResolveTarget(req.Downloader, siteDownloader, sitePublic)
+	dlName, btSavePath := s.deps.Downloader.ResolveTarget(string(req.Downloader), siteDownloader, sitePublic)
 	drv, err := s.deps.Downloader.Get(dlName)
 	if err != nil || drv == nil {
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载未找到可用下载器实例",
+				"requested_downloader", strings.TrimSpace(string(req.Downloader)), "resolved_downloader", dlName)
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "未找到可用下载器实例"})
 		return
 	}
 
 	tags := append([]string(nil), req.Tags...)
-	if strings.TrimSpace(req.Labels) != "" {
-		for _, part := range strings.Split(req.Labels, ",") {
-			if p := strings.TrimSpace(part); p != "" {
-				tags = append(tags, p)
-			}
+	for _, part := range req.Labels {
+		if p := strings.TrimSpace(part); p != "" {
+			tags = append(tags, p)
 		}
 	}
 	// 自动合并系统 TORRENT_TAG（默认 MOVIEPILOT），确保手动添加的任务也能被自动整理与下载管理正确识别
 	tags = s.deps.Downloader.MergeTorrentTags(tags)
-	savePath := stripLocalStoragePrefix(req.SavePath)
+	savePath := stripLocalStoragePrefix(string(req.SavePath))
 	if savePath == "" && btSavePath != "" {
 		savePath = btSavePath
 	}
@@ -1104,17 +1239,17 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		mType := ""
 		mCat := ""
 		if req.MediaIn != nil {
-			mType = normalizeMediaTypeLabel(req.MediaIn.Type)
-			mCat = strings.TrimSpace(req.MediaIn.Category)
+			mType = normalizeMediaTypeLabel(string(req.MediaIn.Type))
+			mCat = strings.TrimSpace(string(req.MediaIn.Category))
 		}
-		if mCat == "" && req.TorrentIn != nil && strings.TrimSpace(req.TorrentIn.Category) != "" {
-			mCat = strings.TrimSpace(req.TorrentIn.Category)
+		if mCat == "" && req.TorrentIn != nil && strings.TrimSpace(string(req.TorrentIn.Category)) != "" {
+			mCat = strings.TrimSpace(string(req.TorrentIn.Category))
 		}
 		savePath = resolveDownloadPathFromDirectories(r.Context(), s.deps.DB, mType, mCat)
 	}
 	opts := downloader.AddOptions{
 		SavePath: savePath,
-		Category: strings.TrimSpace(req.Category),
+		Category: strings.TrimSpace(string(req.Category)),
 		Tags:     tags,
 	}
 
@@ -1123,16 +1258,16 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		opts.TorrentBytes = uploadedTorrentBytes
 		fileName := strings.TrimSpace(uploadedFileName)
 		if fileName == "" {
-			fileName = strings.TrimSpace(req.FileName)
+			fileName = strings.TrimSpace(string(req.FileName))
 		}
 		if fileName == "" {
-			fileName = strings.TrimSpace(req.TName)
+			fileName = strings.TrimSpace(string(req.TName))
 		}
 		if fileName == "" {
-			fileName = strings.TrimSpace(req.Title)
+			fileName = strings.TrimSpace(string(req.Title))
 		}
 		if fileName == "" && req.TorrentIn != nil {
-			fileName = strings.TrimSpace(req.TorrentIn.Title)
+			fileName = strings.TrimSpace(string(req.TorrentIn.Title))
 		}
 		if fileName == "" {
 			fileName = "upload.torrent"
@@ -1141,8 +1276,8 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			fileName += ".torrent"
 		}
 		opts.FileName = fileName
-		if strings.TrimSpace(req.TName) == "" {
-			req.TName = strings.TrimSuffix(filepath.Base(fileName), filepath.Ext(fileName))
+		if strings.TrimSpace(string(req.TName)) == "" {
+			req.TName = flexJSONString(strings.TrimSuffix(filepath.Base(fileName), filepath.Ext(fileName)))
 		}
 	} else if strings.HasPrefix(strings.ToLower(uri), "magnet:") {
 		opts.Magnet = uri
@@ -1160,20 +1295,20 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			siteName = siteRow.Name
 		}
 		if req.TorrentIn != nil {
-			if cookie == "" && strings.TrimSpace(req.TorrentIn.SiteCookie) != "" && !isMaskedSecretValue(req.TorrentIn.SiteCookie) {
-				cookie = strings.TrimSpace(req.TorrentIn.SiteCookie)
+			if cookie == "" && strings.TrimSpace(string(req.TorrentIn.SiteCookie)) != "" && !isMaskedSecretValue(string(req.TorrentIn.SiteCookie)) {
+				cookie = strings.TrimSpace(string(req.TorrentIn.SiteCookie))
 			}
-			if ua == "" && strings.TrimSpace(req.TorrentIn.SiteUA) != "" {
-				ua = strings.TrimSpace(req.TorrentIn.SiteUA)
+			if ua == "" && strings.TrimSpace(string(req.TorrentIn.SiteUA)) != "" {
+				ua = strings.TrimSpace(string(req.TorrentIn.SiteUA))
 			}
-			if referer == "" && strings.TrimSpace(req.TorrentIn.PageURL) != "" {
-				referer = strings.TrimSpace(req.TorrentIn.PageURL)
+			if referer == "" && strings.TrimSpace(string(req.TorrentIn.PageURL)) != "" {
+				referer = strings.TrimSpace(string(req.TorrentIn.PageURL))
 			}
 			if !useProxy && bool(req.TorrentIn.SiteProxy) {
 				useProxy = true
 			}
 			if siteName == "" {
-				siteName = strings.TrimSpace(req.TorrentIn.SiteName)
+				siteName = strings.TrimSpace(string(req.TorrentIn.SiteName))
 			}
 		}
 		torrentBytes, magnetRedirect, fetchErr := s.fetchTorrentBytes(r.Context(), uri, cookie, ua, referer, useProxy, siteName)
@@ -1181,9 +1316,9 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			// 无站点 Cookie 的公开直链若后端抓取受限，允许回退由下载器直拉；私有 PT 站必须返回真实错误
 			if strings.TrimSpace(cookie) != "" || errors.Is(fetchErr, errTorrentNotBencodeHTML) {
 				if s.deps.Logs != nil {
-					logTitle := strings.TrimSpace(req.TName)
+					logTitle := strings.TrimSpace(string(req.TName))
 					if logTitle == "" && req.TorrentIn != nil {
-						logTitle = strings.TrimSpace(req.TorrentIn.Title)
+						logTitle = strings.TrimSpace(string(req.TorrentIn.Title))
 					}
 					s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送下载前预拉取种子失败",
 						"downloader", dlName, "site", siteName, "title", logTitle, "reason", "fetch_torrent_failed", "error", fetchErr.Error())
@@ -1196,9 +1331,9 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			opts.Magnet = magnetRedirect
 		} else if len(torrentBytes) > 0 {
 			opts.TorrentBytes = torrentBytes
-			fileName := strings.TrimSpace(req.TName)
+			fileName := strings.TrimSpace(string(req.TName))
 			if fileName == "" && req.TorrentIn != nil {
-				fileName = strings.TrimSpace(req.TorrentIn.Title)
+				fileName = strings.TrimSpace(string(req.TorrentIn.Title))
 			}
 			if fileName == "" {
 				fileName = "moviepilot.torrent"
@@ -1215,6 +1350,14 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	startAt := time.Now()
 	res, err := drv.AddTorrent(r.Context(), opts)
 	if err != nil {
+		if s.deps.Logs != nil {
+			logTitle := strings.TrimSpace(string(req.TName))
+			if logTitle == "" && req.TorrentIn != nil {
+				logTitle = strings.TrimSpace(string(req.TorrentIn.Title))
+			}
+			s.deps.Logs.Logger(domain.ScopeDownload).WarnContext(r.Context(), "手动推送种子到下载器失败",
+				"downloader", dlName, "title", logTitle, "save_path", savePath, "error", err.Error())
+		}
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
 	}
@@ -1224,21 +1367,21 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 
 	// 5. 推送成功后写入存量 downloadhistory 表，确保「下载历史」与后续整理联动闭环
 	if s.deps.DB != nil {
-		torrentName := strings.TrimSpace(req.TName)
+		torrentName := strings.TrimSpace(string(req.TName))
 		torrentDesc := ""
 		torrentSite := ""
 		if req.TorrentIn != nil {
 			if torrentName == "" {
-				torrentName = strings.TrimSpace(req.TorrentIn.Title)
+				torrentName = strings.TrimSpace(string(req.TorrentIn.Title))
 			}
-			torrentDesc = strings.TrimSpace(req.TorrentIn.Description)
-			torrentSite = strings.TrimSpace(req.TorrentIn.SiteName)
+			torrentDesc = strings.TrimSpace(string(req.TorrentIn.Description))
+			torrentSite = strings.TrimSpace(string(req.TorrentIn.SiteName))
 		}
 		if torrentSite == "" && siteRow != nil {
 			torrentSite = siteRow.Name
 		}
 		if torrentName == "" {
-			torrentName = strings.TrimSpace(req.Title)
+			torrentName = strings.TrimSpace(string(req.Title))
 		}
 		if torrentName == "" && res != nil {
 			torrentName = strings.TrimSpace(res.Name)
@@ -1252,29 +1395,29 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		posterURL := ""
 		backdropURL := ""
 		if req.MediaIn != nil {
-			if strings.TrimSpace(req.MediaIn.Title) != "" {
-				mediaTitle = strings.TrimSpace(req.MediaIn.Title)
+			if strings.TrimSpace(string(req.MediaIn.Title)) != "" {
+				mediaTitle = strings.TrimSpace(string(req.MediaIn.Title))
 			}
 			mediaYear = strings.TrimSpace(string(req.MediaIn.Year))
-			if strings.TrimSpace(req.MediaIn.Type) != "" {
-				mediaType = string(domain.NormalizeMediaType(req.MediaIn.Type))
+			if strings.TrimSpace(string(req.MediaIn.Type)) != "" {
+				mediaType = string(domain.NormalizeMediaType(string(req.MediaIn.Type)))
 			}
-			tmdbID = req.MediaIn.TMDBID
+			tmdbID = int(req.MediaIn.TMDBID)
 			if tmdbID <= 0 {
-				tmdbID = req.MediaIn.TMDBIDAlt
+				tmdbID = int(req.MediaIn.TMDBIDAlt)
 			}
 			seasons = strings.TrimSpace(string(req.MediaIn.Seasons))
-			if seasons == "" && req.MediaIn.Season != nil && *req.MediaIn.Season > 0 {
-				seasons = fmt.Sprintf("S%02d", *req.MediaIn.Season)
+			if seasons == "" && req.MediaIn.Season != nil && int(*req.MediaIn.Season) > 0 {
+				seasons = fmt.Sprintf("S%02d", int(*req.MediaIn.Season))
 			}
 			episodes = strings.TrimSpace(string(req.MediaIn.Episodes))
-			posterURL = strings.TrimSpace(req.MediaIn.PosterPath)
+			posterURL = strings.TrimSpace(string(req.MediaIn.PosterPath))
 			if posterURL == "" {
-				posterURL = strings.TrimSpace(req.MediaIn.Poster)
+				posterURL = strings.TrimSpace(string(req.MediaIn.Poster))
 			}
-			backdropURL = strings.TrimSpace(req.MediaIn.BackdropPath)
+			backdropURL = strings.TrimSpace(string(req.MediaIn.BackdropPath))
 			if backdropURL == "" {
-				backdropURL = strings.TrimSpace(req.MediaIn.Image)
+				backdropURL = strings.TrimSpace(string(req.MediaIn.Image))
 			}
 			if backdropURL == "" {
 				backdropURL = posterURL
@@ -1313,7 +1456,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		if backdropURL == "" {
 			backdropURL = posterURL
 		}
-		username := strings.TrimSpace(req.Username)
+		username := strings.TrimSpace(string(req.Username))
 		if username == "" {
 			if p, ok := PrincipalFromContext(r.Context()); ok && p != nil && p.User != nil {
 				username = p.User.Name
@@ -1323,7 +1466,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		if res != nil {
 			hash = strings.TrimSpace(res.Hash)
 		}
-		savePath := stripLocalStoragePrefix(req.SavePath)
+		savePath := stripLocalStoragePrefix(string(req.SavePath))
 		if savePath == "" {
 			savePath = "/"
 		}
@@ -1370,15 +1513,15 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			pubDate := ""
 			freeDate := ""
 			if req.TorrentIn != nil {
-				pageURL = strings.TrimSpace(req.TorrentIn.PageURL)
-				seeders = req.TorrentIn.Seeders
-				volFactor = strings.TrimSpace(req.TorrentIn.VolumeFactor)
+				pageURL = strings.TrimSpace(string(req.TorrentIn.PageURL))
+				seeders = int(req.TorrentIn.Seeders)
+				volFactor = strings.TrimSpace(string(req.TorrentIn.VolumeFactor))
 				if req.TorrentIn.HitAndRun {
 					hrText = "是"
 				}
 				labelsText = strings.Join(req.TorrentIn.Labels, ", ")
-				pubDate = strings.TrimSpace(req.TorrentIn.PubDate)
-				freeDate = strings.TrimSpace(req.TorrentIn.FreeDate)
+				pubDate = strings.TrimSpace(string(req.TorrentIn.PubDate))
+				freeDate = strings.TrimSpace(string(req.TorrentIn.FreeDate))
 				sizeText = indexer.FormatTorrentSizeForDisplay(int64(req.TorrentIn.Size))
 			}
 			resTerm := ""
@@ -1427,14 +1570,17 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 
 	if s.deps.Logs != nil {
 		logSite := ""
-		if req.TorrentIn != nil && strings.TrimSpace(req.TorrentIn.SiteName) != "" {
-			logSite = req.TorrentIn.SiteName
+		if req.TorrentIn != nil && strings.TrimSpace(string(req.TorrentIn.SiteName)) != "" {
+			logSite = strings.TrimSpace(string(req.TorrentIn.SiteName))
 		} else if siteRow != nil {
 			logSite = siteRow.Name
 		}
-		logTitle := strings.TrimSpace(req.TName)
+		logTitle := strings.TrimSpace(string(req.TName))
 		if logTitle == "" {
-			logTitle = strings.TrimSpace(req.Title)
+			logTitle = strings.TrimSpace(string(req.Title))
+		}
+		if logTitle == "" && req.TorrentIn != nil {
+			logTitle = strings.TrimSpace(string(req.TorrentIn.Title))
 		}
 		if logTitle == "" && res != nil {
 			logTitle = strings.TrimSpace(res.Name)
@@ -1444,7 +1590,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			"site", logSite,
 			"title", logTitle,
 			"hash", res.Hash,
-			"save_path", req.SavePath,
+			"save_path", string(req.SavePath),
 			"category", opts.Category,
 			"tags", strings.Join(opts.Tags, ","),
 			"span_ms", time.Since(startAt).Milliseconds(),
@@ -1704,7 +1850,10 @@ func (s *Server) handleManualTransfer(w http.ResponseWriter, r *http.Request) {
 		DryRun                bool             `json:"dry_run"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
-		writeDetailError(w, http.StatusBadRequest, "手动整理参数无效")
+		if s.deps.Logs != nil {
+			s.deps.Logs.Logger(domain.ScopeTransfer).WarnContext(r.Context(), "手动整理请求参数解析失败", "error", err.Error())
+		}
+		writeDetailError(w, http.StatusBadRequest, "手动整理参数无效: "+err.Error())
 		return
 	}
 

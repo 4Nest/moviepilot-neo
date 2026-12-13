@@ -258,6 +258,7 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 }
 
 func writeDetailError(w http.ResponseWriter, status int, detail string) {
+	recordResponseErrorDetail(w, detail)
 	writeJSON(w, status, map[string]any{
 		"success": false,
 		"detail":  detail,
