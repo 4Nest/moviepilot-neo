@@ -561,7 +561,7 @@ export function SiteResourceDialog({
                             selected && 'bg-[var(--accent-soft)]/28',
                           )}
                         >
-                          <td className="pl-5 pr-1 py-3 align-top">
+                          <td className="pl-5 pr-1 py-3 align-middle">
                             <Checkbox
                               checked={selected}
                               onCheckedChange={() => toggleOne(key)}
@@ -569,7 +569,7 @@ export function SiteResourceDialog({
                             />
                           </td>
 
-                          <td className="px-3 py-3 align-top min-w-0">
+                          <td className="px-3 py-3 align-middle min-w-0">
                             <div className="space-y-1 min-w-0">
                               <div className="text-[13px] font-medium text-[var(--fg-primary)] leading-[1.45] break-words [overflow-wrap:anywhere]">
                                 {t.title}
@@ -640,7 +640,7 @@ export function SiteResourceDialog({
                             </div>
                           </td>
 
-                          <td className="px-3 py-3 align-top hidden md:table-cell">
+                          <td className="px-3 py-3 align-middle hidden md:table-cell">
                             <span
                               title={timeInfo.full || undefined}
                               className="inline-flex items-center gap-1 text-[11.5px] font-mono text-[var(--fg-muted)] tabular-nums whitespace-nowrap"
@@ -650,7 +650,7 @@ export function SiteResourceDialog({
                             </span>
                           </td>
 
-                          <td className="px-3 py-3 align-top text-right hidden sm:table-cell">
+                          <td className="px-3 py-3 align-middle text-right hidden sm:table-cell">
                             <div className="flex flex-col items-end gap-1 font-mono text-[11.5px] tabular-nums">
                               <span className="inline-flex items-center gap-1 text-[var(--fg-primary)] font-medium whitespace-nowrap">
                                 <HardDrive className="h-3 w-3 text-[var(--fg-muted)] shrink-0" />
@@ -669,7 +669,7 @@ export function SiteResourceDialog({
                             </div>
                           </td>
 
-                          <td className="pl-2 pr-5 py-3 align-top">
+                          <td className="pl-2 pr-5 py-3 align-middle">
                             <div className="flex items-center justify-end gap-1">
                               <Button
                                 size="xs"
