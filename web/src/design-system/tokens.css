@@ -3,7 +3,8 @@
 
 @theme {
   --font-sans: "Inter", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  /* 拉丁字符走系统等宽，中文显式回退现代无衬线黑体（置于 ui-monospace/monospace 之前），彻底杜绝 Windows 落回宋体 SimSun */
+  --font-mono: "SF Mono", "Cascadia Mono", "Cascadia Code", Menlo, Consolas, "Liberation Mono", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", ui-monospace, monospace;
 
   --color-canvas: var(--bg-canvas);
   --color-sidebar: var(--bg-sidebar);
@@ -510,6 +511,12 @@ html.light {
 
   a {
     text-underline-offset: 3px;
+  }
+
+  /* 统一占位提示文案使用无衬线正文栈，避免等宽输入框内中文提示出现字体割裂 */
+  input::placeholder,
+  textarea::placeholder {
+    font-family: var(--font-sans);
   }
 
   /* 统一隐藏浏览器原生丑陋数字增减箭头，由设计系统 NumberInput 接管 */

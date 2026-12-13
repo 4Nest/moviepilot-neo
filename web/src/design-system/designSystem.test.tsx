@@ -223,6 +223,12 @@ describe('tokens.css 对比度与热区底线', () => {
     expect(css).toContain('.mp-text-body')
     expect(css).toContain('@media (pointer: coarse)')
     expect(css).toContain('min-width: 40px')
+    // --font-mono 必须在通用 monospace 之前配置中文黑体回退，防止 Windows 落回宋体 SimSun
+    const monoLine = css.split('\n').find(l => l.includes('--font-mono:')) || ''
+    expect(monoLine).toContain('Microsoft YaHei')
+    expect(monoLine).toContain('PingFang SC')
+    expect(monoLine.indexOf('Microsoft YaHei')).toBeLessThan(monoLine.indexOf('ui-monospace'))
+    expect(css).toContain('textarea::placeholder')
   })
 })
 
