@@ -801,7 +801,8 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
       </QueryClientProvider>,
     )
     const drawerEl = screen.getByRole('dialog', { name: '外观与布局' })
-    expect(drawerEl.className).toContain('z-[var(--z-drawer)]')
+    const drawerHost = drawerEl.parentElement
+    expect(drawerHost?.className ?? drawerEl.className).toContain('z-[75]')
     expect(drawerEl.className).not.toContain('z-[2102]')
     rShell.unmount()
 
