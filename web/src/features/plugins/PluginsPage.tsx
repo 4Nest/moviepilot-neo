@@ -354,16 +354,8 @@ export default function PluginsPage() {
             title={plugins.length === 0 ? '暂无已安装插件' : '没有匹配的插件'}
             description={
               plugins.length === 0
-                ? '点击右上角「插件源与安装」从官方源、认证源、GitHub 源或本地归档安装插件'
-                : undefined
-            }
-            action={
-              plugins.length === 0 ? (
-                <Button size="sm" variant="primary" onClick={() => setRegistryDrawerOpen(true)}>
-                  <PackagePlus className="h-3.5 w-3.5" />
-                  插件源与安装
-                </Button>
-              ) : undefined
+                ? '可点击右上角「插件源与安装」从官方源、认证源、GitHub 源或本地归档安装插件'
+                : '可尝试清空关键词或切换筛选状态'
             }
           />
         </div>

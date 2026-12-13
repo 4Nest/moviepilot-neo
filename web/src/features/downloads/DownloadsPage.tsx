@@ -3,6 +3,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowDown,
   ArrowUp,
+  Check,
+  ChevronDown,
   Clock,
   Copy,
   Download,
@@ -32,6 +34,10 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
   EmptyState,
   HeaderTab,
   Input,
@@ -522,21 +528,6 @@ export default function DownloadsPage() {
     onError: err => toast.error(err instanceof Error ? err.message : '删除失败'),
   })
 
-  // 动态按下载器列表生成顶栏 Tab（无多下载器时显示「全部下载」）
-  const tabItems = useMemo(() => {
-    if (clients.length <= 1) {
-      return [{ value: '', label: clients.length === 1 ? clients[0].name : '全部下载', icon: <Download /> }]
-    }
-    return [
-      { value: '', label: '全部下载', icon: <Download /> },
-      ...clients.map(c => ({
-        value: c.name,
-        label: c.name,
-        icon: <HardDrive />,
-      })),
-    ]
-  }, [clients])
-
   const rawTasks = useMemo(() => {
     const list = tasksQ.data?.list || []
     const now = Date.now()
@@ -565,6 +556,17 @@ export default function DownloadsPage() {
     }
   }, [rawTasks])
 
+  // 顶栏主维度为任务状态切换（全部 / 下载中 / 做种中 / 已暂停），消除两层嵌套 Tab
+  const stateTabItems = useMemo(
+    () => [
+      { value: 'all', label: '全部', badge: counts.all },
+      { value: 'downloading', label: '下载中', badge: counts.downloading },
+      { value: 'seeding', label: '做种中', badge: counts.seeding },
+      { value: 'paused', label: '已暂停', badge: counts.paused },
+    ],
+    [counts],
+  )
+
   const tasks = useMemo(() => {
     const q = filterText.trim().toLowerCase()
     return rawTasks.filter(t => {
@@ -579,69 +581,80 @@ export default function DownloadsPage() {
   return (
     <div className="space-y-4">
       <HeaderTab
-        items={tabItems}
-        value={activeClient}
-        onChange={v => setActiveClient(v)}
+        title="下载管理"
+        items={stateTabItems}
+        value={stateFilter}
+        onChange={v => setStateFilter(v as typeof stateFilter)}
         append={
           <>
-            <Button size="sm" variant="secondary" onClick={() => setHistoryOpen(true)}>
-              <History className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">下载历史</span>
-            </Button>
-            <Button
-              size="icon"
-              variant="secondary"
-              onClick={() => void tasksQ.refetch()}
-              title="刷新下载列表"
-              aria-label="刷新下载列表"
-            >
-              <RefreshCw className={cn('h-3.5 w-3.5', tasksQ.isFetching && 'animate-spin')} />
-            </Button>
-            <Button
-              size="sm"
-              variant="primary"
-              onClick={() => setAddOpen(true)}
-            >
-              <Plus className="h-3.5 w-3.5" />
-              添加种子
-            </Button>
+            {clients.length > 1 && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    size="sm"
+                    variant={activeClient ? 'tonal' : 'secondary'}
+                    aria-label="切换下载器"
+                  >
+                    <HardDrive className="h-3.5 w-3.5" />
+                    <span className="max-w-[100px] truncate">{activeClient || '全部下载器'}</span>
+                    <ChevronDown className="h-3 w-3 text-[var(--fg-muted)]" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="min-w-[176px]">
+                  <DropdownMenuItem onSelect={() => setActiveClient('')} className="justify-between">
+                    <span className="inline-flex items-center gap-2">
+                      <Download className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
+                      全部下载器
+                    </span>
+                    {!activeClient && <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
+                  </DropdownMenuItem>
+                  {clients.map(c => (
+                    <DropdownMenuItem
+                      key={c.name}
+                      onSelect={() => setActiveClient(c.name)}
+                      className="justify-between"
+                    >
+                      <span className="inline-flex items-center gap-2 min-w-0">
+                        <HardDrive className="h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0" />
+                        <span className="truncate">{c.name}</span>
+                      </span>
+                      {activeClient === c.name && <Check className="h-3.5 w-3.5 text-[var(--accent-text)] shrink-0" />}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+            <div className="inline-flex items-center gap-1.5 ml-auto sm:ml-0">
+              <Button size="sm" variant="secondary" onClick={() => setHistoryOpen(true)}>
+                <History className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">下载历史</span>
+              </Button>
+              <Button
+                size="icon"
+                variant="secondary"
+                onClick={() => void tasksQ.refetch()}
+                title="刷新下载列表"
+                aria-label="刷新下载列表"
+              >
+                <RefreshCw className={cn('h-3.5 w-3.5', tasksQ.isFetching && 'animate-spin')} />
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => setAddOpen(true)}
+              >
+                <Plus className="h-3.5 w-3.5" />
+                添加种子
+              </Button>
+            </div>
           </>
         }
       />
 
-      {/* 轻量页内状态过滤与搜索栏 */}
+      {/* 轻量页内搜索框（仅在有任务或正在筛选时展示） */}
       {(rawTasks.length > 0 || filterText) && (
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <div className="mp-tab-groove inline-flex items-center gap-0.5 self-start">
-            {(
-              [
-                { id: 'all', label: '全部', count: counts.all },
-                { id: 'downloading', label: '下载中', count: counts.downloading },
-                { id: 'seeding', label: '做种中', count: counts.seeding },
-                { id: 'paused', label: '已暂停', count: counts.paused },
-              ] as const
-            ).map(item => {
-              const active = stateFilter === item.id
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setStateFilter(item.id)}
-                  className={cn(
-                    'h-[26px] px-2.5 rounded-[6px] text-xs font-medium inline-flex items-center gap-1.5 transition-all cursor-pointer border',
-                    active
-                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
-                      : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                  )}
-                >
-                  <span>{item.label}</span>
-                  <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">{item.count}</span>
-                </button>
-              )
-            })}
-          </div>
-
-          <div className="relative sm:w-64">
+        <div className="flex items-center justify-end">
+          <div className="relative w-full sm:w-64">
             <Search className="h-3.5 w-3.5 text-[var(--fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <Input
               value={filterText}
@@ -665,12 +678,33 @@ export default function DownloadsPage() {
         <div className="mp-card">
           <EmptyState
             icon={<Download className="h-8 w-8" />}
-            title={rawTasks.length === 0 ? '暂无活跃下载任务' : '无匹配的下载任务'}
+            title={
+              rawTasks.length === 0
+                ? activeClient
+                  ? `下载器「${activeClient}」暂无活跃任务`
+                  : '暂无活跃下载任务'
+                : '无匹配的下载任务'
+            }
+            description={
+              rawTasks.length === 0
+                ? '可点击右上角「添加种子」提交磁力链接或种子文件'
+                : '可切换上方状态页签或清空关键词查看其余任务'
+            }
             action={
-              rawTasks.length === 0 ? (
-                <Button size="sm" variant="primary" onClick={() => setAddOpen(true)}>
-                  <Plus className="h-3.5 w-3.5" />
-                  添加种子
+              rawTasks.length > 0 ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    setStateFilter('all')
+                    setFilterText('')
+                  }}
+                >
+                  清除筛选
+                </Button>
+              ) : activeClient ? (
+                <Button size="sm" variant="secondary" onClick={() => setActiveClient('')}>
+                  查看全部下载器
                 </Button>
               ) : undefined
             }

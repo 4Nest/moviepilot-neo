@@ -287,21 +287,18 @@ export default function LoginPage() {
             border: '1px solid var(--border-hairline)',
             background: 'var(--login-card-bg)',
             boxShadow: isDark
-              ? 'inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 1px 2px rgba(0, 0, 0, 0.48), 0 14px 32px -8px rgba(0, 0, 0, 0.54), 0 36px 72px -18px rgba(0, 0, 0, 0.44)'
-              : 'inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 1px 2px rgba(15, 23, 42, 0.05), 0 14px 32px -8px rgba(15, 23, 42, 0.1), 0 32px 64px -16px rgba(15, 23, 42, 0.08)',
+              ? '0 14px 32px -8px rgba(0, 0, 0, 0.5), 0 4px 12px -2px rgba(0, 0, 0, 0.36)'
+              : '0 12px 28px -6px rgba(15, 23, 42, 0.1), 0 2px 6px -1px rgba(15, 23, 42, 0.05)',
           }}
         >
-          {/* NEO 品牌徽章与字标（中性阴影，去暗黑发光） */}
+          {/* NEO 品牌徽章与字标（哑光中性表面） */}
           <div className="flex flex-col items-center gap-[13px] mb-7 text-center" aria-label="MoviePilot NEO">
             <span
               aria-hidden="true"
               className="h-[54px] w-[54px] rounded-[14px] inline-flex items-center justify-center"
               style={{
-                border: `1px solid ${isDark ? 'rgba(255, 255, 255, 0.1)' : 'rgba(15, 23, 42, 0.08)'}`,
-                background: isDark ? 'rgba(255, 255, 255, 0.04)' : 'rgba(15, 23, 42, 0.03)',
-                boxShadow: isDark
-                  ? 'inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 4px 12px -4px rgba(0, 0, 0, 0.45)'
-                  : 'inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 4px 12px -4px rgba(15, 23, 42, 0.12)',
+                border: `1px solid ${isDark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(15, 23, 42, 0.08)'}`,
+                background: isDark ? 'var(--bg-elevated)' : '#f6f7fb',
               }}
             >
               <NeoLogoMark className="h-[36px] w-[36px]" />

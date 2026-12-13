@@ -719,13 +719,13 @@ export default function SitesPage() {
           ) : filteredSites.length === 0 ? (
             <EmptyState
               title={sites.length === 0 ? '暂无站点' : '无匹配站点'}
+              description={
+                sites.length === 0
+                  ? '可点击右上角「新增站点」手动配置，或通过 CookieCloud 一键同步站点'
+                  : '可尝试清空关键词或切换筛选条件'
+              }
               action={
-                sites.length === 0 ? (
-                  <Button size="sm" variant="primary" onClick={openCreateDialog}>
-                    <Plus className="h-3.5 w-3.5" />
-                    新增站点
-                  </Button>
-                ) : (
+                sites.length > 0 ? (
                   <Button
                     size="sm"
                     variant="secondary"
@@ -737,7 +737,7 @@ export default function SitesPage() {
                   >
                     重置筛选
                   </Button>
-                )
+                ) : undefined
               }
             />
           ) : viewMode === 'table' ? (

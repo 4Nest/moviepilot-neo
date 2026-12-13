@@ -178,9 +178,27 @@ const ALL_NAV_ITEMS: NavItem[] = NAV_GROUPS.flatMap(g => g.items)
 
 const MOBILE_PRIMARY_TABS: NavItem[] = [
   { to: '/', label: '仪表板', icon: Home, exact: true },
-  { to: '/subscribe/tv', label: '订阅', icon: Tv, matchPrefixes: ['/subscribe'] },
+  { to: '/subscribe', label: '订阅', icon: Tv, matchPrefixes: ['/subscribe'] },
   { to: '/downloads', label: '下载', icon: Download },
   { to: '/history', label: '整理', icon: Clapperboard },
+]
+
+// 移动端「更多」抽屉分组（剔除底部主导航已直达的仪表板/订阅/下载/整理，避免重复堆砌）
+const MOBILE_MORE_MEDIA_ITEMS: Array<NavItem & { desc: string }> = [
+  { to: '/recommend', label: '推荐', desc: '热门榜单', icon: Star },
+  { to: '/discover', label: '探索', desc: '按条件找片', icon: Compass },
+  { to: '/calendar', label: '播出日历', desc: '追剧排期', icon: CalendarDays },
+  { to: '/resource', label: '搜索结果', desc: '站点检索', icon: Search, matchPrefixes: ['/resource', '/search'] },
+  { to: '/files', label: '文件管理', desc: '本地与网盘', icon: FolderOpen },
+  { to: '/cloud', label: 'STRM', desc: '115 与直链', icon: Cloud },
+]
+
+const MOBILE_MORE_SYSTEM_ITEMS: NavItem[] = [
+  { to: '/sites', label: '站点', icon: Globe },
+  { to: '/workflows', label: '工作流', icon: Workflow },
+  { to: '/plugins', label: '插件', icon: Puzzle },
+  { to: '/settings', label: '设定', icon: Settings },
+  { to: '/logs', label: '日志', icon: ScrollText },
 ]
 
 const RECENT_SEARCH_KEY = 'mp-neo-recent-searches'
@@ -2193,8 +2211,8 @@ export function AppShell() {
                     title="打开导航菜单"
                     aria-label="打开导航菜单"
                     className={cn(
-                      'h-10 w-10 sm:h-[34px] sm:w-[34px] rounded-[8px] flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] shrink-0 cursor-pointer',
-                      !isForcedMobile && 'xl:hidden',
+                      'h-10 w-10 sm:h-[34px] sm:w-[34px] rounded-[8px] items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] shrink-0 cursor-pointer',
+                      isForcedMobile ? 'hidden' : 'hidden lg:flex xl:hidden',
                     )}
                   >
                     <Menu className="h-[19px] w-[19px]" />
@@ -2483,55 +2501,150 @@ export function AppShell() {
               </Link>
             )
           })}
-          <button
-            type="button"
-            onClick={() => setMobileMoreOpen(true)}
-            className="h-[46px] rounded-[10px] flex flex-col items-center justify-center gap-0.5 text-[11px] border border-transparent text-[var(--fg-muted)] cursor-pointer"
-          >
-            <Menu className="h-[20px] w-[20px]" />
-            <span>更多</span>
-          </button>
+          {(() => {
+            const onPrimaryTab = MOBILE_PRIMARY_TABS.some(t => isNavItemActive(t, location.pathname))
+            const moreActive = mobileMoreOpen || !onPrimaryTab
+            return (
+              <button
+                type="button"
+                onClick={() => setMobileMoreOpen(true)}
+                className={cn(
+                  'h-[46px] rounded-[10px] flex flex-col items-center justify-center gap-0.5 text-[11px] border transition-colors cursor-pointer',
+                  moreActive
+                    ? 'bg-[var(--accent-soft)] border-[color-mix(in_srgb,var(--accent-primary)_18%,transparent)] text-[var(--accent-primary)] font-semibold'
+                    : 'border-transparent text-[var(--fg-muted)]',
+                )}
+              >
+                <Menu className="h-[20px] w-[20px]" />
+                <span>更多</span>
+              </button>
+            )
+          })()}
         </div>
       </nav>
       )}
 
-      {/* 移动端「更多」全量功能与快捷工具抽屉 */}
+      {/* 移动端「更多」中心（去重底部主导航，清晰分「快捷状态 / 发现与媒体 / 系统与运维 / 快捷工具」） */}
       <Drawer
         open={mobileMoreOpen}
         onOpenChange={setMobileMoreOpen}
         side="bottom"
         title="全部功能"
-        description="MoviePilot NEO"
+        description="更多页面、系统运维与快捷工具"
       >
-        <div className="space-y-4">
-          {NAV_GROUPS.map(group => (
-            <div key={group.id}>
-              <div className="text-[11.5px] font-medium text-[var(--fg-muted)] mb-2">{group.label || '开始'}</div>
-              <div className="grid grid-cols-3 gap-2">
-                {group.items.map(item => {
-                  const Icon = item.icon
-                  const active = isNavItemActive(item, location.pathname)
-                  return (
-                    <Link
-                      key={item.to}
-                      to={item.to}
-                      onClick={() => setMobileMoreOpen(false)}
+        <div className="space-y-5 pb-[var(--safe-bottom)]">
+          {/* 1. 单手快捷控制条 */}
+          <div className="grid grid-cols-3 gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setMobileMoreOpen(false)
+                setCustomizerOpen(true)
+              }}
+              className="mp-tile h-10 px-2.5 flex items-center justify-center gap-1.5 text-xs font-medium text-[var(--fg-primary)] cursor-pointer"
+            >
+              <Palette className="h-4 w-4 text-[var(--accent-text)] shrink-0" />
+              <span>外观主题</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => togglePrivacyMode()}
+              className={cn(
+                'mp-tile h-10 px-2.5 flex items-center justify-center gap-1.5 text-xs font-medium cursor-pointer',
+                privacyMode ? 'is-selected text-[var(--accent-text)]' : 'text-[var(--fg-primary)]',
+              )}
+            >
+              {privacyMode ? <EyeOff className="h-4 w-4 shrink-0" /> : <Eye className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />}
+              <span>{privacyMode ? '隐私已开' : '隐私模式'}</span>
+            </button>
+            <Link
+              to="/profile"
+              onClick={() => setMobileMoreOpen(false)}
+              className="mp-tile h-10 px-2.5 flex items-center justify-center gap-1.5 text-xs font-medium text-[var(--fg-primary)]"
+            >
+              <User className="h-4 w-4 text-[var(--fg-secondary)] shrink-0" />
+              <span>个人中心</span>
+            </Link>
+          </div>
+
+          {/* 2. 发现与媒体（2 列带说明卡片，触控宽敞） */}
+          <div>
+            <div className="text-[11.5px] font-medium text-[var(--fg-muted)] mb-2">发现与媒体</div>
+            <div className="grid grid-cols-2 gap-2">
+              {MOBILE_MORE_MEDIA_ITEMS.map(item => {
+                const Icon = item.icon
+                const active = isNavItemActive(item, location.pathname)
+                return (
+                  <Link
+                    key={item.to}
+                    to={item.to}
+                    onClick={() => setMobileMoreOpen(false)}
+                    className={cn(
+                      'mp-tile min-h-[54px] px-3 py-2.5 flex items-center gap-2.5 text-left',
+                      active && 'is-selected',
+                    )}
+                  >
+                    <span
                       className={cn(
-                        'mp-tile min-h-[56px] flex flex-col items-center justify-center gap-1.5 py-3 px-2 text-xs text-[var(--fg-primary)]',
-                        active && 'is-selected text-[var(--accent-primary)] font-medium',
+                        'h-8 w-8 rounded-[8px] flex items-center justify-center shrink-0',
+                        active
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                          : 'bg-[var(--bg-elevated)] text-[var(--fg-secondary)]',
                       )}
                     >
-                      <Icon className="h-[18px] w-[18px]" />
-                      <span className="truncate max-w-full">{item.label}</span>
-                    </Link>
-                  )
-                })}
-              </div>
+                      <Icon className="h-4 w-4" />
+                    </span>
+                    <span className="min-w-0">
+                      <span
+                        className={cn(
+                          'block text-[13px] font-medium leading-tight truncate',
+                          active ? 'text-[var(--accent-text)]' : 'text-[var(--fg-primary)]',
+                        )}
+                      >
+                        {item.label}
+                      </span>
+                      <span className="block mt-0.5 text-[11px] text-[var(--fg-muted)] truncate">{item.desc}</span>
+                    </span>
+                  </Link>
+                )
+              })}
             </div>
-          ))}
+          </div>
+
+          {/* 3. 系统与运维（分组原生列表风格，一目了然） */}
+          <div>
+            <div className="text-[11.5px] font-medium text-[var(--fg-muted)] mb-2">系统与运维</div>
+            <div className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] divide-y divide-[var(--border-subtle)] overflow-hidden">
+              {MOBILE_MORE_SYSTEM_ITEMS.map(item => {
+                const Icon = item.icon
+                const active = isNavItemActive(item, location.pathname)
+                return (
+                  <Link
+                    key={item.to}
+                    to={item.to}
+                    onClick={() => setMobileMoreOpen(false)}
+                    className={cn(
+                      'min-h-[44px] px-3.5 py-2.5 flex items-center justify-between gap-2 transition-colors',
+                      active
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
+                        : 'text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)]',
+                    )}
+                  >
+                    <span className="inline-flex items-center gap-2.5 text-[13.5px]">
+                      <Icon className={cn('h-4 w-4', active ? 'text-[var(--accent-text)]' : 'text-[var(--fg-secondary)]')} />
+                      <span>{item.label}</span>
+                    </span>
+                    <ChevronRight className="h-4 w-4 text-[var(--fg-muted)]" />
+                  </Link>
+                )
+              })}
+            </div>
+          </div>
+
+          {/* 4. 快捷工具（2 列宽胶囊，完整显示名称不截断） */}
           <div>
             <div className="text-[11.5px] font-medium text-[var(--fg-muted)] mb-2">快捷工具</div>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 gap-2">
               {SHORTCUT_TOOLS.filter(t => t.id !== 'cloud').map(tool => {
                 const Icon = tool.icon
                 return (
@@ -2542,10 +2655,10 @@ export function AppShell() {
                       setMobileMoreOpen(false)
                       runShortcutTool(tool)
                     }}
-                    className="mp-tile min-h-[56px] flex flex-col items-center justify-center gap-1.5 py-3 px-2 text-xs text-[var(--fg-primary)] cursor-pointer"
+                    className="mp-tile min-h-[42px] px-3 py-2 flex items-center gap-2 text-[12.5px] font-medium text-[var(--fg-primary)] cursor-pointer text-left"
                   >
-                    <Icon className="h-[18px] w-[18px] text-[var(--accent-primary)]" />
-                    <span className="truncate max-w-full">{tool.label}</span>
+                    <Icon className="h-4 w-4 text-[var(--accent-text)] shrink-0" />
+                    <span className="truncate">{tool.label}</span>
                   </button>
                 )
               })}

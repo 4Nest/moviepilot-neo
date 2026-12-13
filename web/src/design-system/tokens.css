@@ -44,27 +44,27 @@ html.dark {
   --safe-left: env(safe-area-inset-left, 0px);
   --safe-right: env(safe-area-inset-right, 0px);
   --pwa-top-buffer: 0px;
-  --bg-sidebar: #0d0e11;
-  --bg-canvas: #131418;
-  --bg-surface: #17181c;
-  --bg-elevated: #212329;
+  --bg-sidebar: #0e1014;
+  --bg-canvas: #121418;
+  --bg-surface: #181a20;
+  --bg-elevated: #20232b;
 
   --accent-primary: #6C5AE0;
   --accent-hover: color-mix(in srgb, var(--accent-primary) 86%, white);
-  --accent-soft: color-mix(in srgb, var(--accent-primary) 16%, transparent);
+  --accent-soft: color-mix(in srgb, var(--accent-primary) 14%, transparent);
   --accent-fg: #FFFFFF;
   /* 紫色文本提示色（在深色表面保持 ≥5.5:1 可读性，区别于纯实底按钮用的深紫） */
   --accent-text: #A78BFA;
 
-  --surface-recessed: rgba(255, 255, 255, 0.03);
-  --tile-bg: rgba(255, 255, 255, 0.035);
-  --tile-hover-bg: rgba(255, 255, 255, 0.068);
-  --tile-selected-bg: color-mix(in srgb, var(--accent-primary) 14%, transparent);
+  --surface-recessed: #14161b;
+  --tile-bg: #1c1f26;
+  --tile-hover-bg: #232730;
+  --tile-selected-bg: color-mix(in srgb, var(--accent-primary) 13%, #181a20);
   --tile-selected-border: color-mix(in srgb, var(--accent-primary) 42%, transparent);
 
-  --field-bg: rgba(7, 8, 10, 0.38);
-  --field-hover-bg: rgba(7, 8, 10, 0.5);
-  --field-inset-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.22);
+  --field-bg: #111318;
+  --field-hover-bg: #151820;
+  --field-inset-shadow: none;
 
   --fg-primary: #F4F4F6;
   --fg-secondary: #B2B7C4;
@@ -72,40 +72,29 @@ html.dark {
   --fg-disabled: #969CAA;
   --bg-disabled: #262830;
 
-  --border-subtle: rgba(255, 255, 255, 0.07);
-  --border-hairline: rgba(255, 255, 255, 0.09);
-  --border-strong: rgba(255, 255, 255, 0.16);
-  --mp-hairline: rgba(255, 255, 255, 0.065);
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border-hairline: rgba(255, 255, 255, 0.085);
+  --border-strong: rgba(255, 255, 255, 0.15);
+  --mp-hairline: rgba(255, 255, 255, 0.06);
 
-  --card-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.055),
-    0 1px 2px rgba(0, 0, 0, 0.14);
-  --card-hover-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.09),
-    0 3px 8px -2px rgba(0, 0, 0, 0.18);
-  --overlay-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.08),
-    0 6px 16px -4px rgba(0, 0, 0, 0.24);
-  --menu-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.09),
-    0 4px 10px -2px rgba(0, 0, 0, 0.2);
-  --mp-navbar-scrolled-shadow: 0 2px 6px -2px rgba(0, 0, 0, 0.2);
+  /* 哑光精密层次：去除玻璃镜面顶部高光线，改用实色表面阶梯与克制投影 */
+  --card-shadow: none;
+  --card-hover-shadow: 0 4px 12px -4px rgba(0, 0, 0, 0.32);
+  --overlay-shadow: 0 12px 28px -6px rgba(0, 0, 0, 0.48);
+  --menu-shadow: 0 8px 20px -4px rgba(0, 0, 0, 0.42);
+  --mp-navbar-scrolled-shadow: 0 2px 6px -2px rgba(0, 0, 0, 0.24);
 
-  --primary-btn-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.2),
-    0 1px 2px rgba(0, 0, 0, 0.24);
-  --primary-btn-hover-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.24),
-    0 3px 8px -2px rgba(0, 0, 0, 0.38);
+  --primary-btn-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+  --primary-btn-hover-shadow: 0 2px 8px -2px rgba(0, 0, 0, 0.34);
 
-  --mp-tab-groove-bg: rgba(0, 0, 0, 0.3);
-  --mp-tab-active-bg: #24262d;
+  --mp-tab-groove-bg: #14161b;
+  --mp-tab-active-bg: #242731;
   --mp-tab-active-border: rgba(255, 255, 255, 0.1);
-  --mp-tab-active-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.075), 0 2px 6px rgba(0, 0, 0, 0.38);
+  --mp-tab-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.26);
 
-  --mp-nav-pill-active-bg: rgba(255, 255, 255, 0.08);
-  --mp-nav-pill-active-border: rgba(255, 255, 255, 0.09);
-  --mp-nav-pill-active-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.055), 0 1px 2px rgba(0, 0, 0, 0.26);
+  --mp-nav-pill-active-bg: #1e2129;
+  --mp-nav-pill-active-border: rgba(255, 255, 255, 0.08);
+  --mp-nav-pill-active-shadow: none;
   --mp-switch-off-bg: #333640;
 
   --status-info: #60AEFF;
@@ -129,7 +118,7 @@ html.dark {
   --media-pill-bg: rgba(11, 16, 27, 0.84);
   --media-pill-hover-bg: rgba(11, 16, 27, 0.94);
   --media-stage-fg: #f8fafc;
-  --login-card-bg: linear-gradient(180deg, var(--bg-elevated) 0%, var(--bg-surface) 100%);
+  --login-card-bg: var(--bg-surface);
   --scrollbar-thumb: rgba(255, 255, 255, 0.14);
   --scrollbar-thumb-hover: rgba(255, 255, 255, 0.24);
   --mp-motion-ease-standard: cubic-bezier(0.2, 0.8, 0.2, 1);
@@ -223,13 +212,11 @@ html.light {
   --mp-navbar-scrolled-shadow: 0 6px 20px -8px rgba(15, 23, 42, 0.1);
 
   --primary-btn-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.22),
-    0 1px 2px rgba(15, 23, 42, 0.12),
-    0 4px 10px -2px rgba(15, 23, 42, 0.1);
+    0 1px 2px rgba(15, 23, 42, 0.1),
+    0 3px 8px -2px rgba(15, 23, 42, 0.08);
   --primary-btn-hover-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.28),
-    0 2px 6px rgba(15, 23, 42, 0.14),
-    0 8px 16px -4px rgba(15, 23, 42, 0.12);
+    0 2px 6px rgba(15, 23, 42, 0.12),
+    0 6px 14px -4px rgba(15, 23, 42, 0.1);
 
   --mp-tab-groove-bg: rgba(15, 23, 42, 0.055);
   --mp-tab-active-bg: #ffffff;

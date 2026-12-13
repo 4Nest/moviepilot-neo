@@ -89,12 +89,12 @@ describe('DownloadsPage', () => {
 
     renderDownloads()
 
-    // 1. 做种中从下载中拆分独立计数：全部 3、下载中 1、做种中 1、已暂停 1
+    // 1. 顶栏状态 Tab 拆分独立计数：全部 3、下载中 1、做种中 1、已暂停 1
     expect(await screen.findByText('沙丘2')).toBeInTheDocument()
-    const allTab = screen.getByRole('button', { name: /全部\s*3/ })
-    const dlTab = screen.getByRole('button', { name: /下载中\s*1/ })
-    const seedTab = screen.getByRole('button', { name: /做种中\s*1/ })
-    const pausedTab = screen.getByRole('button', { name: /已暂停\s*1/ })
+    const allTab = screen.getByRole('tab', { name: /全部\s*3/ })
+    const dlTab = screen.getByRole('tab', { name: /下载中\s*1/ })
+    const seedTab = screen.getByRole('tab', { name: /做种中\s*1/ })
+    const pausedTab = screen.getByRole('tab', { name: /已暂停\s*1/ })
     expect(allTab).toBeInTheDocument()
     expect(dlTab).toBeInTheDocument()
     expect(seedTab).toBeInTheDocument()

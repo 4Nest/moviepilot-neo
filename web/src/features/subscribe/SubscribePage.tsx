@@ -590,8 +590,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
   const activeFilterCount =
     (searchKeyword.trim() ? 1 : 0) +
     (stateFilter !== 'all' ? 1 : 0) +
-    (sortBy !== 'last_update' ? 1 : 0) +
-    (!defaultMediaType && mediaTypeFilter !== 'all' ? 1 : 0)
+    (sortBy !== 'last_update' ? 1 : 0)
 
   const toggleSelectSub = (id: number) => {
     setSelectedIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]))
@@ -745,33 +744,44 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
     }
   }
 
+  const mediaTypeCounts = useMemo(() => {
+    let movie = 0
+    let tv = 0
+    for (const s of allSubs) {
+      const t = String(s.type || '').trim().toLowerCase()
+      if (t === '电影' || t === 'movie') movie += 1
+      else tv += 1
+    }
+    return { all: allSubs.length, movie, tv }
+  }, [allSubs])
+
   const headerTabItems = useMemo(
     () => [
-      {
-        value: 'mysub',
-        label:
-          mediaTypeFilter === '电影'
-            ? '我的电影订阅'
-            : mediaTypeFilter === '电视剧'
-              ? '我的剧集订阅'
-              : '我的订阅',
-        icon: mediaTypeFilter === '电影' ? <Film /> : <Tv />,
-        badge: filteredSubs.length,
-      },
+      { value: 'all', label: '全部', badge: mediaTypeCounts.all },
+      { value: '电影', label: '电影', icon: <Film />, badge: mediaTypeCounts.movie },
+      { value: '电视剧', label: '剧集', icon: <Tv />, badge: mediaTypeCounts.tv },
     ],
-    [mediaTypeFilter, filteredSubs.length],
+    [mediaTypeCounts],
   )
+
+  const handleMediaTypeTabChange = (next: string) => {
+    const typed = (next === '电影' || next === '电视剧' ? next : 'all') as SubscribeMediaTypeFilter
+    setMediaTypeFilter(typed)
+    const targetPath = typed === '电影' ? '/subscribe/movie' : typed === '电视剧' ? '/subscribe/tv' : '/subscribe'
+    navigate(targetPath, { replace: true })
+  }
 
   const activeDecisionInFlight = activeDecisionSub ? getInFlightEpisodes(activeDecisionSub) : []
   const activeDecisionInFlightLabel = formatEpisodeNumbersRange(activeDecisionInFlight).short
 
   return (
     <div className="space-y-4">
-      {/* 1:1 复刻旧版顶栏 HeaderTab（自动挂入吸顶第二行 Portal，测试环境自动内联） */}
+      {/* 顶栏三段媒体类型切换（全部 / 电影 / 剧集，自动联动侧边栏与移动端底部订阅入口） */}
       <HeaderTab
+        title="订阅"
         items={headerTabItems}
-        value="mysub"
-        onChange={() => {}}
+        value={mediaTypeFilter}
+        onChange={handleMediaTypeTabChange}
         append={
           <>
             <Button
@@ -783,9 +793,10 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
               }}
             >
               <Plus className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">新建订阅</span>
+              <span>新建订阅</span>
             </Button>
 
+            <div className="inline-flex items-center gap-1.5">
             {/* 筛选与排序 Popover */}
             <Popover open={filterOpen} onOpenChange={setFilterOpen}>
               <PopoverTrigger asChild>
@@ -824,32 +835,6 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                       <X className="h-3 w-3" />
                     </button>
                   )}
-                </div>
-
-                {/* 类型快捷切换 */}
-                <div className="space-y-1.5">
-                  <div className="text-[11px] font-medium text-[var(--fg-muted)]">媒体类型</div>
-                  <div className="grid grid-cols-3 gap-1">
-                    {(
-                      [
-                        { value: 'all', label: '全部' },
-                        { value: '电影', label: '电影' },
-                        { value: '电视剧', label: '剧集' },
-                      ] as const
-                    ).map(opt => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => setMediaTypeFilter(opt.value)}
-                        className={cn(
-                          'mp-tile h-7 rounded-[7px] text-xs cursor-pointer',
-                          mediaTypeFilter === opt.value && 'is-selected text-[var(--accent-text)] font-medium',
-                        )}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
                 </div>
 
                 {/* 5 态单选 */}
@@ -903,7 +888,6 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                         setSearchKeyword('')
                         setStateFilter('all')
                         setSortBy('last_update')
-                        setMediaTypeFilter(mapDefaultMediaType(defaultMediaType))
                       }}
                     >
                       重置筛选
@@ -968,6 +952,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
+            </div>
           </>
         }
       />
@@ -1044,35 +1029,36 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         <Surface>
           <EmptyState
             icon={<Film className="h-8 w-8" />}
-            title={allSubs.length > 0 ? '没有符合筛选条件的订阅' : '暂无订阅'}
+            title={
+              allSubs.length > 0 && (searchKeyword.trim() || stateFilter !== 'all')
+                ? '没有符合筛选条件的订阅'
+                : mediaTypeFilter === '电影'
+                  ? '暂无电影订阅'
+                  : mediaTypeFilter === '电视剧'
+                    ? '暂无剧集订阅'
+                    : '暂无订阅'
+            }
             description={
-              allSubs.length > 0
+              allSubs.length > 0 && (searchKeyword.trim() || stateFilter !== 'all')
                 ? '可尝试清空关键词或切换订阅状态筛选'
-                : '前往发现页找片，或点击右上角新建订阅'
+                : '可前往发现页找片，或点击右上角「新建订阅」手动添加'
             }
             action={
-              allSubs.length > 0 ? (
+              allSubs.length > 0 && (searchKeyword.trim() || stateFilter !== 'all') ? (
                 <Button
                   variant="secondary"
                   size="sm"
                   onClick={() => {
                     setSearchKeyword('')
                     setStateFilter('all')
-                    setMediaTypeFilter('all')
                   }}
                 >
-                  清除全部筛选
+                  清除筛选
                 </Button>
               ) : (
-                <div className="flex items-center gap-2">
-                  <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
-                    <Plus className="h-3.5 w-3.5" />
-                    新建订阅
-                  </Button>
-                  <Button asChild variant="secondary" size="sm">
-                    <Link to="/discover">前往发现页</Link>
-                  </Button>
-                </div>
+                <Button asChild variant="secondary" size="sm">
+                  <Link to="/discover">前往发现页</Link>
+                </Button>
               )
             }
           />

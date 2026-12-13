@@ -32,13 +32,10 @@ import { normalizeNeoWarpMetrics, type RawNeoWarpMetrics } from '@/lib/formatMet
 import type {
   Cloud115AccountInfo,
   CloudGuardStatus,
-  DownloadingTask,
   DownloaderInfo,
   MediaItem,
   MediaStatistic,
-  SiteStatisticItem,
   StorageStat,
-  SubscribeItem,
   TransferHistoryItem,
 } from '@/lib/api/types'
 import { type BentoWidgetId, DEFAULT_BENTO_WIDGETS, useUIStore } from '@/stores/uiStore'
@@ -59,7 +56,6 @@ import {
   MemoryWidget,
   NeoWarpWidget,
   NetworkWidget,
-  OpsStatusStrip,
   PlayingWidget,
   QuickActionsWidget,
   RecentImportsWidget,
@@ -740,27 +736,6 @@ export default function DashboardPage() {
     retry: false,
   })
 
-  const subscribeSummaryQ = useQuery({
-    queryKey: ['dashboard', 'subscribes'],
-    queryFn: async () => unwrapArray<SubscribeItem>(await api.get('subscribe/')),
-    staleTime: 30_000,
-    retry: false,
-  })
-
-  const activeDownloadsQ = useQuery({
-    queryKey: ['dashboard', 'active-downloads'],
-    queryFn: async () => unwrapArray<DownloadingTask>(await api.get('download/')),
-    refetchInterval: 10_000,
-    retry: false,
-  })
-
-  const siteStatQ = useQuery({
-    queryKey: ['dashboard', 'site-statistic'],
-    queryFn: async () => unwrapArray<SiteStatisticItem>(await api.get('site/statistic')),
-    staleTime: 60_000,
-    retry: false,
-  })
-
   const statQ = useQuery({
     queryKey: ['dashboard', 'statistic'],
     queryFn: () => api.get<MediaStatistic>('dashboard/statistic'),
@@ -1007,42 +982,6 @@ export default function DashboardPage() {
     }
   }
 
-  const opsSummary = useMemo(() => {
-    const subs = Array.isArray(subscribeSummaryQ.data) ? subscribeSummaryQ.data : []
-    const activeSubCount = subs.filter(s => {
-      const code = String(s.state || '').trim().toUpperCase()
-      return code !== 'S' && code !== 'F'
-    }).length
-    const dls = Array.isArray(activeDownloadsQ.data) ? activeDownloadsQ.data : []
-    const siteStats = Array.isArray(siteStatQ.data) ? siteStatQ.data : []
-    const failedSiteCount = siteStats.filter(st => Boolean(st.circuit_open) || st.lst_state === 1).length
-    const guard = cloudGuardQ.data
-    const cloud115 = cloud115UsageQ.data
-    const has115Bound = Boolean(
-      cloud115?.configured ||
-        cloud115?.has_openapi ||
-        cloud115?.has_cookie ||
-        guard?.account?.configured ||
-        guard?.account?.has_openapi ||
-        guard?.account?.has_cookie,
-    )
-    let cloud115IssueLabel: string | null = null
-    if (has115Bound) {
-      if (guard?.tripped || guard?.state === 'cooldown') {
-        cloud115IssueLabel = '115 冷却中'
-      } else if (guard?.state === 'degraded') {
-        cloud115IssueLabel = '115 通道降级'
-      }
-    }
-    return {
-      activeSubCount,
-      totalSubCount: subs.length,
-      activeDownloadCount: dls.length,
-      failedSiteCount,
-      cloud115IssueLabel,
-    }
-  }, [subscribeSummaryQ.data, activeDownloadsQ.data, siteStatQ.data, cloudGuardQ.data, cloud115UsageQ.data])
-
   return (
     <div className="space-y-4">
       <PageHeader
@@ -1152,19 +1091,6 @@ export default function DashboardPage() {
           </div>
         </div>
       )}
-
-      {/* 顶部一行紧凑运行态势带 */}
-      <OpsStatusStrip
-        dl={dlQ.data}
-        activeSubCount={opsSummary.activeSubCount}
-        totalSubCount={opsSummary.totalSubCount}
-        activeDownloadCount={opsSummary.activeDownloadCount}
-        failedSiteCount={opsSummary.failedSiteCount}
-        cloud115IssueLabel={opsSummary.cloud115IssueLabel}
-        storage={storageQ.data}
-        cloud115={cloud115UsageQ.data}
-        loading={subscribeSummaryQ.isLoading && activeDownloadsQ.isLoading}
-      />
 
       {visibleWidgets.length === 0 ? (
         <Surface>

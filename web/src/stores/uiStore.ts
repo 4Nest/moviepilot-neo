@@ -107,6 +107,8 @@ export const DEFAULT_BENTO_WIDGETS: BentoWidgetPref[] = [
   { id: 'systemInfo', label: '系统信息', visible: false },
 ]
 
+export const DEFAULT_PINNED_SHORTCUT_TOOLS: string[] = ['recognize', 'words', 'ruletest']
+
 export interface LogModalState {
   open: boolean
   scope: string
@@ -127,6 +129,7 @@ interface UIState {
   mobileMoreOpen: boolean
   logModal: LogModalState
   bentoWidgets: BentoWidgetPref[]
+  pinnedShortcutTools: string[]
 
   setTheme: (theme: ThemeMode) => void
   setThemePreference: (pref: ThemePreference) => void
@@ -148,6 +151,9 @@ interface UIState {
   setBentoWidgetsVisible: (visibleIds: BentoWidgetId[]) => void
   moveBentoWidget: (id: BentoWidgetId, dir: 'up' | 'down') => void
   resetBentoWidgets: () => void
+  togglePinnedShortcutTool: (id: string) => void
+  setPinnedShortcutTools: (ids: string[]) => void
+  resetPinnedShortcutTools: () => void
 }
 
 function resolveSystemTheme(): ThemeMode {
@@ -241,6 +247,7 @@ export const useUIStore = create<UIState>()(
       mobileMoreOpen: false,
       logModal: { open: false, scope: 'all' },
       bentoWidgets: DEFAULT_BENTO_WIDGETS,
+      pinnedShortcutTools: DEFAULT_PINNED_SHORTCUT_TOOLS,
 
       setTheme: theme => {
         applyThemeToDocument(theme, get().accentColor)
@@ -345,6 +352,16 @@ export const useUIStore = create<UIState>()(
           return { bentoWidgets: next }
         }),
       resetBentoWidgets: () => set({ bentoWidgets: DEFAULT_BENTO_WIDGETS }),
+      togglePinnedShortcutTool: id =>
+        set(s => {
+          const exists = s.pinnedShortcutTools.includes(id)
+          const next = exists
+            ? s.pinnedShortcutTools.filter(item => item !== id)
+            : [...s.pinnedShortcutTools, id]
+          return { pinnedShortcutTools: next }
+        }),
+      setPinnedShortcutTools: ids => set({ pinnedShortcutTools: ids }),
+      resetPinnedShortcutTools: () => set({ pinnedShortcutTools: DEFAULT_PINNED_SHORTCUT_TOOLS }),
     }),
     {
       name: 'mp-neo-ui',
@@ -359,6 +376,7 @@ export const useUIStore = create<UIState>()(
         sidebarCollapsed: state.sidebarCollapsed,
         privacyMode: state.privacyMode,
         bentoWidgets: state.bentoWidgets,
+        pinnedShortcutTools: state.pinnedShortcutTools,
       }),
       onRehydrateStorage: () => state => {
         if (state) {

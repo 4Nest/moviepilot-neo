@@ -644,7 +644,7 @@ function WorkflowCanvasWorkspace({
           {/* 空画布友好引导 */}
           {nodes.length === 0 && (
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-6">
-              <div className="max-w-xs text-center space-y-2 rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)]/80 backdrop-blur-sm px-6 py-5">
+              <div className="max-w-xs text-center space-y-2 rounded-2xl border border-dashed border-[var(--border-strong)] bg-[var(--bg-surface)] px-6 py-5">
                 <div className="mx-auto h-9 w-9 rounded-xl bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center">
                   <WorkflowIcon className="h-4.5 w-4.5" />
                 </div>
@@ -1549,17 +1549,10 @@ export default function WorkflowsPage() {
           <EmptyState
             icon={<WorkflowIcon className="h-8 w-8" />}
             title={workflows.length === 0 ? '暂无工作流' : '无匹配工作流'}
-            action={
-              workflows.length === 0 ? (
-                <Button
-                  size="sm"
-                  variant="primary"
-                  onClick={() => openMetaDialog({ name: '', description: '', trigger_type: 'manual' })}
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  新建工作流
-                </Button>
-              ) : undefined
+            description={
+              workflows.length === 0
+                ? '可在右上角点击「新建工作流」或使用「模板」快速编排自动化流程'
+                : '可尝试清空关键词或切换触发状态筛选'
             }
           />
         </div>

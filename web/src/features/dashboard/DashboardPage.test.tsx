@@ -155,7 +155,7 @@ describe('Dashboard 仪表板首屏与数据一致性', () => {
     expect(hero?.className).toContain('lg:h-[218px]')
   })
 
-  it('DashboardPage 未自定义时显示态势带与推荐置顶，且绝不覆盖用户已保存布局', async () => {
+  it('DashboardPage 不再固定展示顶部态势带，且绝不覆盖用户已保存布局', async () => {
     // 1. 预设用户已保存的自定义顺序（storage 排第一）
     localStorage.setItem(
       'mp-neo-dashboard-grid-layout',
@@ -173,7 +173,8 @@ describe('Dashboard 仪表板首屏与数据一致性', () => {
     }) as any)
 
     const { container } = render(wrapQuery(<DashboardPage />))
-    expect(await screen.findByLabelText('运行态势')).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: '仪表板' })).toBeInTheDocument()
+    expect(screen.queryByLabelText('运行态势')).toBeNull()
 
     await waitFor(() => {
       const headings = Array.from(container.querySelectorAll('h2')).map(el => el.textContent)
@@ -191,7 +192,7 @@ describe('Dashboard 仪表板首屏与数据一致性', () => {
     vi.spyOn(api, 'post').mockResolvedValue({ success: true } as any)
 
     const { container } = render(wrapQuery(<DashboardPage />))
-    expect(await screen.findByLabelText('运行态势')).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: '仪表板' })).toBeInTheDocument()
 
     // 进入编辑态
     fireEvent.click(screen.getByRole('button', { name: /自定义/ }))

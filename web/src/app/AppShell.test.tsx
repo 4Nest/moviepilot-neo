@@ -22,7 +22,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { api } from '@/lib/api/client'
 import { useAuthStore } from '@/stores/authStore'
-import { useUIStore } from '@/stores/uiStore'
+import { DEFAULT_PINNED_SHORTCUT_TOOLS, useUIStore } from '@/stores/uiStore'
 import { AppShell } from './AppShell'
 
 function createClient() {
@@ -61,6 +61,7 @@ describe('AppShell 全局外框整改验证', () => {
       sidebarCollapsed: false,
       privacyMode: false,
       mobileMoreOpen: false,
+      pinnedShortcutTools: DEFAULT_PINNED_SHORTCUT_TOOLS,
       customizerOpen: false,
     })
     useAuthStore.setState({
@@ -75,7 +76,7 @@ describe('AppShell 全局外框整改验证', () => {
     useAuthStore.setState({ token: null, user: null })
   })
 
-  it('顶栏「工具」下拉收拢 8 项工具、保留实时日志/隐私/通知/头像，且 ⌘K 搜索可直接匹配工具', async () => {
+  it('顶栏默认外显高频快捷工具并支持在工具下拉中自定义固定，且 ⌘K 搜索可直接匹配工具', async () => {
     vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
       if (path === 'system/logging/scopes') {
         return { scopes: [{ id: 'all', label: '全部', error_count_1h: 3 }] }
@@ -85,17 +86,15 @@ describe('AppShell 全局外框整改验证', () => {
 
     renderAppShell()
 
-    // 顶栏直达按钮保留：工具(带文字标签)、实时日志、隐私模式、通知中心、用户菜单
+    // 顶栏默认外显高频快捷工具（名称识别 / 自定义词表 / 规则测试）与工具菜单/实时日志/隐私/通知/头像
+    expect(screen.getByRole('button', { name: '打开名称识别' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '打开自定义词表' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '打开规则测试' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '工具菜单' })).toHaveTextContent('工具')
     expect(screen.getByRole('button', { name: '打开实时日志弹窗' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /隐私模式/ })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '打开通知中心' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '用户菜单' })).toBeInTheDocument()
-
-    // 名称识别 / 自定义词表 / 捷径按钮不再作为顶栏独立纯图标出现
-    expect(screen.queryByRole('button', { name: '打开名称识别' })).toBeNull()
-    expect(screen.queryByRole('button', { name: '打开自定义词表' })).toBeNull()
-    expect(screen.queryByRole('button', { name: '打开捷径菜单' })).toBeNull()
 
     // 日志告警红点使用高对比度实底 token
     const logBtn = screen.getByRole('button', { name: '打开实时日志弹窗' })
@@ -107,12 +106,14 @@ describe('AppShell 全局外框整改验证', () => {
     })
     expect(errBadge.className).toContain('bg-[var(--status-err-solid)]')
 
-    // 展开「工具」下拉：包含名称识别、自定义词表、规则测试等与一句话说明
-    fireEvent.keyDown(screen.getByRole('button', { name: '工具菜单' }), { key: 'Enter' })
+    // 展开「工具」下拉：包含全部工具与自定义固定按钮，取消固定「规则测试」后顶栏实时移除
+    fireEvent.click(screen.getByRole('button', { name: '工具菜单' }))
     expect(await screen.findByText('名称识别')).toBeInTheDocument()
     expect(screen.getByText('自定义词表')).toBeInTheDocument()
     expect(screen.getByText('粘贴文件名，查看识别结果与重命名预览')).toBeInTheDocument()
     expect(screen.getByText('管理识别词、制作组与整理屏蔽词')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '取消固定规则测试' }))
+    expect(screen.queryByRole('button', { name: '打开规则测试' })).toBeNull()
     fireEvent.keyDown(document.activeElement || window, { key: 'Escape' })
 
     // ⌘K 搜索框输入「识别」可直接匹配并触发快捷工具
