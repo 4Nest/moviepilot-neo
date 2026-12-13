@@ -51,6 +51,8 @@ func (s *Server) registerTransferAndDownloadRoutes() {
 	s.mux.HandleFunc("GET /api/v1/transfer/queue", s.RequireAdmin(s.handleTransferQueue))
 	s.mux.HandleFunc("POST /api/v1/transfer/queue/force-upload", s.RequireAdmin(s.handleTransferQueueForceUpload))
 	s.mux.HandleFunc("POST /api/v1/transfer/queue/cancel", s.RequireAdmin(s.handleTransferQueueCancel))
+	// 同时兼容老 MP 下载完成回调 GET /api/v1/transfer/now?token=<API_TOKEN> 与现代前端 POST 触发
+	s.mux.HandleFunc("GET /api/v1/transfer/now", s.RequireAdmin(s.handleTransferNow))
 	s.mux.HandleFunc("POST /api/v1/transfer/now", s.RequireAdmin(s.handleTransferNow))
 	s.mux.HandleFunc("GET /api/v1/transfer/name", s.RequireUser(s.handleTransferNamePreview))
 
@@ -2953,7 +2955,10 @@ func (s *Server) handleSaveCloud115UploadPolicy(w http.ResponseWriter, r *http.R
 	})
 }
 
-func (s *Server) handleTransferNow(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleTransferNow(w http.ResponseWriter, r *http.Request) {
+	if s.deps.Logs != nil {
+		s.deps.Logs.Logger(domain.ScopeTransfer).Info("收到立即整理触发请求", "method", r.Method)
+	}
 	if s.deps.Scheduler != nil {
 		_ = s.deps.Scheduler.TriggerAsync(scheduler.JobTransfer)
 	}

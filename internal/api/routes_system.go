@@ -67,6 +67,8 @@ func (s *Server) registerSystemRoutes() {
 
 	// 系统工具端点（定时触发 / 规则 PK 模拟 / 外置 TSLM 探活与状态 / 二级分类 YAML / 通知测试 / 图片代理）
 	s.mux.HandleFunc("GET /api/v1/system/runscheduler", s.RequireInteractiveAdmin(s.handleRunScheduler))
+	// 兼容老 MP 通过 API Token（?token=）远程触发指定定时任务
+	s.mux.HandleFunc("GET /api/v1/system/runscheduler2", s.RequireAdmin(s.handleRunScheduler))
 	s.mux.HandleFunc("GET /api/v1/system/ruletest", s.RequireAdmin(s.handleRuleTest))
 	s.mux.HandleFunc("POST /api/v1/system/ruletest/pk", s.RequireAdmin(s.handleRuleTestPK))
 	s.mux.HandleFunc("POST /api/v1/system/tslm/probe", s.RequireInteractiveAdmin(s.handleTSLMProbe))

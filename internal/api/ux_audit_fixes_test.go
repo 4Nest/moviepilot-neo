@@ -6,14 +6,18 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/auth"
 	"github.com/4Nest/moviepilot-neo-go/internal/config"
+	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/downloader"
 	"github.com/4Nest/moviepilot-neo-go/internal/logging"
+	"github.com/4Nest/moviepilot-neo-go/internal/scheduler"
 )
 
 func TestDecodeSiteRowFlexibleAcceptsStringNoteAndPublicBool(t *testing.T) {
@@ -267,5 +271,110 @@ func TestHandleAddDownload_FlexiblePayloadAndErrorLogging(t *testing.T) {
 	}
 	if !foundSys {
 		t.Fatalf("system 日志应由全局中间件捕获 400 API 请求被拒，实际 items=%+v", sysLogs.Items)
+	}
+}
+
+func TestTransferNowAndRunScheduler2GETWithAPIToken(t *testing.T) {
+	ctx := context.Background()
+	logMgr, err := logging.NewManager(logging.Config{LogDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logMgr.Close(ctx)
+
+	triggered := make(chan struct{}, 2)
+	sched := scheduler.New(scheduler.Options{})
+	if err := sched.Register(scheduler.JobConfig{
+		ID:       scheduler.JobTransfer,
+		Name:     "下载文件整理",
+		Provider: "[系统]",
+		LogScope: domain.ScopeTransfer,
+		Fn: func(_ context.Context, _ scheduler.ProgressReporter) error {
+			select {
+			case triggered <- struct{}{}:
+			default:
+			}
+			return nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer sched.Stop(ctx)
+
+	const testToken = "test-api-token-transfer-now"
+	tmpDir := t.TempDir()
+	boot := &config.BootstrapConfig{
+		ConfigDir:         tmpDir,
+		LogDir:            filepath.Join(tmpDir, "logs"),
+		DBType:            "sqlite",
+		DBSQLitePath:      filepath.Join(tmpDir, "user.db"),
+		DBWALEnable:       true,
+		SecretKey:         "transfer_now_test_secret",
+		ResourceSecretKey: "transfer_now_test_res_secret",
+		APIToken:          testToken,
+		Superuser:         "admin",
+		SuperuserPassword: "Admin@2026!",
+	}
+	database, err := db.Open(ctx, db.Config{Type: "sqlite", SQLitePath: boot.DBSQLitePath, WALEnable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	authSvc := auth.NewService(boot, database, logMgr, nil, nil)
+	if err := authSvc.EnsureDefaultAdmin(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Dependencies{
+		Config:    config.NewManager(boot, database),
+		DB:        database,
+		Auth:      authSvc,
+		Logs:      logMgr,
+		Scheduler: sched,
+	})
+
+	// 1. 错误 token 必须被鉴权拒绝
+	badReq := httptest.NewRequest(http.MethodGet, "/api/v1/transfer/now?token=wrong-token", nil)
+	badRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusUnauthorized && badRec.Code != http.StatusForbidden {
+		t.Fatalf("错误 token 应返回 401/403，实际 status=%d body=%s", badRec.Code, badRec.Body.String())
+	}
+
+	// 2. 老 MP 经典 GET /api/v1/transfer/now?token=... 应返回 200 并触发 JobTransfer
+	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/transfer/now?token="+testToken, nil)
+	getRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/transfer/now 应返回 200，实际 status=%d body=%s", getRec.Code, getRec.Body.String())
+	}
+	var resp APIResponse
+	if err := json.Unmarshal(getRec.Body.Bytes(), &resp); err != nil || !resp.Success {
+		t.Fatalf("GET /api/v1/transfer/now 响应不符合预期: %s", getRec.Body.String())
+	}
+	select {
+	case <-triggered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("GET /api/v1/transfer/now 未在 2s 内触发 JobTransfer")
+	}
+
+	// 3. POST /api/v1/transfer/now 继续保持兼容
+	postReq := httptest.NewRequest(http.MethodPost, "/api/v1/transfer/now?token="+testToken, nil)
+	postRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/transfer/now 应返回 200，实际 status=%d body=%s", postRec.Code, postRec.Body.String())
+	}
+
+	// 4. 老 MP GET /api/v1/system/runscheduler2?jobid=transfer&token=... 应返回 200
+	rsReq := httptest.NewRequest(http.MethodGet, "/api/v1/system/runscheduler2?jobid="+scheduler.JobTransfer+"&token="+testToken, nil)
+	rsRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rsRec, rsReq)
+	if rsRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/system/runscheduler2 应返回 200，实际 status=%d body=%s", rsRec.Code, rsRec.Body.String())
+	}
+	var rsResp APIResponse
+	if err := json.Unmarshal(rsRec.Body.Bytes(), &rsResp); err != nil || !rsResp.Success {
+		t.Fatalf("GET /api/v1/system/runscheduler2 响应不符合预期: %s", rsRec.Body.String())
 	}
 }

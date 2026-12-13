@@ -10,6 +10,98 @@ export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElemen
   asChild?: boolean
 }
 
+const NON_ICON_COMPONENT_NAMES = new Set(['Badge', 'StatusDot', 'Switch', 'Checkbox', 'Input', 'Skeleton'])
+
+function getComponentDisplayName(type: unknown): string {
+  if (typeof type === 'function') {
+    return (type as { displayName?: string; name?: string }).displayName || type.name || ''
+  }
+  if (typeof type === 'object' && type !== null) {
+    const obj = type as { displayName?: string; render?: { displayName?: string; name?: string } }
+    return obj.displayName || obj.render?.displayName || obj.render?.name || ''
+  }
+  return ''
+}
+
+/**
+ * 判断 React 元素是否为图标节点（原生 svg 或 lucide-react 等无子节点的图标组件），
+ * 排除设计系统非图标原语以免误删状态指示器。
+ */
+function isIconElement(node: React.ReactNode): node is React.ReactElement<{ className?: string; children?: React.ReactNode }> {
+  if (!React.isValidElement(node)) return false
+  const elemType = node.type
+  if (elemType === React.Fragment) return false
+  if (elemType === 'svg') return true
+  if (typeof elemType === 'string') return false
+  const props = node.props as { children?: React.ReactNode } | null
+  const hasChildren = props?.children !== undefined && props?.children !== null
+  if (hasChildren) return false
+  const displayName = getComponentDisplayName(elemType)
+  if (displayName && NON_ICON_COMPONENT_NAMES.has(displayName)) return false
+  return typeof elemType === 'object' || typeof elemType === 'function'
+}
+
+/**
+ * 递归检查按钮子节点中是否包含非空白文案（展开 Fragment 与行内容器），
+ * 用于兜底识别未显式传入 size="icon*" 的纯图标按钮。
+ */
+function hasMeaningfulText(node: React.ReactNode): boolean {
+  for (const child of React.Children.toArray(node)) {
+    if (typeof child === 'string') {
+      if (child.trim().length > 0) return true
+    } else if (typeof child === 'number') {
+      return true
+    } else if (React.isValidElement(child)) {
+      if (isIconElement(child)) continue
+      const props = child.props as { children?: React.ReactNode } | null
+      if (props?.children !== undefined && props?.children !== null && hasMeaningfulText(props.children)) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+/**
+ * 在 loading 状态下递归查找首个图标节点（支持直接子节点、Fragment、以及单层行内 span 包裹）
+ * 并原地替换为同尺寸旋转 Loader2；若子节点已含旋转图标则复用避免重复渲染。
+ */
+function replaceFirstIconWithSpinner(
+  node: React.ReactNode,
+  state: { replaced: boolean },
+  depth = 0,
+): React.ReactNode {
+  return React.Children.map(node, child => {
+    if (state.replaced) return child
+    if (!React.isValidElement(child)) return child
+
+    if (isIconElement(child)) {
+      state.replaced = true
+      const origClass = typeof child.props.className === 'string' ? child.props.className : undefined
+      // 若调用方已渲染带 animate-spin 的旋转图标则直接保留，不叠加第二个转圈
+      if (origClass && /\banimate-spin\b/.test(origClass)) {
+        return child
+      }
+      return <Loader2 className={cn('h-3.5 w-3.5', origClass, 'animate-spin shrink-0')} />
+    }
+
+    const elemType = child.type
+    const props = child.props as { children?: React.ReactNode } | null
+    if (props?.children !== undefined && props?.children !== null) {
+      if (elemType === React.Fragment) {
+        const nextChildren = replaceFirstIconWithSpinner(props.children, state, depth)
+        return state.replaced ? <React.Fragment>{nextChildren}</React.Fragment> : child
+      }
+      if (elemType === 'span' && depth < 2) {
+        const nextChildren = replaceFirstIconWithSpinner(props.children, state, depth + 1)
+        return state.replaced ? React.cloneElement(child, undefined, nextChildren) : child
+      }
+    }
+
+    return child
+  })
+}
+
 export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
   (
     {
@@ -59,34 +151,25 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
         </Slot>
       )
     }
-    const isIconOnly = size === 'icon' || size === 'icon-sm' || size === 'icon-xs'
+    const isIconOnly =
+      size === 'icon' || size === 'icon-sm' || size === 'icon-xs' || !hasMeaningfulText(children)
+    let showLeadingSpinner = false
     let content: React.ReactNode = children
     if (loading) {
       if (isIconOnly) {
-        // 纯图标按钮在 loading 时用单个居中 Loader2 替换原图标，防止固定正方形内双图标挤压变形
+        // 纯图标按钮在 loading 时仅渲染单个居中 Loader2，杜绝固定小方块内双图标挤压变形
+        showLeadingSpinner = true
         content = null
       } else {
-        // 带前置图标的文字按钮在 loading 时原地替换首个图标子节点，避免出现「转圈 + 原图标 + 文案」双图标重叠
-        let replacedFirstIcon = false
-        content = React.Children.toArray(children).filter(child => {
-          if (!replacedFirstIcon && React.isValidElement(child)) {
-            const elemType = child.type
-            const elemProps = child.props as { children?: React.ReactNode } | null
-            const hasChildren = elemProps?.children !== undefined && elemProps?.children !== null
-            const isIconLike =
-              elemType === 'svg' || (!hasChildren && (typeof elemType === 'object' || typeof elemType === 'function'))
-            if (isIconLike) {
-              replacedFirstIcon = true
-              return false
-            }
-          }
-          return true
-        })
+        // 带文案按钮优先原地替换首个图标（含 Fragment 与行内 span 包裹），无图标时再前置 Loader2
+        const replaceState = { replaced: false }
+        content = replaceFirstIconWithSpinner(children, replaceState)
+        showLeadingSpinner = !replaceState.replaced
       }
     }
     return (
       <button ref={ref} type={type} disabled={disabled || loading} className={classes} {...props}>
-        {loading && <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />}
+        {showLeadingSpinner && <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />}
         {content}
       </button>
     )

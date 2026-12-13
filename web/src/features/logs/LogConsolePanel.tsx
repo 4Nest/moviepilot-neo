@@ -1051,9 +1051,8 @@ export function LogConsolePanel({
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button
-                  size="xs"
+                  size="icon-sm"
                   variant="ghost"
-                  className="px-1.5"
                   loading={clearBusy || exportBusy}
                   aria-label="更多日志操作"
                   title="更多：下载 / 导出 / 清空"

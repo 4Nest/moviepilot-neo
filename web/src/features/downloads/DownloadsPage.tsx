@@ -14,7 +14,6 @@ import {
   Globe,
   HardDrive,
   History,
-  Loader2,
   Pause,
   Play,
   Plus,
@@ -961,10 +960,9 @@ export default function DownloadsPage() {
                     <Button
                       size="sm"
                       variant="secondary"
-                      disabled={historyLoading}
+                      loading={historyLoading}
                       onClick={() => void loadHistoryPage(historyPage + 1, false)}
                     >
-                      {historyLoading && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                       加载更多（第 {historyPage + 1} 页）
                     </Button>
                   ) : (

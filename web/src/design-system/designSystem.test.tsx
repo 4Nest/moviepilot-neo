@@ -238,16 +238,91 @@ describe('Button loading 图标替换防挤压', () => {
     expect(container.querySelectorAll('svg')).toHaveLength(1)
   })
 
-  it('带前置图标文字按钮在 loading 时用转圈原地替换前置图标并保留文案', async () => {
+  it('未传 icon 尺寸但仅含图标子节点的按钮，loading 时同样替换为单个居中转圈', async () => {
     const { Button } = await import('./components/Primitives')
-    const { RefreshCw } = await import('lucide-react')
+    const { MoreHorizontal } = await import('lucide-react')
     const { container } = render(
-      <Button size="sm" loading>
-        <RefreshCw className="h-3.5 w-3.5" />
-        刷新数据
+      <Button size="xs" loading aria-label="更多">
+        <MoreHorizontal className="h-3.5 w-3.5" />
       </Button>,
     )
     expect(container.querySelectorAll('svg')).toHaveLength(1)
+  })
+
+  it('带前置图标文字按钮在 loading 时原地替换图标并保留尺寸与文案', async () => {
+    const { Button } = await import('./components/Primitives')
+    const { RefreshCw } = await import('lucide-react')
+    const { container } = render(
+      <Button size="xs" loading>
+        <RefreshCw className="h-3 w-3" />
+        刷新数据
+      </Button>,
+    )
+    const svgs = container.querySelectorAll('svg')
+    expect(svgs).toHaveLength(1)
+    expect(svgs[0].getAttribute('class') || '').toContain('h-3')
+    expect(svgs[0].getAttribute('class') || '').toContain('animate-spin')
     expect(screen.getByRole('button', { name: '刷新数据' })).toBeDisabled()
+  })
+
+  it('Fragment 包裹图标与文案时（如恢复/暂停订阅按钮）仍原地替换避免双图标', async () => {
+    const { Button } = await import('./components/Primitives')
+    const { Play } = await import('lucide-react')
+    const { container } = render(
+      <Button size="sm" loading>
+        <>
+          <Play className="h-3.5 w-3.5" />
+          恢复订阅
+        </>
+      </Button>,
+    )
+    expect(container.querySelectorAll('svg')).toHaveLength(1)
+    expect(screen.getByRole('button', { name: '恢复订阅' })).toBeDisabled()
+  })
+
+  it('行内 span 包裹图标与文案时（justify-between 弹层按钮）原地替换且不破坏双段结构', async () => {
+    const { Button } = await import('./components/Primitives')
+    const { Bug } = await import('lucide-react')
+    const { container } = render(
+      <Button size="xs" loading className="w-full justify-between">
+        <span className="inline-flex items-center gap-1.5">
+          <Bug className="h-3 w-3" />
+          调试采集（30分钟）
+        </span>
+        <span>关闭</span>
+      </Button>,
+    )
+    const svgs = container.querySelectorAll('svg')
+    expect(svgs).toHaveLength(1)
+    expect(svgs[0].getAttribute('class') || '').toContain('animate-spin')
+    // 仍保持 button 下只有 2 个直接 span 子节点，justify-between 布局不被第三个外层图标拆散
+    const button = container.querySelector('button')!
+    expect(button.children).toHaveLength(2)
+  })
+
+  it('响应式隐藏文案按钮（hidden md:inline）在 loading 时仍严格渲染单个旋转图标', async () => {
+    const { Button } = await import('./components/Primitives')
+    const { RefreshCw } = await import('lucide-react')
+    const { container } = render(
+      <Button size="sm" variant="ghost" loading>
+        <RefreshCw className="h-3.5 w-3.5" />
+        <span className="hidden md:inline">刷新数据</span>
+      </Button>,
+    )
+    expect(container.querySelectorAll('svg')).toHaveLength(1)
+  })
+
+  it('纯文字按钮或调用方已手动隐藏图标时，loading 自动前置单个旋转图标', async () => {
+    const { Button } = await import('./components/Primitives')
+    const { RefreshCw } = await import('lucide-react')
+    const loading = true
+    const { container } = render(
+      <Button size="sm" loading={loading}>
+        {!loading && <RefreshCw className="h-3.5 w-3.5" />}
+        重新加载
+      </Button>,
+    )
+    expect(container.querySelectorAll('svg')).toHaveLength(1)
+    expect(screen.getByRole('button', { name: '重新加载' })).toBeDisabled()
   })
 })
