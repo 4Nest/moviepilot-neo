@@ -259,12 +259,13 @@ func toSimplifiedZH(s string) string {
 	return string(rs)
 }
 
-// normTitleKey 将任意中/英/日标题归一化为无标点、简中、小写紧凑串，供精准消歧比对。
+// normTitleKey 将任意中/英/日标题归一化为无标点、简中、折合重音拉丁字母的小写紧凑串，供精准消歧比对。
 func normTitleKey(s string) string {
 	s = toSimplifiedZH(strings.TrimSpace(s))
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range strings.ToLower(s) {
+		r = foldLatinRune(r)
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			b.WriteRune(r)
 		}
@@ -272,9 +273,29 @@ func normTitleKey(s string) string {
 	return b.String()
 }
 
-// extractSequelBaseAndNum 提取标题基础主干与末尾续集编号（如 "复仇者联盟5" -> ("复仇者联盟", 5)，"Dune: Part Two" / "Dune II" -> ("dune", 2)）。
+// extractSequelBaseAndNum 提取标题基础主干与续集编号（如 "复仇者联盟5" -> ("复仇者联盟", 5)，
+// "Dune: Part Two" / "Dune II" -> ("dune", 2)，"Soul Land II: The Unrivaled Tang" / "Soul Land 2: The Peerless Tang Clan" -> ("soulland", 2)）。
 // 严格排除 4 位年份、007/300/86 等固有数字片名及单词内字母，避免误切。
 func extractSequelBaseAndNum(raw string) (baseKey string, seqNum int) {
+	if base, num := extractSequelBaseAndNumSingle(raw); num > 0 {
+		return base, num
+	}
+	// 兼容带冒号/波浪号/横杠副标题的续集片名（如 "Soul Land II: The Unrivaled Tang"、"斗罗大陆2：绝世唐门"）
+	s := toSimplifiedZH(strings.TrimSpace(raw))
+	for _, sep := range []string{"：", ":", "～", "~", " - "} {
+		if idx := strings.Index(s, sep); idx > 0 {
+			prefix := strings.TrimSpace(s[:idx])
+			if len([]rune(prefix)) >= 2 {
+				if base, num := extractSequelBaseAndNumSingle(prefix); num > 0 {
+					return base, num
+				}
+			}
+		}
+	}
+	return normTitleKey(s), 0
+}
+
+func extractSequelBaseAndNumSingle(raw string) (baseKey string, seqNum int) {
 	s := toSimplifiedZH(strings.TrimSpace(raw))
 	if s == "" {
 		return "", 0
@@ -385,11 +406,14 @@ func buildRecognizeKeywordPlan(q ScrapeQuery) (primary []string, searchFallbacks
 				}
 			}
 		}
-		// 英文/罗马音多词超长片名（如 "Mushoku Tensei Jobless Reincarnation"）仅提取前 2 词做搜索扩展，
+		// 英文/罗马音多词超长片名（如 "Mushoku Tensei Jobless Reincarnation"）提取有效词前缀做搜索扩展，
 		// 严禁切末尾词（如 "Seihantai Na Kimi To Boku" 切出 "To Boku" 会招来山寨片误配！）且不进入 normKws。
-		if isASCII(s) {
+		if isLatinTitle(s) {
 			fields := strings.Fields(s)
 			if len(fields) >= 4 {
+				if isWeakPrefixStopword(fields[1]) {
+					prefixOnly = append(prefixOnly, strings.Join(fields[:3], " "))
+				}
 				prefixOnly = append(prefixOnly, strings.Join(fields[:2], " "))
 			}
 		}
@@ -416,8 +440,87 @@ func buildRecognizeKeywordPlan(q ScrapeQuery) (primary []string, searchFallbacks
 	return primary, searchFallbacks
 }
 
+func isWeakPrefixStopword(word string) bool {
+	switch strings.ToLower(strings.TrimSpace(word)) {
+	case "of", "the", "a", "an", "to", "in", "on", "for", "at", "by", "with", "from", "and", "or",
+		"no", "na", "ga", "wa", "wo", "de", "ni":
+		return true
+	default:
+		return false
+	}
+}
+
+type tvStructMeta struct {
+	numSeasons     int
+	numEpisodes    int
+	seasonEpisodes map[int]int
+	seasonAirYears map[int]int
+}
+
+// scoreTVStructuralFit 基于 TMDB 剧集季数、总集数及各季首播年份对多候选竞争进行结构性加减分，
+// 精准区分同名多季动画 vs 短剧/迷你剧/旧版翻拍，同时完整兼容 TMDB 单季合并番（如 S01 含 38~260 集）。
+func scoreTVStructuralFit(meta *tvStructMeta, wantYear, season, episode int) float64 {
+	if meta == nil {
+		return 0
+	}
+	delta := 0.0
+	if season >= 2 {
+		if sYear := meta.seasonAirYears[season]; sYear > 0 {
+			if wantYear > 0 {
+				diff := sYear - wantYear
+				if diff < 0 {
+					diff = -diff
+				}
+				switch {
+				case diff == 0:
+					delta += 10.0
+				case diff == 1:
+					delta += 6.0
+				default:
+					delta += 3.5
+				}
+			} else {
+				delta += 3.5
+			}
+		} else if meta.seasonEpisodes[season] > 0 || (meta.numSeasons > 0 && meta.numSeasons >= season) {
+			delta += 3.5
+		} else if meta.numSeasons > 0 && meta.numSeasons < season {
+			// 1 季且总集数极少（典型迷你剧/单季真人剧）绝不可能是 S02+/S06；但总集数充裕时视为 TMDB 单季合并番不惩罚
+			if meta.numSeasons == 1 && meta.numEpisodes > 0 && meta.numEpisodes <= 16 && meta.numEpisodes < season*6 && (episode == 0 || meta.numEpisodes < episode) {
+				delta -= 8.0
+			} else if meta.numSeasons >= 2 {
+				delta -= 6.0
+			}
+		}
+	}
+	if episode >= 15 && meta.numEpisodes > 0 {
+		maxKnownEp := meta.numEpisodes
+		if season >= 1 && meta.seasonEpisodes[season] > maxKnownEp {
+			maxKnownEp = meta.seasonEpisodes[season]
+		}
+		switch {
+		case episode <= maxKnownEp:
+			delta += 3.5
+		case episode <= maxKnownEp+2:
+			delta += 1.5
+		case episode > maxKnownEp+12 && episode > maxKnownEp*2:
+			delta -= 8.0
+		default:
+			delta -= 3.5
+		}
+		if season >= 2 && meta.seasonEpisodes[season] > 0 && episode <= meta.seasonEpisodes[season] {
+			delta += 1.5
+		}
+	}
+	return delta
+}
+
 // scoreDiscoverCandidate 计算单条 TMDB 候选与查询的多维联合得分（标题匹配 + 续集编号一致性 + 年份/续季/长番容差 + 类型硬互斥 + 人气投票消歧）。
 func scoreDiscoverCandidate(it DiscoverItem, normKeywords []string, extraAliases []string, wantYear int, wantType domain.MediaType, season int, episode int) (total float64, titleScore float64) {
+	return scoreDiscoverCandidateWithRawKeywords(it, normKeywords, extraAliases, wantYear, wantType, season, episode)
+}
+
+func scoreDiscoverCandidateWithRawKeywords(it DiscoverItem, keywords []string, extraAliases []string, wantYear int, wantType domain.MediaType, season int, episode int) (total float64, titleScore float64) {
 	type titleEntry struct {
 		raw  string
 		norm string
@@ -449,15 +552,16 @@ func scoreDiscoverCandidate(it DiscoverItem, normKeywords []string, extraAliases
 		return -100, 0
 	}
 
-	// 1. 标题匹配分（精确=20，前缀/强包含按覆盖比 8~16；严格阻断续集编号冲突如 "复仇者联盟5" vs "复仇者联盟"）
+	// 1. 标题匹配分（精确=20，前缀/强包含按覆盖比 8~16；严格阻断续集编号冲突如 "复仇者联盟5" vs "复仇者联盟" / "Soul Land II: ..." vs "Soul Land"）
 	sequelConflictOnly := false
 	exactMatched := false
-	for _, kw := range normKeywords {
-		if len([]rune(kw)) == 0 {
+	for _, rawKW := range keywords {
+		kw := normTitleKey(rawKW)
+		kwRunes := len([]rune(kw))
+		if kwRunes == 0 {
 			continue
 		}
-		kwRunes := len([]rune(kw))
-		kwBase, kwSeq := extractSequelBaseAndNum(kw)
+		kwBase, kwSeq := extractSequelBaseAndNum(rawKW)
 		for _, ce := range candEntries {
 			ck := ce.norm
 			ckRunes := len([]rune(ck))
@@ -468,10 +572,16 @@ func scoreDiscoverCandidate(it DiscoverItem, normKeywords []string, extraAliases
 				exactMatched = true
 				break
 			}
-			// 若查询与候选同主干但续集编号不同（如 复仇者联盟5 vs 复仇者联盟 / 沙丘2 vs 沙丘），禁止按前缀给高分
+			// 若查询与候选同主干但续集编号不同（如 复仇者联盟5 vs 复仇者联盟 / 沙丘2 vs 沙丘 / Soul Land II: ... vs Soul Land），禁止按前缀给高分
 			if kwBase != "" && kwBase == ce.base && kwSeq != ce.seq {
 				sequelConflictOnly = true
 				continue
+			}
+			// 同主干且同续集编号（如 "Soul Land II: The Unrivaled Tang" vs "Soul Land 2: The Peerless Tang Clan"），兼容罗马数字/阿拉伯数字与副标题译法差异
+			if kwBase != "" && kwBase == ce.base && kwSeq > 0 && kwSeq == ce.seq {
+				if titleScore < 14.0 {
+					titleScore = 14.0
+				}
 			}
 			// 前缀匹配或包含匹配
 			if strings.HasPrefix(ck, kw) || strings.HasPrefix(kw, ck) {
@@ -500,55 +610,93 @@ func scoreDiscoverCandidate(it DiscoverItem, normKeywords []string, extraAliases
 		total -= 12.0
 	}
 
-	// 2. 年份匹配分（完整兼容续季 S02+ 播出年 >= 首播年，强化电影跨年惩罚；明确带年份时惩罚无年份空壳占位条目）
+	// 2. 年份匹配分（精确同年永远给最高加分 +8.0；续季动态跨度兼容 S24+ 长寿番；S01 长集数按梯度区分新剧与跨年年番，严防老剧劫持）
 	candYear, _ := strconv.Atoi(extractYearStr(it.Year))
 	if wantYear > 0 && candYear == 0 {
 		total -= 4.0
 	} else if wantYear > 0 && candYear > 0 {
-		diff := candYear - wantYear
-		absDiff := diff
-		if absDiff < 0 {
-			absDiff = -absDiff
-		}
-		if it.Type == domain.MediaTypeTV && (season >= 2 || episode >= 20) {
-			// 续季或跨年长番剧集（如 无职转生 S03 2026 / 药屋少女 S01E59 2026 -> 首播 2023）：条目首播年理应 <= 当季年份
-			if candYear <= wantYear && wantYear-candYear <= 15 {
-				total += 4.5
-			} else if candYear > wantYear+1 || wantYear-candYear > 15 {
-				// 首播年晚于当季年份，或早于当季 15 年以上（如 2007 老日剧撞车 2026 翻拍动画 S02），明确扣分防翻拍误配
-				total -= 8.0
+		if it.Type == domain.MediaTypeTV {
+			// diff > 0 表示候选首播早于查询年份，diff < 0 表示候选首播晚于查询年份
+			diff := wantYear - candYear
+			switch {
+			case diff == 0:
+				total += 8.0
+			case diff == -1:
+				total += 3.5
+			case diff <= -2:
+				total -= 10.0
+			case season >= 2:
+				// 动态多季合理跨度：S02 保持 15 年护栏拦截老剧翻拍撞车，S24 等超长寿番自动放宽至 season*2+5
+				maxSpan := max(15, season*2+5)
+				switch {
+				case diff == 1:
+					total += 5.0
+				case diff <= 5:
+					total += 4.5
+				case diff <= maxSpan:
+					total += 4.0
+				default:
+					total -= 8.0
+				}
+			case episode >= 20:
+				// S01 第 20+ 集：精确同年(+8.0)明显领先；兼顾普通 24~34 集国产剧防老剧劫持与 35+/100+ 集跨年长番（如药屋少女/吞噬星空/海贼王）
+				switch {
+				case diff == 1:
+					total += 4.5
+				case diff == 2:
+					if episode >= 30 {
+						total += 2.5
+					}
+				case diff <= 4:
+					if episode >= 35 {
+						total += 1.5
+					} else {
+						total -= 5.0
+					}
+				default:
+					if episode >= 100 && diff <= max(8, episode/25) {
+						total += 1.0
+					} else {
+						total -= 12.0
+					}
+				}
+			default:
+				switch {
+				case diff == 1:
+					total += 4.0
+				case diff == 2:
+					total += 0.5
+				case diff <= 4:
+					total -= 7.0
+				default:
+					// S01 明确携带年份时，距今 5 年以上的同名老剧/前作强惩罚，防止靠罗马音字面命中反杀新番
+					total -= 12.0
+				}
 			}
 		} else {
+			absDiff := candYear - wantYear
+			if absDiff < 0 {
+				absDiff = -absDiff
+			}
 			switch {
 			case absDiff == 0:
 				total += 8.0
 			case absDiff == 1:
 				total += 4.0
 			case absDiff == 2:
-				if it.Type == domain.MediaTypeMovie {
-					total -= 2.0
-				} else {
-					total += 0.5
-				}
+				total -= 2.0
 			default:
-				if it.Type == domain.MediaTypeMovie {
-					total -= 14.0
-				} else if candYear > wantYear+1 {
-					total -= 10.0
-				} else if absDiff >= 5 {
-					// S01 明确携带年份时，距今 5 年以上的同名老剧/前作（如 2009 日剧 vs 2026 动画）强惩罚，防止靠罗马音字面命中反杀新番
-					total -= 12.0
-				} else {
-					total -= 7.0
-				}
+				total -= 14.0
 			}
 		}
 	}
 
-	// 3. 媒体类型强权重护栏（冲突扣 -14 分压制最大人气加分 10.5，杜绝同名热门电影反杀新剧集或反向错认）
+	// 3. 媒体类型强权重护栏（显式带季/集号的 TV 强互斥，杜绝同名电影反杀剧集或反向错认）
 	if wantType != "" && wantType != domain.MediaTypeUnknown {
 		if it.Type == wantType {
 			total += 4.0
+		} else if wantType == domain.MediaTypeTV && (season > 0 || episode > 0) {
+			total -= 30.0
 		} else {
 			total -= 14.0
 		}
@@ -593,15 +741,10 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 	if len(keywords) == 0 {
 		return nil, "", nil
 	}
-	normKws := make([]string, 0, len(keywords))
-	for _, kw := range keywords {
-		if nk := normTitleKey(kw); nk != "" {
-			normKws = append(normKws, nk)
-		}
-	}
-	var bridgeNormKws []string
+	var bridgeRawKws []string
 	wantYear, _ := strconv.Atoi(extractYearStr(q.Year))
 	wantType := q.MediaType
+	explicitTV := wantType == domain.MediaTypeTV && (q.Season > 0 || q.Episode > 0)
 	tmdbLang := a.tmdb.languageSnapshot()
 
 	// 按 (type, tmdbID) 去重合并全部候选，把 en-US 英文标题合并到同一条目上解决非英语作品英文名丢失
@@ -612,10 +755,15 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 	pool := make(map[string]*candSlot)
 	altAliases := make(map[string][]string)
 	altFetched := make(map[string]bool)
+	tvMeta := make(map[string]*tvStructMeta)
+	tvMetaFetched := make(map[string]bool)
 	seq := 0
 	mergeItems := func(list []DiscoverItem) {
 		for _, it := range list {
 			if it.TMDBID <= 0 {
+				continue
+			}
+			if explicitTV && it.Type == domain.MediaTypeMovie {
 				continue
 			}
 			key := string(it.Type) + ":" + strconv.Itoa(it.TMDBID)
@@ -623,7 +771,7 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 				if existing.item.EnTitle == "" && it.EnTitle != "" {
 					existing.item.EnTitle = it.EnTitle
 				}
-				if existing.item.EnTitle == "" && isASCII(it.Title) {
+				if existing.item.EnTitle == "" && isLatinTitle(it.Title) {
 					existing.item.EnTitle = it.Title
 				}
 				if !containsCJK(existing.item.Title) && containsCJK(it.Title) {
@@ -643,23 +791,36 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 		}
 	}
 
-	pickFromPool := func() (*DiscoverItem, float64, float64) {
-		scoreKws := normKws
-		if len(bridgeNormKws) > 0 {
-			scoreKws = make([]string, 0, len(normKws)+len(bridgeNormKws))
-			scoreKws = append(scoreKws, normKws...)
-			scoreKws = append(scoreKws, bridgeNormKws...)
+	activeScoreKeywords := func() []string {
+		if len(bridgeRawKws) == 0 {
+			return keywords
 		}
+		out := make([]string, 0, len(keywords)+len(bridgeRawKws))
+		out = append(out, keywords...)
+		out = append(out, bridgeRawKws...)
+		return out
+	}
+
+	pickFromPool := func() (*DiscoverItem, float64, float64) {
+		scoreKws := activeScoreKeywords()
 		var best *DiscoverItem
 		bestScore := -1e9
 		bestTitleScore := 0.0
+		bestOrder := 1<<31 - 1
 		for key, slot := range pool {
-			sc, ts := scoreDiscoverCandidate(slot.item, scoreKws, altAliases[key], wantYear, wantType, q.Season, q.Episode)
-			if best == nil || sc > bestScore {
+			if explicitTV && slot.item.Type == domain.MediaTypeMovie {
+				continue
+			}
+			sc, ts := scoreDiscoverCandidateWithRawKeywords(slot.item, scoreKws, altAliases[key], wantYear, wantType, q.Season, q.Episode)
+			if slot.item.Type == domain.MediaTypeTV {
+				sc += scoreTVStructuralFit(tvMeta[key], wantYear, q.Season, q.Episode)
+			}
+			if best == nil || sc > bestScore || (sc == bestScore && slot.order < bestOrder) {
 				cp := slot.item
 				best = &cp
 				bestScore = sc
 				bestTitleScore = ts
+				bestOrder = slot.order
 			}
 		}
 		return best, bestScore, bestTitleScore
@@ -701,14 +862,46 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 		if cy <= 0 {
 			return true
 		}
-		if it.Type == domain.MediaTypeTV && (q.Season >= 2 || q.Episode >= 20) {
-			return cy > wantYear+1 || wantYear-cy > 15
+		if it.Type == domain.MediaTypeTV {
+			if q.Season >= 2 {
+				maxSpan := max(15, q.Season*2+5)
+				return cy > wantYear+1 || wantYear-cy > maxSpan
+			}
+			if q.Episode >= 35 {
+				maxSpan := max(4, q.Episode/25)
+				return cy > wantYear+1 || wantYear-cy > maxSpan
+			}
 		}
 		diff := cy - wantYear
 		if diff < 0 {
 			diff = -diff
 		}
 		return diff > 1
+	}
+
+	hasExactYearPeer := func(best *DiscoverItem) bool {
+		if best == nil || wantYear <= 0 || len(pool) <= 1 {
+			return false
+		}
+		bestY, _ := strconv.Atoi(extractYearStr(best.Year))
+		if bestY == wantYear {
+			return false
+		}
+		for _, slot := range pool {
+			if slot.item.TMDBID == best.TMDBID && slot.item.Type == best.Type {
+				continue
+			}
+			if wantType != "" && wantType != domain.MediaTypeUnknown && slot.item.Type != wantType {
+				continue
+			}
+			if isWeakPlaceholder(&slot.item) {
+				continue
+			}
+			if cy, _ := strconv.Atoi(extractYearStr(slot.item.Year)); cy == wantYear {
+				return true
+			}
+		}
+		return false
 	}
 
 	hasYearMatchedPeer := func(best *DiscoverItem) bool {
@@ -729,6 +922,33 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 		return false
 	}
 
+	countSameTypePeers := func(mt domain.MediaType) int {
+		cnt := 0
+		for _, slot := range pool {
+			if mt != "" && mt != domain.MediaTypeUnknown && slot.item.Type != mt {
+				continue
+			}
+			if !isWeakPlaceholder(&slot.item) {
+				cnt++
+			}
+		}
+		return cnt
+	}
+
+	countCompetingTVPeers := func() int {
+		cnt := 0
+		for _, slot := range pool {
+			if slot.item.Type != domain.MediaTypeTV || isWeakPlaceholder(&slot.item) {
+				continue
+			}
+			if wantYear > 0 && isYearMismatchedCandidate(&slot.item) {
+				continue
+			}
+			cnt++
+		}
+		return cnt
+	}
+
 	isConfidentEarlyStop := func(best *DiscoverItem, sc, ts float64) bool {
 		if best == nil || ts < 18 || sc < 24 {
 			return false
@@ -740,9 +960,13 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 		if isWeakPlaceholder(best) && (wantYear > 0 || hasRicherPeer(best)) {
 			return false
 		}
-		// 明确带年份查询时（含 Movie 与 TV S01，以及超 15 年跨度的续季翻拍撞车），年份失配候选严禁早停，
-		// 必须放行后续 official alternative_titles 与 AniList/Bangumi 桥接核验。
-		if isYearMismatchedCandidate(best) {
+		// 明确带年份查询时，年份失配候选或存在精确同年同伴时严禁早停，
+		// 必须放行后续 en-US 对齐、alternative_titles、TV 结构核验与 AniList/Bangumi 桥接。
+		if isYearMismatchedCandidate(best) || hasExactYearPeer(best) {
+			return false
+		}
+		// 续季或长集数 TV 查询存在 >=2 个合理 TV 候选竞争时，放行至别名与季/集结构核验（如武动乾坤/一人之下/大主宰同名双胞胎）
+		if best.Type == domain.MediaTypeTV && (q.Season >= 2 || q.Episode >= 20) && countCompetingTVPeers() >= 2 {
 			return false
 		}
 		return true
@@ -797,23 +1021,30 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 		if aborted || ctx.Err() != nil || searchCalls >= maxSearchCalls {
 			return
 		}
-		asciiKW := isASCII(kw)
+		latinKW := isLatinTitle(kw)
+		needEnAlign := latinKW && !strings.HasPrefix(strings.ToLower(tmdbLang), "en")
 		switch useType {
 		case domain.MediaTypeTV:
 			// TV 剧集绝不硬传 first_air_date_year（彻底修复续季 S02+ 年份 ≠ 首播年导致搜空！）
 			runSearch(kw, domain.MediaTypeTV, "", tmdbLang)
-			if best, sc, ts := pickFromPool(); isConfidentEarlyStop(best, sc, ts) {
-				return
+			// 当使用拉丁/英文词在非英语接口下召回多个 TV 候选时，禁止跳过 en-US 对齐就早停
+			// （防止缺中文译名的冷门外剧靠原名回退抢跑截胡有中文名的正主，如 Blood River / The Grand Lord / Uncle）
+			if !(needEnAlign && countSameTypePeers(domain.MediaTypeTV) >= 2) {
+				if best, sc, ts := pickFromPool(); isConfidentEarlyStop(best, sc, ts) {
+					return
+				}
 			}
-			if asciiKW {
+			if latinKW {
 				runSearch(kw, domain.MediaTypeTV, "", "en-US")
 			}
 		case domain.MediaTypeMovie:
 			runSearch(kw, domain.MediaTypeMovie, q.Year, tmdbLang)
-			if best, sc, ts := pickFromPool(); isConfidentEarlyStop(best, sc, ts) {
-				return
+			if !(needEnAlign && countSameTypePeers(domain.MediaTypeMovie) >= 2) {
+				if best, sc, ts := pickFromPool(); isConfidentEarlyStop(best, sc, ts) {
+					return
+				}
 			}
-			if asciiKW {
+			if latinKW {
 				runSearch(kw, domain.MediaTypeMovie, q.Year, "en-US")
 				if best, sc, ts := pickFromPool(); isConfidentEarlyStop(best, sc, ts) {
 					return
@@ -827,10 +1058,12 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 			// Unknown 类型：有年份先查 movie(year) + multi，英文词补充 en-US 双语对齐
 			if wantYear > 0 {
 				runSearch(kw, domain.MediaTypeMovie, q.Year, tmdbLang)
-				if best, sc, ts := pickFromPool(); isConfidentEarlyStop(best, sc, ts) {
-					return
+				if !(needEnAlign && countSameTypePeers(domain.MediaTypeMovie) >= 2) {
+					if best, sc, ts := pickFromPool(); isConfidentEarlyStop(best, sc, ts) {
+						return
+					}
 				}
-				if asciiKW {
+				if latinKW {
 					runSearch(kw, domain.MediaTypeMovie, q.Year, "en-US")
 					if best, sc, ts := pickFromPool(); isConfidentEarlyStop(best, sc, ts) {
 						return
@@ -839,10 +1072,12 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 			}
 			if _, sc, ts := pickFromPool(); ts < 18 || sc < 22 {
 				runSearch(kw, domain.MediaTypeUnknown, "", tmdbLang)
-				if best, sc, ts := pickFromPool(); isConfidentEarlyStop(best, sc, ts) {
-					return
+				if !(needEnAlign && len(pool) >= 2) {
+					if best, sc, ts := pickFromPool(); isConfidentEarlyStop(best, sc, ts) {
+						return
+					}
 				}
-				if asciiKW {
+				if latinKW {
 					runSearch(kw, domain.MediaTypeUnknown, "", "en-US")
 				}
 			}
@@ -861,7 +1096,7 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 		}
 	}
 
-	// 超长英文/罗马音前缀与繁体别名搜库兜底（仅检索扩展，绝不加入 normKws 评分）
+	// 超长英文/罗马音前缀与繁体别名搜库兜底（仅检索扩展，绝不加入 keywords 评分）
 	if !aborted && searchCalls < maxSearchCalls && len(searchFallbacks) > 0 {
 		fbLimit := min(len(searchFallbacks), 3)
 		if q.RecognizeMode {
@@ -877,7 +1112,7 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 		}
 	}
 
-	// 拉取高潜候选的 TMDB alternative_titles 补全罗马音/多语言官方别名核验（解决 /search 接口不返回 Romaji 别名导致零分）
+	// 拉取高潜候选的 TMDB alternative_titles 补全罗马音/多语言官方别名核验（解决 /search 接口不返回 Romaji/英文别名导致零分）
 	enrichAltTitles := func() {
 		if aborted || ctx.Err() != nil {
 			return
@@ -887,12 +1122,22 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 			slot  *candSlot
 			score float64
 		}
+		scoreKws := activeScoreKeywords()
 		candidates := make([]rankedKey, 0, len(pool))
 		for key, slot := range pool {
 			if altFetched[key] {
 				continue
 			}
-			sc, _ := scoreDiscoverCandidate(slot.item, normKws, nil, wantYear, wantType, q.Season, q.Episode)
+			if explicitTV && slot.item.Type == domain.MediaTypeMovie {
+				continue
+			}
+			sc, _ := scoreDiscoverCandidateWithRawKeywords(slot.item, scoreKws, altAliases[key], wantYear, wantType, q.Season, q.Episode)
+			// 给精确同年同类型候选额外排序优先权，防止其因初始未命中别名而排在 Top N 之外被漏检
+			if wantYear > 0 && !isWeakPlaceholder(&slot.item) {
+				if cy, _ := strconv.Atoi(extractYearStr(slot.item.Year)); cy == wantYear {
+					sc += 6.0
+				}
+			}
 			candidates = append(candidates, rankedKey{key: key, slot: slot, score: sc})
 		}
 		if len(candidates) == 0 {
@@ -905,9 +1150,6 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 			return candidates[i].slot.order < candidates[j].slot.order
 		})
 		limit := min(len(candidates), 4)
-		if q.RecognizeMode {
-			limit = min(len(candidates), 3)
-		}
 		var wg sync.WaitGroup
 		var mu sync.Mutex
 		for i := 0; i < limit; i++ {
@@ -931,58 +1173,152 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 					return
 				}
 				mu.Lock()
-				altAliases[k] = aliases
+				altAliases[k] = dedupeStrings(append(altAliases[k], aliases...))
 				mu.Unlock()
 			}(c.key, c.slot.item)
 		}
 		wg.Wait()
 	}
 
-	// 若已有候选但标题尚未命中官方别名，或当前领先者为缺年份/无海报零投票占位条目、或年份明显失配而池中存在年份匹配同伴，
-	// 优先核验高潜候选的 alternative_titles（如日漫主条目的官方罗马音别名），防止空壳占位或同名老剧反杀正主
-	if !aborted {
-		if curBest, _, ts := pickFromPool(); len(pool) > 0 && (ts < 8 || (isWeakPlaceholder(curBest) && hasRicherPeer(curBest)) || (isYearMismatchedCandidate(curBest) && hasYearMatchedPeer(curBest))) {
-			enrichAltTitles()
-			if best, sc, bts := pickFromPool(); best != nil && bts >= 18 && sc >= 24 && !isWeakPlaceholder(best) && !isYearMismatchedCandidate(best) {
-				return best, "", nil
+	// 当池中存在 >=2 个合理 TV 候选竞争时，复用 GetDetailLite（共享 6h 缓存）拉取季数、总集数与各季首播年份，
+	// 精准消歧同名多季动画 vs 短剧/迷你剧/旧版翻拍（如 大主宰 2023 vs 2019、一人之下 vs 离亲叛众、武动乾坤动画 vs 真人剧、紫川动画 vs 真人剧）。
+	enrichTVStructMeta := func() {
+		if aborted || ctx.Err() != nil {
+			return
+		}
+		if wantType == domain.MediaTypeMovie {
+			return
+		}
+		if countSameTypePeers(domain.MediaTypeTV) < 2 {
+			return
+		}
+		type rankedKey struct {
+			key   string
+			slot  *candSlot
+			score float64
+		}
+		scoreKws := activeScoreKeywords()
+		candidates := make([]rankedKey, 0, len(pool))
+		for key, slot := range pool {
+			if slot.item.Type != domain.MediaTypeTV || tvMetaFetched[key] || isWeakPlaceholder(&slot.item) {
+				continue
 			}
+			sc, _ := scoreDiscoverCandidateWithRawKeywords(slot.item, scoreKws, altAliases[key], wantYear, wantType, q.Season, q.Episode)
+			if wantYear > 0 {
+				if cy, _ := strconv.Atoi(extractYearStr(slot.item.Year)); cy == wantYear {
+					sc += 4.0
+				}
+			}
+			candidates = append(candidates, rankedKey{key: key, slot: slot, score: sc})
+		}
+		if len(candidates) == 0 {
+			return
+		}
+		sort.SliceStable(candidates, func(i, j int) bool {
+			if candidates[i].score != candidates[j].score {
+				return candidates[i].score > candidates[j].score
+			}
+			return candidates[i].slot.order < candidates[j].slot.order
+		})
+		limit := min(len(candidates), 3)
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		for i := 0; i < limit; i++ {
+			c := candidates[i]
+			tvMetaFetched[c.key] = true
+			wg.Add(1)
+			go func(k string, slot *candSlot) {
+				defer wg.Done()
+				res, err := a.tmdb.getDetailWithOptions(ctx, domain.MediaTypeTV, slot.item.TMDBID, 0, "", true, false, q.ForceRefresh)
+				if err != nil || res == nil {
+					return
+				}
+				meta := &tvStructMeta{
+					numSeasons:     res.Media.NumberOfSeasons,
+					numEpisodes:    res.Media.NumberOfEpisodes,
+					seasonEpisodes: make(map[int]int, len(res.Media.Seasons)),
+					seasonAirYears: make(map[int]int),
+				}
+				for sn, eps := range res.Media.Seasons {
+					meta.seasonEpisodes[sn] = len(eps)
+				}
+				if rawDates, ok := res.Media.Extra["seasons_air_dates"].(map[int]string); ok {
+					for sn, dt := range rawDates {
+						if y, _ := strconv.Atoi(extractYearStr(dt)); y > 0 {
+							meta.seasonAirYears[sn] = y
+						}
+					}
+				}
+				var extraNames []string
+				if names, ok := res.Media.Extra["names"].([]string); ok && len(names) > 0 {
+					extraNames = names
+				}
+				mu.Lock()
+				tvMeta[k] = meta
+				if slot.item.EnTitle == "" && res.Media.EnTitle != "" {
+					slot.item.EnTitle = res.Media.EnTitle
+				}
+				if len(extraNames) > 0 {
+					altAliases[k] = dedupeStrings(append(altAliases[k], extraNames...))
+				}
+				mu.Unlock()
+			}(c.key, c.slot)
+		}
+		wg.Wait()
+	}
+
+	// 若已有候选但标题尚未精确命中官方别名，或存在空壳占位/年份失配/精确同年同伴/多季竞争，
+	// 优先核验高潜候选的 alternative_titles 与 TV 季/集结构元数据。
+	if !aborted && len(pool) > 0 {
+		curBest, _, ts := pickFromPool()
+		needAlt := ts < 8 ||
+			(ts < 18 && len(pool) >= 2) ||
+			(isWeakPlaceholder(curBest) && hasRicherPeer(curBest)) ||
+			((isYearMismatchedCandidate(curBest) || hasExactYearPeer(curBest)) && hasYearMatchedPeer(curBest)) ||
+			(wantType == domain.MediaTypeTV && (q.Season >= 2 || q.Episode >= 20) && countCompetingTVPeers() >= 2)
+		if needAlt {
+			enrichAltTitles()
+		}
+		if curBest2, _, ts2 := pickFromPool(); countSameTypePeers(domain.MediaTypeTV) >= 2 &&
+			(q.Season >= 2 || q.Episode >= 15 || hasExactYearPeer(curBest2) || ts2 < 18) {
+			enrichTVStructMeta()
+		}
+		if best, sc, bts := pickFromPool(); best != nil && bts >= 18 && sc >= 24 &&
+			!isWeakPlaceholder(best) && !isYearMismatchedCandidate(best) && !hasExactYearPeer(best) {
+			return best, "", nil
 		}
 	}
 
 	// 兜底类型互纠：若最初限定了 TV 或 Movie 却未找到高置信候选，放开至 /search/multi 互纠一次（避免拆成 /search/movie）；
-	// 但明确带有季/集号的 TV 查询且池中已有合理 TV 候选时，禁止引入电影污染结果。
-	if !aborted && searchCalls < maxSearchCalls && (wantType == domain.MediaTypeTV || wantType == domain.MediaTypeMovie) {
+	// 严禁对明确带有季/集号的 TV 查询（如 S01 / S01E102 / S02）引入电影污染结果！
+	if !aborted && searchCalls < maxSearchCalls && !explicitTV && (wantType == domain.MediaTypeTV || wantType == domain.MediaTypeMovie) {
 		_, _, curTS := pickFromPool()
-		allowMultiFallback := curTS < 12
-		if wantType == domain.MediaTypeTV && (q.Season > 0 || q.Episode > 0) && curTS >= 8 {
-			allowMultiFallback = false
-		}
-		if allowMultiFallback {
+		if curTS < 12 {
 			runSearch(keywords[0], domain.MediaTypeUnknown, "", tmdbLang)
-			if isASCII(keywords[0]) {
+			if isLatinTitle(keywords[0]) {
 				runSearch(keywords[0], domain.MediaTypeUnknown, "", "en-US")
 			}
 			if _, _, ts := pickFromPool(); len(pool) > 0 && ts < 8 {
 				enrichAltTitles()
-				if best, sc, bts := pickFromPool(); best != nil && bts >= 18 && sc >= 24 && !isWeakPlaceholder(best) && !isYearMismatchedCandidate(best) {
+				if best, sc, bts := pickFromPool(); best != nil && bts >= 18 && sc >= 24 && !isWeakPlaceholder(best) && !isYearMismatchedCandidate(best) && !hasExactYearPeer(best) {
 					return best, "", nil
 				}
 			}
 		}
 	}
 
-	// 若官方别名核验后仍未命中有效标题匹配（或仅命中空壳占位/年份失配的老剧），且查询含非 CJK 罗马音且非明确电影，通过 AniList / Bangumi 桥接原名与译名
+	// 若官方别名核验后仍未命中有效标题匹配（或仅命中空壳占位/年份失配的老剧），且查询含非 CJK 拉丁/罗马音且非明确电影，通过 AniList / Bangumi 桥接原名与译名
 	bangumiSearchedKW := ""
 	if !aborted && searchCalls < maxSearchCalls {
 		if curBest, _, ts := pickFromPool(); (ts < 8 || isWeakPlaceholder(curBest) || isYearMismatchedCandidate(curBest)) && wantType != domain.MediaTypeMovie && (a.anilist != nil || a.bangumi != nil) {
-			asciiPrimary := ""
+			latinPrimary := ""
 			for _, kw := range keywords {
-				if isASCII(kw) {
-					asciiPrimary = kw
+				if isLatinTitle(kw) {
+					latinPrimary = kw
 					break
 				}
 			}
-			if asciiPrimary != "" {
+			if latinPrimary != "" {
 				var bridgeWG sync.WaitGroup
 				var bridgeMu sync.Mutex
 				bridgeQueries := make([]string, 0, 6)
@@ -1004,18 +1340,18 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 					bridgeWG.Add(1)
 					go func() {
 						defer bridgeWG.Done()
-						items, err := a.anilist.SearchAnime(ctx, asciiPrimary, 1, 5)
+						items, err := a.anilist.SearchAnime(ctx, latinPrimary, 1, 5)
 						if err != nil {
 							return
 						}
 						bridgeMu.Lock()
 						defer bridgeMu.Unlock()
-						// 若 AniList 返回多部同罗马音作品且当前查询明确带年份，优先保留年份一致的候选，避免老版译名污染 bridgeNormKws
+						// 若 AniList 返回多部同罗马音作品且当前查询明确带年份，优先保留年份一致的候选，避免老版译名污染 bridgeRawKws
 						matchedItems := make([]DiscoverItem, 0, len(items))
 						yearMatchedItems := make([]DiscoverItem, 0, len(items))
 						for _, it := range items {
-							// AniList 返回了明确可校验的 Romaji/English，先用原始 normKws 验证其确为目标作品
-							_, its := scoreDiscoverCandidate(it, normKws, nil, wantYear, wantType, q.Season, q.Episode)
+							// AniList 返回了明确可校验的 Romaji/English，先用原始 keywords 验证其确为目标作品
+							_, its := scoreDiscoverCandidateWithRawKeywords(it, keywords, nil, wantYear, wantType, q.Season, q.Episode)
 							if its < 8 {
 								continue
 							}
@@ -1033,8 +1369,8 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 							addBridgeQuery(it.Title)
 							addBridgeQuery(it.EnTitle)
 							for _, nkTarget := range []string{it.OriginalTitle, it.Title, it.EnTitle} {
-								if nk := normTitleKey(nkTarget); nk != "" {
-									bridgeNormKws = append(bridgeNormKws, nk)
+								if strings.TrimSpace(nkTarget) != "" {
+									bridgeRawKws = append(bridgeRawKws, nkTarget)
 								}
 							}
 						}
@@ -1042,11 +1378,11 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 				}
 
 				if a.bangumi != nil {
-					bangumiSearchedKW = asciiPrimary
+					bangumiSearchedKW = latinPrimary
 					bridgeWG.Add(1)
 					go func() {
 						defer bridgeWG.Done()
-						items, err := a.bangumi.SearchSubjects(ctx, asciiPrimary, []int{2}, 5, 0)
+						items, err := a.bangumi.SearchSubjects(ctx, latinPrimary, []int{2}, 5, 0)
 						if err != nil {
 							return
 						}
@@ -1060,7 +1396,7 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 							if wantType != "" && wantType != domain.MediaTypeUnknown && it.Type != wantType {
 								continue
 							}
-							// Bangumi 列表不直接附带 Romaji 字段，仅提取其原名/中文名去查询 TMDB，最终仍由 TMDB 官方别名与 normKws 交叉核验！
+							// Bangumi 列表不直接附带 Romaji 字段，仅提取其原名/中文名去查询 TMDB，最终仍由 TMDB 官方别名与 keywords 交叉核验！
 							addBridgeQuery(it.OriginalTitle)
 							addBridgeQuery(it.Title)
 							count++
@@ -1081,6 +1417,7 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 						searchWord(bkw, wantType)
 					}
 					enrichAltTitles()
+					enrichTVStructMeta()
 				}
 			}
 		}

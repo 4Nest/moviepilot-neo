@@ -2455,6 +2455,10 @@ func parseAnimeMainBody(body string, isMovie bool, sceneStyleHyphen bool, ev *di
 					ev.TotalEpisode = e2Val - e1Val + 1
 				}
 			}
+			// 截断 SxxEyy 前先提取其后方的后置发行年份（如 `[剧集]Swallowed Star S07E253 2026 2160p...`）
+			if ev.Year == "" && m.End < len(cleanedBody) {
+				extractYearFromScene("", cleanedBody[m.Start:], ev)
+			}
 			titlePart = strings.TrimSpace(titlePart[:m.Start])
 		} else if containsFoldASCII(titlePart, "episode") {
 			if m := reAnimeBodyEpisodeWord.FindStringSubmatchIndex(titlePart); m != nil {
@@ -2794,12 +2798,20 @@ func parseMultilingualTitle(raw string, extractSeason bool, isMovie bool, sceneS
 		ev.ENName = enCandidates[len(enCandidates)-1]
 	}
 
-	// 若未切出中英文且仅 1 段，按语言落位
+	// 若未切出中英文且仅 1 段，按语言落位（优先使用已剥离季号/年份的 JPName，防止 `地雷グリコ S01 2026` 将 `S01` 残留进 CNName）
 	if ev.CNName == "" && ev.ENName == "" && len(parts) == 1 {
-		if containsChinese(cleaned) {
-			ev.CNName = cleaned
+		fallback := cleaned
+		if ev.JPName != "" {
+			fallback = ev.JPName
+		} else if extractSeason {
+			if stripped := trimAnimeTitleEdge(extractAndStripAliasSeason(cleaned, ev)); stripped != "" {
+				fallback = stripped
+			}
+		}
+		if containsChinese(fallback) {
+			ev.CNName = fallback
 		} else {
-			ev.ENName = normalizeAnimeENTitle(cleaned, isMovie, sceneStyleHyphen)
+			ev.ENName = normalizeAnimeENTitle(fallback, isMovie, sceneStyleHyphen)
 		}
 	}
 }
@@ -3075,12 +3087,13 @@ func parseDialectCDomesticCfg(tree LexTree, raw string, cfg dialectParseCfg) dia
 	rightPart := strings.TrimSpace(work[ws:])
 
 	// 特殊情况：带括号年份的中文电影如 "哆啦A梦：大雄的宇宙小战争 2021 (2022) - 1080p"、"新精武门1991 (1991)"
+	// 注意：若括号年份位于 S01 / S01-S04 / Season 3 等季集锚点之后（如 `仙逆 S01 (2023) 2160p`），严禁将季号吞入 leftPart！
 	if strings.IndexByte(work, '(') >= 0 || strings.Contains(work, "（") {
 		if m := reYearInParen.FindStringSubmatchIndex(work); m != nil && m[0] > 0 {
 			ev.Year = work[m[2]:m[3]]
 			beforeParen := strings.TrimSpace(work[:m[0]])
 			afterParen := strings.TrimSpace(work[m[1]:])
-			if beforeParen != "" && !reSxxExxRange.MatchString(beforeParen) {
+			if beforeParen != "" && !hasSeasonOrEpisodeAnchor(beforeParen) {
 				leftPart = beforeParen
 				rightPart = afterParen
 			}
@@ -3175,6 +3188,36 @@ var (
 		"complete", "full", "imax", "hdr", "4k", "60fps",
 	}), true)
 )
+
+// hasSeasonOrEpisodeAnchor 检测文本片段是否已包含显式季集锚点（SxxEyy / Sxx / Sxx-Syy / Season N / 第N季 / E01-E12），
+// 用于防止括号后置年份（如 `仙逆 S01 (2023)`、`凡人修仙传 Season 3 (2024)`）将前置季号吞入片名左半区。
+func hasSeasonOrEpisodeAnchor(s string) bool {
+	if s == "" {
+		return false
+	}
+	if _, ok := findSxxExxFast(s); ok {
+		return true
+	}
+	if (strings.IndexByte(s, 'S') >= 0 || strings.IndexByte(s, 's') >= 0) && containsDigitAfterChar(s, 'S', 's') {
+		if reSxxRange.MatchString(s) || reSxxOnly.MatchString(s) {
+			return true
+		}
+	}
+	if containsFoldASCII(s, "season") || containsFoldASCII(s, "series") {
+		if reSeasonWord.MatchString(s) || reOrdinalSeas.MatchString(s) {
+			return true
+		}
+	}
+	if (strings.IndexByte(s, 'E') >= 0 || strings.IndexByte(s, 'e') >= 0) && containsDigitAfterChar(s, 'E', 'e') {
+		if reEpOnlyRange.MatchString(s) {
+			return true
+		}
+	}
+	if strings.Contains(s, "季") && reCNSeason.MatchString(s) {
+		return true
+	}
+	return false
+}
 
 func stripDomesticCNNoise(s string) string {
 	changed := false
@@ -3475,6 +3518,10 @@ func parseDialectDArchiveCfg(tree LexTree, raw string, cfg dialectParseCfg) dial
 				}
 			}
 			extractPartIfHinted(fileRest, &ev)
+			// 文件名 SxxEyy 之后携带后置年份（如 `Season 1/The Grand Lord S01E102 2023 2160p.mkv`）时保留年份（若目录有精确 `(Year)` 后续仍由目录优先覆盖）
+			if ev.Year == "" {
+				extractYearFromScene("", fileRest, &ev)
+			}
 			if !cfg.skipHeavyMeta {
 				extractTechSpecsFast(fileRest, &ev)
 				extractReleaseGroupDualWithMatcher(strippedStem, cfg.groupMatcher, &ev)

@@ -863,7 +863,7 @@ func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID in
 	title := firstNonEmpty(detail.Title, detail.Name)
 	origTitle := firstNonEmpty(detail.OriginalTitle, detail.OriginalName)
 	enTitle := ""
-	if isASCII(origTitle) {
+	if isLatinTitle(origTitle) {
 		enTitle = origTitle
 	}
 	// 汇总全部多语译名/别称写入 Extra["names"]，并优先补全 EnTitle（供搜种匹配与中文/英文双语消歧）
@@ -1451,7 +1451,7 @@ func (c *TMDBClient) listItemToDiscover(it tmdbListItem, fallbackType domain.Med
 	relDate := firstNonEmpty(it.ReleaseDate, it.FirstAirDate)
 	orig := firstNonEmpty(it.OriginalTitle, it.OriginalName)
 	enTitle := ""
-	if isASCII(orig) {
+	if isLatinTitle(orig) {
 		enTitle = orig
 	}
 	genres := make([]string, 0, len(it.GenreIDs))
@@ -1525,7 +1525,7 @@ func (c *TMDBClient) SearchWithLang(ctx context.Context, query string, mediaType
 			continue
 		}
 		d := c.listItemToDiscover(it, mediaType, "search")
-		if strings.HasPrefix(strings.ToLower(lang), "en") && d.EnTitle == "" && isASCII(d.Title) {
+		if strings.HasPrefix(strings.ToLower(lang), "en") && d.EnTitle == "" && isLatinTitle(d.Title) {
 			d.EnTitle = d.Title
 		}
 		out = append(out, d)

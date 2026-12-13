@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
@@ -199,6 +200,83 @@ func containsCJK(s string) bool {
 		}
 	}
 	return false
+}
+
+func containsJapaneseKana(s string) bool {
+	for _, r := range s {
+		if (r >= 0x3040 && r <= 0x309f) || (r >= 0x30a0 && r <= 0x30ff) || (r >= 0x31f0 && r <= 0x31ff) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsHangul(s string) bool {
+	for _, r := range s {
+		if (r >= 0xac00 && r <= 0xd7af) || (r >= 0x1100 && r <= 0x11ff) {
+			return true
+		}
+	}
+	return false
+}
+
+// isLatinTitle 判断片名是否为拉丁语系标题（含英语/罗马音/欧语重音字母及装饰标点如 `【OSHI NO KO】`、`Pokémon`、`Fiancée`、`KERORO☆`），
+// 严格排除含汉字、假名或谚文的东亚标题，修复 isASCII 误丢非纯 ASCII 英文译名与跳过 en-US 检索的问题。
+func isLatinTitle(s string) bool {
+	if s == "" {
+		return false
+	}
+	hasLatin := false
+	for _, r := range s {
+		if (r >= 0x4e00 && r <= 0x9fff) ||
+			(r >= 0x3040 && r <= 0x30ff) ||
+			(r >= 0xac00 && r <= 0xd7af) ||
+			(r >= 0x0400 && r <= 0x04ff) {
+			return false
+		}
+		if unicode.Is(unicode.Latin, r) {
+			hasLatin = true
+		}
+	}
+	return hasLatin
+}
+
+// foldLatinRune 将常见带重音/变音符号的拉丁字母折合为基本 ASCII 字母（用于片名归一化对齐，如 `Pokémon` == `Pokemon`、`Fiancée` == `Fiancee`）。
+func foldLatinRune(r rune) rune {
+	switch r {
+	case 'á', 'à', 'â', 'ä', 'ã', 'å', 'ā', 'ă', 'ą':
+		return 'a'
+	case 'é', 'è', 'ê', 'ë', 'ē', 'ĕ', 'ė', 'ę', 'ě':
+		return 'e'
+	case 'í', 'ì', 'î', 'ï', 'ĩ', 'ī', 'ĭ', 'į':
+		return 'i'
+	case 'ó', 'ò', 'ô', 'ö', 'õ', 'ø', 'ō', 'ŏ', 'ő':
+		return 'o'
+	case 'ú', 'ù', 'û', 'ü', 'ũ', 'ū', 'ŭ', 'ů', 'ű', 'ų':
+		return 'u'
+	case 'ñ', 'ń', 'ņ', 'ň':
+		return 'n'
+	case 'ç', 'ć', 'ĉ', 'ċ', 'č':
+		return 'c'
+	case 'ý', 'ÿ', 'ŷ':
+		return 'y'
+	case 'ś', 'ŝ', 'ş', 'š':
+		return 's'
+	case 'ź', 'ż', 'ž':
+		return 'z'
+	case 'ř', 'ŕ', 'ŗ':
+		return 'r'
+	case 'ł', 'ĺ', 'ļ', 'ľ':
+		return 'l'
+	case 'đ', 'ď':
+		return 'd'
+	case 'ť', 'ţ':
+		return 't'
+	case 'ğ', 'ĝ', 'ġ', 'ģ':
+		return 'g'
+	default:
+		return r
+	}
 }
 
 func isASCII(s string) bool {
