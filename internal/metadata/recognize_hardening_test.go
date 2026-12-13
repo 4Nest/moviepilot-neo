@@ -191,3 +191,151 @@ func TestRecognizeEngine_RomajiPlaceholderCannotHijackCanonicalAnime(t *testing.
 		t.Fatalf("无年份无海报占位条目 #338046 不得劫持正式主条目 #285574，实际=%d (%s)", best.TMDBID, best.Title)
 	}
 }
+
+func TestRecognizeEngine_RomajiRemakeYearCannotBeHijackedByOldDrama(t *testing.T) {
+	// 复现真实线上故障：
+	// 1. 2026 动画《神之水滴》("Kami No Shizuku", year=2026, S01) 在 TMDB 上 en-US 英文名为意译 "The Drops of God"，
+	//    而 2009 真人日剧 #18434 英文名正好叫 "Kami no Shizuku"。
+	//    引擎绝不可对 2009 老剧早停，必须经由 AniList 桥接原名/英文译名准确命中 2026 新番 #306121。
+	// 2. 2026 翻拍动画《花样少年少女》("Hanazakari no Kimitachi e", year=2026, S02) 同样不可被 2007 老日剧 #39355（19 年前）劫持。
+	tmdbSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		q := strings.ToLower(r.URL.Query().Get("query"))
+		lang := r.URL.Query().Get("language")
+		switch {
+		case strings.Contains(r.URL.Path, "/search/tv") && (strings.Contains(q, "kami no shizuku") || strings.Contains(q, "神の雫") || strings.Contains(q, "drops of god")):
+			if lang == "en-US" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"results": []map[string]any{
+						{"id": 18434, "name": "Kami no Shizuku", "original_name": "神の雫", "first_air_date": "2009-01-13", "poster_path": "/p18434.jpg", "vote_count": 35},
+						{"id": 306121, "name": "The Drops of God", "original_name": "神の雫", "first_air_date": "2026-04-10", "poster_path": "/p306121.jpg", "vote_count": 7},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"id": 218961, "name": "Les Gouttes de Dieu", "original_name": "Les Gouttes de Dieu", "first_air_date": "2023-04-21", "poster_path": "/p218961.jpg", "vote_count": 157},
+					{"id": 306121, "name": "神之水滴", "original_title": "神の雫", "original_name": "神の雫", "first_air_date": "2026-04-10", "poster_path": "/p306121.jpg", "vote_count": 7},
+					{"id": 18434, "name": "神之水滴", "original_name": "神の雫", "first_air_date": "2009-01-13", "poster_path": "/p18434.jpg", "vote_count": 35},
+				},
+			})
+		case strings.Contains(r.URL.Path, "/search/tv") && (strings.Contains(q, "hanazakari") || strings.Contains(q, "花ざかり")):
+			if lang == "en-US" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"results": []map[string]any{
+						{"id": 39355, "name": "Hanazakari no Kimitachi e", "original_name": "花ざかりの君たちへ", "first_air_date": "2007-07-03", "poster_path": "/p39355.jpg", "vote_count": 60},
+						{"id": 254492, "name": "Hana-Kimi", "original_name": "花ざかりの君たちへ", "first_air_date": "2026-01-04", "poster_path": "/p254492.jpg", "vote_count": 10},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{"id": 39355, "name": "花样少年少女", "original_name": "花ざかりの君たちへ", "first_air_date": "2007-07-03", "poster_path": "/p39355.jpg", "vote_count": 60},
+					{"id": 254492, "name": "花样少年少女", "original_name": "花ざかりの君たちへ", "first_air_date": "2026-01-04", "poster_path": "/p254492.jpg", "vote_count": 10},
+				},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+		}
+	}))
+	defer tmdbSrv.Close()
+
+	aniSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Variables map[string]any `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		search, _ := body.Variables["search"].(string)
+		low := strings.ToLower(search)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(low, "kami no shizuku") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"Page": map[string]any{
+						"media": []map[string]any{
+							{
+								"id":         202508,
+								"format":     "TV",
+								"seasonYear": 2026,
+								"title": map[string]any{
+									"romaji":  "Kami no Shizuku",
+									"english": "The Drops of God",
+									"native":  "神の雫",
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		if strings.Contains(low, "hanazakari") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"Page": map[string]any{
+						"media": []map[string]any{
+							{
+								"id":         177915,
+								"format":     "TV",
+								"seasonYear": 2026,
+								"title": map[string]any{
+									"romaji":  "Hanazakari no Kimitachi e",
+									"english": "Hana-Kimi",
+									"native":  "花ざかりの君たちへ",
+								},
+							},
+						},
+					},
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Page": map[string]any{"media": []any{}}}})
+	}))
+	defer aniSrv.Close()
+
+	tmdbCli := NewTMDBClient(TMDBConfig{APIKeyOrToken: "0123456789abcdef0123456789abcdef", BaseURL: tmdbSrv.URL + "/3", HTTPClient: tmdbSrv.Client()})
+	aniCli := NewAniListClient(AniListConfig{Endpoint: aniSrv.URL, HTTPClient: aniSrv.Client()})
+	agg := NewAggregator(AggregatorConfig{TMDB: tmdbCli, AniList: aniCli})
+
+	// 场景 1：神之水滴 S01 2026 -> #306121
+	best1, err := agg.resolveBestTMDBCandidate(context.Background(), ScrapeQuery{
+		Title:         "Kami No Shizuku",
+		ENName:        "Kami No Shizuku",
+		Year:          "2026",
+		Season:        1,
+		MediaType:     domain.MediaTypeTV,
+		RecognizeMode: true,
+	})
+	if err != nil || best1 == nil {
+		t.Fatalf("期望神之水滴识别成功，实际 best=%+v err=%v", best1, err)
+	}
+	if best1.TMDBID != 306121 {
+		t.Fatalf("2026 动画《神之水滴》不应被 2009 老日剧 #18434 劫持，期望 #306121，实际=%d (%s %s)", best1.TMDBID, best1.Title, best1.Year)
+	}
+
+	// 场景 2：花样少年少女 S02 2026 -> #254492（不被 2007 老日剧 #39355 劫持）
+	best2, err := agg.resolveBestTMDBCandidate(context.Background(), ScrapeQuery{
+		Title:         "Hanazakari no Kimitachi e",
+		ENName:        "Hanazakari no Kimitachi e",
+		Year:          "2026",
+		Season:        2,
+		MediaType:     domain.MediaTypeTV,
+		RecognizeMode: true,
+	})
+	if err != nil || best2 == nil {
+		t.Fatalf("期望花样少年少女识别成功，实际 best=%+v err=%v", best2, err)
+	}
+	if best2.TMDBID != 254492 {
+		t.Fatalf("2026 翻拍动画《花样少年少女》不应被 2007 老日剧 #39355 劫持，期望 #254492，实际=%d (%s %s)", best2.TMDBID, best2.Title, best2.Year)
+	}
+
+	// 场景 3：正常续季保护（钻石王牌 2013 首播，S02 2026 跨度 13 年 <= 15 年仍获得正分加权）
+	ace := DiscoverItem{TMDBID: 60761, Type: domain.MediaTypeTV, Title: "钻石王牌", EnTitle: "Ace of Diamond", Year: "2013", VoteCount: 120, PosterPath: "/ace.jpg"}
+	scAce, _ := scoreDiscoverCandidate(ace, []string{normTitleKey("Ace of Diamond")}, nil, 2026, domain.MediaTypeTV, 2, 0)
+	if scAce < 28 {
+		t.Fatalf("正常 15 年内续季应保留首播年正分加权，实际 score=%.2f", scAce)
+	}
+}

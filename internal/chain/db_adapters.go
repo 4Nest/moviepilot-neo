@@ -563,7 +563,7 @@ func hasDownloadHashConflictForOtherTMDB(ctx context.Context, database *db.DB, i
 			  AND (
 				EXISTS (SELECT 1 FROM subscribe s WHERE COALESCE(s.tmdbid, 0) = dh.tmdbid)
 				OR EXISTS (SELECT 1 FROM subscribehistory sh WHERE COALESCE(sh.tmdbid, 0) = dh.tmdbid)
-				OR EXISTS (SELECT 1 FROM transferhistory th WHERE th.download_hash = ? AND COALESCE(th.tmdbid, 0) = dh.tmdbid AND th.status = ?)
+				OR EXISTS (SELECT 1 FROM transferhistory th WHERE COALESCE(th.tmdbid, 0) = dh.tmdbid AND th.status = ?)
 			  )
 			UNION ALL
 			SELECT th.tmdbid AS tmdbid
@@ -573,7 +573,7 @@ func hasDownloadHashConflictForOtherTMDB(ctx context.Context, database *db.DB, i
 			  AND th.tmdbid != ?
 			  AND th.status = ?
 		) AS t LIMIT 1`,
-		h, tmdbID, h, true, h, tmdbID, true,
+		h, tmdbID, true, h, tmdbID, true,
 	).Scan(&conflictTMDB)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, 0, nil

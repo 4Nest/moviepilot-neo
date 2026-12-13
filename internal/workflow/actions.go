@@ -50,10 +50,12 @@ type RSSRequest struct {
 
 // DownloadAddRequest 表示添加单条下载的请求参数。
 type DownloadAddRequest struct {
-	Torrent    TorrentContext `json:"torrent"`
-	Downloader string         `json:"downloader,omitempty"`
-	SavePath   string         `json:"save_path,omitempty"`
-	Labels     string         `json:"labels,omitempty"`
+	Torrent          TorrentContext `json:"torrent"`
+	Downloader       string         `json:"downloader,omitempty"`
+	SavePath         string         `json:"save_path,omitempty"`
+	Labels           string         `json:"labels,omitempty"`
+	OnlyLack         bool           `json:"only_lack,omitempty"`
+	ExistingEpisodes []int          `json:"existing_episodes,omitempty"`
 }
 
 // SubscribeAddRequest 表示新增订阅请求参数。
@@ -817,6 +819,7 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 			continue
 		}
 
+		var existingEpisodes []int
 		if onlyLack && req.Deps.Media != nil {
 			exist, err := checkMediaExists(tc.MediaInfo)
 			if err != nil || (exist != nil && exist.QueryFailed) {
@@ -832,14 +835,27 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 					skippedInLibrary++
 					continue
 				}
+				// 对裸季号整季包（无明确 E01-E12 且轻量 MediaInfo 缺 Seasons）透传媒体库已有集数，
+				// 交由下载器分发层在预拉取 .torrent 后解析真实视频集号做终极拦截。
+				season := 1
+				if tc.MetaInfo != nil && tc.MetaInfo.BeginSeason != nil && *tc.MetaInfo.BeginSeason > 0 {
+					season = *tc.MetaInfo.BeginSeason
+				} else if tc.MediaInfo.Season != nil && *tc.MediaInfo.Season > 0 {
+					season = *tc.MediaInfo.Season
+				}
+				if eps := exist.Seasons[season]; len(eps) > 0 {
+					existingEpisodes = append([]int(nil), eps...)
+				}
 			}
 		}
 
 		did, err := req.Deps.Download.DownloadSingle(ctx, DownloadAddRequest{
-			Torrent:    tc,
-			Downloader: downloader,
-			SavePath:   savePath,
-			Labels:     labels,
+			Torrent:          tc,
+			Downloader:       downloader,
+			SavePath:         savePath,
+			Labels:           labels,
+			OnlyLack:         onlyLack,
+			ExistingEpisodes: existingEpisodes,
 		})
 		if err != nil || did == "" {
 			if err != nil && strings.Contains(err.Error(), "保存路径") {
@@ -850,9 +866,13 @@ func (addDownloadAction) Execute(ctx context.Context, req ActionRequest) ActionR
 					Context: ac,
 				}
 			}
-			// 历史同 hash 跨作品冲突或下载器已存在属于防护性跳过，记入缓存避免每轮重复报错
+			// 历史同 hash 跨作品冲突、媒体库真实集号全覆盖或下载器已存在属于防护性跳过，记入缓存避免每轮重复拉取/报错
 			if err != nil && isDefensiveDownloadSkipErr(err) {
-				skippedExisting++
+				if strings.Contains(err.Error(), "媒体库覆盖") {
+					skippedInLibrary++
+				} else {
+					skippedExisting++
+				}
 				if req.State != nil {
 					req.State.SaveCache(req.Action.ID, cacheKey)
 				}
@@ -915,7 +935,9 @@ func isDefensiveDownloadSkipErr(err error) bool {
 	msg := err.Error()
 	return strings.Contains(msg, "拒绝跨作品复下") ||
 		strings.Contains(msg, "已归属另一作品") ||
-		strings.Contains(msg, "已存在于下载器")
+		strings.Contains(msg, "已存在于下载器") ||
+		strings.Contains(msg, "媒体库覆盖") ||
+		strings.Contains(msg, "已整理入库")
 }
 
 func shouldSkipExistingTV(meta *domain.ParsedMedia, media *domain.MediaInfo, exist *ExistMediaInfo) bool {

@@ -514,7 +514,8 @@ func scoreDiscoverCandidate(it DiscoverItem, normKeywords []string, extraAliases
 			// 续季或跨年长番剧集（如 无职转生 S03 2026 / 药屋少女 S01E59 2026 -> 首播 2023）：条目首播年理应 <= 当季年份
 			if candYear <= wantYear && wantYear-candYear <= 15 {
 				total += 4.5
-			} else if candYear > wantYear+1 {
+			} else if candYear > wantYear+1 || wantYear-candYear > 15 {
+				// 首播年晚于当季年份，或早于当季 15 年以上（如 2007 老日剧撞车 2026 翻拍动画 S02），明确扣分防翻拍误配
 				total -= 8.0
 			}
 		} else {
@@ -534,8 +535,11 @@ func scoreDiscoverCandidate(it DiscoverItem, normKeywords []string, extraAliases
 					total -= 14.0
 				} else if candYear > wantYear+1 {
 					total -= 10.0
+				} else if absDiff >= 5 {
+					// S01 明确携带年份时，距今 5 年以上的同名老剧/前作（如 2009 日剧 vs 2026 动画）强惩罚，防止靠罗马音字面命中反杀新番
+					total -= 12.0
 				} else {
-					total -= 4.0
+					total -= 7.0
 				}
 			}
 		}
@@ -689,6 +693,42 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 		return false
 	}
 
+	isYearMismatchedCandidate := func(it *DiscoverItem) bool {
+		if it == nil || wantYear <= 0 {
+			return false
+		}
+		cy, _ := strconv.Atoi(extractYearStr(it.Year))
+		if cy <= 0 {
+			return true
+		}
+		if it.Type == domain.MediaTypeTV && (q.Season >= 2 || q.Episode >= 20) {
+			return cy > wantYear+1 || wantYear-cy > 15
+		}
+		diff := cy - wantYear
+		if diff < 0 {
+			diff = -diff
+		}
+		return diff > 1
+	}
+
+	hasYearMatchedPeer := func(best *DiscoverItem) bool {
+		if best == nil || wantYear <= 0 || len(pool) <= 1 {
+			return false
+		}
+		for _, slot := range pool {
+			if slot.item.TMDBID == best.TMDBID && slot.item.Type == best.Type {
+				continue
+			}
+			if wantType != "" && wantType != domain.MediaTypeUnknown && slot.item.Type != wantType {
+				continue
+			}
+			if !isYearMismatchedCandidate(&slot.item) && !isWeakPlaceholder(&slot.item) {
+				return true
+			}
+		}
+		return false
+	}
+
 	isConfidentEarlyStop := func(best *DiscoverItem, sc, ts float64) bool {
 		if best == nil || ts < 18 || sc < 24 {
 			return false
@@ -700,16 +740,10 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 		if isWeakPlaceholder(best) && (wantYear > 0 || hasRicherPeer(best)) {
 			return false
 		}
-		if wantType == domain.MediaTypeMovie && wantYear > 0 {
-			if cy, _ := strconv.Atoi(extractYearStr(best.Year)); cy > 0 {
-				diff := cy - wantYear
-				if diff < 0 {
-					diff = -diff
-				}
-				if diff > 1 {
-					return false
-				}
-			}
+		// 明确带年份查询时（含 Movie 与 TV S01，以及超 15 年跨度的续季翻拍撞车），年份失配候选严禁早停，
+		// 必须放行后续 official alternative_titles 与 AniList/Bangumi 桥接核验。
+		if isYearMismatchedCandidate(best) {
+			return false
 		}
 		return true
 	}
@@ -872,7 +906,7 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 		})
 		limit := min(len(candidates), 4)
 		if q.RecognizeMode {
-			limit = min(len(candidates), 2)
+			limit = min(len(candidates), 3)
 		}
 		var wg sync.WaitGroup
 		var mu sync.Mutex
@@ -904,12 +938,12 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 		wg.Wait()
 	}
 
-	// 若已有候选但标题尚未命中官方别名，或当前领先者为缺年份/无海报零投票占位条目而池中存在更完整候选，
-	// 优先核验高潜候选的 alternative_titles（如日漫主条目的官方罗马音别名），防止空壳占位条目反杀正主
+	// 若已有候选但标题尚未命中官方别名，或当前领先者为缺年份/无海报零投票占位条目、或年份明显失配而池中存在年份匹配同伴，
+	// 优先核验高潜候选的 alternative_titles（如日漫主条目的官方罗马音别名），防止空壳占位或同名老剧反杀正主
 	if !aborted {
-		if curBest, _, ts := pickFromPool(); len(pool) > 0 && (ts < 8 || (isWeakPlaceholder(curBest) && hasRicherPeer(curBest))) {
+		if curBest, _, ts := pickFromPool(); len(pool) > 0 && (ts < 8 || (isWeakPlaceholder(curBest) && hasRicherPeer(curBest)) || (isYearMismatchedCandidate(curBest) && hasYearMatchedPeer(curBest))) {
 			enrichAltTitles()
-			if best, sc, bts := pickFromPool(); best != nil && bts >= 18 && sc >= 24 && !isWeakPlaceholder(best) {
+			if best, sc, bts := pickFromPool(); best != nil && bts >= 18 && sc >= 24 && !isWeakPlaceholder(best) && !isYearMismatchedCandidate(best) {
 				return best, "", nil
 			}
 		}
@@ -930,17 +964,17 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 			}
 			if _, _, ts := pickFromPool(); len(pool) > 0 && ts < 8 {
 				enrichAltTitles()
-				if best, sc, bts := pickFromPool(); best != nil && bts >= 18 && sc >= 24 {
+				if best, sc, bts := pickFromPool(); best != nil && bts >= 18 && sc >= 24 && !isWeakPlaceholder(best) && !isYearMismatchedCandidate(best) {
 					return best, "", nil
 				}
 			}
 		}
 	}
 
-	// 若官方别名核验后仍未命中有效标题匹配（或仅命中空壳占位），且查询含非 CJK 罗马音且非明确电影，通过 AniList / Bangumi 桥接原名与译名
+	// 若官方别名核验后仍未命中有效标题匹配（或仅命中空壳占位/年份失配的老剧），且查询含非 CJK 罗马音且非明确电影，通过 AniList / Bangumi 桥接原名与译名
 	bangumiSearchedKW := ""
 	if !aborted && searchCalls < maxSearchCalls {
-		if curBest, _, ts := pickFromPool(); (ts < 8 || isWeakPlaceholder(curBest)) && wantType != domain.MediaTypeMovie && (a.anilist != nil || a.bangumi != nil) {
+		if curBest, _, ts := pickFromPool(); (ts < 8 || isWeakPlaceholder(curBest) || isYearMismatchedCandidate(curBest)) && wantType != domain.MediaTypeMovie && (a.anilist != nil || a.bangumi != nil) {
 			asciiPrimary := ""
 			for _, kw := range keywords {
 				if isASCII(kw) {
@@ -976,12 +1010,25 @@ func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q Scr
 						}
 						bridgeMu.Lock()
 						defer bridgeMu.Unlock()
+						// 若 AniList 返回多部同罗马音作品且当前查询明确带年份，优先保留年份一致的候选，避免老版译名污染 bridgeNormKws
+						matchedItems := make([]DiscoverItem, 0, len(items))
+						yearMatchedItems := make([]DiscoverItem, 0, len(items))
 						for _, it := range items {
 							// AniList 返回了明确可校验的 Romaji/English，先用原始 normKws 验证其确为目标作品
 							_, its := scoreDiscoverCandidate(it, normKws, nil, wantYear, wantType, q.Season, q.Episode)
 							if its < 8 {
 								continue
 							}
+							matchedItems = append(matchedItems, it)
+							if wantYear > 0 && !isYearMismatchedCandidate(&it) {
+								yearMatchedItems = append(yearMatchedItems, it)
+							}
+						}
+						selected := matchedItems
+						if len(yearMatchedItems) > 0 {
+							selected = yearMatchedItems
+						}
+						for _, it := range selected {
 							addBridgeQuery(it.OriginalTitle)
 							addBridgeQuery(it.Title)
 							addBridgeQuery(it.EnTitle)

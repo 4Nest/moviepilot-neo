@@ -1277,3 +1277,63 @@ func TestAddDownloadActionTreatsCrossWorkHashConflictAsSkipAndCaches(t *testing.
 		t.Fatalf("第二轮应直接命中 cache 不再重调 DownloadSingle: ok=%v calls=%d", res2.Success, len(dlGW.calls))
 	}
 }
+
+type mockCoveredPackDLGateway struct {
+	reqs []DownloadAddRequest
+}
+
+func (m *mockCoveredPackDLGateway) DownloadSingle(_ context.Context, req DownloadAddRequest) (string, error) {
+	m.reqs = append(m.reqs, req)
+	return "", errors.New("种子内实际视频集号均已在媒体库覆盖，拦截误下: E01-E12")
+}
+
+func (m *mockCoveredPackDLGateway) ListTorrents(context.Context, []string, string) ([]DownloadTask, error) {
+	return nil, nil
+}
+
+func TestAddDownloadActionOnlyLackForwardsExistingEpisodesForBareSeasonPack(t *testing.T) {
+	reg := NewRegistry()
+	s1 := 1
+	mediaGW := &mockOnlyLackMediaGW{
+		existByID: map[int]*ExistMediaInfo{
+			324335: {Exists: true, Seasons: map[int][]int{1: {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}}},
+		},
+	}
+	dlGW := &mockCoveredPackDLGateway{}
+	searchGW := &mockAddDLSearchGW{
+		items: []TorrentContext{
+			{
+				TorrentInfo: &domain.TorrentInfo{SiteID: 3, Title: "Iwamoto-senpai no Suisen S01 2026 1080p CR WEB-DL x264 AAC-ADWeb"},
+				// 裸季号整季包：无 EpisodeList，且轻量 MediaInfo.Seasons 为空
+				MetaInfo:  &domain.ParsedMedia{Title: "Iwamoto-senpai no Suisen", BeginSeason: &s1},
+				MediaInfo: &domain.MediaInfo{Title: "岩元前辈的推荐", Year: "2026", Type: domain.MediaTypeTV, TMDBID: 324335},
+			},
+		},
+	}
+	wf := &Workflow{
+		ID:   506,
+		Name: "裸季号整季包透传媒体库已有集数",
+		Actions: []Action{
+			{ID: "fetch", Type: "FetchTorrentsAction", Name: "搜索", Data: map[string]any{"search_type": "keyword", "name": "Iwamoto"}},
+			{ID: "dl", Type: "AddDownloadAction", Name: "添加下载", Data: map[string]any{"only_lack": true}},
+		},
+		Flows: []ActionFlow{{ID: "f1", Source: "fetch", Target: "dl"}},
+	}
+	res := ExecuteWorkflow(context.Background(), wf, ExecuteOptions{
+		Registry:  reg,
+		Deps:      &ActionDeps{Search: searchGW, Media: mediaGW, Download: dlGW},
+		FromBegin: true,
+	})
+	if !res.Success {
+		t.Fatalf("媒体库覆盖拦截属于防护性跳过，工作流应成功: %+v", res)
+	}
+	if len(dlGW.reqs) != 1 {
+		t.Fatalf("应调用 DownloadSingle 1 次交由 .torrent 真实集号核验，实际=%d", len(dlGW.reqs))
+	}
+	if !dlGW.reqs[0].OnlyLack || len(dlGW.reqs[0].ExistingEpisodes) != 12 {
+		t.Fatalf("应透传 OnlyLack=true 与媒体库已有 12 集，实际 OnlyLack=%v ExistingEpisodes=%v", dlGW.reqs[0].OnlyLack, dlGW.reqs[0].ExistingEpisodes)
+	}
+	if res.ExecutionState == nil || len(res.ExecutionState.ActionCache["dl"]) != 1 {
+		t.Fatalf("媒体库覆盖跳过后应写入 action_cache 避免反复拉种，实际=%+v", res.ExecutionState)
+	}
+}

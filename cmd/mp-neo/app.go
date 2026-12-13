@@ -3444,11 +3444,31 @@ func (g *workflowDownloadGateway) DownloadSingle(ctx context.Context, req workfl
 		sub.TMDBID = m.TMDBID
 		sub.Poster = m.PosterPath
 		sub.Backdrop = m.BackdropPath
-		if m.Season != nil {
+		if m.Season != nil && *m.Season > 0 {
 			sub.Season = *m.Season
 		}
 	}
-	hash, err := g.dlAdapter.DispatchDownload(ctx, sub, *req.Torrent.TorrentInfo, "")
+	if sub.Season <= 0 && req.Torrent.MetaInfo != nil && req.Torrent.MetaInfo.BeginSeason != nil && *req.Torrent.MetaInfo.BeginSeason > 0 {
+		sub.Season = *req.Torrent.MetaInfo.BeginSeason
+	}
+	if sub.Season <= 0 && sub.Type == domain.MediaTypeTV {
+		sub.Season = 1
+	}
+	dispatchCtx := ctx
+	if req.OnlyLack && len(req.ExistingEpisodes) > 0 {
+		completedSet := make(map[int]bool, len(req.ExistingEpisodes))
+		for _, ep := range req.ExistingEpisodes {
+			if ep > 0 {
+				completedSet[ep] = true
+			}
+		}
+		if len(completedSet) > 0 {
+			dispatchCtx = chain.WithSubscribeDispatchMeta(ctx, chain.SubscribeDispatchMeta{
+				CompletedSet: completedSet,
+			})
+		}
+	}
+	hash, err := g.dlAdapter.DispatchDownload(dispatchCtx, sub, *req.Torrent.TorrentInfo, "")
 	if hash != "" && strings.TrimSpace(req.Labels) != "" && g.dlMgr != nil && (err == nil || errors.Is(err, chain.ErrTorrentAlreadyInDownloader)) {
 		tags := downloader.NormalizeTags([]string{req.Labels})
 		if len(tags) > 0 {

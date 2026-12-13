@@ -653,3 +653,71 @@ func TestDownloaderDispatcher_InterceptsAlreadyTransferredHash(t *testing.T) {
 		t.Fatalf("洗版模式应正常推送下载器 1 次，实际 added=%d", len(drv.opts))
 	}
 }
+
+func TestHasDownloadHashConflict_SeasonPackAfterEpisodeTransfers(t *testing.T) {
+	ctx := context.Background()
+	database, err := db.Open(ctx, db.Config{
+		Type:       "sqlite",
+		SQLitePath: filepath.Join(t.TempDir(), "conflict_season_pack.db"),
+	})
+	if err != nil {
+		t.Fatalf("open sqlite db: %v", err)
+	}
+	defer database.Close()
+
+	packHash := "1071024a985d1422ebb178f9a2e9cbe1ccbcda23"
+	epHash := "e8f15a166ad8f16bb1e197c8eeca8de463fa2c9d"
+
+	// 模拟真实线上场景：306121 无订阅，靠单集种子 epHash 整理入库，后来又下过整季包 packHash（因库已全，整季包未写 transferhistory）
+	if _, err := database.Exec(ctx, `
+		INSERT INTO downloadhistory (path, type, title, year, tmdbid, seasons, torrent_name, torrent_site, download_hash, date)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"/media/Raw/Anime/Kami.no.Shizuku.S01", "电视剧", "神之水滴", "2026", 306121, "S01",
+		"Kami no Shizuku S01 2026 1080p CR WEB-DL x264 AAC-ADWeb", "观众", packHash, "2026-09-26 15:32:01",
+	); err != nil {
+		t.Fatalf("insert downloadhistory: %v", err)
+	}
+	if _, err := NewDBTransferHistoryStore(database).InsertTransferHistory(ctx, &TransferHistoryRecord{
+		Src:          "/media/Raw/Anime/Kami.no.Shizuku.S01E24.mkv",
+		SrcStorage:   "local",
+		Dest:         "/media/link/Anime/神之水滴 (2026)/Season 01/S01E24.mkv",
+		DestStorage:  "local",
+		Mode:         "link",
+		Type:         "电视剧",
+		Title:        "神之水滴",
+		TMDBID:       306121,
+		Seasons:      "S01",
+		Episodes:     "E24",
+		DownloadHash: epHash,
+		Status:       true,
+		Date:         "2026-09-18 23:45:00",
+	}); err != nil {
+		t.Fatalf("insert transferhistory: %v", err)
+	}
+
+	// 新任务误识别成老日剧 18434 并携带同一 packHash 时，必须命中跨作品冲突拦截
+	conflict, conflictTMDB, err := hasDownloadHashConflictForOtherTMDB(ctx, database, packHash, 18434)
+	if err != nil {
+		t.Fatalf("hasDownloadHashConflictForOtherTMDB err: %v", err)
+	}
+	if !conflict || conflictTMDB != 306121 {
+		t.Fatalf("已通过单集入库的 tmdb-306121 合集 hash 必须拦截跨作品误识 18434，实际 conflict=%v conflictTMDB=%d", conflict, conflictTMDB)
+	}
+
+	// 未入库且无订阅的废弃历史 hash 仍不封锁
+	orphanHash := "ffffffffffffffffffffffffffffffffffffffff"
+	if _, err := database.Exec(ctx, `
+		INSERT INTO downloadhistory (path, type, title, year, tmdbid, seasons, torrent_name, torrent_site, download_hash, date)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"/media/Raw/Orphan", "电视剧", "孤立旧记录", "2020", 888888, "S01", "Orphan S01", "站点", orphanHash, "2026-09-01 00:00:00",
+	); err != nil {
+		t.Fatalf("insert orphan downloadhistory: %v", err)
+	}
+	conflictOrphan, _, err := hasDownloadHashConflictForOtherTMDB(ctx, database, orphanHash, 999999)
+	if err != nil {
+		t.Fatalf("check orphan err: %v", err)
+	}
+	if conflictOrphan {
+		t.Fatalf("无订阅且从未入库的孤立历史不应永久封锁重新识别")
+	}
+}
