@@ -1261,6 +1261,100 @@ func (s *Server) getImageProxyClient(ctx context.Context) *http.Client {
 	return notify.NewSSRFSafeHTTPClient(10*time.Second, false)
 }
 
+// isAllowedImageProxyDomain 检查图片代理目标 URL 是否符合 SECURITY_IMAGE_DOMAINS 白名单。
+// 未配置（为空）时默认放行（仅受 SSRF 校验保护）；配置非空列表时允许精确域名或子域名匹配，
+// 并自动放行当前配置的 TMDB_IMAGE_DOMAIN 以防误拦截媒体海报。
+func (s *Server) isAllowedImageProxyDomain(ctx context.Context, rawURL string) bool {
+	if s == nil || s.deps.Config == nil {
+		return true
+	}
+	raw, ok := s.deps.Config.GetRuntimeEnv(ctx, "SECURITY_IMAGE_DOMAINS")
+	if !ok || raw == nil {
+		return true
+	}
+	domains := parseSecurityImageDomains(raw)
+	if len(domains) == 0 {
+		return true
+	}
+	if tmdbImg := strings.TrimSpace(s.deps.Config.GetString(ctx, "TMDB_IMAGE_DOMAIN", "")); tmdbImg != "" {
+		domains = append(domains, tmdbImg)
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	if host == "" {
+		return false
+	}
+	for _, d := range domains {
+		cand := strings.ToLower(strings.TrimSpace(d))
+		cand = strings.TrimPrefix(cand, "https://")
+		cand = strings.TrimPrefix(cand, "http://")
+		if idx := strings.IndexByte(cand, '/'); idx >= 0 {
+			cand = cand[:idx]
+		}
+		if idx := strings.IndexByte(cand, ':'); idx >= 0 {
+			cand = cand[:idx]
+		}
+		cand = strings.TrimPrefix(cand, "*.")
+		cand = strings.TrimPrefix(cand, ".")
+		if cand == "" {
+			continue
+		}
+		if host == cand || strings.HasSuffix(host, "."+cand) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseSecurityImageDomains(raw any) []string {
+	switch v := raw.(type) {
+	case []string:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s := strings.TrimSpace(item); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		}
+		return out
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return nil
+		}
+		if strings.HasPrefix(trimmed, "[") {
+			var arr []string
+			if err := json.Unmarshal([]byte(trimmed), &arr); err == nil {
+				return parseSecurityImageDomains(arr)
+			}
+		}
+		parts := strings.FieldsFunc(trimmed, func(r rune) bool {
+			return r == ',' || r == ';' || r == '\n' || r == '\r'
+		})
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if s := strings.TrimSpace(p); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
 func (s *Server) handleSystemImageProxy(w http.ResponseWriter, r *http.Request) {
 	imgURL := strings.TrimSpace(r.URL.Query().Get("imgurl"))
 	if imgURL == "" {
@@ -1272,6 +1366,10 @@ func (s *Server) handleSystemImageProxy(w http.ResponseWriter, r *http.Request) 
 	}
 	if err := notify.ValidateExternalURL(r.Context(), imgURL, false); err != nil {
 		writeDetailError(w, http.StatusForbidden, "目标图片地址被安全策略拦截")
+		return
+	}
+	if !s.isAllowedImageProxyDomain(r.Context(), imgURL) {
+		writeDetailError(w, http.StatusForbidden, "目标图片域名不在安全图片白名单中")
 		return
 	}
 

@@ -271,3 +271,38 @@ func TestSubscribeDefaultRSSAndAPITokenHotUpdate(t *testing.T) {
 		t.Fatalf("maskSecrets=false 时应返回原文: got=%v / %v", projRaw["API_TOKEN"], projRaw["GITHUB_TOKEN"])
 	}
 }
+
+func TestDeprecatedRedisAndLegacyKeysAndPoolDefaults(t *testing.T) {
+	for _, k := range []string{
+		"CACHE_BACKEND_TYPE",
+		"CACHE_BACKEND_URL",
+		"AI_AGENT_ENABLE",
+		"LLM_API_KEY",
+		"BIG_MEMORY_MODE",
+		"DOH_ENABLE",
+		"DOH_RESOLVERS",
+		"LOG_BACKUP_COUNT",
+		"SITE_CIRCUIT_BREAKER_COOLDOWN",
+	} {
+		if !config.IsDeprecatedKey(k) {
+			t.Fatalf("废弃键 %s 应被 IsDeprecatedKey 拦截", k)
+		}
+	}
+
+	tmpDir := t.TempDir()
+	boot, err := config.LoadBootstrap(tmpDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if boot.DBPoolSize != 10 || boot.DBMaxOverflow != 20 {
+		t.Fatalf("PG 连接池默认值不符: pool=%d overflow=%d", boot.DBPoolSize, boot.DBMaxOverflow)
+	}
+	mgr := config.NewManager(boot, &memConfigStore{data: map[string]any{}})
+	proj, err := mgr.EnvProjection(context.Background(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proj["LOG_MAX_FILE_SIZE"] != 10 || proj["TRANSFER_THREADS"] != 2 {
+		t.Fatalf("运行期默认值不符: LOG_MAX_FILE_SIZE=%v TRANSFER_THREADS=%v", proj["LOG_MAX_FILE_SIZE"], proj["TRANSFER_THREADS"])
+	}
+}

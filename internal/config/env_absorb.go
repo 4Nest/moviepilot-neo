@@ -31,6 +31,8 @@ var defaultRuntimeEnv = map[string]any{
 	"COOKIECLOUD_HOST":    "https://movie-pilot.org/cookiecloud",
 	"COOKIECLOUD_INTERVAL":      1440,
 	"LOG_LEVEL":                 "INFO",
+	"LOG_MAX_FILE_SIZE":         10,
+	"TRANSFER_THREADS":          2,
 	"PROXY_HOST":                "",
 	"SUBSCRIBE_MODE":            "rss",
 	"SUBSCRIBE_SEARCH_INTERVAL": 24,

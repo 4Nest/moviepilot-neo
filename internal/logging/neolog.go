@@ -521,6 +521,7 @@ type Manager struct {
 	cfg            Config
 	scopesDir      string
 	defaultLevel   slog.Level
+	rotateMaxBytes atomic.Int64
 	nextSeq        atomic.Int64
 	nextSubID      atomic.Uint64
 	nextRotSeq     atomic.Uint64
@@ -616,6 +617,7 @@ func NewManager(cfg Config) (*Manager, error) {
 		subs:            make(map[uint64]*logSubscriber),
 		stopCh:          make(chan struct{}),
 	}
+	m.rotateMaxBytes.Store(cfg.RotateMaxBytes)
 
 	m.loadAckState()
 	m.initDiskAndSeedSeq()
@@ -1195,12 +1197,42 @@ func (m *Manager) writeScopeLine(scope string, rec domain.LogRecord) {
 		if rec.Level == "ERROR" || w.buf.Buffered() >= writerBufSize {
 			_ = w.buf.Flush()
 		}
-		if w.written >= m.cfg.RotateMaxBytes {
+		if w.written >= m.RotateMaxBytes() {
 			m.rotateLocked(scope, w)
 		}
 		w.mu.Unlock()
 		return
 	}
+}
+
+// SetRotateMaxBytes 运行期动态调整单活跃日志文件轮转阈值（字节，下限 1MB，上限 200MB）。
+func (m *Manager) SetRotateMaxBytes(bytes int64) {
+	if m == nil || bytes <= 0 {
+		return
+	}
+	const minBytes = 1 * 1024 * 1024
+	const maxBytes = 200 * 1024 * 1024
+	if bytes < minBytes {
+		bytes = minBytes
+	}
+	if bytes > maxBytes {
+		bytes = maxBytes
+	}
+	m.rotateMaxBytes.Store(bytes)
+}
+
+// RotateMaxBytes 返回当前生效的单活跃日志文件轮转阈值（字节）。
+func (m *Manager) RotateMaxBytes() int64 {
+	if m == nil {
+		return 10 * 1024 * 1024
+	}
+	if v := m.rotateMaxBytes.Load(); v > 0 {
+		return v
+	}
+	if m.cfg.RotateMaxBytes > 0 {
+		return m.cfg.RotateMaxBytes
+	}
+	return 10 * 1024 * 1024
 }
 
 // ClearScope 清空指定板块（或 scope=="all" 时清空全部板块）的内存环形缓冲区、突发折叠桶与磁盘活跃/归档日志文件，

@@ -149,6 +149,8 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 			sysLog.InfoContext(ctx, "已自动忽略历史废弃配置项", "deprecated_keys", report.IgnoredDeprecated)
 		}
 	}
+	// 4a. 启动时将 LOG_MAX_FILE_SIZE（MB）应用至 NeoLog v2 单文件轮转阈值
+	applyLogRotateSizeFromConfig(ctx, cfgMgr, logMgr)
 
 	// 5. 初始化 L1 通用设施（Cache / EventBus / KeyLock）与 Phase 2 识别/过滤/二级分类引擎
 	lruCache := cache.NewShardedLRU(4096, 16)
@@ -751,6 +753,14 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		case "TMDB_API_KEY", "Env:TMDB_API_KEY", "TMDB_API_DOMAIN", "Env:TMDB_API_DOMAIN",
 			"TMDB_IMAGE_DOMAIN", "Env:TMDB_IMAGE_DOMAIN", "TVDB_V4_API_KEY", "Env:TVDB_V4_API_KEY":
 			reloadMetadataLocked(c)
+		case "LOG_MAX_FILE_SIZE", "Env:LOG_MAX_FILE_SIZE":
+			applyLogRotateSizeFromConfig(c, cfgMgr, logMgr)
+		case "COOKIECLOUD_INTERVAL", "Env:COOKIECLOUD_INTERVAL":
+			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobCookieCloud, "COOKIECLOUD_INTERVAL", "", "")
+		case "SUBSCRIBE_RSS_INTERVAL", "Env:SUBSCRIBE_RSS_INTERVAL":
+			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeRefresh, "SUBSCRIBE_RSS_INTERVAL", "subscribe_rss_schedule", "subscribe_rss_interval")
+		case "SUBSCRIBE_SEARCH_INTERVAL", "Env:SUBSCRIBE_SEARCH_INTERVAL":
+			applyBuiltinIntervalOverrideHot(c, cfgMgr, database, sched, scheduler.JobSubscribeSearch, "SUBSCRIBE_SEARCH_INTERVAL", "subscribe_search_schedule", "subscribe_search_interval")
 		}
 	})
 
@@ -1341,7 +1351,75 @@ func registerBuiltinSchedulerJobs(
 			}
 		}
 	}
+	if cfg, disabled, mins := resolveBuiltinIntervalSetting(context.Background(), cfgMgr, database, "COOKIECLOUD_INTERVAL", "", ""); cfg {
+		if disabled {
+			overrides[scheduler.JobCookieCloud] = scheduler.BuiltinOverride{Disabled: true}
+		} else if mins > 0 {
+			if mins < 5 {
+				mins = 5
+			}
+			if trig, err := scheduler.NewIntervalTrigger(time.Duration(mins)*time.Minute, 0); err == nil {
+				overrides[scheduler.JobCookieCloud] = scheduler.BuiltinOverride{Trigger: trig}
+			}
+		}
+	}
 	_ = sched.RegisterBuiltins(handlers, overrides)
+}
+
+// applyLogRotateSizeFromConfig 读取 LOG_MAX_FILE_SIZE（MB）并热应用到 NeoLog 管理器。
+func applyLogRotateSizeFromConfig(ctx context.Context, cfgMgr *config.Manager, logMgr *logging.Manager) {
+	if cfgMgr == nil || logMgr == nil {
+		return
+	}
+	raw, ok := cfgMgr.GetRuntimeEnv(ctx, "LOG_MAX_FILE_SIZE")
+	if !ok || raw == nil {
+		return
+	}
+	var mb int64
+	switch v := raw.(type) {
+	case int:
+		mb = int64(v)
+	case int64:
+		mb = v
+	case float64:
+		mb = int64(v)
+	case string:
+		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+			mb = n
+		}
+	}
+	if mb > 0 {
+		logMgr.SetRotateMaxBytes(mb * 1024 * 1024)
+	}
+}
+
+// applyBuiltinIntervalOverrideHot 根据运行期间隔配置热更新调度器中对应内置任务的触发器。
+func applyBuiltinIntervalOverrideHot(
+	ctx context.Context,
+	cfgMgr *config.Manager,
+	database *db.DB,
+	sched *scheduler.Scheduler,
+	jobID, envKey, strategyScheduleKey, strategyIntervalKey string,
+) {
+	if sched == nil {
+		return
+	}
+	cfg, disabled, mins := resolveBuiltinIntervalSetting(ctx, cfgMgr, database, envKey, strategyScheduleKey, strategyIntervalKey)
+	if !cfg {
+		return
+	}
+	if disabled {
+		sched.UpdateJobTrigger(jobID, nil)
+		return
+	}
+	if mins > 0 {
+		if jobID == scheduler.JobCookieCloud && mins < 5 {
+			mins = 5
+		}
+		if trig, err := scheduler.NewIntervalTrigger(time.Duration(mins)*time.Minute, 0); err == nil {
+			sched.UpdateJobTrigger(jobID, trig)
+		}
+	}
 }
 
 func hasEnabledU115Storage(ctx context.Context, database *db.DB) bool {

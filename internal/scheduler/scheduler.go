@@ -291,6 +291,25 @@ func (s *Scheduler) Unregister(jobID string) bool {
 	return ok
 }
 
+// UpdateJobTrigger 热更新已注册定时任务的触发器或将其置为禁用（trig == nil 时仅允许手动触发）。
+func (s *Scheduler) UpdateJobTrigger(jobID string, trig Trigger) bool {
+	s.mu.Lock()
+	entry, ok := s.jobs[jobID]
+	if ok {
+		entry.trigger = trig
+		if trig != nil {
+			entry.nextRun = trig.Next(s.now())
+		} else {
+			entry.nextRun = time.Time{}
+		}
+	}
+	s.mu.Unlock()
+	if ok {
+		s.signalWakeup()
+	}
+	return ok
+}
+
 // WorkflowJobID 返回指定工作流在调度器中的规范 job_id。
 func WorkflowJobID(workflowID int64) string {
 	return fmt.Sprintf("workflow-%d", workflowID)

@@ -15,6 +15,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/chain"
@@ -1066,8 +1068,11 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		)
 	}
 
-	transferredFiles := 0
-	failedFiles := 0
+	var (
+		transferredFilesAtomic atomic.Int64
+		failedFilesAtomic      atomic.Int64
+		completedTorrents      atomic.Int64
+	)
 	// 批量预加载全部待整理种子的 transferhistory 查重状态与 downloadhistory 映射（2N 次全表扫 -> 2 次批量索引查）
 	var (
 		batchTransferStates map[string]db.TransferHashState
@@ -1090,8 +1095,11 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		}
 	}
 	// 跨种子内存正缓存：同批次相同 (type, tmdbid) 复用已刮削完整的 MediaInfo（绝不缓存 nil 失败结果）
+	var boundMediaMu sync.RWMutex
 	boundMediaCache := make(map[string]*domain.MediaInfo)
-	for idx, item := range queue {
+	transferThreads := resolveTransferThreads(ctx, deps.Config)
+
+	processTorrent := func(item pendingTorrent) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -1151,7 +1159,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				} else if deps.SubscribeChain != nil {
 					deps.SubscribeChain.ReleaseLeasesByHash(torHash)
 				}
-				continue
+				return nil
 			}
 		}
 
@@ -1248,7 +1256,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 					deps.Logger.WarnContext(ctx, "已完成种子缺少可整理视频文件，已释放租约", "hash", torHash, "name", item.tor.Name, "target", localTarget)
 				}
 			}
-			continue
+			return nil
 		}
 
 		// 信任绑定 TMDBID：覆盖「电视剧」「单文件电影」以及「多碟单电影原盘（DVD1..4/Disc1..3）」；
@@ -1272,7 +1280,10 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			if boundTMDBID <= 0 || deps.MediaChain == nil {
 				return nil
 			}
-			if cached, ok := boundMediaCache[boundCacheKey]; ok && cached != nil {
+			boundMediaMu.RLock()
+			cached, ok := boundMediaCache[boundCacheKey]
+			boundMediaMu.RUnlock()
+			if ok && cached != nil {
 				cp := *cached
 				return &cp
 			}
@@ -1293,7 +1304,9 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			if boundType != "" && boundType != domain.MediaTypeUnknown {
 				det.Type = boundType
 			}
+			boundMediaMu.Lock()
 			boundMediaCache[boundCacheKey] = det
+			boundMediaMu.Unlock()
 			cp := *det
 			return &cp
 		}
@@ -1317,6 +1330,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		usedBatchRelPaths := make(map[string]int, len(videoFiles))
 		usedBatchCompanions := make(map[string]bool, len(videoFiles)*2)
 		torrentTransferred := false
+		torrentFailed := 0
 		skippedReason := ""
 		var endBatchScope func()
 		if len(videoFiles) > 1 && deps.TransferChain != nil {
@@ -1567,13 +1581,14 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				TransferSource: "organize",
 			})
 			if terr != nil {
-				failedFiles++
+				torrentFailed++
+				failedFilesAtomic.Add(1)
 				if deps.Logger != nil {
 					deps.Logger.WarnContext(ctx, "自动整理文件失败", "file", filepath.Base(vf), "hash", torHash, "error", terr.Error())
 				}
 				continue
 			}
-			transferredFiles++
+			transferredFilesAtomic.Add(1)
 			torrentTransferred = true
 		}
 		if endBatchScope != nil {
@@ -1581,8 +1596,8 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		}
 
 		// 若整个种子未成功且仅在解析/路径阶段全部跳过（未走 Execute 落失败历史），补充失败历史防下轮巡检重复重试
-		if !torrentTransferred && failedFiles == 0 && skippedReason != "" && torHash != "" && deps.DB != nil && ctx.Err() == nil {
-			failedFiles++
+		if !torrentTransferred && torrentFailed == 0 && skippedReason != "" && torHash != "" && deps.DB != nil && ctx.Err() == nil {
+			failedFilesAtomic.Add(1)
 			_, _ = chain.NewDBTransferHistoryStore(deps.DB).InsertTransferHistory(ctx, &chain.TransferHistoryRecord{
 				Src:          localTarget,
 				SrcStorage:   "local",
@@ -1609,10 +1624,61 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			}
 		}
 
+		done := completedTorrents.Add(1)
 		if report != nil && len(queue) > 0 {
-			report(float64(idx+1)*100/float64(len(queue)), fmt.Sprintf("自动整理巡检中（已入库 %d 个文件）", transferredFiles), nil)
+			report(float64(done)*100/float64(len(queue)), fmt.Sprintf("自动整理巡检中（已入库 %d 个文件）", transferredFilesAtomic.Load()), nil)
+		}
+		return nil
+	}
+
+	if transferThreads <= 1 || len(queue) <= 1 {
+		for _, item := range queue {
+			if err := processTorrent(item); err != nil {
+				return err
+			}
+		}
+	} else {
+		workers := transferThreads
+		if workers > len(queue) {
+			workers = len(queue)
+		}
+		taskCh := make(chan pendingTorrent, len(queue))
+		for _, item := range queue {
+			taskCh <- item
+		}
+		close(taskCh)
+
+		var (
+			wg       sync.WaitGroup
+			firstErr atomic.Pointer[error]
+		)
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for item := range taskCh {
+					if ctx.Err() != nil {
+						return
+					}
+					if err := processTorrent(item); err != nil {
+						e := err
+						firstErr.CompareAndSwap(nil, &e)
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if ep := firstErr.Load(); ep != nil {
+			return *ep
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 	}
+
+	transferredFiles := int(transferredFilesAtomic.Load())
+	failedFiles := int(failedFilesAtomic.Load())
 
 	// 等待异步 EventTransferComplete 触发的订阅回消与归档全部落盘完成，杜绝紧随其后的订阅状态读到未收敛窗口
 	if deps.EventBus != nil && transferredFiles > 0 {
@@ -1651,6 +1717,38 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		report(100, summary, nil)
 	}
 	return nil
+}
+
+// resolveTransferThreads 读取运行期 TRANSFER_THREADS 并发整理协程数（范围 1-16，默认 2）。
+func resolveTransferThreads(ctx context.Context, cfgMgr *config.Manager) int {
+	const defaultThreads = 2
+	if cfgMgr == nil {
+		return defaultThreads
+	}
+	raw, ok := cfgMgr.GetRuntimeEnv(ctx, "TRANSFER_THREADS")
+	if !ok || raw == nil {
+		return defaultThreads
+	}
+	var n int
+	switch v := raw.(type) {
+	case int:
+		n = v
+	case int64:
+		n = int(v)
+	case float64:
+		n = int(v)
+	case string:
+		if parsed, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			n = parsed
+		}
+	}
+	if n < 1 {
+		return 1
+	}
+	if n > 16 {
+		return 16
+	}
+	return n
 }
 
 func collectLocalVideoFiles(localPath string) []string {

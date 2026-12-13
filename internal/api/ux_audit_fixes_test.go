@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/logging"
 )
@@ -97,5 +98,69 @@ func TestLogManagerRestartMonotonicSeqAndTimestampOrder(t *testing.T) {
 	}
 	if res.Items[0].Message != "second-run-1" {
 		t.Fatalf("最新日志应排在首位，实际=%q", res.Items[0].Message)
+	}
+}
+
+type staticCfgStore map[string]any
+
+func (s staticCfgStore) GetConfig(_ context.Context, key string) (any, bool, error) {
+	v, ok := s[key]
+	return v, ok, nil
+}
+func (s staticCfgStore) SetConfig(_ context.Context, key string, value any) error {
+	s[key] = value
+	return nil
+}
+func (s staticCfgStore) ListConfigs(_ context.Context) (map[string]any, error) {
+	return s, nil
+}
+
+func TestSecurityImageDomainsAndLogRotateHotUpdate(t *testing.T) {
+	ctx := context.Background()
+	store := staticCfgStore{
+		"Env:SECURITY_IMAGE_DOMAINS": []any{"doubanio.com", "https://lain.bgm.tv/pic"},
+		"Env:TMDB_IMAGE_DOMAIN":      "image.tmdb.org",
+	}
+	srv := &Server{
+		deps: Dependencies{
+			Config: config.NewManager(&config.BootstrapConfig{}, store),
+		},
+	}
+	if !srv.isAllowedImageProxyDomain(ctx, "https://img1.doubanio.com/view/photo/a.jpg") {
+		t.Fatalf("子域名 img1.doubanio.com 应命中 doubanio.com 白名单")
+	}
+	if !srv.isAllowedImageProxyDomain(ctx, "https://image.tmdb.org/t/p/w500/x.jpg") {
+		t.Fatalf("TMDB_IMAGE_DOMAIN 应自动放行")
+	}
+	if !srv.isAllowedImageProxyDomain(ctx, "https://lain.bgm.tv/pic/cover/a.jpg") {
+		t.Fatalf("带协议路径的白名单项应提取域名放行")
+	}
+	if srv.isAllowedImageProxyDomain(ctx, "https://evil-example.com/a.jpg") {
+		t.Fatalf("未在白名单内的域名应被拦截")
+	}
+
+	// 清空白名单时默认放行（交给 SSRF 校验）
+	store["Env:SECURITY_IMAGE_DOMAINS"] = []any{}
+	if !srv.isAllowedImageProxyDomain(ctx, "https://any-cdn.example.com/a.jpg") {
+		t.Fatalf("白名单为空时应默认放行")
+	}
+
+	// 验证 NeoLog SetRotateMaxBytes 热更新与边界钳位
+	mgr, err := logging.NewManager(logging.Config{LogDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close(ctx)
+	mgr.SetRotateMaxBytes(25 * 1024 * 1024)
+	if got := mgr.RotateMaxBytes(); got != 25*1024*1024 {
+		t.Fatalf("SetRotateMaxBytes 未生效: got=%d", got)
+	}
+	mgr.SetRotateMaxBytes(100)
+	if got := mgr.RotateMaxBytes(); got != 1*1024*1024 {
+		t.Fatalf("过小阈值应钳位为 1MB: got=%d", got)
+	}
+	mgr.SetRotateMaxBytes(999 * 1024 * 1024)
+	if got := mgr.RotateMaxBytes(); got != 200*1024*1024 {
+		t.Fatalf("过大阈值应钳位为 200MB: got=%d", got)
 	}
 }

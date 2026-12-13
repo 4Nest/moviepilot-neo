@@ -1234,9 +1234,7 @@ export function AdvancedSettingsModal({
       const nextForm = {
         GLOBAL_IMAGE_CACHE: Boolean(e.GLOBAL_IMAGE_CACHE),
         ADVANCED_MODE: Boolean(e.ADVANCED_MODE),
-        BIG_MEMORY_MODE: Boolean(e.BIG_MEMORY_MODE),
         DB_WAL_ENABLE: e.DB_WAL_ENABLE !== false,
-        AUTO_UPDATE_RESOURCE: e.AUTO_UPDATE_RESOURCE !== false,
         RECOGNIZE_SOURCE: e.RECOGNIZE_SOURCE || 'themoviedb',
         TMDB_API_DOMAIN: e.TMDB_API_DOMAIN || 'api.themoviedb.org',
         TMDB_IMAGE_DOMAIN: e.TMDB_IMAGE_DOMAIN || 'image.tmdb.org',
@@ -1246,8 +1244,6 @@ export function AdvancedSettingsModal({
         FANART_ENABLE: Boolean(e.FANART_ENABLE),
         PROXY_HOST: e.PROXY_HOST || '',
         GITHUB_PROXY: e.GITHUB_PROXY || '',
-        DOH_ENABLE: Boolean(e.DOH_ENABLE),
-        DOH_RESOLVERS: e.DOH_RESOLVERS || '1.1.1.1,8.8.8.8',
         SECURITY_IMAGE_DOMAINS: Array.isArray(e.SECURITY_IMAGE_DOMAINS)
           ? e.SECURITY_IMAGE_DOMAINS.join(', ')
           : e.SECURITY_IMAGE_DOMAINS || '',
@@ -1256,9 +1252,8 @@ export function AdvancedSettingsModal({
         DATA_CLEANUP_DOWNLOAD_HISTORY_DAYS: Number(e.DATA_CLEANUP_DOWNLOAD_HISTORY_DAYS || 180),
         DATA_CLEANUP_TRANSFER_HISTORY_DAYS: Number(e.DATA_CLEANUP_TRANSFER_HISTORY_DAYS || 1095),
         LOG_LEVEL: e.LOG_LEVEL || (e.DEBUG ? 'DEBUG' : 'INFO'),
-        LOG_MAX_FILE_SIZE: Number(e.LOG_MAX_FILE_SIZE || 20),
+        LOG_MAX_FILE_SIZE: Number(e.LOG_MAX_FILE_SIZE || 10),
         TRANSFER_THREADS: Number(e.TRANSFER_THREADS || 2),
-        PLUGIN_AUTO_RELOAD: Boolean(e.PLUGIN_AUTO_RELOAD),
       }
       setForm(nextForm)
       setBaselineFormJson(JSON.stringify(nextForm))
@@ -1344,16 +1339,6 @@ export function AdvancedSettingsModal({
                       label="高阶专业模式"
                       checked={Boolean(form.ADVANCED_MODE)}
                       onCheckedChange={v => setField('ADVANCED_MODE', v)}
-                    />
-                    <SettingSwitchTile
-                      label="大内存缓存模式"
-                      checked={Boolean(form.BIG_MEMORY_MODE)}
-                      onCheckedChange={v => setField('BIG_MEMORY_MODE', v)}
-                    />
-                    <SettingSwitchTile
-                      label="自动更新站点资源包"
-                      checked={Boolean(form.AUTO_UPDATE_RESOURCE)}
-                      onCheckedChange={v => setField('AUTO_UPDATE_RESOURCE', v)}
                     />
                   </div>
                 </>
@@ -1464,19 +1449,10 @@ export function AdvancedSettingsModal({
                       <Input value={form.GITHUB_PROXY || ''} onChange={e => setField('GITHUB_PROXY', e.target.value)} placeholder="https://ghproxy.net/" className="font-mono text-xs" />
                     </div>
                     <div className="sm:col-span-2">
-                      <Label>DoH DNS 解析器（逗号分隔）</Label>
-                      <Input value={form.DOH_RESOLVERS || ''} onChange={e => setField('DOH_RESOLVERS', e.target.value)} placeholder="1.1.1.1,8.8.8.8" className="font-mono text-xs" />
-                    </div>
-                    <div className="sm:col-span-2">
-                      <Label>安全图片白名单域名（逗号分隔）</Label>
+                      <Label>安全图片白名单域名（逗号分隔，留空不限域名）</Label>
                       <Input value={form.SECURITY_IMAGE_DOMAINS || ''} onChange={e => setField('SECURITY_IMAGE_DOMAINS', e.target.value)} placeholder="image.tmdb.org,img1.doubanio.com" className="font-mono text-xs" />
                     </div>
                   </div>
-                  <SettingSwitchTile
-                    label="启用 DoH 加密 DNS 解析"
-                    checked={Boolean(form.DOH_ENABLE)}
-                    onCheckedChange={v => setField('DOH_ENABLE', v)}
-                  />
                 </div>
               )}
 
@@ -1539,8 +1515,9 @@ export function AdvancedSettingsModal({
                       <Label>单文件滚动上限</Label>
                       <NumberInput
                         min={1}
+                        max={200}
                         unit="MB"
-                        value={form.LOG_MAX_FILE_SIZE ?? 20}
+                        value={form.LOG_MAX_FILE_SIZE ?? 10}
                         onValueChange={v => setField('LOG_MAX_FILE_SIZE', v)}
                       />
                     </div>
@@ -1572,11 +1549,6 @@ export function AdvancedSettingsModal({
                         onValueChange={v => setField('TRANSFER_THREADS', v)}
                       />
                     </div>
-                    <SettingSwitchTile
-                      label="插件热重载监听"
-                      checked={Boolean(form.PLUGIN_AUTO_RELOAD)}
-                      onCheckedChange={v => setField('PLUGIN_AUTO_RELOAD', v)}
-                    />
                   </div>
                 </div>
               )}
