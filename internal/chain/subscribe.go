@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
@@ -5065,10 +5066,36 @@ func isFieldAutoBackfilled(sub *SubscribeRecord, field string) bool {
 	return false
 }
 
+var (
+	reExplicitSpecialSeason = regexp.MustCompile(`(?i)\b(?:S00|Season[\s._-]*0+|SP\d*|Specials?|OVA|OAD)\b|特别篇|番外篇`)
+	subRegexCache           sync.Map // pat -> *regexp.Regexp
+	subRegexCacheSize       atomic.Int64
+)
+
+// compileCachedSubscribeRegex 缓存热路径动态正则，消除每次 RSS/搜索匹配重复编译开销。
+func compileCachedSubscribeRegex(pat string) (*regexp.Regexp, bool) {
+	if cached, ok := subRegexCache.Load(pat); ok {
+		if re, ok2 := cached.(*regexp.Regexp); ok2 && re != nil {
+			return re, true
+		}
+		return nil, false
+	}
+	re, err := regexp.Compile(pat)
+	if err != nil {
+		return nil, false
+	}
+	// 上限保护防止恶意或极高基数别名无限增长
+	if subRegexCacheSize.Load() < 4096 {
+		if _, loaded := subRegexCache.LoadOrStore(pat, re); !loaded {
+			subRegexCacheSize.Add(1)
+		}
+	}
+	return re, true
+}
+
 func textExplicitlyMentionsSeason(text string, season int) bool {
 	if season == 0 {
-		reSP := regexp.MustCompile(`(?i)\b(?:S00|Season[\s._-]*0+|SP\d*|Specials?|OVA|OAD)\b|特别篇|番外篇`)
-		return reSP.MatchString(text)
+		return reExplicitSpecialSeason.MatchString(text)
 	}
 	if season < 0 {
 		return true
@@ -5086,7 +5113,7 @@ func textExplicitlyMentionsSeason(text string, season int) bool {
 		patterns = append(patterns, fmt.Sprintf(`第\s*%s\s*[季部]`, cn))
 	}
 	for _, pat := range patterns {
-		if re, err := regexp.Compile(pat); err == nil && re.MatchString(text) {
+		if re, ok := compileCachedSubscribeRegex(pat); ok && re.MatchString(text) {
 			return true
 		}
 	}
@@ -5182,8 +5209,8 @@ func matchSubscribeRegex(pattern string, targets ...string) bool {
 	if p == "" {
 		return true
 	}
-	re, err := regexp.Compile("(?i)" + p)
-	if err != nil {
+	re, ok := compileCachedSubscribeRegex("(?i)" + p)
+	if !ok {
 		// 非法正则时降级为大小写不敏感子串匹配，避免崩溃或误杀
 		lowP := strings.ToLower(p)
 		for _, t := range targets {
@@ -5379,8 +5406,8 @@ func matchRSSTitleWithBoundary(title, kw string) bool {
 			quoted[i] = regexp.QuoteMeta(p)
 		}
 		pat := `(?i)(?:^|[^a-z0-9])` + strings.Join(quoted, `[\s._-]+`) + `(?:$|[^a-z0-9])`
-		re, err := regexp.Compile(pat)
-		if err != nil {
+		re, ok := compileCachedSubscribeRegex(pat)
+		if !ok {
 			return false
 		}
 		return re.MatchString(lowTitle)
@@ -5933,7 +5960,7 @@ func (c *SubscribeChain) normalizeSelfTitleVariant(
 	maskedDesc := tor.Description
 	replaced := false
 	for _, alias := range aliases {
-		if re, err := regexp.Compile("(?i)" + regexp.QuoteMeta(alias)); err == nil {
+		if re, ok := compileCachedSubscribeRegex("(?i)" + regexp.QuoteMeta(alias)); ok {
 			nt := re.ReplaceAllString(maskedTitle, " ")
 			nd := re.ReplaceAllString(maskedDesc, " ")
 			if nt != maskedTitle || nd != maskedDesc {

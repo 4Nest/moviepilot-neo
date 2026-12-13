@@ -66,19 +66,145 @@ type SearchRequest struct {
 	Filter             domain.TorrentFilter
 }
 
-// SearchEngine 执行「跨站并发 × 单站严格顺序翻页早停 × 多关键词命中早停 × 双键去重 × SSE 推流」。
+type siteSearchCacheEntry struct {
+	res       SpiderResult
+	expiresAt time.Time
+}
+
+type siteSearchFlight struct {
+	done chan struct{}
+	res  SpiderResult
+	err  error
+}
+
+// SearchEngine 执行「跨站并发 × 单站限流信号量 × 短期结果缓存与 Singleflight 合并 × 429 外层即停 × 双键去重 × SSE 推流」。
 type SearchEngine struct {
 	spiders  *SpiderRegistry
 	sentinel *SiteHealthSentinel
 	logger   *slog.Logger
+
+	siteSemMu   sync.Mutex
+	siteSems    map[string]chan struct{}
+	cacheMu     sync.RWMutex
+	searchCache map[string]siteSearchCacheEntry
+	flightMu    sync.Mutex
+	flights     map[string]*siteSearchFlight
 }
 
 // NewSearchEngine 创建聚合搜索引擎。
 func NewSearchEngine(spiders *SpiderRegistry, sentinel *SiteHealthSentinel) *SearchEngine {
 	return &SearchEngine{
-		spiders:  spiders,
-		sentinel: sentinel,
+		spiders:     spiders,
+		sentinel:    sentinel,
+		siteSems:    make(map[string]chan struct{}),
+		searchCache: make(map[string]siteSearchCacheEntry),
+		flights:     make(map[string]*siteSearchFlight),
 	}
+}
+
+func (e *SearchEngine) acquireSiteSlot(ctx context.Context, domainKey string) (func(), error) {
+	key := strings.ToLower(strings.TrimSpace(domainKey))
+	if key == "" {
+		return func() {}, nil
+	}
+	e.siteSemMu.Lock()
+	if e.siteSems == nil {
+		e.siteSems = make(map[string]chan struct{})
+	}
+	sem, ok := e.siteSems[key]
+	if !ok {
+		// 每个站点域名独立限并发 2，彻底防止并发订阅/多工作流瞬间击穿站点风控
+		sem = make(chan struct{}, 2)
+		e.siteSems[key] = sem
+	}
+	e.siteSemMu.Unlock()
+
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// cachedSearchSite 对单站单关键词单页搜索提供 120s 短期内存缓存与并发 singleflight 合并（仅缓存成功结果，绝不缓存错误）。
+func (e *SearchEngine) cachedSearchSite(ctx context.Context, site *ResolvedSite, kw string, mtype domain.MediaType, category string, page int) (SpiderResult, error) {
+	if e == nil || e.spiders == nil || site == nil {
+		return SpiderResult{}, fmt.Errorf("搜索蜘蛛未初始化")
+	}
+	cacheKey := fmt.Sprintf("%d|%s|%s|%s|%s|%d", site.Runtime.ID, strings.ToLower(site.Def.Domain), strings.ToLower(strings.TrimSpace(kw)), string(mtype), strings.TrimSpace(category), page)
+
+	now := time.Now()
+	e.cacheMu.RLock()
+	if ent, ok := e.searchCache[cacheKey]; ok && now.Before(ent.expiresAt) {
+		e.cacheMu.RUnlock()
+		return ent.res, nil
+	}
+	e.cacheMu.RUnlock()
+
+	e.flightMu.Lock()
+	if e.flights == nil {
+		e.flights = make(map[string]*siteSearchFlight)
+	}
+	if fl, ok := e.flights[cacheKey]; ok {
+		e.flightMu.Unlock()
+		select {
+		case <-fl.done:
+			return fl.res, fl.err
+		case <-ctx.Done():
+			return SpiderResult{}, ctx.Err()
+		}
+	}
+	fl := &siteSearchFlight{done: make(chan struct{})}
+	e.flights[cacheKey] = fl
+	e.flightMu.Unlock()
+
+	defer func() {
+		e.flightMu.Lock()
+		delete(e.flights, cacheKey)
+		e.flightMu.Unlock()
+		close(fl.done)
+	}()
+
+	release, err := e.acquireSiteSlot(ctx, site.Def.Domain)
+	if err != nil {
+		fl.err = err
+		return SpiderResult{}, err
+	}
+	defer release()
+
+	res, err := e.spiders.SearchSite(ctx, site, kw, mtype, category, page)
+	fl.res = res
+	fl.err = err
+	if err == nil && !res.AuthFailed {
+		e.cacheMu.Lock()
+		if e.searchCache == nil {
+			e.searchCache = make(map[string]siteSearchCacheEntry)
+		}
+		if len(e.searchCache) >= 512 {
+			// 惰性清理过期项，防止无界增长
+			cutoff := time.Now()
+			for k, v := range e.searchCache {
+				if cutoff.After(v.expiresAt) {
+					delete(e.searchCache, k)
+				}
+			}
+			if len(e.searchCache) >= 512 {
+				for k := range e.searchCache {
+					delete(e.searchCache, k)
+					if len(e.searchCache) < 384 {
+						break
+					}
+				}
+			}
+		}
+		e.searchCache[cacheKey] = siteSearchCacheEntry{
+			res:       res,
+			expiresAt: time.Now().Add(120 * time.Second),
+		}
+		e.cacheMu.Unlock()
+	}
+	return res, err
 }
 
 // SetLogger 注入搜索板块结构化日志记录器（由 L4 装配 ScopeSearch）。
@@ -384,6 +510,7 @@ func (e *SearchEngine) searchSingleSite(ctx context.Context, site *ResolvedSite,
 	var collected []SearchResultItem
 	anySuccess := false
 
+kwLoop:
 	for _, kw := range keywords {
 		if ctx.Err() != nil {
 			break
@@ -396,17 +523,17 @@ func (e *SearchEngine) searchSingleSite(ctx context.Context, site *ResolvedSite,
 		qualifiedHitsForKeyword := 0
 		for page := 0; page < req.MaxPagesPerSite; page++ {
 			if ctx.Err() != nil {
-				break
+				break kwLoop
 			}
-			res, err := e.spiders.SearchSite(ctx, site, kw, req.MediaType, req.Category, page)
+			res, err := e.cachedSearchSite(ctx, site, kw, req.MediaType, req.Category, page)
 			if err != nil {
 				out.errMsg = err.Error()
 				out.authFailed = res.AuthFailed
+				reason := classifySiteSearchError(err, res.AuthFailed)
 				if e.sentinel != nil {
 					e.sentinel.RecordFailure(ctx, site.Def.Domain, err.Error(), res.AuthFailed)
 				}
 				if e.logger != nil {
-					reason := classifySiteSearchError(err, res.AuthFailed)
 					e.logger.WarnContext(ctx, fmt.Sprintf("站点[%s]搜索异常：%s", siteName, reason),
 						"site", siteName,
 						"domain", site.Def.Domain,
@@ -418,7 +545,11 @@ func (e *SearchEngine) searchSingleSite(ctx context.Context, site *ResolvedSite,
 						"error", err.Error(),
 					)
 				}
-				break // 出错立即停止当前站翻页
+				// 遇到限流(429)/认证失效/风控挑战/超时连接故障，立即中止当前站全部剩余关键词（彻底杜绝 429 续轰雪崩）
+				if res.AuthFailed || reason == "rate_limited" || reason == "challenge_blocked" || reason == "auth_failed" || reason == "circuit_open" {
+					break kwLoop
+				}
+				break // 其他单关键词错误停止翻页
 			}
 			anySuccess = true
 			out.pagesFetched++

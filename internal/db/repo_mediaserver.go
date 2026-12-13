@@ -176,76 +176,130 @@ func (d *DB) QueryRecentTransferPresence(
 	return out, rows.Err()
 }
 
-// UpsertMediaServerItems 将媒体服务器条目批量安全 upsert 至 mediaserveritem（PG17 json/integer 与 SQLite 双兼容）。
+// UpsertMediaServerItems 将媒体服务器条目按每批 200 行 multi-row 批量安全 upsert 至 mediaserveritem，
+// 并带变更保护（PG: IS DISTINCT FROM / SQLite: IS NOT），零变更条目零 WAL 写放大、零死元组。
 func (d *DB) UpsertMediaServerItems(ctx context.Context, items []MediaServerItemRow) error {
 	if d == nil || len(items) == 0 {
 		return nil
 	}
 	nowStr := time.Now().Format("2006-01-02 15:04:05")
-	q := `INSERT INTO mediaserveritem (
-		server, library, item_id, item_type, title, original_title, year,
-		tmdbid, imdbid, tvdbid, path, seasoninfo, note, lst_mod_date
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-	ON CONFLICT (server, item_id) DO UPDATE SET
-		library = excluded.library,
-		item_type = excluded.item_type,
-		title = excluded.title,
-		original_title = excluded.original_title,
-		year = excluded.year,
-		tmdbid = excluded.tmdbid,
-		imdbid = excluded.imdbid,
-		tvdbid = excluded.tvdbid,
-		path = excluded.path,
-		seasoninfo = excluded.seasoninfo,
-		lst_mod_date = excluded.lst_mod_date`
+	// 过滤有效条目并去重 (server, item_id)，避免同批 multi-row INSERT 触发 PG "ON CONFLICT DO UPDATE command cannot affect row a second time"
+	valid := make([]MediaServerItemRow, 0, len(items))
+	idxByKey := make(map[string]int, len(items))
+	for _, it := range items {
+		srv := strings.TrimSpace(it.Server)
+		iid := strings.TrimSpace(it.ItemID)
+		if srv == "" || iid == "" {
+			continue
+		}
+		key := srv + "\x00" + iid
+		if prevIdx, exists := idxByKey[key]; exists {
+			valid[prevIdx] = it
+		} else {
+			idxByKey[key] = len(valid)
+			valid = append(valid, it)
+		}
+	}
+	if len(valid) == 0 {
+		return nil
+	}
 
+	diffCond := `mediaserveritem.library IS NOT excluded.library
+		OR mediaserveritem.item_type IS NOT excluded.item_type
+		OR mediaserveritem.title IS NOT excluded.title
+		OR mediaserveritem.original_title IS NOT excluded.original_title
+		OR mediaserveritem.year IS NOT excluded.year
+		OR mediaserveritem.tmdbid IS NOT excluded.tmdbid
+		OR mediaserveritem.imdbid IS NOT excluded.imdbid
+		OR mediaserveritem.tvdbid IS NOT excluded.tvdbid
+		OR mediaserveritem.path IS NOT excluded.path
+		OR mediaserveritem.seasoninfo IS NOT excluded.seasoninfo`
+	if d.Dialect == DialectPostgres {
+		diffCond = `mediaserveritem.library IS DISTINCT FROM excluded.library
+		OR mediaserveritem.item_type IS DISTINCT FROM excluded.item_type
+		OR mediaserveritem.title IS DISTINCT FROM excluded.title
+		OR mediaserveritem.original_title IS DISTINCT FROM excluded.original_title
+		OR mediaserveritem.year IS DISTINCT FROM excluded.year
+		OR mediaserveritem.tmdbid IS DISTINCT FROM excluded.tmdbid
+		OR mediaserveritem.imdbid IS DISTINCT FROM excluded.imdbid
+		OR mediaserveritem.tvdbid IS DISTINCT FROM excluded.tvdbid
+		OR mediaserveritem.path IS DISTINCT FROM excluded.path
+		OR mediaserveritem.seasoninfo::text IS DISTINCT FROM excluded.seasoninfo::text`
+	}
+
+	const batchSize = 200
 	return d.WithTx(ctx, func(tx *Tx) error {
-		for _, it := range items {
-			if strings.TrimSpace(it.Server) == "" || strings.TrimSpace(it.ItemID) == "" {
-				continue
+		for start := 0; start < len(valid); start += batchSize {
+			end := start + batchSize
+			if end > len(valid) {
+				end = len(valid)
 			}
-			seasonJSON := "{}"
-			if len(it.SeasonInfo) > 0 {
-				m := make(map[string][]int, len(it.SeasonInfo))
-				for s, eps := range it.SeasonInfo {
-					m[strconv.Itoa(s)] = eps
+			chunk := valid[start:end]
+			placeholders := make([]string, len(chunk))
+			args := make([]any, 0, len(chunk)*14)
+			for i, it := range chunk {
+				placeholders[i] = "(?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+				seasonJSON := "{}"
+				if len(it.SeasonInfo) > 0 {
+					m := make(map[string][]int, len(it.SeasonInfo))
+					for s, eps := range it.SeasonInfo {
+						m[strconv.Itoa(s)] = eps
+					}
+					if raw, err := json.Marshal(m); err == nil {
+						seasonJSON = string(raw)
+					}
 				}
-				if raw, err := json.Marshal(m); err == nil {
-					seasonJSON = string(raw)
+				var tmdbArg any
+				if it.TMDBID > 0 {
+					tmdbArg = it.TMDBID
 				}
-			}
-			var tmdbArg any
-			if it.TMDBID > 0 {
-				tmdbArg = it.TMDBID
-			}
-			var tvdbArg any
-			if tv := strings.TrimSpace(it.TVDBID); tv != "" {
-				if n, err := strconv.Atoi(tv); err == nil {
-					tvdbArg = n
-				} else if d.Dialect != DialectPostgres {
-					tvdbArg = tv
+				var tvdbArg any
+				if tv := strings.TrimSpace(it.TVDBID); tv != "" {
+					if n, err := strconv.Atoi(tv); err == nil {
+						tvdbArg = n
+					} else if d.Dialect != DialectPostgres {
+						tvdbArg = tv
+					}
 				}
+				modDate := strings.TrimSpace(it.LstModDate)
+				if modDate == "" {
+					modDate = nowStr
+				}
+				args = append(args,
+					strings.TrimSpace(it.Server),
+					strings.TrimSpace(it.Library),
+					strings.TrimSpace(it.ItemID),
+					strings.TrimSpace(it.ItemType),
+					strings.TrimSpace(it.Title),
+					strings.TrimSpace(it.OriginalTitle),
+					strings.TrimSpace(it.Year),
+					tmdbArg,
+					strings.ToLower(strings.TrimSpace(it.IMDBID)),
+					tvdbArg,
+					strings.TrimSpace(it.Path),
+					seasonJSON,
+					"{}",
+					modDate,
+				)
 			}
-			modDate := strings.TrimSpace(it.LstModDate)
-			if modDate == "" {
-				modDate = nowStr
-			}
-			if _, err := tx.Exec(ctx, q,
-				strings.TrimSpace(it.Server),
-				strings.TrimSpace(it.Library),
-				strings.TrimSpace(it.ItemID),
-				strings.TrimSpace(it.ItemType),
-				strings.TrimSpace(it.Title),
-				strings.TrimSpace(it.OriginalTitle),
-				strings.TrimSpace(it.Year),
-				tmdbArg,
-				strings.TrimSpace(it.IMDBID),
-				tvdbArg,
-				strings.TrimSpace(it.Path),
-				seasonJSON,
-				"{}",
-				modDate,
-			); err != nil {
+			q := `INSERT INTO mediaserveritem (
+				server, library, item_id, item_type, title, original_title, year,
+				tmdbid, imdbid, tvdbid, path, seasoninfo, note, lst_mod_date
+			) VALUES ` + strings.Join(placeholders, ",") + `
+			ON CONFLICT (server, item_id) DO UPDATE SET
+				library = excluded.library,
+				item_type = excluded.item_type,
+				title = excluded.title,
+				original_title = excluded.original_title,
+				year = excluded.year,
+				tmdbid = excluded.tmdbid,
+				imdbid = excluded.imdbid,
+				tvdbid = excluded.tvdbid,
+				path = excluded.path,
+				seasoninfo = excluded.seasoninfo,
+				lst_mod_date = excluded.lst_mod_date
+			WHERE ` + diffCond
+			if _, err := tx.Exec(ctx, q, args...); err != nil {
 				return err
 			}
 		}

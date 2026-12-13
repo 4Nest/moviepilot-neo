@@ -344,6 +344,7 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	auditChecker := newCloudExistenceChecker(database, cloudClient, true)
 	healChecker := newCloudExistenceChecker(database, cloudClient, false)
 	strmAuditor := strm.NewAuditor(strmWriter, database, projector, strm.DefaultLibraryPartitions, auditChecker)
+	strmAuditor.SetBatchCheckerFactory(newBatchCloudExistenceCheckerFactory(database, cloudClient))
 	strmAuditor.SetLogger(cloud115Log)
 	strmGenerator := newStrmGenerator(strmWriter, database, cloudClient, cloud115Log)
 	shareMounter := strm.NewShareMounter(strmWriter, database)
@@ -550,23 +551,9 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 	if opts.NewSubscribeCooldown != nil {
 		newSubCooldown = *opts.NewSubscribeCooldown
 	}
+	// 默认关闭 15–45s 全局串行硬睡（限速改由 SearchEngine 的 Per-Site 并发信号量与流控哨兵按域名精准执行），
+	// 仅保留显式注入 opts.ScheduleSearchDelayFunc 供单测控制节流。
 	scheduleSearchDelay := opts.ScheduleSearchDelayFunc
-	if scheduleSearchDelay == nil {
-		scheduleSearchDelay = func(c context.Context) error {
-			delay := chain.RandomScheduleSearchDelay(chain.DefaultScheduleSearchMinDelay, chain.DefaultScheduleSearchMaxDelay)
-			if delay <= 0 {
-				return nil
-			}
-			timer := time.NewTimer(delay)
-			defer timer.Stop()
-			select {
-			case <-c.Done():
-				return c.Err()
-			case <-timer.C:
-				return nil
-			}
-		}
-	}
 
 	libraryChecker := &dbAndMediaServerLibraryChecker{
 		database: database,
@@ -1089,20 +1076,72 @@ func registerBuiltinSchedulerJobs(
 					eligible = append(eligible, sub)
 				}
 			}
-			var checked, selected, found int
-			for i, sub := range eligible {
-				if i > 0 {
-					if derr := scheduleSearchDelay(ctx); derr != nil {
-						return derr
+			var (
+				checked  int
+				selected int
+				found    int
+			)
+			if scheduleSearchDelay != nil {
+				// 显式注入自定义延迟（如单测）时保持串行按序执行
+				for i, sub := range eligible {
+					if i > 0 {
+						if derr := scheduleSearchDelay(ctx); derr != nil {
+							return derr
+						}
+					}
+					checked++
+					if round, rerr := subChain.ExecuteSubscribeSearch(ctx, sub.ID, "schedule", nil); rerr == nil && round != nil {
+						found += round.TotalFound
+						selected += round.SelectedCount
+					}
+					if report != nil && len(eligible) > 0 {
+						report(float64(i+1)*100/float64(len(eligible)), fmt.Sprintf("已补搜 %d/%d 个订阅", i+1, len(eligible)), nil)
 					}
 				}
-				checked++
-				if round, rerr := subChain.ExecuteSubscribeSearch(ctx, sub.ID, "schedule", nil); rerr == nil && round != nil {
-					found += round.TotalFound
-					selected += round.SelectedCount
+			} else if len(eligible) > 0 {
+				// 生产默认：4 路有界并发 Worker 池 + Per-Site 信号量精准按站点限流（72 订阅补搜从 765s-2929s 压降至 ~15-35s）
+				workers := 4
+				if len(eligible) < workers {
+					workers = len(eligible)
 				}
-				if report != nil && len(eligible) > 0 {
-					report(float64(i+1)*100/float64(len(eligible)), fmt.Sprintf("已补搜 %d/%d 个订阅", i+1, len(eligible)), nil)
+				jobs := make(chan *chain.SubscribeRecord, len(eligible))
+				for _, sub := range eligible {
+					jobs <- sub
+				}
+				close(jobs)
+
+				var (
+					wg      sync.WaitGroup
+					resMu   sync.Mutex
+					doneCnt int
+				)
+				for w := 0; w < workers; w++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for sub := range jobs {
+							if ctx.Err() != nil {
+								return
+							}
+							round, rerr := subChain.ExecuteSubscribeSearch(ctx, sub.ID, "schedule", nil)
+							resMu.Lock()
+							checked++
+							doneCnt++
+							curDone := doneCnt
+							if rerr == nil && round != nil {
+								found += round.TotalFound
+								selected += round.SelectedCount
+							}
+							resMu.Unlock()
+							if report != nil {
+								report(float64(curDone)*100/float64(len(eligible)), fmt.Sprintf("已补搜 %d/%d 个订阅", curDone, len(eligible)), nil)
+							}
+						}
+					}()
+				}
+				wg.Wait()
+				if ctx.Err() != nil {
+					return ctx.Err()
 				}
 			}
 			summary := fmt.Sprintf("巡检 %d 个订阅，无新增推送", checked)

@@ -66,16 +66,34 @@ type AuditReport struct {
 	Partitions []PartitionAuditSummary `json:"partitions"`
 }
 
+// AuditBatchStrmLoader 可选批量预加载接口（由 internal/db.DB 实现），用于将全盘审计的 3.55 万次单条 SQL 压缩为 1 次批量加载。
+type AuditBatchStrmLoader interface {
+	LoadAllStrmRecords(ctx context.Context) ([]domain.StrmRecord, error)
+}
+
+// CloudExistenceCheckerFactory 为单次全盘审计动态构建带内存批量快照的云端存在性校验器（1 次 SQL 替代 3.55 万次查询）。
+type CloudExistenceCheckerFactory func(ctx context.Context) CloudExistenceChecker
+
 // Auditor 实现多根目录 + 子库分区死链审计（StrmAudit）与漂移 pick_code 自愈。
 type Auditor struct {
-	mu         sync.RWMutex
-	writer     *Writer
-	store      domain.StrmMetaStore
-	projector  domain.PathProjector
-	extraRoots []string
-	partitions []string
-	checker    CloudExistenceChecker
-	logger     *slog.Logger
+	mu             sync.RWMutex
+	writer         *Writer
+	store          domain.StrmMetaStore
+	projector      domain.PathProjector
+	extraRoots     []string
+	partitions     []string
+	checker        CloudExistenceChecker
+	checkerFactory CloudExistenceCheckerFactory
+	logger         *slog.Logger
+}
+
+// SetBatchCheckerFactory 注入批量预加载云端缓存校验工厂（将单次全盘审计的数万次云端缓存查询压缩为 1 次 SQL）。
+func (a *Auditor) SetBatchCheckerFactory(fn CloudExistenceCheckerFactory) {
+	if a != nil {
+		a.mu.Lock()
+		a.checkerFactory = fn
+		a.mu.Unlock()
+	}
 }
 
 // SetLogger 注入 STRM 审计结构化日志记录器。
@@ -193,6 +211,26 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 	}
 
 	var walkErrFinal error
+	// 批量预加载全部 strm_record 至内存 Map（1 条 SQL 消除 3.55 万次 GetStrmByPath N+1 查询）
+	var batchStrmMap map[string]*domain.StrmRecord
+	if loader, ok := a.store.(AuditBatchStrmLoader); ok && loader != nil {
+		if allRecs, lerr := loader.LoadAllStrmRecords(ctx); lerr == nil {
+			batchStrmMap = make(map[string]*domain.StrmRecord, len(allRecs))
+			for i := range allRecs {
+				recCopy := allRecs[i]
+				batchStrmMap[filepath.Clean(recCopy.StrmPath)] = &recCopy
+			}
+		}
+	}
+	a.mu.RLock()
+	factory := a.checkerFactory
+	a.mu.RUnlock()
+	if factory != nil {
+		if batchChk := factory(ctx); batchChk != nil {
+			checker = batchChk
+		}
+	}
+
 	seenPaths := make(map[string]bool)
 	for _, root := range scanRoots {
 		werr := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
@@ -227,7 +265,9 @@ func (a *Auditor) Run(ctx context.Context, dryRun bool) (*AuditReport, error) {
 			report.Partitions[pIdx].TotalStrm++
 
 			var rec *domain.StrmRecord
-			if a.store != nil {
+			if batchStrmMap != nil {
+				rec = batchStrmMap[cleanP]
+			} else if a.store != nil {
 				rec, _ = a.store.GetStrmByPath(ctx, p)
 			}
 			if rec == nil {

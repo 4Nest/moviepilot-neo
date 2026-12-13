@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/flosch/pongo2/v6"
@@ -428,6 +429,21 @@ func extractFieldValue(root *html.Node, fields map[string]FieldConfig, key strin
 	return applyFieldFilters(val, cfg.Filters)
 }
 
+var spiderFieldRegexCache sync.Map
+
+func compileSpiderFieldRegex(pat string) (*regexp.Regexp, bool) {
+	if cached, ok := spiderFieldRegexCache.Load(pat); ok {
+		re, ok2 := cached.(*regexp.Regexp)
+		return re, ok2 && re != nil
+	}
+	re, err := regexp.Compile(pat)
+	if err != nil {
+		return nil, false
+	}
+	spiderFieldRegexCache.Store(pat, re)
+	return re, true
+}
+
 func applyFieldFilters(val string, filters []FieldFilterConfig) string {
 	cur := strings.TrimSpace(val)
 	for _, f := range filters {
@@ -444,7 +460,7 @@ func applyFieldFilters(val string, filters []FieldFilterConfig) string {
 					grp = g
 				}
 			}
-			if re, err := regexp.Compile(pat); err == nil {
+			if re, ok := compileSpiderFieldRegex(pat); ok {
 				m := re.FindStringSubmatch(cur)
 				if grp >= 0 && grp < len(m) {
 					cur = m[grp]

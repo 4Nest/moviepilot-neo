@@ -12,12 +12,24 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 )
 
 const maxRSSBodyBytes = 8 * 1024 * 1024
+
+type rssConditionalEntry struct {
+	etag         string
+	lastModified string
+	items        []domain.TorrentInfo
+}
+
+var (
+	rssCondMu    sync.RWMutex
+	rssCondCache = make(map[string]rssConditionalEntry)
+)
 
 // FetchSiteRSS 拉取并解析单个站点的 RSS/Atom 订阅源（自动携带站点 Cookie/UA/Referer，防御 HTML 登录页误解析）。
 func FetchSiteRSS(ctx context.Context, client *http.Client, site *ResolvedSite) ([]domain.TorrentInfo, error) {
@@ -58,11 +70,28 @@ func FetchSiteRSS(ctx context.Context, client *http.Client, site *ResolvedSite) 
 	if ref := strings.TrimSpace(site.Runtime.URL); ref != "" {
 		req.Header.Set("Referer", ref)
 	}
+	// 条件请求（ETag / Last-Modified）：服务端返回 304 Not Modified 时零解析直接复用缓存，消除无新种时的全量 XML/词法解析
+	rssCondMu.RLock()
+	condEnt, hasCond := rssCondCache[rssURL]
+	rssCondMu.RUnlock()
+	if hasCond {
+		if condEnt.etag != "" {
+			req.Header.Set("If-None-Match", condEnt.etag)
+		}
+		if condEnt.lastModified != "" {
+			req.Header.Set("If-Modified-Since", condEnt.lastModified)
+		}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotModified && hasCond {
+		cp := make([]domain.TorrentInfo, len(condEnt.items))
+		copy(cp, condEnt.items)
+		return cp, nil
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("站点 %s RSS 返回 HTTP %d", site.Runtime.Name, resp.StatusCode)
 	}
@@ -79,7 +108,22 @@ func FetchSiteRSS(ctx context.Context, client *http.Client, site *ResolvedSite) 
 		!strings.Contains(headLower, "<rss") && !strings.Contains(headLower, "<feed") {
 		return nil, fmt.Errorf("站点 %s RSS 返回 HTML 页面（可能未登录或 RSS 链接误填）", site.Runtime.Name)
 	}
-	return ParseRSSStreamWithURL(bytes.NewReader(body), site, rssURL)
+	items, perr := ParseRSSStreamWithURL(bytes.NewReader(body), site, rssURL)
+	if perr == nil {
+		etag := strings.TrimSpace(resp.Header.Get("ETag"))
+		lm := strings.TrimSpace(resp.Header.Get("Last-Modified"))
+		if etag != "" || lm != "" {
+			cp := make([]domain.TorrentInfo, len(items))
+			copy(cp, items)
+			rssCondMu.Lock()
+			if len(rssCondCache) > 256 {
+				clear(rssCondCache)
+			}
+			rssCondCache[rssURL] = rssConditionalEntry{etag: etag, lastModified: lm, items: cp}
+			rssCondMu.Unlock()
+		}
+	}
+	return items, perr
 }
 
 // ParseRSSStream 流式解析 RSS 2.0 与 Atom 源，严格锁定条目直接子元素深度（depth == 2），

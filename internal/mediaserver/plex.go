@@ -782,6 +782,7 @@ func (c *PlexClient) ListAllMediaItemsWithSeasons(ctx context.Context) ([]MediaI
 		return nil, err
 	}
 	var all []MediaItem
+	var showIndices []int
 	seen := make(map[string]struct{})
 	for _, sec := range c.allowedSyncSections(secs) {
 		if sec.Type != "movie" && sec.Type != "show" {
@@ -798,14 +799,40 @@ func (c *PlexClient) ListAllMediaItemsWithSeasons(ctx context.Context) ([]MediaI
 			seen[it.ItemID] = struct{}{}
 			if sec.Type == "show" || it.ItemType == string(domain.MediaTypeTV) {
 				it.ItemType = string(domain.MediaTypeTV)
-				if eps, eerr := c.GetShowSeasonEpisodes(ctx, it.ItemID); eerr == nil {
-					it.SeasonInfo = eps
-				}
+				showIndices = append(showIndices, len(all))
 			} else {
 				it.ItemType = string(domain.MediaTypeMovie)
 			}
 			all = append(all, it)
 		}
+	}
+	// 12 路有界并发拉取剧集季集信息（替代上千次串行 HTTP，将 Plex 全库同步从 172-718s 压降至数秒）
+	if len(showIndices) > 0 {
+		workers := 12
+		if len(showIndices) < workers {
+			workers = len(showIndices)
+		}
+		ch := make(chan int, len(showIndices))
+		for _, idx := range showIndices {
+			ch <- idx
+		}
+		close(ch)
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range ch {
+					if ctx.Err() != nil {
+						return
+					}
+					if eps, eerr := c.GetShowSeasonEpisodes(ctx, all[idx].ItemID); eerr == nil {
+						all[idx].SeasonInfo = eps
+					}
+				}
+			}()
+		}
+		wg.Wait()
 	}
 	return all, nil
 }

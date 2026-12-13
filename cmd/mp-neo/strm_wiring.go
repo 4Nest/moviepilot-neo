@@ -118,6 +118,54 @@ func newCloudExistenceChecker(database *db.DB, cloudClient *cloud115.Client, cac
 	}
 }
 
+// newBatchCloudExistenceCheckerFactory 为全盘 STRM 审计构建批量预加载内存 Map 校验器：
+// 每次 RunAudit 启动时仅用 1 条 SQL 将 cloud_file_cache 载入内存双索引（byID / byPath），将 3.55 万次单条 SQL 降为 1 次。
+func newBatchCloudExistenceCheckerFactory(database *db.DB, cloudClient *cloud115.Client) strm.CloudExistenceCheckerFactory {
+	fallback := newCloudExistenceChecker(database, cloudClient, true)
+	return func(ctx context.Context) strm.CloudExistenceChecker {
+		if database == nil {
+			return fallback
+		}
+		rows, err := database.LoadAllCloudFileCache(ctx, "u115")
+		if err != nil {
+			return fallback
+		}
+		byID := make(map[string]string, len(rows))
+		byPath := make(map[string]string, len(rows))
+		for _, r := range rows {
+			if r.RemoteFileID != "" {
+				byID[r.RemoteFileID] = r.PickCode
+			}
+			if r.CloudPath != "" {
+				byPath[r.CloudPath] = r.PickCode
+			}
+		}
+		return func(c context.Context, rec *domain.StrmRecord) (bool, string, error) {
+			if rec == nil {
+				return false, "", nil
+			}
+			if rec.ShareCode != "" {
+				return true, rec.PickCode, nil
+			}
+			slug := rec.StorageSlug
+			if slug == "" || slug == "u115" {
+				if rec.RemoteFileID != "" {
+					if pc, ok := byID[rec.RemoteFileID]; ok {
+						return true, pc, nil
+					}
+				}
+				if rec.CloudPath != "" {
+					if pc, ok := byPath[rec.CloudPath]; ok {
+						return true, pc, nil
+					}
+				}
+			}
+			// 内存快照未命中时回退云端实时校验（仅占极少比例死链/漂移条目）
+			return fallback(c, rec)
+		}
+	}
+}
+
 func newStrmGenerator(writer *strm.Writer, database *db.DB, cloudClient *cloud115.Client, logger *slog.Logger) *strm.Generator {
 	lister := func(ctx context.Context, _ string, cid, cloudPath string) ([]strm.CloudEntry, error) {
 		if cloudClient == nil {
