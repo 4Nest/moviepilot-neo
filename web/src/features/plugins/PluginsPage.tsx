@@ -27,6 +27,7 @@ import {
   DropdownMenuTrigger,
   EmptyState,
   ProgressiveGrid,
+  QueryErrorState,
   SearchInput,
   Skeleton,
   Switch,
@@ -34,6 +35,7 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { assertApiSuccess } from '@/lib/api/assertSuccess'
 import {
   isPluginPendingGrant,
   listInstalledPlugins,
@@ -183,6 +185,7 @@ export default function PluginsPage() {
   const [search, setSearch] = useState('')
   const [stateFilter, setStateFilter] = useState<'all' | 'enabled' | 'disabled' | 'attention'>('all')
   const [togglingId, setTogglingId] = useState<string | null>(null)
+  const [reloadingId, setReloadingId] = useState<string | null>(null)
 
   // 插件源与安装抽屉
   const [registryDrawerOpen, setRegistryDrawerOpen] = useState(false)
@@ -201,39 +204,57 @@ export default function PluginsPage() {
   })
 
   const reloadMut = useMutation({
-    mutationFn: (id: string) => api.get(`plugin/reload/${encodeURIComponent(id)}`),
+    mutationFn: async (id: string) => {
+      setReloadingId(id)
+      const res = await api.get(`plugin/reload/${encodeURIComponent(id)}`)
+      return assertApiSuccess(res, '热重载插件失败，请查看插件日志后重试')
+    },
     onSuccess: (_, id) => {
       toast.success(`已重载 ${id}`)
       void queryClient.invalidateQueries({ queryKey: ['plugin'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '重载失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '热重载插件失败，请查看插件日志后重试'),
+    onSettled: () => setReloadingId(null),
   })
 
   const toggleMut = useMutation({
     mutationFn: async (plugin: InstalledPlugin) => {
       setTogglingId(plugin.id)
       const isRunning = plugin.enabled || plugin.running
-      return api.post(`plugin/${encodeURIComponent(plugin.id)}/${isRunning ? 'stop' : 'start'}`).catch(() =>
-        api.put(`plugin/${encodeURIComponent(plugin.id)}`, { state: !isRunning }),
-      )
+      const res = await api
+        .post(`plugin/${encodeURIComponent(plugin.id)}/${isRunning ? 'stop' : 'start'}`)
+        .catch(() => api.put(`plugin/${encodeURIComponent(plugin.id)}`, { state: !isRunning }))
+      return assertApiSuccess(res, isRunning ? '停用插件失败，请稍后重试' : '启用插件失败，请查看插件日志后重试')
     },
     onSuccess: (_, plugin) => {
       const wasRunning = plugin.enabled || plugin.running
       toast.success(wasRunning ? `已停用 ${plugin.name || plugin.id}` : `已启用 ${plugin.name || plugin.id}`)
       void queryClient.invalidateQueries({ queryKey: ['plugin'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '切换状态失败'),
+    onError: (err, plugin) => {
+      const wasRunning = plugin.enabled || plugin.running
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : wasRunning
+            ? '停用插件失败，请稍后重试'
+            : '启用插件失败，请查看插件日志后重试',
+      )
+    },
     onSettled: () => setTogglingId(null),
   })
 
   const resetMut = useMutation({
-    mutationFn: (id: string) => api.post(`plugin/${encodeURIComponent(id)}/reset`),
+    mutationFn: async (id: string) => {
+      const res = await api.post(`plugin/${encodeURIComponent(id)}/reset`)
+      return assertApiSuccess(res, '重置插件状态失败，请稍后重试')
+    },
     onSuccess: (_, id) => {
       toast.success(`已重置 ${id}`)
       setResetTarget(null)
       void queryClient.invalidateQueries({ queryKey: ['plugin'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '重置失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '重置插件状态失败，请稍后重试'),
   })
 
   const rollbackMut = useMutation({
@@ -347,6 +368,13 @@ export default function PluginsPage() {
             <Skeleton key={i} className="h-[144px] w-full rounded-xl" />
           ))}
         </ProgressiveGrid>
+      ) : listQ.isError ? (
+        <QueryErrorState
+          title="加载插件列表失败"
+          error={listQ.error}
+          onRetry={() => void listQ.refetch()}
+          retrying={listQ.isFetching}
+        />
       ) : filteredPlugins.length === 0 ? (
         <div className="mp-card">
           <EmptyState
@@ -447,9 +475,15 @@ export default function PluginsPage() {
                             <DropdownMenuSeparator />
                           </>
                         )}
-                        <DropdownMenuItem onSelect={() => reloadMut.mutate(plugin.id)}>
-                          <RefreshCw className="h-3.5 w-3.5" />
-                          热重载
+                        <DropdownMenuItem
+                          disabled={reloadingId === plugin.id}
+                          onSelect={() => {
+                            if (reloadingId === plugin.id) return
+                            reloadMut.mutate(plugin.id)
+                          }}
+                        >
+                          <RefreshCw className={cn('h-3.5 w-3.5', reloadingId === plugin.id && 'animate-spin')} />
+                          {reloadingId === plugin.id ? '重载中...' : '热重载'}
                         </DropdownMenuItem>
                         <DropdownMenuItem onSelect={() => openLogModal({ scope: `plugin:${plugin.id}` })}>
                           <ScrollText className="h-3.5 w-3.5" />

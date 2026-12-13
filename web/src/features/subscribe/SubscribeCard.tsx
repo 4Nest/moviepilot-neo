@@ -527,7 +527,7 @@ export function SubscribeCard({
                   title={stateMeta.isPaused ? '恢复订阅' : '暂停订阅'}
                   aria-label={stateMeta.isPaused ? '恢复订阅' : '暂停订阅'}
                   onClick={() => onToggleState(sub)}
-                  className="h-7 w-7 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer"
+                  className="h-7 w-7 mp-touch-target rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] cursor-pointer"
                 >
                   {stateMeta.isPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
                 </button>

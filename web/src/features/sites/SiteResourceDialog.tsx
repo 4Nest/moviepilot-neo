@@ -32,6 +32,7 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import type { SearchResultContext, SiteItem, SiteUserDataItem } from '@/lib/api/types'
 import { getPromotionInfo } from '@/features/search/torrentFilter'
 import { SiteFavicon, formatRatio, normalizeSiteResourceItem } from './siteHelpers'
@@ -524,13 +525,13 @@ export function SiteResourceDialog({
                 <table className="w-full table-fixed text-left border-collapse">
                   <thead className="sticky top-0 z-10 bg-[var(--bg-surface)] border-b border-[var(--mp-hairline)]">
                     <tr className="text-[11.5px] font-medium text-[var(--fg-muted)]">
-                      <th className="w-[42px] pl-5 pr-1 py-2.5">
+                      <th className="w-[36px] sm:w-[42px] pl-3 sm:pl-5 pr-1 py-2.5">
                         <Checkbox checked={allSelected} onCheckedChange={() => toggleAll()} aria-label="全选资源" />
                       </th>
                       <th className="px-3 py-2.5">资源标题与规格</th>
                       <th className="px-3 py-2.5 w-[104px] hidden md:table-cell">发布时间</th>
                       <th className="px-3 py-2.5 w-[124px] text-right hidden sm:table-cell">体积 / 做种</th>
-                      <th className="pl-2 pr-5 py-2.5 w-[128px] text-right">操作</th>
+                      <th className="pl-2 pr-3 sm:pr-5 py-2.5 w-[84px] sm:w-[128px] text-right">操作</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--mp-hairline)]">
@@ -561,7 +562,7 @@ export function SiteResourceDialog({
                             selected && 'bg-[var(--accent-soft)]/28',
                           )}
                         >
-                          <td className="pl-5 pr-1 py-3 align-middle">
+                          <td className="pl-3 sm:pl-5 pr-1 py-3 align-middle">
                             <Checkbox
                               checked={selected}
                               onCheckedChange={() => toggleOne(key)}
@@ -669,7 +670,7 @@ export function SiteResourceDialog({
                             </div>
                           </td>
 
-                          <td className="pl-2 pr-5 py-3 align-middle">
+                          <td className="pl-2 pr-3 sm:pr-5 py-3 align-middle">
                             <div className="flex items-center justify-end gap-1">
                               <Button
                                 size="xs"
@@ -685,9 +686,11 @@ export function SiteResourceDialog({
                                 <Button
                                   size="icon-xs"
                                   variant="ghost"
-                                  onClick={() => {
-                                    void navigator.clipboard?.writeText(t.enclosure || '')
-                                    toast.info('已复制种子链接')
+                                  className="hidden sm:inline-flex"
+                                  onClick={async () => {
+                                    const ok = await copyTextToClipboard(t.enclosure || '')
+                                    if (ok) toast.info('已复制种子链接')
+                                    else toast.error('复制种子链接失败，请检查剪贴板权限')
                                   }}
                                   title="复制链接"
                                   aria-label="复制链接"
@@ -702,7 +705,7 @@ export function SiteResourceDialog({
                                   rel="noreferrer"
                                   title="站点详情"
                                   aria-label="站点详情"
-                                  className="h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors"
+                                  className="hidden sm:inline-flex h-6 w-6 rounded-md items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors"
                                 >
                                   <ExternalLink className="h-3.5 w-3.5" />
                                 </a>

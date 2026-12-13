@@ -224,7 +224,7 @@ export function StrmManagementTab({
   const cancelGenMut = useMutation({
     mutationFn: () => api.post<ApiWriteResult>('cloud/strm/generate/cancel'),
     onSuccess: res => {
-      const errMsg = getFailureMsg(res, '取消任务失败')
+      const errMsg = getFailureMsg(res, '停止 STRM 扫描任务失败')
       if (errMsg) {
         toast.error(errMsg)
         return
@@ -232,6 +232,7 @@ export function StrmManagementTab({
       toast.success(res?.message || '已停止 STRM 扫描')
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'strm', 'overview'] })
     },
+    onError: err => toast.error(err instanceof Error ? err.message : '停止 STRM 扫描任务失败'),
   })
 
   const backfillMIMut = useMutation({
@@ -274,7 +275,9 @@ export function StrmManagementTab({
       api.post<ApiWriteResult>('cloud/strm/records/action', vars),
     onMutate: vars => setRowBusyKey(`${vars.id}:${vars.action}`),
     onSuccess: (res, vars) => {
-      const errMsg = getFailureMsg(res, '操作失败')
+      const actionLabel =
+        vars.action === 'heal' ? '修复 STRM 记录' : vars.action === 'probe' ? '探测 MediaInfo' : '删除 STRM 记录'
+      const errMsg = getFailureMsg(res, `${actionLabel}失败`)
       if (errMsg) {
         toast.error(errMsg)
         return
@@ -285,7 +288,11 @@ export function StrmManagementTab({
       }
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'strm'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '操作失败'),
+    onError: (err, vars) => {
+      const actionLabel =
+        vars.action === 'heal' ? '修复 STRM 记录' : vars.action === 'probe' ? '探测 MediaInfo' : '删除 STRM 记录'
+      toast.error(err instanceof Error ? err.message : `${actionLabel}失败`)
+    },
     onSettled: () => setRowBusyKey(null),
   })
 

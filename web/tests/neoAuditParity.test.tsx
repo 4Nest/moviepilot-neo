@@ -138,7 +138,7 @@ describe('老 Neo 逐页对标审计 P0 + P1 清零回归验证', () => {
     fireEvent.click(await screen.findByRole('menuitem', { name: /订阅历史/ }))
     expect(await screen.findByText('进击的巨人')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /删除订阅历史 进击的巨人/ }))
-    fireEvent.click(await screen.findByRole('button', { name: '删除历史' }))
+    fireEvent.click(await screen.findByRole('button', { name: '删除归档记录' }))
     await waitFor(() => expect(delSpy).toHaveBeenCalledWith('subscribe/history/88'))
     fireEvent.click(screen.getAllByRole('button', { name: '关闭' })[0])
 

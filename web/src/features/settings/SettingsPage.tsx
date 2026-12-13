@@ -63,6 +63,8 @@ import {
   type HeaderTabItem,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { assertApiSuccess } from '@/lib/api/assertSuccess'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import type { StorageStat } from '@/lib/api/types'
 import {
   LEGACY_MODULE_TO_SECTION,
@@ -876,11 +878,31 @@ export default function SettingsPage() {
   const settingsBundleQ = useQuery({
     queryKey: ['system', 'settings-hydration'],
     queryFn: async () => {
-      const fetchKey = (key: string) =>
-        api
-          .get(`system/setting/${encodeURIComponent(key)}`, { reveal: '1' })
-          .then(unwrapSettingValue)
-          .catch(() => null)
+      const isNotFoundError = (err: unknown): boolean =>
+        Boolean(err && typeof err === 'object' && 'status' in err && (err as { status?: unknown }).status === 404)
+      const failedKeys: string[] = []
+      const fetchKey = async (key: string) => {
+        try {
+          const res = await api.get(`system/setting/${encodeURIComponent(key)}`, { reveal: '1' })
+          return unwrapSettingValue(res)
+        } catch (err) {
+          if (isNotFoundError(err)) return null
+          failedKeys.push(key)
+          return null
+        }
+      }
+      const fetchMediaProxyConfig = async () => {
+        try {
+          const res = await api.get<{ data?: Record<string, any> } | Record<string, any>>('mediaproxy/config', {
+            reveal: '1',
+          })
+          return res && typeof res === 'object' && 'data' in res && res.data ? res.data : res
+        } catch (err) {
+          if (isNotFoundError(err)) return null
+          failedKeys.push('MediaProxyConfig')
+          return null
+        }
+      }
       const [
         downloaders,
         mediaServers,
@@ -948,45 +970,45 @@ export default function SettingsPage() {
         fetchKey('BestVersionFilterRuleGroups'),
         fetchKey('NotificationTemplates'),
         fetchKey('PlexPartialRefresh'),
-        api
-          .get<{ data?: Record<string, any> } | Record<string, any>>('mediaproxy/config', { reveal: '1' })
-          .then(res => (res && typeof res === 'object' && 'data' in res && res.data ? res.data : res))
-          .catch(() => null),
+        fetchMediaProxyConfig(),
       ])
       return {
-        downloaders,
-        mediaServers,
-        storages,
-        u115StrmConfig,
-        cloud115Config,
-        extModelConfig,
-        notifications,
-        directories,
-        customIdentifiers,
-        customReleaseGroups,
-        wordsSyncSources,
-        transferExcludeTags,
-        transferExcludeWords,
-        structuredFilterProfiles,
-        customFilterRules,
-        torrentsPriority,
-        indexerSites,
-        rssSites,
-        notificationSwitchs,
-        subscribeCategoryRules,
-        subscribeBackfillFields,
-        siteNetwork,
-        mountedLocalDiskDeleteEmptyDirs,
-        transferMediaInfoProbe,
-        searchStrategy,
-        filterSubscribeStrategy,
-        searchSourceSetting,
-        searchFilterRuleGroups,
-        subscribeFilterRuleGroups,
-        bestVersionFilterRuleGroups,
-        notificationTemplates,
-        plexPartialRefresh,
-        mediaProxyConfig,
+        values: {
+          downloaders,
+          mediaServers,
+          storages,
+          u115StrmConfig,
+          cloud115Config,
+          extModelConfig,
+          notifications,
+          directories,
+          customIdentifiers,
+          customReleaseGroups,
+          wordsSyncSources,
+          transferExcludeTags,
+          transferExcludeWords,
+          structuredFilterProfiles,
+          customFilterRules,
+          torrentsPriority,
+          indexerSites,
+          rssSites,
+          notificationSwitchs,
+          subscribeCategoryRules,
+          subscribeBackfillFields,
+          siteNetwork,
+          mountedLocalDiskDeleteEmptyDirs,
+          transferMediaInfoProbe,
+          searchStrategy,
+          filterSubscribeStrategy,
+          searchSourceSetting,
+          searchFilterRuleGroups,
+          subscribeFilterRuleGroups,
+          bestVersionFilterRuleGroups,
+          notificationTemplates,
+          plexPartialRefresh,
+          mediaProxyConfig,
+        },
+        failedKeys,
       }
     },
   })
@@ -1182,14 +1204,28 @@ export default function SettingsPage() {
     retry: false,
   })
 
+  const bundleValues = settingsBundleQ.data?.values
+  const failedSettingKeys = settingsBundleQ.data?.failedKeys || []
+  const failedKeySet = useMemo(() => new Set(failedSettingKeys), [failedSettingKeys])
+  const hasLoadFailure = envQ.isError || settingsBundleQ.isError || failedSettingKeys.length > 0
+
+  const guardSettingWrite = (keys: string[] = [], requireEnv = false): boolean => {
+    const blocked =
+      (requireEnv && envQ.isError) ||
+      (keys.length > 0 && (settingsBundleQ.isError || keys.some(k => failedKeySet.has(k))))
+    if (!blocked) return true
+    toast.error('部分配置加载失败，为防误覆盖生产配置已暂停保存，请先重新加载')
+    return false
+  }
+
   // 水合表单与全量列表
   const hydrated = useMemo(
     () =>
       hydrateSettingsForm({
         env: envQ.data,
-        ...(settingsBundleQ.data || {}),
+        ...(bundleValues || {}),
       }),
-    [envQ.data, settingsBundleQ.data],
+    [envQ.data, bundleValues],
   )
 
   useEffect(() => {
@@ -1208,8 +1244,12 @@ export default function SettingsPage() {
       if (e?.trim()) extraPatch.notify_end_time = e.trim()
     }
 
-    if (typeof settingsBundleQ.data?.plexPartialRefresh === 'boolean' && env.PLEX_LOCAL_REFRESH === undefined) {
-      extraPatch.plex_local_refresh = settingsBundleQ.data.plexPartialRefresh
+    if (
+      !failedKeySet.has('PlexPartialRefresh') &&
+      typeof bundleValues?.plexPartialRefresh === 'boolean' &&
+      env.PLEX_LOCAL_REFRESH === undefined
+    ) {
+      extraPatch.plex_local_refresh = bundleValues.plexPartialRefresh
     }
 
     if (Object.keys(hydrated.patch).length > 0 || Object.keys(extraPatch).length > 0) {
@@ -1248,34 +1288,36 @@ export default function SettingsPage() {
         ...Object.fromEntries(Object.keys(snapPatch).map(k => [k, nextBase[k as keyof SettingsManualSnapshot]])),
       }))
     }
-  }, [hydrated.patch, envQ.data, settingsBundleQ.data?.plexPartialRefresh])
+  }, [hydrated.patch, envQ.data, bundleValues?.plexPartialRefresh, failedKeySet])
 
   useEffect(() => {
-    const b = settingsBundleQ.data
+    const b = bundleValues
     if (!b) return
-    setDownloaders(asArray<DownloaderConf>(b.downloaders))
-    setMediaServers(asArray<MediaServerConf>(b.mediaServers))
-    const rawStorages = asArray<StorageConf>(b.storages)
-    setStorages(rawStorages.length > 0 ? rawStorages : [{ name: '本地存储', type: 'local', config: { path: '/media' } }])
-    setDirectories(asArray<TransferDirectoryConf>(b.directories))
-    setNotifications(asArray<NotificationConf>(b.notifications))
-    setFilterProfiles(asArray<StructuredFilterProfile>(b.structuredFilterProfiles))
-    setCustomRules(asArray<CustomFilterRule>(b.customFilterRules))
+    if (!failedKeySet.has('Downloaders')) setDownloaders(asArray<DownloaderConf>(b.downloaders))
+    if (!failedKeySet.has('MediaServers')) setMediaServers(asArray<MediaServerConf>(b.mediaServers))
+    if (!failedKeySet.has('Storages')) {
+      const rawStorages = asArray<StorageConf>(b.storages)
+      setStorages(rawStorages.length > 0 ? rawStorages : [{ name: '本地存储', type: 'local', config: { path: '/media' } }])
+    }
+    if (!failedKeySet.has('Directories')) setDirectories(asArray<TransferDirectoryConf>(b.directories))
+    if (!failedKeySet.has('Notifications')) setNotifications(asArray<NotificationConf>(b.notifications))
+    if (!failedKeySet.has('StructuredFilterProfiles')) setFilterProfiles(asArray<StructuredFilterProfile>(b.structuredFilterProfiles))
+    if (!failedKeySet.has('CustomFilterRules')) setCustomRules(asArray<CustomFilterRule>(b.customFilterRules))
     const arrayBasePatch: Partial<SettingsManualSnapshot> = {}
-    if (Array.isArray(b.torrentsPriority) && b.torrentsPriority.length > 0) {
+    if (!failedKeySet.has('TorrentsPriority') && Array.isArray(b.torrentsPriority) && b.torrentsPriority.length > 0) {
       const nextPrio = b.torrentsPriority.map(String)
       arrayBasePatch.torrent_priority = nextPrio
       setTorrentPriority(prev =>
         isSnapshotFieldEqual(prev, baselineRef.current.torrent_priority) ? nextPrio : prev,
       )
     }
-    if (Array.isArray(b.indexerSites)) {
+    if (!failedKeySet.has('IndexerSites') && Array.isArray(b.indexerSites)) {
       setSelectedSearchSites(b.indexerSites.map(Number).filter(Number.isFinite))
     }
-    if (Array.isArray(b.rssSites)) {
+    if (!failedKeySet.has('RssSites') && Array.isArray(b.rssSites)) {
       setSelectedRssSites(b.rssSites.map(Number).filter(Number.isFinite))
     }
-    if (Array.isArray(b.notificationSwitchs) && b.notificationSwitchs.length > 0) {
+    if (!failedKeySet.has('NotificationSwitchs') && Array.isArray(b.notificationSwitchs) && b.notificationSwitchs.length > 0) {
       const switchMap = new Map<string, NotificationSwitchScope>()
       for (const item of b.notificationSwitchs) {
         const mtype = String(item?.mtype || item?.type || '')
@@ -1289,31 +1331,31 @@ export default function SettingsPage() {
         })),
       )
     }
-    if (Array.isArray(b.subscribeCategoryRules)) {
+    if (!failedKeySet.has('SubscribeCategoryRules') && Array.isArray(b.subscribeCategoryRules)) {
       setSubCategoryRules(b.subscribeCategoryRules.map((item, idx) => normalizeSubscribeCategoryRule(item, idx)))
     }
-    if (Array.isArray(b.subscribeBackfillFields)) {
+    if (!failedKeySet.has('SubscribeDownloadBackfill') && Array.isArray(b.subscribeBackfillFields)) {
       setBackfillFields(
         b.subscribeBackfillFields
           .map(v => String(v ?? '').trim())
           .filter(v => VALID_BACKFILL_FIELD_SET.has(v)),
       )
     }
-    if (Array.isArray(hydrated.patch.search_filter_rule_groups)) {
+    if (!failedKeySet.has('SearchFilterRuleGroups') && Array.isArray(hydrated.patch.search_filter_rule_groups)) {
       const nextGrp = hydrated.patch.search_filter_rule_groups
       arrayBasePatch.search_filter_rule_groups = nextGrp
       setSearchFilterRuleGroups(prev =>
         isSnapshotFieldEqual(prev, baselineRef.current.search_filter_rule_groups) ? nextGrp : prev,
       )
     }
-    if (Array.isArray(hydrated.patch.subscribe_filter_rule_groups)) {
+    if (!failedKeySet.has('SubscribeFilterRuleGroups') && Array.isArray(hydrated.patch.subscribe_filter_rule_groups)) {
       const nextGrp = hydrated.patch.subscribe_filter_rule_groups
       arrayBasePatch.subscribe_filter_rule_groups = nextGrp
       setSubscribeFilterRuleGroups(prev =>
         isSnapshotFieldEqual(prev, baselineRef.current.subscribe_filter_rule_groups) ? nextGrp : prev,
       )
     }
-    if (Array.isArray(hydrated.patch.best_version_filter_rule_groups)) {
+    if (!failedKeySet.has('BestVersionFilterRuleGroups') && Array.isArray(hydrated.patch.best_version_filter_rule_groups)) {
       const nextGrp = hydrated.patch.best_version_filter_rule_groups
       arrayBasePatch.best_version_filter_rule_groups = nextGrp
       setBestVersionFilterRuleGroups(prev =>
@@ -1323,10 +1365,10 @@ export default function SettingsPage() {
     if (Object.keys(arrayBasePatch).length > 0) {
       setBaseline(prev => ({ ...prev, ...arrayBasePatch }))
     }
-    if (b.notificationTemplates && typeof b.notificationTemplates === 'object') {
+    if (!failedKeySet.has('NotificationTemplates') && b.notificationTemplates && typeof b.notificationTemplates === 'object') {
       setNotificationTemplates(normalizeNotificationTemplates(b.notificationTemplates))
     }
-  }, [settingsBundleQ.data, hydrated.patch])
+  }, [bundleValues, failedKeySet, hydrated.patch])
 
   // ==================== 统一手动保存脏状态追踪 + 未保存护栏 ====================
 
@@ -1380,6 +1422,7 @@ export default function SettingsPage() {
   // ==================== 统一持久化辅助（调用真实 Go API 热更新） ====================
 
   const persistSettingKey = async (key: string, payload: unknown, successMsg: string, sectionTag?: string) => {
+    if (!guardSettingWrite([key])) return false
     if (sectionTag) setSavingSection(sectionTag)
     try {
       const res: any = await api.post(`system/setting/${encodeURIComponent(key)}`, payload)
@@ -1399,6 +1442,7 @@ export default function SettingsPage() {
   }
 
   const persistEnvPatch = async (patch: Record<string, any>, successMsg: string, sectionTag?: string) => {
+    if (!guardSettingWrite([], true)) return false
     if (sectionTag) setSavingSection(sectionTag)
     try {
       const res: any = await api.post('system/env', patch)
@@ -1462,6 +1506,7 @@ export default function SettingsPage() {
   }
 
   const saveOrganizeSection = async (silentToast = false) => {
+    if (!guardSettingWrite(['MountedLocalDiskDeleteEmptyDirs', 'TransferMediaInfoProbe'], true)) return false
     const snap = currentSnapshot
     if (!silentToast) setSavingSection('sec-dir-organize')
     try {
@@ -1481,7 +1526,7 @@ export default function SettingsPage() {
       void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
       return true
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败')
+      toast.error(err instanceof Error ? err.message : '保存刮削与重命名模板失败')
       return false
     } finally {
       if (!silentToast) setSavingSection(null)
@@ -1489,6 +1534,14 @@ export default function SettingsPage() {
   }
 
   const saveSearchSection = async (silentToast = false) => {
+    if (
+      !guardSettingWrite(
+        ['SEARCH_SOURCE', 'SearchFilterRuleGroups', 'TransferExcludeTags', 'TorrentsPriority', 'SearchStrategy'],
+        true,
+      )
+    ) {
+      return false
+    }
     const snap = currentSnapshot
     if (!silentToast) setSavingSection('sec-search-basic')
     try {
@@ -1521,7 +1574,7 @@ export default function SettingsPage() {
       void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
       return true
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败')
+      toast.error(err instanceof Error ? err.message : '保存搜索与下载策略失败')
       return false
     } finally {
       if (!silentToast) setSavingSection(null)
@@ -1529,6 +1582,14 @@ export default function SettingsPage() {
   }
 
   const saveSubscribeSection = async (silentToast = false) => {
+    if (
+      !guardSettingWrite(
+        ['SubscribeFilterRuleGroups', 'BestVersionFilterRuleGroups', 'FilterSubscribeStrategy'],
+        true,
+      )
+    ) {
+      return false
+    }
     const snap = currentSnapshot
     if (!silentToast) setSavingSection('sec-subscribe-basic')
     try {
@@ -1567,7 +1628,7 @@ export default function SettingsPage() {
       void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
       return true
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败')
+      toast.error(err instanceof Error ? err.message : '保存订阅与洗版策略失败')
       return false
     } finally {
       if (!silentToast) setSavingSection(null)
@@ -1768,6 +1829,7 @@ export default function SettingsPage() {
   }
 
   const requestDeleteDownloader = (idx: number) => {
+    if (!guardSettingWrite(['Downloaders'])) return
     const target = downloaders[idx]
     setPendingDelete({
       kind: 'downloader',
@@ -1795,6 +1857,14 @@ export default function SettingsPage() {
 
   // 媒体服务器 CRUD + 刷新（同步写入 Emby 同步删除联动或 Plex 精准局部刷新）
   const handleSaveMediaServer = async (next: MediaServerConf, extra?: MediaServerSaveExtra) => {
+    if (
+      !guardSettingWrite(
+        extra?.plexLocalRefresh !== undefined ? ['MediaServers', 'PlexPartialRefresh'] : ['MediaServers'],
+        extra?.plexLocalRefresh !== undefined,
+      )
+    ) {
+      return
+    }
     const nextList = [...mediaServers]
     if (msModal.index >= 0) nextList[msModal.index] = next
     else nextList.push(next)
@@ -1847,6 +1917,7 @@ export default function SettingsPage() {
   }
 
   const requestDeleteMediaServer = (idx: number) => {
+    if (!guardSettingWrite(['MediaServers'])) return
     const target = mediaServers[idx]
     setPendingDelete({
       kind: 'mediaServer',
@@ -1859,10 +1930,11 @@ export default function SettingsPage() {
   const handleRefreshMediaServer = async (ms: MediaServerConf) => {
     setRefreshingMsName(ms.name)
     try {
-      await api.post('mediaserver/refresh', { name: ms.name })
+      const res = await api.post('mediaserver/refresh', { name: ms.name })
+      assertApiSuccess(res, `触发 ${ms.name} 媒体库刷新失败`)
       toast.success(`已触发 ${ms.name} 媒体库刷新`)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '触发刷新失败')
+      toast.error(err instanceof Error ? err.message : `触发 ${ms.name} 媒体库刷新失败`)
     } finally {
       setRefreshingMsName(null)
     }
@@ -1897,6 +1969,7 @@ export default function SettingsPage() {
   }
 
   const requestDeleteStorage = (idx: number) => {
+    if (!guardSettingWrite(['Storages'])) return
     const target = storages[idx]
     if (target?.type === 'local') {
       toast.info('本地存储为核心默认存储，不可删除')
@@ -1922,6 +1995,7 @@ export default function SettingsPage() {
   }
 
   const handleAddDirectory = () => {
+    if (!guardSettingWrite(['Directories'])) return
     const draft = createDefaultDirectory(directories.length)
     const nextIdx = directories.length
     setDirectories(prev => [...prev, draft])
@@ -1937,6 +2011,7 @@ export default function SettingsPage() {
   }
 
   const requestDeleteDirectory = (idx: number) => {
+    if (!guardSettingWrite(['Directories'])) return
     const target = directories[idx]
     setPendingDelete({
       kind: 'directory',
@@ -1972,6 +2047,7 @@ export default function SettingsPage() {
   }
 
   const requestDeleteFilterProfile = (idx: number) => {
+    if (!guardSettingWrite(['StructuredFilterProfiles'])) return
     const target = filterProfiles[idx]
     setPendingDelete({
       kind: 'filterProfile',
@@ -2002,6 +2078,7 @@ export default function SettingsPage() {
   }
 
   const requestDeleteNotification = (idx: number) => {
+    if (!guardSettingWrite(['Notifications'])) return
     const target = notifications[idx]
     setPendingDelete({
       kind: 'notification',
@@ -2066,6 +2143,7 @@ export default function SettingsPage() {
 
   // 高级设置双栏保存
   const handleSaveAdvanced = async (envPatch: Record<string, any>, scrapingPolicies: Record<string, ScrapingPolicyValue>) => {
+    if (!guardSettingWrite([], true)) return
     setSavingSection('advanced')
     try {
       const [envRes, scrapRes]: any[] = await Promise.all([
@@ -2115,14 +2193,18 @@ export default function SettingsPage() {
   })
 
   const runSchedulerMut = useMutation({
-    mutationFn: (job: { id: string; name?: string }) => api.get('system/runscheduler', { jobid: job.id }),
+    mutationFn: async (job: { id: string; name?: string }) => {
+      const res = await api.get('system/runscheduler', { jobid: job.id })
+      return assertApiSuccess(res, `触发定时任务「${job.name || job.id}」失败`)
+    },
     onMutate: job => setRunningJobId(job.id),
     onSuccess: (_, job) => {
       toast.success(`已触发定时任务：${job.name || job.id}`)
       void queryClient.invalidateQueries({ queryKey: ['dashboard', 'schedule'] })
       void queryClient.invalidateQueries({ queryKey: ['dashboard', 'schedule', 'history'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '触发失败'),
+    onError: (err, job) =>
+      toast.error(err instanceof Error ? err.message : `触发定时任务「${job.name || job.id}」失败`),
     onSettled: () => setRunningJobId(null),
   })
 
@@ -2351,7 +2433,7 @@ export default function SettingsPage() {
 
   // 全局配置搜索跳板框（挂载于 HeaderTab 右侧 append，高 32px；移动端占满整行不截断）
   const searchJumpAppend = (
-    <div ref={searchBoxRef} className="relative w-[calc(100vw-24px)] max-w-full sm:w-60">
+    <div ref={searchBoxRef} className="relative w-full sm:w-60">
       <Search className="h-3.5 w-3.5 text-[var(--fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
       <input
         type="text"
@@ -2424,6 +2506,45 @@ export default function SettingsPage() {
     <div className="space-y-4 pb-6">
       {/* 1:1 吸顶顶栏 HeaderTab + 右侧全局配置搜索跳板 */}
       <HeaderTab items={headerTabItems} value={activeTab} onChange={handleTabChange} append={searchJumpAppend} />
+
+      {hasLoadFailure && (
+        <div
+          role="alert"
+          className="rounded-[12px] border border-[var(--status-err)]/30 bg-[var(--status-err-soft)] px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="h-4 w-4 text-[var(--status-err)] shrink-0 mt-0.5" />
+            <div className="min-w-0 space-y-0.5">
+              <div className="text-[13px] font-semibold text-[var(--fg-primary)]">
+                部分系统配置加载失败，已暂停受影响配置的保存
+              </div>
+              <p className="text-xs text-[var(--fg-secondary)] leading-relaxed">
+                {envQ.isError && failedSettingKeys.length > 0
+                  ? `系统环境参数及 ${failedSettingKeys.length} 项配置（${failedSettingKeys.slice(0, 4).join('、')}${failedSettingKeys.length > 4 ? ' 等' : ''}）未能加载。`
+                  : envQ.isError
+                    ? '系统环境参数加载失败。'
+                    : failedSettingKeys.length > 0
+                      ? `${failedSettingKeys.length} 项配置（${failedSettingKeys.slice(0, 4).join('、')}${failedSettingKeys.length > 4 ? ' 等' : ''}）未能加载。`
+                      : '系统配置聚合加载失败。'}
+                为防误覆盖生产配置，请先重新加载后再保存。
+              </p>
+            </div>
+          </div>
+          <Button
+            size="sm"
+            variant="secondary"
+            loading={envQ.isFetching || settingsBundleQ.isFetching}
+            onClick={() => {
+              void envQ.refetch()
+              void settingsBundleQ.refetch()
+            }}
+            className="shrink-0 self-start sm:self-center"
+          >
+            {!(envQ.isFetching || settingsBundleQ.isFetching) && <RefreshCw className="h-3.5 w-3.5" />}
+            重新加载
+          </Button>
+        </div>
+      )}
 
       {/* ==================== Tab 1: 系统（宽屏 2×2 双列 Bento：基础+TSLM / 下载器+媒体服） ==================== */}
       {activeTab === 'system' && (
@@ -2506,11 +2627,11 @@ export default function SettingsPage() {
                         type="button"
                         title="复制 API Token"
                         aria-label="复制 API Token"
-                        onClick={() => {
-                          if (cfg.api_token) {
-                            void navigator.clipboard?.writeText(cfg.api_token)
-                            toast.info('已复制到剪贴板')
-                          }
+                        onClick={async () => {
+                          if (!cfg.api_token) return
+                          const ok = await copyTextToClipboard(cfg.api_token)
+                          if (ok) toast.info('已复制到剪贴板')
+                          else toast.error('复制 API Token 失败，请手动选中复制')
                         }}
                         className="h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
                       >
@@ -2544,9 +2665,11 @@ export default function SettingsPage() {
                         type="button"
                         title="复制 GitHub Token"
                         aria-label="复制 GitHub Token"
-                        onClick={() => {
-                          void navigator.clipboard?.writeText(cfg.github_token)
-                          toast.info('已复制到剪贴板')
+                        onClick={async () => {
+                          if (!cfg.github_token) return
+                          const ok = await copyTextToClipboard(cfg.github_token)
+                          if (ok) toast.info('已复制到剪贴板')
+                          else toast.error('复制 GitHub Token 失败，请手动选中复制')
                         }}
                         className="absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
                       >
@@ -4295,6 +4418,10 @@ export default function SettingsPage() {
             saving={savingSection === 'rule-share'}
             onOpenChange={open => setRuleShareModal(prev => ({ ...prev, open }))}
             onImport={async ({ profiles: importedProfiles, customRules: importedCustom }) => {
+              const neededKeys: string[] = []
+              if (importedProfiles.length > 0) neededKeys.push('StructuredFilterProfiles')
+              if (importedCustom.length > 0) neededKeys.push('CustomFilterRules')
+              if (!guardSettingWrite(neededKeys)) return
               setSavingSection('rule-share')
               try {
                 const tasks: Promise<unknown>[] = []
@@ -4355,10 +4482,10 @@ export default function SettingsPage() {
         onOpenChange={open => {
           if (!open && !deletingConfirm) setPendingDelete(null)
         }}
-        title={pendingDelete?.title || '确认删除'}
+        title={pendingDelete?.title || '删除该配置'}
         description={pendingDelete?.description}
         impacts={['该配置项将立即从系统生效列表移除且无法撤销']}
-        confirmText="确认删除"
+        confirmText="删除该配置"
         loading={deletingConfirm}
         onConfirm={executeConfirmedDelete}
       />

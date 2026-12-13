@@ -47,6 +47,7 @@ import {
   useUnsavedGuard,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import { formatCloudChannelLabel, formatTransferStateLabel } from '@/lib/displayLabels'
 import { formatPercentSafe, normalizeNeoWarpMetrics, type RawNeoWarpMetrics } from '@/lib/formatMetrics'
 import { resolveCloud115AvatarUrl } from '@/lib/mediaImage'
@@ -646,7 +647,7 @@ export default function CloudWorkbenchPage() {
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
       void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '保存失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '保存 115 速率与风控配置失败'),
   })
 
   const saveUploadPolicyMut = useMutation({
@@ -661,7 +662,7 @@ export default function CloudWorkbenchPage() {
       toast.success(res?.message || '115 秒传与上传策略已保存并生效')
       void queryClient.invalidateQueries({ queryKey: ['cloud115', 'upload-policy'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '保存失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '保存 115 秒传与上传策略失败'),
   })
 
   const buildNeoWarpPayload = () => ({
@@ -702,7 +703,7 @@ export default function CloudWorkbenchPage() {
       toast.success('Neo-Warp 302 反代配置已保存')
       void queryClient.invalidateQueries({ queryKey: ['mediaproxy'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '保存失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '保存 Neo-Warp 302 反代配置失败'),
   })
 
   const [strmDraftPreview, setStrmDraftPreview] = useState('')
@@ -785,7 +786,7 @@ export default function CloudWorkbenchPage() {
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'u115-rate-config'] })
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'strm'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '保存失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '保存 STRM 与云端变更同步策略失败'),
   })
 
   const toggleWarpMut = useMutation({
@@ -803,7 +804,8 @@ export default function CloudWorkbenchPage() {
       toast.success(res?.message || (nextEnabled ? '已启动 302 反代服务' : '已停止 302 反代服务'))
       void queryClient.invalidateQueries({ queryKey: ['mediaproxy'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '操作失败'),
+    onError: (err, nextEnabled) =>
+      toast.error(err instanceof Error ? err.message : nextEnabled ? '启动 302 反代失败' : '停止 302 反代失败'),
   })
 
   const submitOfflineMut = useMutation({
@@ -872,7 +874,8 @@ export default function CloudWorkbenchPage() {
       toast.success(res?.message || (mode === 'share_mount' ? '已直挂 STRM' : '已提交转存并整理'))
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'strm'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '操作失败'),
+    onError: (err, mode) =>
+      toast.error(err instanceof Error ? err.message : mode === 'share_mount' ? '直挂 STRM 失败' : '转存整理失败'),
   })
 
   const lifeEventMut = useMutation({
@@ -1057,6 +1060,7 @@ export default function CloudWorkbenchPage() {
             <Button
               size="sm"
               variant="ghost"
+              aria-label={activeTab === 'neowarp' ? '查看反代日志' : '查看 115 日志'}
               onClick={() => openLogModal({ scope: activeTab === 'neowarp' ? 'mediaproxy' : 'cloud115' })}
             >
               <ScrollText className="h-3.5 w-3.5" />
@@ -1103,9 +1107,12 @@ export default function CloudWorkbenchPage() {
                     </div>
                     <div className="text-xs font-mono text-[var(--fg-muted)] mp-privacy">
                       {account.user_id ? `UID ${account.user_id}` : '115 OpenAPI'}
-                      {account.vip_expire
-                        ? ` · 到期 ${new Date(account.vip_expire * 1000).toLocaleDateString('zh-CN')}`
-                        : ''}
+                      {(() => {
+                        const ts = account.vip_expire
+                        if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return ''
+                        const d = new Date(ts * 1000)
+                        return Number.isNaN(d.getTime()) ? '' : ` · 到期 ${d.toLocaleDateString('zh-CN')}`
+                      })()}
                     </div>
                   </div>
                 </div>
@@ -1392,7 +1399,7 @@ export default function CloudWorkbenchPage() {
                   <EmptyState
                     icon={<Cloud className="h-8 w-8" />}
                     title="暂无离线任务"
-                    description="在左侧提交 magnet / ed2k 链接后，此处实时追踪云端离线进度与整理状态"
+                    description="提交磁力（magnet）或电驴（ed2k）链接后，此处将实时追踪云端离线与整理进度。"
                   />
                 </div>
               ) : (
@@ -2270,9 +2277,10 @@ export default function CloudWorkbenchPage() {
                     {strmDraftPreview && (
                       <button
                         type="button"
-                        onClick={() => {
-                          void navigator.clipboard?.writeText(strmDraftPreview)
-                          toast.success('已复制预览 STRM URL')
+                        onClick={async () => {
+                          const ok = await copyTextToClipboard(strmDraftPreview)
+                          if (ok) toast.success('已复制预览 STRM URL')
+                          else toast.error('复制预览 STRM URL 失败，请手动选中复制')
                         }}
                         className="inline-flex items-center gap-1 text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
                       >
@@ -2550,7 +2558,7 @@ export default function CloudWorkbenchPage() {
         open={stopWarpConfirmOpen}
         onOpenChange={setStopWarpConfirmOpen}
         title="停止 302 反代服务？"
-        description="停止后以下正在运行的功能会立即受影响："
+        description="停止后，正在进行的直链播放与预热任务将立即中断。"
         impacts={[
           '正在播放中的 Emby / Jellyfin 302 直链流会立即中断',
           '播放器预热与媒体信息回填将暂停，直到重新启动反代',
@@ -2565,12 +2573,12 @@ export default function CloudWorkbenchPage() {
         open={cleanOrphanOpen}
         onOpenChange={setCleanOrphanOpen}
         title="清理失效 STRM？"
-        description="将批量扫描并移除无效的本地镜像文件："
+        description="将批量扫描本地目录并移除失效或孤立的 STRM 文件。"
         impacts={[
           '仅删除本地失效或孤立的 .strm 文件',
           '同目录外挂字幕与 115 网盘源文件均保留不受影响',
         ]}
-        confirmText="确认清理"
+        confirmText="清理失效 STRM"
         loading={runAuditMut.isPending}
         onConfirm={() => runAuditMut.mutate(true)}
       />

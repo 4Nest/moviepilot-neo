@@ -196,7 +196,12 @@ export function PluginPermissionDialog({
       onOpenChange(false)
     },
     onError: err => {
-      toast.error(err instanceof Error ? err.message : '操作失败')
+      const fallback = isGrantMode
+        ? '更新插件权限授权失败，请稍后重试'
+        : inspectData?.is_upgrade
+          ? '升级插件失败，请检查网络或插件包后重试'
+          : '安装插件失败，请检查网络或插件包后重试'
+      toast.error(err instanceof Error ? err.message : fallback)
     },
   })
 

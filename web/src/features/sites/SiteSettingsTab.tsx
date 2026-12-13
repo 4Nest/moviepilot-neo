@@ -22,6 +22,7 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import type { SiteAuthStatus, SiteStatisticItem } from '@/lib/api/types'
 import {
   getApiFailureMessage,
@@ -143,13 +144,13 @@ export function SiteSettingsTab({
       toast.success('站点认证已通过')
       void qc.invalidateQueries({ queryKey: ['sites', 'auth'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '认证失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '站点认证失败，请核对凭据后重试'),
   })
 
   const reverifyAuthMut = useMutation({
     mutationFn: async () => {
       const res = await api.post<unknown>('site/auth/reverify')
-      const fail = getApiFailureMessage(res, '复验失败')
+      const fail = getApiFailureMessage(res, '站点认证复验失败，请稍后重试')
       if (fail) throw new Error(fail)
       return res
     },
@@ -157,7 +158,7 @@ export function SiteSettingsTab({
       toast.success('站点认证复验通过')
       void qc.invalidateQueries({ queryKey: ['sites', 'auth'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '复验失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '站点认证复验失败，请稍后重试'),
   })
 
   const saveCookieCloudMut = useMutation({
@@ -177,7 +178,9 @@ export function SiteSettingsTab({
           sentinel_fail_threshold: Math.max(1, failThreshold || 3),
         }),
       ])
-      const fail = getApiFailureMessage(envRes, '保存失败') || getApiFailureMessage(netRes, '保存失败')
+      const fail =
+        getApiFailureMessage(envRes, '保存 CookieCloud 配置失败，请稍后重试') ||
+        getApiFailureMessage(netRes, '保存站点网络保护配置失败，请稍后重试')
       if (fail) throw new Error(fail)
     },
     onSuccess: () => {
@@ -185,7 +188,7 @@ export function SiteSettingsTab({
       void qc.invalidateQueries({ queryKey: ['system', 'env'] })
       void qc.invalidateQueries({ queryKey: ['system', 'setting', 'SiteNetwork'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '保存失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '保存站点同步与保护配置失败，请稍后重试'),
   })
 
   const saveSentinelMut = useMutation({
@@ -195,27 +198,27 @@ export function SiteSettingsTab({
         cookiecloud_only_on_invalid: ccOnlyOnInvalid,
         sentinel_fail_threshold: Math.max(1, failThreshold || 3),
       })
-      const fail = getApiFailureMessage(res, '保存失败')
+      const fail = getApiFailureMessage(res, '保存熔断阈值失败，请稍后重试')
       if (fail) throw new Error(fail)
     },
     onSuccess: () => {
       toast.success('熔断阈值已保存')
       void qc.invalidateQueries({ queryKey: ['system', 'setting', 'SiteNetwork'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '保存失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '保存熔断阈值失败，请稍后重试'),
   })
 
   const resetCircuitMut = useMutation({
     mutationFn: async (domain?: string) => {
       const res = await api.post<unknown>('site/circuit/reset', domain ? { domain } : {})
-      const fail = getApiFailureMessage(res, '解除熔断失败')
+      const fail = getApiFailureMessage(res, '解除站点熔断失败，请稍后重试')
       if (fail) throw new Error(fail)
     },
     onSuccess: (_, domain) => {
       toast.success(domain ? `已解除 ${domain} 熔断` : '已解除全部站点熔断')
       void qc.invalidateQueries({ queryKey: ['sites', 'statistic'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '操作失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '解除站点熔断失败，请稍后重试'),
   })
 
   const circuitSites = stats.filter(s => s.circuit_open || (s.consecutive_fails || 0) > 0)
@@ -265,9 +268,10 @@ export function SiteSettingsTab({
                       type="button"
                       title="复制服务地址"
                       aria-label="复制服务地址"
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(ccHost)
-                        toast.info('已复制到剪贴板')
+                      onClick={async () => {
+                        const ok = await copyTextToClipboard(ccHost)
+                        if (ok) toast.info('已复制服务地址')
+                        else toast.error('复制服务地址失败，请手动选中复制')
                       }}
                       className="absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
                     >
@@ -290,9 +294,10 @@ export function SiteSettingsTab({
                       type="button"
                       title="复制用户 Key"
                       aria-label="复制用户 Key"
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(ccKey)
-                        toast.info('已复制到剪贴板')
+                      onClick={async () => {
+                        const ok = await copyTextToClipboard(ccKey)
+                        if (ok) toast.info('已复制用户 Key')
+                        else toast.error('复制用户 Key 失败，请手动选中复制')
                       }}
                       className="absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
                     >
@@ -316,9 +321,10 @@ export function SiteSettingsTab({
                       type="button"
                       title="复制端对端密码"
                       aria-label="复制端对端密码"
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(ccPassword)
-                        toast.info('已复制到剪贴板')
+                      onClick={async () => {
+                        const ok = await copyTextToClipboard(ccPassword)
+                        if (ok) toast.info('已复制端对端密码')
+                        else toast.error('复制端对端密码失败，请手动选中复制')
                       }}
                       className="absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
                     >

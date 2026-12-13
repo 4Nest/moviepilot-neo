@@ -596,24 +596,35 @@ export default function FilesPage() {
     }
   }, [treeWidth])
 
-  // 拖拽目录树分隔条
+  // 拖拽目录树分隔条（监听 mouseup / blur / visibilitychange 并在卸载时清理，避免永久锁死 col-resize）
   useEffect(() => {
+    const stopDrag = () => {
+      if (!draggingTreeRef.current && !document.body.style.cursor && !document.body.style.userSelect) return
+      draggingTreeRef.current = null
+      document.body.style.cursor = ''
+      document.body.style.userSelect = ''
+    }
     const onMove = (e: MouseEvent) => {
       if (!draggingTreeRef.current) return
       const delta = e.clientX - draggingTreeRef.current.startX
       const next = Math.max(200, Math.min(480, draggingTreeRef.current.startW + delta))
       setTreeWidth(next)
     }
-    const onUp = () => {
+    const onVisibilityChange = () => {
+      if (document.hidden) stopDrag()
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', stopDrag)
+    window.addEventListener('blur', stopDrag)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', stopDrag)
+      window.removeEventListener('blur', stopDrag)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       draggingTreeRef.current = null
       document.body.style.cursor = ''
       document.body.style.userSelect = ''
-    }
-    window.addEventListener('mousemove', onMove)
-    window.addEventListener('mouseup', onUp)
-    return () => {
-      window.removeEventListener('mousemove', onMove)
-      window.removeEventListener('mouseup', onUp)
     }
   }, [])
 
@@ -900,6 +911,14 @@ export default function FilesPage() {
     })
   }, [rawItems, search, caseSensitive, sortBy, sortAsc])
 
+  // 大目录分批渐进渲染，避免一次性挂载上千 DOM 节点导致主线程卡顿
+  const [visibleCount, setVisibleCount] = useState(100)
+  useEffect(() => {
+    setVisibleCount(100)
+  }, [storage, currentPath, search, caseSensitive, sortBy, sortAsc])
+  const visibleItems = useMemo(() => filteredItems.slice(0, visibleCount), [filteredItems, visibleCount])
+  const remainingItems = Math.max(0, filteredItems.length - visibleItems.length)
+
   const statsText = useMemo(() => {
     if (search.trim()) {
       return `匹配 ${filteredItems.length} / ${rawItems.length} 项`
@@ -1075,7 +1094,7 @@ export default function FilesPage() {
           </DropdownMenu>
 
           {/* 中：可编辑面包屑 / 路径直输栏 */}
-          <div className="flex-1 min-w-0 h-8 rounded-lg bg-[var(--surface-recessed)] border border-[var(--border-subtle)] px-1.5 flex items-center gap-1 overflow-hidden">
+          <div className="flex-1 min-w-0 h-8 max-sm:h-10 rounded-lg bg-[var(--surface-recessed)] border border-[var(--border-subtle)] px-1.5 flex items-center gap-1 overflow-hidden">
             {editingPath ? (
               <form
                 className="flex items-center gap-1 w-full"
@@ -1099,7 +1118,7 @@ export default function FilesPage() {
                   type="submit"
                   title="前往该路径"
                   aria-label="前往该路径"
-                  className="h-6 w-6 max-sm:h-10 max-sm:w-10 rounded-md inline-flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent-text)] hover:brightness-110 cursor-pointer shrink-0"
+                  className="h-6 w-6 max-sm:h-8 max-sm:w-8 mp-touch-target rounded-md inline-flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent-text)] hover:brightness-110 cursor-pointer shrink-0"
                 >
                   <Check className="h-3.5 w-3.5" />
                 </button>
@@ -1108,7 +1127,7 @@ export default function FilesPage() {
                   onClick={() => setEditingPath(false)}
                   title="取消路径输入"
                   aria-label="取消路径输入"
-                  className="h-6 w-6 max-sm:h-10 max-sm:w-10 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer shrink-0"
+                  className="h-6 w-6 max-sm:h-8 max-sm:w-8 mp-touch-target rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer shrink-0"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -1579,7 +1598,7 @@ export default function FilesPage() {
                 />
               ) : (
                 <div className={cn('transition-opacity duration-150', listQ.isPlaceholderData && 'opacity-65')}>
-                  {filteredItems.map((item, idx) => {
+                  {visibleItems.map((item, idx) => {
                     const checked = Boolean(selectedPaths[item.path])
                     const vis = getFileVisual(item)
                     const isImg = isImageFileItem(item)
@@ -1788,6 +1807,17 @@ export default function FilesPage() {
                       </div>
                     )
                   })}
+                  {remainingItems > 0 && (
+                    <div className="py-3 flex justify-center border-b border-[var(--mp-hairline)]">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => setVisibleCount(c => c + 100)}
+                      >
+                        加载更多（剩余 {remainingItems} 项）
+                      </Button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1910,7 +1940,7 @@ export default function FilesPage() {
               loading={deleteMut.isPending}
               onClick={() => deleteMut.mutate(deleteTargets)}
             >
-              确认删除
+              {deleteTargets.length === 1 ? '永久删除文件' : '永久删除所选文件'}
             </Button>
           </DialogFooter>
         </DialogContent>

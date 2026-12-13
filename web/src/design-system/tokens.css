@@ -895,7 +895,7 @@ html[data-privacy="true"] .mp-privacy-block:focus-within {
 }
 
 /* 移动端触控屏输入框字号保护：iOS Safari / PWA 聚焦 <16px 输入框时会强制放大整个页面 */
-@media (pointer: coarse) and (max-width: 767px) {
+@media (pointer: coarse) and (hover: none) {
   input:not([type='checkbox']):not([type='radio']):not([type='range']),
   textarea,
   select {

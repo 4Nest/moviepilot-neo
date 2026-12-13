@@ -55,7 +55,7 @@ export function NeoLexSandbox() {
           <div className="flex flex-wrap items-center gap-1.5">
             <Badge tone="accent">{result.meta.type || '未知'}</Badge>
             {result.meta.dialect && <Badge tone="neutral">{result.meta.dialect}</Badge>}
-            {result.meta.confidence !== undefined && (
+            {typeof result.meta.confidence === 'number' && Number.isFinite(result.meta.confidence) && (
               <Badge tone={result.meta.confidence >= 0.85 ? 'ok' : 'warn'}>
                 置信度 {(result.meta.confidence * 100).toFixed(0)}%
               </Badge>
@@ -63,7 +63,7 @@ export function NeoLexSandbox() {
             {result.meta.resource_pix && <Badge tone="neutral">{result.meta.resource_pix}</Badge>}
             {result.meta.resource_team && <Badge tone="neutral">{result.meta.resource_team}</Badge>}
             {result.meta.content_variant && <Badge tone="warn">{result.meta.content_variant}</Badge>}
-            {result.elapsed_ms !== undefined && (
+            {typeof result.elapsed_ms === 'number' && Number.isFinite(result.elapsed_ms) && (
               <span className="font-mono text-[11px] text-[var(--fg-muted)] tabular-nums ml-auto">
                 {result.elapsed_ms.toFixed(0)}ms
               </span>

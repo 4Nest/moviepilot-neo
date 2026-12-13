@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Check,
@@ -40,6 +41,7 @@ import {
   EmptyState,
   HeaderTab,
   ProgressiveGrid,
+  QueryErrorState,
   SearchInput,
   Skeleton,
   cn,
@@ -49,6 +51,7 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import type { DownloadingTask } from '@/lib/api/types'
 import { AddDownloadDialog } from '@/features/search/AddDownloadDialog'
 
@@ -115,8 +118,13 @@ function getTaskBucket(task: ExtendedDownloadingTask): 'paused' | 'pending' | 'd
 }
 
 function copyText(text: string, label = '路径') {
-  void navigator.clipboard.writeText(text)
-  toast.success(`已复制${label}`)
+  void copyTextToClipboard(text).then(ok => {
+    if (ok) {
+      toast.success(`已复制${label}`)
+    } else {
+      toast.error(`复制${label}失败，请手动复制`)
+    }
+  })
 }
 
 function normalizeProgress(progress: unknown): number {
@@ -536,7 +544,7 @@ export default function DownloadsPage() {
       setHistoryItems(prev => prev.filter(item => item.id !== id))
       setDeleteHistoryTarget(null)
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '删除失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '删除下载历史失败，请稍后重试'),
   })
 
   const rawTasks = useMemo(() => {
@@ -662,7 +670,7 @@ export default function DownloadsPage() {
               </DropdownMenu>
             )}
             <div className="inline-flex items-center gap-1.5 ml-auto sm:ml-0">
-              <Button size="sm" variant="secondary" onClick={() => setHistoryOpen(true)}>
+              <Button size="sm" variant="secondary" aria-label="下载历史" onClick={() => setHistoryOpen(true)}>
                 <History className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">下载历史</span>
               </Button>
@@ -695,6 +703,13 @@ export default function DownloadsPage() {
             <Skeleton key={i} className="h-[208px] w-full rounded-xl" />
           ))}
         </ProgressiveGrid>
+      ) : tasksQ.isError ? (
+        <QueryErrorState
+          title="加载下载任务失败"
+          error={tasksQ.error}
+          onRetry={() => void tasksQ.refetch()}
+          retrying={tasksQ.isFetching}
+        />
       ) : tasks.length === 0 ? (
         <div className="mp-card">
           <EmptyState
@@ -773,13 +788,21 @@ export default function DownloadsPage() {
         <DialogContent size="sm">
           <DialogHeader>
             <DialogTitle>删除下载任务</DialogTitle>
-            <DialogDescription className="truncate">{deleteTarget?.name || deleteTarget?.title}</DialogDescription>
+            <DialogDescription className="break-all line-clamp-3">
+              {deleteTarget?.name || deleteTarget?.title}
+            </DialogDescription>
           </DialogHeader>
           <DialogBody className="space-y-3">
             <label className="mp-well px-3 py-2.5 flex items-center gap-2.5 text-xs text-[var(--fg-primary)] cursor-pointer">
               <Checkbox checked={deleteFiles} onCheckedChange={v => setDeleteFiles(Boolean(v))} />
               <span>同时删除本地已下载文件</span>
             </label>
+            {deleteFiles && (
+              <div className="rounded-lg bg-[var(--status-err-soft)] px-3 py-2 flex items-center gap-2 text-[11.5px] text-[var(--status-err)]">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>本地文件删除后无法恢复，请确认无保种或播放依赖后再执行。</span>
+              </div>
+            )}
           </DialogBody>
           <DialogFooter>
             <Button variant="ghost" size="sm" onClick={() => setDeleteTarget(null)}>
@@ -799,7 +822,7 @@ export default function DownloadsPage() {
                 })
               }
             >
-              确认删除
+              {deleteFiles ? '删除任务并删本地文件' : '仅删除下载任务'}
             </Button>
           </DialogFooter>
         </DialogContent>

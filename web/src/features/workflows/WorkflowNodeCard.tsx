@@ -322,7 +322,7 @@ export function WorkflowNodePalette({ onAddNode, onClose }: WorkflowNodePaletteP
   }
 
   return (
-    <aside className="w-[228px] shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--mp-hairline)] flex flex-col min-h-0 overflow-hidden">
+    <aside className="w-[228px] shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--mp-hairline)] flex flex-col min-h-0 overflow-hidden max-lg:absolute max-lg:inset-y-0 max-lg:left-0 max-lg:z-20 max-lg:shadow-xl">
       {/* 面板顶栏 + 搜索框 */}
       <div className="p-2.5 border-b border-[var(--mp-hairline)] space-y-2 shrink-0">
         <div className="flex items-center justify-between px-0.5">

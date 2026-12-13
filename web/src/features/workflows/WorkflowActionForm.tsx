@@ -1105,7 +1105,7 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
               />
             </div>
             <div className="mp-well px-3 py-2 text-[11.5px] text-[var(--fg-secondary)] leading-5">
-              按「设置中心 → 存储 &amp; 目录」中的整理流水线规则执行重命名、转移/硬链及 STRM 生成。
+              按「设置中心 → 存储 &amp; 目录」中的整理流水线规则执行重命名、整理（硬链/移动/复制）及 STRM 生成。
             </div>
           </div>
         )

@@ -311,9 +311,9 @@ describe('NotificationTemplateDialog 双栏富文本模板编辑器', () => {
       })
     })
 
-    // 5. 切到 Rich Message Tab，预览区安全渲染 Rich HTML 且剥离 <script>，支持点击 tg-spoiler 显隐
+    // 5. 切到 富文本模板 Tab，预览区安全渲染 Rich HTML 且剥离 <script>，支持点击 tg-spoiler 显隐
     fireEvent.click(screen.getByRole('button', { name: '电影' }))
-    fireEvent.click(screen.getByRole('tab', { name: /Rich Message/ }))
+    fireEvent.click(screen.getByRole('tab', { name: /富文本模板/ }))
     const richPreview = await screen.findByTestId('template-preview-rich')
     expect(richPreview.querySelector('table[bordered][striped][compact]')).not.toBeNull()
     expect(richPreview.querySelector('script')).toBeNull()
@@ -375,7 +375,7 @@ describe('NotificationTemplateDialog 双栏富文本模板编辑器', () => {
     expect(await screen.findByText('语法检测通过')).toBeTruthy()
 
     // 切到 Rich Tab 并点击工具栏「粗体」和修改为非法 HTML
-    fireEvent.click(screen.getByRole('tab', { name: /Rich Message/ }))
+    fireEvent.click(screen.getByRole('tab', { name: /富文本模板/ }))
     const editor = screen.getByTestId('template-source-textarea') as HTMLTextAreaElement
     fireEvent.change(editor, { target: { value: '<p>L1</p>\n<p>L2</p>\n<div>非法容器</div>' } })
 
@@ -385,7 +385,7 @@ describe('NotificationTemplateDialog 双栏富文本模板编辑器', () => {
     expect(screen.getByText(/当前语法有误/)).toBeTruthy()
     expect(screen.getByRole('button', { name: '保存' })).toBeDisabled()
     expect(screen.getByRole('button', { name: '测试电影推送' })).toBeDisabled()
-    expect(screen.getByRole('tab', { name: /Rich Message/ }).textContent).toContain('1')
+    expect(screen.getByRole('tab', { name: /富文本模板/ }).textContent).toContain('1')
 
     // 切回普通模板 Tab：点击诊断条应自动切回 Rich Tab 并把选区定位到第 3 行
     fireEvent.click(screen.getByRole('tab', { name: /普通模板/ }))
@@ -394,7 +394,7 @@ describe('NotificationTemplateDialog 双栏富文本模板编辑器', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Rich Message 第 3 行：不支持的 HTML 标签 <div>/ }))
     await waitFor(() => {
-      expect(screen.getByRole('tab', { name: /Rich Message/ }).getAttribute('aria-selected')).toBe('true')
+      expect(screen.getByRole('tab', { name: /富文本模板/ }).getAttribute('aria-selected')).toBe('true')
     })
 
     // 展开「语法与变量说明」并验证仅展示 Rich 标签与 | e 变量
@@ -491,7 +491,7 @@ describe('NotificationTemplateDialog 双栏富文本模板编辑器', () => {
     const plainTextarea = screen.getByTestId('template-source-textarea') as HTMLTextAreaElement
     fireEvent.change(plainTextarea, { target: { value: "{'title': '{{ title_year }}', 'text': '站点：{{ site_name }}'}" } })
 
-    fireEvent.click(screen.getByRole('tab', { name: /Rich Message/ }))
+    fireEvent.click(screen.getByRole('tab', { name: /富文本模板/ }))
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith(
         'system/notification/template/transpile',
@@ -588,7 +588,7 @@ describe('NotificationTemplateDialog 双栏富文本模板编辑器', () => {
     )
 
     expect(await screen.findByText('语法检测通过')).toBeTruthy()
-    fireEvent.click(screen.getByRole('tab', { name: /Rich Message/ }))
+    fireEvent.click(screen.getByRole('tab', { name: /富文本模板/ }))
     const richPreview = await screen.findByTestId('template-preview-rich')
 
     // 模拟在预览区划选「开始下载」文本

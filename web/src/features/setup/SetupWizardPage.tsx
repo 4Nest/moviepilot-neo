@@ -32,6 +32,7 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { copyTextToClipboard } from '@/lib/clipboard'
 
 interface WizardDownloaderSummary {
   name: string
@@ -148,9 +149,10 @@ function PrivacyInput({
           type="button"
           title="复制内容"
           aria-label="复制内容"
-          onClick={() => {
-            void navigator.clipboard?.writeText(value)
-            toast.info('已复制到剪贴板')
+          onClick={async () => {
+            const ok = await copyTextToClipboard(value)
+            if (ok) toast.info('已复制到剪贴板')
+            else toast.error('复制失败，请手动选中复制')
           }}
           className="absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
         >
@@ -720,7 +722,7 @@ export default function SetupWizardPage() {
 
                 {dlMode === 'skip' && (
                   <Well padding="sm" className="text-xs text-[var(--fg-muted)]">
-                    已跳过下载器配置，后续可在「系统设定 → 下载器」随时添加。
+                    已跳过下载器配置，后续可在「设定 → 系统 → 下载器」随时添加。
                   </Well>
                 )}
 
@@ -986,7 +988,7 @@ export default function SetupWizardPage() {
 
                 {msMode === 'skip' && (
                   <Well padding="sm" className="text-xs text-[var(--fg-muted)]">
-                    已跳过媒体服务器配置，后续可在「系统设定 → 媒体服务器」添加。
+                    已跳过媒体服务器配置，后续可在「设定 → 系统 → 媒体服务器」添加。
                   </Well>
                 )}
 

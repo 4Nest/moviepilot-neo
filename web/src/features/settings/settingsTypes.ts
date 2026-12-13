@@ -317,7 +317,7 @@ export interface NotificationSwitchItem {
 
 export const DEFAULT_NOTIFICATION_SCENARIOS: NotificationSwitchItem[] = [
   { mtype: '资源下载', label: '资源下载', desc: '种子添加、离线提交与下载开始', action: 'all' },
-  { mtype: '整理入库', label: '整理入库', desc: '文件转移、STRM 生成与刮削完成', action: 'all' },
+  { mtype: '整理入库', label: '整理入库', desc: '文件整理、STRM 生成与刮削完成', action: 'all' },
   { mtype: '订阅', label: '订阅动态', desc: '新增订阅、追更命中与洗版升级', action: 'all' },
   { mtype: '站点', label: '站点与签到', desc: '站点同步、熔断告警与 Cookie 过期', action: 'admin' },
   { mtype: '115风控', label: '115 风控保护（CloudGuard）', desc: '限流冷却、凭据失效与云端变更同步（LifeEvent）异常', action: 'admin' },

@@ -22,7 +22,7 @@ vi.hoisted(() => {
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
-import { api } from '@/lib/api/client'
+import { ApiError, api } from '@/lib/api/client'
 import { AppShell } from '@/app/AppShell'
 import { useAuthStore } from '@/stores/authStore'
 import HistoryPage from '@/features/history/HistoryPage'
@@ -1953,5 +1953,111 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     })
     expect(await screen.findByText('✓ 已保存')).toBeTruthy()
     expect(useToastStore.getState().items.length).toBe(0)
+  })
+
+  it('settingsBundleQ 非 404 失败时展示顶部故障告警横幅并阻断覆写清空，404 静默视为未初始化，重新加载后恢复', async () => {
+    let failDownloaders = true
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true } as any)
+    vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+      if (url === 'system/env') {
+        return { data: { APP_DOMAIN: 'https://mp.local' } }
+      }
+      if (url === 'system/setting/Downloaders') {
+        if (failDownloaders) {
+          throw new ApiError('数据库连接超时', 500)
+        }
+        return {
+          data: {
+            value: [
+              {
+                name: 'qB-Prod',
+                type: 'qbittorrent',
+                default: true,
+                enabled: true,
+                config: { host: 'http://10.0.0.5:8080' },
+              },
+            ],
+          },
+        }
+      }
+      if (url === 'system/setting/PlexPartialRefresh') {
+        throw new ApiError('Not Found', 404)
+      }
+      return { data: { value: null } }
+    }) as any)
+
+    useToastStore.setState({ items: [] })
+    renderSettings('/settings?tab=system')
+
+    // 1. 顶部故障横幅出现并列出 Downloaders（不把 404 的 PlexPartialRefresh 当成故障）
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('部分系统配置加载失败')
+    expect(alert.textContent).toContain('Downloaders')
+    expect(alert.textContent).not.toContain('PlexPartialRefresh')
+
+    // 2. 在加载失败状态下尝试添加并保存下载器，必须被守卫拦住，不发起 POST 覆盖生产列表
+    fireEvent.click(screen.getAllByRole('button', { name: /添加下载器/ })[0])
+    const nameInput = await screen.findByPlaceholderText('如：qB-Main')
+    fireEvent.change(nameInput, { target: { value: '误新建下载器' } })
+    fireEvent.click(screen.getByRole('button', { name: /保存下载器/ }))
+
+    await waitFor(() => {
+      expect(useToastStore.getState().items.some(item => item.title.includes('已暂停保存'))).toBe(true)
+    })
+    expect(postSpy).not.toHaveBeenCalledWith('system/setting/Downloaders', expect.anything())
+
+    // 关闭弹窗，点击横幅「重新加载」恢复正常
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    const discardBtn = screen.queryByRole('button', { name: '放弃更改' })
+    if (discardBtn) fireEvent.click(discardBtn)
+    failDownloaders = false
+    fireEvent.click(within(alert).getByRole('button', { name: /重新加载/ }))
+
+    expect(await screen.findByText('qB-Prod')).toBeTruthy()
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).toBeNull()
+    })
+  })
+
+  it('mediaserver/refresh 与 runscheduler 返回 HTTP 200 { success: false } 时通过 assertApiSuccess 阻断假成功', async () => {
+    mockSettingsApi()
+    vi.spyOn(api, 'post').mockImplementation((async (url: string) => {
+      if (url === 'mediaserver/refresh') {
+        return { success: false, message: 'Emby 实例当前不可达' }
+      }
+      return { success: true }
+    }) as any)
+    const origGet = api.get
+    vi.spyOn(api, 'get').mockImplementation((async (url: string, params?: any) => {
+      if (url === 'system/runscheduler') {
+        return { success: false, message: '定时任务已在执行中' }
+      }
+      return origGet(url, params)
+    }) as any)
+
+    useToastStore.setState({ items: [] })
+    renderSettings('/settings?tab=system')
+
+    await screen.findByText('Emby 主库')
+    const refreshBtns = screen.getAllByLabelText('触发媒体库刷新')
+    fireEvent.click(refreshBtns[0])
+
+    await waitFor(() => {
+      const items = useToastStore.getState().items
+      expect(items.some(i => i.tone === 'err' && i.title.includes('Emby 实例当前不可达'))).toBe(true)
+      expect(items.some(i => i.tone === 'ok' && i.title.includes('已触发'))).toBe(false)
+    })
+
+    // 切到服务 & 自检 Tab 验证 runscheduler 拦截
+    useToastStore.setState({ items: [] })
+    fireEvent.click(screen.getByRole('tab', { name: '服务 & 自检' }))
+    await screen.findByText('订阅刷新')
+    fireEvent.click(screen.getByTitle('立即运行'))
+
+    await waitFor(() => {
+      const items = useToastStore.getState().items
+      expect(items.some(i => i.tone === 'err' && i.title.includes('定时任务已在执行中'))).toBe(true)
+      expect(items.some(i => i.tone === 'ok' && i.title.includes('已触发定时任务'))).toBe(false)
+    })
   })
 })

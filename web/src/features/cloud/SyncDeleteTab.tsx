@@ -30,6 +30,7 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import type { EmbyDeleteConfirmItem } from '@/lib/api/types'
 
 interface ApiWriteResult {
@@ -84,9 +85,9 @@ function getFailureMsg(res: unknown, fallback: string): string | null {
 }
 
 const MODE_OPTIONS: Array<{ value: SyncDeleteMode; title: string; desc: string; danger?: boolean }> = [
-  { value: 'confirm', title: '删前确认（confirm）', desc: '进入待确认列表并推送 TG 审批，防误删' },
-  { value: 'auto_strm', title: '自动仅删 STRM（auto_strm）', desc: '自动移除本地 .strm，保留 115 与字幕' },
-  { value: 'auto_both', title: '同时删云端源文件（auto_both）', desc: '同时删除本地 .strm 与 115 源文件', danger: true },
+  { value: 'confirm', title: '删前确认', desc: '进入待确认列表并推送 TG 审批，防误删' },
+  { value: 'auto_strm', title: '自动仅删本地 STRM', desc: '自动移除本地 .strm，保留 115 与字幕' },
+  { value: 'auto_both', title: '自动同时删云端源文件', desc: '同时删除本地 .strm 与 115 源文件', danger: true },
 ]
 
 interface SyncDeleteFormSnapshot {
@@ -230,7 +231,7 @@ export function SyncDeleteTab({ records, onRefreshRecords, onDirtyChange }: Sync
       toast.success(res?.message || '同步删除策略已保存')
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'sync-delete'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '保存失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '保存同步删除策略失败'),
   })
 
   const handleSaveStrategy = () => {
@@ -282,7 +283,7 @@ export function SyncDeleteTab({ records, onRefreshRecords, onDirtyChange }: Sync
       api.post<ApiWriteResult>(`cloud/emby-delete-confirm/${id}/${action}`),
     onMutate: vars => setPendingDecisionKey(`${vars.id}:${vars.action}`),
     onSuccess: (res, vars) => {
-      const errMsg = getFailureMsg(res, '执行失败')
+      const errMsg = getFailureMsg(res, '处理删片确认请求失败')
       if (errMsg) {
         toast.error(errMsg)
         return
@@ -297,13 +298,15 @@ export function SyncDeleteTab({ records, onRefreshRecords, onDirtyChange }: Sync
       setDeleteBothTarget(null)
       onRefreshRecords()
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '操作失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '处理删片确认请求失败'),
     onSettled: () => setPendingDecisionKey(null),
   })
 
-  const copyText = (txt: string, label: string) => {
+  const copyText = async (txt: string, label: string) => {
     if (!txt) return
-    void navigator.clipboard?.writeText(txt).then(() => toast.success(`已复制${label}`))
+    const ok = await copyTextToClipboard(txt)
+    if (ok) toast.success(`已复制${label}`)
+    else toast.error(`复制${label}失败，请手动选中复制`)
   }
 
   const servers = scripterXQ.data?.servers || []
@@ -630,8 +633,8 @@ export function SyncDeleteTab({ records, onRefreshRecords, onDirtyChange }: Sync
       <DangerConfirmDialog
         open={confirmAutoBothOpen}
         onOpenChange={setConfirmAutoBothOpen}
-        title="启用「同时删云端源文件（auto_both）」？"
-        description="开启后，在 Emby 删除影片将自动同步清理以下内容，不再弹出审批："
+        title="启用「自动同时删云端源文件」？"
+        description="开启后，在 Emby 删除影片将自动同步清理对应文件，不再弹出审批。"
         impacts={[
           `本地 .strm 索引文件（根目录：${cfgQ.data?.local_strm_root || '/media/strm'}）`,
           '同目录关联的外挂字幕等伴生文件',

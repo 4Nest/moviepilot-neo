@@ -269,7 +269,8 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     const delBtns = screen.getAllByTitle('删除版本')
     fireEvent.click(delBtns[1])
     expect(await screen.findByText('确认删除版本')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: '确认删除' }))
+    const confirmDeleteBtns = screen.getAllByRole('button', { name: '删除版本' })
+    fireEvent.click(confirmDeleteBtns[confirmDeleteBtns.length - 1])
     await waitFor(() => {
       expect(putSpy).toHaveBeenCalledTimes(2)
     })
@@ -710,7 +711,7 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     })
 
     renderWithProviders(<BroadcastCalendarPage />)
-    expect(await screen.findByText('未来 7 天暂无剧集更新排期')).toBeInTheDocument()
+    expect(await screen.findByText('未来 7 天暂无更新排期')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /未定档 \/ 待映/ })).not.toBeInTheDocument()
   })
 })

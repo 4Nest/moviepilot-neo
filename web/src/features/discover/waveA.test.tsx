@@ -676,7 +676,7 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
     )
 
     // 打开自定义推荐内容弹窗，测试「全不选」->「全选」->「保存」调用 POST user/config/Recommend
-    fireEvent.click(screen.getByRole('button', { name: /自定义内容/ }))
+    fireEvent.click(screen.getByRole('button', { name: /自定义推荐内容/ }))
     expect(await screen.findByText('已启用 15 / 15')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /全不选/ }))
     expect(await screen.findByText('已启用 0 / 15')).toBeInTheDocument()

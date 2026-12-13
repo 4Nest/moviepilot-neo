@@ -30,8 +30,8 @@ const SAMPLE_WORKFLOWS: WorkflowItem[] = [
   },
 ]
 
-const postSpy = vi.fn(async () => ({ success: true }))
-const putSpy = vi.fn(async () => ({ success: true }))
+const postSpy = vi.fn(async (): Promise<{ success: boolean; message?: string }> => ({ success: true }))
+const putSpy = vi.fn(async (): Promise<{ success: boolean; message?: string }> => ({ success: true }))
 
 vi.mock('@/lib/api/client', () => ({
   api: {
@@ -177,5 +177,32 @@ describe('WorkflowsPage 交互、防呆与无障碍整改', () => {
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith('workflow/11/run?async=true')
     })
+  })
+
+  it('保存画布返回 { success: false } 时中止清脏状态，且右侧属性检查器具备窄屏抽屉关闭按钮', async () => {
+    putSpy.mockResolvedValueOnce({ success: false, message: '节点参数校验失败' })
+
+    renderPage()
+    await screen.findByText('新番追更')
+
+    fireEvent.click(screen.getAllByRole('button', { name: /编排/ })[0])
+    const saveBtn = await screen.findByRole('button', { name: /保存画布/ })
+
+    // 添加节点触发未保存态并滑出属性检查器
+    const paletteNode = await screen.findByTitle(/获取 RSS 资源/)
+    fireEvent.click(paletteNode)
+    expect(await screen.findByText('未保存')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '关闭属性检查器' })).toBeTruthy()
+
+    // 后端返回 { success: false } 时绝不清掉「未保存」徽标
+    fireEvent.click(saveBtn)
+    await waitFor(() => {
+      expect(putSpy).toHaveBeenCalledTimes(1)
+    })
+    expect(screen.getByText('未保存')).toBeTruthy()
+
+    // 点关闭属性检查器可清空选中节点
+    fireEvent.click(screen.getByRole('button', { name: '关闭属性检查器' }))
+    expect(screen.queryByRole('button', { name: '关闭属性检查器' })).toBeNull()
   })
 })

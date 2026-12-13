@@ -590,7 +590,7 @@ export function NotificationTemplateDialog({
   const currentHelpSummary =
     activeTab === 'plain'
       ? 'Python 字典格式，用于通知中心与常规推送渠道；点击下方标签或变量可直接复制。'
-      : '直接编写 Telegram Rich HTML，无需外层字典；动态变量建议保留 | e 转义，点击下方芯片可直接复制。'
+      : '直接编写 Telegram Rich HTML，无需外层字典；动态变量建议保留 | e 转义，点击下方标签或变量可直接复制。'
   const currentHelpSyntaxLabel = activeTab === 'plain' ? '常用结构' : '常用标签'
   const currentHelpSyntaxItems = activeTab === 'plain' ? PLAIN_TEMPLATE_SYNTAX_ITEMS : TELEGRAM_RICH_HTML_TAGS
   const currentHelpVariableItems = useMemo(() => variableMenuItems.map(item => item.snippet), [variableMenuItems])
@@ -1242,7 +1242,7 @@ export function NotificationTemplateDialog({
               aria-selected={activeTab === 'rich'}
               onClick={() => void switchTab('rich')}
             >
-              <span>Rich Message</span>
+              <span>富文本模板</span>
               {hasRichErrors ? (
                 <span className="template-error-badge" aria-hidden="true">
                   {richErrors.length}

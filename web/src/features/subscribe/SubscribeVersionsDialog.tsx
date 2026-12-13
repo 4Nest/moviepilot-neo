@@ -437,7 +437,7 @@ export function SubscribeVersionsDialog({
               loading={persistMut.isPending}
               onClick={handleConfirmDelete}
             >
-              确认删除
+              删除版本
             </Button>
           </DialogFooter>
         </DialogContent>

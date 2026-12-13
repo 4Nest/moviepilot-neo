@@ -89,6 +89,7 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { assertApiSuccess, getApiFailureReason } from '@/lib/api/assertSuccess'
 import type { SubscribeItem } from '@/lib/api/types'
 import { useAuthStore } from '@/stores/authStore'
 import { type ContentWidthMode, useUIStore } from '@/stores/uiStore'
@@ -634,7 +635,15 @@ function NavbarInlineSearch({
   ]
 
   return (
-    <div ref={wrapperRef} className="relative flex items-center min-w-0">
+    <div
+      ref={wrapperRef}
+      className={cn(
+        'flex items-center min-w-0',
+        mobileExpanded
+          ? 'max-sm:absolute max-sm:inset-x-3 max-sm:inset-y-0 max-sm:z-20 max-sm:bg-[var(--bg-canvas)] max-sm:gap-1.5 sm:relative'
+          : 'relative',
+      )}
+    >
       {/* 小屏未展开时为 40×40 触摸热区图标按钮 */}
       {!mobileExpanded && (
         <IconTooltip label="搜索媒体或资源">
@@ -663,7 +672,7 @@ function NavbarInlineSearch({
         className={cn(
           'relative items-center',
           mobileExpanded
-            ? 'flex w-[calc(100vw-116px)] sm:w-[clamp(15rem,32vw,22rem)]'
+            ? 'flex flex-1 min-w-0 sm:flex-none sm:w-[clamp(15rem,32vw,22rem)]'
             : 'hidden sm:flex w-[clamp(15rem,32vw,22rem)]',
         )}
       >
@@ -716,11 +725,22 @@ function NavbarInlineSearch({
         )}
       </form>
 
+      {mobileExpanded && (
+        <button
+          type="button"
+          onClick={closeOverlay}
+          aria-label="收起搜索"
+          className="sm:hidden mp-touch-target h-9 px-2.5 rounded-[8px] text-xs font-medium text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] shrink-0 cursor-pointer"
+        >
+          取消
+        </button>
+      )}
+
       {/* 原生行内聚焦下拉卡（1:1 复刻旧版 SearchBarDialog.vue template 顺序，绝不边输入边请求 media/search） */}
       {dropdownOpen && (
         <div
           role="listbox"
-          className="absolute left-0 top-[calc(100%+8px)] z-50 w-[min(34rem,calc(100vw-2rem))] rounded-[12px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] overflow-hidden"
+          className="absolute left-0 top-[calc(100%+4px)] sm:top-[calc(100%+8px)] z-50 w-full sm:w-[min(34rem,calc(100vw-2rem))] rounded-[12px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] overflow-hidden"
         >
           <div className="max-h-[min(520px,70vh)] overflow-y-auto p-2 space-y-2">
             {trimmedQuery ? (
@@ -1121,8 +1141,10 @@ function NotificationPopover({
   })
 
   const clearMut = useMutation({
-    mutationFn: (scope: 'all' | 'system' | 'media') =>
-      api.delete(`message/notification?scope=${encodeURIComponent(scope)}`),
+    mutationFn: async (scope: 'all' | 'system' | 'media') => {
+      const res = await api.delete(`message/notification?scope=${encodeURIComponent(scope)}`)
+      return assertApiSuccess(res, '清理失败')
+    },
     onSuccess: () => {
       setPendingClearScope(null)
       toast.success('已清理通知记录')
@@ -1496,7 +1518,8 @@ function CustomCssModal({
       }
       applyCustomCssToHead(cssText)
       try {
-        await api.post('user/config/CustomCSS', cssText)
+        const res = await api.post('user/config/CustomCSS', cssText)
+        assertApiSuccess(res, '远端同步失败')
       } catch {
         // 本地已生效，远端失败不回滚
       }
@@ -1602,10 +1625,12 @@ function SiteAuthQuickModal({ open, onOpenChange }: { open: boolean; onOpenChang
   })
 
   const reverifyMut = useMutation({
-    mutationFn: () => api.post<{ success?: boolean; message?: string }>('site/auth/reverify'),
+    mutationFn: async () => {
+      const res = await api.post<{ success?: boolean; message?: string }>('site/auth/reverify')
+      return assertApiSuccess(res, '认证复验失败')
+    },
     onSuccess: res => {
-      if (res?.success === false) toast.warning(res.message || '认证复验失败')
-      else toast.success(res?.message || '站点认证复验成功')
+      toast.success(res?.message || '站点认证复验成功')
       void queryClient.invalidateQueries({ queryKey: ['site', 'auth'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '复验请求失败'),
@@ -1965,8 +1990,9 @@ export function AppShell() {
   const restartMut = useMutation({
     mutationFn: () => api.post<{ success?: boolean; message?: string }>('system/restart'),
     onSuccess: res => {
-      if (res && res.success === false) {
-        toast.error(res.message || '重启系统失败')
+      const failureReason = getApiFailureReason(res, '重启系统失败')
+      if (failureReason) {
+        toast.error(failureReason)
         return
       }
       setRestartConfirmOpen(false)
@@ -2009,10 +2035,30 @@ export function AppShell() {
   const isForcedMobile = uiMode === 'mobile'
   const isHorizontalDesktop = navLayout === 'horizontal' && !isForcedMobile
   const isCollapsed = navLayout === 'collapsed' || sidebarCollapsed
+  const desktopSidebarOffset = isHorizontalDesktop || isForcedMobile ? '0px' : isCollapsed ? '68px' : '260px'
+  const sidebarOffsetClass =
+    isHorizontalDesktop || isForcedMobile
+      ? '[--mp-sidebar-offset:0px]'
+      : isForcedDesktop
+        ? isCollapsed
+          ? '[--mp-sidebar-offset:68px]'
+          : '[--mp-sidebar-offset:260px]'
+        : isCollapsed
+          ? '[--mp-sidebar-offset:0px] xl:[--mp-sidebar-offset:68px]'
+          : '[--mp-sidebar-offset:0px] xl:[--mp-sidebar-offset:260px]'
   const containerTrackClass = cn(
     'w-full mx-auto px-5 lg:px-7',
     isForcedMobile ? 'max-w-[768px] px-4' : getContentWidthClass(contentWidth),
   )
+
+  // 将当前桌面侧栏宽度同步到 :root，供同级挂载的 ToastViewport 对齐主内容区中线
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    document.documentElement.style.setProperty('--mp-sidebar-offset', desktopSidebarOffset)
+    return () => {
+      document.documentElement.style.removeProperty('--mp-sidebar-offset')
+    }
+  }, [desktopSidebarOffset])
 
   const handleUIModeChange = (mode: UIModeOption) => {
     setUiMode(mode)
@@ -2104,7 +2150,7 @@ export function AppShell() {
 
   return (
     <TooltipProvider delayDuration={200}>
-    <div className="min-h-dvh flex bg-[var(--bg-canvas)] text-[var(--fg-primary)]">
+    <div className={cn('min-h-dvh flex bg-[var(--bg-canvas)] text-[var(--fg-primary)]', sidebarOffsetClass)}>
       {/* 桌面固定左侧边栏（垂直/折叠布局，自动模式 >=1280px 展示，桌面模式常驻，移动模式隐藏） */}
       {!isHorizontalDesktop && !isForcedMobile && (
         <aside
@@ -2155,7 +2201,7 @@ export function AppShell() {
 
       {/* 小屏/平板/强制移动模式滑出式左侧导航抽屉 */}
       {overlayNavOpen && (
-        <div className={cn('fixed inset-0 z-50', !isForcedMobile && 'xl:hidden')}>
+        <div className={cn('fixed inset-0 z-[var(--z-drawer)]', !isForcedMobile && 'xl:hidden')}>
           <div
             className="absolute inset-0 bg-black/60"
             onClick={() => setOverlayNavOpen(false)}
@@ -2193,14 +2239,14 @@ export function AppShell() {
         {/* 固定实色顶栏（零 backdrop-filter，完整延展覆盖 iOS 26 顶部安全区与 Liquid Glass 状态栏衬底，严格双轨居中对齐） */}
         <header
           className={cn(
-            'sticky top-0 z-30 bg-[var(--bg-canvas)] border-b transition-[box-shadow,border-color] duration-150 pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px))] pl-[var(--safe-left)] pr-[var(--safe-right)]',
+            'sticky top-0 z-[var(--z-dropdown)] bg-[var(--bg-canvas)] border-b transition-[box-shadow,border-color] duration-150 pt-[calc(var(--safe-top)+var(--pwa-top-buffer,0px))] pl-[var(--safe-left)] pr-[var(--safe-right)]',
             scrolled
               ? 'border-[var(--border-hairline)] [box-shadow:var(--mp-navbar-scrolled-shadow)]'
               : 'border-[var(--border-subtle)]',
           )}
         >
           {/* 第一行：主顶栏 56px */}
-          <div className={cn(containerTrackClass, 'h-[56px] flex items-center justify-between gap-2 sm:gap-3')}>
+          <div className={cn(containerTrackClass, 'relative h-[56px] flex items-center justify-between gap-2 sm:gap-3')}>
             <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
               {/* 移动/平板汉堡按钮（桌面强制模式隐藏，移动强制模式常显，移动端 ≥40px 触摸热区） */}
               {!isForcedDesktop && (
@@ -2442,26 +2488,29 @@ export function AppShell() {
           {/* 水平导航模式第二行：48px 横向分组菜单条 */}
           {isHorizontalDesktop && <HorizontalNavBar containerTrackClass={containerTrackClass} />}
 
-          {/* 第二行动态 HeaderTab Portal 挂载槽：无内容时完全隐藏，移动端支持自动换行撑开高度 */}
+          {/* 第二行动态 HeaderTab Portal 挂载槽：无内容时完全隐藏，移动端与平板窄宽支持优雅折行不裁切 */}
           <div
             id={HEADER_TAB_SLOT_ID}
             className={cn(
               containerTrackClass,
-              'hidden [&[data-has-tabs=true]]:flex items-center min-h-[44px] py-1.5 sm:py-0 sm:h-[44px] sm:pb-[6px]',
+              'hidden [&[data-has-tabs=true]]:flex items-center min-h-[44px] py-1.5 sm:py-0 sm:min-h-[44px] sm:pb-[6px]',
             )}
           />
         </header>
 
-        {/* 主内容区：与顶栏及 HeaderTab 严格同轨对齐，并预留移动端底部导航及横屏安全区 */}
+        {/* 主内容区：与顶栏及 HeaderTab 严格同轨对齐，并保留左右横屏安全区不被 px 覆盖 */}
         <main
           className={cn(
-            'flex-1 py-5 lg:py-[22px] pl-[var(--safe-left)] pr-[var(--safe-right)]',
-            isForcedMobile
-              ? 'pb-[calc(5.75rem+var(--safe-bottom))]'
-              : isForcedDesktop
-                ? 'pb-[calc(2rem+var(--safe-bottom))]'
-                : 'pb-[calc(5.75rem+var(--safe-bottom))] lg:pb-[calc(2rem+var(--safe-bottom))]',
             containerTrackClass,
+            'flex-1 py-5 lg:py-[22px]',
+            isForcedMobile
+              ? 'pl-[calc(1rem+var(--safe-left))] pr-[calc(1rem+var(--safe-right))] pb-[calc(5.75rem+var(--safe-bottom))]'
+              : cn(
+                  'pl-[calc(1.25rem+var(--safe-left))] pr-[calc(1.25rem+var(--safe-right))] lg:pl-[calc(1.75rem+var(--safe-left))] lg:pr-[calc(1.75rem+var(--safe-right))]',
+                  isForcedDesktop
+                    ? 'pb-[calc(2rem+var(--safe-bottom))]'
+                    : 'pb-[calc(5.75rem+var(--safe-bottom))] lg:pb-[calc(2rem+var(--safe-bottom))]',
+                ),
           )}
         >
           <AppErrorBoundary resetKey={`${location.pathname}${location.search}`}>
@@ -2477,7 +2526,7 @@ export function AppShell() {
         <nav
           aria-label="移动端主导航"
           className={cn(
-            'fixed bottom-0 left-0 right-0 z-40 bg-[var(--bg-surface)] border-t border-[var(--border-subtle)] pb-[var(--safe-bottom)] pl-[var(--safe-left)] pr-[var(--safe-right)]',
+            'fixed bottom-0 left-0 right-0 z-30 bg-[var(--bg-surface)] border-t border-[var(--border-subtle)] pb-[var(--safe-bottom)] pl-[var(--safe-left)] pr-[var(--safe-right)]',
             !isForcedMobile && 'lg:hidden',
           )}
         >
@@ -2712,7 +2761,7 @@ export function AppShell() {
         <div
           role="alertdialog"
           aria-live="assertive"
-          className="fixed inset-0 z-[100] bg-[var(--overlay-scrim)] flex items-center justify-center p-4"
+          className="fixed inset-0 z-[var(--z-system)] bg-[var(--overlay-scrim)] flex items-center justify-center p-4"
         >
           <div className="w-full max-w-xs rounded-[14px] bg-[var(--bg-surface)] border border-[var(--border-strong)] [box-shadow:var(--overlay-shadow)] p-6 text-center space-y-3">
             <Loader2 className="h-7 w-7 animate-spin text-[var(--accent-primary)] mx-auto" />

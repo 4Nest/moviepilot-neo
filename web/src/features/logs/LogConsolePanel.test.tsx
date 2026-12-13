@@ -22,6 +22,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { api } from '@/lib/api/client'
 import * as sseModule from '@/lib/api/sse'
 import { LogConsolePanel } from './LogConsolePanel'
+import { resolveLogTroubleshootingHint } from './logTroubleshooting'
 
 // jsdom 无真实滚动视口高度，mock useVirtualizer 使所有测试行稳定渲染
 vi.mock('@tanstack/react-virtual', () => ({
@@ -528,5 +529,58 @@ describe('LogConsolePanel 防眼花日志主干、字段开关与重复折叠', 
     })
     // 历史报错日志记录仍然完好保留，并未因消除红点而被删除
     expect(screen.getByText(/open \/media\/strm\/demo\.strm\.tmp: permission denied/)).toBeTruthy()
+  })
+
+  it('窄屏栅格轨道为 auto + minmax(0,1fr) 防止药丸条撑高，非法 ts_ms 不渲染 NaN 且排障跳转链接有效', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (endpoint: string) => {
+      if (endpoint === 'system/logging/scopes') {
+        return {
+          scopes: [{ scope: 'all', label: '全局摘要', level: 'INFO', error_count_1h: 0, warning_count_1h: 0, file_size: 512 }],
+          total_bytes: 512,
+          quota_mb: 200,
+        }
+      }
+      if (endpoint === 'system/logging/query') {
+        return {
+          items: [
+            {
+              seq: 601,
+              ts_ms: Number.NaN,
+              timestamp: '2026-04-20 12:34:56',
+              level: 'INFO',
+              scope: 'system',
+              msg: '畸形时间戳回退校验',
+            },
+          ],
+        }
+      }
+      return { items: [] }
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <LogConsolePanel initialScope="all" />
+      </QueryClientProvider>,
+    )
+
+    await waitFor(() => {
+      expect(screen.getByText('畸形时间戳回退校验')).toBeTruthy()
+    })
+    expect(screen.queryByText(/NaN/)).toBeNull()
+
+    const rootGrid = container.firstElementChild as HTMLElement
+    expect(rootGrid.className).toContain('grid-rows-[auto_minmax(0,1fr)]')
+    expect(rootGrid.className).toContain('lg:grid-rows-1')
+
+    expect(
+      resolveLogTroubleshootingHint({ seq: 1, ts_ms: 1760000000000, level: 'ERROR', scope: 'download', msg: 'qBittorrent 403' })?.to,
+    ).toBe('/settings?tab=system&section=sec-system-downloaders')
+    expect(
+      resolveLogTroubleshootingHint({ seq: 2, ts_ms: 1760000000000, level: 'ERROR', scope: 'mediaserver', msg: 'Emby timeout' })?.to,
+    ).toBe('/settings?tab=system&section=sec-system-mediaservers')
+    expect(
+      resolveLogTroubleshootingHint({ seq: 3, ts_ms: 1760000000000, level: 'ERROR', scope: 'transfer', msg: '识别失败' })?.to,
+    ).toBe('/history')
   })
 })

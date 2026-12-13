@@ -56,6 +56,7 @@ import {
   EmptyState,
   Input,
   PageTitle,
+  QueryErrorState,
   Select,
   Skeleton,
   Switch,
@@ -64,6 +65,7 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import type { TransferHistoryItem } from '@/lib/api/types'
 import { formatEpisodeStringRange } from '@/lib/formatEpisodes'
 import { useUIStore } from '@/stores/uiStore'
@@ -246,8 +248,13 @@ function getModeLabel(mode?: string): string {
 }
 
 function copyText(text: string, label = '路径') {
-  void navigator.clipboard.writeText(text)
-  toast.success(`已复制${label}`)
+  void copyTextToClipboard(text).then(ok => {
+    if (ok) {
+      toast.success(`已复制${label}`)
+    } else {
+      toast.error(`复制${label}失败，请手动复制`)
+    }
+  })
 }
 
 /** 生成老版风格的完整数字分页序列（如 1 2 3 4 5 6 ... 183） */
@@ -663,7 +670,7 @@ export default function HistoryPage() {
         <td
           className={cn(
             'px-3 py-2.5 min-w-0 align-middle',
-            groupMode ? 'w-[176px] max-w-[196px]' : 'w-[250px] xl:w-[290px] max-w-[290px]',
+            groupMode ? 'w-[200px] max-w-[200px]' : 'w-[260px] xl:w-[290px] max-w-[290px]',
           )}
         >
           <div className="min-w-0 space-y-1">
@@ -981,12 +988,12 @@ export default function HistoryPage() {
         <td
           className={cn(
             'px-3 py-2.5 min-w-0 align-middle',
-            groupMode ? 'w-[176px] max-w-[196px]' : 'w-[250px] xl:w-[290px] max-w-[290px]',
+            groupMode ? 'w-[200px] max-w-[200px]' : 'w-[260px] xl:w-[290px] max-w-[290px]',
           )}
         >
           <div className="min-w-0 space-y-1">
             <div
-              className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-[1.42] break-words"
+              className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-[1.42] break-words [overflow-wrap:anywhere]"
               title={[qItem.title, episodeMeta.full].filter(Boolean).join(' ') || qItem.dest || '整理中'}
             >
               <span>{qItem.title || destSplit.name || srcSplit.name || '整理中'}</span>
@@ -1143,7 +1150,7 @@ export default function HistoryPage() {
     <div className="space-y-4">
       <PageTitle>整理历史</PageTitle>
       {/* ==================== 桌面端：1:1 老版高密度单卡片工作台 ==================== */}
-      <div className="hidden md:flex flex-col mp-card overflow-hidden">
+      <div className="hidden md:flex flex-col mp-card">
         {/* 顶部 54px 标准工具栏 */}
         <div className="min-h-[54px] px-4 py-2.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2.5">
           {/* 左：单框组合搜索（支持 * ? 通配符 + 快捷状态/片名下拉建议） */}
@@ -1312,6 +1319,14 @@ export default function HistoryPage() {
               <Skeleton key={i} className="h-14 w-full rounded-lg" />
             ))}
           </div>
+        ) : historyQ.isError && visibleActiveQueueItems.length === 0 ? (
+          <QueryErrorState
+            framed={false}
+            title="加载整理历史失败"
+            error={historyQ.error}
+            onRetry={() => void historyQ.refetch()}
+            retrying={historyQ.isFetching}
+          />
         ) : rows.length === 0 && visibleActiveQueueItems.length === 0 ? (
           <EmptyState
             icon={<FolderTree className="h-8 w-8" />}
@@ -1567,6 +1582,13 @@ export default function HistoryPage() {
               <Skeleton key={i} className="h-40 w-full rounded-xl" />
             ))}
           </div>
+        ) : historyQ.isError && visibleActiveQueueItems.length === 0 ? (
+          <QueryErrorState
+            title="加载整理历史失败"
+            error={historyQ.error}
+            onRetry={() => void historyQ.refetch()}
+            retrying={historyQ.isFetching}
+          />
         ) : rows.length === 0 && visibleActiveQueueItems.length === 0 ? (
           <div className="mp-card">
             <EmptyState icon={<FolderTree className="h-7 w-7" />} title="暂无整理记录" />
@@ -1601,11 +1623,11 @@ export default function HistoryPage() {
               return (
                 <div
                   key={`m-active-${qItem.key}`}
-                  className="mp-card p-3 space-y-2 bg-[color-mix(in_srgb,var(--accent-primary)_4%,var(--surface-card))]"
+                  className="mp-card p-3 space-y-2 bg-[color-mix(in_srgb,var(--accent-primary)_4%,var(--bg-surface))]"
                 >
                   <div className="grid grid-cols-[1fr_auto] gap-2.5 items-start">
                     <div className="min-w-0">
-                      <div className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-[1.4] break-words">
+                      <div className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-[1.4] break-words [overflow-wrap:anywhere]">
                         <span>{qItem.title || destName || '整理中'}</span>
                         {episodeMeta.full && (
                           <span
@@ -2252,7 +2274,7 @@ export default function HistoryPage() {
               loading={clearAllMut.isPending}
               onClick={() => clearAllMut.mutate()}
             >
-              确认清空
+              清空全部记录
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -1005,7 +1005,7 @@ export default function DiscoverPage() {
 
               <FilterRow label="评分">
                 <div className="flex items-center gap-x-6 gap-y-2.5 flex-wrap w-full">
-                  <div className="flex items-center gap-3 min-w-[220px] flex-1 max-w-[300px]">
+                  <div className="flex items-center gap-3 w-full min-w-0 sm:w-auto sm:min-w-[220px] flex-1 sm:max-w-[300px]">
                     <span className="text-[12px] text-[var(--fg-muted)] shrink-0">最低评分</span>
                     <Slider
                       min={0}
@@ -1021,7 +1021,7 @@ export default function DiscoverPage() {
                       {minScore > 0 ? `≥ ${minScore.toFixed(1)}` : '不限'}
                     </span>
                   </div>
-                  <div className="flex items-center gap-3 min-w-[280px] flex-1 max-w-[380px]">
+                  <div className="flex items-center gap-3 w-full min-w-0 sm:w-auto sm:min-w-[260px] flex-1 sm:max-w-[380px]">
                     <span className="text-[12px] text-[var(--fg-muted)] shrink-0">最低评分数</span>
                     <Slider
                       min={0}

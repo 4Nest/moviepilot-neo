@@ -43,7 +43,7 @@ export function DialogContent({
         {!hideClose && (
           <DialogPrimitive.Close
             aria-label="关闭"
-            className="absolute right-3.5 top-3.5 rounded-lg p-1.5 text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] active:scale-95 transition-all duration-150 cursor-pointer"
+            className="mp-touch-target shrink-0 absolute right-3.5 top-3.5 rounded-lg p-1.5 text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] active:scale-95 transition-all duration-150 cursor-pointer"
           >
             <X className="h-4 w-4" />
           </DialogPrimitive.Close>
@@ -106,15 +106,15 @@ export function Drawer({
           )}
         >
           <div className="px-5 py-4 border-b border-[var(--border-subtle)] flex items-start justify-between gap-3 shrink-0">
-            <div>
-              <DialogPrimitive.Title className="text-[16px] font-semibold text-[var(--fg-primary)]">{title}</DialogPrimitive.Title>
+            <div className="min-w-0 flex-1">
+              <DialogPrimitive.Title className="text-[16px] font-semibold text-[var(--fg-primary)] break-words">{title}</DialogPrimitive.Title>
               {description && (
-                <DialogPrimitive.Description className="mt-0.5 text-xs text-[var(--fg-muted)]">{description}</DialogPrimitive.Description>
+                <DialogPrimitive.Description className="mt-0.5 text-xs text-[var(--fg-muted)] break-words">{description}</DialogPrimitive.Description>
               )}
             </div>
             <DialogPrimitive.Close
               aria-label="关闭"
-              className="rounded-lg p-1.5 text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] active:scale-95 transition-all duration-150 cursor-pointer"
+              className="mp-touch-target shrink-0 rounded-lg p-1.5 text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] active:scale-95 transition-all duration-150 cursor-pointer"
             >
               <X className="h-4 w-4" />
             </DialogPrimitive.Close>

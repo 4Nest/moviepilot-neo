@@ -22,6 +22,7 @@ import {
   DropdownMenuTrigger,
   EmptyState,
   InlineNote,
+  QueryErrorState,
   Skeleton,
   StatusDot,
   Switch,
@@ -29,6 +30,7 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { assertApiSuccess } from '@/lib/api/assertSuccess'
 import { getInstalledPlugin, isPluginPendingGrant, rollbackPlugin } from '@/api/plugins'
 import { DeclarativeRenderer, type DeclarativeSchema } from '@/plugin-runtime/DeclarativeRenderer'
 import { EsmPluginMount } from '@/plugin-runtime/EsmPluginMount'
@@ -62,24 +64,36 @@ export default function PluginDetailPage() {
   })
 
   const reloadMut = useMutation({
-    mutationFn: () => api.get(`plugin/reload/${encodeURIComponent(pluginId)}`),
+    mutationFn: async () => {
+      const res = await api.get(`plugin/reload/${encodeURIComponent(pluginId)}`)
+      return assertApiSuccess(res, '热重载插件失败，请查看插件日志后重试')
+    },
     onSuccess: () => {
       toast.success('插件已热重载')
       void queryClient.invalidateQueries({ queryKey: ['plugin'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '重载失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '热重载插件失败，请查看插件日志后重试'),
   })
 
   const toggleMut = useMutation({
-    mutationFn: (running: boolean) =>
-      api.post(`plugin/${encodeURIComponent(pluginId)}/${running ? 'stop' : 'start'}`).catch(() =>
-        api.put(`plugin/${encodeURIComponent(pluginId)}`, { state: !running }),
-      ),
+    mutationFn: async (running: boolean) => {
+      const res = await api
+        .post(`plugin/${encodeURIComponent(pluginId)}/${running ? 'stop' : 'start'}`)
+        .catch(() => api.put(`plugin/${encodeURIComponent(pluginId)}`, { state: !running }))
+      return assertApiSuccess(res, running ? '停用插件失败，请稍后重试' : '启用插件失败，请查看插件日志后重试')
+    },
     onSuccess: (_, running) => {
       toast.success(running ? '插件已停用' : '插件已启用')
       void queryClient.invalidateQueries({ queryKey: ['plugin'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '切换失败'),
+    onError: (err, running) =>
+      toast.error(
+        err instanceof Error
+          ? err.message
+          : running
+            ? '停用插件失败，请稍后重试'
+            : '启用插件失败，请查看插件日志后重试',
+      ),
   })
 
   const rollbackMut = useMutation({
@@ -119,7 +133,13 @@ export default function PluginDetailPage() {
       {/* 极简轻盈单行页头 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
-          <Button size="icon" variant="secondary" onClick={() => navigate('/plugins')} title="返回插件">
+          <Button
+            size="icon"
+            variant="secondary"
+            onClick={() => navigate('/plugins')}
+            title="返回插件"
+            aria-label="返回插件列表"
+          >
             <ArrowLeft className="h-4 w-4" />
           </Button>
           <div className="min-w-0">
@@ -168,7 +188,7 @@ export default function PluginDetailPage() {
 
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button size="icon" variant="secondary" title="更多操作">
+              <Button size="icon" variant="secondary" title="更多操作" aria-label="更多插件操作">
                 <MoreHorizontal className="h-4 w-4" />
               </Button>
             </DropdownMenuTrigger>
@@ -238,6 +258,16 @@ export default function PluginDetailPage() {
       <div className="w-full min-w-0">
         {metaQ.isLoading ? (
           <Skeleton className="h-64 w-full rounded-xl" />
+        ) : metaQ.isError ? (
+          <QueryErrorState
+            title="加载插件详情失败"
+            error={metaQ.error}
+            onRetry={() => {
+              void metaQ.refetch()
+              void pageSchemaQ.refetch()
+            }}
+            retrying={metaQ.isFetching}
+          />
         ) : useCustomMount ? (
           <EsmPluginMount
             pluginId={pluginId}

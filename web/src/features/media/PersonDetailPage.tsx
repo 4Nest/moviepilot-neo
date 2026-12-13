@@ -7,6 +7,7 @@ import {
   Button,
   EmptyState,
   ProgressiveGrid,
+  QueryErrorState,
   Skeleton,
   Well,
 } from '@/design-system'
@@ -139,8 +140,9 @@ export default function PersonDetailPage() {
         const res = await api.get<unknown>(`${endpointPrefix}/person/${encodeURIComponent(id)}`)
         const parsed = unwrapPersonPayload(res)
         if (parsed) return parsed
-      } catch {
-        // 尝试回退至通用 /media/person/{id}
+      } catch (err) {
+        // 非 tmdb 源无回退端点，直接抛出以区分请求失败与真实未找到
+        if (endpointPrefix !== 'tmdb') throw err
       }
       if (endpointPrefix === 'tmdb') {
         const fallback = await api.get<unknown>(`media/person/${encodeURIComponent(id)}`)
@@ -196,6 +198,17 @@ export default function PersonDetailPage() {
         </div>
         <Skeleton className="h-28 w-full rounded-[10px]" />
       </div>
+    )
+  }
+
+  if (personQ.isError) {
+    return (
+      <QueryErrorState
+        title="加载人物信息失败"
+        error={personQ.error}
+        onRetry={() => void personQ.refetch()}
+        retrying={personQ.isFetching}
+      />
     )
   }
 

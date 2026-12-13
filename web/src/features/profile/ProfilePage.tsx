@@ -39,6 +39,7 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import type { McpApiKeyItem, PasskeyItem } from '@/lib/api/types'
 import { useAuthStore, type CurrentUser } from '@/stores/authStore'
 import { useUIStore } from '@/stores/uiStore'
@@ -784,9 +785,10 @@ export default function ProfilePage() {
                     size="icon"
                     variant="ghost"
                     className="h-7 w-7 shrink-0"
-                    onClick={() => {
-                      void navigator.clipboard.writeText(mcpEndpoint)
-                      toast.success('已复制 MCP 端点地址')
+                    onClick={async () => {
+                      const ok = await copyTextToClipboard(mcpEndpoint)
+                      if (ok) toast.success('已复制 MCP 端点地址')
+                      else toast.error('复制 MCP 端点地址失败，请手动选中复制')
                     }}
                     title="复制端点"
                     aria-label="复制 MCP 端点地址"
@@ -817,9 +819,10 @@ export default function ProfilePage() {
                         size="icon"
                         variant="ghost"
                         className="h-7 w-7 shrink-0"
-                        onClick={() => {
-                          void navigator.clipboard.writeText(apiTokenValue)
-                          toast.success('已复制 API Token')
+                        onClick={async () => {
+                          const ok = await copyTextToClipboard(apiTokenValue)
+                          if (ok) toast.success('已复制 API Token')
+                          else toast.error('复制系统 API Token 失败，请手动选中复制')
                         }}
                         title="复制 API Token"
                         aria-label="复制系统 API Token"
@@ -960,9 +963,10 @@ export default function ProfilePage() {
                     size="sm"
                     variant="secondary"
                     aria-label="复制新签发的个人 MCP 令牌"
-                    onClick={() => {
-                      void navigator.clipboard.writeText(createdPlainKey)
-                      toast.success('已复制至剪贴板')
+                    onClick={async () => {
+                      const ok = await copyTextToClipboard(createdPlainKey)
+                      if (ok) toast.success('已复制至剪贴板')
+                      else toast.error('复制个人 MCP 令牌失败，请手动选中复制')
                     }}
                   >
                     <Copy className="h-3.5 w-3.5" />
@@ -1061,9 +1065,10 @@ export default function ProfilePage() {
                     variant="ghost"
                     aria-label="复制 OTP 手动密钥"
                     className="h-7 w-7 shrink-0"
-                    onClick={() => {
-                      void navigator.clipboard.writeText(otpSecret)
-                      toast.success('已复制密钥')
+                    onClick={async () => {
+                      const ok = await copyTextToClipboard(otpSecret)
+                      if (ok) toast.success('已复制密钥')
+                      else toast.error('复制 OTP 密钥失败，请手动选中复制')
                     }}
                   >
                     <Copy className="h-3.5 w-3.5" />

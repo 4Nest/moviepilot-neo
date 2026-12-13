@@ -58,7 +58,7 @@ export function resolveLogTroubleshootingHint(rec: NeoLogRecord): LogActionHint 
     return {
       title: '下载器连接或鉴权失败（常见于主机地址、账号密码变更或路径映射不一致）。',
       actionLabel: '检查下载器配置',
-      to: '/settings?tab=downloader',
+      to: '/settings?tab=system&section=sec-system-downloaders',
     }
   }
 
@@ -81,7 +81,7 @@ export function resolveLogTroubleshootingHint(rec: NeoLogRecord): LogActionHint 
     return {
       title: '媒体服务器连通或刷新失败，请检查媒体服主机地址与 API Key。',
       actionLabel: '检查媒体服务器',
-      to: '/settings?tab=mediaserver',
+      to: '/settings?tab=system&section=sec-system-mediaservers',
     }
   }
 
@@ -97,7 +97,7 @@ export function resolveLogTroubleshootingHint(rec: NeoLogRecord): LogActionHint 
     return {
       title: '识别或整理环节异常，可检查目录整理规则或前往媒体整理台重试。',
       actionLabel: '前往媒体整理',
-      to: '/transfer',
+      to: '/history',
     }
   }
 

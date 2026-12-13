@@ -814,6 +814,7 @@ export function FilterRuleGroupModal({
                                 variant="ghost"
                                 className="h-7 w-7"
                                 title="上移提升优先级"
+                                aria-label="上移提升优先级"
                                 disabled={idx === 0}
                                 onClick={() => {
                                   moveTier(idx, -1)
@@ -827,6 +828,7 @@ export function FilterRuleGroupModal({
                                 variant="ghost"
                                 className="h-7 w-7"
                                 title="下移降低优先级"
+                                aria-label="下移降低优先级"
                                 disabled={idx === draft.l2_tiers.length - 1}
                                 onClick={() => {
                                   moveTier(idx, 1)
@@ -840,6 +842,7 @@ export function FilterRuleGroupModal({
                                 variant="ghost"
                                 className="h-7 w-7"
                                 title="删除该档位"
+                                aria-label="删除该档位"
                                 onClick={() => removeTier(idx)}
                               >
                                 <Trash2 className="h-3.5 w-3.5 text-[var(--status-err)]" />

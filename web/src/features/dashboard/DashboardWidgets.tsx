@@ -495,10 +495,12 @@ export function Cloud115Widget({
   const guardLabel =
     guardState === 'healthy' ? '正常' : guardState === 'cooldown' ? '429 冷却' : guardState === 'degraded' ? '降级' : '未连接'
 
-  const expireText =
-    effectiveAccount?.vip_expire && effectiveAccount.vip_expire > 0
-      ? new Date(effectiveAccount.vip_expire * 1000).toLocaleDateString('zh-CN')
-      : ''
+  const expireText = (() => {
+    const raw = effectiveAccount?.vip_expire
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return ''
+    const date = new Date(raw * 1000)
+    return Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString('zh-CN')
+  })()
 
   const channelLabel =
     effectiveAccount?.has_openapi && effectiveAccount?.has_cookie
@@ -2203,8 +2205,10 @@ export function MemoryWidget({
   latest?: DashboardMemoryPayload
   className?: string
 }) {
-  const pct = latest?.memory_usage ?? history[history.length - 1] ?? 0
-  const peak = Math.max(pct, ...history, 0)
+  const rawPct = latest?.memory_usage ?? history[history.length - 1]
+  const pct = typeof rawPct === 'number' && Number.isFinite(rawPct) ? rawPct : 0
+  const finiteHistory = history.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+  const peak = Math.max(pct, ...finiteHistory, 0)
   const dynamicMax = Math.min(100, Math.max(20, Math.ceil(peak / 10) * 10))
 
   return (
@@ -2213,7 +2217,9 @@ export function MemoryWidget({
       className={cn('lg:col-span-4 min-h-[256px]', className)}
       append={
         <span className="text-[20px] font-semibold font-mono tabular-nums text-[var(--fg-primary)]">
-          {pct > 0 ? `${pct.toFixed(1)}%` : formatBytes(latest?.process_memory)}
+          {typeof pct === 'number' && Number.isFinite(pct) && pct > 0
+            ? `${pct.toFixed(1)}%`
+            : formatBytes(latest?.process_memory)}
         </span>
       }
     >

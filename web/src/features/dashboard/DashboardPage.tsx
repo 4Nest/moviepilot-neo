@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   Check,
@@ -83,6 +84,68 @@ function clampWidgetHeight(px: number, snap = true): number {
 
 function isValidHeight(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v >= MIN_WIDGET_HEIGHT && v <= MAX_WIDGET_HEIGHT
+}
+
+interface WidgetErrorBoundaryProps {
+  widgetTitle: string
+  children: React.ReactNode
+}
+
+interface WidgetErrorBoundaryState {
+  hasError: boolean
+  errorMessage: string
+}
+
+/**
+ * 轻量卡片级错误边界：单个 Bento 卡片遇到脏数据或渲染异常时仅就地降级，
+ * 提供卡片级重试按钮，防止冲垮整个仪表板页面。
+ */
+class WidgetErrorBoundary extends React.Component<WidgetErrorBoundaryProps, WidgetErrorBoundaryState> {
+  state: WidgetErrorBoundaryState = { hasError: false, errorMessage: '' }
+
+  static getDerivedStateFromError(error: unknown): WidgetErrorBoundaryState {
+    const msg = error instanceof Error && error.message.trim() ? error.message.trim() : '卡片渲染出现意外异常'
+    return { hasError: true, errorMessage: msg }
+  }
+
+  componentDidCatch(error: unknown) {
+    // 仅在开发/诊断控制台输出，不影响其余仪表板卡片渲染
+    if (typeof console !== 'undefined' && typeof console.error === 'function') {
+      console.error(`[Dashboard WidgetErrorBoundary:${this.props.widgetTitle}]`, error)
+    }
+  }
+
+  private handleRetry = () => {
+    this.setState({ hasError: false, errorMessage: '' })
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          role="alert"
+          className="mp-card h-full min-h-[168px] p-4 flex flex-col items-center justify-center text-center gap-2.5"
+        >
+          <span className="h-9 w-9 rounded-xl bg-[var(--status-err-soft)] text-[var(--status-err)] inline-flex items-center justify-center">
+            <AlertTriangle className="h-4.5 w-4.5" />
+          </span>
+          <div className="space-y-0.5 max-w-[260px]">
+            <div className="text-xs font-semibold text-[var(--fg-primary)]">
+              「{this.props.widgetTitle}」渲染异常
+            </div>
+            <p className="text-[11.5px] text-[var(--fg-muted)] break-words line-clamp-2">
+              {this.state.errorMessage}
+            </p>
+          </div>
+          <Button size="xs" variant="secondary" onClick={this.handleRetry}>
+            <RefreshCw className="h-3 w-3" />
+            重试
+          </Button>
+        </div>
+      )
+    }
+    return this.props.children
+  }
 }
 
 interface PersistedGridLayout {
@@ -458,6 +521,18 @@ export default function DashboardPage() {
   })
 
   const saveTimerRef = useRef<number | null>(null)
+  const resizeCleanupRef = useRef<(() => void) | null>(null)
+  const unmountedRef = useRef(false)
+
+  useEffect(() => {
+    unmountedRef.current = false
+    return () => {
+      unmountedRef.current = true
+      resizeCleanupRef.current?.()
+      resizeCleanupRef.current = null
+    }
+  }, [])
+
   const persistLayout = useCallback(
     (
       nextOrder: BentoWidgetId[],
@@ -465,6 +540,7 @@ export default function DashboardPage() {
       nextHeights?: Partial<Record<BentoWidgetId, number>>,
       nextHidden?: BentoWidgetId[],
     ) => {
+      if (unmountedRef.current) return
       const hidden =
         nextHidden ??
         useUIStore
@@ -619,6 +695,9 @@ export default function DashboardPage() {
   const startHeightResize = (id: BentoWidgetId, e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault()
     e.stopPropagation()
+    resizeCleanupRef.current?.()
+    resizeCleanupRef.current = null
+
     const handleEl = e.currentTarget
     const pointerId = e.pointerId
     try {
@@ -633,11 +712,11 @@ export default function DashboardPage() {
     setResizingState({ id, height: latestH })
 
     const onMove = (ev: PointerEvent) => {
-      if (ev.pointerId !== pointerId) return
+      if (unmountedRef.current || ev.pointerId !== pointerId) return
       latestH = clampWidgetHeight(initialH + (ev.clientY - startY), false)
       setResizingState({ id, height: latestH })
     }
-    const finish = () => {
+    const cleanupListeners = () => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', finish)
       window.removeEventListener('pointercancel', finish)
@@ -649,10 +728,18 @@ export default function DashboardPage() {
       } catch {
         // ignore
       }
+    }
+    const finish = () => {
+      cleanupListeners()
+      if (resizeCleanupRef.current === cleanupListeners) {
+        resizeCleanupRef.current = null
+      }
+      if (unmountedRef.current) return
       const snapped = clampWidgetHeight(latestH, true)
       setResizingState(null)
       updateWidgetHeight(id, snapped)
     }
+    resizeCleanupRef.current = cleanupListeners
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', finish)
     window.addEventListener('pointercancel', finish)
@@ -1053,7 +1140,7 @@ export default function DashboardPage() {
                     <span>添加卡片 ({hiddenWidgets.length})</span>
                   </Button>
                 </PopoverTrigger>
-                <PopoverContent align="end" className="w-[336px] sm:w-[388px] p-3 space-y-2.5">
+                <PopoverContent align="end" className="w-[min(336px,calc(100vw-24px))] sm:w-[388px] p-3 space-y-2.5">
                   <div className="flex items-center justify-between gap-2 pb-1 border-b border-[var(--mp-hairline)]">
                     <span className="text-xs font-semibold text-[var(--fg-primary)]">可添加的卡片</span>
                     <span className="text-[11px] text-[var(--fg-muted)]">点击加入画布顶部</span>
@@ -1264,7 +1351,9 @@ export default function DashboardPage() {
                     editLayout && 'pointer-events-none select-none opacity-92',
                   )}
                 >
-                  {renderWidgetContent(w.id, hasCustomHeight)}
+                  <WidgetErrorBoundary widgetTitle={w.label}>
+                    {renderWidgetContent(w.id, hasCustomHeight)}
+                  </WidgetErrorBoundary>
                 </div>
 
                 {/* 拖拽调高实时像素浮标：挂载在卡片外层容器，避免被内容区 [&>*]:!h-full 规则拉成竖条 */}

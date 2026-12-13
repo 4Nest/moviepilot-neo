@@ -9,6 +9,7 @@ import {
   HeaderTab,
   InfiniteScrollSentinel,
   ProgressiveGrid,
+  QueryErrorState,
   Skeleton,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
@@ -278,6 +279,13 @@ export default function MediaBrowsePage() {
             <Skeleton key={idx} className="aspect-[2/3] w-full rounded-[12px]" />
           ))}
         </ProgressiveGrid>
+      ) : listQuery.isError ? (
+        <QueryErrorState
+          title="加载影视列表失败"
+          error={listQuery.error}
+          onRetry={() => void listQuery.refetch()}
+          retrying={listQuery.isFetching}
+        />
       ) : accumulated.length === 0 ? (
         <EmptyState
           icon={isPersonMode ? <User className="h-8 w-8" /> : <Film className="h-8 w-8" />}

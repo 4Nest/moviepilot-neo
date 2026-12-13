@@ -199,11 +199,11 @@ describe('CloudWorkbenchPage 与子页签防呆及可访问性校验', () => {
     )
 
     await screen.findByDisplayValue('http://127.0.0.1:3801')
-    const autoBothBtn = await screen.findByRole('button', { name: /同时删云端源文件（auto_both）/ })
+    const autoBothBtn = await screen.findByRole('button', { name: /自动同时删云端源文件/ })
     fireEvent.click(autoBothBtn)
     fireEvent.click(screen.getAllByRole('button', { name: /保存策略/ })[0])
 
-    expect(await screen.findByText('启用「同时删云端源文件（auto_both）」？')).toBeTruthy()
+    expect(await screen.findByText('启用「自动同时删云端源文件」？')).toBeTruthy()
     expect(screen.getByText(/115 网盘中的原始视频文件/)).toBeTruthy()
     expect(postSpy).not.toHaveBeenCalled()
 

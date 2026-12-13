@@ -33,6 +33,7 @@ import {
   EmptyState,
   HeaderTab,
   ProgressiveGrid,
+  QueryErrorState,
   SearchInput,
   SegmentedControl,
   Skeleton,
@@ -286,7 +287,7 @@ export default function SitesPage() {
       toast.success('站点流量数据已刷新')
       void qc.invalidateQueries({ queryKey: ['sites', 'userdata'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '刷新失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '刷新站点流量数据失败，请稍后重试'),
   })
 
   const saveSiteMut = useMutation({
@@ -329,7 +330,7 @@ export default function SitesPage() {
       setEditing(null)
       void qc.invalidateQueries({ queryKey: ['sites'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '保存失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '保存站点配置失败，请检查参数后重试'),
   })
 
   const deleteSiteMut = useMutation({
@@ -343,7 +344,7 @@ export default function SitesPage() {
       setDeleteTarget(null)
       void qc.invalidateQueries({ queryKey: ['sites'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '删除失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '删除站点失败，请稍后重试'),
   })
 
   const savePrioritiesMut = useMutation({
@@ -394,7 +395,7 @@ export default function SitesPage() {
       }
       void qc.invalidateQueries({ queryKey: ['sites', 'userdata'] })
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '刷新失败')
+      toast.error(err instanceof Error ? err.message : `刷新 ${site.name} 流量数据失败，请稍后重试`)
     } finally {
       setSyncingId(null)
     }
@@ -485,6 +486,7 @@ export default function SitesPage() {
               variant="secondary"
               loading={cookieCloudAllMut.isPending}
               onClick={() => cookieCloudAllMut.mutate()}
+              aria-label="CookieCloud 同步"
             >
               <CloudDownload className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">CookieCloud 同步</span>
@@ -716,6 +718,13 @@ export default function SitesPage() {
                 <Skeleton key={i} className="h-[168px] rounded-[13px]" />
               ))}
             </ProgressiveGrid>
+          ) : sitesQ.isError ? (
+            <QueryErrorState
+              title="加载站点列表失败"
+              error={sitesQ.error}
+              onRetry={() => void sitesQ.refetch()}
+              retrying={sitesQ.isFetching}
+            />
           ) : filteredSites.length === 0 ? (
             <EmptyState
               title={sites.length === 0 ? '暂无站点' : '无匹配站点'}
@@ -877,7 +886,7 @@ export default function SitesPage() {
         onOpenChange={open => (!open ? setDeleteTarget(null) : undefined)}
         title="删除站点"
         description={deleteTarget ? `确认删除「${deleteTarget.name}」？此操作不可恢复。` : undefined}
-        confirmText="确认删除"
+        confirmText="删除站点"
         tone="danger"
         loading={deleteSiteMut.isPending}
         onConfirm={() => {

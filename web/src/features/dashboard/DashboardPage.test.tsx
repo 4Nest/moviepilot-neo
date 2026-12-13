@@ -27,8 +27,10 @@ import { api } from '@/lib/api/client'
 import { useUIStore } from '@/stores/uiStore'
 import DashboardPage from './DashboardPage'
 import {
+  Cloud115Widget,
   MediaRecommendHeroWidget,
   MediaStatisticWidget,
+  MemoryWidget,
   OpsStatusStrip,
   RecentImportsWidget,
 } from './DashboardWidgets'
@@ -222,5 +224,47 @@ describe('Dashboard 仪表板首屏与数据一致性', () => {
     expect(badge.className).toContain('pointer-events-none')
     fireEvent.pointerUp(window, { pointerId: 1 })
     expect(screen.queryByTestId('dashboard-resize-height-badge')).toBeNull()
+  })
+
+  it('高度拖拽期间卸载组件会清理 window 监听且不再触发 persistLayout，非法日期与 NaN 指标安全降级', async () => {
+    vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+      if (url === 'dashboard/downloader') return { download_speed: 1024, upload_speed: 512, download_size: 0, upload_size: 0, free_space: 0 }
+      if (url === 'dashboard/storage') return { total_storage: 1000, used_storage: 400 }
+      if (url === 'cloud/guard') return { state: 'healthy' }
+      return []
+    }) as any)
+    const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true } as any)
+
+    const { unmount } = render(wrapQuery(<DashboardPage />))
+    expect(await screen.findByRole('heading', { name: '仪表板' })).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: /自定义/ }))
+    const incBtn = await screen.findByRole('button', { name: '增加 推荐媒体 高度' })
+    const resizeBar = incBtn.closest('[title*="拖拽调节高度"]') as HTMLElement
+    fireEvent.pointerDown(resizeBar, { pointerId: 9, clientY: 200 })
+
+    // 拖拽途中卸载后，后续 pointerup 不应触发远端持久化
+    unmount()
+    fireEvent.pointerMove(window, { pointerId: 9, clientY: 260 })
+    fireEvent.pointerUp(window, { pointerId: 9 })
+    expect(postSpy).not.toHaveBeenCalled()
+
+    // 验证 vip_expire 超出有效日期与 MemoryWidget NaN 守卫
+    render(
+      wrapQuery(
+        <>
+          <Cloud115Widget
+            account={{ configured: true, user_name: '测试用户', total: 1000, used: 200, vip_expire: 9e15 }}
+            loading={false}
+          />
+          <MemoryWidget
+            history={[Number.NaN]}
+            latest={{ memory_usage: Number.NaN, process_memory: 1024 * 1024 * 64, process_sys: 1024 * 1024 * 128 }}
+          />
+        </>,
+      ),
+    )
+    expect(screen.queryByText(/Invalid Date/)).toBeNull()
+    expect(screen.queryByText(/NaN/)).toBeNull()
   })
 })

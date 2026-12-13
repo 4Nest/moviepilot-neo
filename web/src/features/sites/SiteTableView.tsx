@@ -176,7 +176,7 @@ export function SiteTableView({
                     selected && 'bg-[var(--accent-soft)]/35',
                   )}
                 >
-                  <td className="pl-3.5 pr-1 py-2" onClick={e => e.stopPropagation()}>
+                  <td className="pl-3.5 pr-1 py-2 align-middle" onClick={e => e.stopPropagation()}>
                     <Checkbox
                       checked={selected}
                       onCheckedChange={() => onToggleSelect(site.id)}
@@ -184,12 +184,12 @@ export function SiteTableView({
                     />
                   </td>
                   <td
-                    className="px-2 py-2 font-mono text-[11px] text-[var(--fg-muted)] tabular-nums"
+                    className="px-2 py-2 align-middle font-mono text-[11px] text-[var(--fg-muted)] tabular-nums"
                     title={site.pri ? `优先级 ${site.pri}（数字越小越优先）` : undefined}
                   >
                     {site.pri ?? '—'}
                   </td>
-                  <td className="px-3 py-2">
+                  <td className="px-3 py-2 align-middle">
                     <div className="flex items-center gap-2.5 min-w-0">
                       <SiteFavicon site={site} size="sm" />
                       <div className="min-w-0">
@@ -212,7 +212,7 @@ export function SiteTableView({
                       </div>
                     </div>
                   </td>
-                  <td className="px-3 py-2">
+                  <td className="px-3 py-2 align-middle">
                     <div className="inline-flex items-center gap-1.5 font-mono text-[11px] tabular-nums">
                       <span className={cn('h-2 w-2 rounded-full shrink-0', dotCls)} />
                       {stat?.circuit_open ? (
@@ -235,22 +235,22 @@ export function SiteTableView({
                       )}
                     </div>
                   </td>
-                  <td className="px-3 py-2 text-right font-mono tabular-nums text-[var(--fg-primary)] mp-privacy">
+                  <td className="px-3 py-2 align-middle text-right font-mono tabular-nums text-[var(--fg-primary)] mp-privacy">
                     {isPublic || !ud ? '—' : formatBytes(ud.upload || 0)}
                   </td>
-                  <td className="px-3 py-2 text-right font-mono tabular-nums text-[var(--fg-secondary)] mp-privacy">
+                  <td className="px-3 py-2 align-middle text-right font-mono tabular-nums text-[var(--fg-secondary)] mp-privacy">
                     {isPublic || !ud ? '—' : formatBytes(ud.download || 0)}
                   </td>
-                  <td className="px-3 py-2 text-right font-mono tabular-nums text-[var(--fg-primary)] mp-privacy">
+                  <td className="px-3 py-2 align-middle text-right font-mono tabular-nums text-[var(--fg-primary)] mp-privacy">
                     {isPublic ? '—' : formatRatio(ud?.ratio)}
                   </td>
                   <td
-                    className="px-3 py-2 text-right font-mono tabular-nums text-[var(--fg-secondary)] mp-privacy"
+                    className="px-3 py-2 align-middle text-right font-mono tabular-nums text-[var(--fg-secondary)] mp-privacy"
                     title={ud?.seeding_size ? `保种体积 ${formatBytes(ud.seeding_size)}` : undefined}
                   >
                     {isPublic || !ud ? '—' : ud.seeding}
                   </td>
-                  <td className="px-3 py-2">
+                  <td className="px-3 py-2 align-middle">
                     <div className="flex items-center gap-1.5 text-[var(--fg-muted)]">
                       {Boolean(site.proxy) && (
                         <span title="代理">
@@ -274,7 +274,7 @@ export function SiteTableView({
                       )}
                     </div>
                   </td>
-                  <td className="pl-2 pr-3.5 py-2" onClick={e => e.stopPropagation()}>
+                  <td className="pl-2 pr-3.5 py-2 align-middle" onClick={e => e.stopPropagation()}>
                     <div className="flex items-center justify-end gap-0.5">
                       <Button
                         size="icon-sm"
@@ -313,7 +313,7 @@ export function SiteTableView({
                         rel="noreferrer"
                         title="打开站点"
                         aria-label={`在新标签页打开 ${site.name}`}
-                        className="h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/50"
+                        className="mp-touch-target h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/50"
                       >
                         <ExternalLink className="h-3.5 w-3.5" />
                       </a>

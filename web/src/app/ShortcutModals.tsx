@@ -55,6 +55,8 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { assertApiSuccess } from '@/lib/api/assertSuccess'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import type { MediaItem, ParsedMetaInfo } from '@/lib/api/types'
 import { extractRuleProfiles } from '@/features/search/searchSelection'
 import { CacheManagerModal, ModuleHealthCheckPanel, NetTestModal } from './NetTestAndCacheModals'
@@ -111,30 +113,6 @@ function parseSavableCustomWordLines(raw: string): string[] {
     .split(/\r?\n/)
     .map(l => l.trim())
     .filter(l => l.length > 0 && l.toLowerCase() !== '@global')
-}
-
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text)
-      return true
-    }
-  } catch {
-    // fallback below
-  }
-  try {
-    const el = document.createElement('textarea')
-    el.value = text
-    el.style.position = 'fixed'
-    el.style.opacity = '0'
-    document.body.appendChild(el)
-    el.select()
-    const ok = document.execCommand('copy')
-    document.body.removeChild(el)
-    return ok
-  } catch {
-    return false
-  }
 }
 
 /**
@@ -222,12 +200,10 @@ function RecognizeModal({
   const appendGlobalWordsMut = useMutation({
     mutationFn: async () => {
       if (savableWords.length === 0) return { status: 'empty' as const }
-      const existingRes = await api.get<{ success?: boolean; data?: { value?: unknown } }>(
+      const existingRes = await api.get<{ success?: boolean; message?: string; detail?: string; data?: { value?: unknown } }>(
         'system/setting/CustomIdentifiers',
       )
-      if (existingRes?.success === false) {
-        throw new Error('读取全局识别词失败')
-      }
+      assertApiSuccess(existingRes, '读取全局识别词失败')
       const rawExisting = existingRes?.data?.value
       const existingLines = Array.isArray(rawExisting)
         ? rawExisting.map(v => String(v ?? '').trim()).filter(Boolean)
@@ -239,7 +215,8 @@ function RecognizeModal({
           : []
       const toAppend = savableWords.filter(line => !existingLines.includes(line))
       if (toAppend.length === 0) return { status: 'unchanged' as const }
-      await api.post('system/setting/CustomIdentifiers', [...existingLines, ...toAppend])
+      const saveRes = await api.post('system/setting/CustomIdentifiers', [...existingLines, ...toAppend])
+      assertApiSuccess(saveRes, '追加全局词表失败')
       return { status: 'saved' as const, count: toAppend.length }
     },
     onSuccess: res => {
@@ -747,7 +724,8 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
             interval_days: Math.max(1, Number(s.interval_days) || 7),
           }))
           .filter(s => s.url.length > 0)
-        await api.post('system/setting/WordsSyncSources', cleaned)
+        const res = await api.post('system/setting/WordsSyncSources', cleaned)
+        assertApiSuccess(res, '保存远程同步源失败')
         return { kind: 'sync' as const, cleaned }
       }
       const raw = drafts[activeKey]
@@ -755,7 +733,8 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
         .split(/\r?\n/)
         .map(s => s.trim())
         .filter(Boolean)
-      await api.post(`system/setting/${activeKey}`, lines)
+      const res = await api.post(`system/setting/${activeKey}`, lines)
+      assertApiSuccess(res, '保存词表失败')
       return { kind: 'text' as const, key: activeKey, value: raw }
     },
     onSuccess: res => {
@@ -1245,13 +1224,12 @@ function SchedulerModal({ open, onOpenChange }: { open: boolean; onOpenChange: (
   })
 
   const runMut = useMutation({
-    mutationFn: (jobid: string) => api.get<{ success?: boolean; message?: string }>('system/runscheduler', { jobid }),
+    mutationFn: async (jobid: string) => {
+      const res = await api.get<{ success?: boolean; message?: string }>('system/runscheduler', { jobid })
+      return assertApiSuccess(res, '触发失败')
+    },
     onSuccess: res => {
-      if (res?.success === false) {
-        toast.warning(res.message || '触发失败')
-      } else {
-        toast.success(res?.message || '已触发后台执行')
-      }
+      toast.success(res?.message || '已触发后台执行')
       void queryClient.invalidateQueries({ queryKey: ['dashboard', 'schedule'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '触发失败'),

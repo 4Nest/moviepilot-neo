@@ -318,7 +318,7 @@ export function FilterTracePanel({ trace }: { trace?: FilterTrace }) {
         <span className="font-mono text-[11px] tabular-nums text-[var(--fg-muted)]">
           综合优先级 {trace.encoded_priority}
         </span>
-        {trace.per_episode_gb !== undefined && trace.per_episode_gb !== null && (
+        {typeof trace.per_episode_gb === 'number' && Number.isFinite(trace.per_episode_gb) && (
           <span className="font-mono text-[11px] tabular-nums text-[var(--fg-muted)]">
             单集 {trace.per_episode_gb.toFixed(2)} GB
           </span>
@@ -536,7 +536,7 @@ export function TorrentCard({
             {description && (
               <div
                 title={description}
-                className="text-[11.5px] leading-[1.4] text-[var(--fg-muted)] line-clamp-2 break-words"
+                className="text-[11.5px] leading-[1.4] text-[var(--fg-muted)] line-clamp-2 break-words [overflow-wrap:anywhere]"
               >
                 {description}
               </div>
@@ -897,7 +897,9 @@ export function TorrentRowItem({
 
             {/* 行 3：副标题/描述 */}
             {description && (
-              <div className="text-[12px] text-[var(--fg-muted)] line-clamp-1">{description}</div>
+              <div className="text-[12px] text-[var(--fg-muted)] line-clamp-1 break-words [overflow-wrap:anywhere]">
+                {description}
+              </div>
             )}
 
             {/* 行 4：关键画质胶囊 + 次要文字标签 + H&R */}

@@ -555,6 +555,18 @@ export default function SearchPage() {
     [viewType, filteredSorted],
   )
 
+  // 主结果区分批渐进加载（初始 48 条，切换筛选/排序/搜索条件自动重置，防大结果集卡顿）
+  const RESULT_BATCH_SIZE = 48
+  const [visibleCount, setVisibleCount] = useState(RESULT_BATCH_SIZE)
+  useEffect(() => {
+    setVisibleCount(RESULT_BATCH_SIZE)
+  }, [activeParams, filterForm, sortField, sortOrder, activeRuleGroups, viewType])
+
+  const visibleCards = useMemo(() => groupedCards.slice(0, visibleCount), [groupedCards, visibleCount])
+  const remainingCards = Math.max(0, groupedCards.length - visibleCards.length)
+  const visibleRows = useMemo(() => filteredSorted.slice(0, visibleCount), [filteredSorted, visibleCount])
+  const remainingRows = Math.max(0, filteredSorted.length - visibleRows.length)
+
   // 诊断聚合统计（站点分布 + L1 过滤原因计数）
   const diagnosticsSummary = useMemo(() => {
     const siteCounts = new Map<string, number>()
@@ -699,14 +711,14 @@ export default function SearchPage() {
                         setShowRejected(checked)
                         if (!checked) setRejectedVisibleCount(REJECTED_BATCH_SIZE)
                       }}
-                      className="scale-[0.78] origin-right"
                     />
                   </label>
                 )}
                 <button
                   type="button"
+                  aria-label="查看搜索诊断"
                   onClick={() => setDiagExpanded(true)}
-                  className="inline-flex items-center gap-0.5 h-[22px] px-1.5 rounded-[6px] text-[11.5px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-0.5 h-[22px] px-1.5 rounded-[6px] mp-touch-target text-[11.5px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] transition-colors cursor-pointer"
                 >
                   <span>诊断</span>
                   <ChevronRight className="h-3 w-3" />
@@ -837,6 +849,8 @@ export default function SearchPage() {
             <Button
               size="sm"
               variant="secondary"
+              aria-label="批量选择资源"
+              className="mp-touch-target"
               disabled={filteredSorted.length === 0}
               onClick={() => setBatchMode(true)}
             >
@@ -852,7 +866,7 @@ export default function SearchPage() {
                 title="卡片视图"
                 onClick={() => persistViewType('card')}
                 className={cn(
-                  'h-7 w-7 rounded-[6px] inline-flex items-center justify-center transition-colors cursor-pointer',
+                  'h-7 w-7 mp-touch-target rounded-[6px] inline-flex items-center justify-center transition-colors cursor-pointer',
                   viewType === 'card'
                     ? 'bg-[var(--mp-tab-active-bg)] text-[var(--accent-text)] [box-shadow:var(--mp-tab-active-shadow)]'
                     : 'text-[var(--fg-muted)] hover:text-[var(--fg-primary)]',
@@ -866,7 +880,7 @@ export default function SearchPage() {
                 title="列表视图"
                 onClick={() => persistViewType('row')}
                 className={cn(
-                  'h-7 w-7 rounded-[6px] inline-flex items-center justify-center transition-colors cursor-pointer',
+                  'h-7 w-7 mp-touch-target rounded-[6px] inline-flex items-center justify-center transition-colors cursor-pointer',
                   viewType === 'row'
                     ? 'bg-[var(--mp-tab-active-bg)] text-[var(--accent-text)] [box-shadow:var(--mp-tab-active-shadow)]'
                     : 'text-[var(--fg-muted)] hover:text-[var(--fg-primary)]',
@@ -1074,38 +1088,51 @@ export default function SearchPage() {
           />
         </Surface>
       ) : viewType === 'card' ? (
-        <ProgressiveGrid minItemWidth={300} gap={16} className="items-stretch">
-          {groupedCards.map((group, idx) => {
-            const key = getTorrentUniqueKey(group.primary, idx)
-            const isDownloaded = Boolean(
-              group.primary.torrent_info.enclosure && downloadedEnclosures.has(group.primary.torrent_info.enclosure),
-            )
-            return (
-              <TorrentCard
-                key={group.key}
-                ctx={group.primary}
-                more={group.more}
-                batchMode={batchMode}
-                selected={selectedKeys.includes(key)}
-                isDownloaded={isDownloaded}
-                downloading={false}
-                traceExpanded={Boolean(expandedTraces[key])}
-                onSelectToggle={() => toggleSelectKey(key)}
-                onDownload={ctx => openSingleDownloadDialog(ctx)}
-                onToggleTrace={() => toggleTraceExpand(key)}
-                onOpenMoreSources={() =>
-                  setMoreSourcesModal({
-                    title: getTorrentMediaTitle(group.primary),
-                    items: [group.primary, ...group.more],
-                  })
-                }
-              />
-            )
-          })}
-        </ProgressiveGrid>
+        <div className="space-y-3">
+          <ProgressiveGrid minItemWidth={300} gap={16} className="items-stretch">
+            {visibleCards.map((group, idx) => {
+              const key = getTorrentUniqueKey(group.primary, idx)
+              const isDownloaded = Boolean(
+                group.primary.torrent_info.enclosure && downloadedEnclosures.has(group.primary.torrent_info.enclosure),
+              )
+              return (
+                <TorrentCard
+                  key={group.key}
+                  ctx={group.primary}
+                  more={group.more}
+                  batchMode={batchMode}
+                  selected={selectedKeys.includes(key)}
+                  isDownloaded={isDownloaded}
+                  downloading={false}
+                  traceExpanded={Boolean(expandedTraces[key])}
+                  onSelectToggle={() => toggleSelectKey(key)}
+                  onDownload={ctx => openSingleDownloadDialog(ctx)}
+                  onToggleTrace={() => toggleTraceExpand(key)}
+                  onOpenMoreSources={() =>
+                    setMoreSourcesModal({
+                      title: getTorrentMediaTitle(group.primary),
+                      items: [group.primary, ...group.more],
+                    })
+                  }
+                />
+              )
+            })}
+          </ProgressiveGrid>
+          {remainingCards > 0 && (
+            <div className="flex justify-center pt-1">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setVisibleCount(c => c + RESULT_BATCH_SIZE)}
+              >
+                加载更多结果（剩余 {remainingCards} 条）
+              </Button>
+            </div>
+          )}
+        </div>
       ) : (
         <div className="space-y-2.5">
-          {filteredSorted.map((ctx, idx) => {
+          {visibleRows.map((ctx, idx) => {
             const key = getTorrentUniqueKey(ctx, idx)
             const isDownloaded = Boolean(
               ctx.torrent_info.enclosure && downloadedEnclosures.has(ctx.torrent_info.enclosure),
@@ -1125,6 +1152,17 @@ export default function SearchPage() {
               />
             )
           })}
+          {remainingRows > 0 && (
+            <div className="flex justify-center pt-1">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setVisibleCount(c => c + RESULT_BATCH_SIZE)}
+              >
+                加载更多结果（剩余 {remainingRows} 条）
+              </Button>
+            </div>
+          )}
         </div>
       )}
 

@@ -1,5 +1,36 @@
 import { create } from 'zustand'
-import { persist } from 'zustand/middleware'
+import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware'
+
+const safeLocalStorage: StateStorage = {
+  getItem: name => {
+    try {
+      if (typeof window !== 'undefined' && typeof window.localStorage?.getItem === 'function') {
+        return window.localStorage.getItem(name)
+      }
+    } catch {
+      // ignore
+    }
+    return null
+  },
+  setItem: (name, value) => {
+    try {
+      if (typeof window !== 'undefined' && typeof window.localStorage?.setItem === 'function') {
+        window.localStorage.setItem(name, value)
+      }
+    } catch {
+      // ignore
+    }
+  },
+  removeItem: name => {
+    try {
+      if (typeof window !== 'undefined' && typeof window.localStorage?.removeItem === 'function') {
+        window.localStorage.removeItem(name)
+      }
+    } catch {
+      // ignore
+    }
+  },
+}
 
 export interface CurrentUser {
   id: number
@@ -40,6 +71,7 @@ export const useAuthStore = create<AuthState>()(
     }),
     {
       name: 'mp-neo-auth',
+      storage: createJSONStorage(() => safeLocalStorage),
       partialize: state => ({ token: state.token, user: state.user }),
       onRehydrateStorage: () => state => {
         state?.setHydrated(true)

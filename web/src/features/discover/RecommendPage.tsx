@@ -12,11 +12,13 @@ import {
   DialogTitle,
   EmptyState,
   HeaderTab,
+  QueryErrorState,
   Switch,
   Well,
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { assertApiSuccess } from '@/lib/api/assertSuccess'
 import type { SubscribeItem } from '@/lib/api/types'
 import { SubscribeFormDialog } from '@/features/subscribe/SubscribeFormDialog'
 import {
@@ -355,16 +357,18 @@ export default function RecommendPage() {
   const persistConfig = async (nextConfig: Record<string, boolean>, closeAfter = true) => {
     setSavingConfig(true)
     try {
-      await api.post('user/config/Recommend', nextConfig)
+      const res = await api.post('user/config/Recommend', nextConfig)
+      assertApiSuccess(res, '保存推荐榜单配置失败')
       setEnableConfig(nextConfig)
       writeLocalEnableConfig(nextConfig)
       toast.success('推荐榜单配置已保存')
       if (closeAfter) setConfigOpen(false)
-    } catch {
+    } catch (err) {
       // 网络或后端异常时同步写入本地兜底并提示
       setEnableConfig(nextConfig)
       writeLocalEnableConfig(nextConfig)
-      toast.error('云端保存失败，已暂存至本地')
+      const detail = err instanceof Error && err.message.trim() ? err.message.trim() : '云端保存失败'
+      toast.error(`${detail}，已暂存至本地`)
       if (closeAfter) setConfigOpen(false)
     } finally {
       setSavingConfig(false)
@@ -389,8 +393,15 @@ export default function RecommendPage() {
     [allShelves, draftConfig],
   )
 
+  const allLoadedError =
+    visibleShelves.length > 0 &&
+    shelfQueries.every(q => !q.isLoading && q.isError)
+  const firstShelfError = shelfQueries.find(q => q.isError)?.error
+  const anyShelfFetching = shelfQueries.some(q => q.isFetching)
+
   const allLoadedEmpty =
     visibleShelves.length > 0 &&
+    !allLoadedError &&
     shelfQueries.every(q => !q.isLoading && (!q.data || q.data.length === 0))
 
   return (
@@ -401,7 +412,13 @@ export default function RecommendPage() {
         value={activeTab}
         onChange={v => setActiveTab(v as RecommendTabKey)}
         append={
-          <Button variant="secondary" size="sm" onClick={openConfigDialog} className="h-[32px]">
+          <Button
+            variant="secondary"
+            size="sm"
+            aria-label="自定义推荐内容"
+            onClick={openConfigDialog}
+            className="h-[32px]"
+          >
             <SlidersHorizontal className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">自定义内容</span>
           </Button>
@@ -418,6 +435,17 @@ export default function RecommendPage() {
               恢复全部推荐榜单
             </Button>
           }
+        />
+      ) : allLoadedError ? (
+        <QueryErrorState
+          title="加载推荐榜单失败"
+          error={firstShelfError}
+          retrying={anyShelfFetching}
+          onRetry={() => {
+            for (const q of shelfQueries) {
+              void q.refetch()
+            }
+          }}
         />
       ) : allLoadedEmpty ? (
         <EmptyState

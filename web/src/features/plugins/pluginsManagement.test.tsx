@@ -422,6 +422,7 @@ describe('阶段 C4: 权限审批弹窗、插件源抽屉与插件运维菜单',
 
       // 切到「本地导入」Tab 并上传 .tar.gz 触发 community 权限审批弹窗
       fireEvent.click(screen.getByRole('radio', { name: /本地导入/ }))
+      expect(screen.getByText(/「社区来源」（未经过官方签名认证）/)).toBeInTheDocument()
       const fileInput = screen.getByLabelText('选择本地插件归档包') as HTMLInputElement
       const archiveFile = new File(['fake-tgz-bytes'], 'hyrule-starter.tar.gz', { type: 'application/gzip' })
       fireEvent.change(fileInput, { target: { files: [archiveFile] } })
@@ -429,6 +430,16 @@ describe('阶段 C4: 权限审批弹窗、插件源抽屉与插件运维菜单',
 
       expect(await screen.findByText(/高风险提示：社区来源 \/ 本地导入插件未经官方签名验证/)).toBeInTheDocument()
       expect(screen.getByRole('button', { name: '同意并安装' })).toBeDisabled()
+    })
+
+    it('PluginsPage 查询失败时渲染 QueryErrorState 而非误导性空态', async () => {
+      vi.spyOn(api, 'get').mockRejectedValueOnce(new Error('插件宿主暂不可用'))
+
+      renderWithProviders(<PluginsPage />)
+
+      expect(await screen.findByText('加载插件列表失败')).toBeInTheDocument()
+      expect(screen.getByText('插件宿主暂不可用')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: /重新加载/ })).toBeInTheDocument()
     })
   })
 })

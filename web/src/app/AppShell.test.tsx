@@ -17,7 +17,7 @@ vi.hoisted(() => {
   })
 })
 
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { api } from '@/lib/api/client'
@@ -193,5 +193,44 @@ describe('AppShell 全局外框整改验证', () => {
     expect(drawer).toHaveTextContent('STRM')
     expect(drawer).toHaveTextContent('快捷工具')
     expect(drawer).toHaveTextContent('名称识别')
+  })
+
+  it('移动端展开搜索使用首行覆盖与收起按钮，层级/安全区/HeaderTab 高度与 --mp-sidebar-offset 均符合规范', () => {
+    const { container } = renderAppShell()
+
+    // 1. 顶栏与移动底栏层级、HeaderTab min-h 与 main 安全区 padding
+    const header = container.querySelector('header')
+    const mobileNav = screen.getByLabelText('移动端主导航')
+    const tabSlot = container.querySelector('#mp-header-tab-slot')
+    const main = container.querySelector('main')
+
+    expect(header?.className).toContain('z-[var(--z-dropdown)]')
+    expect(mobileNav.className).toContain('z-30')
+    expect(mobileNav.className).not.toContain('z-40')
+    expect(tabSlot?.className).toContain('sm:min-h-[44px]')
+    expect(tabSlot?.className).not.toContain('sm:h-[44px]')
+    expect(main?.className).toContain('pl-[calc(1.25rem+var(--safe-left))]')
+    expect(main?.className).toContain('pr-[calc(1.25rem+var(--safe-right))]')
+
+    // 2. --mp-sidebar-offset 随布局联动（展开 260px -> 折叠 68px -> 水平 0px）
+    expect(document.documentElement.style.getPropertyValue('--mp-sidebar-offset')).toBe('260px')
+    fireEvent.click(screen.getByRole('button', { name: '折叠侧边栏' }))
+    expect(document.documentElement.style.getPropertyValue('--mp-sidebar-offset')).toBe('68px')
+    act(() => {
+      useUIStore.getState().setNavLayout('horizontal')
+    })
+    expect(document.documentElement.style.getPropertyValue('--mp-sidebar-offset')).toBe('0px')
+
+    // 3. 移动端展开搜索首行覆盖铺满并提供收起按钮
+    fireEvent.click(screen.getByRole('button', { name: '展开搜索' }))
+    const closeSearchBtn = screen.getByRole('button', { name: '收起搜索' })
+    expect(closeSearchBtn).toBeInTheDocument()
+    const searchWrapper = closeSearchBtn.parentElement
+    expect(searchWrapper?.className).toContain('max-sm:absolute')
+    expect(searchWrapper?.className).toContain('max-sm:inset-x-3')
+    expect(searchWrapper?.className).toContain('max-sm:z-20')
+
+    fireEvent.click(closeSearchBtn)
+    expect(screen.queryByRole('button', { name: '收起搜索' })).toBeNull()
   })
 })

@@ -354,7 +354,7 @@ function CardIconAction({
         onClick()
       }}
       className={cn(
-        'h-[26px] w-[26px] rounded-md flex items-center justify-center transition-all cursor-pointer disabled:opacity-50',
+        'mp-touch-target h-[26px] w-[26px] rounded-md flex items-center justify-center transition-all cursor-pointer disabled:opacity-50',
         alwaysVisible
           ? 'opacity-100'
           : 'opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100 [@media(hover:hover)]:focus-visible:opacity-100',

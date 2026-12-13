@@ -53,6 +53,7 @@ import {
   toast,
 } from '@/design-system'
 import { api, apiRequest } from '@/lib/api/client'
+import { assertApiSuccess } from '@/lib/api/assertSuccess'
 import { createFetchSSE } from '@/lib/api/sse'
 import type { NeoLogRecord, NeoLogScopeInfo } from '@/lib/api/types'
 import { useUIStore } from '@/stores/uiStore'
@@ -234,15 +235,17 @@ function normalizeRecordsAsc(items: NeoLogRecord[]): NeoLogRecord[] {
 }
 
 function formatCompactLogTs(rec: NeoLogRecord): { short: string; full: string } {
-  if (rec.ts_ms) {
+  if (typeof rec.ts_ms === 'number' && Number.isFinite(rec.ts_ms)) {
     const d = new Date(rec.ts_ms)
-    const pad = (n: number, l = 2) => String(n).padStart(l, '0')
-    const md = `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
-    const hms = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
-    const ms = pad(d.getMilliseconds(), 3)
-    return {
-      short: `${md} ${hms}`,
-      full: `${d.getFullYear()}-${md} ${hms}.${ms}`,
+    if (!Number.isNaN(d.getTime())) {
+      const pad = (n: number, l = 2) => String(n).padStart(l, '0')
+      const md = `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+      const hms = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+      const ms = pad(d.getMilliseconds(), 3)
+      return {
+        short: `${md} ${hms}`,
+        full: `${d.getFullYear()}-${md} ${hms}.${ms}`,
+      }
     }
   }
   const raw = rec.timestamp || '—'
@@ -526,17 +529,18 @@ export function LogConsolePanel({
     setDebugBusy(true)
     const isDebug = activeScopeMeta.level === 'DEBUG'
     try {
-      await api.put('system/logging/level', {
+      const res = await api.put('system/logging/level', {
         scope,
         level: isDebug ? 'INFO' : 'DEBUG',
         ttl_minutes: isDebug ? 0 : 30,
       })
+      assertApiSuccess(res, '调整日志级别失败，请稍后重试')
       toast.success(
         isDebug ? `已恢复 ${activeScopeMeta.name} 为 INFO` : `已开启 ${activeScopeMeta.name} 临时 DEBUG（30 分钟）`,
       )
       void queryClient.invalidateQueries({ queryKey: ['logging', 'scopes'] })
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '调整日志级别失败')
+      toast.error(err instanceof Error ? err.message : '调整日志级别失败，请稍后重试')
     } finally {
       setDebugBusy(false)
     }
@@ -643,7 +647,9 @@ export function LogConsolePanel({
       className={cn(
         'overflow-hidden overflow-x-clip grid grid-cols-1 gap-0 w-full min-w-0 [contain:layout]',
         embedded ? 'h-full min-h-0' : 'mp-card',
-        !hideSidebar && 'lg:grid-cols-[220px_1fr]',
+        !hideSidebar
+          ? 'grid-rows-[auto_minmax(0,1fr)] lg:grid-rows-1 lg:grid-cols-[220px_1fr]'
+          : 'grid-rows-1',
         !embedded && (compact ? 'h-full min-h-[460px]' : 'h-[calc(100dvh-116px-var(--safe-top)-var(--safe-bottom))] min-h-[560px]'),
       )}
     >
@@ -679,7 +685,7 @@ export function LogConsolePanel({
           </div>
 
           {/* 桌面端分组列表 / 移动端横向可滑药丸条（克制遥测圆点，告别大红实底胶囊爆炸） */}
-          <div className="flex lg:flex-col overflow-x-auto lg:overflow-y-auto p-2 gap-1 lg:gap-3 flex-1 min-w-0 w-full mp-no-scrollbar [contain:layout]">
+          <div className="flex lg:flex-col overflow-x-auto lg:overflow-y-auto p-2 gap-1 lg:gap-3 lg:flex-1 min-w-0 w-full mp-no-scrollbar [contain:layout]">
             {groupedScopes.map(group => (
               <div key={group.key} className="flex lg:flex-col gap-0.5 shrink-0">
                 <div className="hidden lg:block px-2 pb-1 text-[11px] font-medium tracking-wider text-[var(--fg-muted)]">

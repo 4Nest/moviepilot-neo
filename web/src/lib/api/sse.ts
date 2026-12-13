@@ -120,7 +120,23 @@ export function createFetchSSE(path: string, options: FetchSSEOptions): FetchSSE
       })
 
       if (!response.ok) {
-        throw new Error(`SSE 连接失败 (${response.status})`)
+        const status = response.status
+        const err = new Error(`SSE 连接失败 (${status})`)
+        if (status === 401) {
+          useAuthStore.getState().resetSession()
+          closed = true
+          onError?.(err)
+          onClose?.()
+          return
+        }
+        // 非重试 4xx（403/404 等，排除 408 超时与 429 限流）直接报错并终止重连，避免盲目空重试 12 次
+        if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
+          closed = true
+          onError?.(err)
+          onClose?.()
+          return
+        }
+        throw err
       }
       if (!response.body) {
         throw new Error('响应流不支持 ReadableStream')

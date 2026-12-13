@@ -323,6 +323,7 @@ export function StoragePathPickerDialog({
                   variant="ghost"
                   className="h-8 w-8"
                   title="返回上一级"
+                  aria-label="返回上一级"
                   disabled={currentPath === '/'}
                   onClick={() => navigateInto(parentDirOf(currentPath))}
                 >
@@ -334,6 +335,7 @@ export function StoragePathPickerDialog({
                   variant={creatingDir ? 'tonal' : 'ghost'}
                   className="h-8 w-8"
                   title="新建文件夹"
+                  aria-label="新建文件夹"
                   onClick={() => setCreatingDir(prev => !prev)}
                 >
                   <FolderPlus className="h-3.5 w-3.5" />
@@ -344,6 +346,7 @@ export function StoragePathPickerDialog({
                   variant="ghost"
                   className="h-8 w-8"
                   title="刷新目录"
+                  aria-label="刷新目录"
                   onClick={() => void listQ.refetch()}
                 >
                   <RefreshCw className={cn('h-3.5 w-3.5', listQ.isFetching && 'animate-spin')} />
@@ -418,6 +421,8 @@ export function StoragePathPickerDialog({
                   type="button"
                   size="xs"
                   variant="ghost"
+                  title="取消"
+                  aria-label="取消新建文件夹"
                   onClick={() => {
                     setCreatingDir(false)
                     setNewDirName('')

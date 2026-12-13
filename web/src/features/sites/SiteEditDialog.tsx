@@ -27,6 +27,7 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import type { SiteItem, SiteUserDataItem } from '@/lib/api/types'
 import {
   formatRatio,
@@ -82,7 +83,7 @@ export function SiteEditDialog({
       }
       void qc.invalidateQueries({ queryKey: ['sites'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '操作失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '更新 CookieCloud 黑名单失败，请稍后重试'),
   })
 
   const downloaderOptions = useMemo(() => {
@@ -192,9 +193,10 @@ export function SiteEditDialog({
                 {authModeTab === 'cookie' && editing.cookie && (
                   <button
                     type="button"
-                    onClick={() => {
-                      void navigator.clipboard?.writeText(editing.cookie || '')
-                      toast.info('已复制 Cookie')
+                    onClick={async () => {
+                      const ok = await copyTextToClipboard(editing.cookie || '')
+                      if (ok) toast.info('已复制 Cookie')
+                      else toast.error('复制 Cookie 失败，请手动选中复制')
                     }}
                     className="text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] inline-flex items-center gap-1 cursor-pointer"
                   >
@@ -244,9 +246,10 @@ export function SiteEditDialog({
                             type="button"
                             title="复制 Token"
                             aria-label="复制 Token"
-                            onClick={() => {
-                              void navigator.clipboard?.writeText(editing.token || '')
-                              toast.info('已复制到剪贴板')
+                            onClick={async () => {
+                              const ok = await copyTextToClipboard(editing.token || '')
+                              if (ok) toast.info('已复制 Token')
+                              else toast.error('复制 Token 失败，请手动选中复制')
                             }}
                             className="absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
                           >
@@ -270,9 +273,10 @@ export function SiteEditDialog({
                             type="button"
                             title="复制 API Key"
                             aria-label="复制 API Key"
-                            onClick={() => {
-                              void navigator.clipboard?.writeText(editing.apikey || '')
-                              toast.info('已复制到剪贴板')
+                            onClick={async () => {
+                              const ok = await copyTextToClipboard(editing.apikey || '')
+                              if (ok) toast.info('已复制 API Key')
+                              else toast.error('复制 API Key 失败，请手动选中复制')
                             }}
                             className="absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
                           >
@@ -546,9 +550,10 @@ export function SiteExportDialog({
           <Button
             variant="secondary"
             size="sm"
-            onClick={() => {
-              void navigator.clipboard?.writeText(jsonText)
-              toast.success('已复制站点 JSON')
+            onClick={async () => {
+              const ok = await copyTextToClipboard(jsonText)
+              if (ok) toast.success('已复制站点 JSON')
+              else toast.error('复制站点 JSON 失败，请手动全选复制或点击下载')
             }}
           >
             <Copy className="h-3.5 w-3.5" />

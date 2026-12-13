@@ -248,6 +248,7 @@ export function PluginRegistryDrawer({
                   size="icon"
                   variant="secondary"
                   title="刷新目录"
+                  aria-label="刷新插件目录"
                   onClick={() => void refreshCatalog()}
                 >
                   <RefreshCw className={cn('h-3.5 w-3.5', catalogQ.isFetching && 'animate-spin')} />
@@ -511,6 +512,7 @@ export function PluginRegistryDrawer({
                               size="icon-sm"
                               variant="ghost"
                               title="移除该插件源"
+                              aria-label={`移除插件源 ${source.name || source.id || source.url}`}
                               disabled={deleteSourceMut.isPending}
                               onClick={() => deleteSourceMut.mutate(source.id || source.url)}
                               className="text-[var(--fg-muted)] hover:text-[var(--status-err)] shrink-0"
@@ -532,7 +534,7 @@ export function PluginRegistryDrawer({
             <div className="space-y-3.5">
               <InlineNote tone="warn" icon={<ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />}>
                 本地导入的 <code className="font-mono">.tar.gz</code> / <code className="font-mono">.zip</code> 插件包信任等级固定为{' '}
-                <strong>community</strong>。上传后先做清单与二进制架构安全预检，确认权限审批后才会安装，前端将在无同源沙箱 iframe 中隔离运行。
+                <strong>「社区来源」（未经过官方签名认证）</strong>。上传后先做清单与二进制架构安全预检，确认权限审批后才会安装，前端将在无同源沙箱 iframe 中隔离运行。
               </InlineNote>
 
               <Well padding="md" className="space-y-3 text-center">

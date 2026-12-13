@@ -771,9 +771,9 @@
 }
 
 .notification-template-editor-dialog .tg-rich-html blockquote {
-  border-radius: 0 6px 6px 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
   background: var(--accent-soft);
-  border-inline-start: 3px solid var(--accent-primary);
   margin-block: 8px;
   margin-inline: 0;
   padding-block: 6px;
@@ -872,12 +872,13 @@
     inline-size: 100vw !important;
     max-inline-size: 100vw !important;
     block-size: 100dvh;
-    max-block-size: 100dvh;
+    max-block-size: 100dvh !important;
     border-radius: 0;
     border: none;
   }
 
   .template-editor-header {
+    padding-block-start: max(12px, calc(var(--safe-top) + var(--pwa-top-buffer, 0px) + 8px));
     padding-inline: 14px 44px;
   }
 

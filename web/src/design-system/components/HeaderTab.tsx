@@ -167,7 +167,7 @@ export function HeaderTab({
             type="button"
             onClick={() => scrollByDelta(-180)}
             aria-label="向左滚动标签"
-            className="mr-1.5 h-7 w-7 shrink-0 rounded-md flex items-center justify-center bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer relative z-10"
+            className="mp-touch-target mr-1.5 h-7 w-7 shrink-0 rounded-md flex items-center justify-center bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer relative z-10"
           >
             <ChevronLeft className="h-3.5 w-3.5" />
           </button>
@@ -232,7 +232,7 @@ export function HeaderTab({
                 disabled={item.disabled}
                 onClick={() => onChange(item.value)}
                 className={cn(
-                  'relative z-[1] h-[30px] px-2 sm:px-[11px] rounded-[6px] inline-flex items-center gap-1 sm:gap-1.5 text-[12.5px] sm:text-[13px] whitespace-nowrap shrink-0 transition-colors duration-150 cursor-pointer border',
+                  'mp-touch-target relative z-[1] h-[30px] px-2 sm:px-[11px] rounded-[6px] inline-flex items-center gap-1 sm:gap-1.5 text-[12.5px] sm:text-[13px] whitespace-nowrap shrink-0 transition-colors duration-150 cursor-pointer border',
                   active
                     ? indicator
                       ? 'bg-transparent text-[var(--fg-primary)] font-semibold border-transparent'
@@ -273,14 +273,18 @@ export function HeaderTab({
             type="button"
             onClick={() => scrollByDelta(180)}
             aria-label="向右滚动标签"
-            className="ml-1.5 h-7 w-7 shrink-0 rounded-md flex items-center justify-center bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer relative z-10"
+            className="mp-touch-target ml-1.5 h-7 w-7 shrink-0 rounded-md flex items-center justify-center bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer relative z-10"
           >
             <ChevronRight className="h-3.5 w-3.5" />
           </button>
         )}
       </div>
 
-      {append && <div className="flex items-center gap-1.5 shrink-0 ml-auto max-sm:flex-wrap max-sm:justify-end">{append}</div>}
+      {append && (
+        <div className="flex items-center gap-1.5 min-w-0 max-w-full sm:shrink-0 ml-auto max-sm:w-full max-sm:flex-wrap max-sm:justify-end">
+          {append}
+        </div>
+      )}
     </div>
   )
 

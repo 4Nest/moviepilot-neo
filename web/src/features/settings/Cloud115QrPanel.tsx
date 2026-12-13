@@ -30,6 +30,7 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { copyTextToClipboard } from '@/lib/clipboard'
 
 export type Cloud115QrMode = 'oauth' | 'cookie' | 'pkce'
 export type Cloud115CookieApp = 'web' | 'android' | 'tv' | 'alipaymini'
@@ -571,10 +572,10 @@ export function Cloud115QrPanel({
   }
 
   const copyAuthUrl = async (url: string) => {
-    try {
-      await navigator.clipboard.writeText(url)
+    const ok = await copyTextToClipboard(url)
+    if (ok) {
       toast.success('已复制 115 授权链接')
-    } catch {
+    } else {
       toast.info('当前浏览器不支持自动复制，请直接点击「打开授权页」')
     }
   }

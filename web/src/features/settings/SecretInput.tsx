@@ -1,5 +1,6 @@
 import { Copy } from 'lucide-react'
 import { Input, cn, toast } from '@/design-system'
+import { copyTextToClipboard } from '@/lib/clipboard'
 
 /**
  * 统一凭据输入框：
@@ -38,9 +39,10 @@ export function SecretInput({
           type="button"
           title="复制内容"
           aria-label="复制内容"
-          onClick={() => {
-            void navigator.clipboard?.writeText(val)
-            toast.info('已复制到剪贴板')
+          onClick={async () => {
+            const ok = await copyTextToClipboard(val)
+            if (ok) toast.info('已复制到剪贴板')
+            else toast.error('复制失败，请手动选中复制')
           }}
           className="absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
         >

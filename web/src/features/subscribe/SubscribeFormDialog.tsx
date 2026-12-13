@@ -1454,6 +1454,7 @@ export function SubscribeFormDialog({
                         size="icon"
                         variant="ghost"
                         title="解除绑定"
+                        aria-label="解除绑定"
                         onClick={() => {
                           setPickedMedia(null)
                           setEpisodeGroup('')

@@ -5,6 +5,7 @@ import { QueryClientProvider } from '@tanstack/react-query'
 import { ToastViewport, TooltipProvider } from '@/design-system'
 import { initHostPluginSDK } from '@/plugin-runtime/hostBridge'
 import { queryClient } from '@/app/queryClient'
+import { AppErrorBoundary } from '@/app/RouteErrorBoundary'
 import { router } from '@/app/router'
 import '@/design-system/tokens.css'
 
@@ -34,11 +35,13 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <TooltipProvider delayDuration={250}>
-        <RouterProvider router={router} />
-        <ToastViewport />
-      </TooltipProvider>
-    </QueryClientProvider>
+    <AppErrorBoundary fullScreen>
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider delayDuration={250}>
+          <RouterProvider router={router} />
+          <ToastViewport />
+        </TooltipProvider>
+      </QueryClientProvider>
+    </AppErrorBoundary>
   </React.StrictMode>,
 )

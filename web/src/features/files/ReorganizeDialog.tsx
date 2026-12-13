@@ -38,6 +38,7 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import type { EpisodeGroup, MediaItem, ParsedMetaInfo } from '@/lib/api/types'
 import {
   MEDIA_SOURCE_OPTIONS,
@@ -762,11 +763,11 @@ export function ReorganizeDialog({
 
   const handleCopyPreview = async () => {
     if (!fullLiveTargetPreview) return
-    try {
-      await navigator.clipboard.writeText(fullLiveTargetPreview)
+    const ok = await copyTextToClipboard(fullLiveTargetPreview)
+    if (ok) {
       toast.success('已复制目标路径')
-    } catch {
-      toast.info('当前环境不支持自动复制')
+    } else {
+      toast.error('复制目标路径失败，请手动复制')
     }
   }
 
@@ -1021,7 +1022,7 @@ export function ReorganizeDialog({
                     </>
                   )}
                   <div>
-                    <Label>Part</Label>
+                    <Label>分卷标识（Part）</Label>
                     <Input
                       value={part}
                       onChange={e => setPart(e.target.value)}

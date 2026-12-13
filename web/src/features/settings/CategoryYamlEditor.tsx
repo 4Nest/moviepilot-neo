@@ -14,6 +14,7 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { assertApiSuccess } from '@/lib/api/assertSuccess'
 
 interface CategoryRuleEntry {
   genre_ids?: string
@@ -138,12 +139,15 @@ export function CategoryYamlEditor({ onDirtyChange }: { onDirtyChange?: (dirty: 
   }
 
   const saveMut = useMutation({
-    mutationFn: () => api.put('media/category/config/raw', { content: yamlText }),
+    mutationFn: async () => {
+      const res = await api.put('media/category/config/raw', { content: yamlText })
+      return assertApiSuccess(res, '保存二级分类配置失败')
+    },
     onSuccess: () => {
       setSavedYamlText(yamlText)
       toast.success('二级分类已保存')
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '保存失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '保存二级分类配置失败'),
   })
 
   const entries = Object.entries(currentData[section])

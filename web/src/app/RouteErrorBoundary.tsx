@@ -1,7 +1,8 @@
 import React from 'react'
 import { isRouteErrorResponse, useRouteError } from 'react-router-dom'
-import { AlertTriangle, ChevronDown, ChevronRight, Copy, Home, RefreshCw } from 'lucide-react'
+import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, Home, RefreshCw } from 'lucide-react'
 import { Button, toast } from '@/design-system'
+import { copyTextToClipboard } from '@/lib/clipboard'
 
 interface ParsedErrorInfo {
   title: string
@@ -64,14 +65,19 @@ function ErrorFallbackCard({
   fullScreen?: boolean
 }) {
   const [showDetail, setShowDetail] = React.useState(false)
+  const [copied, setCopied] = React.useState(false)
   const info = parseUnknownError(error)
 
-  const handleCopy = () => {
+  const handleCopy = async () => {
     const text = `[${info.title}]\nURL: ${typeof window !== 'undefined' ? window.location.href : ''}\n${info.detail}`
-    void navigator.clipboard?.writeText(text).then(
-      () => toast.success('已复制报错详情'),
-      () => toast.error('复制失败，请手动展开查看'),
-    )
+    const ok = await copyTextToClipboard(text)
+    if (ok) {
+      setCopied(true)
+      toast.success('已复制报错详情')
+      window.setTimeout(() => setCopied(false), 1800)
+    } else {
+      toast.error('复制失败，请手动展开查看')
+    }
   }
 
   const handleReload = () => {
@@ -115,9 +121,9 @@ function ErrorFallbackCard({
             <Home className="h-3.5 w-3.5" />
             返回仪表板
           </Button>
-          <Button variant="ghost" size="sm" onClick={handleCopy}>
-            <Copy className="h-3.5 w-3.5" />
-            复制报错信息
+          <Button variant="ghost" size="sm" onClick={() => void handleCopy()}>
+            {copied ? <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" /> : <Copy className="h-3.5 w-3.5" />}
+            {copied ? '已复制报错信息' : '复制报错信息'}
           </Button>
         </div>
 
@@ -151,6 +157,7 @@ export function RouteErrorElement({ fullScreen = true }: { fullScreen?: boolean 
 
 interface AppErrorBoundaryProps {
   resetKey?: string
+  fullScreen?: boolean
   children: React.ReactNode
 }
 
@@ -182,7 +189,7 @@ export class AppErrorBoundary extends React.Component<AppErrorBoundaryProps, App
         <ErrorFallbackCard
           error={this.state.error}
           onReset={() => this.setState({ error: null })}
-          fullScreen={false}
+          fullScreen={this.props.fullScreen ?? false}
         />
       )
     }

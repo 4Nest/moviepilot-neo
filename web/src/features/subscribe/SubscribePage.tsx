@@ -41,6 +41,7 @@ import {
   PopoverContent,
   PopoverTrigger,
   ProgressiveGrid,
+  QueryErrorState,
   Skeleton,
   Surface,
   cn,
@@ -695,9 +696,9 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
   const runBatchDelete = () => {
     if (selectedIds.length === 0 || batchBusy) return
     setConfirmDialog({
-      title: '批量删除订阅',
-      description: `确认批量删除已选的 ${selectedIds.length} 项订阅？删除后将停止对应影视的自动追更监控。`,
-      confirmLabel: `确认删除 (${selectedIds.length})`,
+      title: '批量取消订阅',
+      description: `确认取消已选的 ${selectedIds.length} 项订阅？取消后将停止对应影视的自动追更监控。`,
+      confirmLabel: `取消订阅 (${selectedIds.length})`,
       danger: true,
       onConfirm: executeBatchDelete,
     })
@@ -711,7 +712,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
     setConfirmDialog({
       title: '清空订阅进度',
       description: `确认清空「${sub.name}」的已完成集记录与进度计数？订阅将从头重新评估缺集。`,
-      confirmLabel: '确认清空',
+      confirmLabel: '清空订阅进度',
       danger: true,
       onConfirm: () => {
         clearProgressMut.mutate(sub.id)
@@ -723,7 +724,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
     setConfirmDialog({
       title: '确认取消订阅',
       description: `确认删除订阅「${sub.name}」？此操作不会删除媒体库中的已有文件。`,
-      confirmLabel: '确认删除',
+      confirmLabel: '取消订阅',
       danger: true,
       onConfirm: () => {
         deleteMut.mutate(sub.id)
@@ -1061,6 +1062,13 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
             <Skeleton key={i} className="h-[142px] w-full rounded-xl" />
           ))}
         </ProgressiveGrid>
+      ) : listQuery.isError ? (
+        <QueryErrorState
+          title="加载订阅列表失败"
+          error={listQuery.error}
+          onRetry={() => void listQuery.refetch()}
+          retrying={listQuery.isFetching}
+        />
       ) : filteredSubs.length === 0 ? (
         <Surface>
           <EmptyState
@@ -1230,6 +1238,15 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                   <Skeleton key={i} className="h-16 w-full rounded-lg" />
                 ))}
               </div>
+            ) : historyQuery.isError ? (
+              <QueryErrorState
+                framed={false}
+                title="加载订阅历史失败"
+                error={historyQuery.error}
+                onRetry={() => void historyQuery.refetch()}
+                retrying={historyQuery.isFetching}
+                className="py-10"
+              />
             ) : (historyQuery.data || []).length === 0 ? (
               <EmptyState
                 icon={<History className="h-7 w-7" />}
@@ -1370,11 +1387,8 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
           if (!open && !deleteHistoryMut.isPending) setPendingDeleteHistory(null)
         }}
         title={pendingDeleteHistory ? `删除订阅历史「${pendingDeleteHistory.name}」？` : '删除订阅历史？'}
-        impacts={[
-          '将从订阅历史中永久移除该条归档记录',
-          '删除后无法恢复历史归档条目',
-        ]}
-        confirmText="删除历史"
+        impacts={['将从订阅历史中永久移除该条归档记录，删除后无法恢复']}
+        confirmText="删除归档记录"
         loading={deleteHistoryMut.isPending}
         onConfirm={() => {
           if (!pendingDeleteHistory) return

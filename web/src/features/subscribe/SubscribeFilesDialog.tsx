@@ -28,6 +28,7 @@ import {
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import { formatMediaServerTypeLabel, formatStorageLabel } from '@/lib/displayLabels'
 import type { SubscribeItem } from '@/lib/api/types'
 import { formatEpisodesLabel, getSubscribeStateMeta } from './normalizeSubscribe'
@@ -88,10 +89,13 @@ export interface SubscribeFilesDialogProps {
 
 function copyPathToClipboard(path?: string) {
   if (!path) return
-  void navigator.clipboard
-    .writeText(path)
-    .then(() => toast.success('已复制文件路径'))
-    .catch(() => toast.error('复制失败，请手动选中复制'))
+  void copyTextToClipboard(path).then(ok => {
+    if (ok) {
+      toast.success('已复制文件路径')
+    } else {
+      toast.error('复制失败，请手动选中复制')
+    }
+  })
 }
 
 /**
@@ -236,7 +240,7 @@ export function SubscribeFilesDialog({ open, onOpenChange, subscribe }: Subscrib
         <DialogBody className="space-y-4">
           {filesQuery.isLoading ? (
             <div className="space-y-3">
-              <div className="grid grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <Skeleton className="h-16 rounded-xl" />
                 <Skeleton className="h-16 rounded-xl" />
                 <Skeleton className="h-16 rounded-xl" />

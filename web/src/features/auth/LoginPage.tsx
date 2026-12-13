@@ -200,7 +200,7 @@ export default function LoginPage() {
       )
       const rawOptions = startRes?.options || startRes?.data?.options
       if (!rawOptions) {
-        setErrorMessage('请先在个人中心绑定通行密钥')
+        setErrorMessage('尚未绑定 Passkey 通行密钥，请先用账号密码登录后在「个人中心」完成绑定。')
         return
       }
       const publicKey = typeof rawOptions === 'string' ? JSON.parse(rawOptions) : rawOptions

@@ -41,6 +41,7 @@ import {
   useUnsavedGuard,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import type { Cloud115AccountInfo } from '@/lib/api/types'
 import { useUIStore } from '@/stores/uiStore'
 import { parsePathMappingLines, unwrapSettingValue } from './settingsHydrate'
@@ -549,7 +550,7 @@ export function MediaServerModal({
               </div>
 
               <p className="text-[11px] text-[var(--fg-muted)] leading-4">
-                实时同步单一配置源（SyncDeleteConfig）；Scripter-X 一键安装与待确认队列可在「STRM → 同步删除」管理。
+                与「STRM → 同步删除」共用同一份配置；Scripter-X 安装与待确认列表请前往该页面管理。
               </p>
             </div>
           )}
@@ -663,10 +664,12 @@ export function StorageModal({
         ? Math.max(0, u115Total - u115Info.available)
         : 0
   const u115Pct = u115Total > 0 ? Math.min(100, Math.round((u115Used / u115Total) * 1000) / 10) : 0
-  const u115ExpireDate =
-    u115Info?.vip_expire && u115Info.vip_expire > 0
-      ? new Date(u115Info.vip_expire * 1000).toLocaleDateString('zh-CN')
-      : ''
+  const u115ExpireDate = (() => {
+    const ts = u115Info?.vip_expire
+    if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return ''
+    const d = new Date(ts * 1000)
+    return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString('zh-CN')
+  })()
 
   return (
     <>
@@ -1296,7 +1299,7 @@ export function AdvancedSettingsModal({
               <Cpu className="h-4 w-4 text-[var(--accent-text)]" />
               <span className="text-[13.5px] font-semibold text-[var(--fg-primary)]">高级设置</span>
             </div>
-            <nav className="p-2 flex md:flex-col gap-1 overflow-x-auto mp-no-scrollbar">
+            <nav className="p-2 max-md:pr-12 flex md:flex-col gap-1 overflow-x-auto mp-no-scrollbar">
               {ADVANCED_NAV_ITEMS.map(item => {
                 const active = item.id === tab
                 return (
@@ -1935,9 +1938,13 @@ export function RuleShareModal({
               <Button
                 variant="primary"
                 size="sm"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(exportText)
-                  toast.success(exportFormat === 'base64' ? 'Base64 分享码已复制' : '规则 JSON 已复制')
+                onClick={async () => {
+                  const ok = await copyTextToClipboard(exportText)
+                  if (ok) {
+                    toast.success(exportFormat === 'base64' ? 'Base64 分享码已复制' : '规则 JSON 已复制')
+                  } else {
+                    toast.error('复制失败，请手动选中复制或下载文件')
+                  }
                 }}
               >
                 <Copy className="h-3.5 w-3.5" />

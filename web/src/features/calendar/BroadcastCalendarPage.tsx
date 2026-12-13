@@ -6,6 +6,7 @@ import {
   Badge,
   Button,
   EmptyState,
+  QueryErrorState,
   Skeleton,
   StatusDot,
   Surface,
@@ -379,9 +380,9 @@ export function BroadcastCalendarPage() {
       {/* 7 天周历胶囊导航条（保留顶部留白防止悬停上移裁边） */}
       {isLoadingInitial ? (
         <div className="space-y-5">
-          <div className="grid grid-cols-7 gap-2.5">
+          <div className="flex sm:grid sm:grid-cols-7 gap-2 sm:gap-2.5 overflow-x-auto sm:overflow-visible mp-no-scrollbar">
             {Array.from({ length: 7 }).map((_, i) => (
-              <Skeleton key={i} className="h-[92px] w-full rounded-2xl" />
+              <Skeleton key={i} className="h-[92px] min-w-[92px] flex-1 sm:min-w-0 w-full rounded-2xl shrink-0" />
             ))}
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
@@ -390,6 +391,13 @@ export function BroadcastCalendarPage() {
             ))}
           </div>
         </div>
+      ) : calendarQuery.isError ? (
+        <QueryErrorState
+          title="加载播出日历失败"
+          error={calendarQuery.error}
+          onRetry={() => void calendarQuery.refetch()}
+          retrying={calendarQuery.isFetching}
+        />
       ) : (
         <>
           <div
@@ -496,13 +504,13 @@ export function BroadcastCalendarPage() {
             <Surface>
               <EmptyState
                 icon={<CalendarDays className="h-9 w-9" />}
-                title="未来 7 天暂无剧集更新排期"
-                description="仅展示已订阅剧集的未来 7 天播出表"
+                title="未来 7 天暂无更新排期"
+                description="仅汇总已订阅剧集的播出计划，添加订阅后将自动同步排期。"
                 action={
                   <Button asChild variant="secondary" size="sm">
                     <Link to="/discover">
                       <Compass className="h-3.5 w-3.5" />
-                      前往发现页
+                      前往探索
                     </Link>
                   </Button>
                 }

@@ -46,6 +46,7 @@ import {
   Trash2,
   Upload,
   Workflow as WorkflowIcon,
+  X,
   Zap,
 } from 'lucide-react'
 import {
@@ -69,6 +70,7 @@ import {
   Input,
   Label,
   ProgressiveGrid,
+  QueryErrorState,
   SearchInput,
   Select,
   Skeleton,
@@ -79,6 +81,8 @@ import {
   useUnsavedGuard,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { assertApiSuccess } from '@/lib/api/assertSuccess'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import { formatTransferStateLabel, formatWorkflowScenarioLabel } from '@/lib/displayLabels'
 import type { WorkflowItem, WorkflowSimulationResult } from '@/lib/api/types'
 import { useUIStore } from '@/stores/uiStore'
@@ -407,6 +411,9 @@ function WorkflowCanvasWorkspace({
       setNodes(nds => [...nds, newNode])
       setSelectedNodeId(newNode.id)
       setSelectedEdgeId(null)
+      if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+        setPaletteOpen(false)
+      }
     },
     [nodes, setNodes, setSelectedEdgeId, setSelectedNodeId],
   )
@@ -505,15 +512,17 @@ function WorkflowCanvasWorkspace({
     [selectedNodeId],
   )
 
+  const inspectorActive = Boolean(selectedNode || selectedEdge)
+
   return (
-    <div className="flex-1 min-h-0 flex overflow-hidden">
-      {/* 左栏：可折叠分类节点库 */}
+    <div className="relative flex-1 min-h-0 flex overflow-hidden">
+      {/* 左栏：可折叠分类节点库（<lg 抽屉覆盖，避免挤压画布） */}
       {paletteOpen && (
         <WorkflowNodePalette onAddNode={handleAddNodeByClick} onClose={() => setPaletteOpen(false)} />
       )}
 
       {/* 中栏：精简工具条 + 高颜值 React Flow 画布 + 推演摘要条 */}
-      <div className="flex-1 min-w-0 flex flex-col min-h-0 overflow-hidden border-r border-[var(--mp-hairline)]">
+      <div className="flex-1 min-w-0 flex flex-col min-h-0 overflow-hidden">
         {/* 顶部精简吸顶工具条 */}
         <div className="px-3 py-2 bg-[var(--bg-surface)] border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-1.5">
@@ -671,8 +680,15 @@ function WorkflowCanvasWorkspace({
         )}
       </div>
 
-      {/* 右栏（340px）：属性检查器 */}
-      <aside className="w-[340px] shrink-0 overflow-y-auto bg-[var(--bg-surface)] flex flex-col">
+      {/* 右栏（340px）：属性检查器（<xl 仅选中节点/连线时以抽屉滑出，避免挤占窄屏画布） */}
+      <aside
+        className={cn(
+          'w-[340px] shrink-0 overflow-y-auto bg-[var(--bg-surface)] flex-col border-l border-[var(--mp-hairline)]',
+          inspectorActive
+            ? 'flex max-xl:absolute max-xl:inset-y-0 max-xl:right-0 max-xl:z-20 max-xl:w-[min(340px,92vw)] max-xl:shadow-xl'
+            : 'hidden xl:flex',
+        )}
+      >
         {selectedNode ? (
           (() => {
             const cat = getWorkflowActionCategory(selectedNode.data.actionType)
@@ -747,6 +763,19 @@ function WorkflowCanvasWorkspace({
                       aria-label="删除节点"
                     >
                       <Trash2 className="h-3.5 w-3.5 text-[var(--status-err)]" />
+                    </Button>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      className="h-10 w-10 sm:h-7 sm:w-7 xl:hidden"
+                      onClick={() => {
+                        setSelectedNodeId(null)
+                        setSelectedEdgeId(null)
+                      }}
+                      title="关闭属性检查器"
+                      aria-label="关闭属性检查器"
+                    >
+                      <X className="h-3.5 w-3.5 text-[var(--fg-secondary)]" />
                     </Button>
                   </div>
                 </div>
@@ -893,19 +922,34 @@ function WorkflowCanvasWorkspace({
                 </div>
               </div>
 
-              <Button
-                size="icon"
-                variant="ghost"
-                className="h-10 w-10 sm:h-7 sm:w-7 shrink-0"
-                onClick={() => {
-                  setEdges(eds => eds.filter(e => e.id !== selectedEdge.id))
-                  setSelectedEdgeId(null)
-                }}
-                title="删除连线"
-                aria-label="删除连线"
-              >
-                <Trash2 className="h-3.5 w-3.5 text-[var(--status-err)]" />
-              </Button>
+              <div className="flex items-center gap-0.5 shrink-0">
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  className="h-10 w-10 sm:h-7 sm:w-7 shrink-0"
+                  onClick={() => {
+                    setEdges(eds => eds.filter(e => e.id !== selectedEdge.id))
+                    setSelectedEdgeId(null)
+                  }}
+                  title="删除连线"
+                  aria-label="删除连线"
+                >
+                  <Trash2 className="h-3.5 w-3.5 text-[var(--status-err)]" />
+                </Button>
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  className="h-10 w-10 sm:h-7 sm:w-7 xl:hidden shrink-0"
+                  onClick={() => {
+                    setSelectedNodeId(null)
+                    setSelectedEdgeId(null)
+                  }}
+                  title="关闭属性检查器"
+                  aria-label="关闭属性检查器"
+                >
+                  <X className="h-3.5 w-3.5 text-[var(--fg-secondary)]" />
+                </Button>
+              </div>
             </div>
 
             <div className="space-y-3">
@@ -1068,6 +1112,7 @@ export default function WorkflowsPage() {
   const [importJsonText, setImportJsonText] = useState('')
   const [exportJsonText, setExportJsonText] = useState('')
   const [importingJson, setImportingJson] = useState(false)
+  const [busyWorkflowId, setBusyWorkflowId] = useState<string | null>(null)
   const importFileRef = useRef<HTMLInputElement | null>(null)
 
   const openMetaDialog = useCallback((wf: Partial<WorkflowItem>) => {
@@ -1161,11 +1206,12 @@ export default function WorkflowsPage() {
     mutationFn: async () => {
       if (!editorWf) return ''
       const { actions, flows } = reactFlowToBackend(nodes, edges)
-      await api.put(`workflow/${editorWf.id}`, {
+      const res = await api.put(`workflow/${editorWf.id}`, {
         ...editorWf,
         actions,
         flows,
       })
+      assertApiSuccess(res, '保存工作流画布失败，请检查节点配置后重试')
       return serializeCanvasSnapshot(nodes, edges)
     },
     onSuccess: savedSnap => {
@@ -1173,30 +1219,33 @@ export default function WorkflowsPage() {
       toast.success('工作流画布已保存')
       void queryClient.invalidateQueries({ queryKey: ['workflow'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '保存失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '保存工作流画布失败，请稍后重试'),
   })
 
   const saveMetaMut = useMutation({
-    mutationFn: (draft: Partial<WorkflowItem>) => {
-      if (draft.id) {
-        return api.put(`workflow/${draft.id}`, draft)
-      }
-      return api.post('workflow/', {
-        name: draft.name?.trim() || `新工作流 ${workflows.length + 1}`,
-        description: draft.description || '',
-        trigger_type: draft.trigger_type || 'manual',
-        timer: draft.trigger_type === 'timer' ? draft.timer || '0 * * * *' : undefined,
-        event_type: draft.trigger_type === 'event' ? draft.event_type || '' : undefined,
-        actions: [],
-        flows: [],
-      })
+    mutationFn: async (draft: Partial<WorkflowItem>) => {
+      const res = draft.id
+        ? await api.put(`workflow/${draft.id}`, draft)
+        : await api.post('workflow/', {
+            name: draft.name?.trim() || `新工作流 ${workflows.length + 1}`,
+            description: draft.description || '',
+            trigger_type: draft.trigger_type || 'manual',
+            timer: draft.trigger_type === 'timer' ? draft.timer || '0 * * * *' : undefined,
+            event_type: draft.trigger_type === 'event' ? draft.event_type || '' : undefined,
+            actions: [],
+            flows: [],
+          })
+      return assertApiSuccess(res, draft.id ? '更新工作流信息失败，请稍后重试' : '新建工作流失败，请稍后重试')
     },
     onSuccess: (_, draft) => {
       toast.success(draft.id ? '工作流信息已更新' : '已新建工作流')
       setMetaDialogWf(null)
       void queryClient.invalidateQueries({ queryKey: ['workflow'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '保存工作流失败'),
+    onError: (err, draft) =>
+      toast.error(
+        err instanceof Error ? err.message : draft.id ? '更新工作流信息失败，请稍后重试' : '新建工作流失败，请稍后重试',
+      ),
   })
 
   const createFromTemplateMut = useMutation({
@@ -1301,7 +1350,10 @@ export default function WorkflowsPage() {
   }
 
   const deleteWfMut = useMutation({
-    mutationFn: (id: string | number) => api.delete(`workflow/${id}`),
+    mutationFn: async (id: string | number) => {
+      const res = await api.delete(`workflow/${id}`)
+      return assertApiSuccess(res, '删除工作流失败，请稍后重试')
+    },
     onSuccess: () => {
       toast.success('已删除工作流')
       setDeleteTarget(null)
@@ -1310,18 +1362,36 @@ export default function WorkflowsPage() {
       }
       void queryClient.invalidateQueries({ queryKey: ['workflow'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '删除失败'),
+    onError: err => toast.error(err instanceof Error ? err.message : '删除工作流失败，请稍后重试'),
   })
 
   const runActionMut = useMutation({
-    mutationFn: ({ id, op }: { id: string | number; op: 'run' | 'start' | 'pause' | 'reset' }) =>
-      api.post(`workflow/${id}/${op}${op === 'run' ? '?async=true' : ''}`),
+    mutationFn: async ({ id, op }: { id: string | number; op: 'run' | 'start' | 'pause' | 'reset' }) => {
+      setBusyWorkflowId(String(id))
+      const res = await api.post(`workflow/${id}/${op}${op === 'run' ? '?async=true' : ''}`)
+      const failMap = {
+        run: '触发工作流执行失败，请检查节点配置后重试',
+        start: '启用工作流失败，请稍后重试',
+        pause: '暂停工作流失败，请稍后重试',
+        reset: '重置工作流状态失败，请稍后重试',
+      }
+      return assertApiSuccess(res, failMap[op])
+    },
     onSuccess: (_, vars) => {
       const msgMap = { run: '已触发立即执行', start: '已启用工作流', pause: '已暂停工作流', reset: '已重置状态' }
       toast.success(msgMap[vars.op])
       void queryClient.invalidateQueries({ queryKey: ['workflow'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '操作失败'),
+    onError: (err, vars) => {
+      const failMap = {
+        run: '触发工作流执行失败，请检查节点配置后重试',
+        start: '启用工作流失败，请稍后重试',
+        pause: '暂停工作流失败，请稍后重试',
+        reset: '重置工作流状态失败，请稍后重试',
+      }
+      toast.error(err instanceof Error ? err.message : failMap[vars.op])
+    },
+    onSettled: () => setBusyWorkflowId(null),
   })
 
   const simulateMut = useMutation({
@@ -1455,7 +1525,7 @@ export default function WorkflowsPage() {
             )}
             <Button size="sm" variant="secondary" className="h-9 sm:h-8" onClick={() => setTemplateDialogOpen(true)}>
               <Sparkles className="h-3.5 w-3.5" />
-              <span className="hidden xs:inline sm:inline">模板</span>
+              <span className="hidden sm:inline">模板</span>
             </Button>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
@@ -1519,6 +1589,13 @@ export default function WorkflowsPage() {
             <Skeleton key={i} className="h-[192px] w-full rounded-xl" />
           ))}
         </ProgressiveGrid>
+      ) : listQ.isError ? (
+        <QueryErrorState
+          title="加载工作流失败"
+          error={listQ.error}
+          onRetry={() => void listQ.refetch()}
+          retrying={listQ.isFetching}
+        />
       ) : filteredWorkflows.length === 0 ? (
         <div className="mp-card">
           <EmptyState
@@ -1539,6 +1616,7 @@ export default function WorkflowsPage() {
             const preview = computeActionStepPreview(wf)
             const isPaused = st.code === 'P'
             const isRunning = st.code === 'R'
+            const isWfBusy = busyWorkflowId === String(wf.id)
             const visibleSteps = preview.steps.slice(0, 4)
             const overflowSteps = Math.max(0, preview.total - visibleSteps.length)
 
@@ -1734,10 +1812,14 @@ export default function WorkflowsPage() {
                     <div className="flex items-center gap-1 shrink-0" onClick={e => e.stopPropagation()}>
                       <button
                         type="button"
-                        onClick={() => runActionMut.mutate({ id: wf.id, op: isPaused ? 'start' : 'pause' })}
+                        disabled={isWfBusy}
+                        onClick={() => {
+                          if (isWfBusy) return
+                          runActionMut.mutate({ id: wf.id, op: isPaused ? 'start' : 'pause' })
+                        }}
                         title={isPaused ? '启用工作流' : '暂停工作流'}
                         className={cn(
-                          'h-10 px-3 sm:h-[26px] sm:px-2 rounded-[7px] text-[11px] font-medium inline-flex items-center gap-1 transition-colors cursor-pointer',
+                          'h-10 px-3 sm:h-[26px] sm:px-2 rounded-[7px] text-[11px] font-medium inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed',
                           isPaused
                             ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)] hover:brightness-110'
                             : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)]',
@@ -1749,10 +1831,14 @@ export default function WorkflowsPage() {
 
                       <button
                         type="button"
-                        onClick={() => runActionMut.mutate({ id: wf.id, op: 'run' })}
+                        disabled={isWfBusy}
+                        onClick={() => {
+                          if (isWfBusy) return
+                          runActionMut.mutate({ id: wf.id, op: 'run' })
+                        }}
                         title="立即执行"
                         aria-label={`立即执行：${wf.name}`}
-                        className="h-10 w-10 sm:h-[26px] sm:w-[26px] rounded-[7px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:text-[var(--status-ok)] hover:bg-[var(--status-ok-soft)] inline-flex items-center justify-center transition-colors cursor-pointer"
+                        className="h-10 w-10 sm:h-[26px] sm:w-[26px] rounded-[7px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:text-[var(--status-ok)] hover:bg-[var(--status-ok-soft)] inline-flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                       >
                         <Play className="h-3 w-3" />
                       </button>
@@ -1835,7 +1921,11 @@ export default function WorkflowsPage() {
                   <Button
                     size="xs"
                     variant="secondary"
-                    onClick={() => runActionMut.mutate({ id: editorWf.id, op: 'run' })}
+                    disabled={busyWorkflowId === String(editorWf.id)}
+                    onClick={() => {
+                      if (busyWorkflowId === String(editorWf.id)) return
+                      runActionMut.mutate({ id: editorWf.id, op: 'run' })
+                    }}
                   >
                     <Play className="h-3.5 w-3.5" />
                     立即执行
@@ -2169,9 +2259,10 @@ export default function WorkflowsPage() {
                 <Button
                   variant="secondary"
                   size="sm"
-                  onClick={() => {
-                    void navigator.clipboard?.writeText(exportJsonText)
-                    toast.success('已复制工作流 JSON')
+                  onClick={async () => {
+                    const ok = await copyTextToClipboard(exportJsonText)
+                    if (ok) toast.success('已复制工作流 JSON')
+                    else toast.error('复制工作流 JSON 失败，请手动全选复制或下载文件')
                   }}
                 >
                   <Copy className="h-3.5 w-3.5" />
@@ -2217,8 +2308,12 @@ export default function WorkflowsPage() {
         loading={runActionMut.isPending}
         onConfirm={async () => {
           if (!resetTarget) return
-          await runActionMut.mutateAsync({ id: resetTarget.id, op: 'reset' })
-          setResetTarget(null)
+          try {
+            await runActionMut.mutateAsync({ id: resetTarget.id, op: 'reset' })
+            setResetTarget(null)
+          } catch {
+            // 错误已在 mutation onError 中提示，保持弹窗供用户确认或重试
+          }
         }}
       />
 
@@ -2241,7 +2336,7 @@ export default function WorkflowsPage() {
               loading={deleteWfMut.isPending}
               onClick={() => deleteTarget && deleteWfMut.mutate(deleteTarget.id)}
             >
-              确认删除
+              删除工作流
             </Button>
           </DialogFooter>
         </DialogContent>

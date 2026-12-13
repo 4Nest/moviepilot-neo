@@ -28,6 +28,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
   EmptyState,
+  QueryErrorState,
   Skeleton,
   Well,
   cn,
@@ -814,12 +815,23 @@ export default function MediaDetailPage() {
     )
   }
 
+  if (mediaQuery.isError) {
+    return (
+      <QueryErrorState
+        title="加载影视详情失败"
+        error={mediaQuery.error}
+        onRetry={() => void mediaQuery.refetch()}
+        retrying={mediaQuery.isFetching}
+      />
+    )
+  }
+
   if (!media) {
     return (
       <EmptyState
         icon={<Film className="h-8 w-8" />}
         title="未找到影视详情"
-        description={decodedId}
+        description={`未能查询到该影视条目${decodedId ? `（标识：${decodedId}）` : ''}，可能链接已失效或数据源暂未收录，请返回探索页重新搜索。`}
         action={
           <Button variant="secondary" size="sm" onClick={() => navigate('/discover')}>
             返回探索

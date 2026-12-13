@@ -929,7 +929,7 @@ export function SubscribeCategoryRuleModal({
         onOpenChange={setDeleteConfirmOpen}
         title="删除分类自动填充规则"
         description={`确认删除「${draft.type} · ${draft.categories.join('、') || '未命名'}」自动填充规则？删除后不再对新建订阅生效。`}
-        confirmText="确认删除"
+        confirmText="删除规则"
         onConfirm={async () => {
           setDeleteConfirmOpen(false)
           if (onDelete) await onDelete()
