@@ -869,6 +869,24 @@ func (s *Server) handleRunScheduler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "后台任务已触发执行"})
 }
 
+func resolveRuleTestPromo(freePercent float64) (dlFactor float64, freeleechLabel string) {
+	if freePercent < 0 {
+		freePercent = 0
+	}
+	if freePercent > 100 {
+		freePercent = 100
+	}
+	switch {
+	case freePercent >= 100:
+		return 0.0, "免费"
+	case freePercent > 0:
+		dlFactor = (100.0 - freePercent) / 100.0
+		return dlFactor, fmt.Sprintf("%.0f%%", 100.0-freePercent)
+	default:
+		return 1.0, "普通"
+	}
+}
+
 func (s *Server) handleRuleTest(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	title := strings.TrimSpace(r.URL.Query().Get("title"))
@@ -881,12 +899,31 @@ func (s *Server) handleRuleTest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "请输入测试标题"})
 		return
 	}
+	seeders := 10
+	if rawSeeders := strings.TrimSpace(r.URL.Query().Get("seeders")); rawSeeders != "" {
+		if n, err := strconv.Atoi(rawSeeders); err == nil && n >= 0 {
+			seeders = n
+		}
+	}
+	dlFactor, freeleechLabel := 1.0, "普通"
+	if rawFree := strings.TrimSpace(r.URL.Query().Get("free_percent")); rawFree != "" {
+		if fp, err := strconv.ParseFloat(rawFree, 64); err == nil {
+			dlFactor, freeleechLabel = resolveRuleTestPromo(fp)
+		}
+	}
 	var parsed *domain.ParsedMedia
 	if s.deps.Recognizer != nil {
 		parsed, _ = s.deps.Recognizer.Parse(ctx, title, subtitle, nil, false)
 	}
 	if parsed == nil {
 		parsed = &domain.ParsedMedia{OrgString: title, Subtitle: subtitle, Title: title, Type: domain.MediaTypeUnknown}
+	}
+	ti := &domain.TorrentInfo{
+		Title:                title,
+		Description:          subtitle,
+		Seeders:              seeders,
+		DownloadVolumeFactor: dlFactor,
+		Freeleech:            freeleechLabel,
 	}
 	var decision *domain.FilterDecision
 	if s.deps.Filter != nil {
@@ -903,9 +940,9 @@ func (s *Server) handleRuleTest(w http.ResponseWriter, r *http.Request) {
 				MediaType: mtype,
 				Category:  categoryParam,
 				Scene:     "subscribe",
-			}, parsed, &domain.TorrentInfo{Title: title, Description: subtitle})
+			}, parsed, ti)
 		} else {
-			decision, _ = s.deps.Filter.Evaluate(ctx, profileName, parsed, &domain.TorrentInfo{Title: title, Description: subtitle})
+			decision, _ = s.deps.Filter.Evaluate(ctx, profileName, parsed, ti)
 		}
 	}
 	if decision == nil {
@@ -955,15 +992,18 @@ func (s *Server) handleRuleTestPK(w http.ResponseWriter, r *http.Request) {
 		if s.deps.Recognizer != nil {
 			pm, _ = s.deps.Recognizer.Parse(ctx, c.Title, c.Subtitle, nil, false)
 		}
+		dlFactor, freeleechLabel := resolveRuleTestPromo(c.FreePercent)
 		cands = append(cands, filter.RankedCandidate{
 			Index:  i,
 			Parsed: pm,
 			Torrent: &domain.TorrentInfo{
-				Title:       c.Title,
-				Description: c.Subtitle,
-				Size:        c.SizeBytes,
-				Seeders:     c.Seeders,
-				SiteName:    c.SiteName,
+				Title:                c.Title,
+				Description:          c.Subtitle,
+				Size:                 c.SizeBytes,
+				Seeders:              c.Seeders,
+				SiteName:             c.SiteName,
+				DownloadVolumeFactor: dlFactor,
+				Freeleech:            freeleechLabel,
 			},
 		})
 	}

@@ -136,8 +136,57 @@ func (c *SiteChain) ResolveActiveSites(ctx context.Context, filterSiteIDs []int6
 	return out, nil
 }
 
+// CookieCloudSyncOptions 控制 CookieCloud 同步的域名黑名单与仅失效覆盖策略。
+type CookieCloudSyncOptions struct {
+	// Blacklist 需要跳过同步的站点域名列表（支持大小写无关与子域名匹配）。
+	Blacklist []string
+	// OnlyOnInvalid 为 true 时仅在站点当前 Cookie 为空、存在熔断/错误记录或测活失效时覆盖更新；
+	// 为 false 时对非黑名单站点直接用 CookieCloud 凭据覆盖更新。
+	OnlyOnInvalid bool
+}
+
 // SyncCookieCloud 使用「仅测活失效才覆盖」策略同步 CookieCloud 并透传 UA 与 cf_clearance。
 func (c *SiteChain) SyncCookieCloud(ctx context.Context, cfg indexer.CookieCloudConfig) (indexer.CookieCloudSyncReport, error) {
+	return c.SyncCookieCloudWithOptions(ctx, cfg, CookieCloudSyncOptions{OnlyOnInvalid: true})
+}
+
+func buildCookieCloudBlacklistSet(raw []string) map[string]struct{} {
+	if len(raw) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(raw))
+	for _, entry := range raw {
+		for _, tok := range strings.FieldsFunc(entry, func(r rune) bool {
+			return r == ',' || r == ';' || r == '\n' || r == '\r' || r == ' ' || r == '\t'
+		}) {
+			if norm := indexer.NormalizeDomain(tok); norm != "" {
+				set[norm] = struct{}{}
+			}
+		}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	return set
+}
+
+func isDomainInCookieCloudBlacklist(domain string, bl map[string]struct{}) bool {
+	if len(bl) == 0 || domain == "" {
+		return false
+	}
+	if _, ok := bl[domain]; ok {
+		return true
+	}
+	for b := range bl {
+		if strings.HasSuffix(domain, "."+b) {
+			return true
+		}
+	}
+	return false
+}
+
+// SyncCookieCloudWithOptions 按黑名单过滤与仅失效覆盖开关同步 CookieCloud，并透传 UA 与 cf_clearance。
+func (c *SiteChain) SyncCookieCloudWithOptions(ctx context.Context, cfg indexer.CookieCloudConfig, opts CookieCloudSyncOptions) (indexer.CookieCloudSyncReport, error) {
 	startAt := time.Now()
 	if c.repo == nil {
 		return indexer.CookieCloudSyncReport{}, fmt.Errorf("SiteRepository 未装配")
@@ -146,17 +195,41 @@ func (c *SiteChain) SyncCookieCloud(ctx context.Context, cfg indexer.CookieCloud
 	if err != nil {
 		return indexer.CookieCloudSyncReport{}, err
 	}
-	client := indexer.NewCookieCloudClient(cfg, nil)
+	blacklistSet := buildCookieCloudBlacklistSet(opts.Blacklist)
+	filteredSites := sites
+	if len(blacklistSet) > 0 {
+		filteredSites = make([]indexer.RuntimeSiteConfig, 0, len(sites))
+		for _, s := range sites {
+			dom := indexer.NormalizeDomain(firstNonEmptyStr(s.Domain, s.URL))
+			if isDomainInCookieCloudBlacklist(dom, blacklistSet) {
+				continue
+			}
+			filteredSites = append(filteredSites, s)
+		}
+	}
+
+	var checker indexer.SiteLivenessChecker
+	if opts.OnlyOnInvalid {
+		checker = func(checkCtx context.Context, site indexer.RuntimeSiteConfig) bool {
+			if c.sentinel != nil {
+				st := c.sentinel.GetStatus(firstNonEmptyStr(site.Domain, site.URL))
+				if st.CircuitOpen || st.AuthFailed || st.ConsecutiveFails > 0 {
+					return false
+				}
+			}
+			return c.TestSiteLiveness(checkCtx, site)
+		}
+	}
+
+	client := indexer.NewCookieCloudClient(cfg, c.httpClient)
 	report, syncErr := client.SyncOnlyWhenExpired(
 		ctx,
-		sites,
-		func(checkCtx context.Context, site indexer.RuntimeSiteConfig) bool {
-			return c.TestSiteLiveness(checkCtx, site)
-		},
+		filteredSites,
+		checker,
 		func(updCtx context.Context, siteID int64, cookie, ua string) error {
 			err := c.repo.UpdateSiteCredentials(updCtx, siteID, cookie, ua)
 			if err == nil && c.sentinel != nil {
-				for _, s := range sites {
+				for _, s := range filteredSites {
 					if s.ID == siteID {
 						c.sentinel.RecordSuccess(s.Domain)
 						break
@@ -179,7 +252,7 @@ func (c *SiteChain) SyncCookieCloud(ctx context.Context, cfg indexer.CookieCloud
 				"succeeded", updatedCnt, "cf_patched", cfCnt, "skipped", skippedCnt, "span_ms", elapsedMs)
 		default:
 			c.logger.DebugContext(ctx, "CookieCloud 检查完成：所有站点凭证有效无需覆盖",
-				"checked", len(sites), "skipped", skippedCnt, "span_ms", elapsedMs)
+				"checked", len(filteredSites), "skipped", skippedCnt, "span_ms", elapsedMs)
 		}
 	}
 	return report, syncErr

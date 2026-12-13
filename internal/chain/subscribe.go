@@ -42,6 +42,8 @@ const (
 	DefaultScheduleSearchMinDelay = 15 * time.Second // 定时补搜多订阅间最小随机节流间隔
 	DefaultScheduleSearchMaxDelay = 45 * time.Second // 定时补搜多订阅间最大随机节流间隔
 	MaxAutoExpandEpisodes         = 50               // RSS 临时加更单次自动扩展集数安全上限
+	DefaultRSSSeenTTL             = 6 * time.Hour    // 单订阅维度 RSS 已处理指纹 TTL
+	MaxRSSSeenEntries             = 10000            // 全局 (subID, fp) RSS 已处理缓存上限
 )
 
 // NormalizeSubscribeState 将外部传入的全拼/别名订阅状态（如 running/paused/hold/new/pending）规范化为标准单字母枚举 N/R/H/P/S。
@@ -200,6 +202,9 @@ type DecisionRoundSummary struct {
 	SeasonPackUsed     bool                      `json:"season_pack_used,omitempty"`
 	SkipReason         string                    `json:"skip_reason,omitempty"`
 	Candidates         []CandidateDecisionRecord `json:"candidates,omitempty"`
+
+	// transientFailedFingerprints 记录本轮因下载器离线/超时/5xx 等临时推送失败的 RSS 指纹，供 ProcessRSSBatch 跳过 seen 写入。
+	transientFailedFingerprints map[string]struct{} `json:"-"`
 }
 
 // SubscribeDecisionHistory 直接映射并持久化到存量 subscribe.decision_summary JSON 列（零改表，保留近 20 轮）。
@@ -443,6 +448,11 @@ type cachedMediaAliases struct {
 	expiresAt time.Time
 }
 
+type rssSeenKey struct {
+	subID int64
+	fp    string
+}
+
 // SubscribeChain 实现全面升级的订阅闭环与全部存量成熟状态机契约。
 type SubscribeChain struct {
 	deps SubscribeChainDeps
@@ -451,8 +461,9 @@ type SubscribeChain struct {
 	leases  map[EpisodeLeaseKey]*InFlightEpisodeLease
 
 	rssMu        sync.Mutex
-	rssSeenOrder []string
-	rssSeenMap   map[string]struct{}
+	rssSeenOrder []rssSeenKey
+	rssSeenMap   map[rssSeenKey]time.Time
+	rssSubSig    map[int64]string
 
 	rawURLMu    sync.Mutex
 	rawURLs     map[string]rawCandidateURL
@@ -476,7 +487,8 @@ func NewSubscribeChain(deps SubscribeChainDeps) *SubscribeChain {
 	return &SubscribeChain{
 		deps:       deps,
 		leases:     make(map[EpisodeLeaseKey]*InFlightEpisodeLease),
-		rssSeenMap: make(map[string]struct{}),
+		rssSeenMap: make(map[rssSeenKey]time.Time),
+		rssSubSig:  make(map[int64]string),
 		rawURLs:    make(map[string]rawCandidateURL),
 		aliasCache: make(map[string]cachedMediaAliases),
 	}
@@ -534,25 +546,51 @@ func (c *SubscribeChain) BindEvents(bus domain.EventBus) func() {
 			}
 		}
 	}))
-	unsubs = append(unsubs, bus.Subscribe(domain.EventSubscribeDeleted, func(_ context.Context, ev domain.Event) {
-		var subID int64
-		switch p := ev.Payload.(type) {
+	extractEventSubID := func(payload any) int64 {
+		switch p := payload.(type) {
 		case map[string]any:
-			switch v := p["subscribe_id"].(type) {
-			case int64:
-				subID = v
-			case int:
-				subID = int64(v)
-			case float64:
-				subID = int64(v)
-			case string:
-				subID, _ = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			for _, key := range []string{"subscribe_id", "id"} {
+				switch v := p[key].(type) {
+				case int64:
+					if v > 0 {
+						return v
+					}
+				case int:
+					if v > 0 {
+						return int64(v)
+					}
+				case float64:
+					if v > 0 {
+						return int64(v)
+					}
+				case string:
+					if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n > 0 {
+						return n
+					}
+				}
+			}
+		case *SubscribeRecord:
+			if p != nil && p.ID > 0 {
+				return p.ID
+			}
+		case SubscribeRecord:
+			if p.ID > 0 {
+				return p.ID
 			}
 		case int64:
-			subID = p
+			return p
 		}
-		if subID > 0 {
+		return 0
+	}
+	unsubs = append(unsubs, bus.Subscribe(domain.EventSubscribeDeleted, func(_ context.Context, ev domain.Event) {
+		if subID := extractEventSubID(ev.Payload); subID > 0 {
 			c.ReleaseLeasesBySubscribeID(subID)
+			c.InvalidateRSSSeenForSubscribe(subID)
+		}
+	}))
+	unsubs = append(unsubs, bus.Subscribe(domain.EventSubscribeModified, func(_ context.Context, ev domain.Event) {
+		if subID := extractEventSubID(ev.Payload); subID > 0 {
+			c.InvalidateRSSSeenForSubscribe(subID)
 		}
 	}))
 	return func() {
@@ -2151,6 +2189,10 @@ func (c *SubscribeChain) ExecuteSubscribeSearch(
 						sel.candidateID, vp, sel.item.Torrent, sel.episodes, sel.isSeasonPack,
 						"rejected_l1", fmt.Sprintf("推送下载器失败: %v", derr), sel.decision, 0,
 					)
+					if round.transientFailedFingerprints == nil {
+						round.transientFailedFingerprints = make(map[string]struct{})
+					}
+					round.transientFailedFingerprints[indexer.RSSItemFingerprint(sel.item.Torrent)] = struct{}{}
 					recordCandOutcome(sel.candIdx, errRec.Outcome)
 					round.Candidates = append(round.Candidates, errRec)
 					continue
@@ -2580,38 +2622,220 @@ func (c *SubscribeChain) ForceApproveCandidate(ctx context.Context, subID int64,
 	return dlHash, nil
 }
 
-// ProcessRSSBatch RSS 增量直推：去重 → 词法识别 → 按活跃订阅匹配 → 执行过滤/洗版/下单闭环。
+// InvalidateRSSSeenForSubscribe 清除指定订阅 ID 关联的全部 RSS 已处理指纹缓存，
+// 确保订阅从暂停恢复或修改过滤规则后可立即重新评估 RSS 候选条目。
+func (c *SubscribeChain) InvalidateRSSSeenForSubscribe(subID int64) int {
+	if c == nil || subID <= 0 {
+		return 0
+	}
+	c.rssMu.Lock()
+	defer c.rssMu.Unlock()
+	removed := 0
+	for k := range c.rssSeenMap {
+		if k.subID == subID {
+			delete(c.rssSeenMap, k)
+			removed++
+		}
+	}
+	if removed > 0 && len(c.rssSeenOrder) > 0 {
+		kept := c.rssSeenOrder[:0]
+		for _, k := range c.rssSeenOrder {
+			if k.subID != subID {
+				kept = append(kept, k)
+			}
+		}
+		c.rssSeenOrder = kept
+	}
+	delete(c.rssSubSig, subID)
+	return removed
+}
+
+func subscribeRSSRuleSignature(sub *SubscribeRecord) string {
+	if sub == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(192)
+	b.WriteString(strings.TrimSpace(sub.State))
+	b.WriteByte('|')
+	b.WriteString(strings.TrimSpace(sub.Quality))
+	b.WriteByte('|')
+	b.WriteString(strings.TrimSpace(sub.Resolution))
+	b.WriteByte('|')
+	b.WriteString(strings.TrimSpace(sub.Effect))
+	b.WriteByte('|')
+	b.WriteString(strings.TrimSpace(sub.Include))
+	b.WriteByte('|')
+	b.WriteString(strings.TrimSpace(sub.Exclude))
+	b.WriteByte('|')
+	b.WriteString(strings.TrimSpace(sub.ReleaseGroup))
+	b.WriteByte('|')
+	b.WriteString(strings.TrimSpace(sub.CustomWords))
+	b.WriteByte('|')
+	b.WriteString(strings.TrimSpace(sub.EpisodeOffset))
+	b.WriteByte('|')
+	b.WriteString(strings.Join(sub.FilterGroups, ","))
+	b.WriteByte('|')
+	for i, sid := range sub.Sites {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.FormatInt(sid, 10))
+	}
+	b.WriteByte('|')
+	if sub.BestVersion {
+		b.WriteByte('1')
+	} else {
+		b.WriteByte('0')
+	}
+	if sub.BestVersionFull {
+		b.WriteByte('1')
+	} else {
+		b.WriteByte('0')
+	}
+	if sub.IncludeVariants {
+		b.WriteByte('1')
+	} else {
+		b.WriteByte('0')
+	}
+	if sub.SkipLibraryCheck {
+		b.WriteByte('1')
+	} else {
+		b.WriteByte('0')
+	}
+	b.WriteByte('|')
+	b.WriteString(strings.Join(sub.IncludeVariantTypes, ","))
+	b.WriteByte('|')
+	b.WriteString(strings.TrimSpace(sub.VersionMode))
+	b.WriteByte('|')
+	b.WriteString(strconv.Itoa(len(sub.VersionRules)))
+	for _, vr := range sub.VersionRules {
+		b.WriteByte(';')
+		b.WriteString(strings.TrimSpace(vr.VersionID))
+		b.WriteByte(':')
+		if vr.IsEnabled() {
+			b.WriteByte('1')
+		} else {
+			b.WriteByte('0')
+		}
+		b.WriteByte(':')
+		b.WriteString(strings.Join(vr.resolvedFilterGroups(), ","))
+		b.WriteByte(':')
+		b.WriteString(strings.TrimSpace(vr.Include))
+		b.WriteByte(':')
+		b.WriteString(strings.TrimSpace(vr.Exclude))
+	}
+	return b.String()
+}
+
+func (c *SubscribeChain) syncSubscribeRSSSignature(subID int64, sig string) {
+	if subID <= 0 {
+		return
+	}
+	c.rssMu.Lock()
+	defer c.rssMu.Unlock()
+	if c.rssSubSig == nil {
+		c.rssSubSig = make(map[int64]string)
+	}
+	prev, existed := c.rssSubSig[subID]
+	if existed && prev != sig {
+		for k := range c.rssSeenMap {
+			if k.subID == subID {
+				delete(c.rssSeenMap, k)
+			}
+		}
+		if len(c.rssSeenOrder) > 0 {
+			kept := c.rssSeenOrder[:0]
+			for _, k := range c.rssSeenOrder {
+				if k.subID != subID {
+					kept = append(kept, k)
+				}
+			}
+			c.rssSeenOrder = kept
+		}
+	}
+	c.rssSubSig[subID] = sig
+}
+
+func (c *SubscribeChain) isRSSSeen(subID int64, fp string, now time.Time) bool {
+	c.rssMu.Lock()
+	defer c.rssMu.Unlock()
+	key := rssSeenKey{subID: subID, fp: fp}
+	exp, ok := c.rssSeenMap[key]
+	if !ok {
+		return false
+	}
+	if !now.Before(exp) {
+		delete(c.rssSeenMap, key)
+		return false
+	}
+	return true
+}
+
+func (c *SubscribeChain) markRSSSeen(subID int64, fps []string, now time.Time) {
+	if subID <= 0 || len(fps) == 0 {
+		return
+	}
+	exp := now.Add(DefaultRSSSeenTTL)
+	c.rssMu.Lock()
+	defer c.rssMu.Unlock()
+	if c.rssSeenMap == nil {
+		c.rssSeenMap = make(map[rssSeenKey]time.Time)
+	}
+	for _, fp := range fps {
+		if fp == "" {
+			continue
+		}
+		key := rssSeenKey{subID: subID, fp: fp}
+		if _, exists := c.rssSeenMap[key]; !exists {
+			c.rssSeenOrder = append(c.rssSeenOrder, key)
+		}
+		c.rssSeenMap[key] = exp
+	}
+	// 超出容量上限时优先清理过期项，再按 FIFO 驱逐最老项
+	if len(c.rssSeenMap) > MaxRSSSeenEntries || len(c.rssSeenOrder) > MaxRSSSeenEntries*2 {
+		kept := c.rssSeenOrder[:0]
+		for _, k := range c.rssSeenOrder {
+			if curExp, ok := c.rssSeenMap[k]; ok && now.Before(curExp) {
+				kept = append(kept, k)
+			} else {
+				delete(c.rssSeenMap, k)
+			}
+		}
+		c.rssSeenOrder = kept
+		for len(c.rssSeenMap) > MaxRSSSeenEntries && len(c.rssSeenOrder) > 0 {
+			evict := c.rssSeenOrder[0]
+			c.rssSeenOrder = c.rssSeenOrder[1:]
+			delete(c.rssSeenMap, evict)
+		}
+	}
+}
+
+// ProcessRSSBatch RSS 增量直推：批内去重 → 按订阅维度 TTL 缓存过滤 → 词法识别 → 匹配与下单闭环 → 仅对推送成功或确定性跳过条目写入 seen。
 func (c *SubscribeChain) ProcessRSSBatch(ctx context.Context, torrents []domain.TorrentInfo) (int, error) {
 	if c.deps.Repo == nil || len(torrents) == 0 {
 		return 0, nil
 	}
 	startAt := time.Now()
-	var newItems []indexer.SearchResultItem
-	c.rssMu.Lock()
+	now := c.deps.NowFunc()
+
+	type batchRSSEntry struct {
+		fp      string
+		torrent domain.TorrentInfo
+		parsed  *domain.ParsedMedia
+		hasBase bool
+	}
+	batchDedup := make(map[string]struct{}, len(torrents))
+	entries := make([]batchRSSEntry, 0, len(torrents))
 	for _, t := range torrents {
 		fp := indexer.RSSItemFingerprint(t)
-		if _, seen := c.rssSeenMap[fp]; seen {
+		if _, dup := batchDedup[fp]; dup {
 			continue
 		}
-		c.rssSeenMap[fp] = struct{}{}
-		c.rssSeenOrder = append(c.rssSeenOrder, fp)
-		if len(c.rssSeenOrder) > 5000 {
-			evict := c.rssSeenOrder[0]
-			c.rssSeenOrder = c.rssSeenOrder[1:]
-			delete(c.rssSeenMap, evict)
-		}
-		var parsed *domain.ParsedMedia
-		if c.deps.Recognizer != nil {
-			parsed = c.parseCandidate(ctx, t, nil)
-		}
-		newItems = append(newItems, indexer.SearchResultItem{Torrent: t, Parsed: parsed})
+		batchDedup[fp] = struct{}{}
+		entries = append(entries, batchRSSEntry{fp: fp, torrent: t})
 	}
-	c.rssMu.Unlock()
-
-	if len(newItems) == 0 {
-		if c.deps.Logger != nil {
-			c.deps.Logger.DebugContext(ctx, "RSS 批次无新增去重条目，跳过匹配", "count", len(torrents))
-		}
+	if len(entries) == 0 {
 		return 0, nil
 	}
 
@@ -2622,28 +2846,48 @@ func (c *SubscribeChain) ProcessRSSBatch(ctx context.Context, torrents []domain.
 	if c.deps.Logger != nil {
 		c.deps.Logger.DebugContext(ctx, "开始匹配 RSS 增量种子",
 			"count", len(torrents),
-			"new_items", len(newItems),
+			"unique_items", len(entries),
 			"active_subscribes", len(subs),
 		)
 	}
+
 	matchedDownloads := 0
 	matchedSubs := 0
+	evaluatedCount := 0
 	for _, sub := range subs {
+		if sub == nil {
+			continue
+		}
+		// 同步订阅状态与规则签名：若状态（如 S -> R）或过滤规则发生变化，自动失效该订阅的 seen 缓存
+		c.syncSubscribeRSSSignature(sub.ID, subscribeRSSRuleSignature(sub))
 		if sub.State == SubscribeStatePaused || sub.State == SubscribeStatePending {
 			continue
 		}
 		subAliases := c.collectSubscribeRSSAliases(ctx, sub)
 		hasSubWords := strings.TrimSpace(sub.CustomWords) != ""
-		var matching []indexer.SearchResultItem
-		for _, item := range newItems {
-			candItem := item
+		var (
+			matching    []indexer.SearchResultItem
+			matchingFPs []string
+		)
+		for i := range entries {
+			ent := &entries[i]
+			if c.isRSSSeen(sub.ID, ent.fp, now) {
+				continue
+			}
+			evaluatedCount++
+			if !hasSubWords && !ent.hasBase && c.deps.Recognizer != nil {
+				ent.parsed = c.parseCandidate(ctx, ent.torrent, nil)
+				ent.hasBase = true
+			}
+			candItem := indexer.SearchResultItem{Torrent: ent.torrent, Parsed: ent.parsed}
 			if hasSubWords && c.deps.Recognizer != nil {
-				if reParsed := c.parseCandidate(ctx, item.Torrent, sub); reParsed != nil {
+				if reParsed := c.parseCandidate(ctx, ent.torrent, sub); reParsed != nil {
 					candItem.Parsed = reParsed
 				}
 			}
 			if rssItemMatchesSubscribeWithAliases(sub, candItem, subAliases) {
 				matching = append(matching, candItem)
+				matchingFPs = append(matchingFPs, ent.fp)
 			}
 		}
 		if len(matching) == 0 {
@@ -2651,21 +2895,38 @@ func (c *SubscribeChain) ProcessRSSBatch(ctx context.Context, torrents []domain.
 		}
 		matchedSubs++
 		c.expandTotalEpisodeForRSS(ctx, sub.ID, matching)
-		if round, serr := c.ExecuteSubscribeSearch(ctx, sub.ID, "rss", matching); serr == nil && round != nil {
-			matchedDownloads += round.SelectedCount
+		round, serr := c.ExecuteSubscribeSearch(ctx, sub.ID, "rss", matching)
+		if serr != nil || round == nil {
+			continue
 		}
+		matchedDownloads += round.SelectedCount
+		// 订阅并发切换至暂停/待定态跳过时不写入 seen，等待恢复后重评
+		if round.SkipReason == "订阅处于暂停或待定态" {
+			continue
+		}
+		// 仅将推送成功或确定性业务跳过的条目写入该订阅的 seen；临时下载器推送失败的条目绝不写入 seen
+		settledFPs := make([]string, 0, len(matchingFPs))
+		for _, fp := range matchingFPs {
+			if _, transientFail := round.transientFailedFingerprints[fp]; transientFail {
+				continue
+			}
+			settledFPs = append(settledFPs, fp)
+		}
+		c.markRSSSeen(sub.ID, settledFPs, now)
 	}
 	if c.deps.Logger != nil {
 		if matchedDownloads > 0 {
 			c.deps.Logger.InfoContext(ctx, "RSS 增量匹配完成",
-				"count", len(newItems),
+				"count", len(entries),
+				"evaluated", evaluatedCount,
 				"matched", matchedSubs,
 				"selected", matchedDownloads,
 				"span_ms", time.Since(startAt).Milliseconds(),
 			)
 		} else {
 			c.deps.Logger.DebugContext(ctx, "RSS 增量匹配完成（无新增下载）",
-				"count", len(newItems),
+				"count", len(entries),
+				"evaluated", evaluatedCount,
 				"matched", matchedSubs,
 				"selected", 0,
 				"span_ms", time.Since(startAt).Milliseconds(),
@@ -3408,6 +3669,22 @@ func sameInt64Set(a, b []int64) bool {
 	return true
 }
 
+func int64SetsDisjoint(a, b []int64) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	setA := make(map[int64]struct{}, len(a))
+	for _, v := range a {
+		setA[v] = struct{}{}
+	}
+	for _, v := range b {
+		if _, ok := setA[v]; ok {
+			return false
+		}
+	}
+	return true
+}
+
 func normalizeSubscribeEpisodeGroup(eg *string) string {
 	if eg == nil {
 		return ""
@@ -3453,6 +3730,10 @@ func (c *SubscribeChain) findDuplicateSubscribe(ctx context.Context, sub *Subscr
 				(doubanID != "" && strings.EqualFold(strings.TrimSpace(ex.DoubanID), doubanID)) ||
 				(sub.BangumiID > 0 && ex.BangumiID == sub.BangumiID)
 			if !sameID {
+				continue
+			}
+			// 新旧订阅均显式绑定非空站点且站点集合互不相交时，允许同片分站双订阅共存（与无外部 ID 分支策略一致）
+			if int64SetsDisjoint(sub.Sites, ex.Sites) {
 				continue
 			}
 		} else {

@@ -96,13 +96,17 @@ func (s *Server) handleCloudStrmSaveMappings(w http.ResponseWriter, r *http.Requ
 		}
 	}
 	rtCfg := s.currentStrmRuntimeConfig(r)
+	effectiveStaging := rtCfg.StagingPrefixes
+	if len(req.StagingPrefixes) > 0 {
+		effectiveStaging = req.StagingPrefixes
+	}
 	cleanCustom := make([]strm.SyncMapping, 0, len(req.CustomMappings))
 	for i, m := range req.CustomMappings {
 		cDir := normalizeCloudDir(m.CloudDir)
 		if cDir == "" {
 			continue
 		}
-		if strm.IsStagingCloudPath(cDir, rtCfg.StagingPrefixes) {
+		if strm.IsStagingCloudPath(cDir, effectiveStaging) {
 			writeJSON(w, http.StatusOK, APIResponse{
 				Success: false,
 				Message: fmt.Sprintf("禁止将中转目录 %s 添加为 STRM 同步目录", cDir),

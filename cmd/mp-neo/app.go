@@ -940,8 +940,30 @@ func registerBuiltinSchedulerJobs(
 				})
 				return nil
 			}
-			rep, err := siteChain.SyncCookieCloud(ctx, indexer.CookieCloudConfig{
+			onlyOnInvalid := true
+			if rawSN, ok, _ := database.GetConfig(ctx, "SiteNetwork"); ok {
+				if snMap, isMap := rawSN.(map[string]any); isMap {
+					if v, has := snMap["cookiecloud_only_on_invalid"]; has {
+						if b, ok2 := parseFlexBool(v); ok2 {
+							onlyOnInvalid = b
+						}
+					}
+				}
+			}
+			if rawFlag, ok := cfgMgr.GetRuntimeEnv(ctx, "COOKIECLOUD_ONLY_ON_INVALID"); ok && rawFlag != nil {
+				if b, ok2 := parseFlexBool(rawFlag); ok2 {
+					onlyOnInvalid = b
+				}
+			}
+			var blacklist []string
+			if rawBL, ok := cfgMgr.GetRuntimeEnv(ctx, "COOKIECLOUD_BLACKLIST"); ok && rawBL != nil {
+				blacklist = extractStringSlice(rawBL)
+			}
+			rep, err := siteChain.SyncCookieCloudWithOptions(ctx, indexer.CookieCloudConfig{
 				ServerURL: host, UUID: uuid, Password: pwd,
+			}, chain.CookieCloudSyncOptions{
+				Blacklist:     blacklist,
+				OnlyOnInvalid: onlyOnInvalid,
 			})
 			if err != nil {
 				return err
@@ -1325,9 +1347,50 @@ func registerBuiltinSchedulerJobs(
 			if lruCache != nil {
 				lruCache.DeleteByPrefix("temp:")
 			}
+			var msgDeleted, dlDeleted, trDeleted int64
+			if cfgMgr != nil && database != nil && cfgMgr.GetBool(ctx, "DATA_CLEANUP_ENABLE", false) {
+				msgDays := readRuntimeIntConfig(ctx, cfgMgr, "DATA_CLEANUP_MESSAGE_DAYS", 90)
+				dlDays := readRuntimeIntConfig(ctx, cfgMgr, "DATA_CLEANUP_DOWNLOAD_HISTORY_DAYS", 180)
+				trDays := readRuntimeIntConfig(ctx, cfgMgr, "DATA_CLEANUP_TRANSFER_HISTORY_DAYS", 1095)
+				now := time.Now()
+				if msgDays > 0 {
+					cutoff := now.AddDate(0, 0, -msgDays).Format("2006-01-02 15:04:05")
+					if res, err := database.Exec(ctx, `DELETE FROM message WHERE reg_time IS NOT NULL AND reg_time <> '' AND reg_time < ?`, cutoff); err == nil {
+						if n, _ := res.RowsAffected(); n > 0 {
+							msgDeleted = n
+						}
+					}
+				}
+				if dlDays > 0 {
+					cutoff := now.AddDate(0, 0, -dlDays).Format("2006-01-02 15:04:05")
+					if res, err := database.Exec(ctx, `DELETE FROM downloadhistory WHERE date IS NOT NULL AND date <> '' AND date < ?`, cutoff); err == nil {
+						if n, _ := res.RowsAffected(); n > 0 {
+							dlDeleted = n
+						}
+					}
+				}
+				if trDays > 0 {
+					cutoff := now.AddDate(0, 0, -trDays).Format("2006-01-02 15:04:05")
+					if res, err := database.Exec(ctx, `DELETE FROM transferhistory WHERE date IS NOT NULL AND date <> '' AND date < ?`, cutoff); err == nil {
+						if n, _ := res.RowsAffected(); n > 0 {
+							trDeleted = n
+						}
+					}
+				}
+			}
+			totalDeleted := msgDeleted + dlDeleted + trDeleted
+			summary := "已完成临时前缀缓存清理"
+			if totalDeleted > 0 {
+				summary = fmt.Sprintf("已清理过期记录 %d 条（消息 %d / 下载 %d / 整理 %d）", totalDeleted, msgDeleted, dlDeleted, trDeleted)
+			}
 			scheduler.SetJobOutcome(ctx, scheduler.JobOutcome{
-				Changed: false,
-				Summary: "已完成临时前缀缓存清理",
+				Changed: totalDeleted > 0,
+				Summary: summary,
+				Metrics: map[string]any{
+					"messages":  msgDeleted,
+					"downloads": dlDeleted,
+					"transfers": trDeleted,
+				},
 			})
 			return nil
 		},
@@ -1763,6 +1826,28 @@ func loadMediaServersFromDB(ctx context.Context, database *db.DB, mgr *mediaserv
 	if database == nil || mgr == nil {
 		return
 	}
+	// 读取 SyncDeleteConfig + StrmPolicyConfig 构造默认 STRM 本地 -> 媒体服路径映射兜底
+	var fallbackMappings []mediaserver.PathMapping
+	if rawSD, ok, _ := database.GetConfig(ctx, api.SyncDeleteConfigKey); ok {
+		if sdMap, isMap := rawSD.(map[string]any); isMap {
+			embyPrefix := strings.TrimRight(strings.TrimSpace(firstMapString(sdMap, "emby_path_prefix")), "/")
+			if embyPrefix != "" {
+				localStrm := ""
+				if rawSP, spOK, _ := database.GetConfig(ctx, "StrmPolicyConfig"); spOK {
+					if spMap, isSP := rawSP.(map[string]any); isSP {
+						localStrm = strings.TrimRight(strings.TrimSpace(firstMapString(spMap, "strm_output_dir", "local_strm_root")), "/")
+					}
+				}
+				if localStrm != "" && localStrm != embyPrefix {
+					fallbackMappings = append(fallbackMappings, mediaserver.PathMapping{
+						LocalPrefix:  localStrm,
+						RemotePrefix: embyPrefix,
+					})
+				}
+			}
+		}
+	}
+
 	activeNames := make(map[string]struct{})
 	raw, ok, err := database.GetConfig(ctx, "MediaServers")
 	if err == nil && ok && raw != nil {
@@ -1790,12 +1875,35 @@ func loadMediaServersFromDB(ctx context.Context, database *db.DB, mgr *mediaserv
 				if host == "" {
 					continue
 				}
+				playHost := firstMapString(cfgMap, "play_host", "playhost")
+				if playHost == "" {
+					playHost = firstMapString(m, "play_host", "playhost")
+				}
+				username := firstMapString(cfgMap, "username", "user")
+				if username == "" {
+					username = firstMapString(m, "username", "user")
+				}
+				syncLibs := extractStringSlice(cfgMap["sync_libraries"])
+				if len(syncLibs) == 0 {
+					syncLibs = extractStringSlice(m["sync_libraries"])
+				}
+				pathMappings := parseMediaServerPathMappings(cfgMap["path_mappings"])
+				if len(pathMappings) == 0 {
+					pathMappings = parseMediaServerPathMappings(m["path_mappings"])
+				}
+				if len(pathMappings) == 0 && len(fallbackMappings) > 0 {
+					pathMappings = append(pathMappings, fallbackMappings...)
+				}
 				if _, err := mgr.Register(mediaserver.ServerConfig{
-					Name:    name,
-					Type:    strings.ToLower(tp),
-					Host:    host,
-					APIKey:  apiKey,
-					Enabled: true,
+					Name:          name,
+					Type:          strings.ToLower(tp),
+					Host:          host,
+					PlayHost:      playHost,
+					APIKey:        apiKey,
+					Username:      username,
+					SyncLibraries: syncLibs,
+					PathMappings:  pathMappings,
+					Enabled:       true,
 				}); err != nil {
 					if sysLog != nil {
 						sysLog.WarnContext(ctx, "注册媒体服务器实例跳过", "name", name, "type", tp, "error", err.Error())
@@ -2562,6 +2670,66 @@ func bindNotificationEvents(bus *eventbus.Bus, database *db.DB, notifier *notify
 				MType: "整理入库",
 				Title: title,
 				Text:  strings.Join(lines, "\n"),
+			})
+		}),
+		bus.Subscribe(domain.EventWebhookReceived, func(_ context.Context, ev domain.Event) {
+			wh, ok := extractWebhookEventPayload(ev.Payload)
+			if !ok {
+				return
+			}
+			// 删片事件由同步删除专用通知发出，此处避免重复推送
+			evLower := strings.ToLower(strings.TrimSpace(wh.Event))
+			if strings.Contains(evLower, "delete") || strings.Contains(evLower, "remove") {
+				return
+			}
+			var (
+				mtype       string
+				titlePrefix string
+			)
+			switch {
+			case evLower == "playback.start" || evLower == "playbackstart" || evLower == "media.play":
+				mtype = "媒体播放"
+				titlePrefix = "▶️ 开始播放"
+			case evLower == "playback.stop" || evLower == "playbackstop" || evLower == "media.stop":
+				mtype = "媒体播放"
+				titlePrefix = "⏹️ 停止播放"
+			case evLower == "library.new" || evLower == "itemadded" || evLower == "media.added":
+				mtype = "媒体入库"
+				titlePrefix = "🎬 新媒体入库"
+			default:
+				return
+			}
+			itemName := strings.TrimSpace(wh.ItemName)
+			if itemName == "" {
+				return
+			}
+			title := fmt.Sprintf("%s：%s", titlePrefix, itemName)
+			var lines []string
+			if srv := strings.TrimSpace(wh.ServerName); srv != "" {
+				lines = append(lines, "服务器："+srv)
+			} else if ch := strings.TrimSpace(wh.Channel); ch != "" {
+				lines = append(lines, "来源："+ch)
+			}
+			if u := strings.TrimSpace(wh.UserName); u != "" {
+				lines = append(lines, "用户："+u)
+			}
+			if dev := strings.TrimSpace(wh.DeviceName); dev != "" {
+				lines = append(lines, "设备："+dev)
+			} else if cli := strings.TrimSpace(wh.Client); cli != "" {
+				lines = append(lines, "客户端："+cli)
+			}
+			if sn, err1 := strconv.Atoi(strings.TrimSpace(wh.SeasonID)); err1 == nil && sn > 0 {
+				if ep, err2 := strconv.Atoi(strings.TrimSpace(wh.EpisodeID)); err2 == nil && ep > 0 {
+					lines = append(lines, fmt.Sprintf("季集：S%02dE%02d", sn, ep))
+				} else {
+					lines = append(lines, fmt.Sprintf("季号：S%02d", sn))
+				}
+			}
+			enqueue(domain.NotificationMessage{
+				MType:    mtype,
+				Title:    title,
+				Text:     strings.Join(lines, "\n"),
+				Username: wh.UserName,
 			})
 		}),
 	}
@@ -3851,4 +4019,136 @@ func firstNonEmptyStr(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func readRuntimeIntConfig(ctx context.Context, cfgMgr *config.Manager, key string, def int) int {
+	if cfgMgr == nil {
+		return def
+	}
+	raw, ok := cfgMgr.GetRuntimeEnv(ctx, key)
+	if !ok || raw == nil {
+		return def
+	}
+	switch v := raw.(type) {
+	case int:
+		return v
+	case int64:
+		return int(v)
+	case float64:
+		return int(v)
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+func extractStringSlice(raw any) []string {
+	switch v := raw.(type) {
+	case []string:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s := strings.TrimSpace(item); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		}
+		return out
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			return nil
+		}
+		parts := strings.FieldsFunc(trimmed, func(r rune) bool {
+			return r == ',' || r == ';' || r == '\n' || r == '\r'
+		})
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if s := strings.TrimSpace(p); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func parseMediaServerPathMappings(raw any) []mediaserver.PathMapping {
+	if raw == nil {
+		return nil
+	}
+	var out []mediaserver.PathMapping
+	switch v := raw.(type) {
+	case []any:
+		for _, item := range v {
+			switch elem := item.(type) {
+			case map[string]any:
+				local := firstMapString(elem, "local_prefix", "local", "src", "from")
+				remote := firstMapString(elem, "remote_prefix", "remote", "dst", "to")
+				if local != "" && remote != "" {
+					out = append(out, mediaserver.PathMapping{LocalPrefix: local, RemotePrefix: remote})
+				}
+			case string:
+				if pm, ok := splitColonPathMapping(elem); ok {
+					out = append(out, pm)
+				}
+			}
+		}
+	case map[string]any:
+		for k, val := range v {
+			if remote, ok := val.(string); ok && strings.TrimSpace(k) != "" && strings.TrimSpace(remote) != "" {
+				out = append(out, mediaserver.PathMapping{
+					LocalPrefix:  strings.TrimSpace(k),
+					RemotePrefix: strings.TrimSpace(remote),
+				})
+			}
+		}
+	case string:
+		for _, line := range strings.FieldsFunc(v, func(r rune) bool { return r == '\n' || r == '\r' || r == ';' }) {
+			if pm, ok := splitColonPathMapping(line); ok {
+				out = append(out, pm)
+			}
+		}
+	}
+	return out
+}
+
+func splitColonPathMapping(line string) (mediaserver.PathMapping, bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return mediaserver.PathMapping{}, false
+	}
+	for _, sep := range []string{"=>", "->", ":"} {
+		if idx := strings.Index(trimmed, sep); idx > 0 {
+			local := strings.TrimSpace(trimmed[:idx])
+			remote := strings.TrimSpace(trimmed[idx+len(sep):])
+			if local != "" && remote != "" {
+				return mediaserver.PathMapping{LocalPrefix: local, RemotePrefix: remote}, true
+			}
+		}
+	}
+	return mediaserver.PathMapping{}, false
+}
+
+func extractWebhookEventPayload(payload any) (mediaserver.WebhookEvent, bool) {
+	switch v := payload.(type) {
+	case mediaserver.WebhookEvent:
+		return v, true
+	case *mediaserver.WebhookEvent:
+		if v != nil {
+			return *v, true
+		}
+	}
+	return mediaserver.WebhookEvent{}, false
 }

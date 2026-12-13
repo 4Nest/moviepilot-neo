@@ -79,7 +79,8 @@ var (
 	reFPS         = regexp.MustCompile(`(?i)(?:^|[^0-9A-Za-z])(\d{2,3})[\s._\-]*fps(?:$|[^A-Za-z0-9])|(\d{2,3})\s*帧`)
 	reVideoBit    = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])(?:(8|10|12|16)[\s._\-]*bits?|(?:Ma|Hi)(8|10|12)p?)(?:$|[^A-Za-z0-9])`)
 	reDecimalEp   = regexp.MustCompile(`(?i)(?:(?:^|[^A-Za-z0-9])(?:S\d{1,2}\s*)?EP?0*(\d{1,4})\.([1-9]\d?)|(?:[\s]\-\s*|[\[【])0*(\d{1,4})\.(5)|第\s*0*(\d{1,4})\.([1-9]\d?)\s*[集话話期])(?:$|[\s_\-\]】)）]|\.(?:mkv|mp4|ts|m2ts|avi|mov|wmv|flv|webm|strm|ass|srt))`)
-	reSpecialTag  = regexp.MustCompile(`(?i)(?:\s+-\s+|[\[【]\s*)(SP\d{0,3}|OVA\d{0,3}|OAD\d{0,3}|OAV\d{0,3}|NCOP\d{0,3}|NCED\d{0,3})(?:\s*[\]】]|$|[\s._\-\[【(（])`)
+	reSpecialTag         = regexp.MustCompile(`(?i)(?:(?:\s+-\s+|[\[【]\s*)(SP\d{0,3}|OVA\d{0,3}|OAD\d{0,3}|OAV\d{0,3}|NCOP\d{0,3}|NCED\d{0,3})|[\s._]+((?:SP|OVA|OAD|OAV)\d{1,3}))(?:\s*[\]】]|$|[\s._\-\[【(（])`)
+	reSpecialNumberedTag = regexp.MustCompile(`(?i)(?:^|[\s._\-])((?:SP|OVA|OAD|OAV)\d{1,3})(?:$|[\s._\-\[【(（\]】])`)
 	reSeVersion   = regexp.MustCompile(`(?i)(S\d{1,4}E\d{1,4})[\s._\-]?v\d{1,2}(?:$|[^A-Za-z0-9])`)
 
 	// 预编译原函数内联正则（避免每条样本重编译）
@@ -479,6 +480,11 @@ func findSceneWatershed(s string) int {
 	}
 	if containsFastDateYMDHint(s) {
 		if loc := reDateYMD.FindStringIndex(s); loc != nil {
+			consider(advancePastSep(s, loc[0]))
+		}
+	}
+	if specialTagHintAC.ContainsAny(s) {
+		if loc := reSpecialNumberedTag.FindStringIndex(s); loc != nil {
 			consider(advancePastSep(s, loc[0]))
 		}
 	}
@@ -998,6 +1004,12 @@ func extractSeasonEpisodeFromScene(full, scope string, ev *dialectEvidence) {
 					ev.TotalEpisode = e2 - e1 + 1
 					ev.Type = domain.MediaTypeTV
 				}
+			}
+		}
+		// 点/下划线/空格分隔的明确编号特别篇（如 .SP02. / .OVA01. / _OAD03_ -> S00Exx）
+		if ev.BeginEpisode == nil && ev.BeginSeason == nil && specialTagHintAC.ContainsAny(scope) {
+			if m := reSpecialNumberedTag.FindStringSubmatch(scope); m != nil {
+				_ = parseAnimeBracketSpecialEpisode(m[1], ev)
 			}
 		}
 	}
@@ -2551,14 +2563,21 @@ func parseAnimeMainBody(body string, isMovie bool, sceneStyleHyphen bool, ev *di
 		}
 	}
 
-	// 清理独立特典后缀如 " - SP01" / " - OVA"（仅当命中 AC 提示才跑正则，并在缺省季集时提取编号特典 S00Exx）
+	// 清理独立特典后缀如 " - SP01" / " - OVA" / ".SP02."（仅当命中 AC 提示才跑正则，并在缺省季集时提取编号特典 S00Exx）
 	if specialTagHintAC.ContainsAny(titlePart) {
-		if loc := reSpecialTag.FindStringIndex(titlePart); loc != nil && loc[0] > 0 {
+		if m := reSpecialTag.FindStringSubmatchIndex(titlePart); m != nil && m[0] > 0 {
 			if !isMovie {
-				seg := strings.TrimLeft(titlePart[loc[0]:loc[1]], " \t-_·•–—")
-				_ = parseAnimeBracketSpecialEpisode(seg, ev)
+				seg := ""
+				if m[2] >= 0 && m[3] >= 0 {
+					seg = titlePart[m[2]:m[3]]
+				} else if m[4] >= 0 && m[5] >= 0 {
+					seg = titlePart[m[4]:m[5]]
+				}
+				if seg != "" {
+					_ = parseAnimeBracketSpecialEpisode(seg, ev)
+				}
 			}
-			titlePart = strings.TrimSpace(titlePart[:loc[0]])
+			titlePart = strings.TrimSpace(titlePart[:m[0]])
 		}
 	}
 	// 清理末尾多语种组合标记（如 `[FSD] 葬送的芙莉莲 CN\JP\EN 1080p` 中的 `CN\JP\EN`）

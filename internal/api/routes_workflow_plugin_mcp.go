@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/4Nest/moviepilot-neo-go/internal/config"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 	"github.com/4Nest/moviepilot-neo-go/internal/domain"
 	"github.com/4Nest/moviepilot-neo-go/internal/eventbus"
@@ -76,7 +77,7 @@ var reWorkflowURLSensitiveParam = regexp.MustCompile(`(?i)([?&](?:passkey|authke
 
 func isWorkflowSensitiveKey(key string) bool {
 	lk := strings.ToLower(strings.TrimSpace(key))
-	if lk == "" {
+	if lk == "" || lk == "tokens" {
 		return false
 	}
 	for _, marker := range []string{
@@ -114,28 +115,37 @@ func sanitizeWorkflowURLString(raw string) string {
 	return reWorkflowURLSensitiveParam.ReplaceAllString(raw, "${1}"+workflowSensitiveMask)
 }
 
+func sanitizeWorkflowKV(k string, item any) any {
+	if isWorkflowSensitiveKey(k) {
+		switch v := item.(type) {
+		case nil:
+			return nil
+		case string:
+			if strings.TrimSpace(v) == "" {
+				return ""
+			}
+			return workflowSensitiveMask
+		case map[string]any, []any, []map[string]any, []string:
+			// 结构化对象或切片不整块替换为掩码，仅递归脱敏内部标量敏感键
+			return sanitizeWorkflowValue(v)
+		default:
+			return v
+		}
+	}
+	if isWorkflowURLKey(k) {
+		if s, ok := item.(string); ok {
+			return sanitizeWorkflowURLString(s)
+		}
+	}
+	return sanitizeWorkflowValue(item)
+}
+
 func sanitizeWorkflowValue(val any) any {
 	switch v := val.(type) {
 	case map[string]any:
 		out := make(map[string]any, len(v))
 		for k, item := range v {
-			if isWorkflowSensitiveKey(k) {
-				if item == nil {
-					out[k] = nil
-				} else if s, ok := item.(string); ok && strings.TrimSpace(s) == "" {
-					out[k] = ""
-				} else {
-					out[k] = workflowSensitiveMask
-				}
-				continue
-			}
-			if isWorkflowURLKey(k) {
-				if s, ok := item.(string); ok {
-					out[k] = sanitizeWorkflowURLString(s)
-					continue
-				}
-			}
-			out[k] = sanitizeWorkflowValue(item)
+			out[k] = sanitizeWorkflowKV(k, item)
 		}
 		return out
 	case []any:
@@ -152,9 +162,61 @@ func sanitizeWorkflowValue(val any) any {
 			}
 		}
 		return out
+	case []string:
+		out := make([]string, len(v))
+		copy(out, v)
+		return out
 	default:
 		return val
 	}
+}
+
+func sanitizeWorkflowActions(actions []any) []any {
+	if actions == nil {
+		return nil
+	}
+	out := make([]any, len(actions))
+	for i, item := range actions {
+		out[i] = sanitizeWorkflowValue(item)
+	}
+	return out
+}
+
+func preserveWorkflowActionsSecrets(existing, incoming []any) []any {
+	if incoming == nil || len(existing) == 0 {
+		return incoming
+	}
+	byID := make(map[string]any, len(existing))
+	for _, item := range existing {
+		if m, ok := item.(map[string]any); ok {
+			if idStr, ok := m["id"].(string); ok {
+				idStr = strings.TrimSpace(idStr)
+				if idStr != "" {
+					byID[idStr] = item
+				}
+			}
+		}
+	}
+	out := make([]any, len(incoming))
+	for i, item := range incoming {
+		var orig any
+		if incMap, ok := item.(map[string]any); ok {
+			if idStr, ok := incMap["id"].(string); ok {
+				if matched, exists := byID[strings.TrimSpace(idStr)]; exists {
+					orig = matched
+				}
+			}
+		}
+		if orig == nil && i < len(existing) {
+			orig = existing[i]
+		}
+		if orig != nil {
+			out[i] = config.PreserveMaskedSecrets(orig, item)
+		} else {
+			out[i] = item
+		}
+	}
+	return out
 }
 
 func sanitizeWorkflowMap(m map[string]any) map[string]any {
@@ -178,15 +240,7 @@ func trimAndSanitizeListWorkflowContext(ctxMap map[string]any) map[string]any {
 			// 列表视图裁剪重型上下文载荷，避免大包与冗余数据拖垮列表接口
 			continue
 		}
-		if isWorkflowSensitiveKey(k) {
-			if s, ok := v.(string); ok && strings.TrimSpace(s) == "" {
-				out[k] = ""
-			} else if v != nil {
-				out[k] = workflowSensitiveMask
-			}
-			continue
-		}
-		out[k] = sanitizeWorkflowValue(v)
+		out[k] = sanitizeWorkflowKV(k, v)
 	}
 	if len(out) == 0 {
 		return nil
@@ -279,6 +333,7 @@ func sanitizeWorkflowRow(row *db.WorkflowRow) {
 	if row == nil {
 		return
 	}
+	row.Actions = sanitizeWorkflowActions(row.Actions)
 	row.ExecutionState = sanitizeWorkflowMap(row.ExecutionState)
 	row.Context = sanitizeWorkflowMap(row.Context)
 	row.EventConditions = sanitizeWorkflowMap(row.EventConditions)
@@ -747,6 +802,7 @@ func (s *Server) handleListWorkflows(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for i := range list {
+		list[i].Actions = sanitizeWorkflowActions(list[i].Actions)
 		if !includeDetails {
 			list[i].ExecutionState = nil
 			list[i].Context = nil
@@ -814,15 +870,25 @@ func (s *Server) handleUpdateWorkflow(w http.ResponseWriter, r *http.Request) {
 		}
 		if incoming.Actions == nil {
 			incoming.Actions = cur.Actions
+		} else if len(cur.Actions) > 0 {
+			incoming.Actions = preserveWorkflowActionsSecrets(cur.Actions, incoming.Actions)
 		}
 		if incoming.Flows == nil {
 			incoming.Flows = cur.Flows
 		}
 		if incoming.EventConditions == nil {
 			incoming.EventConditions = cur.EventConditions
+		} else if cur.EventConditions != nil {
+			if merged, ok := config.PreserveMaskedSecrets(cur.EventConditions, incoming.EventConditions).(map[string]any); ok {
+				incoming.EventConditions = merged
+			}
 		}
 		if incoming.ExecutionConfig == nil {
 			incoming.ExecutionConfig = cur.ExecutionConfig
+		} else if cur.ExecutionConfig != nil {
+			if merged, ok := config.PreserveMaskedSecrets(cur.ExecutionConfig, incoming.ExecutionConfig).(map[string]any); ok {
+				incoming.ExecutionConfig = merged
+			}
 		}
 	}
 	// 严格保护：保存画布仅更新定义列，绝不覆盖数据库既有 execution_state / run_count / last_time！

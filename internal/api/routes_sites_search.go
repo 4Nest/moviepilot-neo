@@ -302,8 +302,9 @@ func (s *Server) handleTestSite(w http.ResponseWriter, r *http.Request) {
 	}
 	ok := s.deps.SiteChain.TestSiteLiveness(r.Context(), indexer.RuntimeSiteConfig{
 		ID: site.ID, Name: site.Name, Domain: site.Domain, URL: site.URL,
-		Cookie: site.Cookie, UA: site.UA, APIKey: site.APIKey, Token: site.Token,
-		Proxy: site.Proxy != 0, Timeout: site.Timeout, IsActive: site.IsActive,
+		RSS: site.RSS, Cookie: site.Cookie, UA: site.UA, APIKey: site.APIKey, Token: site.Token,
+		Proxy: site.Proxy != 0, Render: site.Render != 0, Public: site.Public != 0,
+		Timeout: site.Timeout, IsActive: site.IsActive,
 	})
 	if ok {
 		writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "站点连接正常"})
@@ -448,6 +449,34 @@ func (s *Server) handleSiteCookieCloudBlacklist(w http.ResponseWriter, r *http.R
 	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: msg, Data: map[string]any{"blacklist": next}})
 }
 
+func parseCookieCloudBlacklistValue(raw any) []string {
+	var out []string
+	appendTokens := func(s string) {
+		for _, tok := range strings.FieldsFunc(s, func(r rune) bool {
+			return r == ',' || r == ';' || r == '\n' || r == '\r' || r == ' ' || r == '\t'
+		}) {
+			if t := strings.TrimSpace(tok); t != "" {
+				out = append(out, t)
+			}
+		}
+	}
+	switch v := raw.(type) {
+	case string:
+		appendTokens(v)
+	case []string:
+		for _, item := range v {
+			appendTokens(item)
+		}
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				appendTokens(s)
+			}
+		}
+	}
+	return out
+}
+
 func (s *Server) handleSiteCookieCloudSync(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if s.deps.SiteChain == nil {
@@ -459,7 +488,35 @@ func (s *Server) handleSiteCookieCloudSync(w http.ResponseWriter, r *http.Reques
 		UUID:      s.deps.Config.GetString(ctx, "COOKIECLOUD_KEY", ""),
 		Password:  s.deps.Config.GetString(ctx, "COOKIECLOUD_PASSWORD", ""),
 	}
-	report, err := s.deps.SiteChain.SyncCookieCloud(ctx, cfg)
+	var blacklist []string
+	if s.deps.Config != nil {
+		if rawBL, ok := s.deps.Config.GetRuntimeEnv(ctx, "COOKIECLOUD_BLACKLIST"); ok {
+			blacklist = append(blacklist, parseCookieCloudBlacklistValue(rawBL)...)
+		}
+	}
+	if s.deps.DB != nil {
+		if rows, err := s.deps.DB.ListSites(ctx); err == nil {
+			for _, row := range rows {
+				if row.Note != nil {
+					if bl, ok := row.Note["cookiecloud_blacklist"].(bool); ok && bl {
+						if d := strings.TrimSpace(row.Domain); d != "" {
+							blacklist = append(blacklist, d)
+						} else if u := strings.TrimSpace(row.URL); u != "" {
+							blacklist = append(blacklist, u)
+						}
+					}
+				}
+			}
+		}
+	}
+	onlyOnInvalid := true
+	if s.deps.Config != nil {
+		onlyOnInvalid = s.deps.Config.GetBool(ctx, "COOKIECLOUD_ONLY_ON_INVALID", true)
+	}
+	report, err := s.deps.SiteChain.SyncCookieCloudWithOptions(ctx, cfg, chain.CookieCloudSyncOptions{
+		Blacklist:     blacklist,
+		OnlyOnInvalid: onlyOnInvalid,
+	})
 	if err != nil {
 		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: err.Error()})
 		return
