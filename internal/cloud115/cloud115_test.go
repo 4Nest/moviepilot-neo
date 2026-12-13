@@ -852,3 +852,181 @@ func TestOfflineBTAndShareTreeReceive(t *testing.T) {
 		t.Fatalf("Base32 磁力解析失败: err=%v parsed=%+v", err, b32Parsed)
 	}
 }
+
+func TestTokenBucketSmoothSingleCapacityNoBurst(t *testing.T) {
+	// 单令牌平滑桶：QPS=20（间隔 50ms），连续 4 次 Acquire 必须耗时 >= 120ms，杜绝冷启动瞬间并发突刺
+	sched := NewQoSScheduler("u115", 20, 20, 5*time.Second, nil, nil)
+	defer sched.Close()
+	start := time.Now()
+	for i := 0; i < 4; i++ {
+		if err := sched.Acquire(context.Background(), domain.QoSP1Transfer, BucketAPI); err != nil {
+			t.Fatalf("Acquire %d 失败: %v", i, err)
+		}
+	}
+	if elapsed := time.Since(start); elapsed < 120*time.Millisecond {
+		t.Fatalf("单令牌桶应平滑节拍防突刺，4 次 Acquire 期望 >=120ms，实际 %v", elapsed)
+	}
+}
+
+func TestOpenAPISteppedCooldownIsolatesHealthyCookieAndAutoRecovers(t *testing.T) {
+	var getInfoCalls atomic.Int32
+	var cookieCalls atomic.Int32
+	failFirstOnly := atomic.Bool{}
+	failFirstOnly.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open/folder/get_info":
+			n := getInfoCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if failFirstOnly.Load() && n == 1 {
+				_, _ = w.Write([]byte(`{"code":40500,"message":"已达到当前访问上限"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0,"data":{"file_id":"fid_ok","file_name":"Anime","file_category":"0"}}`))
+		case "/files/download":
+			cookieCalls.Add(1)
+			exp := time.Now().Add(30 * time.Minute).Unix()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state":     true,
+				"file_url":  fmt.Sprintf("https://cdn.115.test/play.mkv?t=%d", exp),
+				"file_name": "play.mkv",
+				"file_size": 1024,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// 配置最大冷却 150ms 便于单测快速验证 Tier 1 短退避自动等待与恢复
+	cli := NewClient(Config{
+		StorageSlug:     "u115",
+		OpenAPIBaseURL:  srv.URL,
+		WebAPIBaseURL:   srv.URL,
+		ChannelPriority: PriorityCookieFirst,
+		APIQPS:          100,
+		DownURLQPS:      100,
+		GuardCooldown:   150 * time.Millisecond,
+		OpenAPI: OpenAPICredential{
+			AccessToken: "tok_ok",
+			ExpiresIn:   7200,
+			RefreshTime: time.Now().Unix(),
+		},
+		Cookies: []CookieCredential{
+			{ID: "ck-web", App: AppWeb, Cookie: "UID=1; CID=2; SEID=3"},
+		},
+	})
+	defer cli.Close()
+
+	// 1. P1 GetItemStrict 首次命中“已达到当前访问上限”：
+	//    - 有健康 Cookie 通道，绝不触发全局 TripGuard；
+	//    - Tier 1 短冷却自动等待 150ms 后平滑试探重试 1 次并成功，档位归零！
+	item, err := cli.GetItemStrict(context.Background(), "/media/Anime")
+	if err != nil || item == nil || item.FileID != "fid_ok" {
+		t.Fatalf("期望 Tier 1 短退避自动等待并自愈成功，实际 item=%+v err=%v", item, err)
+	}
+	if getInfoCalls.Load() != 2 {
+		t.Fatalf("期望 1 次触发 + 1 次退避重试共 2 次调用，实际 %d", getInfoCalls.Load())
+	}
+	if cli.QoS().IsGlobalGuardActive() {
+		t.Fatalf("存在健康 Cookie 通道时，OpenAPI 限流严禁触发全局 TripGuard 连坐 P0 播放")
+	}
+	if cooling, _, tier, _, _ := cli.QoS().ChannelGuardInfo("openapi"); cooling || tier != 0 {
+		t.Fatalf("恢复成功后 OpenAPI 冷却与档位应归零，实际 cooling=%v tier=%d", cooling, tier)
+	}
+
+	// 2. 手动模拟 OpenAPI 进入较长冷却（L2），验证 P0 播放直链依然无感走健康 Cookie 成功
+	cli.QoS().CoolChannel("openapi", 10*time.Minute)
+	if cli.QoS().IsGlobalGuardActive() {
+		t.Fatalf("OpenAPI 单通道冷却不应触发全局熔断")
+	}
+	link, err := cli.ResolveDirectLink(context.Background(), domain.CloudLinkRequest{
+		StorageSlug: "u115",
+		PickCode:    "pc_play_1",
+		Priority:    domain.QoSP0Realtime,
+	})
+	if err != nil || link == nil || !strings.HasPrefix(link.Channel, "cookie") {
+		t.Fatalf("OpenAPI 冷却期间 P0 播放必须无感走健康 Cookie 成功，实际 link=%+v err=%v", link, err)
+	}
+	if cookieCalls.Load() != 1 {
+		t.Fatalf("期望 Cookie 通道调用 1 次，实际 %d", cookieCalls.Load())
+	}
+
+	// 3. 验证快照导出/恢复与 ResetGuard 一键全清
+	snap := cli.QoS().ExportGuardSnapshot()
+	if _, has := snap.Channels["openapi"]; !has {
+		t.Fatalf("导出快照应包含 openapi 冷却态: %+v", snap)
+	}
+	sched2 := NewQoSScheduler("u115", 10, 10, 10*time.Minute, nil, nil)
+	defer sched2.Close()
+	sched2.RestoreGuardSnapshot(snap)
+	if !sched2.IsChannelCooling("openapi") {
+		t.Fatalf("RestoreGuardSnapshot 应恢复未过期的 openapi 冷却态")
+	}
+	sched2.ResetGuard()
+	if sched2.IsChannelCooling("openapi") || sched2.IsGlobalGuardActive() {
+		t.Fatalf("ResetGuard 应一次性清空全局与所有单通道冷却")
+	}
+}
+
+func TestGetItemStrictAndListDirSingleflightCoalesce(t *testing.T) {
+	var getInfoCalls atomic.Int32
+	var listDirCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(40 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/open/folder/get_info":
+			getInfoCalls.Add(1)
+			_, _ = w.Write([]byte(`{"code":0,"data":{"file_id":"fid_sf","file_name":"Anime","file_category":"0"}}`))
+		case "/open/ufile/files":
+			listDirCalls.Add(1)
+			_, _ = w.Write([]byte(`{"code":0,"data":[{"fid":"f1","fn":"ep01.mkv","fc":"1","fs":1024,"pc":"pc1"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient(Config{
+		StorageSlug:    "u115",
+		OpenAPIBaseURL: srv.URL,
+		APIQPS:         100,
+		DownURLQPS:     100,
+		OpenAPI: OpenAPICredential{
+			AccessToken: "tok_sf",
+			ExpiresIn:   7200,
+			RefreshTime: time.Now().Unix(),
+		},
+	})
+	defer cli.Close()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			it, err := cli.GetItemStrict(context.Background(), "/media/Anime/日番")
+			if err != nil || it == nil || it.FileID != "fid_sf" {
+				t.Errorf("并发 GetItemStrict 失败: it=%+v err=%v", it, err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			list, err := cli.ListDir(context.Background(), domain.QoSP1Transfer, "fid_sf", "/media/Anime/日番")
+			if err != nil || len(list) != 1 || list[0].FileID != "f1" {
+				t.Errorf("并发 ListDir 失败: list=%+v err=%v", list, err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if getInfoCalls.Load() != 1 {
+		t.Fatalf("8 并发 GetItemStrict 应单飞合并为 1 次调用，实际 %d 次", getInfoCalls.Load())
+	}
+	if listDirCalls.Load() != 1 {
+		t.Fatalf("8 并发 ListDir 应单飞合并为 1 次调用，实际 %d 次", listDirCalls.Load())
+	}
+}

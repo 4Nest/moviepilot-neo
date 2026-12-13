@@ -318,6 +318,12 @@ func BuildApp(ctx context.Context, opts AppOptions) (*App, error) {
 		},
 	})
 	api.LoadCloud115CredentialsFromDB(ctx, database, cloudClient)
+	api.LoadCloud115GuardStateFromDB(ctx, database, cloudClient)
+	if q := cloudClient.QoS(); q != nil {
+		q.SetOnGuardChange(func(snap cloud115.PersistedGuardSnapshot) {
+			api.PersistCloud115GuardStateToDB(database, snap)
+		})
+	}
 	treeSync := cloud115.NewTreeSynchronizer(cloudClient, nil)
 	treeSync.SetLogger(cloud115Log)
 

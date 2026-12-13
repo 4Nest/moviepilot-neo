@@ -28,6 +28,7 @@ func (s *Server) registerCloudWarpNotifyRoutes() {
 	// /api/v1/cloud/*（115 双通道、CloudGuard、离线、分享树转存、STRM 索引/审计、LifeEvent、Emby 删片确认）
 	s.mux.HandleFunc("GET /api/v1/cloud/115/avatar", s.requireUserOrResource(s.handleCloud115Avatar))
 	s.mux.HandleFunc("GET /api/v1/cloud/guard", s.RequireAdmin(s.handleCloudGuard))
+	s.mux.HandleFunc("POST /api/v1/cloud/guard/reset", s.RequireInteractiveAdmin(s.handleCloudGuardReset))
 	s.mux.HandleFunc("GET /api/v1/cloud/status", s.RequireAdmin(s.handleCloudGuard))
 	s.mux.HandleFunc("POST /api/v1/cloud/auth/oauth/url", s.RequireInteractiveAdmin(s.handleCloud115OAuthURL))
 	s.mux.HandleFunc("GET /api/v1/cloud/auth/oauth/poll", s.RequireInteractiveAdmin(s.handleCloud115OAuthPoll))
@@ -115,15 +116,39 @@ func (s *Server) handleCloudGuard(w http.ResponseWriter, r *http.Request) {
 	guard := domain.CloudGuardState{}
 	var qosStats cloud115.QoSStats
 	hasCookie := false
+	hasHealthyCookie := false
 	hasOpenAPI := false
 	activeChannel := "none"
+	openapiCooling := false
+	openapiTier := 0
+	var openapiCooldownEnd *time.Time
+	openapiReason := ""
+	var channels map[string]cloud115.ChannelGuardStatus
+	apiQPS := cloud115.DefaultAPIQPS
+	downURLQPS := cloud115.DefaultDownURLQPS
+	maxCooldownMin := int(cloud115.DefaultGuardCooldown / time.Minute)
 	var account *cloud115.AccountInfo
 	if s.deps.Cloud115 != nil {
 		guard = s.deps.Cloud115.GuardState(r.Context(), "u115")
 		if q := s.deps.Cloud115.QoS(); q != nil {
 			qosStats = q.Stats()
+			channels = q.AllChannelGuardStatus()
+			cooling, _, tier, until, reason := q.ChannelGuardInfo("openapi")
+			openapiCooling = cooling
+			openapiTier = tier
+			openapiReason = reason
+			if cooling && !until.IsZero() {
+				u := until
+				openapiCooldownEnd = &u
+			}
+		}
+		var maxCd time.Duration
+		_, apiQPS, downURLQPS, maxCd = s.deps.Cloud115.RuntimePolicy()
+		if maxCd > 0 {
+			maxCooldownMin = int(math.Ceil(maxCd.Minutes()))
 		}
 		hasCookie = s.deps.Cloud115.HasCookieChannel()
+		hasHealthyCookie = s.deps.Cloud115.HasHealthyCookieChannel()
 		hasOpenAPI = s.deps.Cloud115.HasOpenAPIChannel()
 		activeChannel = s.deps.Cloud115.ActiveChannelLabel()
 		if hasOpenAPI {
@@ -137,27 +162,47 @@ func (s *Server) handleCloudGuard(w http.ResponseWriter, r *http.Request) {
 	state := "healthy"
 	if guard.Tripped {
 		state = "cooldown"
+	} else if openapiCooling {
+		state = "openapi_cooldown"
 	} else if !hasCookie && !hasOpenAPI {
 		state = "degraded"
 	}
 	resp := map[string]any{
-		"state":          state,
-		"active_channel": activeChannel,
-		"has_cookie":     hasCookie,
-		"has_openapi":    hasOpenAPI,
-		"tripped":        guard.Tripped,
-		"reason":         guard.Reason,
-		"cooldown_end":   guard.CooldownEnd,
-		"frozen_p1_p2":   guard.FrozenP1P2,
-		"qos":            qosStats,
-		"p0_queue":       qosStats.P0Executed,
-		"p1_queue":       qosStats.P1Executed,
-		"p2_queue":       qosStats.P2Executed,
+		"state":                state,
+		"active_channel":       activeChannel,
+		"has_cookie":           hasCookie,
+		"cookie_healthy":       hasHealthyCookie,
+		"has_openapi":          hasOpenAPI,
+		"tripped":              guard.Tripped,
+		"reason":               guard.Reason,
+		"cooldown_end":         guard.CooldownEnd,
+		"frozen_p1_p2":         guard.FrozenP1P2 || openapiCooling,
+		"openapi_cooling":      openapiCooling,
+		"openapi_tier":         openapiTier,
+		"openapi_cooldown_end": openapiCooldownEnd,
+		"openapi_reason":       openapiReason,
+		"channels":             channels,
+		"api_qps":              apiQPS,
+		"downurl_qps":          downURLQPS,
+		"max_cooldown_min":     maxCooldownMin,
+		"qos":                  qosStats,
+		"p0_queue":             qosStats.P0Executed,
+		"p1_queue":             qosStats.P1Executed,
+		"p2_queue":             qosStats.P2Executed,
 	}
 	if account != nil {
 		resp["account"] = account
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleCloudGuardReset(w http.ResponseWriter, _ *http.Request) {
+	if s.deps.Cloud115 == nil || s.deps.Cloud115.QoS() == nil {
+		writeJSON(w, http.StatusOK, APIResponse{Success: false, Message: "115 客户端未初始化"})
+		return
+	}
+	s.deps.Cloud115.QoS().ResetGuard()
+	writeJSON(w, http.StatusOK, APIResponse{Success: true, Message: "已解除 115 风控冷却并重置阶梯档位"})
 }
 
 func shortAuthRef(v string) string {

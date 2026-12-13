@@ -87,6 +87,9 @@ type Client struct {
 	linkMu    sync.RWMutex
 	linkCache map[string]cachedDirectLink
 	linkSF    singleflight.Group
+	readSF    singleflight.Group
+
+	policyMu sync.RWMutex
 
 	refreshSF         singleflight.Group
 	refreshDeadToken  string
@@ -198,6 +201,71 @@ func (c *Client) OfflineStore() OfflineTaskStore { return c.offlineStore }
 // GuardState 实现 domain.CloudLinkResolver.GuardState。
 func (c *Client) GuardState(_ context.Context, _ string) domain.CloudGuardState {
 	return c.qos.GuardState()
+}
+
+// UpdateRuntimePolicy 热更新 115 直链通道优先级、目录/直链 QPS 令牌速率与风控最大冷却封顶时长。
+func (c *Client) UpdateRuntimePolicy(priority ChannelPriority, apiQPS, downURLQPS float64, maxCooldown time.Duration) {
+	if c == nil {
+		return
+	}
+	c.policyMu.Lock()
+	switch priority {
+	case PriorityCookieFirst, PriorityOpenAPIFirst, PriorityCookieOnly, PriorityOpenAPIOnly:
+		c.cfg.ChannelPriority = priority
+	}
+	if apiQPS > 0 {
+		c.cfg.APIQPS = apiQPS
+	}
+	if downURLQPS > 0 {
+		c.cfg.DownURLQPS = downURLQPS
+	}
+	if maxCooldown > 0 {
+		c.cfg.GuardCooldown = maxCooldown
+	}
+	c.policyMu.Unlock()
+	if c.qos != nil {
+		c.qos.UpdatePolicy(apiQPS, downURLQPS, maxCooldown)
+	}
+}
+
+// RuntimePolicy 返回当前生效的通道优先级、QPS 限流与风控最大冷却时长。
+func (c *Client) RuntimePolicy() (priority ChannelPriority, apiQPS, downURLQPS float64, maxCooldown time.Duration) {
+	if c == nil {
+		return PriorityCookieFirst, DefaultAPIQPS, DefaultDownURLQPS, DefaultGuardCooldown
+	}
+	c.policyMu.RLock()
+	priority = c.cfg.ChannelPriority
+	c.policyMu.RUnlock()
+	if c.qos != nil {
+		apiQPS, downURLQPS, maxCooldown = c.qos.CurrentPolicy()
+	} else {
+		c.policyMu.RLock()
+		apiQPS, downURLQPS, maxCooldown = c.cfg.APIQPS, c.cfg.DownURLQPS, c.cfg.GuardCooldown
+		c.policyMu.RUnlock()
+	}
+	return priority, apiQPS, downURLQPS, maxCooldown
+}
+
+func (c *Client) channelPriority() ChannelPriority {
+	c.policyMu.RLock()
+	p := c.cfg.ChannelPriority
+	c.policyMu.RUnlock()
+	return p
+}
+
+func (c *Client) maxGuardCooldown() time.Duration {
+	c.policyMu.RLock()
+	cd := c.cfg.GuardCooldown
+	c.policyMu.RUnlock()
+	if cd <= 0 {
+		return DefaultGuardCooldown
+	}
+	return cd
+}
+
+// HasHealthyCookieChannel 返回当前是否至少存在一个未进入冷却的 Cookie 通道。
+func (c *Client) HasHealthyCookieChannel() bool {
+	return c.hasAnyHealthyCookie()
 }
 
 // UpdateCookies 热更新多端 Cookie 池（免重启切换）。
@@ -1386,7 +1454,7 @@ func (c *Client) resolveDirectLinkUncached(ctx context.Context, req domain.Cloud
 
 	// 决定通道尝试顺序（支持单边冷却时无感热切）
 	var channels []string
-	switch c.cfg.ChannelPriority {
+	switch c.channelPriority() {
 	case PriorityCookieOnly:
 		channels = []string{"cookie"}
 	case PriorityOpenAPIOnly:
@@ -1416,6 +1484,7 @@ func (c *Client) resolveDirectLinkUncached(ctx context.Context, req domain.Cloud
 			}
 			link, err := c.resolveViaCookie(ctx, ck, req)
 			if err == nil {
+				c.qos.RecordChannelSuccess("cookie:" + ck.ID)
 				c.putCachedLink(cacheKey, *link)
 				if logger != nil {
 					if failedChannel != "" {
@@ -1487,9 +1556,9 @@ func (c *Client) resolveDirectLinkUncached(ctx context.Context, req domain.Cloud
 }
 
 func (c *Client) tripCookieDownURLGuard(ctx context.Context, ck *CookieCredential, reason string) {
-	c.qos.CoolChannel("cookie:"+ck.ID, c.cfg.GuardCooldown)
-	if !c.HasOpenAPIChannel() || c.qos.IsChannelCooling("openapi") {
-		c.qos.TripGuard(ctx, reason, c.cfg.GuardCooldown)
+	_, cd := c.qos.RecordChannelRateLimit(ctx, "cookie:"+ck.ID, reason, c.maxGuardCooldown())
+	if (!c.HasOpenAPIChannel() || c.qos.IsChannelCooling("openapi")) && !c.hasAnyHealthyCookie() {
+		c.qos.TripGuard(ctx, reason, cd)
 	}
 }
 
@@ -1812,7 +1881,60 @@ func (c *Client) doOpenAPIRequest(
 	userAgent string,
 	acceptedCodes map[int]bool,
 ) ([]byte, error) {
-	return c.doOpenAPIRequestInternal(ctx, priority, bucket, method, endpoint, query, form, userAgent, acceptedCodes, false, 3)
+	return c.doOpenAPIRequestInternal(ctx, priority, bucket, method, endpoint, query, form, userAgent, acceptedCodes, false, 3, false)
+}
+
+func (c *Client) waitForShortOpenAPIBackoff(ctx context.Context, wait time.Duration, endpoint string) error {
+	if wait <= 0 {
+		return nil
+	}
+	wait += 100 * time.Millisecond
+	if logger := c.Logger(); logger != nil {
+		logger.InfoContext(ctx, fmt.Sprintf("115 OpenAPI 短冷却中，任务将等待 %d 秒后自动继续（%s）", int(wait.Seconds()), endpoint),
+			"storage", c.cfg.StorageSlug, "endpoint", endpoint, "wait_sec", int(wait.Seconds()), "reason", "short_backoff_wait")
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *Client) handleOpenAPIRateLimited(
+	ctx context.Context,
+	priority domain.QoSPriority,
+	bucket RateBucketKind,
+	method string,
+	endpoint string,
+	query url.Values,
+	form url.Values,
+	userAgent string,
+	acceptedCodes map[int]bool,
+	tokenRefreshed bool,
+	retriesLeft int,
+	rateLimitWaited bool,
+	reason string,
+) ([]byte, error) {
+	tier, cd := c.qos.RecordChannelRateLimit(ctx, "openapi", reason, c.maxGuardCooldown())
+	// 通道解耦：仅在无健康 Cookie 通道可用时触发全局熔断；存在健康 Cookie 时不连坐 P0 播放直链。
+	if !c.hasAnyHealthyCookie() {
+		c.qos.TripGuard(ctx, reason, cd)
+	}
+	// Tier 1 短冷却（≤ 35s）且属于 P1 整理/用户操作时，允许透明等待冷却结束后平滑试探重试 1 次；
+	// 若二次仍命中则自动升档 L2 并停止，绝不连续硬撞风控。
+	if tier == 1 && cd <= DefaultShortBackoffWait && priority == domain.QoSP1Transfer && bucket != BucketDownURL && !rateLimitWaited {
+		if werr := c.waitForShortOpenAPIBackoff(ctx, cd, endpoint); werr != nil {
+			return nil, werr
+		}
+		return c.doOpenAPIRequestInternal(ctx, priority, bucket, method, endpoint, query, form, userAgent, acceptedCodes, tokenRefreshed, retriesLeft, true)
+	}
+	if priority >= domain.QoSP1Transfer {
+		return nil, ErrCloudGuardFrozen
+	}
+	return nil, ErrCloudGuardTripped
 }
 
 func (c *Client) doOpenAPIRequestInternal(
@@ -1827,7 +1949,24 @@ func (c *Client) doOpenAPIRequestInternal(
 	acceptedCodes map[int]bool,
 	tokenRefreshed bool,
 	retriesLeft int,
+	rateLimitWaited bool,
 ) ([]byte, error) {
+	// OpenAPI 独立冷却前置检查：
+	// - L1 短冷却（≤ 35s）期间，P1 整理请求自动延后等待冷却结束再发包，避免整批整理瞬间连环失败；
+	// - L2+ 长冷却或 P2 后台巡检直接快速失败保号，绝不堆积或撞接口。
+	if cooling, remaining, _, _, _ := c.qos.ChannelGuardInfo("openapi"); cooling {
+		if priority == domain.QoSP1Transfer && bucket != BucketDownURL && !rateLimitWaited && remaining <= DefaultShortBackoffWait {
+			if werr := c.waitForShortOpenAPIBackoff(ctx, remaining, endpoint); werr != nil {
+				return nil, werr
+			}
+			rateLimitWaited = true
+		} else if priority >= domain.QoSP1Transfer {
+			return nil, ErrCloudGuardFrozen
+		} else {
+			return nil, ErrCloudGuardTripped
+		}
+	}
+
 	token, err := c.ensureOpenAPIToken(ctx, false)
 	if err != nil {
 		return nil, err
@@ -1868,19 +2007,15 @@ func (c *Client) doOpenAPIRequestInternal(
 	if resp.StatusCode == http.StatusUnauthorized {
 		if !tokenRefreshed {
 			if _, rerr := c.ensureOpenAPIToken(ctx, true); rerr == nil {
-				return c.doOpenAPIRequestInternal(ctx, priority, bucket, method, endpoint, query, form, userAgent, acceptedCodes, true, retriesLeft)
+				return c.doOpenAPIRequestInternal(ctx, priority, bucket, method, endpoint, query, form, userAgent, acceptedCodes, true, retriesLeft, rateLimitWaited)
 			}
 		}
 		return nil, ErrNotAuthenticated
 	}
 
-	// 429 风控：冷却 OpenAPI 通道，若无健康 Cookie 通道或为非 downurl 全局操作则触发全局 CloudGuard
+	// 429 阶梯限流与通道解耦
 	if resp.StatusCode == http.StatusTooManyRequests {
-		c.qos.CoolChannel("openapi", c.cfg.GuardCooldown)
-		if bucket != BucketDownURL || !c.hasAnyHealthyCookie() {
-			c.qos.TripGuard(ctx, "OpenAPI 触发 HTTP 429 限流", c.cfg.GuardCooldown)
-		}
-		return nil, ErrCloudGuardTripped
+		return c.handleOpenAPIRateLimited(ctx, priority, bucket, method, endpoint, query, form, userAgent, acceptedCodes, tokenRefreshed, retriesLeft, rateLimitWaited, "OpenAPI 触发 HTTP 429 限流")
 	}
 
 	// 仅对 5xx / 408 做有限指数退避重试，其他 4xx 快速失败
@@ -1894,7 +2029,7 @@ func (c *Client) doOpenAPIRequestInternal(
 				timer.Stop()
 				return nil, ctx.Err()
 			}
-			return c.doOpenAPIRequestInternal(ctx, priority, bucket, method, endpoint, query, form, userAgent, acceptedCodes, tokenRefreshed, retriesLeft-1)
+			return c.doOpenAPIRequestInternal(ctx, priority, bucket, method, endpoint, query, form, userAgent, acceptedCodes, tokenRefreshed, retriesLeft-1, rateLimitWaited)
 		}
 		return nil, fmt.Errorf("cloud115 %s HTTP %d", endpoint, resp.StatusCode)
 	}
@@ -1920,14 +2055,12 @@ func (c *Client) doOpenAPIRequestInternal(
 			msg = head.Error
 		}
 		if strings.Contains(msg, "已达到当前访问上限") {
-			c.qos.CoolChannel("openapi", c.cfg.GuardCooldown)
-			if bucket != BucketDownURL || !c.hasAnyHealthyCookie() {
-				c.qos.TripGuard(ctx, "OpenAPI 触发访问上限风控", c.cfg.GuardCooldown)
-			}
-			return nil, ErrCloudGuardTripped
+			return c.handleOpenAPIRateLimited(ctx, priority, bucket, method, endpoint, query, form, userAgent, acceptedCodes, tokenRefreshed, retriesLeft, rateLimitWaited, "OpenAPI 触发访问上限风控")
 		}
 		return nil, fmt.Errorf("cloud115 %s 业务错误 code=%d msg=%s", endpoint, head.Code, msg)
 	}
+	// 请求正常成功，重置 OpenAPI 阶梯冷却档位
+	c.qos.RecordChannelSuccess("openapi")
 	return raw, nil
 }
 

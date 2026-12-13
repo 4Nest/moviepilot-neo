@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/4Nest/moviepilot-neo-go/internal/cloud115"
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
@@ -91,5 +92,50 @@ func TestBackfillCloud115CredentialsToNewlyAddedStorage(t *testing.T) {
 	cfg, _ := u115Item["config"].(map[string]any)
 	if cfg["access_token"] != "real-oauth-access-token" || cfg["refresh_token"] != "real-oauth-refresh-token" {
 		t.Fatalf("expected backfilled oauth tokens, got %#v", cfg)
+	}
+}
+
+func TestLoadCloud115RuntimePolicyAndGuardStatePersistence(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "cloud115_policy.db")
+	database, err := db.Open(ctx, db.Config{Type: "sqlite", SQLitePath: dbPath})
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer database.Close()
+
+	// 1. 保存 U115StrmConfig 运行期 QPS 与冷却配置，验证热加载生效
+	if err := database.SetConfig(ctx, "U115StrmConfig", map[string]any{
+		"channel_priority":        "openapi_first",
+		"api_qps":                 2.0,
+		"downurl_qps":             1.5,
+		"cloudguard_cooldown_min": 45,
+	}); err != nil {
+		t.Fatalf("save U115StrmConfig: %v", err)
+	}
+	cli := cloud115.NewClient(cloud115.Config{StorageSlug: "u115"})
+	defer cli.Close()
+	LoadCloud115CredentialsFromDB(ctx, database, cli)
+
+	prio, apiQPS, downQPS, maxCd := cli.RuntimePolicy()
+	if prio != cloud115.PriorityOpenAPIFirst || apiQPS != 2.0 || downQPS != 1.5 || maxCd != 45*time.Minute {
+		t.Fatalf("运行期速率与风控策略未生效: prio=%s api=%.2f down=%.2f cd=%v", prio, apiQPS, downQPS, maxCd)
+	}
+
+	// 2. 触发单通道阶梯冷却 -> 持久化 -> 新客户端（重启）恢复冷却态
+	cli.QoS().SetOnGuardChange(func(snap cloud115.PersistedGuardSnapshot) {
+		PersistCloud115GuardStateToDB(database, snap)
+	})
+	tier, cd := cli.QoS().RecordChannelRateLimit(ctx, "openapi", "OpenAPI 触发访问上限风控", 45*time.Minute)
+	if tier != 1 || cd != 30*time.Second {
+		t.Fatalf("首次限流应进入 L1 30s，实际 tier=%d cd=%v", tier, cd)
+	}
+
+	cliRestarted := cloud115.NewClient(cloud115.Config{StorageSlug: "u115"})
+	defer cliRestarted.Close()
+	LoadCloud115GuardStateFromDB(ctx, database, cliRestarted)
+	cooling, _, gotTier, _, gotReason := cliRestarted.QoS().ChannelGuardInfo("openapi")
+	if !cooling || gotTier != 1 || gotReason != "OpenAPI 触发访问上限风控" {
+		t.Fatalf("重启后未正确恢复 OpenAPI 冷却态: cooling=%v tier=%d reason=%q", cooling, gotTier, gotReason)
 	}
 }

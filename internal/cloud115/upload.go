@@ -192,31 +192,44 @@ func (c *Client) SnapshotPendingResumes() map[string]ResumeState {
 // ============================
 
 // GetItemStrict 严格查询指定云端路径，确认不存在返回 (nil, nil)，网络/风控不确定返回错误。
+// 内置 singleflight 同路径并发折叠，避免多协程同时查询同一父目录触发 115 秒级流控。
 func (c *Client) GetItemStrict(ctx context.Context, cloudPath string) (*FileItem, error) {
 	if err := domain.AssertNotHTTPURL(cloudPath); err != nil {
 		return nil, err
 	}
 	norm := normalizeCloudPath(cloudPath, false)
-	form := url.Values{}
-	form.Set("path", norm)
-	raw, err := c.doOpenAPIRequest(ctx, domain.QoSP1Transfer, BucketAPI, http.MethodPost, "/open/folder/get_info", nil, form, "", getInfoAcceptedCodes)
+	sfKey := "getitem:" + norm
+	v, err, _ := c.readSF.Do(sfKey, func() (any, error) {
+		form := url.Values{}
+		form.Set("path", norm)
+		raw, err := c.doOpenAPIRequest(ctx, domain.QoSP1Transfer, BucketAPI, http.MethodPost, "/open/folder/get_info", nil, form, "", getInfoAcceptedCodes)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStorageQuery, err)
+		}
+		var parsed struct {
+			Data json.RawMessage `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStorageQuery, err)
+		}
+		var info folderInfoData
+		if err := unmarshalObjectOrEmpty(parsed.Data, &info); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStorageQuery, err)
+		}
+		if info.FileID.String() == "" {
+			return (*FileItem)(nil), nil
+		}
+		return info.toFileItem(c.cfg.StorageSlug, norm, 0), nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrStorageQuery, err)
+		return nil, err
 	}
-	var parsed struct {
-		Data json.RawMessage `json:"data"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrStorageQuery, err)
-	}
-	var info folderInfoData
-	if err := unmarshalObjectOrEmpty(parsed.Data, &info); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrStorageQuery, err)
-	}
-	if info.FileID.String() == "" {
+	item, _ := v.(*FileItem)
+	if item == nil {
 		return nil, nil
 	}
-	return info.toFileItem(c.cfg.StorageSlug, norm, 0), nil
+	cp := *item
+	return &cp, nil
 }
 
 // GetItem 查询指定云端路径，出错或不存在返回 nil。
@@ -336,11 +349,26 @@ func (c *Client) ListDir(ctx context.Context, priority domain.QoSPriority, cid s
 }
 
 // ListDirLimited 分页列出指定目录的直属子项；maxItems > 0 时达到上限即停止翻页，防止文件管理浏览超大目录耗时过长。
+// 内置 singleflight 并发折叠，同一目录同上限并发浏览只发一次 OpenAPI 请求。
 func (c *Client) ListDirLimited(ctx context.Context, priority domain.QoSPriority, cid string, dirPath string, maxItems int) ([]FileItem, error) {
 	if cid == "" {
 		cid = "0"
 	}
 	normDir := normalizeCloudPath(dirPath, true)
+	sfKey := fmt.Sprintf("listdir:%s:%d", cid, maxItems)
+	v, err, _ := c.readSF.Do(sfKey, func() (any, error) {
+		return c.listDirLimitedUncached(ctx, priority, cid, normDir, maxItems)
+	})
+	if err != nil {
+		return nil, err
+	}
+	items, _ := v.([]FileItem)
+	out := make([]FileItem, len(items))
+	copy(out, items)
+	return out, nil
+}
+
+func (c *Client) listDirLimitedUncached(ctx context.Context, priority domain.QoSPriority, cid string, normDir string, maxItems int) ([]FileItem, error) {
 	var all []FileItem
 	offset := 0
 	for {
@@ -634,7 +662,7 @@ func (c *Client) Delete(ctx context.Context, item FileItem) error {
 func (c *Client) AccountInfo(ctx context.Context) (*AccountInfo, error) {
 	now := time.Now()
 	c.usageMu.RLock()
-	if c.accountCache != nil && (now.Before(c.usageCachedTo) || c.qos.IsGlobalGuardActive()) {
+	if c.accountCache != nil && (now.Before(c.usageCachedTo) || c.qos.IsGlobalGuardActive() || c.qos.IsChannelCooling("openapi")) {
 		cp := *c.accountCache
 		c.usageMu.RUnlock()
 		return &cp, nil

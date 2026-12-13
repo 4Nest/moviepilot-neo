@@ -27,9 +27,10 @@ const (
 	DefaultOpenAPIAppID    = "100197847"
 
 	DefaultOpenAPIUA        = "W115Storage/2.0"
-	DefaultAPIQPS           = 3.0
+	DefaultAPIQPS           = 2.5
 	DefaultDownURLQPS       = 1.0
-	DefaultGuardCooldown    = 3600 * time.Second
+	DefaultGuardCooldown    = 30 * time.Minute
+	DefaultShortBackoffWait = 35 * time.Second
 	DefaultLinkRefreshAhead = 120 * time.Second
 	DefaultLinkFallbackTTL  = 10 * time.Minute
 	DefaultUsageCacheTTL    = 300 * time.Second
@@ -203,6 +204,31 @@ type FileItem struct {
 	ModifyTime   int64  `json:"modify_time,omitempty"`
 	ShareCode    string `json:"share_code,omitempty"`
 	ReceiveCode  string `json:"receive_code,omitempty"`
+}
+
+// ChannelGuardStatus 描述单个 115 通道的实时阶梯冷却状态（供 API 与前端展示）。
+type ChannelGuardStatus struct {
+	Channel     string     `json:"channel"`
+	Cooling     bool       `json:"cooling"`
+	Tier        int        `json:"tier"`
+	CooldownEnd *time.Time `json:"cooldown_end,omitempty"`
+	Reason      string     `json:"reason,omitempty"`
+}
+
+// PersistedChannelGuard 是单通道冷却态的持久化记录（严禁包含任何凭据）。
+type PersistedChannelGuard struct {
+	Until      time.Time `json:"until,omitempty"`
+	Tier       int       `json:"tier,omitempty"`
+	LastTripAt time.Time `json:"last_trip_at,omitempty"`
+	Reason     string    `json:"reason,omitempty"`
+}
+
+// PersistedGuardSnapshot 是 CloudGuard 全局与分通道冷却状态的轻量持久化快照。
+type PersistedGuardSnapshot struct {
+	GlobalUntil  time.Time                        `json:"global_until,omitempty"`
+	GlobalReason string                           `json:"global_reason,omitempty"`
+	Channels     map[string]PersistedChannelGuard `json:"channels,omitempty"`
+	UpdatedAt    time.Time                        `json:"updated_at,omitempty"`
 }
 
 // StorageUsage 表示 115 空间容量（字节）。

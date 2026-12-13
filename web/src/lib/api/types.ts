@@ -65,7 +65,7 @@ export interface NeoWarpMetrics {
 }
 
 export interface CloudGuardStatus {
-  state: 'healthy' | 'degraded' | 'cooldown'
+  state: 'healthy' | 'degraded' | 'cooldown' | 'openapi_cooldown'
   cooldown_until?: string | null
   p0_queue: number
   p1_queue: number

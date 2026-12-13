@@ -416,7 +416,10 @@ func (s *Server) reloadPhase2OnConfigChange(ctx context.Context, key string) {
 		if s.deps.LexEngine != nil {
 			s.deps.LexEngine.UpdateOptions(LoadNeoLexOptions(ctx, s.deps.DB))
 		}
-	case "Storages", "U115StrmConfig", cloud115CredsConfigKey:
+	case "Storages", "U115StrmConfig", cloud115CredsConfigKey,
+		"U115_QPS_LIMIT", "Env:U115_QPS_LIMIT",
+		"U115_DOWNURL_QPS", "Env:U115_DOWNURL_QPS",
+		"U115_AUTH_MODE", "Env:U115_AUTH_MODE":
 		if key == "Storages" {
 			BackfillCloud115CredentialsToStorages(ctx, s.deps.DB)
 		}

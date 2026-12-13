@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 
@@ -10,7 +11,10 @@ import (
 	"github.com/4Nest/moviepilot-neo-go/internal/db"
 )
 
-const cloud115CredsConfigKey = "Cloud115Credentials"
+const (
+	cloud115CredsConfigKey      = "Cloud115Credentials"
+	cloud115GuardStateConfigKey = "Cloud115GuardState"
+)
 
 type persistedCloud115Credentials struct {
 	OpenAPI cloud115.OpenAPICredential `json:"openapi"`
@@ -129,6 +133,181 @@ func LoadCloud115CredentialsFromDB(ctx context.Context, database *db.DB, cli *cl
 		}
 	}
 	cli.SyncCredentials(cookies, &openAPI)
+	LoadCloud115RuntimePolicyFromDB(ctx, database, cli)
+}
+
+func cloudFloatVal(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		if x > 0 {
+			return x, true
+		}
+	case float32:
+		if x > 0 {
+			return float64(x), true
+		}
+	case int:
+		if x > 0 {
+			return float64(x), true
+		}
+	case int64:
+		if x > 0 {
+			return float64(x), true
+		}
+	case json.Number:
+		if f, err := x.Float64(); err == nil && f > 0 {
+			return f, true
+		}
+	case string:
+		if f, err := strconv.ParseFloat(strings.TrimSpace(x), 64); err == nil && f > 0 {
+			return f, true
+		}
+	}
+	return 0, false
+}
+
+func normalizeCloudChannelPriority(raw string) cloud115.ChannelPriority {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "openapi_first":
+		return cloud115.PriorityOpenAPIFirst
+	case "cookie_only":
+		return cloud115.PriorityCookieOnly
+	case "openapi_only":
+		return cloud115.PriorityOpenAPIOnly
+	case "cookie_first":
+		return cloud115.PriorityCookieFirst
+	default:
+		return ""
+	}
+}
+
+// LoadCloud115RuntimePolicyFromDB 从 U115StrmConfig 与环境变量同步加载 115 通道优先级、QPS 限流与风控最大冷却上限并热生效。
+func LoadCloud115RuntimePolicyFromDB(ctx context.Context, database *db.DB, cli *cloud115.Client) {
+	if database == nil || cli == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var (
+		priority    cloud115.ChannelPriority
+		apiQPS      float64
+		downURLQPS  float64
+		maxCooldown time.Duration
+	)
+	if raw, ok, err := database.GetConfig(ctx, "U115StrmConfig"); err == nil && ok && raw != nil {
+		if b, err := json.Marshal(raw); err == nil {
+			var cfg map[string]any
+			if json.Unmarshal(b, &cfg) == nil && cfg != nil {
+				if p := normalizeCloudChannelPriority(cloudStrVal(cfg["channel_priority"])); p != "" {
+					priority = p
+				}
+				if f, ok := cloudFloatVal(cfg["api_qps"]); ok {
+					apiQPS = f
+				} else if f, ok := cloudFloatVal(cfg["u115_api_qps"]); ok {
+					apiQPS = f
+				}
+				if f, ok := cloudFloatVal(cfg["downurl_qps"]); ok {
+					downURLQPS = f
+				}
+				if mins, ok := cloudFloatVal(cfg["cloudguard_cooldown_min"]); ok {
+					if mins < 1 {
+						mins = 1
+					}
+					if mins > 240 {
+						mins = 240
+					}
+					maxCooldown = time.Duration(mins * float64(time.Minute))
+				}
+			}
+		}
+	}
+	// 环境变量兜底（当 U115StrmConfig 未显式配置时）
+	readEnvStr := func(key string) string {
+		for _, k := range []string{"Env:" + key, key} {
+			if raw, ok, err := database.GetConfig(ctx, k); err == nil && ok && raw != nil {
+				if s := cloudStrVal(raw); s != "" {
+					return s
+				}
+			}
+		}
+		return ""
+	}
+	readEnvFloat := func(key string) (float64, bool) {
+		for _, k := range []string{"Env:" + key, key} {
+			if raw, ok, err := database.GetConfig(ctx, k); err == nil && ok && raw != nil {
+				if f, good := cloudFloatVal(raw); good {
+					return f, true
+				}
+			}
+		}
+		return 0, false
+	}
+	if priority == "" {
+		priority = normalizeCloudChannelPriority(readEnvStr("U115_AUTH_MODE"))
+	}
+	if apiQPS <= 0 {
+		if f, ok := readEnvFloat("U115_QPS_LIMIT"); ok {
+			apiQPS = f
+		}
+	}
+	if downURLQPS <= 0 {
+		if f, ok := readEnvFloat("U115_DOWNURL_QPS"); ok {
+			downURLQPS = f
+		}
+	}
+	// 限幅防异常值
+	if apiQPS > 0 {
+		if apiQPS < 0.5 {
+			apiQPS = 0.5
+		}
+		if apiQPS > 10 {
+			apiQPS = 10
+		}
+	}
+	if downURLQPS > 0 {
+		if downURLQPS < 0.5 {
+			downURLQPS = 0.5
+		}
+		if downURLQPS > 10 {
+			downURLQPS = 10
+		}
+	}
+	if priority != "" || apiQPS > 0 || downURLQPS > 0 || maxCooldown > 0 {
+		cli.UpdateRuntimePolicy(priority, apiQPS, downURLQPS, maxCooldown)
+	}
+}
+
+// LoadCloud115GuardStateFromDB 启动时从 systemconfig 恢复尚未过期的 115 冷却状态，防止重启后清零立刻撞风控。
+func LoadCloud115GuardStateFromDB(ctx context.Context, database *db.DB, cli *cloud115.Client) {
+	if database == nil || cli == nil || cli.QoS() == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	raw, ok, err := database.GetConfig(ctx, cloud115GuardStateConfigKey)
+	if err != nil || !ok || raw == nil {
+		return
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return
+	}
+	var snap cloud115.PersistedGuardSnapshot
+	if json.Unmarshal(b, &snap) == nil {
+		cli.QoS().RestoreGuardSnapshot(snap)
+	}
+}
+
+// PersistCloud115GuardStateToDB 将 115 CloudGuard 全局与分通道冷却快照轻量持久化到 systemconfig。
+func PersistCloud115GuardStateToDB(database *db.DB, snap cloud115.PersistedGuardSnapshot) {
+	if database == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = database.SetConfig(ctx, cloud115GuardStateConfigKey, snap)
 }
 
 // PersistCloud115CookieToDB 将扫码换取到的多端 Cookie 持久化写入数据库，并同步回填至已有 u115 存储配置。

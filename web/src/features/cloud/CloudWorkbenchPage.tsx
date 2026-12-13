@@ -82,6 +82,11 @@ interface RawCloudGuardStatus extends CloudGuardStatus {
   reason?: string
   cooldown_end?: string
   frozen_p1_p2?: boolean
+  openapi_cooling?: boolean
+  openapi_tier?: number
+  openapi_cooldown_end?: string
+  openapi_reason?: string
+  cookie_healthy?: boolean
 }
 
 interface Cloud115RateForm {
@@ -193,9 +198,9 @@ const DEFAULT_STRM_POLICY: StrmPolicyForm = {
 
 const DEFAULT_RATE_FORM: Cloud115RateForm = {
   channel_priority: 'cookie_first',
-  api_qps: 3,
+  api_qps: 2.5,
   downurl_qps: 1,
-  cloudguard_cooldown_min: 15,
+  cloudguard_cooldown_min: 30,
 }
 
 const DEFAULT_UPLOAD_POLICY: Cloud115UploadPolicyForm = {
@@ -613,10 +618,24 @@ export default function CloudWorkbenchPage() {
   })
 
   // Mutations
+  const resetGuardMut = useMutation({
+    mutationFn: () => api.post<ApiWriteResult>('cloud/guard/reset', {}),
+    onSuccess: res => {
+      const errMsg = getApiFailureMessage(res, '解除 115 冷却失败')
+      if (errMsg) {
+        toast.error(errMsg)
+        return
+      }
+      toast.success(res?.message || '已解除 115 风控冷却')
+      void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '解除 115 冷却失败'),
+  })
+
   const saveRateMut = useMutation({
     mutationFn: async () => {
-      const apiQps = Math.max(1, Number(rateForm.api_qps) || DEFAULT_RATE_FORM.api_qps)
-      const downurlQps = Math.max(1, Number(rateForm.downurl_qps) || DEFAULT_RATE_FORM.downurl_qps)
+      const apiQps = Math.max(0.5, Number(rateForm.api_qps) || DEFAULT_RATE_FORM.api_qps)
+      const downurlQps = Math.max(0.5, Number(rateForm.downurl_qps) || DEFAULT_RATE_FORM.downurl_qps)
       const cooldownMin = Math.max(
         1,
         Number(rateForm.cloudguard_cooldown_min) || DEFAULT_RATE_FORM.cloudguard_cooldown_min,
@@ -910,9 +929,22 @@ export default function CloudWorkbenchPage() {
 
   const guard = guardQ.data
   const guardTripped = Boolean(guard?.tripped || guard?.state === 'cooldown')
-  const guardStatusTone = guardTripped ? 'err' : guard?.state === 'degraded' ? 'warn' : 'ok'
-  const guardStatusLabel = guardTripped ? '冷却保护中' : guard?.state === 'degraded' ? '降级巡检' : '通道正常'
-  const guardCooldownText = formatCooldownEnd(guard?.cooldown_end || guard?.cooldown_until)
+  const openApiCooling = Boolean(!guardTripped && (guard?.openapi_cooling || guard?.state === 'openapi_cooldown'))
+  const guardStatusTone = guardTripped
+    ? 'err'
+    : openApiCooling || guard?.state === 'degraded'
+      ? 'warn'
+      : 'ok'
+  const guardStatusLabel = guardTripped
+    ? '冷却保护中'
+    : openApiCooling
+      ? `OpenAPI 冷却 L${guard?.openapi_tier || 1}`
+      : guard?.state === 'degraded'
+        ? '降级巡检'
+        : '通道正常'
+  const guardCooldownText = formatCooldownEnd(
+    guardTripped ? guard?.cooldown_end || guard?.cooldown_until : guard?.openapi_cooldown_end,
+  )
   // 115 三档优先级通道累计执行数：直链播放(P0) > 上传离线(P1) > 目录巡检(P2)
   const channelQueueSummary = `直链 ${guard?.p0_queue ?? 0} · 上传 ${guard?.p1_queue ?? 0} · 巡检 ${guard?.p2_queue ?? 0}`
   const channelQueueTitle = `直链播放通道（P0）${guard?.p0_queue ?? 0} · 上传离线通道（P1）${guard?.p1_queue ?? 0} · 目录巡检通道（P2）${guard?.p2_queue ?? 0}`
@@ -1237,17 +1269,36 @@ export default function CloudWorkbenchPage() {
               </div>
             </div>
 
-            {guardTripped && (
-              <div className="px-4 sm:px-5 py-2 border-t border-[color-mix(in_srgb,var(--status-err)_22%,transparent)] bg-[var(--status-err-soft)] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--status-err)]">
+            {(guardTripped || openApiCooling) && (
+              <div
+                className={cn(
+                  'px-4 sm:px-5 py-2 border-t flex flex-wrap items-center justify-between gap-2 text-xs',
+                  guardTripped
+                    ? 'border-[color-mix(in_srgb,var(--status-err)_22%,transparent)] bg-[var(--status-err-soft)] text-[var(--status-err)]'
+                    : 'border-[color-mix(in_srgb,var(--status-warn)_24%,transparent)] bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
+                )}
+              >
                 <div className="flex items-center gap-2 min-w-0">
                   <ShieldAlert className="h-4 w-4 shrink-0" />
                   <span className="font-medium">
-                    115 通道熔断保护中{guard?.reason ? `：${guard.reason}` : ''}
+                    {guardTripped
+                      ? `115 通道熔断保护中${guard?.reason ? `：${guard.reason}` : ''}`
+                      : `115 OpenAPI 阶梯冷却 L${guard?.openapi_tier || 1}（Cookie 直链播放不受影响）${guard?.openapi_reason ? `：${guard.openapi_reason}` : ''}`}
                   </span>
                 </div>
-                {guardCooldownText && (
-                  <span className="font-mono tabular-nums text-[11px] shrink-0">冷却至 {guardCooldownText}</span>
-                )}
+                <div className="flex items-center gap-2.5 shrink-0">
+                  {guardCooldownText && (
+                    <span className="font-mono tabular-nums text-[11px]">冷却至 {guardCooldownText}</span>
+                  )}
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    loading={resetGuardMut.isPending}
+                    onClick={() => resetGuardMut.mutate()}
+                  >
+                    解除冷却
+                  </Button>
+                </div>
               </div>
             )}
           </section>
@@ -2025,18 +2076,21 @@ export default function CloudWorkbenchPage() {
                     />
                   </div>
                   <div>
-                    <Label>429 风控冷却</Label>
+                    <Label>风控最大冷却（阶梯封顶）</Label>
                     <NumberInput
                       min={1}
+                      max={240}
                       unit="分钟"
                       value={rateForm.cloudguard_cooldown_min}
                       onValueChange={v => setRateForm(prev => ({ ...prev, cloudguard_cooldown_min: v }))}
                     />
                   </div>
                   <div>
-                    <Label>目录 QPS 限流</Label>
+                    <Label>目录 QPS 限流（平滑单发）</Label>
                     <NumberInput
-                      min={1}
+                      min={0.5}
+                      max={10}
+                      step={0.5}
                       unit="/s"
                       value={rateForm.api_qps}
                       onValueChange={v => setRateForm(prev => ({ ...prev, api_qps: v }))}
@@ -2045,7 +2099,9 @@ export default function CloudWorkbenchPage() {
                   <div>
                     <Label>直链 QPS 限流</Label>
                     <NumberInput
-                      min={1}
+                      min={0.5}
+                      max={10}
+                      step={0.5}
                       unit="/s"
                       value={rateForm.downurl_qps}
                       onValueChange={v => setRateForm(prev => ({ ...prev, downurl_qps: v }))}
