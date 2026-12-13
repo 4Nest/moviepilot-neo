@@ -357,7 +357,7 @@ export function DeclarativeRenderer({
                               }}
                               className={cn(
                                 'mp-tile px-2.5 py-1 text-xs font-medium cursor-pointer',
-                                active && 'is-selected text-[var(--accent-primary)]',
+                                active && 'is-selected text-[var(--accent-text)]',
                               )}
                             >
                               {opt.label}

@@ -91,7 +91,7 @@ export default defineConfig({
       output: {
         manualChunks: {
           'react-vendor': ['react', 'react-dom', 'react-router-dom'],
-          'query-table': ['@tanstack/react-query', '@tanstack/react-table', '@tanstack/react-virtual', 'zustand'],
+          'query-vendor': ['@tanstack/react-query', 'zustand'],
           'xyflow-vendor': ['@xyflow/react'],
           'radix-vendor': [
             '@radix-ui/react-dialog',
@@ -102,8 +102,6 @@ export default defineConfig({
             '@radix-ui/react-tabs',
             '@radix-ui/react-tooltip',
             '@radix-ui/react-checkbox',
-            '@radix-ui/react-scroll-area',
-            '@radix-ui/react-separator',
           ],
           'icons-vendor': ['lucide-react'],
         },

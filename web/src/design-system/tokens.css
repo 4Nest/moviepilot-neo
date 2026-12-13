@@ -189,8 +189,8 @@ html.light {
   --fg-primary: #181A22;
   --fg-secondary: #4B5162;
   --fg-muted: #52596B;
-  --fg-disabled: #4A5061;
-  --bg-disabled: #DCE0EA;
+  --fg-disabled: #94A0B8;
+  --bg-disabled: #F1F3F8;
 
   --border-subtle: rgba(15, 23, 42, 0.08);
   --border-hairline: rgba(15, 23, 42, 0.095);
@@ -810,7 +810,7 @@ html[data-privacy="true"] .mp-privacy-block:focus-within {
   line-height: 1.5;
 }
 
-/* 粗糙指针（触控屏）下将小尺寸图标按钮点击热区外扩到 ≥40px，视觉尺寸不变。
+/* 粗糙指针（触控屏）下将小尺寸图标按钮点击热区外扩到 ≥44px，视觉尺寸不变。
    仅对非固定定位按钮设置 relative，避免覆盖 fixed/absolute 自身定位 */
 .mp-touch-target:not(.fixed):not(.absolute) {
   position: relative;
@@ -823,60 +823,52 @@ html[data-privacy="true"] .mp-privacy-block:focus-within {
     left: 50%;
     top: 50%;
     transform: translate(-50%, -50%);
-    min-width: 40px;
-    min-height: 40px;
-    width: max(100%, 40px);
-    height: max(100%, 40px);
+    min-width: 44px;
+    min-height: 44px;
+    width: max(100%, 44px);
+    height: max(100%, 44px);
   }
 
-  /* 触屏下 NumberInput 外框拉高至 40px，并将窄小的上下叠层步进键转为并排双 36×40px 触控键防误触 */
+  /* 触屏下 NumberInput 外框拉高至 46px（净高 44px），左右并排步进键扩至 44×44px 防误触 */
   .mp-number-input {
-    min-height: 40px;
+    min-height: 46px;
   }
 
   .mp-number-input-stack {
-    flex-direction: row-reverse;
     width: auto;
   }
 
   .mp-number-input-stack > button {
-    width: 36px;
-    min-height: 38px;
-    border-top: 0;
-  }
-
-  .mp-number-input-stack > button + button {
-    border-right: 1px solid var(--mp-hairline);
+    width: 44px;
+    min-width: 44px;
+    min-height: 44px;
   }
 
   .mp-number-input-step {
-    width: 40px;
+    width: 44px;
+    min-width: 44px;
   }
 }
 
 /* 窄屏视口同步放大 NumberInput 步进触控热区，兼顾触屏设备与移动浏览器仿真 */
 @media (max-width: 767px) {
   .mp-number-input {
-    min-height: 40px;
+    min-height: 44px;
   }
 
   .mp-number-input-stack {
-    flex-direction: row-reverse;
     width: auto;
   }
 
   .mp-number-input-stack > button {
-    width: 36px;
-    min-height: 38px;
-    border-top: 0;
-  }
-
-  .mp-number-input-stack > button + button {
-    border-right: 1px solid var(--mp-hairline);
+    width: 40px;
+    min-width: 40px;
+    min-height: 42px;
   }
 
   .mp-number-input-step {
-    width: 40px;
+    width: 44px;
+    min-width: 44px;
   }
 }
 
@@ -911,6 +903,15 @@ html[data-privacy="true"] .mp-privacy-block:focus-within {
   .mp-tab-indicator {
     transition: none !important;
   }
+  .mp-hover-lift {
+    transition:
+      border-color 180ms var(--mp-motion-ease-standard),
+      box-shadow 180ms var(--mp-motion-ease-standard);
+  }
+  .mp-hover-area:hover > .mp-hover-lift,
+  .mp-hover-lift:hover {
+    transform: none;
+  }
   .mp-anim-fade-in,
   .mp-anim-dialog-in,
   .mp-anim-popover-in,
@@ -922,7 +923,10 @@ html[data-privacy="true"] .mp-privacy-block:focus-within {
   .mp-anim-drawer-bottom,
   .mp-anim-toast-in,
   .mp-anim-toast-out,
-  .mp-toast-progress {
+  .mp-toast-progress,
+  .mp-dot-pulse,
+  .mp-pulse-highlight,
+  .animate-pulse {
     animation: none !important;
   }
 }

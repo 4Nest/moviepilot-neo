@@ -116,7 +116,7 @@ export const SearchInput = React.forwardRef<HTMLInputElement, SearchInputProps>(
           }}
           className={cn(
             'w-full rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] pl-8 text-[13px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus:border-[var(--accent-primary)] focus:bg-[var(--bg-surface)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/30 transition-[background-color,border-color,box-shadow] duration-150',
-            value ? 'pr-7' : 'pr-2.5',
+            value ? 'pr-8' : 'pr-2.5',
             size === 'sm' ? 'h-8 text-xs' : 'h-8.5',
           )}
           {...props}
@@ -126,7 +126,7 @@ export const SearchInput = React.forwardRef<HTMLInputElement, SearchInputProps>(
             type="button"
             aria-label="清空搜索"
             onClick={handleClear}
-            className="mp-touch-target absolute right-1.5 h-5 w-5 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer"
+            className="mp-touch-target absolute right-1 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer"
           >
             <X className="h-3 w-3" />
           </button>

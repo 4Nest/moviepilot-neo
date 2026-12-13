@@ -3,6 +3,8 @@ import {
   Activity,
   ArrowDown,
   ArrowUp,
+  ChevronDown,
+  ChevronUp,
   Edit3,
   ExternalLink,
   Filter,
@@ -29,6 +31,10 @@ export interface SiteCardProps {
   stat?: SiteStatisticItem
   userData?: SiteUserDataItem
   sortMode: boolean
+  canMoveUp?: boolean
+  canMoveDown?: boolean
+  onMoveUp?: () => void
+  onMoveDown?: () => void
   isDragging?: boolean
   isDragOver?: boolean
   testing?: boolean
@@ -55,6 +61,10 @@ export function SiteCard({
   stat,
   userData,
   sortMode,
+  canMoveUp = false,
+  canMoveDown = false,
+  onMoveUp,
+  onMoveDown,
   isDragging = false,
   isDragOver = false,
   testing = false,
@@ -120,11 +130,26 @@ export function SiteCard({
       className="mp-hover-area h-full"
     >
       <div
+        role={!sortMode ? 'button' : undefined}
+        tabIndex={!sortMode ? 0 : undefined}
+        aria-label={!sortMode ? `浏览 ${site.name} 资源` : undefined}
         onClick={() => {
           if (!sortMode) onOpenResource()
         }}
+        onKeyDown={e => {
+          if (sortMode || (e.key !== 'Enter' && e.key !== ' ')) return
+          if (
+            e.target !== e.currentTarget &&
+            e.target instanceof HTMLElement &&
+            e.target.closest('button, a, input, select, textarea, [role="button"], [role="checkbox"], [role="switch"]')
+          ) {
+            return
+          }
+          e.preventDefault()
+          onOpenResource()
+        }}
         className={cn(
-          'mp-hover-lift group relative h-full min-h-[168px] rounded-[13px] bg-[var(--bg-surface)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] flex flex-col justify-between overflow-hidden transition-all',
+          'mp-hover-lift group relative h-full min-h-[168px] rounded-[13px] bg-[var(--bg-surface)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] flex flex-col justify-between overflow-hidden transition-all focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:outline-offset-2',
           'hover:border-[var(--border-strong)]',
           sortMode ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer',
           site.is_active === false && 'opacity-55',
@@ -301,7 +326,32 @@ export function SiteCard({
             )}
           </div>
 
-          {!sortMode && (
+          {sortMode ? (
+            <div className="flex items-center gap-1 shrink-0">
+              <Button
+                size="icon-sm"
+                variant="secondary"
+                disabled={!canMoveUp}
+                onClick={() => onMoveUp?.()}
+                title="前移一位"
+                aria-label={`将 ${site.name} 优先级前移`}
+                className="h-8 w-8 sm:h-7 sm:w-7"
+              >
+                <ChevronUp className="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                size="icon-sm"
+                variant="secondary"
+                disabled={!canMoveDown}
+                onClick={() => onMoveDown?.()}
+                title="后移一位"
+                aria-label={`将 ${site.name} 优先级后移`}
+                className="h-8 w-8 sm:h-7 sm:w-7"
+              >
+                <ChevronDown className="h-3.5 w-3.5" />
+              </Button>
+            </div>
+          ) : (
             <div className="flex items-center gap-0.5 shrink-0 sm:opacity-65 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100 transition-opacity">
               <Button
                 size="icon-sm"

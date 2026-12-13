@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
+  ArrowLeft,
+  ArrowRight,
   Bookmark,
   Check,
   ChevronDown,
@@ -645,6 +647,19 @@ export function RenameFormatEditor({
                                 role="button"
                                 tabIndex={0}
                                 draggable
+                                onKeyDown={e => {
+                                  if (e.target !== e.currentTarget) return
+                                  if (e.key === 'ArrowLeft' && index > 0) {
+                                    e.preventDefault()
+                                    moveToken(index, index - 1)
+                                  } else if (e.key === 'ArrowRight' && index < tokens.length - 1) {
+                                    e.preventDefault()
+                                    moveToken(index, index + 1)
+                                  } else if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault()
+                                    setEditingIdx(prev => (prev === index ? null : index))
+                                  }
+                                }}
                                 onDragStart={() => setDraggingIdx(index)}
                                 onDragOver={e => e.preventDefault()}
                                 onDrop={e => {
@@ -654,7 +669,7 @@ export function RenameFormatEditor({
                                 }}
                                 onDragEnd={() => setDraggingIdx(null)}
                                 className={cn(
-                                  'group inline-flex items-center gap-1 h-6.5 px-2 rounded-md text-[11.5px] cursor-grab active:cursor-grabbing select-none border transition-colors',
+                                  'group inline-flex items-center gap-1 h-6.5 px-2 rounded-md text-[11.5px] cursor-grab active:cursor-grabbing select-none border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45',
                                   token.type === 'field'
                                     ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--accent-primary)]/25 font-medium'
                                     : token.type === 'raw'
@@ -709,7 +724,7 @@ export function RenameFormatEditor({
                                 </>
                               ) : (
                                 <div>
-                                  <Label>{token.type === 'raw' ? 'Jinja 片段' : '固定文本'}</Label>
+                                  <Label>{token.type === 'raw' ? '条件/模板语法片段（Jinja2）' : '固定文本'}</Label>
                                   <Input
                                     value={token.value}
                                     onChange={e => {
@@ -737,6 +752,38 @@ export function RenameFormatEditor({
                                   />
                                 </div>
                               )}
+                              {/* 触控/键盘顺序微调兜底（无需 HTML5 拖拽也可排序） */}
+                              <div className="pt-2 border-t border-[var(--mp-hairline)] flex items-center justify-between gap-2">
+                                <span className="text-[11px] text-[var(--fg-muted)]">调整位置</span>
+                                <div className="flex items-center gap-1">
+                                  <Button
+                                    size="xs"
+                                    variant="secondary"
+                                    disabled={index === 0}
+                                    aria-label="向左移动片段"
+                                    onClick={() => {
+                                      moveToken(index, index - 1)
+                                      setEditingIdx(index - 1)
+                                    }}
+                                  >
+                                    <ArrowLeft className="h-3 w-3" />
+                                    前移
+                                  </Button>
+                                  <Button
+                                    size="xs"
+                                    variant="secondary"
+                                    disabled={index >= tokens.length - 1}
+                                    aria-label="向右移动片段"
+                                    onClick={() => {
+                                      moveToken(index, index + 1)
+                                      setEditingIdx(index + 1)
+                                    }}
+                                  >
+                                    后移
+                                    <ArrowRight className="h-3 w-3" />
+                                  </Button>
+                                </div>
+                              </div>
                             </PopoverContent>
                           </Popover>
                         ))}
@@ -775,7 +822,7 @@ export function RenameFormatEditor({
                 }
               }}
               className="font-mono text-xs leading-[1.65] px-3 py-2.5 min-h-[180px] max-h-[380px] resize-y"
-              placeholder="输入 Jinja2 重命名模板..."
+              placeholder="输入重命名模板（支持 {{title}} 等变量与 Jinja2 条件语法）..."
             />
           </div>
         )}

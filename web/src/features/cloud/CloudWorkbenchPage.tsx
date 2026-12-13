@@ -327,6 +327,7 @@ export default function CloudWorkbenchPage() {
   const [selectedShareIds, setSelectedShareIds] = useState<Record<string, boolean>>({})
   const [cleanOrphanOpen, setCleanOrphanOpen] = useState(false)
   const [stopWarpConfirmOpen, setStopWarpConfirmOpen] = useState(false)
+  const [resetGuardConfirmOpen, setResetGuardConfirmOpen] = useState(false)
   const [syncDeleteDirtyCount, setSyncDeleteDirtyCount] = useState(0)
 
   // 115 速率防风控、秒传上传策略、Neo-Warp 反代参数与 STRM 同步策略表单状态及已保存基线
@@ -626,6 +627,7 @@ export default function CloudWorkbenchPage() {
         toast.error(errMsg)
         return
       }
+      setResetGuardConfirmOpen(false)
       toast.success(res?.message || '已解除 115 风控冷却')
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
     },
@@ -928,20 +930,29 @@ export default function CloudWorkbenchPage() {
   })
 
   const guard = guardQ.data
+  const account = guard?.account
+  const hasOpenAPI = Boolean(guard?.has_openapi || account?.has_openapi || account?.user_name)
+  const cookieApps = useMemo(() => credsQ.data?.cookieApps || [], [credsQ.data?.cookieApps])
+  const hasCookie = Boolean(guard?.has_cookie || account?.has_cookie || cookieApps.length > 0)
+  const isCloudAuthorized = hasOpenAPI || hasCookie
   const guardTripped = Boolean(guard?.tripped || guard?.state === 'cooldown')
   const openApiCooling = Boolean(!guardTripped && (guard?.openapi_cooling || guard?.state === 'openapi_cooldown'))
-  const guardStatusTone = guardTripped
+  const guardStatusTone: 'ok' | 'warn' | 'err' | 'idle' = guardTripped
     ? 'err'
-    : openApiCooling || guard?.state === 'degraded'
-      ? 'warn'
-      : 'ok'
+    : !isCloudAuthorized
+      ? 'idle'
+      : openApiCooling || guard?.state === 'degraded'
+        ? 'warn'
+        : 'ok'
   const guardStatusLabel = guardTripped
     ? '冷却保护中'
     : openApiCooling
       ? `OpenAPI 冷却 L${guard?.openapi_tier || 1}`
-      : guard?.state === 'degraded'
-        ? '降级巡检'
-        : '通道正常'
+      : !isCloudAuthorized
+        ? '未授权'
+        : guard?.state === 'degraded'
+          ? '单通道运行'
+          : '通道正常'
   const guardCooldownText = formatCooldownEnd(
     guardTripped ? guard?.cooldown_end || guard?.cooldown_until : guard?.openapi_cooldown_end,
   )
@@ -952,10 +963,6 @@ export default function CloudWorkbenchPage() {
   const deleteRecords = deleteConfirmQ.data || []
   const pendingDeletesCount = deleteRecords.filter(i => i.status === 'pending').length
 
-  const account = guard?.account
-  const hasOpenAPI = Boolean(guard?.has_openapi || account?.has_openapi || account?.user_name)
-  const cookieApps = useMemo(() => credsQ.data?.cookieApps || [], [credsQ.data?.cookieApps])
-  const hasCookie = Boolean(guard?.has_cookie || account?.has_cookie || cookieApps.length > 0)
   const openApiAppId = credsQ.data?.appId || ''
   const cookieAppsSummary = cookieApps.map(a => COOKIE_APP_SHORT_LABELS[a]).join(' / ')
 
@@ -1126,7 +1133,7 @@ export default function CloudWorkbenchPage() {
                       />
                     </div>
                   ) : (
-                    <div className="h-11 w-11 rounded-full bg-[var(--accent-soft)] text-[var(--accent-primary)] flex items-center justify-center shrink-0">
+                    <div className="h-11 w-11 rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] flex items-center justify-center shrink-0">
                       <Cloud className="h-5 w-5" />
                     </div>
                   )}
@@ -1294,7 +1301,7 @@ export default function CloudWorkbenchPage() {
                     size="xs"
                     variant="secondary"
                     loading={resetGuardMut.isPending}
-                    onClick={() => resetGuardMut.mutate()}
+                    onClick={() => setResetGuardConfirmOpen(true)}
                   >
                     解除冷却
                   </Button>
@@ -1310,7 +1317,7 @@ export default function CloudWorkbenchPage() {
               <section className="mp-card overflow-hidden flex flex-col">
                 <header className="px-4 py-3 border-b border-[var(--mp-hairline)] flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
-                    <span className="h-7 w-7 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-primary)] inline-flex items-center justify-center shrink-0">
+                    <span className="h-7 w-7 rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
                       <Link2 className="h-3.5 w-3.5" />
                     </span>
                     <div className="min-w-0">
@@ -1320,8 +1327,15 @@ export default function CloudWorkbenchPage() {
                   </div>
                   <Button
                     size="sm"
-                    variant={offlineLinks.trim() ? 'primary' : 'secondary'}
-                    disabled={!offlineLinks.trim()}
+                    variant={isCloudAuthorized && offlineLinks.trim() ? 'primary' : 'secondary'}
+                    disabled={!isCloudAuthorized || !offlineLinks.trim()}
+                    title={
+                      !isCloudAuthorized
+                        ? '请先完成 115 授权登录'
+                        : !offlineLinks.trim()
+                          ? '请先输入 magnet 或 ed2k 链接'
+                          : undefined
+                    }
                     loading={submitOfflineMut.isPending}
                     onClick={() => submitOfflineMut.mutate()}
                   >
@@ -1329,7 +1343,12 @@ export default function CloudWorkbenchPage() {
                     提交离线
                   </Button>
                 </header>
-                <div className="p-4">
+                <div className="p-4 space-y-2">
+                  {!isCloudAuthorized && (
+                    <p className="text-[11.5px] text-[var(--fg-muted)]">
+                      请先完成上方 115 授权登录，再提交离线下载任务。
+                    </p>
+                  )}
                   <Textarea
                     rows={4}
                     value={offlineLinks}
@@ -1354,8 +1373,15 @@ export default function CloudWorkbenchPage() {
                   </div>
                   <Button
                     size="sm"
-                    variant={shareUrl.trim() ? 'primary' : 'secondary'}
-                    disabled={!shareUrl.trim()}
+                    variant={isCloudAuthorized && shareUrl.trim() ? 'primary' : 'secondary'}
+                    disabled={!isCloudAuthorized || !shareUrl.trim()}
+                    title={
+                      !isCloudAuthorized
+                        ? '请先完成 115 授权登录'
+                        : !shareUrl.trim()
+                          ? '请先粘贴 115 分享链接'
+                          : undefined
+                    }
                     loading={parseShareMut.isPending}
                     onClick={() => parseShareMut.mutate()}
                   >
@@ -1364,6 +1390,11 @@ export default function CloudWorkbenchPage() {
                 </header>
 
                 <div className="p-4 space-y-3 flex-1 flex flex-col">
+                  {!isCloudAuthorized && (
+                    <p className="text-[11.5px] text-[var(--fg-muted)]">
+                      请先完成上方 115 授权登录，再解析或转存 115 分享链接。
+                    </p>
+                  )}
                   <div className="flex items-center gap-2">
                     <Input
                       value={shareUrl}
@@ -1517,7 +1548,7 @@ export default function CloudWorkbenchPage() {
           <section className="mp-setting-card overflow-hidden">
             <header className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-[18px] py-3.5 border-b border-[var(--mp-hairline)]">
               <div className="flex items-center gap-3 min-w-0">
-                <div className="h-[34px] w-[34px] rounded-[9px] shrink-0 flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent-primary)]">
+                <div className="h-[34px] w-[34px] rounded-[9px] shrink-0 flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent-text)]">
                   <Zap className="h-[17px] w-[17px]" />
                 </div>
                 <div className="min-w-0">
@@ -1537,7 +1568,7 @@ export default function CloudWorkbenchPage() {
               <div className="flex items-center gap-2 shrink-0">
                 <Button
                   size="sm"
-                  variant={warp?.enabled ? 'danger' : 'secondary'}
+                  variant={warp?.enabled ? 'danger' : 'primary'}
                   loading={toggleWarpMut.isPending}
                   onClick={() => {
                     if (warp?.enabled) {
@@ -1552,7 +1583,9 @@ export default function CloudWorkbenchPage() {
                 </Button>
                 <Button
                   size="sm"
-                  variant="primary"
+                  variant={neoWarpDirtyCount > 0 ? 'primary' : 'secondary'}
+                  disabled={neoWarpDirtyCount === 0}
+                  title={neoWarpDirtyCount === 0 ? '当前配置未修改' : undefined}
                   loading={saveNeoWarpMut.isPending}
                   onClick={() => saveNeoWarpMut.mutate()}
                 >
@@ -1584,7 +1617,7 @@ export default function CloudWorkbenchPage() {
                 </div>
                 <div className="mp-well px-3 py-2.5">
                   <div className="text-[11px] text-[var(--fg-muted)]">平均起播</div>
-                  <div className="mt-1 text-base font-semibold font-mono tabular-nums text-[var(--accent-primary)]">
+                  <div className="mt-1 text-base font-semibold font-mono tabular-nums text-[var(--accent-text)]">
                     {warp && warp.avg_latency_ms !== null ? formatTimeMs(warp.avg_latency_ms) : '—'}
                   </div>
                 </div>
@@ -2219,7 +2252,7 @@ export default function CloudWorkbenchPage() {
           <section className="mp-setting-card overflow-hidden">
             <header className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-[18px] py-3.5 border-b border-[var(--mp-hairline)]">
               <div className="flex items-center gap-3 min-w-0">
-                <div className="h-[34px] w-[34px] rounded-[9px] shrink-0 flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent-primary)]">
+                <div className="h-[34px] w-[34px] rounded-[9px] shrink-0 flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent-text)]">
                   <FileCode2 className="h-[17px] w-[17px]" />
                 </div>
                 <div className="min-w-0">
@@ -2274,7 +2307,7 @@ export default function CloudWorkbenchPage() {
                       >
                         <div className="flex items-center justify-between gap-1.5">
                           <span className="text-[12px] font-semibold truncate">{preset.label}</span>
-                          {active && <Check className="h-3 w-3 shrink-0 text-[var(--accent-primary)]" />}
+                          {active && <Check className="h-3 w-3 shrink-0 text-[var(--accent-text)]" />}
                         </div>
                         <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] truncate">{preset.desc}</div>
                       </button>
@@ -2377,7 +2410,7 @@ export default function CloudWorkbenchPage() {
           <section className="mp-setting-card overflow-hidden">
             <header className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-[18px] py-3.5 border-b border-[var(--mp-hairline)]">
               <div className="flex items-center gap-3 min-w-0">
-                <div className="h-[34px] w-[34px] rounded-[9px] shrink-0 flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent-primary)]">
+                <div className="h-[34px] w-[34px] rounded-[9px] shrink-0 flex items-center justify-center bg-[var(--accent-soft)] text-[var(--accent-text)]">
                   <Upload className="h-[17px] w-[17px]" />
                 </div>
                 <div className="min-w-0">
@@ -2429,7 +2462,7 @@ export default function CloudWorkbenchPage() {
                           <span
                             className={cn(
                               'text-[13px] font-semibold',
-                              active ? 'text-[var(--accent-primary)]' : 'text-[var(--fg-primary)]',
+                              active ? 'text-[var(--accent-text)]' : 'text-[var(--fg-primary)]',
                             )}
                           >
                             {opt.title}
@@ -2607,6 +2640,21 @@ export default function CloudWorkbenchPage() {
           void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u115'] })
           void queryClient.invalidateQueries({ queryKey: ['system', 'settings-hydration'] })
         }}
+      />
+
+      {/* 强行解除 115 风控冷却二次确认 */}
+      <DangerConfirmDialog
+        open={resetGuardConfirmOpen}
+        onOpenChange={setResetGuardConfirmOpen}
+        title="强行解除 115 风控冷却？"
+        description="冷却保护用于避免账号被 115 持续限流，建议等待倒计时自然结束。"
+        impacts={[
+          '强行解除并恢复高频请求可能立即触发 115 二次限流，并升级为更长冷却时长',
+          'OpenAPI 冷却期间 Cookie 302 播放直链通道不受影响',
+        ]}
+        confirmText="确认解除冷却"
+        loading={resetGuardMut.isPending}
+        onConfirm={() => resetGuardMut.mutate()}
       />
 
       {/* 停止 302 反代二次确认 */}

@@ -459,8 +459,8 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     vi.spyOn(api, 'get').mockResolvedValue([])
     renderWithProviders(<SubscribePage />)
 
-    // 空态下「前往发现页」为 <a> 元素，不嵌套 <button>
-    const discoverLink = await screen.findByRole('link', { name: '前往发现页' })
+    // 空态下「前往探索」为 <a> 元素，不嵌套 <button>
+    const discoverLink = await screen.findByRole('link', { name: '前往探索' })
     expect(discoverLink.querySelector('button')).toBeNull()
 
     // 打开筛选弹窗：状态选项不暴露 (R)/(H)/(S)/(P)

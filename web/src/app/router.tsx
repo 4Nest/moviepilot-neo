@@ -80,7 +80,7 @@ export const routes = [
   },
   {
     path: '/',
-    element: <AppShell />,
+    element: <AppShell requireAuth />,
     errorElement: <RouteErrorElement fullScreen />,
     children: [
       {

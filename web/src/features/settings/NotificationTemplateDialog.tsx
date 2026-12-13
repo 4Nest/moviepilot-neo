@@ -734,9 +734,8 @@ export function NotificationTemplateDialog({
           setValidationWarnings([])
           setValidationState('unavailable')
         }
-      } catch (error) {
+      } catch {
         if (requestId !== validationRequestIdRef.current) return
-        console.error(error)
         setPlainErrors([])
         setRichErrors([])
         setValidationWarnings([])
@@ -810,9 +809,8 @@ export function NotificationTemplateDialog({
           nextRich = typeof res.data.rich_html === 'string' ? res.data.rich_html : ''
           nextIsGenerated = Boolean(res.data.rich_is_generated)
         }
-      } catch (error) {
+      } catch {
         if (loadId !== loadRequestIdRef.current) return
-        console.error(error)
       } finally {
         if (loadId === loadRequestIdRef.current) {
           setLoadingTemplate(false)
@@ -927,7 +925,6 @@ export function NotificationTemplateDialog({
         }
       } catch (error) {
         if (!silent) {
-          console.error(error)
           toast.error(error instanceof Error ? error.message : '按普通模板转译失败，请检查普通模板语法')
         }
       } finally {
@@ -1148,7 +1145,6 @@ export function NotificationTemplateDialog({
         toast.error(result?.message || '测试通知发送失败')
       }
     } catch (error) {
-      console.error(error)
       toast.error(error instanceof Error ? error.message : '测试通知发送失败')
     } finally {
       setTestingMediaKind(null)
@@ -1180,7 +1176,6 @@ export function NotificationTemplateDialog({
       })
       onOpenChange(false)
     } catch (error) {
-      console.error(error)
       toast.error(error instanceof Error ? error.message : '模板保存失败！')
     } finally {
       setInternalSaving(false)

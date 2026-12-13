@@ -33,7 +33,7 @@ const SOURCE_META: Record<NormalizedMediaSource, { label: string; img?: string }
 }
 
 /**
- * 1:1 复刻老版官方品牌数据源角标（统一深色玻璃底槽 + 官方 TMDB / 豆瓣 / Bangumi 小电视 Logo）
+ * 官方品牌数据源角标（统一哑光实底标签 + 官方 TMDB / 豆瓣 / Bangumi 小电视 Logo）
  */
 export function MediaSourceBadge({
   source,
@@ -54,10 +54,10 @@ export function MediaSourceBadge({
       aria-label={meta.label}
       data-source={norm}
       className={cn(
-        'pointer-events-none inline-flex items-center justify-center h-[20px] w-[20px] rounded-[6px] border backdrop-blur-[4px]',
+        'pointer-events-none inline-flex items-center justify-center h-[20px] w-[20px] rounded-[6px] border',
         lightSurface
-          ? 'bg-white/90 border-[#0f172a]/10 shadow-[0_2px_6px_rgba(15,23,42,0.08)]'
-          : 'bg-[rgba(12,15,24,0.84)] border-white/14 shadow-[0_2px_6px_rgba(0,0,0,0.28)]',
+          ? 'bg-[var(--bg-elevated)]/95 border-[var(--border-hairline)] shadow-[0_2px_6px_rgba(15,23,42,0.08)]'
+          : 'bg-[var(--media-pill-hover-bg)] border-white/14 shadow-[0_2px_6px_rgba(0,0,0,0.28)]',
         className,
       )}
     >

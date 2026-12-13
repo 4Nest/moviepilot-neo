@@ -1623,9 +1623,24 @@ export default function WorkflowsPage() {
             return (
               <div key={wf.id} className="mp-hover-area">
                 <div
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`编排工作流：${wf.name}`}
                   onClick={() => openCanvasEditor(wf)}
+                  onKeyDown={e => {
+                    if (e.key !== 'Enter' && e.key !== ' ') return
+                    if (
+                      e.target !== e.currentTarget &&
+                      e.target instanceof HTMLElement &&
+                      e.target.closest('button, a, input, select, textarea, [role="button"], [role="checkbox"], [role="switch"]')
+                    ) {
+                      return
+                    }
+                    e.preventDefault()
+                    openCanvasEditor(wf)
+                  }}
                   className={cn(
-                    'mp-card mp-hover-lift min-h-[188px] flex flex-col cursor-pointer overflow-hidden',
+                    'mp-card mp-hover-lift min-h-[188px] flex flex-col cursor-pointer overflow-hidden focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:outline-offset-2',
                     isPaused && 'opacity-85',
                   )}
                 >

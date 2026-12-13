@@ -161,18 +161,129 @@ function resolveSystemTheme(): ThemeMode {
   return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
 }
 
-function relativeLuminance(hex: string): number {
+function hexToRgb(hex: string): [number, number, number] | null {
   const clean = hex.replace('#', '')
-  if (clean.length !== 6) return 0.2
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16),
+  ]
+}
+
+function rgbToHex(r: number, g: number, b: number): string {
+  const toByte = (v: number) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')
+  return `#${toByte(r)}${toByte(g)}${toByte(b)}`.toUpperCase()
+}
+
+function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
+  const rn = r / 255
+  const gn = g / 255
+  const bn = b / 255
+  const max = Math.max(rn, gn, bn)
+  const min = Math.min(rn, gn, bn)
+  const l = (max + min) / 2
+  const d = max - min
+  if (d === 0) return [0, 0, l]
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min)
+  let h = 0
+  if (max === rn) {
+    h = ((gn - bn) / d + (gn < bn ? 6 : 0)) / 6
+  } else if (max === gn) {
+    h = ((bn - rn) / d + 2) / 6
+  } else {
+    h = ((rn - gn) / d + 4) / 6
+  }
+  return [h * 360, s, l]
+}
+
+function hslToHex(h: number, s: number, l: number): string {
+  const hn = (((h % 360) + 360) % 360) / 360
+  const sn = Math.max(0, Math.min(1, s))
+  const ln = Math.max(0, Math.min(1, l))
+  if (sn === 0) {
+    const v = ln * 255
+    return rgbToHex(v, v, v)
+  }
+  const q = ln < 0.5 ? ln * (1 + sn) : ln + sn - ln * sn
+  const p = 2 * ln - q
+  const hue2rgb = (t: number) => {
+    let tt = t
+    if (tt < 0) tt += 1
+    if (tt > 1) tt -= 1
+    if (tt < 1 / 6) return p + (q - p) * 6 * tt
+    if (tt < 1 / 2) return q
+    if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6
+    return p
+  }
+  return rgbToHex(hue2rgb(hn + 1 / 3) * 255, hue2rgb(hn) * 255, hue2rgb(hn - 1 / 3) * 255)
+}
+
+function relativeLuminance(hex: string): number {
+  const rgb = hexToRgb(hex)
+  if (!rgb) return 0.2
   const toLinear = (v: number) => (v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4))
-  const r = toLinear(parseInt(clean.slice(0, 2), 16) / 255)
-  const g = toLinear(parseInt(clean.slice(2, 4), 16) / 255)
-  const b = toLinear(parseInt(clean.slice(4, 6), 16) / 255)
+  const r = toLinear(rgb[0] / 255)
+  const g = toLinear(rgb[1] / 255)
+  const b = toLinear(rgb[2] / 255)
   return 0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
 function contrastRatio(lumA: number, lumB: number): number {
   return (Math.max(lumA, lumB) + 0.05) / (Math.min(lumA, lumB) + 0.05)
+}
+
+const DARK_SURFACE_LUM = relativeLuminance('#181A20')
+// 以亮色微灰素纸底 #F7F8FA 为最严苛基准：在此处满足 ≥4.5:1 时，在 #FFFFFF 上必然更高
+const LIGHT_SURFACE_LUM = relativeLuminance('#F7F8FA')
+const MIN_ACCENT_TEXT_CONTRAST = 4.5
+
+/**
+ * 基于相对亮度与 HSL 亮度二分派生可读的 `--accent-text`：
+ * 暗色下自动提亮保证在 `#181A20` 炭底对比度 ≥ 4.5:1；亮色下自动压深保证在 `#FFFFFF`/`#F7F8FA` 素纸底对比度 ≥ 4.5:1。
+ */
+export function deriveAccentTextColor(hex: string, resolvedTheme: ThemeMode): string {
+  const rgb = hexToRgb(hex)
+  if (!rgb) return resolvedTheme === 'light' ? '#5B47C2' : '#A78BFA'
+
+  const normalized = rgbToHex(rgb[0], rgb[1], rgb[2])
+  const bgLum = resolvedTheme === 'light' ? LIGHT_SURFACE_LUM : DARK_SURFACE_LUM
+  if (contrastRatio(relativeLuminance(normalized), bgLum) >= MIN_ACCENT_TEXT_CONTRAST) {
+    return normalized
+  }
+
+  const [h, s, l] = rgbToHsl(rgb[0], rgb[1], rgb[2])
+  if (resolvedTheme === 'dark') {
+    let low = l
+    let high = 1
+    let best = '#FFFFFF'
+    for (let i = 0; i < 24; i++) {
+      const mid = (low + high) / 2
+      const candidate = hslToHex(h, s, mid)
+      if (contrastRatio(relativeLuminance(candidate), bgLum) >= MIN_ACCENT_TEXT_CONTRAST) {
+        best = candidate
+        high = mid
+      } else {
+        low = mid
+      }
+    }
+    return best
+  }
+
+  let low = 0
+  let high = l
+  let best = '#181A22'
+  for (let i = 0; i < 24; i++) {
+    const mid = (low + high) / 2
+    const candidate = hslToHex(h, s, mid)
+    if (contrastRatio(relativeLuminance(candidate), bgLum) >= MIN_ACCENT_TEXT_CONTRAST) {
+      best = candidate
+      low = mid
+    } else {
+      high = mid
+    }
+  }
+  return best
 }
 
 export function applyAccentToDocument(hex: string, resolvedTheme: ThemeMode) {
@@ -189,6 +300,12 @@ export function applyAccentToDocument(hex: string, resolvedTheme: ThemeMode) {
   const darkContrast = contrastRatio(bgLum, relativeLuminance('#181A22'))
   root.style.setProperty('--accent-primary', effectiveHex)
   root.style.setProperty('--accent-fg', whiteContrast >= 4.5 || whiteContrast >= darkContrast ? '#FFFFFF' : '#181A22')
+  if (isDefaultIris) {
+    // 切回默认鸢尾紫时清理内联覆盖，还原 CSS token 中的双主题 --accent-text 默认值
+    root.style.removeProperty('--accent-text')
+  } else {
+    root.style.setProperty('--accent-text', deriveAccentTextColor(effectiveHex, resolvedTheme))
+  }
 }
 
 export function applyThemeToDocument(theme: ThemeMode, accentColor?: string) {

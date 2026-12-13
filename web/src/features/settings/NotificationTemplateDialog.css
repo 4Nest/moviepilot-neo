@@ -26,7 +26,7 @@
   justify-content: center;
   border-radius: 10px;
   background: var(--accent-soft);
-  color: var(--accent-primary);
+  color: var(--accent-text);
   block-size: 40px;
   inline-size: 40px;
 }
@@ -191,7 +191,7 @@
 
 .template-format-btn:hover:not(:disabled) {
   background: var(--accent-soft);
-  color: var(--accent-primary);
+  color: var(--accent-text);
 }
 
 .template-format-btn:active:not(:disabled) {
@@ -208,7 +208,7 @@
 }
 
 .template-format-btn--var {
-  color: var(--accent-primary);
+  color: var(--accent-text);
 }
 
 .template-editor-help {
@@ -265,7 +265,7 @@
 
 .template-help-chip:hover {
   background: var(--accent-soft);
-  color: var(--accent-primary);
+  color: var(--accent-text);
 }
 
 .template-help-chip.is-copied {
@@ -338,7 +338,7 @@
 }
 
 .template-code-gutter-inner {
-  will-change: transform;
+  /* 滚动同步通过内联 transform 驱动，避免常驻 GPU 合成层开销 */
 }
 
 .template-gutter-line {
@@ -404,7 +404,7 @@
 }
 
 .template-code-highlights-inner {
-  will-change: transform;
+  /* 高亮层随 textarea 滚动位置同步，不常驻 will-change 合成层 */
 }
 
 .template-highlight-line {
@@ -584,7 +584,7 @@
   align-items: center;
   background: var(--accent-soft);
   border-block-start: 1px solid var(--border-subtle);
-  color: var(--accent-primary);
+  color: var(--accent-text);
   font-size: 11.5px;
   gap: 6px;
   padding-block: 5px;
@@ -734,7 +734,7 @@
 }
 
 .notification-template-editor-dialog .tg-rich-html a {
-  color: var(--accent-primary);
+  color: var(--accent-text);
   text-decoration: none;
   word-break: break-all;
 }

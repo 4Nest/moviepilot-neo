@@ -41,6 +41,7 @@ import {
   Badge,
   Button,
   Checkbox,
+  DangerConfirmDialog,
   Dialog,
   DialogBody,
   DialogContent,
@@ -324,7 +325,7 @@ export default function FilesPage() {
   })
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({ '/': true })
   const [treeCache, setTreeCache] = useState<Record<string, TreeNodeState>>({})
-  const draggingTreeRef = useRef<{ startX: number; startW: number } | null>(null)
+  const draggingTreeRef = useRef<{ startX: number; startW: number; pointerId: number } | null>(null)
   const breadcrumbScrollRef = useRef<HTMLDivElement | null>(null)
 
   // 延迟加载条状态（避免快速切换闪烁）
@@ -596,37 +597,26 @@ export default function FilesPage() {
     }
   }, [treeWidth])
 
-  // 拖拽目录树分隔条（监听 mouseup / blur / visibilitychange 并在卸载时清理，避免永久锁死 col-resize）
+  // 清理目录树分隔条拖拽光标与选择态（blur / visibilitychange / 卸载兜底，避免永久锁死 col-resize）
+  const stopTreeDrag = useCallback(() => {
+    if (!draggingTreeRef.current && !document.body.style.cursor && !document.body.style.userSelect) return
+    draggingTreeRef.current = null
+    document.body.style.cursor = ''
+    document.body.style.userSelect = ''
+  }, [])
+
   useEffect(() => {
-    const stopDrag = () => {
-      if (!draggingTreeRef.current && !document.body.style.cursor && !document.body.style.userSelect) return
-      draggingTreeRef.current = null
-      document.body.style.cursor = ''
-      document.body.style.userSelect = ''
-    }
-    const onMove = (e: MouseEvent) => {
-      if (!draggingTreeRef.current) return
-      const delta = e.clientX - draggingTreeRef.current.startX
-      const next = Math.max(200, Math.min(480, draggingTreeRef.current.startW + delta))
-      setTreeWidth(next)
-    }
     const onVisibilityChange = () => {
-      if (document.hidden) stopDrag()
+      if (document.hidden) stopTreeDrag()
     }
-    window.addEventListener('mousemove', onMove)
-    window.addEventListener('mouseup', stopDrag)
-    window.addEventListener('blur', stopDrag)
+    window.addEventListener('blur', stopTreeDrag)
     document.addEventListener('visibilitychange', onVisibilityChange)
     return () => {
-      window.removeEventListener('mousemove', onMove)
-      window.removeEventListener('mouseup', stopDrag)
-      window.removeEventListener('blur', stopDrag)
+      window.removeEventListener('blur', stopTreeDrag)
       document.removeEventListener('visibilitychange', onVisibilityChange)
-      draggingTreeRef.current = null
-      document.body.style.cursor = ''
-      document.body.style.userSelect = ''
+      stopTreeDrag()
     }
-  }, [])
+  }, [stopTreeDrag])
 
   // Esc 退出多选或路径编辑
   useEffect(() => {
@@ -1009,14 +999,25 @@ export default function FilesPage() {
       return (
         <div key={dir.path}>
           <div
+            role="button"
+            tabIndex={0}
+            aria-label={`目录 ${dir.name}`}
+            aria-current={active ? 'location' : undefined}
             style={{ paddingLeft: `${8 + level * 14}px` }}
             className={cn(
-              'h-[30px] pr-2 rounded-[6px] flex items-center gap-1 text-xs cursor-pointer select-none transition-colors',
+              'h-[30px] pr-2 rounded-[6px] flex items-center gap-1 text-xs cursor-pointer select-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45',
               active
                 ? 'bg-[var(--tile-selected-bg)] text-[var(--fg-primary)] font-medium'
                 : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
             )}
             onClick={() => navigateTo(dir.path, dir.fileid)}
+            onKeyDown={e => {
+              if (e.target !== e.currentTarget) return
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault()
+                navigateTo(dir.path, dir.fileid)
+              }
+            }}
           >
             <button
               type="button"
@@ -1093,8 +1094,8 @@ export default function FilesPage() {
             </DropdownMenuContent>
           </DropdownMenu>
 
-          {/* 中：可编辑面包屑 / 路径直输栏 */}
-          <div className="flex-1 min-w-0 h-8 max-sm:h-10 rounded-lg bg-[var(--surface-recessed)] border border-[var(--border-subtle)] px-1.5 flex items-center gap-1 overflow-hidden">
+          {/* 中：可编辑面包屑 / 路径直输栏（移动端独占一行避免被左右操作按钮挤压裁切） */}
+          <div className="flex-1 min-w-0 max-sm:order-last max-sm:basis-full max-sm:w-full h-8 max-sm:h-10 rounded-lg bg-[var(--surface-recessed)] border border-[var(--border-subtle)] px-1.5 flex items-center gap-1 overflow-hidden">
             {editingPath ? (
               <form
                 className="flex items-center gap-1 w-full"
@@ -1192,7 +1193,7 @@ export default function FilesPage() {
           </div>
 
           {/* 右操作按钮组：排序 / 返回上级 / 新建文件夹 / 默认路径与快捷目录 */}
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="flex items-center gap-1 shrink-0 max-sm:ml-auto">
             <Button
               size="icon"
               variant="ghost"
@@ -1346,9 +1347,19 @@ export default function FilesPage() {
                 </div>
                 <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
                   <div
+                    role="button"
+                    tabIndex={0}
+                    aria-current={currentPath === '/' ? 'location' : undefined}
                     onClick={() => navigateTo('/')}
+                    onKeyDown={e => {
+                      if (e.target !== e.currentTarget) return
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault()
+                        navigateTo('/')
+                      }
+                    }}
                     className={cn(
-                      'h-[30px] px-2 rounded-[6px] flex items-center gap-1.5 text-xs cursor-pointer select-none transition-colors',
+                      'h-[30px] px-2 rounded-[6px] flex items-center gap-1.5 text-xs cursor-pointer select-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45',
                       currentPath === '/'
                         ? 'bg-[var(--tile-selected-bg)] text-[var(--fg-primary)] font-medium'
                         : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)]',
@@ -1361,18 +1372,57 @@ export default function FilesPage() {
                 </div>
               </aside>
 
-              {/* 5px 拖拽调宽分隔条（200~480px） */}
+              {/* 5px 拖拽调宽分隔条（Pointer Events + 键盘左右键调宽，200~480px） */}
               <div
-                onMouseDown={e => {
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="调节目录树宽度"
+                aria-valuemin={200}
+                aria-valuemax={480}
+                aria-valuenow={treeWidth}
+                tabIndex={0}
+                onPointerDown={e => {
                   e.preventDefault()
-                  draggingTreeRef.current = { startX: e.clientX, startW: treeWidth }
+                  draggingTreeRef.current = { startX: e.clientX, startW: treeWidth, pointerId: e.pointerId }
+                  e.currentTarget.setPointerCapture?.(e.pointerId)
                   document.body.style.cursor = 'col-resize'
                   document.body.style.userSelect = 'none'
                 }}
-                title="拖动调节目录树宽度"
-                className="hidden md:flex w-[5px] -ml-[2px] cursor-col-resize items-center justify-center group z-10 shrink-0"
+                onPointerMove={e => {
+                  if (!draggingTreeRef.current || draggingTreeRef.current.pointerId !== e.pointerId) return
+                  const delta = e.clientX - draggingTreeRef.current.startX
+                  const next = Math.max(200, Math.min(480, draggingTreeRef.current.startW + delta))
+                  setTreeWidth(next)
+                }}
+                onPointerUp={e => {
+                  if (draggingTreeRef.current?.pointerId === e.pointerId) {
+                    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                      e.currentTarget.releasePointerCapture?.(e.pointerId)
+                    }
+                    stopTreeDrag()
+                  }
+                }}
+                onPointerCancel={stopTreeDrag}
+                onLostPointerCapture={stopTreeDrag}
+                onKeyDown={e => {
+                  if (e.key === 'ArrowLeft') {
+                    e.preventDefault()
+                    setTreeWidth(w => Math.max(200, w - 16))
+                  } else if (e.key === 'ArrowRight') {
+                    e.preventDefault()
+                    setTreeWidth(w => Math.min(480, w + 16))
+                  } else if (e.key === 'Home') {
+                    e.preventDefault()
+                    setTreeWidth(200)
+                  } else if (e.key === 'End') {
+                    e.preventDefault()
+                    setTreeWidth(480)
+                  }
+                }}
+                title="拖动或使用左右方向键调节目录树宽度"
+                className="hidden md:flex w-[5px] -ml-[2px] cursor-col-resize touch-none items-center justify-center group z-10 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45"
               >
-                <div className="h-full w-[2px] bg-transparent group-hover:bg-[var(--accent-primary)] transition-colors" />
+                <div className="h-full w-[2px] bg-transparent group-hover:bg-[var(--accent-primary)] group-focus-visible:bg-[var(--accent-primary)] transition-colors" />
               </div>
             </>
           )}
@@ -1660,6 +1710,9 @@ export default function FilesPage() {
                     return (
                       <div
                         key={item.path}
+                        role="button"
+                        tabIndex={0}
+                        aria-label={item.type === 'dir' ? `打开目录 ${item.name}` : `查看文件 ${item.name}`}
                         onClick={e => {
                           if (multiSelectMode) {
                             handleRowSelect(item, idx, e.shiftKey)
@@ -1667,8 +1720,19 @@ export default function FilesPage() {
                           }
                           openRowItem()
                         }}
+                        onKeyDown={e => {
+                          if (e.target !== e.currentTarget) return
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault()
+                            if (multiSelectMode) {
+                              handleRowSelect(item, idx, e.shiftKey)
+                            } else {
+                              openRowItem()
+                            }
+                          }
+                        }}
                         className={cn(
-                          'h-[44px] px-4 border-b border-[var(--mp-hairline)] flex items-center gap-3 transition-colors group cursor-pointer',
+                          'h-[44px] px-4 border-b border-[var(--mp-hairline)] flex items-center gap-3 transition-colors group cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent-primary)]/45',
                           checked || infoActive ? 'bg-[var(--tile-selected-bg)]' : 'hover:bg-[var(--tile-bg)]',
                           multiSelectMode && 'select-none',
                         )}
@@ -1700,9 +1764,9 @@ export default function FilesPage() {
                               openRowItem()
                             }}
                             title={item.name}
-                            className="text-left text-[13.5px] text-[var(--fg-primary)] group-hover:text-[var(--accent-text)] truncate cursor-pointer transition-colors"
+                            className="min-w-6 min-h-6 max-w-full inline-flex items-center text-left text-[13.5px] text-[var(--fg-primary)] group-hover:text-[var(--accent-text)] cursor-pointer transition-colors"
                           >
-                            {item.name}
+                            <span className="truncate">{item.name}</span>
                           </button>
 
                           {item.type !== 'dir' && item.pickcode && (
@@ -1760,7 +1824,7 @@ export default function FilesPage() {
                               <Button
                                 size="icon-sm"
                                 variant="ghost"
-                                title="更多操作"
+                                title={`更多操作：${item.name}`}
                                 aria-label={`更多操作：${item.name}`}
                                 className="data-[state=open]:bg-[var(--tile-hover-bg)] data-[state=open]:text-[var(--fg-primary)]"
                               >
@@ -1781,7 +1845,7 @@ export default function FilesPage() {
                             <DropdownMenuTrigger asChild>
                               <button
                                 type="button"
-                                title="更多操作"
+                                title={`更多操作：${item.name}`}
                                 aria-label={`更多操作：${item.name}`}
                                 className="h-10 w-10 -mr-2 rounded-lg inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45 cursor-pointer"
                               >
@@ -1910,41 +1974,54 @@ export default function FilesPage() {
         </DialogContent>
       </Dialog>
 
-      {/* 删除确认弹窗 */}
-      <Dialog open={deleteTargets.length > 0} onOpenChange={open => (!open ? setDeleteTargets([]) : undefined)}>
-        <DialogContent size="sm">
-          <DialogHeader>
-            <DialogTitle>确认删除</DialogTitle>
-            <DialogDescription>
-              {deleteTargets.length === 1
-                ? `即将永久删除「${deleteTargets[0].name}」`
-                : `即将永久删除已选中的 ${deleteTargets.length} 项文件或文件夹`}
-            </DialogDescription>
-          </DialogHeader>
-          <DialogBody>
-            <div className="mp-well p-3 max-h-40 overflow-y-auto space-y-1 text-xs font-mono text-[var(--fg-secondary)]">
-              {deleteTargets.map(t => (
-                <div key={t.path} className="truncate">
-                  {t.path}
-                </div>
-              ))}
-            </div>
-          </DialogBody>
-          <DialogFooter>
-            <Button variant="ghost" size="sm" onClick={() => setDeleteTargets([])}>
-              取消
-            </Button>
-            <Button
-              variant="danger"
-              size="sm"
-              loading={deleteMut.isPending}
-              onClick={() => deleteMut.mutate(deleteTargets)}
-            >
-              {deleteTargets.length === 1 ? '永久删除文件' : '永久删除所选文件'}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {/* 永久删除高危确认弹窗（删除目录或批量 ≥2 项要求输入「删除」防误触） */}
+      {(() => {
+        const dirCount = deleteTargets.filter(t => t.type === 'dir').length
+        const targetStorageKey = (deleteTargets[0]?.storage || storage || 'local').toLowerCase()
+        const storageLabel = targetStorageKey === 'u115' ? '115 网盘' : currentStorageMeta.name
+        const previewPaths = deleteTargets
+          .slice(0, 3)
+          .map(t => t.path)
+          .join('、')
+        const impacts: React.ReactNode[] = [
+          `目标存储：${storageLabel}（共 ${deleteTargets.length} 项），删除后不可恢复`,
+        ]
+        if (dirCount > 0) {
+          impacts.push(`包含 ${dirCount} 个文件夹，其下全部子目录与文件将被一并永久清除`)
+        }
+        if (previewPaths) {
+          impacts.push(
+            <span className="font-mono text-xs break-all">
+              {previewPaths}
+              {deleteTargets.length > 3 ? ` 等 ${deleteTargets.length} 项` : ''}
+            </span>,
+          )
+        }
+        const needPhrase = dirCount > 0 || deleteTargets.length >= 2
+        return (
+          <DangerConfirmDialog
+            open={deleteTargets.length > 0}
+            onOpenChange={open => (!open ? setDeleteTargets([]) : undefined)}
+            title={
+              deleteTargets.length === 1
+                ? `永久删除「${deleteTargets[0].name}」？`
+                : `永久删除所选 ${deleteTargets.length} 项？`
+            }
+            description={`即将从「${storageLabel}」直接永久删除所选内容，无法从回收站还原。`}
+            impacts={impacts}
+            confirmPhrase={needPhrase ? '删除' : undefined}
+            confirmText={
+              deleteTargets.length === 1
+                ? dirCount > 0
+                  ? '永久删除目录'
+                  : '永久删除文件'
+                : `永久删除 ${deleteTargets.length} 项`
+            }
+            loading={deleteMut.isPending}
+            onConfirm={() => deleteMut.mutate(deleteTargets)}
+          />
+        )
+      })()}
 
       {/* 识别结果弹窗 */}
       <Dialog open={Boolean(recognizeTarget)} onOpenChange={open => (!open ? setRecognizeTarget(null) : undefined)}>

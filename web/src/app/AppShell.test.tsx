@@ -24,6 +24,7 @@ import { api } from '@/lib/api/client'
 import { useAuthStore } from '@/stores/authStore'
 import { DEFAULT_PINNED_SHORTCUT_TOOLS, useUIStore } from '@/stores/uiStore'
 import { AppShell } from './AppShell'
+import { routes } from './router'
 
 function createClient() {
   return new QueryClient({
@@ -232,5 +233,107 @@ describe('AppShell 全局外框整改验证', () => {
 
     fireEvent.click(closeSearchBtn)
     expect(screen.queryByRole('button', { name: '收起搜索' })).toBeNull()
+  })
+
+  it('未登录访问受保护路由（requireAuth）直接跳转 /login，零子页面挂载与零 API 401 请求', async () => {
+    useAuthStore.setState({ token: null, user: null, hydrated: true })
+    const getSpy = vi.spyOn(api, 'get').mockResolvedValue([] as any)
+    const childMounted = vi.fn()
+
+    function ProtectedChild() {
+      childMounted()
+      return <div>受保护子页</div>
+    }
+
+    const qc = createClient()
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={['/']}>
+          <Routes>
+            <Route path="/" element={<AppShell requireAuth />}>
+              <Route index element={<ProtectedChild />} />
+            </Route>
+            <Route path="/login" element={<div>登录页</div>} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByText('登录页')).toBeInTheDocument()
+    expect(screen.queryByText('受保护子页')).toBeNull()
+    expect(childMounted).not.toHaveBeenCalled()
+    expect(getSpy).not.toHaveBeenCalled()
+
+    // 确认 router.tsx 根路由已默认启用 requireAuth
+    const rootRoute = routes.find(r => r.path === '/')
+    expect((rootRoute?.element as React.ReactElement<{ requireAuth?: boolean }>)?.props?.requireAuth).toBe(true)
+  })
+
+  it('无障碍、键盘导航与对比度修复：Skip Link、主导航标签、搜索键盘切换零嵌套按钮、水平导航 Escape 关闭与云盘与 STRM 更名', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue([] as any)
+    const { container } = renderAppShell('/')
+
+    // 1. Skip-to-content 链接与 main 锚点、桌面侧栏主导航 aria-label、云盘与 STRM 更名
+    const skipLink = screen.getByRole('link', { name: '跳至主内容' })
+    expect(skipLink).toHaveAttribute('href', '#main-content')
+    const mainEl = container.querySelector('main#main-content')
+    expect(mainEl).not.toBeNull()
+    expect(mainEl?.getAttribute('tabindex')).toBe('-1')
+    expect(screen.getByRole('navigation', { name: '主导航' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: '云盘与 STRM' })).toHaveAttribute('href', '/cloud')
+
+    // 2. 顶栏右侧发丝分隔线、头像首字母与移动底栏激活标签使用 --accent-text
+    expect(container.querySelector('[data-testid="navbar-tools-divider"]')).not.toBeNull()
+    const avatarBtn = screen.getByRole('button', { name: '用户菜单' })
+    expect(avatarBtn.innerHTML).toContain('text-[var(--accent-text)]')
+    expect(avatarBtn.innerHTML).not.toContain('text-[var(--accent-primary)]')
+    const mobileNav = screen.getByLabelText('移动端主导航')
+    expect(mobileNav.innerHTML).toContain('text-[var(--accent-text)]')
+    expect(mobileNav.innerHTML).not.toContain('text-[var(--accent-primary)]')
+
+    // 3. 快捷键提示升级为 mp-text-ui
+    const kbdCmdK = container.querySelector('kbd')
+    expect(kbdCmdK?.className).toContain('mp-text-ui')
+
+    // 4. 侧栏折叠态展示当前页名称锚点
+    fireEvent.click(screen.getByRole('button', { name: '折叠侧边栏' }))
+    expect(screen.getByTestId('navbar-current-page')).toHaveTextContent('仪表板')
+
+    // 5. NavbarInlineSearch 键盘 ArrowDown / ArrowUp / Enter 切换与零 role="option" 嵌套 button
+    const searchInput = screen.getByLabelText('搜索媒体或资源')
+    fireEvent.pointerDown(searchInput)
+    fireEvent.focus(searchInput)
+    fireEvent.change(searchInput, { target: { value: '沙丘' } })
+
+    const listbox = await screen.findByRole('listbox')
+    const options = Array.from(listbox.querySelectorAll('[role="option"]'))
+    expect(options.length).toBeGreaterThanOrEqual(4)
+    for (const opt of options) {
+      expect(opt.querySelector('button')).toBeNull()
+    }
+
+    expect(searchInput.getAttribute('aria-activedescendant')).toBe(options[0].id)
+    fireEvent.keyDown(searchInput, { key: 'ArrowDown' })
+    expect(searchInput.getAttribute('aria-activedescendant')).toBe(options[1].id)
+    fireEvent.keyDown(searchInput, { key: 'ArrowUp' })
+    expect(searchInput.getAttribute('aria-activedescendant')).toBe(options[0].id)
+
+    // 按 Escape 关闭下拉
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.queryByRole('listbox')).toBeNull()
+
+    // 6. HorizontalNavBar 下拉组按钮具备 aria-expanded / aria-haspopup="menu" 且支持 Escape 关闭
+    act(() => {
+      useUIStore.getState().setNavLayout('horizontal')
+    })
+    const discoverBtn = screen.getByRole('button', { name: '发现' })
+    expect(discoverBtn).toHaveAttribute('aria-haspopup', 'menu')
+    expect(discoverBtn).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(discoverBtn)
+    expect(discoverBtn).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByRole('menu')).toBeInTheDocument()
+    fireEvent.keyDown(discoverBtn, { key: 'Escape' })
+    expect(discoverBtn).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByRole('menu')).toBeNull()
   })
 })

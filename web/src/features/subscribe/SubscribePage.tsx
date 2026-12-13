@@ -544,6 +544,20 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
     setDragOverSubId(null)
   }
 
+  const handleMoveSubOrder = (id: number, direction: 'up' | 'down') => {
+    const currentIds = filteredSubs.map(s => s.id)
+    const fromIdx = currentIds.indexOf(id)
+    if (fromIdx < 0) return
+    const toIdx = direction === 'up' ? fromIdx - 1 : fromIdx + 1
+    if (toIdx < 0 || toIdx >= currentIds.length) return
+    const reordered = [...currentIds]
+    const [moved] = reordered.splice(fromIdx, 1)
+    reordered.splice(toIdx, 0, moved)
+    const visibleSet = new Set(reordered)
+    const rest = customOrderIds.filter(itemId => !visibleSet.has(itemId))
+    void persistCustomOrder([...reordered, ...rest], customOrderIds)
+  }
+
   const calendarBySubId = useMemo(() => {
     const map = new Map<number, SubscribeCalendarItem>()
     for (const entry of calendarQuery.data || []) {
@@ -768,42 +782,36 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
 
   return (
     <div className="space-y-4">
-      {/* 精简独立页头：电影与剧集订阅彻底分离（桌面端与左侧边栏一对一，移除冗余顶栏 Tab；移动端标题下拉切换） */}
+      {/* 精简独立页头：全断点共用单一语义 <h1>（桌面端 >=xl 静态展示，移动/平板端 <xl 叠加轻量下拉切换电影 / 剧集） */}
       <div className="flex items-center justify-between gap-2.5 min-w-0">
-        {/* 桌面端（>=xl 有侧边栏直接分栏）：静态页面标题 + 计数 */}
-        <div className="hidden xl:flex items-center gap-2 min-w-0">
-          <span className="h-8 w-8 rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
-            {isMovieView ? <Film className="h-4 w-4" /> : <Tv className="h-4 w-4" />}
-          </span>
-          <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-6 truncate">
-            {currentTypeTitle}
-          </h1>
-          <span className="px-2 h-[20px] rounded-md bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11.5px] font-medium tabular-nums inline-flex items-center justify-center shrink-0">
-            {currentTypeCount}
-          </span>
-        </div>
-
-        {/* 移动/平板端（<xl 无左侧边栏）：轻量标题下拉切换电影 / 剧集，不占额外 Tab 行 */}
-        <div className="flex xl:hidden items-center min-w-0">
+        <div className="flex items-center min-w-0">
           <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <button
-                type="button"
-                aria-label="切换订阅类型"
-                className="inline-flex items-center gap-2 h-9 pl-1.5 pr-2.5 rounded-[10px] hover:bg-[var(--tile-bg)] transition-colors cursor-pointer min-w-0"
-              >
-                <span className="h-7 w-7 rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
-                  {isMovieView ? <Film className="h-3.5 w-3.5" /> : <Tv className="h-3.5 w-3.5" />}
-                </span>
-                <span className="text-[17px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-6 truncate">
-                  {currentTypeTitle}
-                </span>
-                <span className="px-1.5 h-[19px] rounded-md bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums inline-flex items-center justify-center shrink-0">
-                  {currentTypeCount}
-                </span>
-                <ChevronDown className="h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0" />
-              </button>
-            </DropdownMenuTrigger>
+            <div className="relative inline-flex items-center gap-2 min-w-0 h-9 pl-1.5 pr-2.5 xl:h-auto xl:px-0 rounded-[10px] xl:rounded-none hover:bg-[var(--tile-bg)] xl:hover:bg-transparent transition-colors">
+              <span className="h-7 w-7 xl:h-8 xl:w-8 rounded-[8px] xl:rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
+                {isMovieView ? (
+                  <Film className="h-3.5 w-3.5 xl:h-4 xl:w-4" />
+                ) : (
+                  <Tv className="h-3.5 w-3.5 xl:h-4 xl:w-4" />
+                )}
+              </span>
+              <h1 className="text-[17px] xl:text-[19px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-6 truncate">
+                {currentTypeTitle}
+              </h1>
+              <span className="px-1.5 xl:px-2 h-[19px] xl:h-[20px] rounded-md bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] xl:text-[11.5px] font-medium tabular-nums inline-flex items-center justify-center shrink-0">
+                {currentTypeCount}
+              </span>
+              <ChevronDown
+                aria-hidden="true"
+                className="xl:hidden h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0"
+              />
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  aria-label="切换订阅类型"
+                  className="xl:hidden absolute inset-0 rounded-[10px] cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))]"
+                />
+              </DropdownMenuTrigger>
+            </div>
             <DropdownMenuContent align="start" className="min-w-[172px]">
               <DropdownMenuItem
                 onSelect={() => handleSwitchMediaType('电影')}
@@ -999,7 +1007,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         <div className="mp-well px-3.5 py-2 flex items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-2 text-[var(--fg-secondary)]">
             <ArrowUpDown className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-            <span>拖动订阅卡片调整展示顺序，放手后自动同步至服务器</span>
+            <span>拖动订阅卡片或点击前移/后移按钮调整展示顺序，自动同步至服务器</span>
           </div>
           <Button size="xs" variant="primary" onClick={() => setSortMode(false)}>
             完成排序
@@ -1085,7 +1093,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
             description={
               allSubs.length > 0 && (searchKeyword.trim() || stateFilter !== 'all')
                 ? '可尝试清空关键词或切换订阅状态筛选'
-                : '可前往「探索」或「搜索」页找片后一键添加订阅'
+                : '前往「探索」或「搜索」找片后一键添加订阅'
             }
             action={
               allSubs.length > 0 && (searchKeyword.trim() || stateFilter !== 'all') ? (
@@ -1101,7 +1109,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                 </Button>
               ) : (
                 <Button asChild variant="secondary" size="sm">
-                  <Link to="/discover">前往发现页</Link>
+                  <Link to="/discover">前往探索</Link>
                 </Button>
               )
             }
@@ -1109,7 +1117,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         </Surface>
       ) : isMobile ? (
         <div className="grid grid-cols-2 gap-2.5 auto-rows-fr items-stretch">
-          {filteredSubs.map(sub => (
+          {filteredSubs.map((sub, idx) => (
             <SubscribeCard
               key={sub.id}
               subscribe={sub}
@@ -1117,6 +1125,10 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
               batchMode={batchMode}
               selected={selectedIds.includes(sub.id)}
               sortMode={sortMode}
+              canMoveUp={idx > 0}
+              canMoveDown={idx < filteredSubs.length - 1}
+              onMoveUp={id => handleMoveSubOrder(id, 'up')}
+              onMoveDown={id => handleMoveSubOrder(id, 'down')}
               isDragOver={dragOverSubId === sub.id}
               isMobile
               onSelectToggle={toggleSelectSub}
@@ -1142,7 +1154,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         </div>
       ) : (
         <ProgressiveGrid minItemWidth={240} gap={16} className="auto-rows-fr items-stretch">
-          {filteredSubs.map(sub => (
+          {filteredSubs.map((sub, idx) => (
             <SubscribeCard
               key={sub.id}
               subscribe={sub}
@@ -1150,6 +1162,10 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
               batchMode={batchMode}
               selected={selectedIds.includes(sub.id)}
               sortMode={sortMode}
+              canMoveUp={idx > 0}
+              canMoveDown={idx < filteredSubs.length - 1}
+              onMoveUp={id => handleMoveSubOrder(id, 'up')}
+              onMoveDown={id => handleMoveSubOrder(id, 'down')}
               isDragOver={dragOverSubId === sub.id}
               isMobile={false}
               onSelectToggle={toggleSelectSub}
@@ -1209,7 +1225,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                   [
                     { value: 'all', label: '全部' },
                     { value: '电影', label: '电影' },
-                    { value: '电视剧', label: '电视剧' },
+                    { value: '电视剧', label: '剧集' },
                   ] as const
                 ).map(opt => (
                   <button

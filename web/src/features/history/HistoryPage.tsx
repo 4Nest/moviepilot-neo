@@ -41,6 +41,7 @@ import {
   Badge,
   Button,
   Checkbox,
+  DangerConfirmDialog,
   Dialog,
   DialogBody,
   DialogContent,
@@ -1173,16 +1174,16 @@ export default function HistoryPage() {
               }}
               placeholder="搜索 (支持 * ? 通配符)"
               aria-label="搜索 (支持 * ? 通配符)"
-              className="pl-8 pr-12 h-8 text-xs"
+              className="pl-8 pr-14 h-8 text-xs"
             />
-            <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
+            <div className="absolute right-1 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
               {searchInput && (
                 <button
                   type="button"
                   onClick={() => applySearchValue('')}
                   title="清空搜索"
                   aria-label="清空搜索"
-                  className="h-5 w-5 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer"
+                  className="mp-touch-target h-6 w-6 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer"
                 >
                   <X className="h-3 w-3" />
                 </button>
@@ -1192,7 +1193,7 @@ export default function HistoryPage() {
                 onClick={() => setSearchSuggestOpen(prev => !prev)}
                 title="快捷筛选"
                 aria-label="快捷筛选"
-                className="h-5 w-5 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer"
+                className="mp-touch-target h-6 w-6 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer"
               >
                 <ChevronDown className={cn('h-3.5 w-3.5 transition-transform', searchSuggestOpen && 'rotate-180')} />
               </button>
@@ -2065,18 +2066,10 @@ export default function HistoryPage() {
                       </span>
                     </div>
 
-                    {/* 可选项 1：同时删除源文件 */}
+                    {/* 可选项 1：同时删除源文件（纯布局容器，由 Switch 唯一承担键盘焦点，消除双焦点嵌套） */}
                     <div
-                      role="button"
-                      tabIndex={deleteSummary.srcCount > 0 ? 0 : -1}
                       onClick={() => {
                         if (deleteSummary.srcCount > 0 && !deleteMut.isPending) {
-                          setDeleteSrcChecked(v => !v)
-                        }
-                      }}
-                      onKeyDown={e => {
-                        if ((e.key === 'Enter' || e.key === ' ') && deleteSummary.srcCount > 0 && !deleteMut.isPending) {
-                          e.preventDefault()
                           setDeleteSrcChecked(v => !v)
                         }
                       }}
@@ -2125,18 +2118,10 @@ export default function HistoryPage() {
                       </div>
                     </div>
 
-                    {/* 可选项 2：同时删除媒体库文件 */}
+                    {/* 可选项 2：同时删除媒体库文件（纯布局容器，由 Switch 唯一承担键盘焦点） */}
                     <div
-                      role="button"
-                      tabIndex={deleteSummary.destCount > 0 ? 0 : -1}
                       onClick={() => {
                         if (deleteSummary.destCount > 0 && !deleteMut.isPending) {
-                          setDeleteDestChecked(v => !v)
-                        }
-                      }}
-                      onKeyDown={e => {
-                        if ((e.key === 'Enter' || e.key === ' ') && deleteSummary.destCount > 0 && !deleteMut.isPending) {
-                          e.preventDefault()
                           setDeleteDestChecked(v => !v)
                         }
                       }}
@@ -2255,30 +2240,22 @@ export default function HistoryPage() {
         </DialogContent>
       </Dialog>
 
-      {/* 清空全部记录确认弹窗（仅删库记录，不影响物理文件） */}
-      <Dialog open={clearAllOpen} onOpenChange={open => (!open && !clearAllMut.isPending ? setClearAllOpen(false) : undefined)}>
-        <DialogContent size="sm">
-          <DialogHeader>
-            <DialogTitle>清空全部整理记录</DialogTitle>
-            <DialogDescription>
-              将清空共 {total || rows.length} 条整理历史记录（仅删除记录，保留源文件与媒体库文件），操作不可恢复。
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="ghost" size="sm" disabled={clearAllMut.isPending} onClick={() => setClearAllOpen(false)}>
-              取消
-            </Button>
-            <Button
-              variant="danger"
-              size="sm"
-              loading={clearAllMut.isPending}
-              onClick={() => clearAllMut.mutate()}
-            >
-              清空全部记录
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {/* 清空全部记录高危确认弹窗（仅删库记录，不影响物理文件） */}
+      <DangerConfirmDialog
+        open={clearAllOpen}
+        onOpenChange={setClearAllOpen}
+        title="清空全部整理记录？"
+        description={`将清空共 ${total || rows.length} 条入库整理历史记录，操作不可恢复。`}
+        impacts={[
+          `永久清除数据库内全部 ${total || rows.length} 条整理历史记录`,
+          '可能影响后续自动整理、洗版与订阅任务的已入库查重判断',
+          '仅删除整理记录，本地源文件与媒体库 / 115 物理文件均保留不受影响',
+        ]}
+        confirmPhrase="清空"
+        confirmText="清空全部记录"
+        loading={clearAllMut.isPending}
+        onConfirm={() => clearAllMut.mutate()}
+      />
 
       {/* 通用全功能重新整理弹窗（自动预填源路径/媒体 ID/季集，带右侧实时预览） */}
       <ReorganizeDialog

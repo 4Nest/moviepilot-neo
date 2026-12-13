@@ -27,6 +27,7 @@ import {
   Rss,
   Search,
   Server,
+  SlidersHorizontal,
   Sparkles,
   Tags,
   Trash2,
@@ -46,6 +47,9 @@ import {
   DropdownMenuTrigger,
   EmptyState,
   Input,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
   Select,
   cn,
   formatBytes,
@@ -668,7 +672,7 @@ export function LogConsolePanel({
                   aria-label="全部标为已读"
                   className="h-6 px-1.5 rounded-md inline-flex items-center gap-1 text-[11px] font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors disabled:opacity-50"
                 >
-                  <CheckCheck className="h-3 w-3 text-[var(--accent-primary)]" />
+                  <CheckCheck className="h-3 w-3 text-[var(--accent-text)]" />
                   <span>全已读</span>
                 </button>
               )}
@@ -793,7 +797,11 @@ export function LogConsolePanel({
           </button>
 
           {/* 桌面端分段级别按钮（ALL / DEBUG / INFO / WARN / ERROR） */}
-          <div className="hidden md:inline-flex mp-tab-groove items-center gap-0.5 shrink-0">
+          <div
+            role="group"
+            aria-label="筛选日志级别"
+            className="hidden md:inline-flex mp-tab-groove items-center gap-0.5 shrink-0"
+          >
             {LEVEL_SEGMENTS.map(lvl => {
               const active = levelFilter === lvl
               const colorClass =
@@ -810,6 +818,8 @@ export function LogConsolePanel({
                 <button
                   key={lvl}
                   type="button"
+                  aria-pressed={active}
+                  title={lvl === 'ALL' ? '筛选级别：显示全部日志' : `筛选级别：仅显示 ${lvl} 日志`}
                   onClick={() => setLevelFilter(lvl)}
                   className={cn(
                     'mp-touch-target h-[26px] px-2 rounded-[5px] text-[11.5px] font-mono font-semibold cursor-pointer transition-all border',
@@ -826,7 +836,7 @@ export function LogConsolePanel({
           </div>
 
           {/* 移动端级别下拉 */}
-          <div className="md:hidden w-24">
+          <div className="md:hidden w-[82px] shrink-0">
             <Select
               value={levelFilter}
               onValueChange={setLevelFilter}
@@ -847,8 +857,8 @@ export function LogConsolePanel({
             />
           </div>
 
-          {/* 视图切换（实时流 / 链路树） */}
-          <div className="mp-tab-groove inline-flex items-center gap-0.5 shrink-0">
+          {/* 桌面端视图切换（实时流 / 链路树） */}
+          <div className="hidden md:inline-flex mp-tab-groove items-center gap-0.5 shrink-0">
             <button
               type="button"
               onClick={() => setViewMode('stream')}
@@ -876,55 +886,167 @@ export function LogConsolePanel({
             </button>
           </div>
 
-          {/* 显示降噪开关（字段标签 / 相邻折叠）+ 动态调级 + 排序；低频的下载/导出/清空收进「更多」 */}
+          {/* 桌面端显示降噪开关（字段标签 / 相邻折叠）+ 后端调试采集 + 排序；移动端收进「视图」Popover，低频操作收进「更多」 */}
           <div className="flex items-center gap-1 shrink-0">
-            <Button
-              size="xs"
-              variant={showFieldPills ? 'tonal' : 'ghost'}
-              aria-pressed={showFieldPills}
-              onClick={() => setShowFieldPills(v => !v)}
-              title={showFieldPills ? '隐藏行内字段标签，保持极简主干' : '显示行内结构化字段标签'}
-            >
-              <Tags className="h-3 w-3" />
-              <span>字段</span>
-            </Button>
+            <div className="hidden md:flex items-center gap-1">
+              <Button
+                size="xs"
+                variant={showFieldPills ? 'tonal' : 'ghost'}
+                aria-pressed={showFieldPills}
+                onClick={() => setShowFieldPills(v => !v)}
+                title={showFieldPills ? '隐藏行内字段标签，保持极简主干' : '显示行内结构化字段标签'}
+              >
+                <Tags className="h-3 w-3" />
+                <span>字段</span>
+              </Button>
 
-            <Button
-              size="xs"
-              variant={collapseRepeats ? 'tonal' : 'ghost'}
-              aria-pressed={collapseRepeats}
-              onClick={() => setCollapseRepeats(v => !v)}
-              title={collapseRepeats ? '已开启相邻同类日志折叠，点击展开全部' : '点击开启相邻同类日志自动折叠'}
-            >
-              <Layers className="h-3 w-3" />
-              <span>折叠</span>
-            </Button>
+              <Button
+                size="xs"
+                variant={collapseRepeats ? 'tonal' : 'ghost'}
+                aria-pressed={collapseRepeats}
+                onClick={() => setCollapseRepeats(v => !v)}
+                title={collapseRepeats ? '已开启相邻同类日志折叠，点击展开全部' : '点击开启相邻同类日志自动折叠'}
+              >
+                <Layers className="h-3 w-3" />
+                <span>折叠</span>
+              </Button>
 
-            <Button
-              size="xs"
-              variant={activeScopeMeta.level === 'DEBUG' ? 'primary' : 'secondary'}
-              loading={debugBusy}
-              onClick={() => void toggleTempDebug()}
-              title="开启/关闭当前板块 30 分钟临时 DEBUG 级别"
-            >
-              <Bug className="h-3 w-3" />
-              <span className="font-mono">
-                {activeScopeMeta.level === 'DEBUG' ? `DEBUG${debugRemaining ? ` ${debugRemaining}` : ''}` : 'DEBUG'}
-              </span>
-            </Button>
+              <Button
+                size="xs"
+                variant={activeScopeMeta.level === 'DEBUG' ? 'primary' : 'secondary'}
+                aria-pressed={activeScopeMeta.level === 'DEBUG'}
+                loading={debugBusy}
+                onClick={() => void toggleTempDebug()}
+                title="开启/关闭当前板块 30 分钟后端 DEBUG 调试日志采集（仅控制服务端记录深度，不影响左侧级别筛选）"
+              >
+                <Bug className="h-3 w-3" />
+                <span>
+                  {activeScopeMeta.level === 'DEBUG'
+                    ? `调试采集${debugRemaining ? ` ${debugRemaining}` : ''}`
+                    : '调试采集'}
+                </span>
+              </Button>
 
-            <Button
-              size="xs"
-              variant="ghost"
-              className="px-1.5"
-              onClick={() => setReverseOrder(r => !r)}
-              aria-label={reverseOrder ? '排序：最新在前，切换为最早在前' : '排序：最早在前，切换为最新在前'}
-              title={reverseOrder ? '当前最新在前，点击切正序' : '当前最早在前，点击切倒序'}
-            >
-              <ArrowDownUp className="h-3.5 w-3.5" />
-            </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                className="px-1.5"
+                onClick={() => setReverseOrder(r => !r)}
+                aria-label={reverseOrder ? '排序：最新在前，切换为最早在前' : '排序：最早在前，切换为最新在前'}
+                title={reverseOrder ? '当前最新在前，点击切正序' : '当前最早在前，点击切倒序'}
+              >
+                <ArrowDownUp className="h-3.5 w-3.5" />
+              </Button>
 
-            <span aria-hidden className="mx-0.5 h-4 w-px bg-[var(--mp-hairline)]" />
+              <span aria-hidden className="mx-0.5 h-4 w-px bg-[var(--mp-hairline)]" />
+            </div>
+
+            {/* 移动端收拢视图与调试开关进 Popover，保持工具栏 ≤2 行 */}
+            <div className="md:hidden">
+              <Popover>
+                <PopoverTrigger asChild>
+                  <Button
+                    size="xs"
+                    variant={
+                      viewMode === 'trace' || showFieldPills || !collapseRepeats || activeScopeMeta.level === 'DEBUG'
+                        ? 'tonal'
+                        : 'secondary'
+                    }
+                    aria-label="视图与调试选项"
+                    title="视图、字段、折叠、排序与调试采集"
+                  >
+                    <SlidersHorizontal className="h-3 w-3" />
+                    <span>视图</span>
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent align="end" className="w-60 p-3 space-y-2.5">
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-medium text-[var(--fg-muted)]">展示模式</div>
+                    <div className="mp-tab-groove grid grid-cols-2 gap-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setViewMode('stream')}
+                        className={cn(
+                          'h-7 rounded-[5px] text-xs cursor-pointer border',
+                          viewMode === 'stream'
+                            ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-medium border-[var(--mp-tab-active-border)]'
+                            : 'border-transparent text-[var(--fg-muted)]',
+                        )}
+                      >
+                        日志流
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setViewMode('trace')}
+                        className={cn(
+                          'h-7 rounded-[5px] text-xs inline-flex items-center justify-center gap-1 cursor-pointer border',
+                          viewMode === 'trace'
+                            ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-medium border-[var(--mp-tab-active-border)]'
+                            : 'border-transparent text-[var(--fg-muted)]',
+                        )}
+                      >
+                        <GitBranch className="h-3 w-3" />
+                        链路
+                      </button>
+                    </div>
+                  </div>
+                  <div className="space-y-1.5 pt-2 border-t border-[var(--mp-hairline)]">
+                    <div className="text-[11px] font-medium text-[var(--fg-muted)]">阅读与排序</div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <Button
+                        size="xs"
+                        variant={showFieldPills ? 'tonal' : 'secondary'}
+                        aria-pressed={showFieldPills}
+                        onClick={() => setShowFieldPills(v => !v)}
+                      >
+                        <Tags className="h-3 w-3" />
+                        行内字段
+                      </Button>
+                      <Button
+                        size="xs"
+                        variant={collapseRepeats ? 'tonal' : 'secondary'}
+                        aria-pressed={collapseRepeats}
+                        onClick={() => setCollapseRepeats(v => !v)}
+                      >
+                        <Layers className="h-3 w-3" />
+                        折叠重复
+                      </Button>
+                    </div>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      className="w-full justify-between"
+                      onClick={() => setReverseOrder(r => !r)}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <ArrowDownUp className="h-3 w-3" />
+                        时间排序
+                      </span>
+                      <span className="text-[11px] text-[var(--fg-muted)]">{reverseOrder ? '最新在前' : '最早在前'}</span>
+                    </Button>
+                  </div>
+                  <div className="space-y-1.5 pt-2 border-t border-[var(--mp-hairline)]">
+                    <div className="text-[11px] font-medium text-[var(--fg-muted)]">服务端采集深度</div>
+                    <Button
+                      size="xs"
+                      variant={activeScopeMeta.level === 'DEBUG' ? 'primary' : 'secondary'}
+                      aria-pressed={activeScopeMeta.level === 'DEBUG'}
+                      loading={debugBusy}
+                      className="w-full justify-between"
+                      onClick={() => void toggleTempDebug()}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <Bug className="h-3 w-3" />
+                        调试采集（30分钟）
+                      </span>
+                      <span className="font-mono text-[11px]">
+                        {activeScopeMeta.level === 'DEBUG' ? debugRemaining || '已开启' : '关闭'}
+                      </span>
+                    </Button>
+                  </div>
+                </PopoverContent>
+              </Popover>
+            </div>
 
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
@@ -1013,7 +1135,7 @@ export function LogConsolePanel({
                 onClick={() => void handleAckLogs(scope)}
                 title="消除未读异常红点（完整保留历史日志供后续追溯）"
               >
-                <CheckCheck className="h-3 w-3 text-[var(--accent-primary)]" />
+                <CheckCheck className="h-3 w-3 text-[var(--accent-text)]" />
                 标为已读
               </Button>
             </div>
@@ -1214,8 +1336,18 @@ export function LogConsolePanel({
                       )}
                     >
                       <div
+                        role="button"
+                        tabIndex={0}
+                        aria-expanded={isExpanded}
                         onClick={() => setExpandedRows(prev => ({ ...prev, [row.key]: !isExpanded }))}
-                        className="min-h-[34px] px-3 py-1.5 flex flex-wrap sm:flex-nowrap items-center gap-x-2.5 gap-y-1 cursor-pointer select-text"
+                        onKeyDown={e => {
+                          if (e.target !== e.currentTarget) return
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault()
+                            setExpandedRows(prev => ({ ...prev, [row.key]: !isExpanded }))
+                          }
+                        }}
+                        className="min-h-[34px] px-3 py-1.5 flex flex-wrap sm:flex-nowrap items-center gap-x-2.5 gap-y-1 cursor-pointer select-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent-primary)]/45"
                       >
                         <span
                           title={ts.full}

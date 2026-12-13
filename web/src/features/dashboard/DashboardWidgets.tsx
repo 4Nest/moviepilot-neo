@@ -542,10 +542,10 @@ export function Cloud115Widget({
           </span>
           <div className="text-xs font-medium text-[var(--fg-secondary)]">尚未连接 115 网盘</div>
           <Link
-            to="/settings?tab=directory"
+            to="/cloud"
             className="mp-touch-target inline-flex items-center text-[12px] font-medium text-[var(--accent-text)] hover:underline"
           >
-            前往存储实例扫码授权
+            前往云盘工作台扫码授权
           </Link>
         </div>
       ) : (
@@ -975,7 +975,7 @@ export function MediaRecommendHeroWidget({
                 <ChevronLeft className="h-4 w-4" />
               </button>
 
-              <div className="absolute bottom-[4px] sm:bottom-[6px] inset-x-[16%] sm:inset-x-[25%] z-[3] flex items-center justify-center gap-1.5 sm:gap-2">
+              <div className="absolute bottom-[4px] sm:bottom-[6px] inset-x-[14%] sm:inset-x-[24%] z-[3] flex items-center justify-center gap-1 sm:gap-1.5">
                 {slides.map((_, idx) => {
                   const isActive = idx === safeIndex
                   return (
@@ -983,18 +983,19 @@ export function MediaRecommendHeroWidget({
                       key={idx}
                       type="button"
                       aria-label={`切换到第 ${idx + 1} 条推荐`}
+                      aria-current={isActive ? 'true' : undefined}
                       onClick={e => {
                         e.stopPropagation()
                         setActiveIndex(idx)
                       }}
-                      className="group/dot py-2 px-0.5 flex items-center justify-center cursor-pointer"
+                      className="group/dot min-w-6 min-h-6 px-1 inline-flex items-center justify-center cursor-pointer"
                     >
                       <span
                         className={cn(
-                          'block h-[3px] rounded-full transition-all duration-200',
+                          'block h-[3px] rounded-full transition-[width,background-color] duration-200',
                           isActive
-                            ? 'w-[30px] sm:w-[50px] bg-[var(--accent-primary)]'
-                            : 'w-[18px] sm:w-[30px] bg-white/32 group-hover/dot:bg-white/65',
+                            ? 'w-[24px] sm:w-[44px] bg-[var(--accent-primary)]'
+                            : 'w-[16px] sm:w-[26px] bg-white/32 group-hover/dot:bg-white/65',
                         )}
                       />
                     </button>
@@ -1325,6 +1326,13 @@ export function NeoWarpWidget({
   warp?: NormalizedNeoWarpMetrics | null
   loading: boolean
 }) {
+  const isInactive =
+    !warp?.enabled &&
+    (warp?.requests_today ?? 0) === 0 &&
+    (warp?.mediainfo_cached ?? 0) === 0 &&
+    (warp?.redirect_hit_rate ?? 0) === 0 &&
+    (warp?.avg_latency_ms ?? 0) === 0
+
   return (
     <DashboardCard
       title="302 直链反代"
@@ -1351,6 +1359,27 @@ export function NeoWarpWidget({
           {Array.from({ length: 4 }).map((_, i) => (
             <Skeleton key={i} className="h-16 w-full" />
           ))}
+        </div>
+      ) : isInactive ? (
+        <div className="my-auto flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-[10px] bg-[var(--surface-recessed)] border border-[var(--border-subtle)] px-3.5 py-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="h-9 w-9 rounded-[9px] bg-[var(--tile-bg)] text-[var(--fg-muted)] flex items-center justify-center shrink-0">
+              <Zap className="h-[18px] w-[18px]" />
+            </span>
+            <div className="min-w-0">
+              <div className="text-[13px] font-medium text-[var(--fg-primary)]">302 直链反代尚未启用</div>
+              <p className="mt-0.5 text-[12px] text-[var(--fg-muted)] truncate">
+                开启后可将网盘播放流量直连云端，降低服务器带宽占用并加速起播
+              </p>
+            </div>
+          </div>
+          <Link
+            to="/cloud"
+            className="mp-touch-target inline-flex items-center justify-center gap-1 h-8 px-3 rounded-[8px] bg-[var(--accent-soft)] text-[var(--accent-text)] hover:brightness-110 text-[12px] font-medium shrink-0 transition-[background-color,filter]"
+          >
+            <span>前往配置</span>
+            <ArrowUpRight className="h-3.5 w-3.5" />
+          </Link>
         </div>
       ) : (
         <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5 md:gap-0 md:divide-x md:divide-[var(--mp-hairline)]">

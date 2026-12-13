@@ -514,9 +514,25 @@ export function SubscribeSeasonDialog({
                 return (
                   <div
                     key={season.season_number}
+                    role="button"
+                    tabIndex={0}
+                    aria-pressed={checked}
+                    aria-label={`切换订阅 ${season.name || `第 ${season.season_number} 季`}`}
                     onClick={() => toggleSeason(season.season_number)}
+                    onKeyDown={e => {
+                      if (e.key !== 'Enter' && e.key !== ' ') return
+                      if (
+                        e.target !== e.currentTarget &&
+                        e.target instanceof HTMLElement &&
+                        e.target.closest('button, a, input, select, textarea, [role="button"], [role="switch"]')
+                      ) {
+                        return
+                      }
+                      e.preventDefault()
+                      toggleSeason(season.season_number)
+                    }}
                     className={cn(
-                      'rounded-[10px] p-3 border transition-colors cursor-pointer flex items-start gap-3',
+                      'rounded-[10px] p-3 border transition-colors cursor-pointer flex items-start gap-3 focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:outline-offset-2',
                       checked
                         ? 'bg-[color-mix(in_srgb,var(--accent-primary)_8%,var(--surface-recessed))] border-[color-mix(in_srgb,var(--accent-primary)_42%,transparent)]'
                         : 'bg-[var(--surface-recessed)] border-[var(--border-subtle)] hover:border-[var(--border-strong)]',

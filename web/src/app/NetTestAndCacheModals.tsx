@@ -218,7 +218,7 @@ export function NetTestModal({ open, onOpenChange }: { open: boolean; onOpenChan
       <DialogContent size="md">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <Wifi className="h-4 w-4 text-[var(--accent-primary)]" />
+            <Wifi className="h-4 w-4 text-[var(--accent-text)]" />
             网络连通性测试
           </DialogTitle>
           <DialogDescription>检测元数据服务、下载器、媒体服务器及外部接口连通性与耗时</DialogDescription>
@@ -274,7 +274,7 @@ export function NetTestModal({ open, onOpenChange }: { open: boolean; onOpenChan
                       )}
                     >
                       {row.status === 'testing' ? (
-                        <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-primary)]" />
+                        <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-text)]" />
                       ) : row.category === 'mediaserver' ? (
                         <Server className="h-4 w-4" />
                       ) : row.category === 'downloader' ? (
@@ -319,7 +319,7 @@ export function NetTestModal({ open, onOpenChange }: { open: boolean; onOpenChan
                       onClick={() => void testSingleTarget(row, runGenRef.current)}
                       aria-label={`测试 ${row.name}`}
                       title={`重新测试 ${row.name}`}
-                      className="h-7 w-7 rounded-[7px] bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--accent-primary)] inline-flex items-center justify-center transition-colors disabled:opacity-45 cursor-pointer"
+                      className="h-7 w-7 rounded-[7px] bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--accent-text)] inline-flex items-center justify-center transition-colors disabled:opacity-45 cursor-pointer"
                     >
                       <Play className="h-3.5 w-3.5" />
                     </button>
@@ -414,7 +414,7 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
       <DialogContent size="md">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <Database className="h-4 w-4 text-[var(--accent-primary)]" />
+            <Database className="h-4 w-4 text-[var(--accent-text)]" />
             缓存管理
           </DialogTitle>
           <DialogDescription>查看实时内存缓存命中率并按分区安全清理</DialogDescription>
@@ -442,7 +442,7 @@ export function CacheManagerModal({ open, onOpenChange }: { open: boolean; onOpe
                 {
                   label: '命中 / 未命中',
                   value: `${stats?.hits ?? 0} / ${stats?.misses ?? 0}`,
-                  tone: 'text-[var(--accent-primary)]',
+                  tone: 'text-[var(--accent-text)]',
                 },
                 {
                   label: '搜索 / 日历',
@@ -654,7 +654,7 @@ export function ModuleHealthCheckPanel({ active }: { active: boolean }) {
                 'h-7 w-7 rounded-[7px] flex items-center justify-center',
                 completed && errCount === 0
                   ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
-                  : 'bg-[var(--accent-soft)] text-[var(--accent-primary)]',
+                  : 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
               )}
             >
               {checking ? <Loader2 className="h-4 w-4 animate-spin" /> : <ShieldCheck className="h-4 w-4" />}
@@ -713,7 +713,7 @@ export function ModuleHealthCheckPanel({ active }: { active: boolean }) {
               <div className="flex items-center gap-2.5 min-w-0 flex-1">
                 <span className="shrink-0">
                   {mod.status === 'checking' ? (
-                    <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-primary)]" />
+                    <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-text)]" />
                   ) : mod.status === 'ok' ? (
                     <CheckCircle2 className="h-4 w-4 text-[var(--status-ok)]" />
                   ) : mod.status === 'error' ? (

@@ -99,6 +99,7 @@ export default function SitesPage() {
   const [typeFilter, setTypeFilter] = useState<SiteTypeFilter>('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [sortMode, setSortMode] = useState(false)
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
 
   // 弹窗状态
@@ -450,6 +451,19 @@ export default function SitesPage() {
     savePrioritiesMut.mutate(reordered)
   }
 
+  const handleMoveCard = (siteId: number, direction: 'up' | 'down') => {
+    const list = [...sites]
+    const fromIdx = list.findIndex(s => s.id === siteId)
+    if (fromIdx < 0) return
+    const toIdx = direction === 'up' ? fromIdx - 1 : fromIdx + 1
+    if (toIdx < 0 || toIdx >= list.length) return
+    const [moved] = list.splice(fromIdx, 1)
+    list.splice(toIdx, 0, moved)
+    const reordered = list.map((s, idx) => ({ ...s, pri: idx + 1 }))
+    setOptimisticOrder(reordered)
+    savePrioritiesMut.mutate(reordered)
+  }
+
   const openCreateDialog = () => {
     setEditing({
       name: '',
@@ -467,6 +481,7 @@ export default function SitesPage() {
     SITE_STATUS_FILTER_OPTIONS.find(o => o.value === statusFilter)?.label || '全部状态'
 
   const canDragSort = sortMode && viewMode === 'card' && statusFilter === 'all' && typeFilter === 'all' && !searchQuery.trim()
+  const mobileActiveFilterCount = (statusFilter !== 'all' ? 1 : 0) + (typeFilter !== 'all' ? 1 : 0) + (sortMode ? 1 : 0)
   const selectedSites = useMemo(() => filteredSites.filter(s => selectedIds.has(s.id)), [filteredSites, selectedIds])
 
   return (
@@ -501,162 +516,199 @@ export default function SitesPage() {
 
       {activeTab === 'list' ? (
         <div className="space-y-3.5">
-          {/* 单层收敛工作栏：搜索 + 状态下拉 + 类型 + 视图切换 + 按需排序 + 更多 */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[240px]">
-              <SearchInput
-                size="sm"
-                value={searchQuery}
-                onValueChange={setSearchQuery}
-                placeholder="搜索站点或域名..."
-                aria-label="搜索站点或域名"
-                className="w-full sm:w-52"
-              />
+          {/* 单层收敛工作栏：零站点时自动隐藏；移动端首行仅保留搜索框 + 筛选折叠按钮 */}
+          {sites.length > 0 && (
+            <div className="flex flex-col md:flex-row md:flex-wrap md:items-center md:justify-between gap-2">
+              <div className="flex items-center gap-2 md:flex-none">
+                <SearchInput
+                  size="sm"
+                  value={searchQuery}
+                  onValueChange={setSearchQuery}
+                  placeholder="搜索站点或域名..."
+                  aria-label="搜索站点或域名"
+                  className="flex-1 min-w-0 md:w-52"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={mobileFiltersOpen || mobileActiveFilterCount > 0 ? 'tonal' : 'secondary'}
+                  aria-expanded={mobileFiltersOpen}
+                  aria-controls="sites-toolbar-controls"
+                  onClick={() => setMobileFiltersOpen(v => !v)}
+                  className="md:hidden shrink-0"
+                >
+                  <Filter className="h-3.5 w-3.5" />
+                  <span>筛选</span>
+                  {mobileActiveFilterCount > 0 && (
+                    <span className="h-4 min-w-4 px-1 rounded bg-[var(--accent-primary)] text-[var(--accent-fg)] text-[11px] font-semibold inline-flex items-center justify-center tabular-nums">
+                      {mobileActiveFilterCount}
+                    </span>
+                  )}
+                  <ChevronDown
+                    className={cn(
+                      'h-3 w-3 opacity-70 transition-transform duration-200',
+                      mobileFiltersOpen && 'rotate-180',
+                    )}
+                  />
+                </Button>
+              </div>
 
-              {/* 7 态筛选收敛为带计数的下拉菜单 */}
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
+              <div
+                id="sites-toolbar-controls"
+                className={cn(
+                  'flex-1 flex-wrap items-center justify-between gap-2',
+                  mobileFiltersOpen
+                    ? 'flex mp-well p-2.5 md:bg-transparent md:border-0 md:p-0 md:rounded-none'
+                    : 'hidden md:flex',
+                )}
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* 7 态筛选收敛为带计数的下拉菜单 */}
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        size="sm"
+                        variant={statusFilter === 'all' ? 'secondary' : 'tonal'}
+                        aria-label="状态筛选"
+                      >
+                        <Filter className="h-3.5 w-3.5" />
+                        <span>{activeStatusLabel}</span>
+                        {statusFilter !== 'all' && (
+                          <span className="font-mono text-[11px] tabular-nums">({filterCounts[statusFilter]})</span>
+                        )}
+                        <ChevronDown className="h-3 w-3 opacity-70" />
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="start" className="min-w-44">
+                      {SITE_STATUS_FILTER_OPTIONS.map(opt => (
+                        <DropdownMenuItem
+                          key={opt.value}
+                          onClick={() => {
+                            setStatusFilter(opt.value)
+                            if (opt.value !== 'all') setSortMode(false)
+                          }}
+                          className="justify-between"
+                        >
+                          <span className="inline-flex items-center gap-2">
+                            <Check
+                              className={cn(
+                                'h-3.5 w-3.5 text-[var(--accent-text)]',
+                                statusFilter !== opt.value && 'opacity-0',
+                              )}
+                            />
+                            {opt.label}
+                          </span>
+                          <span className="font-mono text-[11px] text-[var(--fg-muted)] tabular-nums">
+                            {filterCounts[opt.value]}
+                          </span>
+                        </DropdownMenuItem>
+                      ))}
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+
+                  <SegmentedControl
+                    size="sm"
+                    ariaLabel="站点类型筛选"
+                    value={typeFilter}
+                    onValueChange={v => {
+                      setTypeFilter(v)
+                      if (v !== 'all') setSortMode(false)
+                    }}
+                    options={[
+                      { value: 'all', label: '全部' },
+                      { value: 'private', label: 'PT' },
+                      { value: 'public', label: 'BT' },
+                    ]}
+                  />
+                </div>
+
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {selectedSites.length > 0 && viewMode === 'table' && (
+                    <Button
+                      size="sm"
+                      variant="tonal"
+                      loading={batchTesting}
+                      onClick={() => void runBatchTest(selectedSites)}
+                    >
+                      <Activity className="h-3.5 w-3.5" />
+                      测活已选 ({selectedSites.length})
+                    </Button>
+                  )}
+
+                  <SegmentedControl
+                    size="sm"
+                    ariaLabel="站点视图模式"
+                    value={viewMode}
+                    onValueChange={handleViewModeChange}
+                    options={[
+                      { value: 'card', label: '卡片', icon: <LayoutGrid className="h-3.5 w-3.5" /> },
+                      { value: 'table', label: '表格', icon: <Table2 className="h-3.5 w-3.5" /> },
+                    ]}
+                  />
+
+                  {viewMode === 'card' && (
+                    <Button
+                      size="sm"
+                      variant={sortMode ? 'tonal' : 'ghost'}
+                      onClick={() => {
+                        if (!sortMode && (statusFilter !== 'all' || typeFilter !== 'all' || searchQuery.trim())) {
+                          setStatusFilter('all')
+                          setTypeFilter('all')
+                          setSearchQuery('')
+                        }
+                        setSortMode(v => !v)
+                      }}
+                      title="拖拽或点击按钮调整站点优先级"
+                    >
+                      <ArrowUpDown className="h-3.5 w-3.5" />
+                      {sortMode ? '完成排序' : '排序'}
+                    </Button>
+                  )}
+
                   <Button
                     size="sm"
-                    variant={statusFilter === 'all' ? 'secondary' : 'tonal'}
-                    aria-label="状态筛选"
+                    variant="ghost"
+                    loading={refreshAllUserDataMut.isPending}
+                    onClick={() => refreshAllUserDataMut.mutate()}
+                    title="刷新全站流量与保种数据"
                   >
-                    <Filter className="h-3.5 w-3.5" />
-                    <span>{activeStatusLabel}</span>
-                    {statusFilter !== 'all' && (
-                      <span className="font-mono text-[11px] tabular-nums">({filterCounts[statusFilter]})</span>
-                    )}
-                    <ChevronDown className="h-3 w-3 opacity-70" />
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span className="hidden md:inline">刷新数据</span>
                   </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="start" className="min-w-44">
-                  {SITE_STATUS_FILTER_OPTIONS.map(opt => (
-                    <DropdownMenuItem
-                      key={opt.value}
-                      onClick={() => {
-                        setStatusFilter(opt.value)
-                        if (opt.value !== 'all') setSortMode(false)
-                      }}
-                      className="justify-between"
-                    >
-                      <span className="inline-flex items-center gap-2">
-                        <Check
-                          className={cn(
-                            'h-3.5 w-3.5 text-[var(--accent-text)]',
-                            statusFilter !== opt.value && 'opacity-0',
-                          )}
-                        />
-                        {opt.label}
-                      </span>
-                      <span className="font-mono text-[11px] text-[var(--fg-muted)] tabular-nums">
-                        {filterCounts[opt.value]}
-                      </span>
-                    </DropdownMenuItem>
-                  ))}
-                </DropdownMenuContent>
-              </DropdownMenu>
 
-              <SegmentedControl
-                size="sm"
-                ariaLabel="站点类型筛选"
-                value={typeFilter}
-                onValueChange={v => {
-                  setTypeFilter(v)
-                  if (v !== 'all') setSortMode(false)
-                }}
-                options={[
-                  { value: 'all', label: '全部' },
-                  { value: 'private', label: 'PT' },
-                  { value: 'public', label: 'BT' },
-                ]}
-              />
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button size="icon" variant="ghost" aria-label="更多操作" title="更多操作">
+                        <MoreHorizontal className="h-4 w-4" />
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuItem
+                        disabled={batchTesting || filteredSites.length === 0}
+                        onClick={() => void runBatchTest(filteredSites.filter(s => s.is_active !== false))}
+                      >
+                        <Activity className="h-3.5 w-3.5" />
+                        批量测活启用站点
+                      </DropdownMenuItem>
+                      <DropdownMenuItem onClick={() => setStatsDialogOpen(true)}>
+                        <BarChart3 className="h-3.5 w-3.5" />
+                        流量统计明细
+                      </DropdownMenuItem>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuItem onClick={() => setImportDialogOpen(true)}>
+                        <Upload className="h-3.5 w-3.5" />
+                        导入 JSON
+                      </DropdownMenuItem>
+                      <DropdownMenuItem onClick={() => setExportDialogOpen(true)}>
+                        <FileJson className="h-3.5 w-3.5" />
+                        导出 JSON
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                </div>
+              </div>
             </div>
-
-            <div className="flex items-center gap-1.5 flex-wrap">
-              {selectedSites.length > 0 && viewMode === 'table' && (
-                <Button
-                  size="sm"
-                  variant="tonal"
-                  loading={batchTesting}
-                  onClick={() => void runBatchTest(selectedSites)}
-                >
-                  <Activity className="h-3.5 w-3.5" />
-                  测活已选 ({selectedSites.length})
-                </Button>
-              )}
-
-              <SegmentedControl
-                size="sm"
-                ariaLabel="站点视图模式"
-                value={viewMode}
-                onValueChange={handleViewModeChange}
-                options={[
-                  { value: 'card', label: '卡片', icon: <LayoutGrid className="h-3.5 w-3.5" /> },
-                  { value: 'table', label: '表格', icon: <Table2 className="h-3.5 w-3.5" /> },
-                ]}
-              />
-
-              {viewMode === 'card' && (
-                <Button
-                  size="sm"
-                  variant={sortMode ? 'tonal' : 'ghost'}
-                  onClick={() => {
-                    if (!sortMode && (statusFilter !== 'all' || typeFilter !== 'all' || searchQuery.trim())) {
-                      setStatusFilter('all')
-                      setTypeFilter('all')
-                      setSearchQuery('')
-                    }
-                    setSortMode(v => !v)
-                  }}
-                  title="拖拽调整站点优先级"
-                >
-                  <ArrowUpDown className="h-3.5 w-3.5" />
-                  {sortMode ? '完成排序' : '排序'}
-                </Button>
-              )}
-
-              <Button
-                size="sm"
-                variant="ghost"
-                loading={refreshAllUserDataMut.isPending}
-                onClick={() => refreshAllUserDataMut.mutate()}
-                title="刷新全站流量与保种数据"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span className="hidden md:inline">刷新数据</span>
-              </Button>
-
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <Button size="icon" variant="ghost" aria-label="更多操作" title="更多操作">
-                    <MoreHorizontal className="h-4 w-4" />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end">
-                  <DropdownMenuItem
-                    disabled={batchTesting || filteredSites.length === 0}
-                    onClick={() => void runBatchTest(filteredSites.filter(s => s.is_active !== false))}
-                  >
-                    <Activity className="h-3.5 w-3.5" />
-                    批量测活启用站点
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => setStatsDialogOpen(true)}>
-                    <BarChart3 className="h-3.5 w-3.5" />
-                    流量统计明细
-                  </DropdownMenuItem>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuItem onClick={() => setImportDialogOpen(true)}>
-                    <Upload className="h-3.5 w-3.5" />
-                    导入 JSON
-                  </DropdownMenuItem>
-                  <DropdownMenuItem onClick={() => setExportDialogOpen(true)}>
-                    <FileJson className="h-3.5 w-3.5" />
-                    导出 JSON
-                  </DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
-            </div>
-          </div>
+          )}
 
           {/* 轻量全站资产汇总微条（点击直达统计弹窗，支持全局隐私打码） */}
           {sites.length > 0 && (
@@ -702,9 +754,9 @@ export default function SitesPage() {
           )}
 
           {/* 按需排序模式状态条（仅开启排序时出现） */}
-          {sortMode && (
+          {sortMode && sites.length > 0 && (
             <div className="mp-well px-3.5 py-2 flex items-center justify-between gap-2 text-xs">
-              <span className="text-[var(--fg-secondary)]">拖拽卡片调整站点优先级，松手自动保存</span>
+              <span className="text-[var(--fg-secondary)]">拖拽卡片或点击前移/后移按钮调整站点优先级，自动保存</span>
               <Button size="xs" variant="tonal" onClick={() => setSortMode(false)}>
                 退出排序
               </Button>
@@ -726,29 +778,32 @@ export default function SitesPage() {
               retrying={sitesQ.isFetching}
             />
           ) : filteredSites.length === 0 ? (
-            <EmptyState
-              title={sites.length === 0 ? '暂无站点' : '无匹配站点'}
-              description={
-                sites.length === 0
-                  ? '可点击右上角「新增站点」手动配置，或通过 CookieCloud 一键同步站点'
-                  : '可尝试清空关键词或切换筛选条件'
-              }
-              action={
-                sites.length > 0 ? (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => {
-                      setStatusFilter('all')
-                      setTypeFilter('all')
-                      setSearchQuery('')
-                    }}
-                  >
-                    重置筛选
-                  </Button>
-                ) : undefined
-              }
-            />
+            <div className="mp-card">
+              <EmptyState
+                icon={<Globe className="h-8 w-8" />}
+                title={sites.length === 0 ? '暂无站点' : '无匹配站点'}
+                description={
+                  sites.length === 0
+                    ? '可点击右上角「新增站点」手动配置，或通过 CookieCloud 一键同步站点'
+                    : '可尝试清空关键词或切换筛选条件'
+                }
+                action={
+                  sites.length > 0 ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => {
+                        setStatusFilter('all')
+                        setTypeFilter('all')
+                        setSearchQuery('')
+                      }}
+                    >
+                      重置筛选
+                    </Button>
+                  ) : undefined
+                }
+              />
+            </div>
           ) : viewMode === 'table' ? (
             <SiteTableView
               sites={filteredSites}
@@ -777,13 +832,17 @@ export default function SitesPage() {
             />
           ) : (
             <ProgressiveGrid minItemWidth={296} gap={14}>
-              {filteredSites.map(site => (
+              {filteredSites.map((site, idx) => (
                 <SiteCard
                   key={site.id}
                   site={site}
                   stat={statMap.get(site.domain)}
                   userData={userDataMap.get(site.domain)}
                   sortMode={canDragSort}
+                  canMoveUp={idx > 0}
+                  canMoveDown={idx < filteredSites.length - 1}
+                  onMoveUp={() => handleMoveCard(site.id, 'up')}
+                  onMoveDown={() => handleMoveCard(site.id, 'down')}
                   isDragging={draggedId === site.id}
                   isDragOver={dragOverId === site.id && draggedId !== site.id}
                   testing={testingId === site.id}

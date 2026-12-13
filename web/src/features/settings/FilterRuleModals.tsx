@@ -789,8 +789,18 @@ export function FilterRuleGroupModal({
                       return (
                         <div key={idx} className="mp-well overflow-hidden">
                           <div
+                            role="button"
+                            tabIndex={0}
+                            aria-expanded={isExpanded}
                             onClick={() => setExpandedTierIdx(isExpanded ? -1 : idx)}
-                            className="px-3.5 py-2.5 flex items-center justify-between gap-2 cursor-pointer hover:bg-[var(--tile-hover-bg)]/50 transition-colors"
+                            onKeyDown={e => {
+                              if (e.target !== e.currentTarget) return
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault()
+                                setExpandedTierIdx(isExpanded ? -1 : idx)
+                              }
+                            }}
+                            className="px-3.5 py-2.5 flex items-center justify-between gap-2 cursor-pointer hover:bg-[var(--tile-hover-bg)]/50 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent-primary)]/45"
                           >
                             <div className="flex items-center gap-2 min-w-0 flex-1">
                               {isExpanded ? (

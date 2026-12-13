@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
-import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
+import { Link, NavLink, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { AppErrorBoundary } from './RouteErrorBoundary'
 import { TransferQueueNavbarIndicator } from '@/features/history/TransferQueuePanel'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -160,7 +160,7 @@ const NAV_GROUPS: NavGroup[] = [
       { to: '/downloads', label: '下载管理', icon: Download },
       { to: '/history', label: '媒体整理', icon: Clapperboard },
       { to: '/files', label: '文件管理', icon: FolderOpen },
-      { to: '/cloud', label: 'STRM', icon: Cloud },
+      { to: '/cloud', label: '云盘与 STRM', icon: Cloud },
     ],
   },
   {
@@ -191,7 +191,7 @@ const MOBILE_MORE_MEDIA_ITEMS: Array<NavItem & { desc: string }> = [
   { to: '/calendar', label: '播出日历', desc: '追剧排期', icon: CalendarDays },
   { to: '/resource', label: '搜索结果', desc: '站点检索', icon: Search, matchPrefixes: ['/resource', '/search'] },
   { to: '/files', label: '文件管理', desc: '本地与网盘', icon: FolderOpen },
-  { to: '/cloud', label: 'STRM', desc: '115 与直链', icon: Cloud },
+  { to: '/cloud', label: '云盘与 STRM', desc: '115 与直链', icon: Cloud },
 ]
 
 const MOBILE_MORE_SYSTEM_ITEMS: NavItem[] = [
@@ -262,6 +262,20 @@ function isNavItemActive(item: NavItem, pathname: string): boolean {
   return pathname === item.to || pathname.startsWith(`${item.to}/`)
 }
 
+/** 解析当前路由对应的紧凑中文页面名，供桌面折叠侧栏与移动端顶栏作为当前位置锚点 */
+function resolveCurrentPageLabel(pathname: string): string {
+  const matched = ALL_NAV_ITEMS.find(item => isNavItemActive(item, pathname))
+  if (matched) return matched.label
+  if (pathname === '/profile' || pathname.startsWith('/profile/')) return '个人资料'
+  if (pathname === '/subscribe' || pathname.startsWith('/subscribe/')) return '订阅'
+  if (pathname.startsWith('/browse/')) return '媒体浏览'
+  if (pathname.startsWith('/media/')) return '媒体详情'
+  if (pathname.startsWith('/person/')) return '人物详情'
+  if (pathname.startsWith('/plugins/')) return '插件详情'
+  if (pathname === '/setup') return '初始化向导'
+  return '仪表板'
+}
+
 function isSystemNotification(msg: NotificationRecord): boolean {
   const mtype = msg.mtype || ''
   if (!mtype) return true
@@ -294,8 +308,8 @@ function getNotificationCategoryMeta(msg: NotificationRecord): {
   if (/订阅|追更|洗版|subscribe/i.test(probe)) {
     return {
       label: mtype || '订阅',
-      badgeClass: 'bg-[var(--accent-soft)] text-[var(--accent-primary)]',
-      iconBgClass: 'bg-[var(--accent-soft)] text-[var(--accent-primary)]',
+      badgeClass: 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
+      iconBgClass: 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
       kind: 'subscribe',
     }
   }
@@ -451,6 +465,7 @@ function NavbarInlineSearch({
     const stored = loadStoredSearchSelection()
     return stored ? { sites: stored.sites, ruleGroups: stored.ruleGroups } : {}
   })
+  const [activeOptionIndex, setActiveOptionIndex] = useState(-1)
 
   const trimmedQuery = query.trim()
 
@@ -634,6 +649,89 @@ function NavbarInlineSearch({
     },
   ]
 
+  const quickEntries = [
+    { to: '/recommend', label: '推荐', icon: Star },
+    { to: '/discover', label: '探索', icon: Compass },
+    { to: '/subscribe/tv', label: '剧集订阅', icon: Tv },
+    { to: '/downloads', label: '下载管理', icon: Download },
+    { to: '/history', label: '媒体整理', icon: Clapperboard },
+    { to: '/cloud', label: '云盘与 STRM', icon: Cloud },
+  ] as const
+
+  // 构建有序键盘候选项列表，驱动 ArrowDown / ArrowUp / Enter 与 aria-activedescendant
+  const keyboardOptions: Array<{ id: string; onSelect: () => void }> = trimmedQuery
+    ? [
+        ...mediaActions.map(action => ({
+          id: `navbar-search-opt-media-${action.type}`,
+          onSelect: () => goMediaBrowse(action.type),
+        })),
+        {
+          id: 'navbar-search-opt-history',
+          onSelect: () => goHistorySearch(),
+        },
+        ...matchedSubscribes.map(sub => ({
+          id: `navbar-search-opt-sub-${sub.id}`,
+          onSelect: () => goSubscribeItem(sub),
+        })),
+        ...matchedMenus.map(item => ({
+          id: `navbar-search-opt-menu-${item.to.replace(/[^a-z0-9]/gi, '-')}`,
+          onSelect: () => goMenuPage(item.to),
+        })),
+        ...matchedTools.map(tool => ({
+          id: `navbar-search-opt-tool-${tool.id}`,
+          onSelect: () => {
+            closeOverlay()
+            onRunTool(tool)
+          },
+        })),
+        {
+          id: 'navbar-search-opt-site-resource',
+          onSelect: () => goSiteResourceSearch(),
+        },
+      ]
+    : [
+        ...recentSearches.map((term, idx) => ({
+          id: `navbar-search-opt-recent-${idx}`,
+          onSelect: () => {
+            setQuery(term)
+            setDropdownOpen(true)
+            inputRef.current?.focus()
+          },
+        })),
+        ...quickEntries.map(entry => ({
+          id: `navbar-search-opt-entry-${entry.to.replace(/[^a-z0-9]/gi, '-')}`,
+          onSelect: () => goMenuPage(entry.to),
+        })),
+      ]
+
+  const optionIndexById = new Map(keyboardOptions.map((opt, idx) => [opt.id, idx]))
+
+  // 输入词变化或下拉展开时，有查询词默认高亮第一项（电影/电视剧），无查询词不预设高亮
+  useEffect(() => {
+    if (!dropdownOpen) {
+      setActiveOptionIndex(-1)
+      return
+    }
+    setActiveOptionIndex(trimmedQuery ? 0 : -1)
+  }, [dropdownOpen, trimmedQuery])
+
+  // 候选项数量收缩时钳制索引边界
+  useEffect(() => {
+    if (activeOptionIndex >= keyboardOptions.length) {
+      setActiveOptionIndex(keyboardOptions.length > 0 ? keyboardOptions.length - 1 : -1)
+    }
+  }, [activeOptionIndex, keyboardOptions.length])
+
+  const activeOptionId =
+    dropdownOpen && activeOptionIndex >= 0 && activeOptionIndex < keyboardOptions.length
+      ? keyboardOptions[activeOptionIndex].id
+      : undefined
+
+  useEffect(() => {
+    if (!activeOptionId || typeof document === 'undefined') return
+    document.getElementById(activeOptionId)?.scrollIntoView?.({ block: 'nearest' })
+  }, [activeOptionId])
+
   return (
     <div
       ref={wrapperRef}
@@ -680,6 +778,11 @@ function NavbarInlineSearch({
         <input
           ref={inputRef}
           type="text"
+          role="combobox"
+          aria-expanded={dropdownOpen}
+          aria-controls="navbar-search-listbox"
+          aria-autocomplete="list"
+          aria-activedescendant={activeOptionId}
           value={query}
           onPointerDown={() => {
             lastEscapeAtRef.current = 0
@@ -698,8 +801,37 @@ function NavbarInlineSearch({
             setDropdownOpen(true)
           }}
           onKeyDown={e => {
-            if (e.key === 'Enter' && e.nativeEvent.isComposing) {
+            if (e.nativeEvent.isComposing) {
+              if (e.key === 'Enter') e.preventDefault()
+              return
+            }
+            if (e.key === 'ArrowDown') {
               e.preventDefault()
+              if (!dropdownOpen) {
+                setDropdownOpen(true)
+                setActiveOptionIndex(keyboardOptions.length > 0 ? 0 : -1)
+                return
+              }
+              if (keyboardOptions.length > 0) {
+                setActiveOptionIndex(prev => (prev < 0 ? 0 : (prev + 1) % keyboardOptions.length))
+              }
+              return
+            }
+            if (e.key === 'ArrowUp') {
+              e.preventDefault()
+              if (!dropdownOpen) {
+                setDropdownOpen(true)
+                setActiveOptionIndex(keyboardOptions.length > 0 ? keyboardOptions.length - 1 : -1)
+                return
+              }
+              if (keyboardOptions.length > 0) {
+                setActiveOptionIndex(prev => (prev <= 0 ? keyboardOptions.length - 1 : prev - 1))
+              }
+              return
+            }
+            if (e.key === 'Enter' && dropdownOpen && activeOptionIndex >= 0 && keyboardOptions[activeOptionIndex]) {
+              e.preventDefault()
+              keyboardOptions[activeOptionIndex].onSelect()
             }
           }}
           placeholder="搜索电影、剧集以及更多..."
@@ -719,7 +851,7 @@ function NavbarInlineSearch({
             <X className="h-3.5 w-3.5" />
           </button>
         ) : (
-          <kbd className="pointer-events-none hidden md:inline-flex items-center gap-0.5 absolute right-2 top-1/2 -translate-y-1/2 h-[20px] px-1.5 rounded-[5px] bg-[var(--tile-bg)] border border-[var(--border-subtle)] font-mono text-[10.5px] text-[var(--fg-muted)]">
+          <kbd className="pointer-events-none hidden md:inline-flex items-center gap-0.5 absolute right-2 top-1/2 -translate-y-1/2 h-[20px] px-1.5 rounded-[5px] bg-[var(--tile-bg)] border border-[var(--border-subtle)] font-mono mp-text-ui text-[var(--fg-muted)]">
             ⌘K
           </kbd>
         )}
@@ -739,7 +871,9 @@ function NavbarInlineSearch({
       {/* 原生行内聚焦下拉卡（1:1 复刻旧版 SearchBarDialog.vue template 顺序，绝不边输入边请求 media/search） */}
       {dropdownOpen && (
         <div
+          id="navbar-search-listbox"
           role="listbox"
+          aria-label="搜索建议"
           className="absolute left-0 top-[calc(100%+4px)] sm:top-[calc(100%+8px)] z-50 w-full sm:w-[min(34rem,calc(100vw-2rem))] rounded-[12px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] overflow-hidden"
         >
           <div className="max-h-[min(520px,70vh)] overflow-y-auto p-2 space-y-2">
@@ -754,65 +888,68 @@ function NavbarInlineSearch({
                     const Icon = action.icon
                     const sourceOptions = MEDIA_SEARCH_SOURCES[action.type]
                     const activeSource = selectedSources[action.type]
+                    const optId = `navbar-search-opt-media-${action.type}`
+                    const optIdx = optionIndexById.get(optId) ?? -1
+                    const isHighlighted = activeOptionIndex === optIdx
                     return (
                       <div
                         key={action.type}
-                        role="option"
-                        tabIndex={0}
-                        aria-selected={Boolean(action.isDefault)}
-                        onClick={() => goMediaBrowse(action.type)}
-                        onKeyDown={e => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault()
-                            goMediaBrowse(action.type)
-                          }
-                        }}
+                        onMouseEnter={() => setActiveOptionIndex(optIdx)}
                         className={cn(
-                          'rounded-[9px] px-2.5 py-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 transition-colors cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]',
-                          action.isDefault
-                            ? 'bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)]'
-                            : 'hover:bg-[var(--tile-hover-bg)]',
+                          'rounded-[9px] px-2.5 py-2 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 transition-colors',
+                          isHighlighted
+                            ? 'bg-[var(--tile-hover-bg)]'
+                            : action.isDefault
+                              ? 'bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)]'
+                              : 'hover:bg-[var(--tile-hover-bg)]',
                         )}
                       >
-                        <div className="flex items-center gap-2.5 min-w-0">
+                        {/* 主选项为纯触发按钮，严格避免在 role="option" 内嵌套来源切换按钮 */}
+                        <button
+                          id={optId}
+                          type="button"
+                          role="option"
+                          aria-selected={isHighlighted}
+                          onClick={() => goMediaBrowse(action.type)}
+                          className="flex-1 min-w-0 flex items-center gap-2.5 text-left cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] rounded-[6px]"
+                        >
                           <span
                             className={cn(
                               'h-7 w-7 rounded-[7px] flex items-center justify-center shrink-0',
-                              action.isDefault
-                                ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)]'
+                              action.isDefault || isHighlighted
+                                ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
                                 : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
                             )}
                           >
                             <Icon className="h-3.5 w-3.5" />
                           </span>
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5">
+                          <span className="min-w-0 block">
+                            <span className="flex items-center gap-1.5">
                               <span className="text-[13px] font-medium text-[var(--fg-primary)]">
                                 {action.title}
                               </span>
                               {action.isDefault && (
                                 <kbd
                                   title="按回车默认搜索"
-                                  className="inline-flex items-center gap-0.5 h-[18px] px-1.5 rounded-[4px] bg-[var(--accent-soft)] text-[var(--accent-primary)] font-mono text-[10px] font-medium"
+                                  className="inline-flex items-center gap-0.5 h-[18px] px-1.5 rounded-[4px] bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono mp-text-ui font-medium"
                                 >
                                   <CornerDownLeft className="h-2.5 w-2.5" />
                                 </kbd>
                               )}
-                            </div>
-                            <div className="text-[11px] text-[var(--fg-muted)] truncate">
-                              搜索 <span className="text-[var(--accent-primary)] font-medium">{trimmedQuery}</span>{' '}
+                            </span>
+                            <span className="block text-[11px] text-[var(--fg-muted)] truncate">
+                              搜索 <span className="text-[var(--accent-text)] font-medium">{trimmedQuery}</span>{' '}
                               {action.subtitle}
-                            </div>
-                          </div>
-                        </div>
+                            </span>
+                          </span>
+                        </button>
 
-                        {/* 右侧内联凹槽分段来源切换（点击不关闭下拉） */}
+                        {/* 右侧平级内联凹槽分段来源切换（位于 role="option" 外部，点击不关闭下拉） */}
                         {sourceOptions.length > 1 ? (
                           <div
                             className="mp-tab-groove inline-flex items-center gap-0.5 p-[2px] rounded-[7px] shrink-0"
                             role="group"
                             aria-label={`${action.title}数据源`}
-                            onClick={e => e.stopPropagation()}
                           >
                             {sourceOptions.map(src => {
                               const selected = activeSource === src.value
@@ -821,14 +958,11 @@ function NavbarInlineSearch({
                                   key={src.value}
                                   type="button"
                                   aria-pressed={selected}
-                                  onClick={e => {
-                                    e.stopPropagation()
-                                    setSelectedSources(prev => ({ ...prev, [action.type]: src.value }))
-                                  }}
+                                  onClick={() => setSelectedSources(prev => ({ ...prev, [action.type]: src.value }))}
                                   className={cn(
-                                    'h-[21px] px-1.5 rounded-[5px] text-[11px] whitespace-nowrap transition-all cursor-pointer',
+                                    'h-[21px] px-1.5 rounded-[5px] text-[11px] whitespace-nowrap transition-[background-color,color,box-shadow] cursor-pointer',
                                     selected
-                                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--accent-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
+                                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--accent-text)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
                                       : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
                                   )}
                                 >
@@ -847,25 +981,39 @@ function NavbarInlineSearch({
                   })}
 
                   {/* 整理历史（紧随媒体搜索动作，对齐旧版 SearchBarDialog.vue） */}
-                  <button
-                    type="button"
-                    onClick={goHistorySearch}
-                    className="w-full rounded-[9px] px-2.5 py-2 flex items-center justify-between gap-2 text-left hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span className="h-7 w-7 rounded-[7px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] flex items-center justify-center shrink-0">
-                        <History className="h-3.5 w-3.5" />
-                      </span>
-                      <div className="min-w-0">
-                        <div className="text-[13px] font-medium text-[var(--fg-primary)]">整理历史</div>
-                        <div className="text-[11px] text-[var(--fg-muted)] truncate">
-                          搜索 <span className="text-[var(--accent-primary)] font-medium">{trimmedQuery}</span>{' '}
-                          相关的历史记录
-                        </div>
-                      </div>
-                    </div>
-                    <ChevronRight className="h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0" />
-                  </button>
+                  {(() => {
+                    const optId = 'navbar-search-opt-history'
+                    const optIdx = optionIndexById.get(optId) ?? -1
+                    const isHighlighted = activeOptionIndex === optIdx
+                    return (
+                      <button
+                        id={optId}
+                        type="button"
+                        role="option"
+                        aria-selected={isHighlighted}
+                        onMouseEnter={() => setActiveOptionIndex(optIdx)}
+                        onClick={goHistorySearch}
+                        className={cn(
+                          'w-full rounded-[9px] px-2.5 py-2 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer',
+                          isHighlighted ? 'bg-[var(--tile-hover-bg)]' : 'hover:bg-[var(--tile-hover-bg)]',
+                        )}
+                      >
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <span className="h-7 w-7 rounded-[7px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] flex items-center justify-center shrink-0">
+                            <History className="h-3.5 w-3.5" />
+                          </span>
+                          <span className="min-w-0 block">
+                            <span className="block text-[13px] font-medium text-[var(--fg-primary)]">整理历史</span>
+                            <span className="block text-[11px] text-[var(--fg-muted)] truncate">
+                              搜索 <span className="text-[var(--accent-text)] font-medium">{trimmedQuery}</span>{' '}
+                              相关的历史记录
+                            </span>
+                          </span>
+                        </span>
+                        <ChevronRight className="h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0" />
+                      </button>
+                    )
+                  })()}
                 </div>
 
                 {/* 2. 本地匹配的订阅 */}
@@ -874,31 +1022,43 @@ function NavbarInlineSearch({
                     <div className="px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-[var(--fg-muted)]">
                       匹配的订阅
                     </div>
-                    {matchedSubscribes.map(sub => (
-                      <button
-                        key={sub.id}
-                        type="button"
-                        onClick={() => goSubscribeItem(sub)}
-                        className="w-full rounded-[8px] px-2.5 py-1.5 flex items-center justify-between gap-2 text-left hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer"
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0">
-                          <span className="h-7 w-7 rounded-[7px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] flex items-center justify-center shrink-0">
-                            {sub.type === '电影' ? <Film className="h-3.5 w-3.5" /> : <Tv className="h-3.5 w-3.5" />}
+                    {matchedSubscribes.map(sub => {
+                      const optId = `navbar-search-opt-sub-${sub.id}`
+                      const optIdx = optionIndexById.get(optId) ?? -1
+                      const isHighlighted = activeOptionIndex === optIdx
+                      return (
+                        <button
+                          key={sub.id}
+                          id={optId}
+                          type="button"
+                          role="option"
+                          aria-selected={isHighlighted}
+                          onMouseEnter={() => setActiveOptionIndex(optIdx)}
+                          onClick={() => goSubscribeItem(sub)}
+                          className={cn(
+                            'w-full rounded-[8px] px-2.5 py-1.5 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer',
+                            isHighlighted ? 'bg-[var(--tile-hover-bg)]' : 'hover:bg-[var(--tile-hover-bg)]',
+                          )}
+                        >
+                          <span className="flex items-center gap-2.5 min-w-0">
+                            <span className="h-7 w-7 rounded-[7px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] flex items-center justify-center shrink-0">
+                              {sub.type === '电影' ? <Film className="h-3.5 w-3.5" /> : <Tv className="h-3.5 w-3.5" />}
+                            </span>
+                            <span className="min-w-0 block">
+                              <span className="block text-[13px] font-medium text-[var(--fg-primary)] truncate">
+                                {sub.name}
+                                {sub.season ? (
+                                  <span className="ml-1.5 text-[11px] text-[var(--fg-muted)]">
+                                    第 {sub.season} 季
+                                  </span>
+                                ) : null}
+                              </span>
+                            </span>
                           </span>
-                          <div className="min-w-0">
-                            <div className="text-[13px] font-medium text-[var(--fg-primary)] truncate">
-                              {sub.name}
-                              {sub.season ? (
-                                <span className="ml-1.5 text-[11px] text-[var(--fg-muted)]">
-                                  第 {sub.season} 季
-                                </span>
-                              ) : null}
-                            </div>
-                          </div>
-                        </div>
-                        <Badge tone="neutral">{sub.type || '订阅'}</Badge>
-                      </button>
-                    ))}
+                          <Badge tone="neutral">{sub.type || '订阅'}</Badge>
+                        </button>
+                      )
+                    })}
                   </div>
                 )}
 
@@ -913,14 +1073,23 @@ function NavbarInlineSearch({
                         <div className="px-1.5 flex flex-wrap gap-1.5">
                           {matchedMenus.map(item => {
                             const Icon = item.icon
+                            const optId = `navbar-search-opt-menu-${item.to.replace(/[^a-z0-9]/gi, '-')}`
+                            const optIdx = optionIndexById.get(optId) ?? -1
+                            const isHighlighted = activeOptionIndex === optIdx
                             return (
                               <button
                                 key={item.to}
+                                id={optId}
                                 type="button"
+                                data-active={isHighlighted || undefined}
+                                onMouseEnter={() => setActiveOptionIndex(optIdx)}
                                 onClick={() => goMenuPage(item.to)}
-                                className="mp-tile h-7 px-2.5 inline-flex items-center gap-1.5 text-xs text-[var(--fg-primary)] cursor-pointer"
+                                className={cn(
+                                  'mp-tile h-7 px-2.5 inline-flex items-center gap-1.5 text-xs text-[var(--fg-primary)] cursor-pointer',
+                                  isHighlighted && 'is-selected',
+                                )}
                               >
-                                <Icon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                                <Icon className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                                 <span>{item.label}</span>
                               </button>
                             )
@@ -936,17 +1105,26 @@ function NavbarInlineSearch({
                         <div className="px-1.5 flex flex-wrap gap-1.5">
                           {matchedTools.map(tool => {
                             const Icon = tool.icon
+                            const optId = `navbar-search-opt-tool-${tool.id}`
+                            const optIdx = optionIndexById.get(optId) ?? -1
+                            const isHighlighted = activeOptionIndex === optIdx
                             return (
                               <button
                                 key={tool.id}
+                                id={optId}
                                 type="button"
+                                data-active={isHighlighted || undefined}
+                                onMouseEnter={() => setActiveOptionIndex(optIdx)}
                                 onClick={() => {
                                   closeOverlay()
                                   onRunTool(tool)
                                 }}
-                                className="mp-tile h-7 px-2.5 inline-flex items-center gap-1.5 text-xs text-[var(--fg-primary)] cursor-pointer"
+                                className={cn(
+                                  'mp-tile h-7 px-2.5 inline-flex items-center gap-1.5 text-xs text-[var(--fg-primary)] cursor-pointer',
+                                  isHighlighted && 'is-selected',
+                                )}
                               >
-                                <Icon className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                                <Icon className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                                 <span>{tool.label}</span>
                               </button>
                             )
@@ -957,54 +1135,61 @@ function NavbarInlineSearch({
                   </div>
                 )}
 
-                {/* 4. 底部独立区块：站点资源（带选站按钮，点此才跳 /resource） */}
+                {/* 4. 底部独立区块：站点资源（主触发与选站按钮平级，零 role="option" 嵌套 button） */}
                 <div className="space-y-0.5 pt-2 border-t border-[var(--border-subtle)]">
                   <div className="px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-[var(--fg-muted)]">
                     站点资源
                   </div>
-                  <div
-                    role="option"
-                    tabIndex={0}
-                    aria-selected={false}
-                    onClick={() => goSiteResourceSearch()}
-                    onKeyDown={e => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault()
-                        goSiteResourceSearch()
-                      }
-                    }}
-                    className="rounded-[9px] px-2.5 py-2 flex items-center justify-between gap-2 hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span className="h-7 w-7 rounded-[7px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] flex items-center justify-center shrink-0">
-                        <Search className="h-3.5 w-3.5" />
-                      </span>
-                      <div className="min-w-0">
-                        <div className="text-[13px] font-medium text-[var(--fg-primary)] truncate">
-                          搜索站点资源
-                        </div>
-                        <div className="text-[11px] text-[var(--fg-muted)] truncate">
-                          搜索 <span className="text-[var(--accent-primary)] font-medium">{trimmedQuery}</span>{' '}
-                          相关资源
-                          {siteSelection.sites && siteSelection.sites.length > 0
-                            ? ` · 已选 ${siteSelection.sites.length} 站`
-                            : ''}
-                        </div>
+                  {(() => {
+                    const optId = 'navbar-search-opt-site-resource'
+                    const optIdx = optionIndexById.get(optId) ?? -1
+                    const isHighlighted = activeOptionIndex === optIdx
+                    return (
+                      <div
+                        onMouseEnter={() => setActiveOptionIndex(optIdx)}
+                        className={cn(
+                          'rounded-[9px] px-2.5 py-2 flex items-center justify-between gap-2 transition-colors',
+                          isHighlighted ? 'bg-[var(--tile-hover-bg)]' : 'hover:bg-[var(--tile-hover-bg)]',
+                        )}
+                      >
+                        <button
+                          id={optId}
+                          type="button"
+                          role="option"
+                          aria-selected={isHighlighted}
+                          onClick={() => goSiteResourceSearch()}
+                          className="flex-1 min-w-0 flex items-center gap-2.5 text-left cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] rounded-[6px]"
+                        >
+                          <span className="h-7 w-7 rounded-[7px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] flex items-center justify-center shrink-0">
+                            <Search className="h-3.5 w-3.5" />
+                          </span>
+                          <span className="min-w-0 block">
+                            <span className="block text-[13px] font-medium text-[var(--fg-primary)] truncate">
+                              搜索站点资源
+                            </span>
+                            <span className="block text-[11px] text-[var(--fg-muted)] truncate">
+                              搜索 <span className="text-[var(--accent-text)] font-medium">{trimmedQuery}</span>{' '}
+                              相关资源
+                              {siteSelection.sites && siteSelection.sites.length > 0
+                                ? ` · 已选 ${siteSelection.sites.length} 站`
+                                : ''}
+                            </span>
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setDropdownOpen(false)
+                            setSiteDialogOpen(true)
+                          }}
+                          className="h-[24px] px-2.5 rounded-[7px] bg-[var(--accent-soft)] text-[var(--accent-text)] hover:brightness-110 text-[11.5px] font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer transition-[background-color,color,filter]"
+                        >
+                          <SlidersHorizontal className="h-3 w-3" />
+                          <span>选站</span>
+                        </button>
                       </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={e => {
-                        e.stopPropagation()
-                        setDropdownOpen(false)
-                        setSiteDialogOpen(true)
-                      }}
-                      className="h-[24px] px-2.5 rounded-[7px] bg-[var(--accent-soft)] text-[var(--accent-primary)] hover:brightness-110 text-[11.5px] font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer transition-all"
-                    >
-                      <SlidersHorizontal className="h-3 w-3" />
-                      <span>选站</span>
-                    </button>
-                  </div>
+                    )
+                  })()}
                 </div>
               </>
             ) : (
@@ -1023,33 +1208,46 @@ function NavbarInlineSearch({
                       </button>
                     </div>
                     <div className="flex flex-wrap gap-1.5">
-                      {recentSearches.map(term => (
-                        <span
-                          key={term}
-                          className="inline-flex items-center gap-1 h-7 pl-2.5 pr-1.5 rounded-[7px] bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-xs text-[var(--fg-primary)]"
-                        >
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setQuery(term)
-                              setDropdownOpen(true)
-                              inputRef.current?.focus()
-                            }}
-                            className="inline-flex items-center gap-1.5 cursor-pointer"
+                      {recentSearches.map((term, idx) => {
+                        const optId = `navbar-search-opt-recent-${idx}`
+                        const optIdx = optionIndexById.get(optId) ?? -1
+                        const isHighlighted = activeOptionIndex === optIdx
+                        return (
+                          <span
+                            key={term}
+                            onMouseEnter={() => setActiveOptionIndex(optIdx)}
+                            className={cn(
+                              'inline-flex items-center gap-1 h-7 pl-2.5 pr-1.5 rounded-[7px] text-xs text-[var(--fg-primary)]',
+                              isHighlighted
+                                ? 'bg-[var(--tile-hover-bg)] ring-1 ring-[var(--border-hairline)]'
+                                : 'bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)]',
+                            )}
                           >
-                            <Clock className="h-3 w-3 text-[var(--fg-muted)]" />
-                            <span>{term}</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => removeRecent(term)}
-                            aria-label={`移除 ${term}`}
-                            className="p-0.5 rounded text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
-                          >
-                            <X className="h-3 w-3" />
-                          </button>
-                        </span>
-                      ))}
+                            <button
+                              id={optId}
+                              type="button"
+                              data-active={isHighlighted || undefined}
+                              onClick={() => {
+                                setQuery(term)
+                                setDropdownOpen(true)
+                                inputRef.current?.focus()
+                              }}
+                              className="inline-flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <Clock className="h-3 w-3 text-[var(--fg-muted)]" />
+                              <span>{term}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => removeRecent(term)}
+                              aria-label={`移除 ${term}`}
+                              className="p-0.5 rounded text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </span>
+                        )
+                      })}
                     </div>
                   </div>
                 )}
@@ -1058,23 +1256,25 @@ function NavbarInlineSearch({
                 <div className="space-y-2 p-1">
                   <div className="px-1 text-[11.5px] font-medium text-[var(--fg-muted)]">常用入口</div>
                   <div className="grid grid-cols-3 gap-1.5">
-                    {[
-                      { to: '/recommend', label: '推荐', icon: Star },
-                      { to: '/discover', label: '探索', icon: Compass },
-                      { to: '/subscribe/tv', label: '剧集订阅', icon: Tv },
-                      { to: '/downloads', label: '下载管理', icon: Download },
-                      { to: '/history', label: '媒体整理', icon: Clapperboard },
-                      { to: '/cloud', label: '云盘 STRM', icon: Cloud },
-                    ].map(entry => {
+                    {quickEntries.map(entry => {
                       const Icon = entry.icon
+                      const optId = `navbar-search-opt-entry-${entry.to.replace(/[^a-z0-9]/gi, '-')}`
+                      const optIdx = optionIndexById.get(optId) ?? -1
+                      const isHighlighted = activeOptionIndex === optIdx
                       return (
                         <button
                           key={entry.to}
+                          id={optId}
                           type="button"
+                          data-active={isHighlighted || undefined}
+                          onMouseEnter={() => setActiveOptionIndex(optIdx)}
                           onClick={() => goMenuPage(entry.to)}
-                          className="mp-tile px-2.5 py-2 flex items-center gap-2 text-xs text-[var(--fg-primary)] cursor-pointer"
+                          className={cn(
+                            'mp-tile px-2.5 py-2 flex items-center gap-2 text-xs text-[var(--fg-primary)] cursor-pointer',
+                            isHighlighted && 'is-selected',
+                          )}
                         >
-                          <Icon className="h-3.5 w-3.5 text-[var(--accent-primary)] shrink-0" />
+                          <Icon className="h-3.5 w-3.5 text-[var(--accent-text)] shrink-0" />
                           <span className="truncate">{entry.label}</span>
                         </button>
                       )
@@ -1370,7 +1570,7 @@ function NotificationPopover({
                             <ChevronDown
                               className={cn(
                                 'h-3 w-3 text-[var(--fg-muted)] transition-transform duration-150',
-                                expanded && 'rotate-180 text-[var(--accent-primary)]',
+                                expanded && 'rotate-180 text-[var(--accent-text)]',
                               )}
                             />
                           )}
@@ -1441,7 +1641,7 @@ function AboutModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v: b
       <DialogContent size="sm">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <Info className="h-4 w-4 text-[var(--accent-primary)]" />
+            <Info className="h-4 w-4 text-[var(--accent-text)]" />
             关于 MoviePilot NEO
           </DialogTitle>
         </DialogHeader>
@@ -1471,7 +1671,7 @@ function AboutModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v: b
               href="https://github.com/4Nest/moviepilot-neo"
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 text-[var(--accent-primary)] hover:underline"
+              className="inline-flex items-center gap-1 text-[var(--accent-text)] hover:underline"
             >
               <span>4Nest/moviepilot-neo</span>
               <ExternalLink className="h-3 w-3" />
@@ -1545,7 +1745,7 @@ function CustomCssModal({
       <DialogContent size="lg">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <Code2 className="h-4 w-4 text-[var(--accent-primary)]" />
+            <Code2 className="h-4 w-4 text-[var(--accent-text)]" />
             自定义 CSS
           </DialogTitle>
           <DialogDescription>输入自定义样式表即时预览，保存后持久化至当前账号配置</DialogDescription>
@@ -1643,7 +1843,7 @@ function SiteAuthQuickModal({ open, onOpenChange }: { open: boolean; onOpenChang
       <DialogContent size="sm">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <KeyRound className="h-4 w-4 text-[var(--accent-primary)]" />
+            <KeyRound className="h-4 w-4 text-[var(--accent-text)]" />
             站点认证
           </DialogTitle>
         </DialogHeader>
@@ -1700,9 +1900,25 @@ function HorizontalNavBar({ containerTrackClass }: { containerTrackClass: string
   const location = useLocation()
   const navigate = useNavigate()
   const [openGroupId, setOpenGroupId] = useState<string | null>(null)
+  const triggerRefs = useRef<Record<string, HTMLButtonElement | null>>({})
+
+  // 按 Escape 关闭当前展开的分组下拉，并将焦点归还至触发按钮
+  useEffect(() => {
+    if (!openGroupId) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        const closingId = openGroupId
+        setOpenGroupId(null)
+        triggerRefs.current[closingId]?.focus()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [openGroupId])
 
   return (
-    <div className="hidden xl:block bg-[var(--bg-canvas)] border-b border-[var(--border-subtle)]">
+    <nav aria-label="主导航" className="hidden xl:block bg-[var(--bg-canvas)] border-b border-[var(--border-subtle)]">
       <div className={cn(containerTrackClass, 'h-[48px] flex items-center gap-1')}>
         {NAV_GROUPS.map(group => {
           const groupActive = group.items.some(item => isNavItemActive(item, location.pathname))
@@ -1719,13 +1935,13 @@ function HorizontalNavBar({ containerTrackClass }: { containerTrackClass: string
                       to={item.to}
                       end={item.exact}
                       className={cn(
-                        'h-[34px] px-3 rounded-[8px] inline-flex items-center gap-2 text-[13px] border transition-all',
+                        'h-[34px] px-3 rounded-[8px] inline-flex items-center gap-2 text-[13px] border transition-[background-color,color,border-color,box-shadow]',
                         active
                           ? 'bg-[var(--mp-nav-pill-active-bg)] text-[var(--fg-primary)] font-semibold border-[var(--mp-nav-pill-active-border)] [box-shadow:var(--mp-nav-pill-active-shadow)]'
                           : 'border-transparent text-[var(--fg-secondary)] hover:bg-[var(--tile-bg)] hover:text-[var(--fg-primary)]',
                       )}
                     >
-                      <Icon className={cn('h-4 w-4', active ? 'text-[var(--accent-primary)]' : 'text-[var(--fg-muted)]')} />
+                      <Icon className={cn('h-4 w-4', active ? 'text-[var(--accent-text)]' : 'text-[var(--fg-muted)]')} />
                       <span>{item.label}</span>
                     </NavLink>
                   )
@@ -1736,6 +1952,7 @@ function HorizontalNavBar({ containerTrackClass }: { containerTrackClass: string
 
           const GroupIcon = group.items[0].icon
           const isOpen = openGroupId === group.id
+          const menuId = `horizontal-nav-menu-${group.id}`
 
           return (
             <div
@@ -1743,19 +1960,32 @@ function HorizontalNavBar({ containerTrackClass }: { containerTrackClass: string
               className="relative"
               onMouseEnter={() => setOpenGroupId(group.id)}
               onMouseLeave={() => setOpenGroupId(curr => (curr === group.id ? null : curr))}
+              onKeyDown={e => {
+                if (e.key === 'Escape' && isOpen) {
+                  e.preventDefault()
+                  setOpenGroupId(null)
+                  triggerRefs.current[group.id]?.focus()
+                }
+              }}
             >
               <button
+                ref={el => {
+                  triggerRefs.current[group.id] = el
+                }}
                 type="button"
+                aria-expanded={isOpen}
+                aria-haspopup="menu"
+                aria-controls={isOpen ? menuId : undefined}
                 onClick={() => setOpenGroupId(curr => (curr === group.id ? null : group.id))}
                 className={cn(
-                  'h-[34px] px-3 rounded-[8px] inline-flex items-center gap-1.5 text-[13px] border transition-all cursor-pointer',
+                  'h-[34px] px-3 rounded-[8px] inline-flex items-center gap-1.5 text-[13px] border transition-[background-color,color,border-color,box-shadow] cursor-pointer',
                   groupActive
                     ? 'bg-[var(--mp-nav-pill-active-bg)] text-[var(--fg-primary)] font-semibold border-[var(--mp-nav-pill-active-border)] [box-shadow:var(--mp-nav-pill-active-shadow)]'
                     : 'border-transparent text-[var(--fg-secondary)] hover:bg-[var(--tile-bg)] hover:text-[var(--fg-primary)]',
                 )}
               >
                 <GroupIcon
-                  className={cn('h-4 w-4', groupActive ? 'text-[var(--accent-primary)]' : 'text-[var(--fg-muted)]')}
+                  className={cn('h-4 w-4', groupActive ? 'text-[var(--accent-text)]' : 'text-[var(--fg-muted)]')}
                 />
                 <span>{group.label}</span>
                 <ChevronDown className={cn('h-3.5 w-3.5 text-[var(--fg-muted)] transition-transform', isOpen && 'rotate-180')} />
@@ -1763,7 +1993,12 @@ function HorizontalNavBar({ containerTrackClass }: { containerTrackClass: string
 
               {isOpen && (
                 <div className="absolute left-0 top-full pt-1.5 z-50">
-                  <div className="min-w-[180px] rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] p-1.5 space-y-0.5">
+                  <div
+                    id={menuId}
+                    role="menu"
+                    aria-label={`${group.label}导航菜单`}
+                    className="min-w-[180px] rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] p-1.5 space-y-0.5"
+                  >
                     {group.items.map(item => {
                       const Icon = item.icon
                       const active = isNavItemActive(item, location.pathname)
@@ -1771,6 +2006,7 @@ function HorizontalNavBar({ containerTrackClass }: { containerTrackClass: string
                         <button
                           key={item.to}
                           type="button"
+                          role="menuitem"
                           onClick={() => {
                             setOpenGroupId(null)
                             navigate(item.to)
@@ -1778,7 +2014,7 @@ function HorizontalNavBar({ containerTrackClass }: { containerTrackClass: string
                           className={cn(
                             'w-full h-[34px] px-2.5 rounded-[8px] flex items-center gap-2.5 text-[13px] transition-colors cursor-pointer',
                             active
-                              ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] font-medium'
+                              ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
                               : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
                           )}
                         >
@@ -1794,11 +2030,11 @@ function HorizontalNavBar({ containerTrackClass }: { containerTrackClass: string
           )
         })}
       </div>
-    </div>
+    </nav>
   )
 }
 
-export function AppShell() {
+export function AppShell({ requireAuth = false }: { requireAuth?: boolean } = {}) {
   const navigate = useNavigate()
   const location = useLocation()
 
@@ -1829,6 +2065,7 @@ export function AppShell() {
 
   const token = useAuthStore(s => s.token)
   const user = useAuthStore(s => s.user)
+  const hydrated = useAuthStore(s => s.hydrated)
   const resetSession = useAuthStore(s => s.resetSession)
   const isAuthRoute = location.pathname === '/login' || location.pathname.startsWith('/login/')
   const isAuthenticated = !isAuthRoute && Boolean(token || user)
@@ -2087,8 +2324,17 @@ export function AppShell() {
     themePreference === 'system' ? '自动' : themePreference === 'light' ? '浅色' : '暗色'
   } · ${navLayout === 'horizontal' ? '水平' : isCollapsed ? '折叠' : '垂直'}`
 
-  const renderSidebarNavItems = (collapsed: boolean, onSelectItem?: () => void) => (
-    <nav className="flex-1 min-h-0 overflow-y-auto pt-1.5 pb-4">
+  const currentPageLabel = useMemo(() => resolveCurrentPageLabel(location.pathname), [location.pathname])
+  const showDesktopCollapsedAnchor = !isHorizontalDesktop && !isForcedMobile && isCollapsed
+
+  // 未登录首屏零 401 门卫：在渲染受保护子路由与运行期轮询查询前直接重定向至 /login
+  if (requireAuth && !isAuthenticated) {
+    if (!hydrated) return null
+    return <Navigate to="/login" replace state={{ from: `${location.pathname}${location.search}` }} />
+  }
+
+  const renderSidebarNavItems = (collapsed: boolean, onSelectItem?: () => void, navLabel = '主导航') => (
+    <nav aria-label={navLabel} className="flex-1 min-h-0 overflow-y-auto pt-1.5 pb-4">
       {NAV_GROUPS.map((group, groupIdx) => (
         <div key={group.id}>
           {group.label &&
@@ -2119,7 +2365,7 @@ export function AppShell() {
                   title={collapsed ? item.label : undefined}
                   aria-label={collapsed ? item.label : undefined}
                   className={cn(
-                    'group h-[33px] mx-[10px] px-[10px] rounded-[8px] flex items-center text-[13.5px] font-medium border transition-all duration-150',
+                    'group h-[33px] mx-[10px] px-[10px] rounded-[8px] flex items-center text-[13.5px] font-medium border transition-[background-color,color,border-color,box-shadow] duration-150',
                     collapsed && 'justify-center px-0',
                     active
                       ? 'bg-[var(--mp-nav-pill-active-bg)] text-[var(--fg-primary)] font-semibold border-[var(--mp-nav-pill-active-border)] [box-shadow:var(--mp-nav-pill-active-shadow)]'
@@ -2130,7 +2376,7 @@ export function AppShell() {
                     className={cn(
                       'h-[17px] w-[17px] shrink-0 transition-colors',
                       !collapsed && 'mr-[10px]',
-                      active ? 'text-[var(--accent-primary)]' : 'text-[var(--fg-muted)] group-hover:text-[var(--fg-secondary)]',
+                      active ? 'text-[var(--accent-text)]' : 'text-[var(--fg-muted)] group-hover:text-[var(--fg-secondary)]',
                     )}
                   />
                   {!collapsed && <span className="truncate">{item.label}</span>}
@@ -2151,6 +2397,14 @@ export function AppShell() {
   return (
     <TooltipProvider delayDuration={200}>
     <div className={cn('min-h-dvh flex bg-[var(--bg-canvas)] text-[var(--fg-primary)]', sidebarOffsetClass)}>
+      {/* 键盘无障碍 Skip-to-content 链接：Tab 聚焦立即可见，回车直达主内容区 */}
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-[var(--z-system)] focus:px-3 focus:py-2 focus:rounded-[8px] focus:bg-[var(--bg-elevated)] focus:text-[var(--fg-primary)] focus:border focus:border-[var(--accent-primary)] focus:text-xs focus:font-medium focus:[box-shadow:var(--overlay-shadow)]"
+      >
+        跳至主内容
+      </a>
+
       {/* 桌面固定左侧边栏（垂直/折叠布局，自动模式 >=1280px 展示，桌面模式常驻，移动模式隐藏） */}
       {!isHorizontalDesktop && !isForcedMobile && (
         <aside
@@ -2165,7 +2419,7 @@ export function AppShell() {
             <Link to="/" className="inline-flex items-center justify-center gap-[9px] text-[var(--fg-primary)]">
               <NeoLogoMark
                 className={cn(
-                  'shrink-0 transition-all',
+                  'shrink-0 transition-[width,height]',
                   isCollapsed ? 'h-[30px] w-[30px]' : 'h-[28px] w-[28px]',
                 )}
               />
@@ -2175,7 +2429,7 @@ export function AppShell() {
             </Link>
           </div>
 
-          {renderSidebarNavItems(isCollapsed)}
+          {renderSidebarNavItems(isCollapsed, undefined, '主导航')}
 
           {/* 底部 .nav-collapse-footer 折叠键 */}
           <div
@@ -2229,7 +2483,7 @@ export function AppShell() {
                 </button>
               </IconTooltip>
             </div>
-            {renderSidebarNavItems(false, () => setOverlayNavOpen(false))}
+            {renderSidebarNavItems(false, () => setOverlayNavOpen(false), '侧边导航')}
           </aside>
         </div>
       )}
@@ -2277,14 +2531,37 @@ export function AppShell() {
                 </Link>
               )}
 
+              {/* 桌面侧栏折叠态紧凑当前页名称锚点（移动端由页面 h1/HeaderTab 承载，避免 390px 顶栏单字截断） */}
+              {showDesktopCollapsedAnchor && (
+                <div
+                  data-testid="navbar-current-page"
+                  className={cn(
+                    'items-center gap-2 min-w-0 shrink-0',
+                    isForcedDesktop ? 'inline-flex' : 'hidden xl:inline-flex',
+                  )}
+                >
+                  <span className="text-[13px] font-semibold text-[var(--fg-primary)] truncate max-w-[140px]">
+                    {currentPageLabel}
+                  </span>
+                  <span aria-hidden="true" className="h-4 w-px bg-[var(--border-hairline)] shrink-0" />
+                </div>
+              )}
+
               {/* 原生行内凹槽搜索栏（聚焦下拉卡，含 ⌘K 直达工具） */}
               <NavbarInlineSearch onRunTool={runShortcutTool} />
             </div>
 
-            {/* 顶栏右侧动作区：带文字标签「工具」下拉 + 实时日志 + 隐私模式 + 通知中心 + 用户头像菜单 */}
+            {/* 顶栏右侧动作区：带文字标签「工具」下拉 | 实时日志 + 隐私模式 + 通知中心 + 用户头像菜单 */}
             <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
               {/* 1. 「工具」下拉与自定义固定图标（桌面端外显全部 Pin，移动端外显前 2 个 Pin + 工具扳手菜单） */}
               <ShortcutToolsMenu onRunTool={runShortcutTool} className="inline-flex" />
+
+              {/* 快捷工具与系统状态图标组之间的 1px 竖向发丝分隔线 */}
+              <span
+                aria-hidden="true"
+                data-testid="navbar-tools-divider"
+                className="h-4 w-px bg-[var(--border-hairline)] mx-0.5 shrink-0"
+              />
 
               {/* 2. 实时日志弹窗 */}
               <IconTooltip label="实时日志">
@@ -2321,7 +2598,7 @@ export function AppShell() {
                   className={cn(
                     'relative h-10 w-10 sm:h-[34px] sm:w-[34px] rounded-[8px] inline-flex items-center justify-center transition-colors cursor-pointer',
                     privacyMode
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)] ring-1 ring-[color-mix(in_srgb,var(--accent-primary)_35%,transparent)]'
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] ring-1 ring-[color-mix(in_srgb,var(--accent-primary)_35%,transparent)]'
                       : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
                   )}
                 >
@@ -2355,7 +2632,7 @@ export function AppShell() {
                       type="button"
                       title="用户菜单"
                       aria-label="用户菜单"
-                      className="ml-0.5 h-10 w-10 sm:h-[34px] sm:w-[34px] rounded-full flex items-center justify-center hover:ring-2 hover:ring-[var(--border-strong)] transition-all cursor-pointer"
+                      className="ml-0.5 h-10 w-10 sm:h-[34px] sm:w-[34px] rounded-full flex items-center justify-center hover:ring-2 hover:ring-[var(--border-strong)] transition-shadow cursor-pointer"
                     >
                       {user?.avatar && !avatarFailed ? (
                         <img
@@ -2365,7 +2642,7 @@ export function AppShell() {
                           className="h-[32px] w-[32px] rounded-full object-cover border border-[var(--mp-hairline)] mp-privacy-media"
                         />
                       ) : (
-                        <span className="h-[32px] w-[32px] rounded-full bg-[var(--accent-soft)] text-[var(--accent-primary)] border border-[var(--mp-hairline)] text-xs font-semibold flex items-center justify-center mp-privacy">
+                        <span className="h-[32px] w-[32px] rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] border border-[var(--mp-hairline)] text-xs font-semibold flex items-center justify-center mp-privacy">
                           {(user?.nickname || user?.name || 'A').slice(0, 1).toUpperCase()}
                         </span>
                       )}
@@ -2383,7 +2660,7 @@ export function AppShell() {
                         className="h-[40px] w-[40px] rounded-full object-cover border border-[var(--mp-hairline)] shrink-0 mp-privacy-media"
                       />
                     ) : (
-                      <span className="h-[40px] w-[40px] rounded-full bg-[var(--accent-soft)] text-[var(--accent-primary)] text-sm font-semibold flex items-center justify-center shrink-0 mp-privacy">
+                      <span className="h-[40px] w-[40px] rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] text-sm font-semibold flex items-center justify-center shrink-0 mp-privacy">
                         {(user?.nickname || user?.name || 'A').slice(0, 1).toUpperCase()}
                       </span>
                     )}
@@ -2430,7 +2707,7 @@ export function AppShell() {
                             type="button"
                             onClick={() => handleUIModeChange(mode.id)}
                             className={cn(
-                              'h-[24px] rounded-[6px] text-[11.5px] transition-all cursor-pointer border',
+                              'h-[24px] rounded-[6px] text-[11.5px] transition-[background-color,color,border-color,box-shadow] cursor-pointer border',
                               active
                                 ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
                                 : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
@@ -2444,7 +2721,7 @@ export function AppShell() {
                   </div>
                   <DropdownMenuItem onSelect={() => setCustomizerOpen(true)} className="justify-between mt-0.5">
                     <span className="inline-flex items-center gap-2">
-                      <Palette className="h-4 w-4 text-[var(--accent-primary)]" />
+                      <Palette className="h-4 w-4 text-[var(--accent-text)]" />
                       <span>主题外观</span>
                     </span>
                     <span className="text-[11px] text-[var(--fg-muted)]">{appearanceSummary}</span>
@@ -2464,7 +2741,7 @@ export function AppShell() {
                   </DropdownMenuItem>
                   {showSetupWizardEntry && (
                     <DropdownMenuItem onSelect={() => navigate('/setup')}>
-                      <Wand2 className="h-4 w-4 text-[var(--accent-primary)]" />
+                      <Wand2 className="h-4 w-4 text-[var(--accent-text)]" />
                       初始化向导
                     </DropdownMenuItem>
                   )}
@@ -2500,9 +2777,11 @@ export function AppShell() {
 
         {/* 主内容区：与顶栏及 HeaderTab 严格同轨对齐，并保留左右横屏安全区不被 px 覆盖 */}
         <main
+          id="main-content"
+          tabIndex={-1}
           className={cn(
             containerTrackClass,
-            'flex-1 py-5 lg:py-[22px]',
+            'flex-1 py-5 lg:py-[22px] focus:outline-none',
             isForcedMobile
               ? 'pl-[calc(1rem+var(--safe-left))] pr-[calc(1rem+var(--safe-right))] pb-[calc(5.75rem+var(--safe-bottom))]'
               : cn(
@@ -2541,7 +2820,7 @@ export function AppShell() {
                 className={cn(
                   'h-[46px] rounded-[10px] flex flex-col items-center justify-center gap-0.5 text-[11px] border transition-colors',
                   active
-                    ? 'bg-[var(--accent-soft)] border-[color-mix(in_srgb,var(--accent-primary)_18%,transparent)] text-[var(--accent-primary)] font-semibold'
+                    ? 'bg-[var(--accent-soft)] border-[color-mix(in_srgb,var(--accent-primary)_18%,transparent)] text-[var(--accent-text)] font-semibold'
                     : 'border-transparent text-[var(--fg-muted)]',
                 )}
               >
@@ -2560,7 +2839,7 @@ export function AppShell() {
                 className={cn(
                   'h-[46px] rounded-[10px] flex flex-col items-center justify-center gap-0.5 text-[11px] border transition-colors cursor-pointer',
                   moreActive
-                    ? 'bg-[var(--accent-soft)] border-[color-mix(in_srgb,var(--accent-primary)_18%,transparent)] text-[var(--accent-primary)] font-semibold'
+                    ? 'bg-[var(--accent-soft)] border-[color-mix(in_srgb,var(--accent-primary)_18%,transparent)] text-[var(--accent-text)] font-semibold'
                     : 'border-transparent text-[var(--fg-muted)]',
                 )}
               >
@@ -2764,7 +3043,7 @@ export function AppShell() {
           className="fixed inset-0 z-[var(--z-system)] bg-[var(--overlay-scrim)] flex items-center justify-center p-4"
         >
           <div className="w-full max-w-xs rounded-[14px] bg-[var(--bg-surface)] border border-[var(--border-strong)] [box-shadow:var(--overlay-shadow)] p-6 text-center space-y-3">
-            <Loader2 className="h-7 w-7 animate-spin text-[var(--accent-primary)] mx-auto" />
+            <Loader2 className="h-7 w-7 animate-spin text-[var(--accent-text)] mx-auto" />
             <div className="text-[14px] font-semibold text-[var(--fg-primary)]">系统重启中</div>
             <p className="text-xs text-[var(--fg-muted)]">正在轮询服务健康探针，恢复后自动重新加载...</p>
             <Button size="xs" variant="ghost" onClick={() => window.location.reload()}>

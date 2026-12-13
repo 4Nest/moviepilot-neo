@@ -281,7 +281,7 @@ function RecognizeModal({
       <DialogContent className="max-w-[65rem]">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <ScanText className="h-4 w-4 text-[var(--accent-primary)]" />
+            <ScanText className="h-4 w-4 text-[var(--accent-text)]" />
             名称识别
           </DialogTitle>
           <DialogDescription>输入标题或文件名并可叠加临时识别词，实时查看 NeoLex v2 解析与整理路径预览</DialogDescription>
@@ -330,7 +330,7 @@ function RecognizeModal({
                     <button
                       type="button"
                       onClick={onOpenWords}
-                      className="text-[11.5px] font-medium text-[var(--accent-primary)] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                      className="text-[11.5px] font-medium text-[var(--accent-text)] hover:underline inline-flex items-center gap-1 cursor-pointer"
                     >
                       <BookText className="h-3 w-3" />
                       <span>打开词表</span>
@@ -486,7 +486,7 @@ function RecognizeModal({
                   {/* 3. 识别前后对比与命中识别词 */}
                   <Well padding="sm" className="space-y-2 text-xs">
                     <div className="font-semibold text-[var(--fg-primary)] flex items-center gap-1.5">
-                      <Tag className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                      <Tag className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                       <span>识别前后对比</span>
                     </div>
                     <div className="space-y-1.5 font-mono text-[11.5px]">
@@ -508,7 +508,7 @@ function RecognizeModal({
                           {appliedWords.map((w, idx) => (
                             <span
                               key={`${w}-${idx}`}
-                              className="inline-flex items-center px-2 py-0.5 rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-primary)] font-mono text-[11px]"
+                              className="inline-flex items-center px-2 py-0.5 rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] font-mono text-[11px]"
                             >
                               {w}
                             </span>
@@ -781,7 +781,7 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
       <DialogContent size="lg">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <BookText className="h-4 w-4 text-[var(--accent-primary)]" />
+            <BookText className="h-4 w-4 text-[var(--accent-text)]" />
             自定义词表
           </DialogTitle>
           <DialogDescription>6 大词表分区修改后实时热更新至 NeoLex v2 词法与整理引擎，无需重启</DialogDescription>
@@ -913,7 +913,7 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
                                   className={cn(
                                     'h-6 px-2 rounded-[6px] text-[11px] border transition-colors cursor-pointer',
                                     checked
-                                      ? 'bg-[var(--accent-soft)] border-[color-mix(in_srgb,var(--accent-primary)_40%,transparent)] text-[var(--accent-primary)] font-medium'
+                                      ? 'bg-[var(--accent-soft)] border-[color-mix(in_srgb,var(--accent-primary)_40%,transparent)] text-[var(--accent-text)] font-medium'
                                       : 'bg-[var(--tile-bg)] border-transparent text-[var(--fg-muted)] hover:text-[var(--fg-primary)]',
                                   )}
                                 >
@@ -936,7 +936,7 @@ function CustomWordsModal({ open, onOpenChange }: { open: boolean; onOpenChange:
                     <button
                       type="button"
                       onClick={() => setSyntaxHelpOpen(v => !v)}
-                      className="inline-flex items-center gap-1 text-xs text-[var(--accent-primary)] hover:underline cursor-pointer"
+                      className="inline-flex items-center gap-1 text-xs text-[var(--accent-text)] hover:underline cursor-pointer"
                     >
                       <HelpCircle className="h-3.5 w-3.5" />
                       <span>{syntaxHelpOpen ? '收起语法说明' : '语法说明'}</span>
@@ -1094,7 +1094,7 @@ function RuleTestModal({ open, onOpenChange }: { open: boolean; onOpenChange: (v
       <DialogContent size="lg">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <FlaskConical className="h-4 w-4 text-[var(--accent-primary)]" />
+            <FlaskConical className="h-4 w-4 text-[var(--accent-text)]" />
             过滤规则测试
           </DialogTitle>
           <DialogDescription>验证单条种子标题在 L1-L3 结构化过滤与优先级打分引擎中的裁决账单</DialogDescription>
@@ -1242,7 +1242,7 @@ function SchedulerModal({ open, onOpenChange }: { open: boolean; onOpenChange: (
       <DialogContent size="md">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <Clock className="h-4 w-4 text-[var(--accent-primary)]" />
+            <Clock className="h-4 w-4 text-[var(--accent-text)]" />
             定时服务
           </DialogTitle>
           <DialogDescription>查看当前全部调度作业并按需手动立即触发</DialogDescription>
@@ -1343,7 +1343,7 @@ function SystemHealthModal({
       <DialogContent size="md">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
-            <Activity className="h-4 w-4 text-[var(--accent-primary)]" />
+            <Activity className="h-4 w-4 text-[var(--accent-text)]" />
             系统健康与模块自检
           </DialogTitle>
         </DialogHeader>

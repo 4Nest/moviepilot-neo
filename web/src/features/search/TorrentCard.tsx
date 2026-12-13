@@ -445,12 +445,29 @@ export function TorrentCard({
     onDownload(ctx)
   }
 
+  const handleCardKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return
+    if (
+      e.target !== e.currentTarget &&
+      e.target instanceof HTMLElement &&
+      e.target.closest('button, a, input, select, textarea, [role="button"], [role="checkbox"], [role="switch"]')
+    ) {
+      return
+    }
+    e.preventDefault()
+    handleCardClick()
+  }
+
   return (
     <div className="mp-hover-area h-full">
       <div
+        role="button"
+        tabIndex={0}
+        aria-label={batchMode ? `选择资源：${mediaTitle}` : `下载资源：${mediaTitle}`}
         onClick={handleCardClick}
+        onKeyDown={handleCardKeyDown}
         className={cn(
-          'mp-hover-lift relative h-full flex flex-col justify-between overflow-hidden rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] transition-colors cursor-pointer',
+          'mp-hover-lift relative h-full flex flex-col justify-between overflow-hidden rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:outline-offset-2',
           rejectedStyle && 'opacity-82',
           isDownloaded && !selected && 'border-[var(--status-ok)]/40',
           batchMode && selected && 'ring-2 ring-[var(--accent-primary)] bg-[var(--accent-soft)]/35',
@@ -812,12 +829,29 @@ export function TorrentRowItem({
     onDownload(ctx)
   }
 
+  const handleRowKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return
+    if (
+      e.target !== e.currentTarget &&
+      e.target instanceof HTMLElement &&
+      e.target.closest('button, a, input, select, textarea, [role="button"], [role="checkbox"], [role="switch"]')
+    ) {
+      return
+    }
+    e.preventDefault()
+    handleRowClick()
+  }
+
   return (
     <div className="mp-hover-area w-full">
       <div
+        role="button"
+        tabIndex={0}
+        aria-label={batchMode ? `选择资源：${mediaTitle}` : `下载资源：${mediaTitle}`}
         onClick={handleRowClick}
+        onKeyDown={handleRowKeyDown}
         className={cn(
-          'mp-hover-lift rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] overflow-hidden cursor-pointer',
+          'mp-hover-lift rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] overflow-hidden cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:outline-offset-2',
           rejectedStyle && 'opacity-82',
           isDownloaded && !selected && 'border-[var(--status-ok)]/40',
           batchMode && selected && 'ring-2 ring-[var(--accent-primary)] bg-[var(--accent-soft)]/35',

@@ -1264,14 +1264,14 @@ export default function DashboardPage() {
               >
                 {/* 编辑态卡片专属顶部控制栏（不遮挡卡片主体内容） */}
                 {editLayout && (
-                  <div className="mb-1.5 px-2 h-8 rounded-[9px] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] flex items-center justify-between gap-2 shrink-0 select-none">
+                  <div className="mb-1.5 px-2 min-h-[34px] py-1 rounded-[9px] bg-[var(--bg-elevated)] border border-[var(--border-subtle)] flex items-center justify-between gap-2 shrink-0 select-none">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <GripVertical className="h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0" />
                       <span className="text-[12px] font-semibold text-[var(--fg-primary)] truncate">{w.label}</span>
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">
-                      {/* 4 档宽度快捷切换 */}
+                      {/* 4 档宽度快捷切换（≥24×24px 符合 WCAG 2.5.8） */}
                       <div className="hidden sm:inline-flex items-center gap-0.5 rounded-[6px] bg-[var(--mp-tab-groove-bg)] p-[2px]">
                         {COL_SPAN_OPTIONS.map(opt => (
                           <button
@@ -1282,7 +1282,7 @@ export default function DashboardPage() {
                               updateWidgetSpan(w.id, opt.value)
                             }}
                             className={cn(
-                              'h-5 px-1.5 rounded-[4px] text-[11px] font-mono tabular-nums cursor-pointer transition-colors',
+                              'h-6 min-w-6 px-1.5 rounded-[4px] text-[11px] font-mono tabular-nums cursor-pointer transition-colors',
                               span === opt.value
                                 ? 'bg-[var(--accent-primary)] text-[var(--accent-fg)] font-semibold'
                                 : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
@@ -1380,12 +1380,12 @@ export default function DashboardPage() {
                       updateWidgetHeight(w.id, null)
                     }}
                     title="按住上下拖拽调节高度，双击恢复自动"
-                    className="group/resize mt-1.5 h-6 px-2 rounded-[7px] hover:bg-[var(--tile-hover-bg)] flex items-center justify-between gap-2 cursor-ns-resize select-none touch-none transition-colors"
+                    className="group/resize mt-1.5 min-h-7 py-0.5 px-2 rounded-[7px] hover:bg-[var(--tile-hover-bg)] flex items-center justify-between gap-2 cursor-ns-resize select-none touch-none transition-colors"
                   >
                     <span className="text-[11px] text-[var(--fg-muted)] shrink-0">高度</span>
                     <span
                       aria-hidden="true"
-                      className="h-[3px] w-10 rounded-full bg-[var(--border-strong)] group-hover/resize:bg-[var(--accent-primary)] group-hover/resize:w-14 transition-all"
+                      className="h-[3px] w-10 rounded-full bg-[var(--border-strong)] group-hover/resize:bg-[var(--accent-primary)] group-hover/resize:w-14 transition-[width,background-color]"
                     />
                     <div
                       className="inline-flex items-center gap-0.5 shrink-0"
@@ -1399,7 +1399,7 @@ export default function DashboardPage() {
                         }}
                         aria-label={`降低 ${w.label} 高度`}
                         title="降低高度 (-32px)"
-                        className="h-5 w-5 rounded-[4px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] cursor-pointer"
+                        className="h-6 w-6 rounded-[4px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] cursor-pointer"
                       >
                         <Minus className="h-3 w-3" />
                       </button>
@@ -1412,7 +1412,7 @@ export default function DashboardPage() {
                         aria-label={hasCustomHeight ? `恢复 ${w.label} 自动高度` : `${w.label} 当前自动高度`}
                         title={hasCustomHeight ? '点击恢复自动高度' : '当前自动高度'}
                         className={cn(
-                          'h-5 min-w-[44px] px-1.5 rounded-[4px] font-mono text-[11px] tabular-nums transition-colors',
+                          'h-6 min-w-[44px] px-1.5 rounded-[4px] font-mono text-[11px] tabular-nums transition-colors',
                           hasCustomHeight
                             ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] hover:bg-[var(--accent-primary)] hover:text-[var(--accent-fg)] cursor-pointer font-semibold'
                             : 'text-[var(--fg-muted)] cursor-default',
@@ -1428,7 +1428,7 @@ export default function DashboardPage() {
                         }}
                         aria-label={`增加 ${w.label} 高度`}
                         title="增加高度 (+32px)"
-                        className="h-5 w-5 rounded-[4px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] cursor-pointer"
+                        className="h-6 w-6 rounded-[4px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] cursor-pointer"
                       >
                         <Plus className="h-3 w-3" />
                       </button>

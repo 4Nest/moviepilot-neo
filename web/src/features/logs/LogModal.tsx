@@ -36,7 +36,7 @@ export function LogModal() {
       >
         <DialogHeader className="px-4 py-3 pr-14 flex flex-row items-center justify-between gap-3">
           <div className="flex items-center gap-2 min-w-0">
-            <FileText className="h-4 w-4 text-[var(--accent-primary)] shrink-0" />
+            <FileText className="h-4 w-4 text-[var(--accent-text)] shrink-0" />
             <DialogTitle className="text-[15px] truncate">实时日志</DialogTitle>
             <Badge tone="accent" className="shrink-0">
               {resolveModalScopeLabel(logModal.scope)}

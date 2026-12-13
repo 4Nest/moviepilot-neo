@@ -117,13 +117,23 @@ export function HeaderTab({
     mountedRef.current = true
   }, [measureIndicator, items.length, slotEl])
 
+  const updateScrollArrows = useCallback(() => {
+    const el = scrollRef.current
+    if (!el) return
+    setCanScrollLeft(el.scrollLeft > 4)
+    setCanScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 4)
+  }, [])
+
   useEffect(() => {
     const el = scrollRef.current
     if (!el || typeof ResizeObserver === 'undefined') return
-    const ro = new ResizeObserver(() => measureIndicator(false))
+    const ro = new ResizeObserver(() => {
+      measureIndicator(false)
+      updateScrollArrows()
+    })
     ro.observe(el)
     return () => ro.disconnect()
-  }, [measureIndicator, slotEl])
+  }, [measureIndicator, updateScrollArrows, slotEl])
 
   useEffect(() => {
     if (inline || typeof document === 'undefined') {
@@ -142,18 +152,20 @@ export function HeaderTab({
     }
   }, [inline])
 
-  const updateScrollArrows = () => {
-    const el = scrollRef.current
-    if (!el) return
-    setCanScrollLeft(el.scrollLeft > 4)
-    setCanScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 4)
-  }
-
   useEffect(() => {
     updateScrollArrows()
     window.addEventListener('resize', updateScrollArrows)
     return () => window.removeEventListener('resize', updateScrollArrows)
-  }, [items.length, slotEl])
+  }, [items.length, slotEl, updateScrollArrows])
+
+  const scrollMaskImage =
+    canScrollLeft && canScrollRight
+      ? 'linear-gradient(to right, transparent 0%, black 24px, black calc(100% - 24px), transparent 100%)'
+      : canScrollRight
+        ? 'linear-gradient(to right, black 0%, black calc(100% - 28px), transparent 100%)'
+        : canScrollLeft
+          ? 'linear-gradient(to right, transparent 0%, black 28px, black 100%)'
+          : undefined
 
   const scrollByDelta = (delta: number) => {
     scrollRef.current?.scrollBy({ left: delta, behavior: 'smooth' })
@@ -202,6 +214,14 @@ export function HeaderTab({
             }
           }}
           role="tablist"
+          style={
+            scrollMaskImage
+              ? {
+                  maskImage: scrollMaskImage,
+                  WebkitMaskImage: scrollMaskImage,
+                }
+              : undefined
+          }
           className="mp-tab-groove mp-no-scrollbar relative inline-flex items-center gap-0.5 overflow-x-auto min-w-0 max-w-full"
         >
           {indicator && (

@@ -73,7 +73,7 @@ const TONE_META: Record<
   },
   accent: {
     Icon: Info,
-    iconClass: 'text-[var(--accent-primary)]',
+    iconClass: 'text-[var(--accent-text)]',
     barClass: 'bg-[var(--accent-primary)]/75',
   },
 }

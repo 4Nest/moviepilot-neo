@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
-import { Calendar, CalendarCheck2, CalendarClock, ChevronDown, Film, Filter, RotateCcw, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, Calendar, CalendarCheck2, CalendarClock, ChevronDown, Film, Filter, RotateCcw, X } from 'lucide-react'
 import {
   Button,
   EmptyState,
@@ -46,22 +46,16 @@ const DISCOVER_SOURCE_TABS: Array<{ value: DiscoverSourceKey; label: string }> =
 ]
 
 /* ==================== TMDB 筛选项 ==================== */
-const TMDB_MOVIE_SORT_OPTIONS = [
-  { value: 'popularity.desc', label: '热度优先' },
-  { value: 'popularity.asc', label: '热度升序' },
-  { value: 'primary_release_date.desc', label: '首映时间' },
-  { value: 'primary_release_date.asc', label: '首映升序' },
-  { value: 'vote_average.desc', label: '评分优先' },
-  { value: 'vote_average.asc', label: '评分升序' },
+const TMDB_MOVIE_SORT_FIELDS = [
+  { value: 'popularity', label: '热度' },
+  { value: 'primary_release_date', label: '首映时间' },
+  { value: 'vote_average', label: '评分' },
 ]
 
-const TMDB_TV_SORT_OPTIONS = [
-  { value: 'popularity.desc', label: '热度优先' },
-  { value: 'popularity.asc', label: '热度升序' },
-  { value: 'first_air_date.desc', label: '首播时间' },
-  { value: 'first_air_date.asc', label: '首播升序' },
-  { value: 'vote_average.desc', label: '评分优先' },
-  { value: 'vote_average.asc', label: '评分升序' },
+const TMDB_TV_SORT_FIELDS = [
+  { value: 'popularity', label: '热度' },
+  { value: 'first_air_date', label: '首播时间' },
+  { value: 'vote_average', label: '评分' },
 ]
 
 const TMDB_MOVIE_GENRE_OPTIONS = [
@@ -471,9 +465,20 @@ export default function DiscoverPage() {
   const [editingSub, setEditingSub] = useState<SubscribeItem | null>(null)
   const [seasonSubTarget, setSeasonSubTarget] = useState<ExtendedMediaItem | null>(null)
 
-  const sortOptions = tmdbType === 'tv' ? TMDB_TV_SORT_OPTIONS : TMDB_MOVIE_SORT_OPTIONS
+  const sortFields = tmdbType === 'tv' ? TMDB_TV_SORT_FIELDS : TMDB_MOVIE_SORT_FIELDS
+  const [sortField, sortDirRaw] = sortBy.split('.')
+  const sortDir: 'desc' | 'asc' = sortDirRaw === 'asc' ? 'asc' : 'desc'
   const genreOptions = tmdbType === 'tv' ? TMDB_TV_GENRE_OPTIONS : TMDB_MOVIE_GENRE_OPTIONS
   const isTmdbDateDesc = sortBy === 'primary_release_date.desc' || sortBy === 'first_air_date.desc'
+
+  const handleTmdbSortFieldChange = (field: string) => {
+    if (field === sortField) return
+    setSortBy(`${field}.desc`)
+  }
+
+  const handleToggleTmdbSortDir = () => {
+    setSortBy(`${sortField}.${sortDir === 'desc' ? 'asc' : 'desc'}`)
+  }
 
   const handleTmdbTypeChange = (nextType: 'movie' | 'tv') => {
     if (nextType === tmdbType) return
@@ -955,14 +960,31 @@ export default function DiscoverPage() {
               ) : undefined
             }
           >
-            {sortOptions.map(opt => (
+            {sortFields.map(opt => (
               <FilterChip
                 key={opt.value}
-                active={sortBy === opt.value}
+                active={sortField === opt.value}
                 label={opt.label}
-                onClick={() => setSortBy(opt.value)}
+                onClick={() => handleTmdbSortFieldChange(opt.value)}
               />
             ))}
+            <span aria-hidden="true" className="h-3.5 w-px bg-[var(--border-subtle)] mx-0.5 shrink-0" />
+            <button
+              type="button"
+              onClick={handleToggleTmdbSortDir}
+              aria-pressed={sortDir === 'asc'}
+              aria-label={sortDir === 'desc' ? '当前降序，点击切换为升序' : '当前升序，点击切换为降序'}
+              title={sortDir === 'desc' ? '切换为升序' : '切换为降序'}
+              className={cn(
+                'h-[26px] px-2 rounded-[6px] border text-[12px] whitespace-nowrap shrink-0 inline-flex items-center gap-1 transition-colors duration-150 cursor-pointer',
+                sortDir === 'asc'
+                  ? 'border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+                  : 'border-[var(--border-hairline)] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
+              )}
+            >
+              {sortDir === 'desc' ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />}
+              <span>{sortDir === 'desc' ? '降序' : '升序'}</span>
+            </button>
           </FilterRow>
 
           {renderCollapsible(
@@ -1329,6 +1351,7 @@ export default function DiscoverPage() {
                 item={item}
                 fallbackSource={source}
                 fallbackType={endpointInfo.fallbackType}
+                headingLevel="h2"
                 subscribed={isMediaInSubscribedSet(item, subscribedKeys)}
                 onSubscribe={handleCardSubscribe}
               />

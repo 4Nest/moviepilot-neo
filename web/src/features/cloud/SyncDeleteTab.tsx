@@ -320,7 +320,7 @@ export function SyncDeleteTab({ records, onRefreshRecords, onDirtyChange }: Sync
         <div className="mp-card overflow-hidden flex flex-col">
           <div className="px-4 py-3 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
-              <Wand2 className="h-4 w-4 text-[var(--accent-primary)] shrink-0" />
+              <Wand2 className="h-4 w-4 text-[var(--accent-text)] shrink-0" />
               <h2 className="text-[14px] font-semibold text-[var(--fg-primary)] truncate">Emby 删片回调（Scripter-X）</h2>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
@@ -457,7 +457,7 @@ export function SyncDeleteTab({ records, onRefreshRecords, onDirtyChange }: Sync
         <div className="mp-card overflow-hidden flex flex-col">
           <div className="px-4 py-3 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2.5">
-              <ShieldAlert className="h-4 w-4 text-[var(--accent-primary)] shrink-0" />
+              <ShieldAlert className="h-4 w-4 text-[var(--accent-text)] shrink-0" />
               <h2 className="text-[14px] font-semibold text-[var(--fg-primary)]">同步删除策略</h2>
               <Switch checked={enabled} onCheckedChange={setEnabled} aria-label="启用同步删除" />
             </div>
@@ -496,7 +496,7 @@ export function SyncDeleteTab({ records, onRefreshRecords, onDirtyChange }: Sync
                         <Check
                           className={cn(
                             'h-3.5 w-3.5 shrink-0',
-                            opt.danger ? 'text-[var(--status-err)]' : 'text-[var(--accent-primary)]',
+                            opt.danger ? 'text-[var(--status-err)]' : 'text-[var(--accent-text)]',
                           )}
                         />
                       )}

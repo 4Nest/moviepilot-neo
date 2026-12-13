@@ -242,6 +242,7 @@ export interface MediaCardProps {
   fallbackType?: string
   subscribed?: boolean
   exists?: boolean
+  headingLevel?: 'h2' | 'h3'
   onSubscribe?: (item: ExtendedMediaItem) => void
   onSearch?: (item: ExtendedMediaItem) => void
   className?: string
@@ -258,10 +259,12 @@ export function MediaCard({
   fallbackType,
   subscribed = false,
   exists = false,
+  headingLevel = 'h3',
   onSubscribe,
   onSearch,
   className,
 }: MediaCardProps) {
+  const HeadingTag = headingLevel
   const navigate = useNavigate()
   const theme = useUIStore(s => s.theme)
   const [imgFailed, setImgFailed] = useState(false)
@@ -424,7 +427,7 @@ export function MediaCard({
           isOverlayVisible
             ? '-translate-y-0.5 border-[var(--border-strong)] [box-shadow:var(--card-hover-shadow)]'
             : 'border-[var(--border-hairline)] [box-shadow:var(--card-shadow)]',
-          showPlaceholder ? (isLightFallback ? 'bg-[#edf0f7]' : 'bg-[#171a24]') : 'bg-[var(--bg-surface)]',
+          showPlaceholder ? (isLightFallback ? 'bg-[var(--bg-sidebar)]' : 'bg-[var(--media-stage-bg)]') : 'bg-[var(--bg-surface)]',
         )}
       >
         {/* 加载中与缺图兜底：柔和渐变 + 影视图标占位背景，彻底消除纯黑死空框 */}
@@ -435,8 +438,8 @@ export function MediaCard({
             className={cn(
               'absolute inset-0 flex flex-col items-center justify-center pb-10',
               isLightFallback
-                ? 'bg-[radial-gradient(circle_at_50%_30%,rgba(110,93,207,0.12),transparent_65%),linear-gradient(180deg,#f5f7fc_0%,#e7ebf4_100%)] text-[#646b80]'
-                : 'bg-[radial-gradient(circle_at_50%_30%,rgba(139,124,246,0.14),transparent_65%),linear-gradient(180deg,#1f2330_0%,#141722_100%)] text-white/30',
+                ? 'bg-[radial-gradient(circle_at_50%_30%,color-mix(in_srgb,var(--accent-primary)_12%,transparent),transparent_65%),linear-gradient(180deg,var(--bg-surface)_0%,var(--bg-sidebar)_100%)] text-[var(--fg-muted)]'
+                : 'bg-[radial-gradient(circle_at_50%_30%,color-mix(in_srgb,var(--accent-primary)_16%,transparent),transparent_65%),var(--media-stage-fallback)] text-white/30',
             )}
           >
             {typeLabel === '电视剧' ? <Tv className="h-9 w-9" /> : <Film className="h-9 w-9" />}
@@ -480,7 +483,7 @@ export function MediaCard({
             <div
               className={cn(
                 'text-[13px] font-semibold tracking-[-0.01em] leading-[1.32] line-clamp-2',
-                isLightFallback ? 'text-[#181a22]' : 'text-[#f4f6fb]/95',
+                isLightFallback ? 'text-[var(--fg-primary)]' : 'text-[var(--media-stage-fg)]/95',
               )}
               title={title}
             >
@@ -490,7 +493,7 @@ export function MediaCard({
               <div
                 className={cn(
                   'text-[11px] leading-[1.35] truncate tabular-nums',
-                  isLightFallback ? 'text-[#5a6072]' : 'text-[#b8bfd2]/70',
+                  isLightFallback ? 'text-[var(--fg-secondary)]' : 'text-[var(--media-stage-fg)]/70',
                 )}
               >
                 {fallbackSubtext}
@@ -505,8 +508,8 @@ export function MediaCard({
             className={cn(
               'pointer-events-none absolute top-[7px] left-[7px] z-[2] h-[20px] px-[6px] rounded-[5px] inline-flex items-center gap-1 text-[11px] font-semibold leading-none whitespace-nowrap border',
               isLightFallback
-                ? 'bg-white/95 border-[#0f172a]/12 text-[#181a22] shadow-[0_2px_6px_rgba(15,23,42,0.08)]'
-                : 'bg-[rgba(10,13,20,0.84)] border-white/12 text-[#f8fafc] shadow-[0_2px_6px_rgba(0,0,0,0.24)]',
+                ? 'bg-[var(--bg-elevated)]/95 border-[var(--border-hairline)] text-[var(--fg-primary)] shadow-[0_2px_6px_rgba(15,23,42,0.08)]'
+                : 'bg-[var(--media-pill-bg)] border-white/12 text-[var(--media-stage-fg)] shadow-[0_2px_6px_rgba(0,0,0,0.24)]',
             )}
           >
             <span className={cn('h-[5px] w-[5px] rounded-full shrink-0', typeDotClass)} />
@@ -519,7 +522,12 @@ export function MediaCard({
           (effectiveExists ? (
             <span
               title="已入库"
-              className="pointer-events-none absolute top-[7px] right-[7px] z-[2] h-[20px] w-[20px] rounded-[5px] bg-[#15803d]/95 text-white inline-flex items-center justify-center shadow-[0_2px_6px_rgba(0,0,0,0.26)]"
+              className={cn(
+                'pointer-events-none absolute top-[7px] right-[7px] z-[2] h-[20px] w-[20px] rounded-[5px] text-white inline-flex items-center justify-center shadow-[0_2px_6px_rgba(0,0,0,0.26)]',
+                isLightFallback
+                  ? 'bg-[var(--status-ok)]'
+                  : 'bg-[color-mix(in_srgb,var(--status-ok)_72%,rgb(0,0,0))]',
+              )}
             >
               <Check className="h-3 w-3 stroke-[3]" />
             </span>
@@ -528,11 +536,11 @@ export function MediaCard({
               className={cn(
                 'pointer-events-none absolute top-[7px] right-[7px] z-[2] h-[20px] px-[6px] rounded-[5px] inline-flex items-center gap-[3px] text-[11px] font-semibold tabular-nums leading-none whitespace-nowrap border',
                 isLightFallback
-                  ? 'bg-white/95 border-[#0f172a]/12 text-[#181a22] shadow-[0_2px_6px_rgba(15,23,42,0.08)]'
-                  : 'bg-[rgba(10,13,20,0.84)] border-white/12 text-[#f8fafc] shadow-[0_2px_6px_rgba(0,0,0,0.24)]',
+                  ? 'bg-[var(--bg-elevated)]/95 border-[var(--border-hairline)] text-[var(--fg-primary)] shadow-[0_2px_6px_rgba(15,23,42,0.08)]'
+                  : 'bg-[var(--media-pill-bg)] border-white/12 text-[var(--media-stage-fg)] shadow-[0_2px_6px_rgba(0,0,0,0.24)]',
               )}
             >
-              <Star className={cn('h-[11px] w-[11px] fill-current', isLightFallback ? 'text-[#b45309]' : 'text-[#fbbf24]')} />
+              <Star className={cn('h-[11px] w-[11px] fill-current', isLightFallback ? 'text-[var(--status-warn)]' : 'text-amber-400')} />
               <span>{score.toFixed(1)}</span>
             </span>
           ) : null)}
@@ -554,22 +562,22 @@ export function MediaCard({
               background: isLightFallback
                 ? 'linear-gradient(180deg, rgba(246,247,252,0.18) 0%, rgba(246,247,252,0.02) 26%, rgba(241,244,250,0.18) 52%, rgba(244,246,252,0.86) 72%, rgba(248,249,253,0.96) 88%, rgba(251,252,255,0.99) 100%)'
                 : 'linear-gradient(180deg, rgba(8,11,18,0.18) 0%, rgba(8,11,18,0) 24%, rgba(8,11,18,0.06) 46%, rgba(8,11,18,0.76) 72%, rgba(8,11,18,0.93) 88%, rgba(8,11,18,0.98) 100%)',
-              color: isLightFallback ? '#181a22' : '#f8fafc',
+              color: isLightFallback ? 'var(--fg-primary)' : 'var(--media-stage-fg)',
             }}
           >
             {/* 顶部年份/类型微胶囊 + 金星评分 + 数据源标 */}
-            <div className="flex items-center justify-between gap-1.5 min-h-[20px]">
+            <div className="flex items-center justify-between gap-1 min-h-[20px]">
               {item.year || typeLabel !== '其他' ? (
                 <span
                   className={cn(
-                    'h-[20px] px-[6px] rounded-[5px] inline-flex items-center gap-1 text-[11px] font-semibold tabular-nums leading-none max-w-[60%] truncate border',
+                    'h-[20px] px-[6px] rounded-[5px] inline-flex items-center gap-1 text-[11px] font-semibold tabular-nums leading-none shrink-0 whitespace-nowrap border',
                     isLightFallback
-                      ? 'bg-white/95 border-[#0f172a]/12 text-[#181a22]'
-                      : 'bg-[rgba(10,13,20,0.84)] border-white/12 text-[#f8fafc]',
+                      ? 'bg-[var(--bg-elevated)]/95 border-[var(--border-hairline)] text-[var(--fg-primary)]'
+                      : 'bg-[var(--media-pill-bg)] border-white/12 text-[var(--media-stage-fg)]',
                   )}
                 >
                   <span className={cn('h-[5px] w-[5px] rounded-full shrink-0', typeDotClass)} />
-                  <span className="truncate">{item.year || (typeLabel === '电视剧' ? '剧集' : typeLabel)}</span>
+                  <span className="whitespace-nowrap">{item.year || (typeLabel === '电视剧' ? '剧集' : typeLabel)}</span>
                 </span>
               ) : (
                 <span />
@@ -581,11 +589,11 @@ export function MediaCard({
                     className={cn(
                       'h-[20px] px-[6px] rounded-[5px] inline-flex items-center gap-[3px] text-[11px] font-semibold tabular-nums leading-none shrink-0 border',
                       isLightFallback
-                        ? 'bg-white/95 border-[#0f172a]/12 text-[#181a22]'
-                        : 'bg-[rgba(10,13,20,0.84)] border-white/12 text-[#f8fafc]',
+                        ? 'bg-[var(--bg-elevated)]/95 border-[var(--border-hairline)] text-[var(--fg-primary)]'
+                        : 'bg-[var(--media-pill-bg)] border-white/12 text-[var(--media-stage-fg)]',
                     )}
                   >
-                    <Star className={cn('h-[11px] w-[11px] fill-current', isLightFallback ? 'text-[#b45309]' : 'text-[#fbbf24]')} />
+                    <Star className={cn('h-[11px] w-[11px] fill-current', isLightFallback ? 'text-[var(--status-warn)]' : 'text-amber-400')} />
                     <span>{score.toFixed(1)}</span>
                   </span>
                 )}
@@ -596,15 +604,15 @@ export function MediaCard({
             <div className="flex-1 min-h-[16px]" />
 
             {/* 2 行精致片名（自然沉底，不遮挡海报人物主体） */}
-            <h3
+            <HeadingTag
               title={title}
               className={cn(
                 'text-[13px] font-semibold tracking-[-0.01em] leading-[1.3] line-clamp-2 mb-1',
-                isLightFallback ? 'text-[#181a22]' : 'text-white [text-shadow:0_1px_8px_rgba(0,0,0,0.72)]',
+                isLightFallback ? 'text-[var(--fg-primary)]' : 'text-white [text-shadow:0_1px_8px_rgba(0,0,0,0.72)]',
               )}
             >
               {title}
-            </h3>
+            </HeadingTag>
 
             {/* 紧凑自适应元信息槽位（无空白黑洞） */}
             {(tagsText || subLineText) && (
@@ -614,7 +622,7 @@ export function MediaCard({
                     title={tagsText}
                     className={cn(
                       'text-[11px] leading-[15px] font-medium truncate',
-                      isLightFallback ? 'text-[#42485c]' : 'text-[#e2e8f0]/88 [text-shadow:0_1px_4px_rgba(0,0,0,0.65)]',
+                      isLightFallback ? 'text-[var(--fg-secondary)]' : 'text-white/88 [text-shadow:0_1px_4px_rgba(0,0,0,0.65)]',
                     )}
                   >
                     {tagsText}
@@ -625,7 +633,7 @@ export function MediaCard({
                     title={subLineText}
                     className={cn(
                       'text-[11px] leading-[15px] truncate',
-                      isLightFallback ? 'text-[#646b80]' : 'text-[#cbd5e1]/72 [text-shadow:0_1px_4px_rgba(0,0,0,0.65)]',
+                      isLightFallback ? 'text-[var(--fg-muted)]' : 'text-white/75 [text-shadow:0_1px_4px_rgba(0,0,0,0.65)]',
                     )}
                   >
                     {subLineText}
@@ -634,7 +642,7 @@ export function MediaCard({
               </div>
             )}
 
-            {/* 底部 2 列等宽 28px 轻量毛玻璃操作按钮 */}
+            {/* 底部 2 列等宽 28px 实底哑光操作按钮 */}
             <div className="pointer-events-auto grid grid-cols-2 gap-1.5">
               <button
                 type="button"
@@ -643,8 +651,8 @@ export function MediaCard({
                 className={cn(
                   'h-[28px] px-2 rounded-[6px] inline-flex items-center justify-center gap-1 text-[11px] font-medium whitespace-nowrap border transition-colors cursor-pointer',
                   isLightFallback
-                    ? 'bg-white/90 hover:bg-white border-[#0f172a]/12 text-[#181a22]'
-                    : 'bg-[rgba(15,18,28,0.82)] hover:bg-[rgba(24,29,44,0.92)] border-white/14 text-white/95',
+                    ? 'bg-[var(--bg-elevated)]/90 hover:bg-[var(--bg-elevated)] border-[var(--border-hairline)] text-[var(--fg-primary)]'
+                    : 'bg-[var(--media-pill-bg)] hover:bg-[var(--media-pill-hover-bg)] border-white/14 text-[var(--media-stage-fg)]',
                 )}
               >
                 <Search className="h-3 w-3 shrink-0 opacity-90" />
@@ -659,11 +667,11 @@ export function MediaCard({
                   'h-[28px] px-2 rounded-[6px] inline-flex items-center justify-center gap-1 text-[11px] font-medium whitespace-nowrap border transition-colors cursor-pointer',
                   subscribed
                     ? isLightFallback
-                      ? 'bg-[#15803d]/14 hover:bg-[#15803d]/20 border-[#15803d]/32 text-[#15803d]'
-                      : 'bg-[color-mix(in_srgb,var(--status-ok)_26%,#0f121c)] hover:bg-[color-mix(in_srgb,var(--status-ok)_34%,#0f121c)] border-[color-mix(in_srgb,var(--status-ok)_40%,transparent)] text-[#6ee7b7]'
+                      ? 'bg-[var(--status-ok-soft)] hover:bg-[color-mix(in_srgb,var(--status-ok)_18%,transparent)] border-[color-mix(in_srgb,var(--status-ok)_32%,transparent)] text-[var(--status-ok)]'
+                      : 'bg-[color-mix(in_srgb,var(--status-ok)_26%,var(--media-stage-bg))] hover:bg-[color-mix(in_srgb,var(--status-ok)_34%,var(--media-stage-bg))] border-[color-mix(in_srgb,var(--status-ok)_40%,transparent)] text-emerald-300'
                     : isLightFallback
-                      ? 'bg-white/90 hover:bg-white border-[#0f172a]/12 text-[#181a22]'
-                      : 'bg-[rgba(15,18,28,0.82)] hover:bg-[rgba(24,29,44,0.92)] border-white/14 text-white/95',
+                      ? 'bg-[var(--bg-elevated)]/90 hover:bg-[var(--bg-elevated)] border-[var(--border-hairline)] text-[var(--fg-primary)]'
+                      : 'bg-[var(--media-pill-bg)] hover:bg-[var(--media-pill-hover-bg)] border-white/14 text-[var(--media-stage-fg)]',
                 )}
               >
                 {subscribed ? (

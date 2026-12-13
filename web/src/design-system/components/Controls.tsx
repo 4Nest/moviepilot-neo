@@ -3,7 +3,7 @@ import * as SwitchPrimitive from '@radix-ui/react-switch'
 import * as CheckboxPrimitive from '@radix-ui/react-checkbox'
 import * as SelectPrimitive from '@radix-ui/react-select'
 import * as TabsPrimitive from '@radix-ui/react-tabs'
-import { Check, ChevronDown, ChevronUp, Minus, Plus } from 'lucide-react'
+import { Check, ChevronDown, Minus, Plus } from 'lucide-react'
 import { cn } from '../cn'
 
 export function Switch({
@@ -113,7 +113,7 @@ export function Select({
                 >
                   <span className="absolute left-2 flex h-3.5 w-3.5 items-center justify-center">
                     <SelectPrimitive.ItemIndicator>
-                      <Check className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
+                      <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />
                     </SelectPrimitive.ItemIndicator>
                   </span>
                   <SelectPrimitive.ItemText>{opt.label}</SelectPrimitive.ItemText>
@@ -337,7 +337,7 @@ export function TabsTrigger({
   return (
     <TabsPrimitive.Trigger
       className={cn(
-        'inline-flex items-center justify-center gap-1.5 whitespace-nowrap text-[13px] font-medium transition-all duration-150 cursor-pointer select-none',
+        'inline-flex items-center justify-center gap-1.5 whitespace-nowrap text-[13px] font-medium transition-[background-color,border-color,color,box-shadow] duration-150 cursor-pointer select-none',
         variant === 'underline'
           ? 'px-3 py-2 text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] border-b-2 border-transparent -mb-px data-[state=active]:text-[var(--fg-primary)] data-[state=active]:border-[var(--accent-primary)]'
           : 'px-2.5 py-1.5 rounded-[7px] text-xs border border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] data-[state=active]:bg-[var(--mp-tab-active-bg)] data-[state=active]:text-[var(--fg-primary)] data-[state=active]:border-[var(--mp-tab-active-border)] data-[state=active]:[box-shadow:var(--mp-tab-active-shadow)]',
@@ -460,7 +460,7 @@ export interface NumberInputProps {
   unit?: string
   placeholder?: string
   size?: 'sm' | 'md'
-  /** 步进按钮形态：stacked（默认，右侧 24px 垂直微调栈，窄列不截断）/ stepper（左右对称 - +）/ none */
+  /** 步进按钮形态：stacked（默认，右侧并排 -/+ 双键，满足 WCAG 2.5.8 ≥24px 目标尺寸）/ stepper（左右对称 - +）/ none */
   controls?: 'stacked' | 'stepper' | 'none'
   /** 非聚焦态为正数前置 + 号（适合加扣分场景） */
   showSign?: boolean
@@ -475,7 +475,7 @@ export interface NumberInputProps {
 /**
  * 标准设计系统数字输入与微调控件（对标 Mantine / Linear / Apple macOS）：
  * - 基于 text + inputMode 实现，支持自然输入负号/小数中间态、Shift+方向键 10x 快调与失焦自动归一化；
- * - 默认采用右侧 24px 极窄双层上下微调栈，在 88px~96px 窄列中亦保留充裕数字宽度、绝不截断。
+ * - 默认采用右侧并排 -/+ 步进键（每键 ≥25×30px，触控端 ≥44×44px），严格满足 WCAG 2.5.8 目标尺寸要求。
  */
 export function NumberInput({
   value,
@@ -547,6 +547,7 @@ export function NumberInput({
       title={title}
       className={cn(
         'mp-number-input group flex w-full items-center overflow-hidden rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/30 transition-colors duration-150',
+        controls !== 'none' && 'min-w-[96px]',
         size === 'sm' ? 'h-8' : 'h-8.5',
         disabled && 'opacity-50 pointer-events-none',
         className,
@@ -612,7 +613,7 @@ export function NumberInput({
         }}
         className={cn(
           'min-w-0 flex-1 bg-transparent font-mono tabular-nums text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] outline-none',
-          controls === 'stepper' ? 'px-2 text-center' : 'px-2.5',
+          controls === 'stepper' ? 'px-2 text-center' : size === 'sm' ? 'px-1.5' : 'px-2.5',
           size === 'sm' ? 'text-xs' : 'text-[13px]',
           inputClassName,
         )}
@@ -630,18 +631,7 @@ export function NumberInput({
       )}
 
       {controls === 'stacked' && (
-        <div className="mp-number-input-stack flex flex-col h-full w-6 shrink-0 border-l border-[var(--mp-hairline)]">
-          <button
-            type="button"
-            tabIndex={-1}
-            aria-label="增加"
-            disabled={!canInc}
-            onMouseDown={e => e.preventDefault()}
-            onClick={() => nudge(1)}
-            className="flex-1 w-full inline-flex items-center justify-center text-[var(--fg-muted)]/75 group-hover:text-[var(--fg-secondary)] hover:!text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] disabled:opacity-25 transition-colors cursor-pointer"
-          >
-            <ChevronUp className="h-2.5 w-2.5 stroke-[2.2]" />
-          </button>
+        <div className="mp-number-input-stack flex flex-row items-stretch h-full shrink-0 border-l border-[var(--mp-hairline)]">
           <button
             type="button"
             tabIndex={-1}
@@ -649,9 +639,20 @@ export function NumberInput({
             disabled={!canDec}
             onMouseDown={e => e.preventDefault()}
             onClick={() => nudge(-1)}
-            className="flex-1 w-full inline-flex items-center justify-center border-t border-[var(--mp-hairline)] text-[var(--fg-muted)]/75 group-hover:text-[var(--fg-secondary)] hover:!text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] disabled:opacity-25 transition-colors cursor-pointer"
+            className="h-full w-[25px] min-w-[24px] shrink-0 inline-flex items-center justify-center border-r border-[var(--mp-hairline)] text-[var(--fg-muted)]/80 group-hover:text-[var(--fg-secondary)] hover:!text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] disabled:opacity-25 transition-colors cursor-pointer"
           >
-            <ChevronDown className="h-2.5 w-2.5 stroke-[2.2]" />
+            <Minus className="h-3 w-3 stroke-[2.2]" />
+          </button>
+          <button
+            type="button"
+            tabIndex={-1}
+            aria-label="增加"
+            disabled={!canInc}
+            onMouseDown={e => e.preventDefault()}
+            onClick={() => nudge(1)}
+            className="h-full w-[25px] min-w-[24px] shrink-0 inline-flex items-center justify-center text-[var(--fg-muted)]/80 group-hover:text-[var(--fg-secondary)] hover:!text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] disabled:opacity-25 transition-colors cursor-pointer"
+          >
+            <Plus className="h-3 w-3 stroke-[2.2]" />
           </button>
         </div>
       )}

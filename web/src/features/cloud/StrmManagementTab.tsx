@@ -346,7 +346,7 @@ export function StrmManagementTab({
       <div className="mp-card p-4 space-y-3.5">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
-            <FolderSync className="h-4 w-4 text-[var(--accent-primary)] shrink-0" />
+            <FolderSync className="h-4 w-4 text-[var(--accent-text)] shrink-0" />
             <h2 className="text-[14px] font-semibold text-[var(--fg-primary)]">STRM 生成与同步</h2>
             <span className="text-xs text-[var(--fg-muted)] font-mono tabular-nums">
               上次增量同步 {formatRelativeTime(lastSyncAt)}
@@ -595,7 +595,7 @@ export function StrmManagementTab({
         <div className="mp-card overflow-hidden xl:col-span-7">
           <div className="px-4 py-3 border-b border-[var(--mp-hairline)] flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
             <div className="flex items-center gap-2.5 flex-wrap">
-              <FileCode2 className="h-4 w-4 text-[var(--accent-primary)]" />
+              <FileCode2 className="h-4 w-4 text-[var(--accent-text)]" />
               <h3 className="text-[14px] font-semibold text-[var(--fg-primary)]">STRM 索引</h3>
               <div className="flex items-center gap-1">
                 {(
@@ -615,7 +615,7 @@ export function StrmManagementTab({
                     }}
                     className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer ${
                       statusFilter === k
-                        ? 'bg-[var(--accent-soft)] text-[var(--accent-primary)]'
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
                         : 'text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)]'
                     }`}
                   >

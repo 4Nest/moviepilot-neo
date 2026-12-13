@@ -43,7 +43,7 @@ export function DialogContent({
         {!hideClose && (
           <DialogPrimitive.Close
             aria-label="关闭"
-            className="mp-touch-target shrink-0 absolute right-3.5 top-3.5 rounded-lg p-1.5 text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] active:scale-95 transition-all duration-150 cursor-pointer"
+            className="mp-touch-target shrink-0 absolute right-3.5 top-3.5 rounded-lg p-1.5 text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] active:scale-95 transition-[background-color,color,transform] duration-150 cursor-pointer"
           >
             <X className="h-4 w-4" />
           </DialogPrimitive.Close>
@@ -114,7 +114,7 @@ export function Drawer({
             </div>
             <DialogPrimitive.Close
               aria-label="关闭"
-              className="mp-touch-target shrink-0 rounded-lg p-1.5 text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] active:scale-95 transition-all duration-150 cursor-pointer"
+              className="mp-touch-target shrink-0 rounded-lg p-1.5 text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] active:scale-95 transition-[background-color,color,transform] duration-150 cursor-pointer"
             >
               <X className="h-4 w-4" />
             </DialogPrimitive.Close>

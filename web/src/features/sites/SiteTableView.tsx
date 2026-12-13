@@ -169,9 +169,24 @@ export function SiteTableView({
               return (
                 <tr
                   key={site.id}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`浏览 ${site.name} 资源`}
                   onClick={() => onOpenResource(site)}
+                  onKeyDown={e => {
+                    if (e.key !== 'Enter' && e.key !== ' ') return
+                    if (
+                      e.target !== e.currentTarget &&
+                      e.target instanceof HTMLElement &&
+                      e.target.closest('button, a, input, select, textarea, [role="button"], [role="checkbox"], [role="switch"]')
+                    ) {
+                      return
+                    }
+                    e.preventDefault()
+                    onOpenResource(site)
+                  }}
                   className={cn(
-                    'group cursor-pointer transition-colors hover:bg-[var(--tile-hover-bg)]/60',
+                    'group cursor-pointer transition-colors hover:bg-[var(--tile-hover-bg)]/60 focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:-outline-offset-2',
                     site.is_active === false && 'opacity-55',
                     selected && 'bg-[var(--accent-soft)]/35',
                   )}

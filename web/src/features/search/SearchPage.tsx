@@ -836,7 +836,7 @@ export default function SearchPage() {
                 searching
                   ? '正在检索中...'
                   : !canResearch
-                    ? '输入关键词或从发现页选片后可指定站点重搜'
+                    ? '输入关键词或从探索页选片后可指定站点重搜'
                     : '指定站点与过滤规则重新搜索'
               }
               onClick={() => setSiteDialogOpen(true)}

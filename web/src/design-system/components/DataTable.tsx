@@ -99,9 +99,9 @@ export function DataTable<TData>({
                       {header.isPlaceholder ? null : flexRender(header.column.columnDef.header, header.getContext())}
                       {canSort &&
                         (sorted === 'asc' ? (
-                          <ArrowUp className="h-3 w-3 text-[var(--accent-primary)]" />
+                          <ArrowUp className="h-3 w-3 text-[var(--accent-text)]" />
                         ) : sorted === 'desc' ? (
-                          <ArrowDown className="h-3 w-3 text-[var(--accent-primary)]" />
+                          <ArrowDown className="h-3 w-3 text-[var(--accent-text)]" />
                         ) : (
                           <ArrowUpDown className="h-3 w-3 opacity-45" />
                         ))}
@@ -116,10 +116,31 @@ export function DataTable<TData>({
           {table.getRowModel().rows.map(row => (
             <tr
               key={row.id}
+              tabIndex={onRowClick ? 0 : undefined}
               onClick={onRowClick ? () => onRowClick(row.original) : undefined}
+              onKeyDown={
+                onRowClick
+                  ? e => {
+                      if (e.key !== 'Enter' && e.key !== ' ') return
+                      // 忽略源自单元格内按钮、链接、输入框等可交互子元素的冒泡事件
+                      if (
+                        e.target !== e.currentTarget &&
+                        e.target instanceof HTMLElement &&
+                        e.target.closest(
+                          'button, a, input, select, textarea, [role="button"], [role="checkbox"], [role="switch"], [contenteditable="true"]',
+                        )
+                      ) {
+                        return
+                      }
+                      e.preventDefault()
+                      onRowClick(row.original)
+                    }
+                  : undefined
+              }
               className={cn(
                 'transition-colors duration-150 hover:bg-[var(--tile-bg)]',
-                onRowClick && 'cursor-pointer',
+                onRowClick &&
+                  'cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--accent-primary)] focus-visible:bg-[var(--tile-bg)]',
               )}
             >
               {row.getVisibleCells().map(cell => (

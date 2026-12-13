@@ -10,6 +10,7 @@ import {
   FolderSearch,
   FolderSync,
   GripVertical,
+  Plus,
   Puzzle,
   Radar,
   Radio,
@@ -389,7 +390,7 @@ export function WorkflowNodePalette({ onAddNode, onClose }: WorkflowNodePaletteP
                     onDragStart={e => handleDragStart(e, item)}
                     onClick={() => onAddNode(item.type)}
                     title={`${item.name}：${item.description}（单击添加或拖入画布）`}
-                    className="group w-full flex items-start gap-2 px-2 py-1.5 rounded-lg text-left bg-transparent hover:bg-[var(--tile-hover-bg)] border border-transparent hover:border-[var(--border-hairline)] transition-all cursor-grab active:cursor-grabbing"
+                    className="group w-full flex items-start gap-2 px-2 py-1.5 rounded-lg text-left bg-transparent hover:bg-[var(--tile-hover-bg)] border border-transparent hover:border-[var(--border-hairline)] transition-all cursor-pointer active:cursor-grabbing focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:outline-offset-1"
                   >
                     <div
                       className={cn(
@@ -407,7 +408,10 @@ export function WorkflowNodePalette({ onAddNode, onClose }: WorkflowNodePaletteP
                         {item.description}
                       </div>
                     </div>
-                    <GripVertical className="h-3.5 w-3.5 text-[var(--fg-muted)] opacity-0 group-hover:opacity-70 shrink-0 mt-1 transition-opacity" />
+                    <span className="inline-flex items-center gap-0.5 shrink-0 mt-1 text-[var(--fg-muted)] opacity-65 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity">
+                      <Plus className="h-3.5 w-3.5" />
+                      <GripVertical className="hidden sm:block h-3.5 w-3.5 opacity-60" />
+                    </span>
                   </button>
                 ))}
               </div>

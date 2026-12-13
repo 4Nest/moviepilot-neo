@@ -3,7 +3,9 @@ import * as DropdownMenuPrimitive from '@radix-ui/react-dropdown-menu'
 import {
   Activity,
   Check,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   Clock,
   Download,
   Edit3,
@@ -58,6 +60,10 @@ export interface SubscribeCardProps {
   batchMode?: boolean
   selected?: boolean
   sortMode?: boolean
+  canMoveUp?: boolean
+  canMoveDown?: boolean
+  onMoveUp?: (id: number) => void
+  onMoveDown?: (id: number) => void
   isDragOver?: boolean
   isMobile?: boolean
   onSelectToggle?: (id: number) => void
@@ -93,6 +99,10 @@ export function SubscribeCard({
   batchMode = false,
   selected = false,
   sortMode = false,
+  canMoveUp = false,
+  canMoveDown = false,
+  onMoveUp,
+  onMoveDown,
   isDragOver = false,
   isMobile = false,
   onSelectToggle,
@@ -182,11 +192,16 @@ export function SubscribeCard({
   }
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.target !== e.currentTarget) return
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault()
-      handleCardClick()
+    if (e.key !== 'Enter' && e.key !== ' ') return
+    if (
+      e.target !== e.currentTarget &&
+      e.target instanceof HTMLElement &&
+      e.target.closest('button, a, input, select, textarea, [role="button"], [role="checkbox"], [role="switch"]')
+    ) {
+      return
     }
+    e.preventDefault()
+    handleCardClick()
   }
 
   const progressTooltip =
@@ -414,7 +429,7 @@ export function SubscribeCard({
           onClick={handleCardClick}
           onKeyDown={handleKeyDown}
           className={cn(
-            'mp-hover-lift relative h-full flex flex-col overflow-hidden rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] select-none transition-opacity',
+            'mp-hover-lift relative h-full flex flex-col overflow-hidden rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] select-none transition-opacity focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:outline-offset-2',
             sortMode ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer',
             stateMeta.isPaused && 'opacity-65',
             stateMeta.isPending && 'shadow-[inset_0_0_28px_rgba(77,163,255,0.22)]',
@@ -423,7 +438,7 @@ export function SubscribeCard({
           )}
         >
           {/* 上部 16:9 剧照 + 上下 scrim */}
-          <div className="relative w-full aspect-[16/9] shrink-0 overflow-hidden bg-[#17181c]">
+          <div className="relative w-full aspect-[16/9] shrink-0 overflow-hidden bg-[var(--media-stage-bg)]">
             {bgSrc ? (
               <img
                 src={bgSrc}
@@ -440,7 +455,7 @@ export function SubscribeCard({
                 )}
               />
             ) : (
-              <div className="w-full h-full bg-gradient-to-br from-[#1f222d] via-[#17181c] to-[#111216]" />
+              <div className="w-full h-full" style={{ backgroundImage: 'var(--media-stage-fallback)' }} />
             )}
             {/* 上下端局部渐变，人物居中偏上区域保持通透不压字 */}
             <div
@@ -461,18 +476,41 @@ export function SubscribeCard({
                       'h-5 w-5 rounded-full flex items-center justify-center border',
                       selected
                         ? 'bg-[var(--accent-primary)] border-transparent text-white'
-                        : 'bg-[#0d0e11]/75 border-white/30 text-transparent',
+                        : 'bg-[var(--media-pill-bg)] border-white/30 text-transparent',
                     )}
                   >
                     <Check className="h-3 w-3 stroke-[2.5]" />
                   </span>
+                ) : sortMode ? (
+                  <div className="pointer-events-auto inline-flex items-center gap-0.5" onClick={e => e.stopPropagation()}>
+                    <button
+                      type="button"
+                      disabled={!canMoveUp}
+                      onClick={() => onMoveUp?.(sub.id)}
+                      title="前移一位"
+                      aria-label={`前移 ${sub.name}`}
+                      className="h-6 w-6 rounded-[5px] bg-[var(--media-pill-hover-bg)] border border-white/20 text-white inline-flex items-center justify-center cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                    >
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!canMoveDown}
+                      onClick={() => onMoveDown?.(sub.id)}
+                      title="后移一位"
+                      aria-label={`后移 ${sub.name}`}
+                      className="h-6 w-6 rounded-[5px] bg-[var(--media-pill-hover-bg)] border border-white/20 text-white inline-flex items-center justify-center cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                    >
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 ) : hasBestVersion ? (
                   <span
                     className={cn(
                       'h-5 w-5 rounded-[5px] flex items-center justify-center border text-white',
                       isBestVersionFull
-                        ? 'bg-[#242731]/92 border-white/24'
-                        : 'bg-[#16171d]/86 border-white/14',
+                        ? 'bg-[var(--media-pill-hover-bg)] border-white/24'
+                        : 'bg-[var(--media-pill-bg)] border-white/14',
                     )}
                     title={bestVersionTooltip}
                   >
@@ -482,7 +520,7 @@ export function SubscribeCard({
               </div>
 
               {lastUpdateText && (
-                <span className="inline-flex items-center gap-1 rounded-[5px] bg-[#0d0e11]/74 border border-white/14 px-1.5 py-0.5 text-[11px] font-medium text-white/90 tabular-nums">
+                <span className="inline-flex items-center gap-1 rounded-[5px] bg-[var(--media-pill-bg)] border border-white/14 px-1.5 py-0.5 text-[11px] font-medium text-white/90 tabular-nums">
                   <Download className="h-2.5 w-2.5" />
                   {lastUpdateText}
                 </span>
@@ -497,7 +535,7 @@ export function SubscribeCard({
                   <span className="ml-1 text-[11px] font-mono font-medium text-white/80">{seasonBadge}</span>
                 )}
                 {showMultiVersion && (
-                  <span className="ml-1 inline-flex items-center gap-0.5 rounded-[5px] bg-[#0d0e11]/82 border border-white/16 px-1 text-[11px] font-semibold text-white align-middle">
+                  <span className="ml-1 inline-flex items-center gap-0.5 rounded-[5px] bg-[var(--media-pill-hover-bg)] border border-white/16 px-1 text-[11px] font-semibold text-white align-middle">
                     <Layers className="h-2.5 w-2.5" />
                     {enabledVersions.length}
                   </span>
@@ -558,7 +596,7 @@ export function SubscribeCard({
         onClick={handleCardClick}
         onKeyDown={handleKeyDown}
         className={cn(
-          'mp-hover-lift group relative h-[142px] min-h-[142px] flex flex-col justify-between overflow-hidden rounded-xl bg-[var(--sub-card-bg)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] select-none transition-opacity',
+          'mp-hover-lift group relative h-[142px] min-h-[142px] flex flex-col justify-between overflow-hidden rounded-xl bg-[var(--sub-card-bg)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] select-none transition-opacity focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:outline-offset-2',
           sortMode ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer',
           stateMeta.isPaused && 'opacity-65',
           stateMeta.isPending &&
@@ -612,14 +650,37 @@ export function SubscribeCard({
             </span>
           </div>
         ) : sortMode ? (
-          <div className="absolute top-2 left-2 z-20 pointer-events-none">
+          <div
+            className="absolute top-2 left-2 z-20 inline-flex items-center gap-1"
+            onClick={e => e.stopPropagation()}
+          >
             <span
               title="拖拽排序"
-              className="h-[22px] px-1.5 rounded-[5px] bg-[var(--sub-card-pill-bg)] border border-[var(--sub-card-pill-border)] text-[var(--sub-card-fg)] inline-flex items-center gap-0.5 text-[11px]"
+              className="h-[22px] px-1.5 rounded-[5px] bg-[var(--sub-card-pill-bg)] border border-[var(--sub-card-pill-border)] text-[var(--sub-card-fg)] inline-flex items-center gap-0.5 text-[11px] pointer-events-none"
             >
               <GripVertical className="h-3 w-3" />
               拖动
             </span>
+            <button
+              type="button"
+              disabled={!canMoveUp}
+              onClick={() => onMoveUp?.(sub.id)}
+              title="前移一位"
+              aria-label={`前移 ${sub.name}`}
+              className="h-[22px] w-[22px] rounded-[5px] bg-[var(--sub-card-pill-bg)] border border-[var(--sub-card-pill-border)] text-[var(--sub-card-fg)] hover:bg-[var(--sub-card-btn-hover)] inline-flex items-center justify-center cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+            >
+              <ChevronUp className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              disabled={!canMoveDown}
+              onClick={() => onMoveDown?.(sub.id)}
+              title="后移一位"
+              aria-label={`后移 ${sub.name}`}
+              className="h-[22px] w-[22px] rounded-[5px] bg-[var(--sub-card-pill-bg)] border border-[var(--sub-card-pill-border)] text-[var(--sub-card-fg)] hover:bg-[var(--sub-card-btn-hover)] inline-flex items-center justify-center cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+            >
+              <ChevronDown className="h-3 w-3" />
+            </button>
           </div>
         ) : null}
 

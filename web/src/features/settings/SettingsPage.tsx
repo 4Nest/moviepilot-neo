@@ -2443,7 +2443,7 @@ export default function SettingsPage() {
           setJumpQuery(e.target.value)
           setJumpOpen(true)
         }}
-        placeholder="搜索配置项或 Env 键..."
+        placeholder="搜索配置项或环境变量名..."
         aria-label="全局配置搜索跳板"
         className="h-8 w-full rounded-lg bg-[var(--surface-recessed)] hover:bg-[var(--tile-hover-bg)] focus:bg-[var(--bg-surface)] border border-transparent focus:border-[var(--accent-primary)] pl-8 pr-7 text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] outline-none transition-colors"
       />
@@ -2686,6 +2686,7 @@ export default function SettingsPage() {
               icon={<Bot />}
               tone="accent"
               title="外置识别模型（TSLM）"
+              subtitle="当内置文件名解析置信度不足时，调用外置轻量识别服务辅助纠偏"
               dirty={dirtyFlags.tslm}
               help={{
                 label: '外置识别模型（TSLM）',
@@ -2732,11 +2733,11 @@ export default function SettingsPage() {
                       value={cfg.tslm_mode}
                       onValueChange={v => setField('tslm_mode', v)}
                       options={[
-                        { value: 'off', label: '关闭（仅用内置词法识别 NeoLex v2）' },
+                        { value: 'off', label: '关闭（仅用内置文件名识别 · NeoLex v2）' },
                         { value: 'ingest_and_fallback', label: '低置信兜底（推荐默认）' },
                         { value: 'batch_all', label: '搜索批量识别' },
                         { value: 'prefer_model', label: '外置模型优先' },
-                        { value: 'shadow_compare', label: '影子对比' },
+                        { value: 'shadow_compare', label: '影子对比（并行评测不改结果）' },
                       ]}
                     />
                   </div>
@@ -2786,15 +2787,17 @@ export default function SettingsPage() {
               count={downloaders.length}
               highlighted={pulseSectionId === 'sec-system-downloaders'}
               actions={
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() =>
-                    setDlModal({ open: true, index: -1, item: createDefaultDownloader('qbittorrent', downloaders.length) })
-                  }
-                >
-                  <Plus className="h-3.5 w-3.5" /> 添加下载器
-                </Button>
+                downloaders.length > 0 ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() =>
+                      setDlModal({ open: true, index: -1, item: createDefaultDownloader('qbittorrent', downloaders.length) })
+                    }
+                  >
+                    <Plus className="h-3.5 w-3.5" /> 添加下载器
+                  </Button>
+                ) : undefined
               }
             >
               <ProgressiveGrid minItemWidth={280} gap={12}>
@@ -2813,13 +2816,15 @@ export default function SettingsPage() {
                     onDelete={() => requestDeleteDownloader(idx)}
                   />
                 ))}
-                <AddInstanceCard
-                  label="添加下载器"
-                  hint="qB / TR / rTorrent"
-                  onClick={() =>
-                    setDlModal({ open: true, index: -1, item: createDefaultDownloader('qbittorrent', downloaders.length) })
-                  }
-                />
+                {downloaders.length === 0 && (
+                  <AddInstanceCard
+                    label="添加下载器"
+                    hint="qB / TR / rTorrent"
+                    onClick={() =>
+                      setDlModal({ open: true, index: -1, item: createDefaultDownloader('qbittorrent', downloaders.length) })
+                    }
+                  />
+                )}
               </ProgressiveGrid>
             </SettingSectionCard>
 
@@ -2833,15 +2838,17 @@ export default function SettingsPage() {
               highlighted={pulseSectionId === 'sec-system-mediaservers'}
               actions={
                 <>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() =>
-                      setMsModal({ open: true, index: -1, item: createDefaultMediaServer('emby', mediaServers.length) })
-                    }
-                  >
-                    <Plus className="h-3.5 w-3.5" /> 添加媒体服务器
-                  </Button>
+                  {mediaServers.length > 0 && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() =>
+                        setMsModal({ open: true, index: -1, item: createDefaultMediaServer('emby', mediaServers.length) })
+                      }
+                    >
+                      <Plus className="h-3.5 w-3.5" /> 添加媒体服务器
+                    </Button>
+                  )}
                   <Button
                     size="sm"
                     variant="secondary"
@@ -2870,13 +2877,15 @@ export default function SettingsPage() {
                       onDelete={() => requestDeleteMediaServer(idx)}
                     />
                   ))}
-                  <AddInstanceCard
-                    label="添加媒体服务器"
-                    hint="Emby / Jellyfin / Plex"
-                    onClick={() =>
-                      setMsModal({ open: true, index: -1, item: createDefaultMediaServer('emby', mediaServers.length) })
-                    }
-                  />
+                  {mediaServers.length === 0 && (
+                    <AddInstanceCard
+                      label="添加媒体服务器"
+                      hint="Emby / Jellyfin / Plex"
+                      onClick={() =>
+                        setMsModal({ open: true, index: -1, item: createDefaultMediaServer('emby', mediaServers.length) })
+                      }
+                    />
+                  )}
                 </ProgressiveGrid>
 
                 <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pt-2 border-t border-[var(--mp-hairline)]">
@@ -2922,15 +2931,17 @@ export default function SettingsPage() {
             count={storages.length}
             highlighted={pulseSectionId === 'sec-dir-storage'}
             actions={
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() =>
-                  setStorageModal({ open: true, index: -1, item: createDefaultStorage('u115', storages.length) })
-                }
-              >
-                <Plus className="h-3.5 w-3.5" /> 添加存储
-              </Button>
+              storages.length > 0 ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() =>
+                    setStorageModal({ open: true, index: -1, item: createDefaultStorage('u115', storages.length) })
+                  }
+                >
+                  <Plus className="h-3.5 w-3.5" /> 添加存储
+                </Button>
+              ) : undefined
             }
           >
             <ProgressiveGrid minItemWidth={256} gap={12}>
@@ -2957,13 +2968,15 @@ export default function SettingsPage() {
                   />
                 )
               })}
-              <AddInstanceCard
-                label="添加存储"
-                hint="115 / 阿里云盘 / OpenList / Rclone / SMB"
-                onClick={() =>
-                  setStorageModal({ open: true, index: -1, item: createDefaultStorage('u115', storages.length) })
-                }
-              />
+              {storages.length === 0 && (
+                <AddInstanceCard
+                  label="添加存储"
+                  hint="115 / 阿里云盘 / OpenList / Rclone / SMB"
+                  onClick={() =>
+                    setStorageModal({ open: true, index: -1, item: createDefaultStorage('u115', storages.length) })
+                  }
+                />
+              )}
             </ProgressiveGrid>
 
             <div className="mt-3 mp-well px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -3108,7 +3121,7 @@ export default function SettingsPage() {
                       loading: renamePreviewQ.isFetching,
                       error:
                         renamePreviewQ.data?.success === false
-                          ? renamePreviewQ.data.message || 'Jinja2 模板语法有误'
+                          ? renamePreviewQ.data.message || '重命名模板语法（Jinja2）有误'
                           : undefined,
                       name: renamePreviewQ.data?.name,
                     }}
@@ -3156,19 +3169,21 @@ export default function SettingsPage() {
                 >
                   <Share2 className="h-3.5 w-3.5" /> 导出
                 </Button>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() =>
-                    setFilterModal({
-                      open: true,
-                      index: -1,
-                      item: createDefaultFilterProfile(filterProfiles.length),
-                    })
-                  }
-                >
-                  <Plus className="h-3.5 w-3.5" /> 新建规则组
-                </Button>
+                {filterProfiles.length > 0 && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() =>
+                      setFilterModal({
+                        open: true,
+                        index: -1,
+                        item: createDefaultFilterProfile(filterProfiles.length),
+                      })
+                    }
+                  >
+                    <Plus className="h-3.5 w-3.5" /> 新建规则组
+                  </Button>
+                )}
               </>
             }
           >
@@ -3192,17 +3207,19 @@ export default function SettingsPage() {
                   onDelete={() => requestDeleteFilterProfile(idx)}
                 />
               ))}
-              <AddInstanceCard
-                label="新建规则组"
-                hint="硬门槛 · 品质分档 · 特征加权"
-                onClick={() =>
-                  setFilterModal({
-                    open: true,
-                    index: -1,
-                    item: createDefaultFilterProfile(filterProfiles.length),
-                  })
-                }
-              />
+              {filterProfiles.length === 0 && (
+                <AddInstanceCard
+                  label="新建规则组"
+                  hint="硬门槛 · 品质分档 · 特征加权"
+                  onClick={() =>
+                    setFilterModal({
+                      open: true,
+                      index: -1,
+                      item: createDefaultFilterProfile(filterProfiles.length),
+                    })
+                  }
+                />
+              )}
             </ProgressiveGrid>
           </SettingSectionCard>
         </div>
@@ -3826,19 +3843,21 @@ export default function SettingsPage() {
               count={notifications.length}
               highlighted={pulseSectionId === 'sec-notif-channels'}
               actions={
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() =>
-                    setNotifModal({
-                      open: true,
-                      index: -1,
-                      item: createDefaultNotification('telegram', notifications.length),
-                    })
-                  }
-                >
-                  <Plus className="h-3.5 w-3.5" /> 添加通知渠道
-                </Button>
+                notifications.length > 0 ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() =>
+                      setNotifModal({
+                        open: true,
+                        index: -1,
+                        item: createDefaultNotification('telegram', notifications.length),
+                      })
+                    }
+                  >
+                    <Plus className="h-3.5 w-3.5" /> 添加通知渠道
+                  </Button>
+                ) : undefined
               }
             >
               <ProgressiveGrid minItemWidth={240} gap={12}>
@@ -3863,17 +3882,19 @@ export default function SettingsPage() {
                     onDelete={() => requestDeleteNotification(idx)}
                   />
                 ))}
-                <AddInstanceCard
-                  label="添加通知渠道"
-                  hint="Telegram / 企业微信 / Webhook"
-                  onClick={() =>
-                    setNotifModal({
-                      open: true,
-                      index: -1,
-                      item: createDefaultNotification('telegram', notifications.length),
-                    })
-                  }
-                />
+                {notifications.length === 0 && (
+                  <AddInstanceCard
+                    label="添加通知渠道"
+                    hint="Telegram / 企业微信 / Webhook"
+                    onClick={() =>
+                      setNotifModal({
+                        open: true,
+                        index: -1,
+                        item: createDefaultNotification('telegram', notifications.length),
+                      })
+                    }
+                  />
+                )}
               </ProgressiveGrid>
             </SettingSectionCard>
 

@@ -1137,24 +1137,19 @@ export default function SetupWizardPage() {
             </InlineNote>
           )}
 
-          {/* 底栏操作 */}
+          {/* 底栏操作（顶部已提供「跳过引导」，Step 1 隐藏冗余的禁用「上一步」） */}
           <div className="pt-4 border-t border-[var(--border-hairline)] flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2">
-              <Button variant="ghost" size="sm" disabled={step === 1 || saving || skipping} onClick={() => setStep(s => Math.max(1, s - 1))}>
-                <ArrowLeft className="h-3.5 w-3.5" /> 上一步
-              </Button>
+              {step > 1 ? (
+                <Button variant="ghost" size="sm" disabled={saving || skipping} onClick={() => setStep(s => Math.max(1, s - 1))}>
+                  <ArrowLeft className="h-3.5 w-3.5" /> 上一步
+                </Button>
+              ) : (
+                <span aria-hidden="true" />
+              )}
             </div>
 
             <div className="flex items-center gap-2">
-              <Button
-                variant="ghost"
-                size="sm"
-                loading={skipping}
-                disabled={saving}
-                onClick={() => void skipSetup()}
-              >
-                跳过引导，直接进入
-              </Button>
               {step < 4 ? (
                 <Button variant="primary" size="sm" onClick={() => setStep(s => Math.min(4, s + 1))}>
                   下一步 <ArrowRight className="h-3.5 w-3.5" />

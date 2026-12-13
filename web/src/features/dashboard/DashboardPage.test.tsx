@@ -31,6 +31,7 @@ import {
   MediaRecommendHeroWidget,
   MediaStatisticWidget,
   MemoryWidget,
+  NeoWarpWidget,
   OpsStatusStrip,
   RecentImportsWidget,
 } from './DashboardWidgets'
@@ -266,5 +267,77 @@ describe('Dashboard 仪表板首屏与数据一致性', () => {
     )
     expect(screen.queryByText(/Invalid Date/)).toBeNull()
     expect(screen.queryByText(/NaN/)).toBeNull()
+  })
+
+  it('冷启动与 WCAG 2.5.8：115 空态统一跳 /cloud、302 未启用收拢为单行引导卡、轮播指示点与编辑态控件热区 ≥24px', async () => {
+    vi.spyOn(api, 'get').mockImplementation((async (url: string) => {
+      if (url === 'dashboard/downloader') return { download_speed: 0, upload_speed: 0, download_size: 0, upload_size: 0, free_space: 0 }
+      if (url === 'dashboard/storage') return { total_storage: 1000, used_storage: 400 }
+      if (url === 'cloud/guard') return { state: 'idle' }
+      return []
+    }) as any)
+
+    const widgetsRender = render(
+      wrapQuery(
+        <>
+          <Cloud115Widget account={{ configured: false }} loading={false} />
+          <NeoWarpWidget
+            loading={false}
+            warp={{
+              enabled: false,
+              listen_port: 0,
+              requests_today: 0,
+              redirect_hit_rate: 0,
+              preheat_hit_rate: 0,
+              avg_latency_ms: 0,
+              mediainfo_cached: 0,
+              mediainfo_pending: 0,
+              ffprobe_blocked_today: 0,
+            }}
+          />
+          <MediaRecommendHeroWidget
+            items={[
+              { title: '电影 A', year: '2026', type: '电影', tmdb_id: 1, backdrop_path: '/a.jpg' },
+              { title: '电影 B', year: '2026', type: '电影', tmdb_id: 2, backdrop_path: '/b.jpg' },
+            ]}
+            loading={false}
+            sourcePath="recommend/tmdb_trending"
+            onChangeSource={() => undefined}
+          />
+        </>,
+      ),
+    )
+
+    // 1. 115 未授权空态统一跳 /cloud
+    const authLink = screen.getByRole('link', { name: /扫码授权/ })
+    expect(authLink).toHaveAttribute('href', '/cloud')
+
+    // 2. 302 直链反代未启用态收拢为简洁引导卡，不铺满 0.0% 零值块
+    expect(screen.getByText('302 直链反代尚未启用')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: /前往配置/ })).toHaveAttribute('href', '/cloud')
+    expect(screen.queryByText('0.0%')).toBeNull()
+
+    // 3. 轮播指示点热区 >= 24x24px
+    const dot1 = screen.getByRole('button', { name: '切换到第 1 条推荐' })
+    expect(dot1.className).toContain('min-w-6')
+    expect(dot1.className).toContain('min-h-6')
+
+    widgetsRender.unmount()
+
+    // 4. DashboardPage 编辑态宽度档位与高度步进按钮热区 >= 24x24px
+    render(wrapQuery(<DashboardPage />))
+    expect(await screen.findByRole('heading', { name: '仪表板' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /自定义/ }))
+
+    const incBtn = await screen.findByRole('button', { name: '增加 推荐媒体 高度' })
+    const decBtn = screen.getByRole('button', { name: '降低 推荐媒体 高度' })
+    expect(incBtn.className).toContain('h-6')
+    expect(incBtn.className).toContain('w-6')
+    expect(decBtn.className).toContain('h-6')
+    expect(decBtn.className).toContain('w-6')
+
+    const spanBtns = screen.getAllByRole('button', { name: '1/3' })
+    expect(spanBtns[0].className).toContain('h-6')
+    expect(spanBtns[0].className).toContain('min-w-6')
   })
 })

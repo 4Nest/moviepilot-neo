@@ -472,10 +472,21 @@ export function StoragePathPickerDialog({
                     return (
                       <div
                         key={dir.fileid || normDir}
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`选择目录 ${dir.name}`}
+                        aria-pressed={isSelected}
                         onClick={() => setSelectedPath(normDir)}
                         onDoubleClick={() => navigateInto(normDir, dir.fileid)}
+                        onKeyDown={e => {
+                          if (e.target !== e.currentTarget) return
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault()
+                            setSelectedPath(normDir)
+                          }
+                        }}
                         className={cn(
-                          'group h-9 px-2.5 rounded-md flex items-center justify-between gap-2 text-xs cursor-pointer select-none transition-colors',
+                          'group h-9 px-2.5 rounded-md flex items-center justify-between gap-2 text-xs cursor-pointer select-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45',
                           isSelected
                             ? 'bg-[var(--tile-selected-bg)] text-[var(--fg-primary)] font-medium'
                             : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',

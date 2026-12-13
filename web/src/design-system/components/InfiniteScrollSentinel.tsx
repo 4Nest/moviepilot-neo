@@ -88,7 +88,7 @@ export function InfiniteScrollSentinel({
     >
       {isLoadingMore ? (
         <div className="inline-flex items-center gap-2 text-xs text-[var(--fg-muted)]">
-          <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-primary)]" />
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-text)]" />
           <span>正在加载更多内容…</span>
         </div>
       ) : hasMore ? (

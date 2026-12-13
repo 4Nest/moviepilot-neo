@@ -141,7 +141,7 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
     expect(screen.getByText('下载管理')).toBeInTheDocument()
     expect(screen.getByText('媒体整理')).toBeInTheDocument()
     expect(screen.getByText('文件管理')).toBeInTheDocument()
-    expect(screen.getByText('STRM')).toBeInTheDocument()
+    expect(screen.getByText('云盘与 STRM')).toBeInTheDocument()
     expect(screen.getByText('插件')).toBeInTheDocument()
     expect(screen.getByText('站点')).toBeInTheDocument()
     expect(screen.getByText('设定')).toBeInTheDocument()

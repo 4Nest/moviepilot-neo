@@ -297,8 +297,8 @@ export default function LoginPage() {
               aria-hidden="true"
               className="h-[54px] w-[54px] rounded-[14px] inline-flex items-center justify-center"
               style={{
-                border: `1px solid ${isDark ? 'rgba(255, 255, 255, 0.09)' : 'rgba(15, 23, 42, 0.08)'}`,
-                background: isDark ? 'var(--bg-elevated)' : '#f6f7fb',
+                border: '1px solid var(--border-hairline)',
+                background: isDark ? 'var(--bg-elevated)' : 'var(--field-bg)',
               }}
             >
               <NeoLogoMark className="h-[36px] w-[36px]" />
@@ -332,7 +332,7 @@ export default function LoginPage() {
             >
               <div className="text-center space-y-1">
                 <div className="inline-flex items-center gap-1.5 text-[13.5px] font-semibold text-[var(--fg-primary)]">
-                  <ShieldCheck className="h-4 w-4 text-[var(--accent-primary)]" />
+                  <ShieldCheck className="h-4 w-4 text-[var(--accent-text)]" />
                   <span>两步验证</span>
                 </div>
                 <p className="text-xs text-[var(--fg-muted)]">请输入身份验证器中的 6 位动态验证码</p>
@@ -342,8 +342,8 @@ export default function LoginPage() {
                 <label htmlFor="login-otp" className="text-[12.5px] font-semibold text-[var(--fg-secondary)] pl-0.5">
                   动态验证码
                 </label>
-                <div className="group relative flex items-center h-[44px] rounded-[10px] border border-[var(--border-hairline)] bg-[var(--field-bg)] [box-shadow:var(--field-inset-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--field-hover-bg)] focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:outline focus-within:outline-1 focus-within:outline-[var(--accent-primary)] transition-all">
-                  <span className="pointer-events-none absolute left-3 inset-y-0 w-6 inline-flex items-center justify-center text-[var(--fg-muted)] group-focus-within:text-[var(--accent-primary)]">
+                <div className="group relative flex items-center h-[44px] rounded-[10px] border border-[var(--border-hairline)] bg-[var(--field-bg)] [box-shadow:var(--field-inset-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--field-hover-bg)] focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:outline focus-within:outline-1 focus-within:outline-[var(--accent-primary)] transition-[background-color,border-color,box-shadow,outline-color]">
+                  <span className="pointer-events-none absolute left-3 inset-y-0 w-6 inline-flex items-center justify-center text-[var(--fg-muted)] group-focus-within:text-[var(--accent-text)] transition-colors">
                     <ShieldCheck className="h-[18px] w-[18px]" />
                   </span>
                   <input
@@ -412,8 +412,8 @@ export default function LoginPage() {
                   <label htmlFor="username" className="text-[12.5px] font-semibold text-[var(--fg-secondary)] pl-0.5">
                     账号
                   </label>
-                  <div className="group relative flex items-center h-[44px] rounded-[10px] border border-[var(--border-hairline)] bg-[var(--field-bg)] [box-shadow:var(--field-inset-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--field-hover-bg)] focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:outline focus-within:outline-1 focus-within:outline-[var(--accent-primary)] transition-all">
-                    <span className="pointer-events-none absolute left-3 inset-y-0 w-6 inline-flex items-center justify-center text-[var(--fg-muted)] group-focus-within:text-[var(--accent-primary)] transition-colors">
+                  <div className="group relative flex items-center h-[44px] rounded-[10px] border border-[var(--border-hairline)] bg-[var(--field-bg)] [box-shadow:var(--field-inset-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--field-hover-bg)] focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:outline focus-within:outline-1 focus-within:outline-[var(--accent-primary)] transition-[background-color,border-color,box-shadow,outline-color]">
+                    <span className="pointer-events-none absolute left-3 inset-y-0 w-6 inline-flex items-center justify-center text-[var(--fg-muted)] group-focus-within:text-[var(--accent-text)] transition-colors">
                       <User className="h-[18px] w-[18px]" />
                     </span>
                     <input
@@ -437,8 +437,8 @@ export default function LoginPage() {
                   <label htmlFor="password" className="text-[12.5px] font-semibold text-[var(--fg-secondary)] pl-0.5">
                     密码
                   </label>
-                  <div className="group relative flex items-center h-[44px] rounded-[10px] border border-[var(--border-hairline)] bg-[var(--field-bg)] [box-shadow:var(--field-inset-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--field-hover-bg)] focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:outline focus-within:outline-1 focus-within:outline-[var(--accent-primary)] transition-all">
-                    <span className="pointer-events-none absolute left-3 inset-y-0 w-6 inline-flex items-center justify-center text-[var(--fg-muted)] group-focus-within:text-[var(--accent-primary)] transition-colors">
+                  <div className="group relative flex items-center h-[44px] rounded-[10px] border border-[var(--border-hairline)] bg-[var(--field-bg)] [box-shadow:var(--field-inset-shadow)] hover:border-[var(--border-strong)] hover:bg-[var(--field-hover-bg)] focus-within:border-[var(--accent-primary)] focus-within:bg-[var(--bg-surface)] focus-within:outline focus-within:outline-1 focus-within:outline-[var(--accent-primary)] transition-[background-color,border-color,box-shadow,outline-color]">
+                    <span className="pointer-events-none absolute left-3 inset-y-0 w-6 inline-flex items-center justify-center text-[var(--fg-muted)] group-focus-within:text-[var(--accent-text)] transition-colors">
                       <Lock className="h-[18px] w-[18px]" />
                     </span>
                     <input
