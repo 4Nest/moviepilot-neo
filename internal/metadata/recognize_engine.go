@@ -3,6 +3,7 @@ package metadata
 import (
 	"context"
 	"math"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,73 +16,148 @@ import (
 
 const (
 	recognizePosCacheTTL = 24 * time.Hour
-	recognizeNegCacheTTL = 15 * time.Minute
+	recognizeNegCacheTTL = 30 * time.Minute
 	recognizeCacheMax    = 4096
+)
+
+var (
+	reLeadingBracketTag  = regexp.MustCompile(`^(?:\[[^\]]{1,48}\]|【[^】]{1,48}】)\s*`)
+	reTrailingBracketTag = regexp.MustCompile(`\s*(?:\[[^\]]{1,48}\]|【[^】]{1,48}】)$`)
+	reEpisodeSuffixNoise = regexp.MustCompile(`(?i)(?:^|[\s._-])(?:S\d{1,2}E\d{1,4}(?:[-~]E?\d{1,4})?|(?:EP|E)\d{1,4}(?:[-~](?:EP|E)?\d{1,4})?|第\s*\d{1,4}\s*[集话話期回])$`)
 )
 
 type recognizeCacheEntry struct {
 	res       *ScrapeResult
+	negative  bool
 	expiresAt time.Time
 }
 
 type recognizeCache struct {
-	mu      sync.RWMutex
-	entries map[string]recognizeCacheEntry
+	lru *ttlLRUCache[recognizeCacheEntry]
 }
 
 func newRecognizeCache() *recognizeCache {
-	return &recognizeCache{entries: make(map[string]recognizeCacheEntry, 256)}
+	return newRecognizeCacheWithCap(recognizeCacheMax)
+}
+
+func newRecognizeCacheWithCap(capacity int) *recognizeCache {
+	return &recognizeCache{lru: newTTLLRUCache[recognizeCacheEntry](capacity)}
 }
 
 func (c *recognizeCache) get(key string) (*ScrapeResult, bool) {
-	if c == nil || key == "" {
+	if c == nil || c.lru == nil || key == "" {
 		return nil, false
 	}
-	now := time.Now()
-	c.mu.RLock()
-	ent, ok := c.entries[key]
-	c.mu.RUnlock()
-	if !ok || now.After(ent.expiresAt) {
+	ent, ok := c.lru.get(key)
+	if !ok {
 		return nil, false
 	}
-	return ent.res, true
+	if ent.negative || ent.res == nil {
+		return nil, true
+	}
+	return cloneScrapeResult(ent.res), true
 }
 
 func (c *recognizeCache) set(key string, res *ScrapeResult, ttl time.Duration) {
-	if c == nil || key == "" {
+	if c == nil || c.lru == nil || key == "" || ttl <= 0 {
 		return
 	}
-	c.mu.Lock()
-	if len(c.entries) >= recognizeCacheMax {
-		// 简单半数淘汰防无界增长
-		now := time.Now()
-		for k, v := range c.entries {
-			if now.After(v.expiresAt) || len(c.entries) > recognizeCacheMax/2 {
-				delete(c.entries, k)
-			}
-		}
+	if res == nil {
+		c.lru.set(key, recognizeCacheEntry{negative: true, expiresAt: time.Now().Add(ttl)}, ttl)
+		return
 	}
-	c.entries[key] = recognizeCacheEntry{
-		res:       res,
-		expiresAt: time.Now().Add(ttl),
-	}
-	c.mu.Unlock()
+	c.lru.set(key, recognizeCacheEntry{res: cloneScrapeResult(res), expiresAt: time.Now().Add(ttl)}, ttl)
 }
 
 func (c *recognizeCache) clear() {
-	if c == nil {
+	if c == nil || c.lru == nil {
 		return
 	}
-	c.mu.Lock()
-	c.entries = make(map[string]recognizeCacheEntry, 256)
-	c.mu.Unlock()
+	c.lru.clear()
 }
 
-// ClearRecognizeCache 清空识别缓存（供系统缓存清理面板调用）。
+// ClearRecognizeCache 清空识别缓存、详情缓存与 TMDB 底层缓存（供系统缓存清理面板调用）。
 func (a *Aggregator) ClearRecognizeCache() {
-	if a != nil && a.recogCache != nil {
+	if a == nil {
+		return
+	}
+	if a.recogCache != nil {
 		a.recogCache.clear()
 	}
+	if a.detailCache != nil {
+		a.detailCache.clear()
+	}
+	if a.tmdb != nil {
+		a.tmdb.ClearCache()
+	}
+}
+
+// normRecognizeTitle 归一化识别查询片名（剥离字幕组方括号与明确集号后缀后做繁简/大小写/标点归一），
+// 仅在剥离后仍有实质片名时生效，防止误伤《【我推的孩子】》或《复仇者联盟5》等固有片名。
+func normRecognizeTitle(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	for {
+		next := strings.TrimSpace(reLeadingBracketTag.ReplaceAllString(s, ""))
+		if next == s || len([]rune(normTitleKey(next))) < 2 {
+			break
+		}
+		s = next
+	}
+	for {
+		next := strings.TrimSpace(reTrailingBracketTag.ReplaceAllString(s, ""))
+		if next == s || len([]rune(normTitleKey(next))) < 2 {
+			break
+		}
+		s = next
+	}
+	if stripped := strings.TrimSpace(reEpisodeSuffixNoise.ReplaceAllString(s, "")); stripped != s && len([]rune(normTitleKey(stripped))) >= 2 {
+		s = stripped
+	}
+	return normTitleKey(s)
+}
+
+// buildRecognizeCacheKey 生成剔除 Episode 与字幕组噪声的识别映射归一化缓存键。
+func buildRecognizeCacheKey(q ScrapeQuery) string {
+	season := max(0, q.Season)
+	year := extractYearStr(q.Year)
+	if year == "" {
+		year = strings.TrimSpace(q.Year)
+	}
+	parts := []string{
+		normRecognizeTitle(q.Title),
+		normRecognizeTitle(q.CNName),
+		normRecognizeTitle(q.ENName),
+		normRecognizeTitle(q.SubtitleCNName),
+		normRecognizeTitle(q.OriginalTitle),
+		year,
+		strings.ToLower(strings.TrimSpace(string(q.MediaType))),
+		strconv.Itoa(season),
+		strings.ToLower(strings.TrimSpace(q.Language)),
+	}
+	if q.TMDBID > 0 || q.IMDBID != "" || q.TVDBID != "" || q.DoubanID != "" || q.BangumiID > 0 || q.AniListID > 0 || q.EpisodeGroup != "" {
+		parts = append(parts,
+			strconv.Itoa(q.TMDBID),
+			strings.ToLower(strings.TrimSpace(q.IMDBID)),
+			strings.TrimSpace(q.TVDBID),
+			strings.TrimSpace(q.DoubanID),
+			strconv.Itoa(q.BangumiID),
+			strconv.Itoa(q.AniListID),
+			strings.TrimSpace(q.EpisodeGroup),
+		)
+	}
+	return strings.Join(parts, "|")
+}
+
+func buildDetailScrapeCacheKey(q ScrapeQuery) string {
+	return strings.Join([]string{
+		buildRecognizeCacheKey(q),
+		strconv.FormatBool(q.IncludeCalendar),
+		strconv.FormatBool(q.RecognizeMode),
+		strconv.FormatBool(q.Lightweight),
+	}, "|")
 }
 
 // 影视常见繁→简高频映射表（零外部依赖，严格去重且仅收录繁简异形字，消除繁简差异导致的标题漏匹配）
@@ -488,12 +564,25 @@ func scoreDiscoverCandidate(it DiscoverItem, normKeywords []string, extraAliases
 
 // resolveBestTMDBCandidate 执行多级回退、双语合并、官方别名核验与联合打分消歧，返回最高置信度的 TMDB 候选。
 func (a *Aggregator) resolveBestTMDBCandidate(ctx context.Context, q ScrapeQuery) (*DiscoverItem, error) {
+	best, _, err := a.resolveBestTMDBCandidateWithMeta(ctx, q)
+	return best, err
+}
+
+func isFatalTMDBSearchErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "429") || strings.Contains(low, "401") || strings.Contains(low, "403") || strings.Contains(low, "canceled") || strings.Contains(low, "deadline")
+}
+
+func (a *Aggregator) resolveBestTMDBCandidateWithMeta(ctx context.Context, q ScrapeQuery) (*DiscoverItem, string, error) {
 	if a.tmdb == nil || !a.tmdb.IsConfigured() {
-		return nil, nil
+		return nil, "", nil
 	}
 	keywords, searchFallbacks := buildRecognizeKeywordPlan(q)
 	if len(keywords) == 0 {
-		return nil, nil
+		return nil, "", nil
 	}
 	normKws := make([]string, 0, len(keywords))
 	for _, kw := range keywords {
@@ -504,6 +593,7 @@ func (a *Aggregator) resolveBestTMDBCandidate(ctx context.Context, q ScrapeQuery
 	var bridgeNormKws []string
 	wantYear, _ := strconv.Atoi(extractYearStr(q.Year))
 	wantType := q.MediaType
+	tmdbLang := a.tmdb.languageSnapshot()
 
 	// 按 (type, tmdbID) 去重合并全部候选，把 en-US 英文标题合并到同一条目上解决非英语作品英文名丢失
 	type candSlot struct {
@@ -566,68 +656,6 @@ func (a *Aggregator) resolveBestTMDBCandidate(ctx context.Context, q ScrapeQuery
 		return best, bestScore, bestTitleScore
 	}
 
-	var lastErr error
-	searchWord := func(kw string, useType domain.MediaType) {
-		asciiKW := isASCII(kw)
-		switch useType {
-		case domain.MediaTypeTV:
-			// TV 剧集绝不硬传 first_air_date_year（彻底修复续季 S02+ 年份 ≠ 首播年导致搜空！）
-			if list, err := a.tmdb.SearchWithLang(ctx, kw, domain.MediaTypeTV, "", 1, a.tmdb.language); err == nil {
-				mergeItems(list)
-			} else {
-				lastErr = err
-			}
-			if asciiKW {
-				if enList, err := a.tmdb.SearchWithLang(ctx, kw, domain.MediaTypeTV, "", 1, "en-US"); err == nil {
-					mergeItems(enList)
-				}
-			}
-		case domain.MediaTypeMovie:
-			if list, err := a.tmdb.SearchWithLang(ctx, kw, domain.MediaTypeMovie, q.Year, 1, a.tmdb.language); err == nil {
-				mergeItems(list)
-			} else {
-				lastErr = err
-			}
-			if asciiKW {
-				if enList, err := a.tmdb.SearchWithLang(ctx, kw, domain.MediaTypeMovie, q.Year, 1, "en-US"); err == nil {
-					mergeItems(enList)
-				}
-			}
-			// 若带年份无结果或得分低，去掉年份兜底（兼容 ±1 年发行误差）
-			if _, sc, ts := pickFromPool(); ts < 16 || sc < 20 {
-				if list, err := a.tmdb.SearchWithLang(ctx, kw, domain.MediaTypeMovie, "", 1, a.tmdb.language); err == nil {
-					mergeItems(list)
-				}
-			}
-		default:
-			// Unknown 类型：有年份先查 movie(year) + multi，英文词补充 en-US 双语对齐
-			if wantYear > 0 {
-				if list, err := a.tmdb.SearchWithLang(ctx, kw, domain.MediaTypeMovie, q.Year, 1, a.tmdb.language); err == nil {
-					mergeItems(list)
-				} else {
-					lastErr = err
-				}
-				if asciiKW {
-					if enList, err := a.tmdb.SearchWithLang(ctx, kw, domain.MediaTypeMovie, q.Year, 1, "en-US"); err == nil {
-						mergeItems(enList)
-					}
-				}
-			}
-			if _, sc, ts := pickFromPool(); ts < 18 || sc < 22 {
-				if list, err := a.tmdb.SearchWithLang(ctx, kw, domain.MediaTypeUnknown, "", 1, a.tmdb.language); err == nil {
-					mergeItems(list)
-				} else {
-					lastErr = err
-				}
-				if asciiKW {
-					if enList, err := a.tmdb.SearchWithLang(ctx, kw, domain.MediaTypeUnknown, "", 1, "en-US"); err == nil {
-						mergeItems(enList)
-					}
-				}
-			}
-		}
-	}
-
 	isConfidentEarlyStop := func(best *DiscoverItem, sc, ts float64) bool {
 		if best == nil || ts < 18 || sc < 24 {
 			return false
@@ -649,42 +677,130 @@ func (a *Aggregator) resolveBestTMDBCandidate(ctx context.Context, q ScrapeQuery
 		return true
 	}
 
-	// 执行分级查询：按候选词优先级逐一试探，命中高置信度结果立即早停（平均仅 1~2 次 HTTP！）
-	maxRounds := min(len(keywords), 5)
-	for idx := 0; idx < maxRounds; idx++ {
-		searchWord(keywords[idx], wantType)
-		if best, sc, ts := pickFromPool(); isConfidentEarlyStop(best, sc, ts) {
-			return best, nil
+	maxSearchCalls := 16
+	if q.RecognizeMode {
+		maxSearchCalls = 10
+	}
+	searchCalls := 0
+	transportErrs := 0
+	anySearchSuccess := false
+	aborted := false
+	searchedKeys := make(map[string]bool, 12)
+	var lastErr error
+
+	runSearch := func(kw string, mt domain.MediaType, year string, lang string) {
+		if aborted || ctx.Err() != nil || searchCalls >= maxSearchCalls {
+			return
+		}
+		sk := strings.ToLower(strings.TrimSpace(kw)) + "|" + string(mt) + "|" + strings.TrimSpace(year) + "|" + lang
+		if searchedKeys[sk] {
+			return
+		}
+		searchedKeys[sk] = true
+		searchCalls++
+		list, err := a.tmdb.SearchWithLang(ctx, kw, mt, year, 1, lang)
+		if err == nil {
+			anySearchSuccess = true
+			mergeItems(list)
+			return
+		}
+		if strings.Contains(err.Error(), "HTTP 404") {
+			// 若前面已有搜索接口正常响应，兜底端点的 404（如未实现 /search/multi 的测试桩）不视为故障也不触发熔断
+			if !anySearchSuccess {
+				lastErr = err
+			}
+			return
+		}
+		lastErr = err
+		if ctx.Err() != nil || isFatalTMDBSearchErr(err) {
+			aborted = true
+			return
+		}
+		transportErrs++
+		if q.RecognizeMode && transportErrs >= 2 {
+			aborted = true
 		}
 	}
 
-	// 超长英文/罗马音前缀与繁体别名搜库兜底（仅检索扩展，绝不加入 normKws 评分）
-	if len(searchFallbacks) > 0 {
-		if _, _, ts := pickFromPool(); len(pool) == 0 || ts < 8 {
-			for idx := 0; idx < min(len(searchFallbacks), 3); idx++ {
-				searchWord(searchFallbacks[idx], wantType)
+	searchWord := func(kw string, useType domain.MediaType) {
+		if aborted || ctx.Err() != nil || searchCalls >= maxSearchCalls {
+			return
+		}
+		asciiKW := isASCII(kw)
+		switch useType {
+		case domain.MediaTypeTV:
+			// TV 剧集绝不硬传 first_air_date_year（彻底修复续季 S02+ 年份 ≠ 首播年导致搜空！）
+			runSearch(kw, domain.MediaTypeTV, "", tmdbLang)
+			if best, sc, ts := pickFromPool(); isConfidentEarlyStop(best, sc, ts) {
+				return
+			}
+			if asciiKW {
+				runSearch(kw, domain.MediaTypeTV, "", "en-US")
+			}
+		case domain.MediaTypeMovie:
+			runSearch(kw, domain.MediaTypeMovie, q.Year, tmdbLang)
+			if best, sc, ts := pickFromPool(); isConfidentEarlyStop(best, sc, ts) {
+				return
+			}
+			if asciiKW {
+				runSearch(kw, domain.MediaTypeMovie, q.Year, "en-US")
 				if best, sc, ts := pickFromPool(); isConfidentEarlyStop(best, sc, ts) {
-					return best, nil
+					return
+				}
+			}
+			// 若带年份无结果或得分低，去掉年份兜底（兼容 ±1 年发行误差）
+			if _, sc, ts := pickFromPool(); ts < 16 || sc < 20 {
+				runSearch(kw, domain.MediaTypeMovie, "", tmdbLang)
+			}
+		default:
+			// Unknown 类型：有年份先查 movie(year) + multi，英文词补充 en-US 双语对齐
+			if wantYear > 0 {
+				runSearch(kw, domain.MediaTypeMovie, q.Year, tmdbLang)
+				if best, sc, ts := pickFromPool(); isConfidentEarlyStop(best, sc, ts) {
+					return
+				}
+				if asciiKW {
+					runSearch(kw, domain.MediaTypeMovie, q.Year, "en-US")
+					if best, sc, ts := pickFromPool(); isConfidentEarlyStop(best, sc, ts) {
+						return
+					}
+				}
+			}
+			if _, sc, ts := pickFromPool(); ts < 18 || sc < 22 {
+				runSearch(kw, domain.MediaTypeUnknown, "", tmdbLang)
+				if best, sc, ts := pickFromPool(); isConfidentEarlyStop(best, sc, ts) {
+					return
+				}
+				if asciiKW {
+					runSearch(kw, domain.MediaTypeUnknown, "", "en-US")
 				}
 			}
 		}
 	}
 
-	// 兜底类型互纠：若最初限定了 TV 或 Movie 却未找到高置信候选，放开至 /search/multi 互纠一次（避免拆成 /search/movie）；
-	// 但明确带有季/集号的 TV 查询且池中已有合理 TV 候选时，禁止引入电影污染结果。
-	if wantType == domain.MediaTypeTV || wantType == domain.MediaTypeMovie {
-		_, _, curTS := pickFromPool()
-		allowMultiFallback := curTS < 12
-		if wantType == domain.MediaTypeTV && (q.Season > 0 || q.Episode > 0) && curTS >= 8 {
-			allowMultiFallback = false
+	// 执行分级查询：按候选词优先级逐一试探，命中高置信度结果立即早停（平均仅 1~2 次 HTTP！）
+	maxRounds := min(len(keywords), 5)
+	if q.RecognizeMode {
+		maxRounds = min(len(keywords), 4)
+	}
+	for idx := 0; idx < maxRounds && !aborted && searchCalls < maxSearchCalls; idx++ {
+		searchWord(keywords[idx], wantType)
+		if best, sc, ts := pickFromPool(); isConfidentEarlyStop(best, sc, ts) {
+			return best, "", nil
 		}
-		if allowMultiFallback {
-			if list, err := a.tmdb.SearchWithLang(ctx, keywords[0], domain.MediaTypeUnknown, "", 1, a.tmdb.language); err == nil {
-				mergeItems(list)
-			}
-			if isASCII(keywords[0]) {
-				if enList, err := a.tmdb.SearchWithLang(ctx, keywords[0], domain.MediaTypeUnknown, "", 1, "en-US"); err == nil {
-					mergeItems(enList)
+	}
+
+	// 超长英文/罗马音前缀与繁体别名搜库兜底（仅检索扩展，绝不加入 normKws 评分）
+	if !aborted && searchCalls < maxSearchCalls && len(searchFallbacks) > 0 {
+		fbLimit := min(len(searchFallbacks), 3)
+		if q.RecognizeMode {
+			fbLimit = min(len(searchFallbacks), 2)
+		}
+		if _, _, ts := pickFromPool(); len(pool) == 0 || ts < 8 {
+			for idx := 0; idx < fbLimit && !aborted && searchCalls < maxSearchCalls; idx++ {
+				searchWord(searchFallbacks[idx], wantType)
+				if best, sc, ts := pickFromPool(); isConfidentEarlyStop(best, sc, ts) {
+					return best, "", nil
 				}
 			}
 		}
@@ -692,6 +808,9 @@ func (a *Aggregator) resolveBestTMDBCandidate(ctx context.Context, q ScrapeQuery
 
 	// 拉取高潜候选的 TMDB alternative_titles 补全罗马音/多语言官方别名核验（解决 /search 接口不返回 Romaji 别名导致零分）
 	enrichAltTitles := func() {
+		if aborted || ctx.Err() != nil {
+			return
+		}
 		type rankedKey struct {
 			key   string
 			slot  *candSlot
@@ -715,6 +834,9 @@ func (a *Aggregator) resolveBestTMDBCandidate(ctx context.Context, q ScrapeQuery
 			return candidates[i].slot.order < candidates[j].slot.order
 		})
 		limit := min(len(candidates), 4)
+		if q.RecognizeMode {
+			limit = min(len(candidates), 2)
+		}
 		var wg sync.WaitGroup
 		var mu sync.Mutex
 		for i := 0; i < limit; i++ {
@@ -723,8 +845,18 @@ func (a *Aggregator) resolveBestTMDBCandidate(ctx context.Context, q ScrapeQuery
 			wg.Add(1)
 			go func(k string, it DiscoverItem) {
 				defer wg.Done()
-				aliases, err := a.tmdb.GetAlternativeTitles(ctx, it.Type, it.TMDBID)
-				if err != nil || len(aliases) == 0 {
+				aliases, err := a.tmdb.getAlternativeTitles(ctx, it.Type, it.TMDBID, q.ForceRefresh)
+				if err != nil {
+					if !strings.Contains(strings.ToLower(err.Error()), "404") {
+						mu.Lock()
+						if lastErr == nil {
+							lastErr = err
+						}
+						mu.Unlock()
+					}
+					return
+				}
+				if len(aliases) == 0 {
 					return
 				}
 				mu.Lock()
@@ -735,111 +867,147 @@ func (a *Aggregator) resolveBestTMDBCandidate(ctx context.Context, q ScrapeQuery
 		wg.Wait()
 	}
 
-	if _, _, ts := pickFromPool(); len(pool) > 0 && ts < 8 {
-		enrichAltTitles()
-		if best, sc, bts := pickFromPool(); best != nil && bts >= 18 && sc >= 24 {
-			return best, nil
+	// 若已有候选但标题尚未命中官方别名，优先核验 alternative_titles（避免无谓回退 /search/multi）
+	if !aborted {
+		if _, _, ts := pickFromPool(); len(pool) > 0 && ts < 8 {
+			enrichAltTitles()
+			if best, sc, bts := pickFromPool(); best != nil && bts >= 18 && sc >= 24 {
+				return best, "", nil
+			}
+		}
+	}
+
+	// 兜底类型互纠：若最初限定了 TV 或 Movie 却未找到高置信候选，放开至 /search/multi 互纠一次（避免拆成 /search/movie）；
+	// 但明确带有季/集号的 TV 查询且池中已有合理 TV 候选时，禁止引入电影污染结果。
+	if !aborted && searchCalls < maxSearchCalls && (wantType == domain.MediaTypeTV || wantType == domain.MediaTypeMovie) {
+		_, _, curTS := pickFromPool()
+		allowMultiFallback := curTS < 12
+		if wantType == domain.MediaTypeTV && (q.Season > 0 || q.Episode > 0) && curTS >= 8 {
+			allowMultiFallback = false
+		}
+		if allowMultiFallback {
+			runSearch(keywords[0], domain.MediaTypeUnknown, "", tmdbLang)
+			if isASCII(keywords[0]) {
+				runSearch(keywords[0], domain.MediaTypeUnknown, "", "en-US")
+			}
+			if _, _, ts := pickFromPool(); len(pool) > 0 && ts < 8 {
+				enrichAltTitles()
+				if best, sc, bts := pickFromPool(); best != nil && bts >= 18 && sc >= 24 {
+					return best, "", nil
+				}
+			}
 		}
 	}
 
 	// 若官方别名核验后仍未命中有效标题匹配，且查询含非 CJK 罗马音且非明确电影，通过 AniList / Bangumi 桥接原名与译名
-	if _, _, ts := pickFromPool(); ts < 8 && wantType != domain.MediaTypeMovie && (a.anilist != nil || a.bangumi != nil) {
-		asciiPrimary := ""
-		for _, kw := range keywords {
-			if isASCII(kw) {
-				asciiPrimary = kw
-				break
-			}
-		}
-		if asciiPrimary != "" {
-			var bridgeWG sync.WaitGroup
-			var bridgeMu sync.Mutex
-			bridgeQueries := make([]string, 0, 6)
-			seenBridgeQ := make(map[string]struct{}, 6)
-			addBridgeQuery := func(s string) {
-				trimmed := strings.TrimSpace(s)
-				if trimmed == "" {
-					return
+	bangumiSearchedKW := ""
+	if !aborted && searchCalls < maxSearchCalls {
+		if _, _, ts := pickFromPool(); ts < 8 && wantType != domain.MediaTypeMovie && (a.anilist != nil || a.bangumi != nil) {
+			asciiPrimary := ""
+			for _, kw := range keywords {
+				if isASCII(kw) {
+					asciiPrimary = kw
+					break
 				}
-				lk := strings.ToLower(trimmed)
-				if _, ok := seenBridgeQ[lk]; ok {
-					return
-				}
-				seenBridgeQ[lk] = struct{}{}
-				bridgeQueries = append(bridgeQueries, trimmed)
 			}
-
-			if a.anilist != nil {
-				bridgeWG.Add(1)
-				go func() {
-					defer bridgeWG.Done()
-					items, err := a.anilist.SearchAnime(ctx, asciiPrimary, 1, 5)
-					if err != nil {
+			if asciiPrimary != "" {
+				var bridgeWG sync.WaitGroup
+				var bridgeMu sync.Mutex
+				bridgeQueries := make([]string, 0, 6)
+				seenBridgeQ := make(map[string]struct{}, 6)
+				addBridgeQuery := func(s string) {
+					trimmed := strings.TrimSpace(s)
+					if trimmed == "" {
 						return
 					}
-					bridgeMu.Lock()
-					defer bridgeMu.Unlock()
-					for _, it := range items {
-						// AniList 返回了明确可校验的 Romaji/English，先用原始 normKws 验证其确为目标作品
-						_, its := scoreDiscoverCandidate(it, normKws, nil, wantYear, wantType, q.Season, q.Episode)
-						if its < 8 {
-							continue
+					lk := strings.ToLower(trimmed)
+					if _, ok := seenBridgeQ[lk]; ok {
+						return
+					}
+					seenBridgeQ[lk] = struct{}{}
+					bridgeQueries = append(bridgeQueries, trimmed)
+				}
+
+				if a.anilist != nil {
+					bridgeWG.Add(1)
+					go func() {
+						defer bridgeWG.Done()
+						items, err := a.anilist.SearchAnime(ctx, asciiPrimary, 1, 5)
+						if err != nil {
+							return
 						}
-						addBridgeQuery(it.OriginalTitle)
-						addBridgeQuery(it.Title)
-						addBridgeQuery(it.EnTitle)
-						for _, nkTarget := range []string{it.OriginalTitle, it.Title, it.EnTitle} {
-							if nk := normTitleKey(nkTarget); nk != "" {
-								bridgeNormKws = append(bridgeNormKws, nk)
+						bridgeMu.Lock()
+						defer bridgeMu.Unlock()
+						for _, it := range items {
+							// AniList 返回了明确可校验的 Romaji/English，先用原始 normKws 验证其确为目标作品
+							_, its := scoreDiscoverCandidate(it, normKws, nil, wantYear, wantType, q.Season, q.Episode)
+							if its < 8 {
+								continue
+							}
+							addBridgeQuery(it.OriginalTitle)
+							addBridgeQuery(it.Title)
+							addBridgeQuery(it.EnTitle)
+							for _, nkTarget := range []string{it.OriginalTitle, it.Title, it.EnTitle} {
+								if nk := normTitleKey(nkTarget); nk != "" {
+									bridgeNormKws = append(bridgeNormKws, nk)
+								}
 							}
 						}
-					}
-				}()
-			}
+					}()
+				}
 
-			if a.bangumi != nil {
-				bridgeWG.Add(1)
-				go func() {
-					defer bridgeWG.Done()
-					items, err := a.bangumi.SearchSubjects(ctx, asciiPrimary, []int{2}, 5, 0)
-					if err != nil {
-						return
+				if a.bangumi != nil {
+					bangumiSearchedKW = asciiPrimary
+					bridgeWG.Add(1)
+					go func() {
+						defer bridgeWG.Done()
+						items, err := a.bangumi.SearchSubjects(ctx, asciiPrimary, []int{2}, 5, 0)
+						if err != nil {
+							return
+						}
+						bridgeMu.Lock()
+						defer bridgeMu.Unlock()
+						count := 0
+						for _, it := range items {
+							if count >= 2 {
+								break
+							}
+							if wantType != "" && wantType != domain.MediaTypeUnknown && it.Type != wantType {
+								continue
+							}
+							// Bangumi 列表不直接附带 Romaji 字段，仅提取其原名/中文名去查询 TMDB，最终仍由 TMDB 官方别名与 normKws 交叉核验！
+							addBridgeQuery(it.OriginalTitle)
+							addBridgeQuery(it.Title)
+							count++
+						}
+					}()
+				}
+				bridgeWG.Wait()
+
+				if len(bridgeQueries) > 0 {
+					bridgeLimit := min(len(bridgeQueries), 4)
+					if q.RecognizeMode {
+						bridgeLimit = min(len(bridgeQueries), 2)
 					}
-					bridgeMu.Lock()
-					defer bridgeMu.Unlock()
-					count := 0
-					for _, it := range items {
-						if count >= 2 {
+					for _, bkw := range bridgeQueries[:bridgeLimit] {
+						if aborted || searchCalls >= maxSearchCalls {
 							break
 						}
-						if wantType != "" && wantType != domain.MediaTypeUnknown && it.Type != wantType {
-							continue
-						}
-						// Bangumi 列表不直接附带 Romaji 字段，仅提取其原名/中文名去查询 TMDB，最终仍由 TMDB 官方别名与 normKws 交叉核验！
-						addBridgeQuery(it.OriginalTitle)
-						addBridgeQuery(it.Title)
-						count++
+						searchWord(bkw, wantType)
 					}
-				}()
-			}
-			bridgeWG.Wait()
-
-			if len(bridgeQueries) > 0 {
-				for _, bkw := range bridgeQueries[:min(len(bridgeQueries), 4)] {
-					searchWord(bkw, wantType)
+					enrichAltTitles()
 				}
-				enrichAltTitles()
 			}
 		}
 	}
 
 	best, _, ts := pickFromPool()
 	if best == nil {
-		return nil, lastErr
+		return nil, bangumiSearchedKW, lastErr
 	}
-	// 严格及格门禁：严禁在零/极低标题匹配（ts < 5）时仅凭同年份/同类型盲选错片！
+	// 严格及格门禁：严禁在零/极低标题匹配（ts < 5）时仅凭同年份/同类型盲选错片；同时不吞掉上游搜索故障错误！
 	if ts < 5 {
-		return nil, nil
+		return nil, bangumiSearchedKW, lastErr
 	}
-	return best, nil
+	return best, bangumiSearchedKW, nil
 }

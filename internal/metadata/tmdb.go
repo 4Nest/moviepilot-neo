@@ -21,6 +21,11 @@ const (
 	defaultTMDBBaseURL      = "https://api.themoviedb.org/3"
 	defaultTMDBImageBaseURL = "https://image.tmdb.org/t/p/w500"
 	defaultTMDBBackdropBase = "https://image.tmdb.org/t/p/original"
+
+	tmdbDetailCacheTTL   = 6 * time.Hour
+	tmdbCalendarCacheTTL = 3 * time.Hour
+	tmdbDetailCacheMax   = 2048
+	tmdbCalendarCacheMax = 4096
 )
 
 var reTMDBV3HexKey = regexp.MustCompile(`(?i)^[0-9a-f]{32}$`)
@@ -103,7 +108,7 @@ type TMDBDetailResult struct {
 	PartialErrors   map[string]string  `json:"partial_errors,omitempty"`
 }
 
-// TMDBClient 实现 TMDB v3/v4 自动识别与 6 路并发刮削客户端。
+// TMDBClient 实现 TMDB v3/v4 自动识别、6 路并发刮削与有界 LRU+singleflight 缓存客户端。
 type TMDBClient struct {
 	mu              sync.RWMutex
 	token           string
@@ -113,6 +118,16 @@ type TMDBClient struct {
 	backdropBaseURL string
 	language        string
 	client          *http.Client
+
+	detailCache    *ttlLRUCache[*TMDBDetailResult]
+	calendarCache  *ttlLRUCache[*SeasonAirCalendar]
+	epGroupCache   *ttlLRUCache[[]EpisodeAirInfo]
+	altTitlesCache *ttlLRUCache[[]string]
+	detailSF       *singleflightGroup[*TMDBDetailResult]
+	calendarSF     *singleflightGroup[*SeasonAirCalendar]
+	epGroupSF      *singleflightGroup[[]EpisodeAirInfo]
+	altTitlesSF    *singleflightGroup[[]string]
+	findSF         *singleflightGroup[*DiscoverItem]
 }
 
 // IsTMDBV3APIKey 判断凭证是否为 32 位十六进制 TMDB v3 API Key（非 v3 则按 v4 Bearer Token 处理）。
@@ -139,7 +154,40 @@ func NewTMDBClient(cfg TMDBConfig) *TMDBClient {
 		backdropBaseURL: bgBase,
 		language:        lang,
 		client:          hc,
+		detailCache:     newTTLLRUCache[*TMDBDetailResult](tmdbDetailCacheMax),
+		calendarCache:   newTTLLRUCache[*SeasonAirCalendar](tmdbCalendarCacheMax),
+		epGroupCache:    newTTLLRUCache[[]EpisodeAirInfo](1024),
+		altTitlesCache:  newTTLLRUCache[[]string](tmdbDetailCacheMax),
+		detailSF:        newSingleflightGroup[*TMDBDetailResult](),
+		calendarSF:      newSingleflightGroup[*SeasonAirCalendar](),
+		epGroupSF:       newSingleflightGroup[[]EpisodeAirInfo](),
+		altTitlesSF:     newSingleflightGroup[[]string](),
+		findSF:          newSingleflightGroup[*DiscoverItem](),
 	}
+}
+
+// ClearCache 清空 TMDB 客户端详情、分集日历与别名缓存。
+func (c *TMDBClient) ClearCache() {
+	if c == nil {
+		return
+	}
+	c.detailCache.clear()
+	c.calendarCache.clear()
+	c.epGroupCache.clear()
+	c.altTitlesCache.clear()
+}
+
+func (c *TMDBClient) languageSnapshot() string {
+	if c == nil {
+		return "zh-CN"
+	}
+	c.mu.RLock()
+	lang := c.language
+	c.mu.RUnlock()
+	if strings.TrimSpace(lang) == "" {
+		return "zh-CN"
+	}
+	return lang
 }
 
 // IsConfigured 返回 TMDB 凭证是否已配置。
@@ -172,6 +220,7 @@ func (c *TMDBClient) SetAPIKey(apiKeyOrToken string) {
 	c.token = tok
 	c.isV3 = IsTMDBV3APIKey(tok)
 	c.mu.Unlock()
+	c.ClearCache()
 }
 
 // SetHTTPClient 并发安全地热替换 TMDB HTTP 客户端（用于实时应用代理变更）。
@@ -209,6 +258,7 @@ func (c *TMDBClient) SetDomains(apiBaseURL, imageBaseURL, backdropBaseURL string
 		c.backdropBaseURL = defaultTMDBBackdropBase
 	}
 	c.mu.Unlock()
+	c.ClearCache()
 }
 
 func (c *TMDBClient) credentialsSnapshot() (token string, isV3 bool, baseURL string, hc *http.Client) {
@@ -503,40 +553,180 @@ type tmdbAltTitlesPayload struct {
 
 // GetAlternativeTitles 拉取 TMDB 指定条目的全部多语言/罗马音官方别名（含电影 titles 与剧集 results）。
 func (c *TMDBClient) GetAlternativeTitles(ctx context.Context, mediaType domain.MediaType, tmdbID int) ([]string, error) {
+	return c.getAlternativeTitles(ctx, mediaType, tmdbID, false)
+}
+
+func (c *TMDBClient) getAlternativeTitles(ctx context.Context, mediaType domain.MediaType, tmdbID int, forceRefresh bool) ([]string, error) {
 	if tmdbID <= 0 {
 		return nil, errors.New("TMDB ID 必须大于 0")
 	}
-	reqPath := fmt.Sprintf("/%s/%d/alternative_titles", tmdbKind(mediaType), tmdbID)
-	var payload tmdbAltTitlesPayload
-	if err := c.getJSON(ctx, reqPath, nil, &payload); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	raw := make([]string, 0, len(payload.Titles)+len(payload.Results))
-	for _, it := range payload.Titles {
-		if t := strings.TrimSpace(it.Title); t != "" {
-			raw = append(raw, t)
+	kind := tmdbKind(mediaType)
+	cacheKey := fmt.Sprintf("%s:%d", kind, tmdbID)
+	if !forceRefresh && c.altTitlesCache != nil {
+		if cached, ok := c.altTitlesCache.get(cacheKey); ok {
+			return append([]string(nil), cached...), nil
 		}
 	}
-	for _, it := range payload.Results {
-		if t := strings.TrimSpace(it.Title); t != "" {
-			raw = append(raw, t)
+	fetch := func(callCtx context.Context) ([]string, error) {
+		reqPath := fmt.Sprintf("/%s/%d/alternative_titles", kind, tmdbID)
+		var payload tmdbAltTitlesPayload
+		if err := c.getJSON(callCtx, reqPath, nil, &payload); err != nil {
+			return nil, err
 		}
+		raw := make([]string, 0, len(payload.Titles)+len(payload.Results))
+		for _, it := range payload.Titles {
+			if t := strings.TrimSpace(it.Title); t != "" {
+				raw = append(raw, t)
+			}
+		}
+		for _, it := range payload.Results {
+			if t := strings.TrimSpace(it.Title); t != "" {
+				raw = append(raw, t)
+			}
+		}
+		deduped := dedupeStrings(raw)
+		if c.altTitlesCache != nil {
+			c.altTitlesCache.set(cacheKey, append([]string(nil), deduped...), tmdbDetailCacheTTL)
+		}
+		return deduped, nil
 	}
-	return dedupeStrings(raw), nil
+	var out []string
+	var err error
+	if !forceRefresh && c.altTitlesSF != nil {
+		out, err = c.altTitlesSF.Do(ctx, cacheKey, fetch)
+	} else {
+		out, err = fetch(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return append([]string(nil), out...), nil
 }
 
 // GetDetail 优先通过单次 append_to_response HTTP 拉取全部详情、演职员、外链、别名、翻译与推荐，
-// 若服务端未返回内嵌块（如测试桩）则按需并发降级补拉。
+// 若服务端未返回内嵌块（如测试桩）则按需并发降级补拉；内置 6h 详情缓存、3h 日历缓存与 singleflight 请求合并。
 func (c *TMDBClient) GetDetail(ctx context.Context, mediaType domain.MediaType, tmdbID int, season int, episodeGroupID string) (*TMDBDetailResult, error) {
+	return c.getDetailWithOptions(ctx, mediaType, tmdbID, season, episodeGroupID, false, true, false)
+}
+
+// GetDetailLite 拉取轻量级 TMDB 作品核心信息（仅含基础字段、external_ids、translations/alternative_titles），
+// 跳过演职员、推荐列表与图片资产抓取，避免识别热路径与工作流种子上下文携带 19KB 冗余大对象。
+func (c *TMDBClient) GetDetailLite(ctx context.Context, mediaType domain.MediaType, tmdbID int, season int, episodeGroupID string) (*TMDBDetailResult, error) {
+	return c.getDetailWithOptions(ctx, mediaType, tmdbID, season, episodeGroupID, true, false, false)
+}
+
+func hasTransientTMDBPartialErr(partialErrs map[string]string) bool {
+	for _, msg := range partialErrs {
+		low := strings.ToLower(msg)
+		if strings.Contains(low, "timeout") || strings.Contains(low, "eof") ||
+			strings.Contains(low, "429") || strings.Contains(low, "502") ||
+			strings.Contains(low, "503") || strings.Contains(low, "504") {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *TMDBClient) getDetailWithOptions(
+	ctx context.Context,
+	mediaType domain.MediaType,
+	tmdbID int,
+	season int,
+	episodeGroupID string,
+	lite bool,
+	includeCalendar bool,
+	forceRefresh bool,
+) (*TMDBDetailResult, error) {
 	if tmdbID <= 0 {
 		return nil, errors.New("TMDB ID 必须大于 0")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	kind := tmdbKind(mediaType)
+	lang := c.languageSnapshot()
+	fullKey := fmt.Sprintf("%s:%d:%s:false", kind, tmdbID, lang)
+	baseKey := fmt.Sprintf("%s:%d:%s:%t", kind, tmdbID, lang, lite)
+
+	var res *TMDBDetailResult
+	if !forceRefresh && c.detailCache != nil {
+		if lite {
+			if fullCached, ok := c.detailCache.get(fullKey); ok && fullCached != nil {
+				res = cloneTMDBDetailResultLite(fullCached)
+			}
+		}
+		if res == nil {
+			if cached, ok := c.detailCache.get(baseKey); ok && cached != nil {
+				res = cloneTMDBDetailResult(cached)
+			}
+		}
+	}
+
+	if res == nil {
+		fetchBase := func(callCtx context.Context) (*TMDBDetailResult, error) {
+			return c.fetchDetailBase(callCtx, kind, tmdbID, lang, lite)
+		}
+		var (
+			fetched *TMDBDetailResult
+			err     error
+		)
+		if !forceRefresh && c.detailSF != nil {
+			fetched, err = c.detailSF.Do(ctx, baseKey, fetchBase)
+		} else {
+			fetched, err = fetchBase(ctx)
+		}
+		if err != nil {
+			return nil, err
+		}
+		res = cloneTMDBDetailResult(fetched)
+	}
+
+	if season > 0 {
+		s := season
+		res.Media.Season = &s
+	} else {
+		res.Media.Season = nil
+	}
+	trimmedGroup := strings.TrimSpace(episodeGroupID)
+	res.Media.EpisodeGroup = trimmedGroup
+
+	// TV 剧集按需拉取单季或剧集组播出日历（各自独立 3h LRU 缓存与 singleflight）
+	if kind == "tv" && includeCalendar {
+		if trimmedGroup != "" {
+			if cal, err := c.getEpisodeGroupCalendar(ctx, trimmedGroup, forceRefresh); err == nil {
+				res.Calendar = cal
+			} else {
+				if res.PartialErrors == nil {
+					res.PartialErrors = make(map[string]string)
+				}
+				res.PartialErrors["episode_group_detail"] = err.Error()
+			}
+		} else if season > 0 {
+			if sc, err := c.getSeasonCalendar(ctx, tmdbID, season, forceRefresh); err == nil && sc != nil {
+				res.Calendar = cloneEpisodeAirInfos(sc.Episodes)
+			} else if err != nil {
+				if res.PartialErrors == nil {
+					res.PartialErrors = make(map[string]string)
+				}
+				res.PartialErrors["season_calendar"] = err.Error()
+			}
+		}
+	}
+	return res, nil
+}
+
+func (c *TMDBClient) fetchDetailBase(ctx context.Context, kind string, tmdbID int, lang string, lite bool) (*TMDBDetailResult, error) {
 	basePath := fmt.Sprintf("/%s/%d", kind, tmdbID)
 
 	appendFields := "credits,external_ids,release_dates,images,alternative_titles,translations,recommendations"
 	if kind == "tv" {
 		appendFields = "credits,external_ids,content_ratings,images,episode_groups,alternative_titles,translations,recommendations"
+	}
+	if lite {
+		appendFields = "external_ids,alternative_titles,translations"
 	}
 
 	var (
@@ -562,81 +752,112 @@ func (c *TMDBClient) GetDetail(ctx context.Context, mediaType domain.MediaType, 
 		partialMu.Unlock()
 	}
 
-	if err := c.getJSON(ctx, basePath, map[string]string{
-		"language":               c.language,
-		"append_to_response":     appendFields,
-		"include_image_language": "zh,en,null",
-	}, &detail); err != nil {
+	reqParams := map[string]string{
+		"language":           lang,
+		"append_to_response": appendFields,
+	}
+	if !lite {
+		reqParams["include_image_language"] = "zh,en,null"
+	}
+
+	if err := c.getJSON(ctx, basePath, reqParams, &detail); err != nil {
 		return nil, err
 	}
 
 	// 检查 append_to_response 是否已返回内嵌数据；若未返回（如精简 mock 服务器）再按需并发补拉
-	hasEmbedded := detail.Credits != nil || detail.ExternalIDs != nil || detail.Images != nil ||
-		detail.EpisodeGroups != nil || detail.AlternativeTitles != nil || detail.Translations != nil || detail.Recommendations != nil
-	if hasEmbedded {
-		if detail.Credits != nil {
-			credits = *detail.Credits
-		}
-		if detail.ExternalIDs != nil {
-			externalIDs = *detail.ExternalIDs
-		}
-		if detail.ContentRatings != nil {
-			tvRatings = *detail.ContentRatings
-		}
-		if detail.ReleaseDates != nil {
-			movieDates = *detail.ReleaseDates
-		}
-		if detail.Images != nil {
-			images = *detail.Images
-		}
-		if detail.EpisodeGroups != nil {
-			epGroups = *detail.EpisodeGroups
-		}
-		if detail.AlternativeTitles != nil {
-			altTitles = *detail.AlternativeTitles
-		}
-		if detail.Translations != nil {
-			trans = *detail.Translations
-		}
-		if detail.Recommendations != nil {
-			recsResp = *detail.Recommendations
+	if lite {
+		hasEmbedded := detail.ExternalIDs != nil || detail.AlternativeTitles != nil || detail.Translations != nil
+		if hasEmbedded {
+			if detail.ExternalIDs != nil {
+				externalIDs = *detail.ExternalIDs
+			}
+			if detail.AlternativeTitles != nil {
+				altTitles = *detail.AlternativeTitles
+			}
+			if detail.Translations != nil {
+				trans = *detail.Translations
+			}
+		} else {
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				recordPartial("external_ids", c.getJSON(ctx, basePath+"/external_ids", nil, &externalIDs))
+			}()
+			go func() {
+				defer wg.Done()
+				recordPartial("alternative_titles", c.getJSON(ctx, basePath+"/alternative_titles", nil, &altTitles))
+			}()
+			wg.Wait()
 		}
 	} else {
-		var wg sync.WaitGroup
-		wg.Add(6)
-		go func() {
-			defer wg.Done()
-			recordPartial("credits", c.getJSON(ctx, basePath+"/credits", map[string]string{"language": c.language}, &credits))
-		}()
-		go func() {
-			defer wg.Done()
-			recordPartial("external_ids", c.getJSON(ctx, basePath+"/external_ids", nil, &externalIDs))
-		}()
-		go func() {
-			defer wg.Done()
-			if kind == "movie" {
-				recordPartial("release_dates", c.getJSON(ctx, basePath+"/release_dates", nil, &movieDates))
-			} else {
-				recordPartial("content_ratings", c.getJSON(ctx, basePath+"/content_ratings", nil, &tvRatings))
+		hasEmbedded := detail.Credits != nil || detail.ExternalIDs != nil || detail.Images != nil ||
+			detail.EpisodeGroups != nil || detail.AlternativeTitles != nil || detail.Translations != nil || detail.Recommendations != nil
+		if hasEmbedded {
+			if detail.Credits != nil {
+				credits = *detail.Credits
 			}
-		}()
-		go func() {
-			defer wg.Done()
-			recordPartial("images", c.getJSON(ctx, basePath+"/images", map[string]string{"include_image_language": "zh,en,null"}, &images))
-		}()
-		go func() {
-			defer wg.Done()
-			if kind == "tv" {
-				recordPartial("episode_groups", c.getJSON(ctx, basePath+"/episode_groups", nil, &epGroups))
-			} else {
-				recordPartial("alternative_titles", c.getJSON(ctx, basePath+"/alternative_titles", nil, &altTitles))
+			if detail.ExternalIDs != nil {
+				externalIDs = *detail.ExternalIDs
 			}
-		}()
-		go func() {
-			defer wg.Done()
-			recordPartial("recommendations", c.getJSON(ctx, basePath+"/recommendations", map[string]string{"language": c.language, "page": "1"}, &recsResp))
-		}()
-		wg.Wait()
+			if detail.ContentRatings != nil {
+				tvRatings = *detail.ContentRatings
+			}
+			if detail.ReleaseDates != nil {
+				movieDates = *detail.ReleaseDates
+			}
+			if detail.Images != nil {
+				images = *detail.Images
+			}
+			if detail.EpisodeGroups != nil {
+				epGroups = *detail.EpisodeGroups
+			}
+			if detail.AlternativeTitles != nil {
+				altTitles = *detail.AlternativeTitles
+			}
+			if detail.Translations != nil {
+				trans = *detail.Translations
+			}
+			if detail.Recommendations != nil {
+				recsResp = *detail.Recommendations
+			}
+		} else {
+			var wg sync.WaitGroup
+			wg.Add(6)
+			go func() {
+				defer wg.Done()
+				recordPartial("credits", c.getJSON(ctx, basePath+"/credits", map[string]string{"language": lang}, &credits))
+			}()
+			go func() {
+				defer wg.Done()
+				recordPartial("external_ids", c.getJSON(ctx, basePath+"/external_ids", nil, &externalIDs))
+			}()
+			go func() {
+				defer wg.Done()
+				if kind == "movie" {
+					recordPartial("release_dates", c.getJSON(ctx, basePath+"/release_dates", nil, &movieDates))
+				} else {
+					recordPartial("content_ratings", c.getJSON(ctx, basePath+"/content_ratings", nil, &tvRatings))
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				recordPartial("images", c.getJSON(ctx, basePath+"/images", map[string]string{"include_image_language": "zh,en,null"}, &images))
+			}()
+			go func() {
+				defer wg.Done()
+				if kind == "tv" {
+					recordPartial("episode_groups", c.getJSON(ctx, basePath+"/episode_groups", nil, &epGroups))
+				} else {
+					recordPartial("alternative_titles", c.getJSON(ctx, basePath+"/alternative_titles", nil, &altTitles))
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				recordPartial("recommendations", c.getJSON(ctx, basePath+"/recommendations", map[string]string{"language": lang, "page": "1"}, &recsResp))
+			}()
+			wg.Wait()
+		}
 	}
 
 	title := firstNonEmpty(detail.Title, detail.Name)
@@ -728,6 +949,53 @@ func (c *TMDBClient) GetDetail(ctx context.Context, mediaType domain.MediaType, 
 		tvdbStr = strconv.Itoa(externalIDs.TVDBID)
 	}
 
+	if lite {
+		extra := make(map[string]any, 2)
+		if len(allNames) > 0 {
+			extra["names"] = allNames
+		}
+		if len(seasonAirDates) > 0 {
+			extra["seasons_air_dates"] = seasonAirDates
+		}
+		media := domain.MediaInfo{
+			Source:           SourceTMDB,
+			Type:             fromTMDBKind(kind),
+			Title:            title,
+			EnTitle:          enTitle,
+			OriginalTitle:    origTitle,
+			OriginalLanguage: detail.OriginalLanguage,
+			Year:             extractYearStr(releaseDate),
+			TMDBID:           detail.ID,
+			IMDBID:           strings.TrimSpace(externalIDs.IMDbID),
+			TVDBID:           tvdbStr,
+			Overview:         strings.TrimSpace(detail.Overview),
+			PosterPath:       c.fullPosterURL(detail.PosterPath),
+			BackdropPath:     c.fullBackdropURL(detail.BackdropPath),
+			VoteAverage:      detail.VoteAverage,
+			VoteCount:        detail.VoteCount,
+			NumberOfSeasons:  detail.NumberOfSeasons,
+			NumberOfEpisodes: detail.NumberOfEpisodes,
+			Seasons:          seasonsMap,
+			Genres:           genres,
+			GenreIDs:         genreIDs,
+			OriginCountry:    originCountries,
+			ReleaseDate:      releaseDate,
+			Runtime:          runtimeMin,
+			Extra:            extra,
+		}
+		res := &TMDBDetailResult{
+			Media: media,
+		}
+		if len(partialErrs) > 0 {
+			res.PartialErrors = partialErrs
+		}
+		if c.detailCache != nil && !hasTransientTMDBPartialErr(partialErrs) {
+			cacheKey := fmt.Sprintf("%s:%d:%s:true", kind, tmdbID, lang)
+			c.detailCache.set(cacheKey, cloneTMDBDetailResult(res), tmdbDetailCacheTTL)
+		}
+		return res, nil
+	}
+
 	certification := extractTMDBCertification(kind, tvRatings, movieDates)
 
 	cast := make([]string, 0, min(15, len(credits.Cast)))
@@ -815,12 +1083,6 @@ func (c *TMDBClient) GetDetail(ctx context.Context, mediaType domain.MediaType, 
 		})
 	}
 
-	var seasonPtr *int
-	if season > 0 {
-		s := season
-		seasonPtr = &s
-	}
-
 	media := domain.MediaInfo{
 		Source:           SourceTMDB,
 		Type:             fromTMDBKind(kind),
@@ -837,11 +1099,9 @@ func (c *TMDBClient) GetDetail(ctx context.Context, mediaType domain.MediaType, 
 		BackdropPath:     c.fullBackdropURL(detail.BackdropPath),
 		VoteAverage:      detail.VoteAverage,
 		VoteCount:        detail.VoteCount,
-		Season:           seasonPtr,
 		NumberOfSeasons:  detail.NumberOfSeasons,
 		NumberOfEpisodes: detail.NumberOfEpisodes,
 		Seasons:          seasonsMap,
-		EpisodeGroup:     strings.TrimSpace(episodeGroupID),
 		Genres:           genres,
 		GenreIDs:         genreIDs,
 		OriginCountry:    originCountries,
@@ -877,25 +1137,9 @@ func (c *TMDBClient) GetDetail(ctx context.Context, mediaType domain.MediaType, 
 	if len(partialErrs) > 0 {
 		res.PartialErrors = partialErrs
 	}
-
-	// TV 剧集自动拉取单季或剧集组播出日历
-	if kind == "tv" {
-		if strings.TrimSpace(episodeGroupID) != "" {
-			if cal, err := c.GetEpisodeGroupCalendar(ctx, episodeGroupID); err == nil {
-				res.Calendar = cal
-			} else {
-				recordPartial("episode_group_detail", err)
-			}
-		} else if season > 0 {
-			if sc, err := c.GetSeasonCalendar(ctx, tmdbID, season); err == nil {
-				res.Calendar = sc.Episodes
-			} else {
-				recordPartial("season_calendar", err)
-			}
-		}
-	}
-	if len(partialErrs) > 0 {
-		res.PartialErrors = partialErrs
+	if c.detailCache != nil && !hasTransientTMDBPartialErr(partialErrs) {
+		cacheKey := fmt.Sprintf("%s:%d:%s:false", kind, tmdbID, lang)
+		c.detailCache.set(cacheKey, cloneTMDBDetailResult(res), tmdbDetailCacheTTL)
 	}
 	return res, nil
 }
@@ -942,66 +1186,33 @@ func extractTMDBCertification(kind string, tv tmdbContentRatingsPayload, mv tmdb
 	return ""
 }
 
-// GetSeasonCalendar 拉取 TMDB 指定季的分集 air_date 播出日历。
+// GetSeasonCalendar 拉取 TMDB 指定季的分集 air_date 播出日历（内置 3h LRU 缓存与 singleflight）。
 func (c *TMDBClient) GetSeasonCalendar(ctx context.Context, tmdbID int, seasonNumber int) (*SeasonAirCalendar, error) {
-	var raw struct {
-		SeasonNumber int    `json:"season_number"`
-		Name         string `json:"name"`
-		Overview     string `json:"overview"`
-		AirDate      string `json:"air_date"`
-		PosterPath   string `json:"poster_path"`
-		Episodes     []struct {
-			SeasonNumber  int     `json:"season_number"`
-			EpisodeNumber int     `json:"episode_number"`
-			Name          string  `json:"name"`
-			Overview      string  `json:"overview"`
-			AirDate       string  `json:"air_date"`
-			Runtime       int     `json:"runtime"`
-			StillPath     string  `json:"still_path"`
-			VoteAverage   float64 `json:"vote_average"`
-		} `json:"episodes"`
-	}
-	path := fmt.Sprintf("/tv/%d/season/%d", tmdbID, seasonNumber)
-	if err := c.getJSON(ctx, path, map[string]string{"language": c.language}, &raw); err != nil {
-		return nil, err
-	}
-	eps := make([]EpisodeAirInfo, 0, len(raw.Episodes))
-	for _, ep := range raw.Episodes {
-		sn := ep.SeasonNumber
-		if sn == 0 {
-			sn = seasonNumber
-		}
-		eps = append(eps, EpisodeAirInfo{
-			Season:      sn,
-			Episode:     ep.EpisodeNumber,
-			Name:        strings.TrimSpace(ep.Name),
-			Overview:    strings.TrimSpace(ep.Overview),
-			AirDate:     strings.TrimSpace(ep.AirDate),
-			Runtime:     ep.Runtime,
-			StillPath:   c.fullPosterURL(ep.StillPath),
-			VoteAverage: ep.VoteAverage,
-			Source:      SourceTMDB,
-		})
-	}
-	return &SeasonAirCalendar{
-		Season:       seasonNumber,
-		Name:         raw.Name,
-		Overview:     raw.Overview,
-		AirDate:      raw.AirDate,
-		PosterPath:   c.fullPosterURL(raw.PosterPath),
-		EpisodeCount: len(eps),
-		Episodes:     eps,
-	}, nil
+	return c.getSeasonCalendar(ctx, tmdbID, seasonNumber, false)
 }
 
-// GetEpisodeGroupCalendar 拉取指定剧集组（episode_group）的重排分集播出日历。
-func (c *TMDBClient) GetEpisodeGroupCalendar(ctx context.Context, groupID string) ([]EpisodeAirInfo, error) {
-	var raw struct {
-		Groups []struct {
-			Order    int    `json:"order"`
-			Name     string `json:"name"`
-			Episodes []struct {
-				Order         int     `json:"order"`
+func (c *TMDBClient) getSeasonCalendar(ctx context.Context, tmdbID int, seasonNumber int, forceRefresh bool) (*SeasonAirCalendar, error) {
+	if tmdbID <= 0 {
+		return nil, errors.New("TMDB ID 必须大于 0")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	lang := c.languageSnapshot()
+	cacheKey := fmt.Sprintf("season:%d:%d:%s", tmdbID, seasonNumber, lang)
+	if !forceRefresh && c.calendarCache != nil {
+		if cached, ok := c.calendarCache.get(cacheKey); ok && cached != nil {
+			return cloneSeasonAirCalendar(cached), nil
+		}
+	}
+	fetch := func(callCtx context.Context) (*SeasonAirCalendar, error) {
+		var raw struct {
+			SeasonNumber int    `json:"season_number"`
+			Name         string `json:"name"`
+			Overview     string `json:"overview"`
+			AirDate      string `json:"air_date"`
+			PosterPath   string `json:"poster_path"`
+			Episodes     []struct {
 				SeasonNumber  int     `json:"season_number"`
 				EpisodeNumber int     `json:"episode_number"`
 				Name          string  `json:"name"`
@@ -1011,32 +1222,137 @@ func (c *TMDBClient) GetEpisodeGroupCalendar(ctx context.Context, groupID string
 				StillPath     string  `json:"still_path"`
 				VoteAverage   float64 `json:"vote_average"`
 			} `json:"episodes"`
-		} `json:"groups"`
-	}
-	path := fmt.Sprintf("/tv/episode_group/%s", url.PathEscape(strings.TrimSpace(groupID)))
-	if err := c.getJSON(ctx, path, map[string]string{"language": c.language}, &raw); err != nil {
-		return nil, err
-	}
-	var out []EpisodeAirInfo
-	absIdx := 0
-	for _, grp := range raw.Groups {
-		for epIdx, ep := range grp.Episodes {
-			absIdx++
-			out = append(out, EpisodeAirInfo{
-				Season:        grp.Order,
-				Episode:       epIdx + 1,
-				AbsoluteIndex: absIdx,
-				Name:          strings.TrimSpace(ep.Name),
-				Overview:      strings.TrimSpace(ep.Overview),
-				AirDate:       strings.TrimSpace(ep.AirDate),
-				Runtime:       ep.Runtime,
-				StillPath:     c.fullPosterURL(ep.StillPath),
-				VoteAverage:   ep.VoteAverage,
-				Source:        SourceTMDB,
+		}
+		path := fmt.Sprintf("/tv/%d/season/%d", tmdbID, seasonNumber)
+		if err := c.getJSON(callCtx, path, map[string]string{"language": lang}, &raw); err != nil {
+			return nil, err
+		}
+		eps := make([]EpisodeAirInfo, 0, len(raw.Episodes))
+		for _, ep := range raw.Episodes {
+			sn := ep.SeasonNumber
+			if sn == 0 {
+				sn = seasonNumber
+			}
+			eps = append(eps, EpisodeAirInfo{
+				Season:      sn,
+				Episode:     ep.EpisodeNumber,
+				Name:        strings.TrimSpace(ep.Name),
+				Overview:    strings.TrimSpace(ep.Overview),
+				AirDate:     strings.TrimSpace(ep.AirDate),
+				Runtime:     ep.Runtime,
+				StillPath:   c.fullPosterURL(ep.StillPath),
+				VoteAverage: ep.VoteAverage,
+				Source:      SourceTMDB,
 			})
 		}
+		sc := &SeasonAirCalendar{
+			Season:       seasonNumber,
+			Name:         raw.Name,
+			Overview:     raw.Overview,
+			AirDate:      raw.AirDate,
+			PosterPath:   c.fullPosterURL(raw.PosterPath),
+			EpisodeCount: len(eps),
+			Episodes:     eps,
+		}
+		if c.calendarCache != nil {
+			c.calendarCache.set(cacheKey, cloneSeasonAirCalendar(sc), tmdbCalendarCacheTTL)
+		}
+		return sc, nil
 	}
-	return out, nil
+	var (
+		sc  *SeasonAirCalendar
+		err error
+	)
+	if !forceRefresh && c.calendarSF != nil {
+		sc, err = c.calendarSF.Do(ctx, cacheKey, fetch)
+	} else {
+		sc, err = fetch(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return cloneSeasonAirCalendar(sc), nil
+}
+
+// GetEpisodeGroupCalendar 拉取指定剧集组（episode_group）的重排分集播出日历（内置 3h LRU 缓存与 singleflight）。
+func (c *TMDBClient) GetEpisodeGroupCalendar(ctx context.Context, groupID string) ([]EpisodeAirInfo, error) {
+	return c.getEpisodeGroupCalendar(ctx, groupID, false)
+}
+
+func (c *TMDBClient) getEpisodeGroupCalendar(ctx context.Context, groupID string, forceRefresh bool) ([]EpisodeAirInfo, error) {
+	trimmedID := strings.TrimSpace(groupID)
+	if trimmedID == "" {
+		return nil, errors.New("剧集组 ID 不能为空")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	lang := c.languageSnapshot()
+	cacheKey := fmt.Sprintf("epgroup:%s:%s", trimmedID, lang)
+	if !forceRefresh && c.epGroupCache != nil {
+		if cached, ok := c.epGroupCache.get(cacheKey); ok {
+			return cloneEpisodeAirInfos(cached), nil
+		}
+	}
+	fetch := func(callCtx context.Context) ([]EpisodeAirInfo, error) {
+		var raw struct {
+			Groups []struct {
+				Order    int    `json:"order"`
+				Name     string `json:"name"`
+				Episodes []struct {
+					Order         int     `json:"order"`
+					SeasonNumber  int     `json:"season_number"`
+					EpisodeNumber int     `json:"episode_number"`
+					Name          string  `json:"name"`
+					Overview      string  `json:"overview"`
+					AirDate       string  `json:"air_date"`
+					Runtime       int     `json:"runtime"`
+					StillPath     string  `json:"still_path"`
+					VoteAverage   float64 `json:"vote_average"`
+				} `json:"episodes"`
+			} `json:"groups"`
+		}
+		path := fmt.Sprintf("/tv/episode_group/%s", url.PathEscape(trimmedID))
+		if err := c.getJSON(callCtx, path, map[string]string{"language": lang}, &raw); err != nil {
+			return nil, err
+		}
+		var out []EpisodeAirInfo
+		absIdx := 0
+		for _, grp := range raw.Groups {
+			for epIdx, ep := range grp.Episodes {
+				absIdx++
+				out = append(out, EpisodeAirInfo{
+					Season:        grp.Order,
+					Episode:       epIdx + 1,
+					AbsoluteIndex: absIdx,
+					Name:          strings.TrimSpace(ep.Name),
+					Overview:      strings.TrimSpace(ep.Overview),
+					AirDate:       strings.TrimSpace(ep.AirDate),
+					Runtime:       ep.Runtime,
+					StillPath:     c.fullPosterURL(ep.StillPath),
+					VoteAverage:   ep.VoteAverage,
+					Source:        SourceTMDB,
+				})
+			}
+		}
+		if c.epGroupCache != nil {
+			c.epGroupCache.set(cacheKey, cloneEpisodeAirInfos(out), tmdbCalendarCacheTTL)
+		}
+		return out, nil
+	}
+	var (
+		out []EpisodeAirInfo
+		err error
+	)
+	if !forceRefresh && c.epGroupSF != nil {
+		out, err = c.epGroupSF.Do(ctx, cacheKey, fetch)
+	} else {
+		out, err = fetch(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return cloneEpisodeAirInfos(out), nil
 }
 
 // FindByExternalID 通过外部 ID（imdb_id / tvdb_id）反查 TMDB 条目。
@@ -1046,25 +1362,46 @@ func (c *TMDBClient) FindByExternalID(ctx context.Context, externalID, externalS
 	if extID == "" || extSrc == "" {
 		return nil, errors.New("缺少 external_id 或 external_source")
 	}
-	var raw struct {
-		MovieResults []tmdbListItem `json:"movie_results"`
-		TVResults    []tmdbListItem `json:"tv_results"`
-	}
-	if err := c.getJSON(ctx, "/find/"+url.PathEscape(extID), map[string]string{
-		"external_source": extSrc,
-		"language":        c.language,
-	}, &raw); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if len(raw.TVResults) > 0 {
-		item := c.listItemToDiscover(raw.TVResults[0], domain.MediaTypeTV, "find")
-		return &item, nil
+	lang := c.languageSnapshot()
+	sfKey := fmt.Sprintf("%s:%s:%s", extSrc, extID, lang)
+	fetch := func(callCtx context.Context) (*DiscoverItem, error) {
+		var raw struct {
+			MovieResults []tmdbListItem `json:"movie_results"`
+			TVResults    []tmdbListItem `json:"tv_results"`
+		}
+		if err := c.getJSON(callCtx, "/find/"+url.PathEscape(extID), map[string]string{
+			"external_source": extSrc,
+			"language":        lang,
+		}, &raw); err != nil {
+			return nil, err
+		}
+		if len(raw.TVResults) > 0 {
+			item := c.listItemToDiscover(raw.TVResults[0], domain.MediaTypeTV, "find")
+			return &item, nil
+		}
+		if len(raw.MovieResults) > 0 {
+			item := c.listItemToDiscover(raw.MovieResults[0], domain.MediaTypeMovie, "find")
+			return &item, nil
+		}
+		return nil, nil
 	}
-	if len(raw.MovieResults) > 0 {
-		item := c.listItemToDiscover(raw.MovieResults[0], domain.MediaTypeMovie, "find")
-		return &item, nil
+	var (
+		item *DiscoverItem
+		err  error
+	)
+	if c.findSF != nil {
+		item, err = c.findSF.Do(ctx, sfKey, fetch)
+	} else {
+		item, err = fetch(ctx)
 	}
-	return nil, nil
+	if err != nil || item == nil {
+		return nil, err
+	}
+	cp := cloneDiscoverItem(*item)
+	return &cp, nil
 }
 
 type tmdbListItem struct {

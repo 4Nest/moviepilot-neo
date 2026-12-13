@@ -27,14 +27,16 @@ type AggregatorConfig struct {
 
 // Aggregator 统一编排 TMDB / 豆瓣 / TVDB / Bangumi / AniList 多源并发刮削与发现/推荐榜单聚合。
 type Aggregator struct {
-	tmdb       *TMDBClient
-	tvdb       *TVDBClient
-	douban     *DoubanClient
-	bangumi    *BangumiClient
-	anilist    *AniListClient
-	priority   []string
-	recogCache *recognizeCache
-	logger     *slog.Logger
+	tmdb        *TMDBClient
+	tvdb        *TVDBClient
+	douban      *DoubanClient
+	bangumi     *BangumiClient
+	anilist     *AniListClient
+	priority    []string
+	recogCache  *recognizeCache
+	detailCache *ttlLRUCache[*ScrapeResult]
+	scrapeSF    *singleflightGroup[*ScrapeResult]
+	logger      *slog.Logger
 }
 
 // NewAggregator 创建元数据多源聚合器。
@@ -44,14 +46,16 @@ func NewAggregator(cfg AggregatorConfig) *Aggregator {
 		prio = []string{SourceTMDB, SourceDouban, SourceTVDB, SourceBangumi, SourceAniList}
 	}
 	return &Aggregator{
-		tmdb:       cfg.TMDB,
-		tvdb:       cfg.TVDB,
-		douban:     cfg.Douban,
-		bangumi:    cfg.Bangumi,
-		anilist:    cfg.AniList,
-		priority:   prio,
-		recogCache: newRecognizeCache(),
-		logger:     cfg.Logger,
+		tmdb:        cfg.TMDB,
+		tvdb:        cfg.TVDB,
+		douban:      cfg.Douban,
+		bangumi:     cfg.Bangumi,
+		anilist:     cfg.AniList,
+		priority:    prio,
+		recogCache:  newRecognizeCache(),
+		detailCache: newTTLLRUCache[*ScrapeResult](tmdbDetailCacheMax),
+		scrapeSF:    newSingleflightGroup[*ScrapeResult](),
+		logger:      cfg.Logger,
 	}
 }
 
@@ -64,34 +68,97 @@ func (a *Aggregator) SetLogger(l *slog.Logger) {
 
 // Scrape 执行多源并发刮削：外部 ID 互查 -> 各源并发抓取 -> 按优先级合并 domain.MediaInfo 与单集播出日历。
 func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResult, error) {
-	startAt := time.Now()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	q := query
+	isRecognizeCache := q.RecognizeMode && !q.IncludeCalendar
+	recogKey := buildRecognizeCacheKey(q)
+	detailKey := buildDetailScrapeCacheKey(q)
 
-	// 识别模式命中 24h 正缓存 / 15m 负缓存直接返回，彻底消除重复识别外部请求风暴
-	cacheKey := ""
-	if q.RecognizeMode && a.recogCache != nil && !q.IncludeCalendar {
-		cacheKey = strings.Join([]string{
-			strings.ToLower(strings.TrimSpace(q.Title)),
-			strings.ToLower(strings.TrimSpace(q.CNName)),
-			strings.ToLower(strings.TrimSpace(q.ENName)),
-			strings.ToLower(strings.TrimSpace(q.SubtitleCNName)),
-			strings.TrimSpace(q.Year),
-			string(q.MediaType),
-			strconv.Itoa(q.Season),
-			strconv.Itoa(q.Episode),
-			strconv.Itoa(q.TMDBID),
-			strings.TrimSpace(q.IMDBID),
-			strings.TrimSpace(q.DoubanID),
-			strconv.Itoa(q.BangumiID),
-			strconv.Itoa(q.AniListID),
-		}, "|")
-		if cached, hit := a.recogCache.get(cacheKey); hit {
-			if cached == nil {
-				return nil, errors.New("缓存命中：未匹配到对应影视条目")
+	// 1. 识别映射缓存（24h 正缓存 / 30m 负缓存）与详情/日历缓存（6h 详情 / 3h 季日历），支持 ForceRefresh 旁路
+	if !q.ForceRefresh {
+		if isRecognizeCache && a.recogCache != nil {
+			if cached, hit := a.recogCache.get(recogKey); hit {
+				if cached == nil {
+					return nil, errors.New("缓存命中：未匹配到对应影视条目")
+				}
+				return cached, nil
 			}
-			return cached, nil
+		} else if !isRecognizeCache && a.detailCache != nil {
+			if cached, hit := a.detailCache.get(detailKey); hit && cached != nil {
+				return cloneScrapeResult(cached), nil
+			}
 		}
 	}
+
+	execScrape := func(callCtx context.Context) (*ScrapeResult, error) {
+		return a.scrapeUncached(callCtx, q, isRecognizeCache, recogKey, detailKey)
+	}
+
+	var (
+		res *ScrapeResult
+		err error
+	)
+	if !q.ForceRefresh && a.scrapeSF != nil {
+		sfKey := "detail:" + detailKey
+		if isRecognizeCache {
+			sfKey = "recog:" + recogKey
+		}
+		res, err = a.scrapeSF.Do(ctx, sfKey, execScrape)
+	} else {
+		res, err = execScrape(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return cloneScrapeResult(res), nil
+}
+
+func shouldWriteRecognizeNegCache(hasTMDB bool, q ScrapeQuery, errs map[string]string, ctx context.Context) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	hasExplicitNonTMDBID := strings.TrimSpace(q.DoubanID) != "" || q.BangumiID > 0 || q.AniListID > 0 || strings.TrimSpace(q.TVDBID) != ""
+	if hasExplicitNonTMDBID {
+		for _, msg := range errs {
+			if isTransientMetadataErrMsg(msg) {
+				return false
+			}
+		}
+		return len(errs) == 0
+	}
+	// 主源 TMDB 已配置时，只要 TMDB 本身未出现网络超时/429/5xx 等故障（正常返回空结果），
+	// 即使辅助兜底源（如豆瓣风控 403/5xx/超时）失败，也应写入负缓存防止未收录标题被重复狂轰。
+	if hasTMDB {
+		for _, key := range []string{"tmdb_search", "tmdb_find_imdb", "tmdb_find_tvdb"} {
+			if strings.TrimSpace(errs[key]) != "" {
+				return false
+			}
+		}
+		if tmdbErr := strings.TrimSpace(errs[SourceTMDB]); tmdbErr != "" && isTransientMetadataErrMsg(tmdbErr) {
+			return false
+		}
+		return true
+	}
+	for _, msg := range errs {
+		if isTransientMetadataErrMsg(msg) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *Aggregator) scrapeUncached(
+	ctx context.Context,
+	q ScrapeQuery,
+	isRecognizeCache bool,
+	recogKey string,
+	detailKey string,
+) (*ScrapeResult, error) {
+	startAt := time.Now()
+	isLite := q.RecognizeMode || q.Lightweight
+	wantTMDBCalendar := q.IncludeCalendar || !q.RecognizeMode
 
 	errs := make(map[string]string)
 	var errMu sync.Mutex
@@ -128,24 +195,26 @@ func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResu
 		}
 	}
 
-	// 若显式给了 TMDBID 但 MediaType 未知，并行试探 movie + tv 择优（防止电影 TMDBID 默认被查成 /tv/{id} 404！）
+	// 若显式给了 TMDBID 但 MediaType 未知，并行试探 movie + tv 择优（采用轻量模式避免拉取全量演职员/推荐/日历）
+	probedTMDB := false
 	if a.tmdb != nil && a.tmdb.IsConfigured() && q.TMDBID > 0 && (q.MediaType == "" || q.MediaType == domain.MediaTypeUnknown) {
 		var mvRes, tvRes *TMDBDetailResult
 		var probeWG sync.WaitGroup
 		probeWG.Add(2)
 		go func() {
 			defer probeWG.Done()
-			if r, err := a.tmdb.GetDetail(ctx, domain.MediaTypeMovie, q.TMDBID, 0, ""); err == nil {
+			if r, err := a.tmdb.getDetailWithOptions(ctx, domain.MediaTypeMovie, q.TMDBID, 0, "", true, false, q.ForceRefresh); err == nil {
 				mvRes = r
 			}
 		}()
 		go func() {
 			defer probeWG.Done()
-			if r, err := a.tmdb.GetDetail(ctx, domain.MediaTypeTV, q.TMDBID, q.Season, q.EpisodeGroup); err == nil {
+			if r, err := a.tmdb.getDetailWithOptions(ctx, domain.MediaTypeTV, q.TMDBID, q.Season, q.EpisodeGroup, true, false, q.ForceRefresh); err == nil {
 				tvRes = r
 			}
 		}()
 		probeWG.Wait()
+		probedTMDB = mvRes != nil || tvRes != nil
 		switch {
 		case mvRes != nil && tvRes == nil:
 			q.MediaType = domain.MediaTypeMovie
@@ -167,8 +236,10 @@ func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResu
 		if kw == "" {
 			return nil, errors.New("刮削查询至少需要提供 ID 或片名")
 		}
+		bangumiBridgeKW := ""
 		if a.tmdb != nil && a.tmdb.IsConfigured() {
-			best, err := a.resolveBestTMDBCandidate(ctx, q)
+			best, bgmKW, err := a.resolveBestTMDBCandidateWithMeta(ctx, q)
+			bangumiBridgeKW = bgmKW
 			if err != nil {
 				recordErr("tmdb_search", err)
 			}
@@ -180,7 +251,7 @@ func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResu
 			}
 		}
 		// 仅当 TMDB 未命中或未配置时，才降级尝试 Douban / Bangumi 兜底（彻底杜绝欧美片被塞入无关 BangumiID 及豆瓣 5 路风暴）
-		if q.TMDBID <= 0 {
+		if q.TMDBID <= 0 && ctx.Err() == nil {
 			var fallbackWG sync.WaitGroup
 			var idMu sync.Mutex
 			if a.douban != nil {
@@ -199,7 +270,8 @@ func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResu
 					}
 				}()
 			}
-			if a.bangumi != nil && (!q.RecognizeMode || containsCJK(kw) || q.MediaType != domain.MediaTypeMovie) {
+			alreadySearchedBGM := bangumiBridgeKW != "" && strings.EqualFold(strings.TrimSpace(kw), strings.TrimSpace(bangumiBridgeKW))
+			if a.bangumi != nil && !alreadySearchedBGM && (!q.RecognizeMode || containsCJK(kw) || q.MediaType != domain.MediaTypeMovie) {
 				fallbackWG.Add(1)
 				go func() {
 					defer fallbackWG.Done()
@@ -222,6 +294,7 @@ func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResu
 	// 阶段 2：各来源并发拉取详情与单集播出日历
 	bySource := make(map[string]*domain.MediaInfo)
 	calendars := make(map[string][]EpisodeAirInfo)
+	var tmdbCalPartialErr bool
 	var dataMu sync.Mutex
 	var fetchWG sync.WaitGroup
 
@@ -233,16 +306,21 @@ func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResu
 			if season <= 0 && q.IncludeCalendar && q.MediaType == domain.MediaTypeTV {
 				season = 1
 			}
-			res, err := a.tmdb.GetDetail(ctx, q.MediaType, q.TMDBID, season, q.EpisodeGroup)
+			phase2Force := q.ForceRefresh && (!probedTMDB || !isLite)
+			res, err := a.tmdb.getDetailWithOptions(ctx, q.MediaType, q.TMDBID, season, q.EpisodeGroup, isLite, wantTMDBCalendar, phase2Force)
 			if err != nil {
 				recordErr(SourceTMDB, err)
 				return
 			}
 			m := res.Media
+			calFailed := res.PartialErrors["season_calendar"] != "" || res.PartialErrors["episode_group_detail"] != ""
 			dataMu.Lock()
 			bySource[SourceTMDB] = &m
 			if len(res.Calendar) > 0 {
 				calendars[SourceTMDB] = res.Calendar
+			}
+			if calFailed {
+				tmdbCalPartialErr = true
 			}
 			dataMu.Unlock()
 		}()
@@ -334,7 +412,7 @@ func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResu
 	}
 	fetchWG.Wait()
 
-	// 若豆瓣/Bangumi/AniList 详情尚未命中 TMDB，触发反向互查补全高清海报/背景/演职员/推荐与季集信息
+	// 若豆瓣/Bangumi/AniList 详情尚未命中 TMDB，触发反向互查补全海报/背景/译名与季集信息
 	if bySource[SourceTMDB] == nil && a.tmdb != nil && a.tmdb.IsConfigured() {
 		var discoveredIMDb, discoveredTVDB string
 		var primary *domain.MediaInfo
@@ -366,6 +444,8 @@ func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResu
 				OriginalTitle: primary.OriginalTitle,
 				Year:          primary.Year,
 				MediaType:     primary.Type,
+				RecognizeMode: q.RecognizeMode,
+				ForceRefresh:  q.ForceRefresh,
 			}
 			if linkQ.MediaType == "" || linkQ.MediaType == domain.MediaTypeUnknown {
 				linkQ.MediaType = q.MediaType
@@ -388,21 +468,23 @@ func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResu
 			if season <= 0 && q.IncludeCalendar && found.Type == domain.MediaTypeTV {
 				season = 1
 			}
-			if res, err := a.tmdb.GetDetail(ctx, found.Type, found.TMDBID, season, q.EpisodeGroup); err == nil {
+			if res, err := a.tmdb.getDetailWithOptions(ctx, found.Type, found.TMDBID, season, q.EpisodeGroup, isLite, wantTMDBCalendar, q.ForceRefresh); err == nil {
 				m := res.Media
 				bySource[SourceTMDB] = &m
 				if len(res.Calendar) > 0 {
 					calendars[SourceTMDB] = res.Calendar
+				}
+				if res.PartialErrors["season_calendar"] != "" || res.PartialErrors["episode_group_detail"] != "" {
+					tmdbCalPartialErr = true
 				}
 			}
 		}
 	}
 
 	if len(bySource) == 0 {
-		// 仅当全部元数据源均无错误/超时且上下文未取消（即明确 not_found）时写入负缓存；
-		// 任何网络错误、超时、读取失败、429 限流绝不写入负缓存，防止后续重试秒挂。
-		if cacheKey != "" && a.recogCache != nil && len(errs) == 0 && ctx.Err() == nil {
-			a.recogCache.set(cacheKey, nil, recognizeNegCacheTTL)
+		// 仅当主源未遇瞬时故障且上下文未取消时写入 30m 负缓存（辅助源风控不影响主源空结果负缓存）
+		if isRecognizeCache && a.recogCache != nil && shouldWriteRecognizeNegCache(a.tmdb != nil && a.tmdb.IsConfigured(), q, errs, ctx) {
+			a.recogCache.set(recogKey, nil, recognizeNegCacheTTL)
 		}
 		if a.logger != nil {
 			label := firstNonEmpty(q.CNName, q.Title, q.ENName, q.OriginalTitle, q.DoubanID, q.IMDBID)
@@ -450,6 +532,9 @@ func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResu
 	if len(usedSources) > 0 {
 		merged.Source = usedSources[0]
 	}
+	if isLite {
+		pruneHeavyMediaExtra(merged.Extra)
+	}
 
 	mergedCalendar := mergeEpisodeCalendars(calendars, a.priority, q.Season)
 	result := &ScrapeResult{
@@ -461,8 +546,14 @@ func (a *Aggregator) Scrape(ctx context.Context, query ScrapeQuery) (*ScrapeResu
 	if len(errs) > 0 {
 		result.Errors = errs
 	}
-	if cacheKey != "" && a.recogCache != nil {
-		a.recogCache.set(cacheKey, result, recognizePosCacheTTL)
+	if isRecognizeCache && a.recogCache != nil {
+		a.recogCache.set(recogKey, result, recognizePosCacheTTL)
+	} else if !isRecognizeCache && a.detailCache != nil && len(errs) == 0 && !tmdbCalPartialErr {
+		ttl := tmdbDetailCacheTTL
+		if q.IncludeCalendar {
+			ttl = tmdbCalendarCacheTTL
+		}
+		a.detailCache.set(detailKey, cloneScrapeResult(result), ttl)
 	}
 	if a.logger != nil {
 		elapsedMs := time.Since(startAt).Milliseconds()
