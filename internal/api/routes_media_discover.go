@@ -248,18 +248,21 @@ func (s *Server) handleMediaDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := metadata.ScrapeQuery{MediaType: mtype}
+	lowMediaID := strings.ToLower(mediaID)
 	switch {
-	case strings.HasPrefix(mediaID, "tmdb:"):
-		q.TMDBID, _ = strconv.Atoi(strings.TrimPrefix(mediaID, "tmdb:"))
-	case strings.HasPrefix(mediaID, "douban:"):
-		q.DoubanID = strings.TrimPrefix(mediaID, "douban:")
-	case strings.HasPrefix(mediaID, "bangumi:"):
-		q.BangumiID, _ = strconv.Atoi(strings.TrimPrefix(mediaID, "bangumi:"))
-	case strings.HasPrefix(mediaID, "anilist:"):
-		q.AniListID, _ = strconv.Atoi(strings.TrimPrefix(mediaID, "anilist:"))
-	case strings.HasPrefix(mediaID, "imdb:"):
-		q.IMDBID = strings.TrimPrefix(mediaID, "imdb:")
-	case strings.HasPrefix(strings.ToLower(mediaID), "tt") && len(mediaID) >= 7:
+	case strings.HasPrefix(lowMediaID, "themoviedb:"):
+		q.TMDBID, _ = strconv.Atoi(strings.TrimSpace(mediaID[len("themoviedb:"):]))
+	case strings.HasPrefix(lowMediaID, "tmdb:"):
+		q.TMDBID, _ = strconv.Atoi(strings.TrimSpace(mediaID[len("tmdb:"):]))
+	case strings.HasPrefix(lowMediaID, "douban:"):
+		q.DoubanID = strings.TrimSpace(mediaID[len("douban:"):])
+	case strings.HasPrefix(lowMediaID, "bangumi:"):
+		q.BangumiID, _ = strconv.Atoi(strings.TrimSpace(mediaID[len("bangumi:"):]))
+	case strings.HasPrefix(lowMediaID, "anilist:"):
+		q.AniListID, _ = strconv.Atoi(strings.TrimSpace(mediaID[len("anilist:"):]))
+	case strings.HasPrefix(lowMediaID, "imdb:"):
+		q.IMDBID = strings.TrimSpace(mediaID[len("imdb:"):])
+	case strings.HasPrefix(lowMediaID, "tt") && len(mediaID) >= 7:
 		q.IMDBID = mediaID
 	default:
 		if n, err := strconv.Atoi(mediaID); err == nil {

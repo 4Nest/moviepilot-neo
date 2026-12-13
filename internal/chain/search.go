@@ -159,7 +159,7 @@ func buildSearchKeywords(params SearchChainParams) []string {
 	for _, kw := range params.Keywords {
 		low := strings.ToLower(strings.TrimSpace(kw))
 		// 若已展开 Media，丢弃字面 mediaid 前缀（如 tmdb:37205 / douban:123），避免把 ID 字面串发给 PT 站
-		if params.Media != nil && (strings.HasPrefix(low, "tmdb:") || strings.HasPrefix(low, "douban:") || strings.HasPrefix(low, "bangumi:") || strings.HasPrefix(low, "anilist:")) {
+		if params.Media != nil && (strings.HasPrefix(low, "themoviedb:") || strings.HasPrefix(low, "tmdb:") || strings.HasPrefix(low, "douban:") || strings.HasPrefix(low, "bangumi:") || strings.HasPrefix(low, "anilist:")) {
 			continue
 		}
 		add(kw)

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -39,6 +40,7 @@ func (s *Server) registerTransferAndDownloadRoutes() {
 	s.mux.HandleFunc("POST /api/v1/download/{$}", s.RequireAdmin(s.handleAddDownload))
 	s.mux.HandleFunc("POST /api/v1/download/add", s.RequireAdmin(s.handleAddDownload))
 	s.mux.HandleFunc("GET /api/v1/download/clients", s.RequireAdmin(s.handleDownloadClients))
+	s.mux.HandleFunc("GET /api/v1/download/paths", s.RequireAdmin(s.handleDownloadPaths))
 	s.mux.HandleFunc("GET /api/v1/download/test", s.RequireAdmin(s.handleTestDownloadClient))
 	s.mux.HandleFunc("GET /api/v1/download/start/{hash}", s.RequireAdmin(s.handleStartDownload))
 	s.mux.HandleFunc("GET /api/v1/download/stop/{hash}", s.RequireAdmin(s.handleStopDownload))
@@ -537,6 +539,146 @@ func (s *Server) handleDownloadClients(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+func stripLocalStoragePrefix(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) > 6 && strings.EqualFold(s[:6], "local:") {
+		return strings.TrimSpace(s[6:])
+	}
+	return s
+}
+
+func (s *Server) handleDownloadPaths(w http.ResponseWriter, r *http.Request) {
+	if s.deps.DB == nil {
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+	raw, ok, err := s.deps.DB.GetConfig(r.Context(), "Directories")
+	if err != nil || !ok || raw == nil {
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+	arr, ok := raw.([]any)
+	if !ok {
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+	type dirItem struct {
+		Name          string `json:"name"`
+		Storage       string `json:"storage"`
+		DownloadPath  string `json:"download_path"`
+		SavePath      string `json:"save_path"`
+		Priority      int    `json:"priority"`
+		MediaType     string `json:"media_type,omitempty"`
+		MediaCategory string `json:"media_category,omitempty"`
+	}
+	out := make([]dirItem, 0, len(arr))
+	for _, it := range arr {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		if en, exists := m["enabled"]; exists {
+			if b, isB := en.(bool); isB && !b {
+				continue
+			}
+		}
+		strVal := func(k string) string {
+			v, _ := m[k].(string)
+			return strings.TrimSpace(v)
+		}
+		dlPath := strVal("download_path")
+		if dlPath == "" {
+			dlPath = strVal("dir_src_path")
+		}
+		if dlPath == "" {
+			continue
+		}
+		storage := strVal("storage")
+		if storage == "" {
+			storage = "local"
+		}
+		prio := 0
+		switch pv := m["priority"].(type) {
+		case float64:
+			prio = int(pv)
+		case int:
+			prio = pv
+		}
+		out = append(out, dirItem{
+			Name:          strVal("name"),
+			Storage:       storage,
+			DownloadPath:  dlPath,
+			SavePath:      dlPath,
+			Priority:      prio,
+			MediaType:     strVal("media_type"),
+			MediaCategory: strVal("media_category"),
+		})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Priority < out[j].Priority
+	})
+	writeJSON(w, http.StatusOK, out)
+}
+
+type flexJSONBool bool
+
+func (b *flexJSONBool) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*b = false
+		return nil
+	}
+	var bv bool
+	if err := json.Unmarshal(trimmed, &bv); err == nil {
+		*b = flexJSONBool(bv)
+		return nil
+	}
+	var nv float64
+	if err := json.Unmarshal(trimmed, &nv); err == nil {
+		*b = flexJSONBool(nv != 0)
+		return nil
+	}
+	var sv string
+	if err := json.Unmarshal(trimmed, &sv); err == nil {
+		low := strings.ToLower(strings.TrimSpace(sv))
+		*b = flexJSONBool(low == "1" || low == "true" || low == "yes" || low == "on")
+		return nil
+	}
+	*b = false
+	return nil
+}
+
+type flexJSONString string
+
+func (s *flexJSONString) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*s = ""
+		return nil
+	}
+	var sv string
+	if err := json.Unmarshal(trimmed, &sv); err == nil {
+		*s = flexJSONString(sv)
+		return nil
+	}
+	var nv float64
+	if err := json.Unmarshal(trimmed, &nv); err == nil {
+		if nv == float64(int64(nv)) {
+			*s = flexJSONString(strconv.FormatInt(int64(nv), 10))
+		} else {
+			*s = flexJSONString(strconv.FormatFloat(nv, 'f', -1, 64))
+		}
+		return nil
+	}
+	// 兼容 MoviePilot V2/V3 外部调用原样透传 MediaInfo（如 seasons 为 {"1":[1,2]} 对象或数组）
+	*s = ""
+	return nil
+}
+
+func isMaskedSecretValue(raw string) bool {
+	return strings.Contains(strings.TrimSpace(raw), "******")
+}
+
 func normalizeMediaTypeLabel(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "movie", "电影":
@@ -715,41 +857,41 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type torrentInPayload struct {
-		Title          string   `json:"title"`
-		Description    string   `json:"description"`
-		Enclosure      string   `json:"enclosure"`
-		PageURL        string   `json:"page_url"`
-		Site           any      `json:"site"`
-		SiteName       string   `json:"site_name"`
-		SiteCookie     string   `json:"site_cookie"`
-		SiteUA         string   `json:"site_ua"`
-		SiteProxy      bool     `json:"site_proxy"`
-		SitePublic     bool     `json:"site_public"`
-		SiteDownloader string   `json:"site_downloader"`
-		Size           float64  `json:"size"`
-		Seeders        int      `json:"seeders"`
-		VolumeFactor   string   `json:"volume_factor"`
-		HitAndRun      bool     `json:"hit_and_run"`
-		Labels         []string `json:"labels"`
-		PubDate        string   `json:"pubdate"`
-		FreeDate       string   `json:"freedate"`
-		Category       string   `json:"category"`
-		TorrentContent string   `json:"torrent_content"`
+		Title          string       `json:"title"`
+		Description    string       `json:"description"`
+		Enclosure      string       `json:"enclosure"`
+		PageURL        string       `json:"page_url"`
+		Site           any          `json:"site"`
+		SiteName       string       `json:"site_name"`
+		SiteCookie     string       `json:"site_cookie"`
+		SiteUA         string       `json:"site_ua"`
+		SiteProxy      flexJSONBool `json:"site_proxy"`
+		SitePublic     flexJSONBool `json:"site_public"`
+		SiteDownloader string       `json:"site_downloader"`
+		Size           float64      `json:"size"`
+		Seeders        int          `json:"seeders"`
+		VolumeFactor   string       `json:"volume_factor"`
+		HitAndRun      flexJSONBool `json:"hit_and_run"`
+		Labels         []string     `json:"labels"`
+		PubDate        string       `json:"pubdate"`
+		FreeDate       string       `json:"freedate"`
+		Category       string       `json:"category"`
+		TorrentContent string       `json:"torrent_content"`
 	}
 	type mediaInPayload struct {
-		Title        string `json:"title"`
-		Year         string `json:"year"`
-		Type         string `json:"type"`
-		Category     string `json:"category"`
-		TMDBID       int    `json:"tmdbid"`
-		TMDBIDAlt    int    `json:"tmdb_id"`
-		Season       *int   `json:"season"`
-		Seasons      string `json:"seasons"`
-		Episodes     string `json:"episodes"`
-		PosterPath   string `json:"poster_path"`
-		BackdropPath string `json:"backdrop_path"`
-		Poster       string `json:"poster"`
-		Image        string `json:"image"`
+		Title        string         `json:"title"`
+		Year         flexJSONString `json:"year"`
+		Type         string         `json:"type"`
+		Category     string         `json:"category"`
+		TMDBID       int            `json:"tmdbid"`
+		TMDBIDAlt    int            `json:"tmdb_id"`
+		Season       *int           `json:"season"`
+		Seasons      flexJSONString `json:"seasons"`
+		Episodes     flexJSONString `json:"episodes"`
+		PosterPath   string         `json:"poster_path"`
+		BackdropPath string         `json:"backdrop_path"`
+		Poster       string         `json:"poster"`
+		Image        string         `json:"image"`
 	}
 	var req struct {
 		Downloader     string            `json:"downloader"`
@@ -877,11 +1019,13 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	// 2. 匹配站点信息（供站点专属下载器回退、PT Cookie/UA 预拉 .torrent 字节与下载历史记录）
 	var siteIDRaw any
 	var siteNameHint string
+	var pageURLHint string
 	if req.TorrentIn != nil {
 		siteIDRaw = req.TorrentIn.Site
 		siteNameHint = req.TorrentIn.SiteName
+		pageURLHint = req.TorrentIn.PageURL
 	}
-	siteRow := s.matchSiteForDownload(r.Context(), uri, siteIDRaw, siteNameHint)
+	siteRow := s.matchSiteForDownload(r.Context(), uri, pageURLHint, siteIDRaw, siteNameHint)
 
 	// 3. 解析目标下载器：显式指定 > 站点绑定下载器 > 公开 BT 站 bt_default (+bt_save_path) > 系统默认(default=true) > 首个可用
 	siteDownloader := ""
@@ -915,7 +1059,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	// 自动合并系统 TORRENT_TAG（默认 MOVIEPILOT），确保手动添加的任务也能被自动整理与下载管理正确识别
 	tags = s.deps.Downloader.MergeTorrentTags(tags)
-	savePath := strings.TrimSpace(req.SavePath)
+	savePath := stripLocalStoragePrefix(req.SavePath)
 	if savePath == "" && btSavePath != "" {
 		savePath = btSavePath
 	}
@@ -979,7 +1123,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			siteName = siteRow.Name
 		}
 		if req.TorrentIn != nil {
-			if cookie == "" && strings.TrimSpace(req.TorrentIn.SiteCookie) != "" {
+			if cookie == "" && strings.TrimSpace(req.TorrentIn.SiteCookie) != "" && !isMaskedSecretValue(req.TorrentIn.SiteCookie) {
 				cookie = strings.TrimSpace(req.TorrentIn.SiteCookie)
 			}
 			if ua == "" && strings.TrimSpace(req.TorrentIn.SiteUA) != "" {
@@ -988,7 +1132,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			if referer == "" && strings.TrimSpace(req.TorrentIn.PageURL) != "" {
 				referer = strings.TrimSpace(req.TorrentIn.PageURL)
 			}
-			if !useProxy && req.TorrentIn.SiteProxy {
+			if !useProxy && bool(req.TorrentIn.SiteProxy) {
 				useProxy = true
 			}
 			if siteName == "" {
@@ -1074,7 +1218,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			if strings.TrimSpace(req.MediaIn.Title) != "" {
 				mediaTitle = strings.TrimSpace(req.MediaIn.Title)
 			}
-			mediaYear = strings.TrimSpace(req.MediaIn.Year)
+			mediaYear = strings.TrimSpace(string(req.MediaIn.Year))
 			if strings.TrimSpace(req.MediaIn.Type) != "" {
 				mediaType = string(domain.NormalizeMediaType(req.MediaIn.Type))
 			}
@@ -1082,11 +1226,11 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 			if tmdbID <= 0 {
 				tmdbID = req.MediaIn.TMDBIDAlt
 			}
-			seasons = strings.TrimSpace(req.MediaIn.Seasons)
+			seasons = strings.TrimSpace(string(req.MediaIn.Seasons))
 			if seasons == "" && req.MediaIn.Season != nil && *req.MediaIn.Season > 0 {
 				seasons = fmt.Sprintf("S%02d", *req.MediaIn.Season)
 			}
-			episodes = strings.TrimSpace(req.MediaIn.Episodes)
+			episodes = strings.TrimSpace(string(req.MediaIn.Episodes))
 			posterURL = strings.TrimSpace(req.MediaIn.PosterPath)
 			if posterURL == "" {
 				posterURL = strings.TrimSpace(req.MediaIn.Poster)
@@ -1142,7 +1286,7 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 		if res != nil {
 			hash = strings.TrimSpace(res.Hash)
 		}
-		savePath := strings.TrimSpace(req.SavePath)
+		savePath := stripLocalStoragePrefix(req.SavePath)
 		if savePath == "" {
 			savePath = "/"
 		}
@@ -1282,7 +1426,14 @@ func (s *Server) handleAddDownload(w http.ResponseWriter, r *http.Request) {
 
 var errTorrentNotBencodeHTML = errors.New("站点返回登录/拦截页而非种子文件，请检查站点 Cookie 或认证状态")
 
-func (s *Server) matchSiteForDownload(ctx context.Context, uri string, siteIDRaw any, siteNameHint string) *db.SiteRow {
+func hostMatchesSiteDomain(host, siteDom string) bool {
+	if host == "" || siteDom == "" {
+		return false
+	}
+	return host == siteDom || strings.HasSuffix(host, "."+siteDom) || strings.HasSuffix(siteDom, "."+host)
+}
+
+func (s *Server) matchSiteForDownload(ctx context.Context, uri, pageURL string, siteIDRaw any, siteNameHint string) *db.SiteRow {
 	if s.deps.DB == nil {
 		return nil
 	}
@@ -1304,10 +1455,14 @@ func (s *Server) matchSiteForDownload(ctx context.Context, uri string, siteIDRaw
 		}
 	}
 	wantName := strings.TrimSpace(siteNameHint)
-	parsedURI, _ := url.Parse(strings.TrimSpace(uri))
-	host := ""
-	if parsedURI != nil {
-		host = strings.ToLower(strings.TrimPrefix(parsedURI.Hostname(), "www."))
+	candidateHosts := make([]string, 0, 2)
+	for _, rawURL := range []string{uri, pageURL} {
+		if pu, perr := url.Parse(strings.TrimSpace(rawURL)); perr == nil && pu != nil && pu.Hostname() != "" {
+			h := strings.ToLower(strings.TrimPrefix(pu.Hostname(), "www."))
+			if h != "" {
+				candidateHosts = append(candidateHosts, h)
+			}
+		}
 	}
 	for i := range sites {
 		st := sites[i]
@@ -1319,15 +1474,11 @@ func (s *Server) matchSiteForDownload(ctx context.Context, uri string, siteIDRaw
 			cp := st
 			return &cp
 		}
-		if host != "" {
-			dom := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(st.Domain), "www."))
-			if dom != "" && (host == dom || strings.HasSuffix(host, "."+dom)) {
-				cp := st
-				return &cp
-			}
-			if u, err := url.Parse(strings.TrimSpace(st.URL)); err == nil && u.Hostname() != "" {
-				sHost := strings.ToLower(strings.TrimPrefix(u.Hostname(), "www."))
-				if host == sHost || strings.HasSuffix(host, "."+sHost) {
+		if len(candidateHosts) > 0 {
+			dom := indexer.NormalizeDomain(st.Domain)
+			urlDom := indexer.NormalizeDomain(st.URL)
+			for _, host := range candidateHosts {
+				if hostMatchesSiteDomain(host, dom) || hostMatchesSiteDomain(host, urlDom) {
 					cp := st
 					return &cp
 				}

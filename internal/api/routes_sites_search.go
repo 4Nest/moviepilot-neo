@@ -495,6 +495,14 @@ func (s *Server) handleGetSiteByDomain(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// 精确未命中时兼容子域名匹配（例如 kp.m-team.cc 匹配 m-team.cc）
+	for _, row := range rows {
+		if hostMatchesSiteDomain(dom, indexer.NormalizeDomain(row.Domain)) ||
+			hostMatchesSiteDomain(dom, indexer.NormalizeDomain(row.URL)) {
+			writeJSON(w, http.StatusOK, formatSiteRowForRequest(r, row))
+			return
+		}
+	}
 	writeDetailError(w, http.StatusNotFound, "站点不存在")
 }
 
@@ -526,7 +534,7 @@ func looksLikeMediaIdentifier(raw string) bool {
 	if s == "" {
 		return false
 	}
-	if strings.HasPrefix(s, "tmdb:") || strings.HasPrefix(s, "douban:") || strings.HasPrefix(s, "bangumi:") || strings.HasPrefix(s, "anilist:") {
+	if strings.HasPrefix(s, "themoviedb:") || strings.HasPrefix(s, "tmdb:") || strings.HasPrefix(s, "douban:") || strings.HasPrefix(s, "bangumi:") || strings.HasPrefix(s, "anilist:") {
 		return true
 	}
 	if len(s) >= 7 && strings.HasPrefix(s, "tt") {
@@ -551,6 +559,8 @@ func (s *Server) resolveSearchMedia(ctx context.Context, mediaID string, mtype d
 	}
 	low := strings.ToLower(strings.TrimSpace(mediaID))
 	switch {
+	case strings.HasPrefix(low, "themoviedb:"):
+		q.TMDBID, _ = strconv.Atoi(strings.TrimPrefix(low, "themoviedb:"))
 	case strings.HasPrefix(low, "tmdb:"):
 		q.TMDBID, _ = strconv.Atoi(strings.TrimPrefix(low, "tmdb:"))
 	case strings.HasPrefix(low, "douban:"):

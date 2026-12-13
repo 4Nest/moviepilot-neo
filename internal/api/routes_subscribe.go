@@ -405,6 +405,7 @@ func (s *Server) handleAddSubscribe(w http.ResponseWriter, r *http.Request) {
 	}
 	rec.Type = domain.NormalizeMediaType(string(rec.Type))
 	rec.State = chain.NormalizeSubscribeState(rec.State)
+	rec.SavePath = stripLocalStoragePrefix(rec.SavePath)
 	if rec.Username == "" && p != nil && p.User != nil {
 		rec.Username = p.User.Name
 	}
@@ -748,16 +749,29 @@ func (s *Server) handleSubscribeByMediaValue(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	tmdbID := 0
-	if strings.HasPrefix(mediaID, "tmdb:") {
-		tmdbID, _ = strconv.Atoi(strings.TrimPrefix(mediaID, "tmdb:"))
-	} else if n, err := strconv.Atoi(mediaID); err == nil {
-		tmdbID = n
+	doubanID := ""
+	bangumiID := 0
+	lowMediaID := strings.ToLower(mediaID)
+	switch {
+	case strings.HasPrefix(lowMediaID, "themoviedb:"):
+		tmdbID, _ = strconv.Atoi(strings.TrimSpace(mediaID[len("themoviedb:"):]))
+	case strings.HasPrefix(lowMediaID, "tmdb:"):
+		tmdbID, _ = strconv.Atoi(strings.TrimSpace(mediaID[len("tmdb:"):]))
+	case strings.HasPrefix(lowMediaID, "douban:"):
+		doubanID = strings.TrimSpace(mediaID[len("douban:"):])
+	case strings.HasPrefix(lowMediaID, "bangumi:"):
+		bangumiID, _ = strconv.Atoi(strings.TrimSpace(mediaID[len("bangumi:"):]))
+	default:
+		if n, err := strconv.Atoi(mediaID); err == nil {
+			tmdbID = n
+		}
 	}
 
 	for _, sub := range list {
 		matchedID := (tmdbID > 0 && sub.TMDBID == tmdbID) ||
-			(sub.IMDBID != "" && sub.IMDBID == mediaID) ||
-			(sub.BangumiID > 0 && ("bangumi:"+strconv.Itoa(sub.BangumiID) == mediaID))
+			(doubanID != "" && sub.DoubanID == doubanID) ||
+			(sub.IMDBID != "" && strings.EqualFold(sub.IMDBID, mediaID)) ||
+			(bangumiID > 0 && sub.BangumiID == bangumiID)
 		if !matchedID {
 			continue
 		}
