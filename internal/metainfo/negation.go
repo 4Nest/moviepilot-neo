@@ -68,8 +68,77 @@ var (
 
 var negationFastCheckAC = newACAutomaton(buildHintPatterns([]string{
 	"非", "无", "無", "不含", "不包", "没有", "沒有", "未带", "未帶", "未含", "无需", "無需", "禁止", "缺", "并非", "並非", "不是",
-	"diy", "no ", "not ", "non-", "non ",
+	"diy", "no", "not", "non",
 }), true)
+
+func isNegTargetLeadByte(b byte) bool {
+	if b >= 0x80 {
+		return true
+	}
+	if b >= 'A' && b <= 'Z' {
+		b += 'a' - 'A'
+	}
+	return b == 'd' || b == 'h' || b == 'a' || b == 'r'
+}
+
+// hasAdjacentNegTrigger 极速 O(N) DFA 预检是否存在真实可否定搭配：
+// 1) 任意中文否定词（如 无/非/不含/并非/没有），或
+// 2) 英文词边界 \bno\b / \bnot\b / \bnon 且紧随 0~4 字节分隔符后即为英文目标首字母 (d/h/a/r) 或中文字符，
+// 彻底排除日语助词 "Sousou no Frieren" + 后续 "[简繁字幕]" 跨句误触发正则！
+func hasAdjacentNegTrigger(text string, allowDIY bool) bool {
+	if text == "" {
+		return false
+	}
+	found := false
+	negationFastCheckAC.Walk(text, func(start, end, _ int) bool {
+		b0 := text[start]
+		if b0 >= 0x80 {
+			found = true
+			return false
+		}
+		if (b0 == 'd' || b0 == 'D') && end-start == 3 {
+			if allowDIY && hasASCIIWordBoundary(text, start, end) {
+				found = true
+				return false
+			}
+			return true
+		}
+		// no / not / non：要求左词边界，且紧跟 <=4 个空白/标点后必须是目标首字母 (d/h/a/r) 或 UTF-8 中文
+		if start > 0 && isASCIIAlphaNum(text[start-1]) {
+			return true
+		}
+		if end-start == 4 || text[start+1] == 'o' || text[start+1] == 'O' {
+			// "non" 允许无分隔连写（如 "nonDIY"），"no"/"not" 需非字母数字右边界
+			isNon := end-start == 3 && (text[start+2] == 'n' || text[start+2] == 'N')
+			if !isNon && end < len(text) && isASCIIAlphaNum(text[end]) {
+				return true
+			}
+			lim := end + 4
+			if lim > len(text) {
+				lim = len(text)
+			}
+			j := end
+			for j < lim {
+				c := text[j]
+				if c == ' ' || c == '\t' || c == ':' || c == '/' || c == '.' || c == '_' || c == '-' {
+					j++
+					continue
+				}
+				if c == 0xEF && j+2 < len(text) && text[j+1] == 0xBC && text[j+2] == 0x9A { // 中文冒号 '：'
+					j += 3
+					continue
+				}
+				break
+			}
+			if j < len(text) && isNegTargetLeadByte(text[j]) {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
+}
 
 var negationTargetAC = newACAutomaton(buildHintPatterns([]string{
 	"diy", "国语", "國語", "国配", "國配", "粤语", "粵語", "粤配", "粵配", "特效", "中字", "中文", "简繁", "字幕",
@@ -85,7 +154,7 @@ func AnalyzeNegationAndDescription(title, subtitle string) NegationResult {
 	// 快速识别 DMHY/Nyaa RSS 的 HTML 详情页正文：严禁把 HTML 富文本正文送入片名/季集/变体提取！
 	if subtitle != "" && looksLikeHTMLSubtitle(subtitle) {
 		res.IsHTMLSubtitle = true
-		if negationFastCheckAC.ContainsAny(title) && negationTargetAC.ContainsAny(title) {
+		if hasAdjacentNegTrigger(title, false) && negationTargetAC.ContainsAny(title) {
 			scanNegationInto(title, &res.Negated)
 		}
 		return res
@@ -97,8 +166,8 @@ func AnalyzeNegationAndDescription(title, subtitle string) NegationResult {
 	if subtitle != "" {
 		cleanSub, tagSub = isolateSubtitleHeaderAndTags(subtitle)
 	}
-	titleHasNeg := negationFastCheckAC.ContainsAny(title) && negationTargetAC.ContainsAny(title)
-	subHasNeg := tagSub != "" && negationFastCheckAC.ContainsAny(tagSub) && negationTargetAC.ContainsAny(tagSub)
+	titleHasNeg := hasAdjacentNegTrigger(title, false) && negationTargetAC.ContainsAny(title)
+	subHasNeg := tagSub != "" && hasAdjacentNegTrigger(tagSub, true) && negationTargetAC.ContainsAny(tagSub)
 	if !titleHasNeg && !subHasNeg {
 		res.CleanSubtitle = cleanSub
 		res.TagSubtitle = tagSub
@@ -145,35 +214,39 @@ func scanNegationInto(text string, neg *domain.NegatedFeatures) {
 	if text == "" {
 		return
 	}
-	for _, m := range reNegationClause.FindAllStringSubmatch(text, -1) {
-		if len(m) < 2 {
-			continue
-		}
-		full := strings.TrimSpace(m[0])
-		target := strings.ToLower(strings.TrimSpace(m[1]))
-		neg.RawTerms = appendUnique(neg.RawTerms, full)
-		switch {
-		case strings.Contains(target, "diy"):
-			neg.NoDIY = true
-		case strings.Contains(target, "国语") || strings.Contains(target, "國語") || strings.Contains(target, "国配") || strings.Contains(target, "國配"):
-			neg.NoMandarin = true
-		case strings.Contains(target, "粤语") || strings.Contains(target, "粵語") || strings.Contains(target, "粤配") || strings.Contains(target, "粵配"):
-			neg.NoCantonese = true
-		case strings.Contains(target, "特效"):
-			neg.NoEffectSub = true
-		case strings.Contains(target, "中字") || strings.Contains(target, "中文") || strings.Contains(target, "简繁") || strings.Contains(target, "字幕"):
-			neg.NoChineseSub = true
-		case strings.Contains(target, "全景声") || strings.Contains(target, "全景聲") || target == "atmos" || strings.Contains(target, "atmos"):
-			neg.NoAtmos = true
-		case strings.Contains(target, "杜比") || target == "dv" || target == "dovi" || strings.Contains(target, "vision"):
-			neg.NoDV = true
-		case strings.HasPrefix(target, "hdr"):
-			neg.NoHDR = true
-		case target == "remux":
-			neg.NoRemux = true
+	if matches := reNegationClause.FindAllStringSubmatchIndex(text, -1); len(matches) > 0 {
+		for _, m := range matches {
+			if len(m) < 4 {
+				continue
+			}
+			full := strings.TrimSpace(text[m[0]:m[1]])
+			target := strings.ToLower(strings.TrimSpace(text[m[2]:m[3]]))
+			neg.RawTerms = appendUnique(neg.RawTerms, full)
+			switch {
+			case strings.Contains(target, "diy"):
+				neg.NoDIY = true
+			case strings.Contains(target, "国语") || strings.Contains(target, "國語") || strings.Contains(target, "国配") || strings.Contains(target, "國配"):
+				neg.NoMandarin = true
+			case strings.Contains(target, "粤语") || strings.Contains(target, "粵語") || strings.Contains(target, "粤配") || strings.Contains(target, "粵配"):
+				neg.NoCantonese = true
+			case strings.Contains(target, "特效"):
+				neg.NoEffectSub = true
+			case strings.Contains(target, "中字") || strings.Contains(target, "中文") || strings.Contains(target, "简繁") || strings.Contains(target, "字幕"):
+				neg.NoChineseSub = true
+			case strings.Contains(target, "全景声") || strings.Contains(target, "全景聲") || target == "atmos" || strings.Contains(target, "atmos"):
+				neg.NoAtmos = true
+			case strings.Contains(target, "杜比") || target == "dv" || target == "dovi" || strings.Contains(target, "vision"):
+				neg.NoDV = true
+			case strings.HasPrefix(target, "hdr"):
+				neg.NoHDR = true
+			case target == "remux":
+				neg.NoRemux = true
+			}
 		}
 	}
-	scanChainedNegation(text, neg)
+	if strings.ContainsAny(text, "/,&") || strings.Contains(text, "、") || strings.Contains(text, "，") || strings.Contains(text, "与") || strings.Contains(text, "和") {
+		scanChainedNegation(text, neg)
+	}
 }
 
 // looksLikeHTMLSubtitle 极速零分配判断副标题是否为 RSS HTML 富文本正文（如 DMHY/Nyaa 详情 HTML）。
@@ -260,6 +333,18 @@ func isolateSubtitleHeaderAndTags(subtitle string) (cleanSub string, tagSub stri
 		return sub, sub
 	}
 	hasTagCutoff := hasCutoff && tagInfoCutoffAC.ContainsAny(sub)
+	if !strings.ContainsAny(sub, "|\n\r") && !strings.Contains(sub, "｜") {
+		// 单段含截断或噪声：零 sections/kept 切片分配直出
+		cSec, tSec, rescued := isolateSubtitleSection(sub, hasCutoff, hasTagCutoff, hasNoise)
+		if rescued != "" {
+			if cSec != "" {
+				cSec = cSec + " | " + rescued
+			} else {
+				cSec = rescued
+			}
+		}
+		return cSec, tSec
+	}
 	sections := splitSubtitleSections(sub)
 	var keptClean []string
 	var keptTag []string
@@ -268,55 +353,66 @@ func isolateSubtitleHeaderAndTags(subtitle string) (cleanSub string, tagSub stri
 		if sec == "" {
 			continue
 		}
-		// tagSub 分支：仅在 剧情/简介/备注/招人 处截断，保留 导演/主演/类型 后附带的 [日语/简繁中字] / 中字杜比视界 / UBWEB官方中字合集
-		tSec := sec
-		if hasTagCutoff {
-			if loc := reTagInfoCutoff.FindStringIndex(tSec); loc != nil {
-				tSec = strings.TrimSpace(tSec[:loc[0]])
-			}
-		}
-		if tSec != "" && !(hasNoise && strings.IndexByte(tSec, '/') < 0 && !strings.Contains(tSec, "[") && !strings.Contains(tSec, "中字") && !strings.Contains(tSec, "字幕") && !strings.Contains(tSec, "简繁") && !strings.Contains(tSec, "杜比") && descNoiseAC.ContainsAny(tSec)) {
+		cSec, tSec, rescued := isolateSubtitleSection(sec, hasCutoff, hasTagCutoff, hasNoise)
+		if tSec != "" {
 			keptTag = append(keptTag, tSec)
 		}
+		if cSec != "" {
+			keptClean = append(keptClean, cSec)
+		}
+		if rescued != "" {
+			keptClean = append(keptClean, rescued)
+		}
+	}
+	return strings.Join(keptClean, " | "), strings.Join(keptTag, " | ")
+}
 
-		// cleanSub 分支：遇到类型/类别/主演/导演/简介/豆瓣等说明前缀，先在前缀处截断保护片名零污染；
-		// 若命中的是「类型/类别/主演/导演/编剧」等斜杠分隔元数据段（非剧情简介/备注叙述长尾），
-		// 仅抢救后续以 `/` 分隔的严格独立结构化季集片段（如 `类型: 动画 / 古装 / 第1季 完结 全24集`），
-		// 并作为独立 `|` 段追加，既保住 `TotalEpisode`/`BeginSeason`/`BeginEpisode` 又绝不污染中文片名。
-		cSec := sec
-		var rescuedTail []string
-		if hasCutoff {
-			if loc := reDescInfoCutoff.FindStringIndex(cSec); loc != nil {
-				matchedHead := cSec[loc[0]:loc[1]]
-				tail := cSec[loc[1]:]
-				cSec = strings.TrimSpace(cSec[:loc[0]])
-				if reStructuredMetaCutoff.MatchString(matchedHead) && tail != "" {
-					if tloc := reTagInfoCutoff.FindStringIndex(tail); tloc != nil {
-						tail = tail[:tloc[0]]
+func isolateSubtitleSection(sec string, hasCutoff, hasTagCutoff, hasNoise bool) (cSec, tSec, rescued string) {
+	// tagSub 分支：仅在 剧情/简介/备注/招人 处截断，保留 导演/主演/类型 后附带的标签
+	tSec = sec
+	if hasTagCutoff {
+		if loc := reTagInfoCutoff.FindStringIndex(tSec); loc != nil {
+			tSec = strings.TrimSpace(tSec[:loc[0]])
+		}
+	}
+	if tSec != "" && hasNoise && strings.IndexByte(tSec, '/') < 0 && !strings.Contains(tSec, "[") && !strings.Contains(tSec, "中字") && !strings.Contains(tSec, "字幕") && !strings.Contains(tSec, "简繁") && !strings.Contains(tSec, "杜比") && descNoiseAC.ContainsAny(tSec) {
+		tSec = ""
+	}
+
+	// cleanSub 分支：遇到类型/类别/主演/导演/简介/豆瓣等说明前缀，先在前缀处截断保护片名零污染
+	cSec = sec
+	var rescuedTail []string
+	if hasCutoff {
+		if loc := reDescInfoCutoff.FindStringIndex(cSec); loc != nil {
+			matchedHead := cSec[loc[0]:loc[1]]
+			tail := cSec[loc[1]:]
+			cSec = strings.TrimSpace(cSec[:loc[0]])
+			if reStructuredMetaCutoff.MatchString(matchedHead) && tail != "" {
+				if tloc := reTagInfoCutoff.FindStringIndex(tail); tloc != nil {
+					tail = tail[:tloc[0]]
+				}
+				for _, seg := range strings.Split(tail, "/") {
+					seg = strings.TrimSpace(strings.Trim(seg, "[]【】()（）* "))
+					if seg == "" || len([]rune(seg)) > 40 {
+						continue
 					}
-					for _, seg := range strings.Split(tail, "/") {
-						seg = strings.TrimSpace(strings.Trim(seg, "[]【】()（）* "))
-						if seg == "" || len([]rune(seg)) > 40 {
-							continue
-						}
-						if descNoiseAC.ContainsAny(seg) || reNegatedSeasonEp.MatchString(seg) {
-							continue
-						}
-						if reStructuredTailSeasonEp.MatchString(seg) {
-							rescuedTail = append(rescuedTail, seg)
-						}
+					if descNoiseAC.ContainsAny(seg) || reNegatedSeasonEp.MatchString(seg) {
+						continue
+					}
+					if reStructuredTailSeasonEp.MatchString(seg) {
+						rescuedTail = append(rescuedTail, seg)
 					}
 				}
 			}
 		}
-		if cSec != "" && !(hasNoise && strings.IndexByte(cSec, '/') < 0 && descNoiseAC.ContainsAny(cSec)) {
-			keptClean = append(keptClean, cSec)
-		}
-		if len(rescuedTail) > 0 {
-			keptClean = append(keptClean, strings.Join(rescuedTail, " / "))
-		}
 	}
-	return strings.Join(keptClean, " | "), strings.Join(keptTag, " | ")
+	if cSec != "" && hasNoise && strings.IndexByte(cSec, '/') < 0 && descNoiseAC.ContainsAny(cSec) {
+		cSec = ""
+	}
+	if len(rescuedTail) > 0 {
+		rescued = strings.Join(rescuedTail, " / ")
+	}
+	return cSec, tSec, rescued
 }
 
 func splitSubtitleSections(s string) []string {

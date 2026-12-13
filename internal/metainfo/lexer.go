@@ -67,9 +67,17 @@ var subtitleLangTailTokens = map[string]struct{}{
 // ScanLexTree 执行 Stage 1 零回溯状态机一遍扫描：
 // 拆解路径 DirChain + 扩展名，构建括号 AST，并用静态 Aho-Corasick 词典一次标注已知技术/平台/标签 Token。
 func ScanLexTree(raw string, dirChain []string, isFile bool) LexTree {
+	return scanLexTree(raw, dirChain, isFile, true)
+}
+
+func scanLexTree(raw string, dirChain []string, isFile bool, withStaticTokens bool) LexTree {
+	var dirsCopy []string
+	if len(dirChain) > 0 {
+		dirsCopy = append([]string(nil), dirChain...)
+	}
 	tree := LexTree{
 		Raw:      raw,
-		DirChain: append([]string(nil), dirChain...),
+		DirChain: dirsCopy,
 		IsFile:   isFile,
 	}
 
@@ -134,8 +142,10 @@ func ScanLexTree(raw string, dirChain []string, isFile bool) LexTree {
 	// 括号层级一遍状态机扫描（无递归栈溢出风险，严格记录 byte + rune 偏移）
 	parseBracketsLinear(work, &tree)
 
-	// 用静态 Aho-Corasick 自动机一次标注已知词元
-	tree.StaticTokens = scanStaticTokens(work)
+	if withStaticTokens {
+		// 用静态 Aho-Corasick 自动机一次标注已知词元
+		tree.StaticTokens = scanStaticTokens(work)
+	}
 	return tree
 }
 
@@ -296,24 +306,43 @@ func parseBracketsLinear(text string, tree *LexTree) {
 	if text == "" {
 		return
 	}
-	// 纯 ASCII 且不含括号定界符的标题直接快路径返回（零 UTF-8 解码、零栈分配）
-	hasBracketOrNonASCII := false
+	// 绝大多数非动漫 0day 标题与纯中文标题都不含括号定界符，快速扫描并跳过完整括号状态机
+	hasASCII := true
+	hasBracket := false
 	for i := 0; i < len(text); i++ {
 		c := text[i]
-		if c >= 0x80 || c == '[' || c == '(' || c == '{' {
-			hasBracketOrNonASCII = true
-			break
+		if c < 0x80 {
+			if c == '[' || c == '(' || c == '{' {
+				hasBracket = true
+				break
+			}
+			continue
+		}
+		hasASCII = false
+		// 检测中文括号 `（` EFBCA8, `【` E38090, `★` E29885
+		if i+2 < len(text) {
+			b1, b2 := text[i+1], text[i+2]
+			if (c == 0xEF && b1 == 0xBC && b2 == 0x88) ||
+				(c == 0xE3 && b1 == 0x80 && b2 == 0x90) ||
+				(c == 0xE2 && b1 == 0x98 && b2 == 0x85) {
+				hasBracket = true
+				break
+			}
 		}
 	}
-	if !hasBracketOrNonASCII {
+	if !hasBracket {
 		if strings.TrimSpace(text) != "" {
-			tree.Segments = append(tree.Segments, LexSegment{
+			endRune := len(text)
+			if !hasASCII {
+				endRune = utf8.RuneCountInString(text)
+			}
+			tree.Segments = []LexSegment{{
 				StartByte: 0,
 				EndByte:   len(text),
 				StartRune: 0,
-				EndRune:   len(text),
+				EndRune:   endRune,
 				Text:      text,
-			})
+			}}
 		}
 		return
 	}
@@ -327,16 +356,38 @@ func parseBracketsLinear(text string, tree *LexTree) {
 		children  []BracketNode
 	}
 
-	var stack []frame
+	var stackBuf [8]frame
+	stack := stackBuf[:0]
+	var localNodes [12]BracketNode
+	nNodes := 0
+	var extraNodes []BracketNode
+	var localSegs [8]LexSegment
+	nSegs := 0
+	var extraSegs []LexSegment
 	segStartByte := 0
 	segStartRune := 0
 	runeIdx := 0
+
+	appendSeg := func(seg LexSegment) {
+		if extraSegs != nil {
+			extraSegs = append(extraSegs, seg)
+			return
+		}
+		if nSegs < len(localSegs) {
+			localSegs[nSegs] = seg
+			nSegs++
+			return
+		}
+		extraSegs = make([]LexSegment, nSegs+1, nSegs*2)
+		copy(extraSegs, localSegs[:nSegs])
+		extraSegs[nSegs] = seg
+	}
 
 	flushSeg := func(endByte, endRune int) {
 		if endByte > segStartByte {
 			segText := text[segStartByte:endByte]
 			if strings.TrimSpace(segText) != "" {
-				tree.Segments = append(tree.Segments, LexSegment{
+				appendSeg(LexSegment{
 					StartByte: segStartByte,
 					EndByte:   endByte,
 					StartRune: segStartRune,
@@ -347,8 +398,16 @@ func parseBracketsLinear(text string, tree *LexTree) {
 		}
 	}
 
-	for byteIdx, r := range text {
-		rLen := utf8.RuneLen(r)
+	for byteIdx := 0; byteIdx < len(text); {
+		var r rune
+		var rLen int
+		b := text[byteIdx]
+		if b < 0x80 {
+			r = rune(b)
+			rLen = 1
+		} else {
+			r, rLen = utf8.DecodeRuneInString(text[byteIdx:])
+		}
 		// 检查是否闭合栈顶
 		if len(stack) > 0 && r == stack[len(stack)-1].wantClose {
 			top := stack[len(stack)-1]
@@ -366,19 +425,30 @@ func parseBracketsLinear(text string, tree *LexTree) {
 				Children:   top.children,
 			}
 			if len(stack) == 0 {
-				tree.Nodes = append(tree.Nodes, node)
+				if extraNodes != nil {
+					extraNodes = append(extraNodes, node)
+				} else if nNodes < len(localNodes) {
+					localNodes[nNodes] = node
+					nNodes++
+				} else {
+					extraNodes = make([]BracketNode, nNodes+1, nNodes*2)
+					copy(extraNodes, localNodes[:nNodes])
+					extraNodes[nNodes] = node
+				}
 				segStartByte = byteIdx + rLen
 				segStartRune = runeIdx + 1
 			} else {
 				stack[len(stack)-1].children = append(stack[len(stack)-1].children, node)
 			}
+			byteIdx += rLen
 			runeIdx++
 			continue
 		}
 
-		// 检查是否打开新括号（对 ★ 仅当后续存在配对 ★ 才视为括号）
+		// 检查是否打开新括号（ASCII 先短路常见非括号字符，对 ★ 仅当后续存在配对 ★ 才视为括号）
 		if closeR, isOpen := matchingCloseBracket(r); isOpen {
 			if r == '★' && !strings.ContainsRune(text[byteIdx+rLen:], '★') {
+				byteIdx += rLen
 				runeIdx++
 				continue
 			}
@@ -388,6 +458,7 @@ func parseBracketsLinear(text string, tree *LexTree) {
 				if altClose, okAlt := altMatchingCloseBracket(r); okAlt && strings.ContainsRune(text[byteIdx+rLen:], altClose) {
 					closeR = altClose
 				} else {
+					byteIdx += rLen
 					runeIdx++
 					continue
 				}
@@ -403,6 +474,7 @@ func parseBracketsLinear(text string, tree *LexTree) {
 				innerByte: byteIdx + rLen,
 			})
 		}
+		byteIdx += rLen
 		runeIdx++
 	}
 
@@ -412,6 +484,21 @@ func parseBracketsLinear(text string, tree *LexTree) {
 		segStartRune = stack[0].startRune
 	}
 	flushSeg(len(text), runeIdx)
+
+	if extraNodes != nil {
+		tree.Nodes = extraNodes
+	} else if nNodes > 0 {
+		outNodes := make([]BracketNode, nNodes)
+		copy(outNodes, localNodes[:nNodes])
+		tree.Nodes = outNodes
+	}
+	if extraSegs != nil {
+		tree.Segments = extraSegs
+	} else if nSegs > 0 {
+		outSegs := make([]LexSegment, nSegs)
+		copy(outSegs, localSegs[:nSegs])
+		tree.Segments = outSegs
+	}
 }
 
 // =========================================================================
@@ -633,8 +720,11 @@ func scanStaticTokens(text string) []domain.DialectToken {
 		return nil
 	}
 	ascii := isPureASCII(text)
+	var stackTbl [256]int
 	var byteToRune []int
-	var out []domain.DialectToken
+	var local [12]domain.DialectToken
+	n := 0
+	var extra []domain.DialectToken
 	staticDictAC.Walk(text, func(start, end, id int) bool {
 		entry := staticDictEntries[id]
 		if entry.needASCIIB && !hasASCIIWordBoundary(text, start, end) {
@@ -649,31 +739,58 @@ func scanStaticTokens(text string) []domain.DialectToken {
 			sr, er = start, end
 		} else {
 			if byteToRune == nil {
-				byteToRune = buildByteToRuneTable(text)
+				if len(text) < len(stackTbl) {
+					byteToRune = stackTbl[:len(text)+1]
+					fillByteToRuneTable(text, byteToRune)
+				} else {
+					byteToRune = buildByteToRuneTable(text)
+				}
 			}
 			sr, er = byteToRune[start], byteToRune[end]
 		}
-		out = append(out, domain.DialectToken{
+		tok := domain.DialectToken{
 			StartRune:  sr,
 			EndRune:    er,
 			Raw:        text[start:end],
 			Normalized: entry.normalized,
 			Kind:       entry.kind,
 			Source:     "title",
-		})
+		}
+		if extra != nil {
+			extra = append(extra, tok)
+		} else if n < len(local) {
+			local[n] = tok
+			n++
+		} else {
+			extra = make([]domain.DialectToken, n+1, n*2)
+			copy(extra, local[:n])
+			extra[n] = tok
+		}
 		return true
 	})
+	if extra != nil {
+		return extra
+	}
+	if n == 0 {
+		return nil
+	}
+	out := make([]domain.DialectToken, n)
+	copy(out, local[:n])
 	return out
 }
 
-func buildByteToRuneTable(s string) []int {
-	tbl := make([]int, len(s)+1)
+func fillByteToRuneTable(s string, tbl []int) {
 	rIdx := 0
 	for bIdx := range s {
 		tbl[bIdx] = rIdx
 		rIdx++
 	}
 	tbl[len(s)] = rIdx
+}
+
+func buildByteToRuneTable(s string) []int {
+	tbl := make([]int, len(s)+1)
+	fillByteToRuneTable(s, tbl)
 	return tbl
 }
 

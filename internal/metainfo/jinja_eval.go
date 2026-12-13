@@ -5,8 +5,67 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 )
+
+const maxJinjaASTCacheSize = 4096
+
+type compiledJinjaAST struct {
+	nodes      []jinjaNode
+	outCapHint int
+	err        error
+}
+
+var (
+	jinjaASTCache       sync.Map // templateStr -> compiledJinjaAST
+	jinjaASTCacheMu     sync.Mutex
+	jinjaASTCacheRing   []string
+	jinjaASTCacheCursor int
+)
+
+func getOrCompileJinjaAST(templateStr string) compiledJinjaAST {
+	if v, ok := jinjaASTCache.Load(templateStr); ok {
+		return v.(compiledJinjaAST)
+	}
+	jinjaASTCacheMu.Lock()
+	defer jinjaASTCacheMu.Unlock()
+	if v, ok := jinjaASTCache.Load(templateStr); ok {
+		return v.(compiledJinjaAST)
+	}
+
+	cleaned := unescapeLegacyTemplateQuotes(templateStr)
+	tokens, err := tokenizeJinjaTemplate(cleaned)
+	var entry compiledJinjaAST
+	if err != nil {
+		entry = compiledJinjaAST{err: err}
+	} else {
+		p := &jinjaBlockParser{tokens: tokens}
+		nodes, perr := p.parseBlock(nil)
+		if perr != nil {
+			entry = compiledJinjaAST{err: perr}
+		} else {
+			entry = compiledJinjaAST{nodes: nodes, outCapHint: len(cleaned)}
+		}
+	}
+
+	if jinjaASTCacheRing == nil {
+		jinjaASTCacheRing = make([]string, 0, maxJinjaASTCacheSize)
+	}
+	if len(jinjaASTCacheRing) < maxJinjaASTCacheSize {
+		jinjaASTCacheRing = append(jinjaASTCacheRing, templateStr)
+	} else {
+		evictKey := jinjaASTCacheRing[jinjaASTCacheCursor]
+		jinjaASTCache.Delete(evictKey)
+		jinjaASTCacheRing[jinjaASTCacheCursor] = templateStr
+		jinjaASTCacheCursor++
+		if jinjaASTCacheCursor >= maxJinjaASTCacheSize {
+			jinjaASTCacheCursor = 0
+		}
+	}
+	jinjaASTCache.Store(templateStr, entry)
+	return entry
+}
 
 // RenderJinjaTemplate 是面向 MoviePilot 影视重命名场景设计的纯 Go 安全沙盒 Jinja2 引擎：
 // - 完整支持老版 MoviePilot 全部重命名语法：
@@ -19,16 +78,11 @@ import (
 //   - 列表字面量 [a, b, c]、安全方法调用 (.zfill, .isdigit, .lower, .upper, .strip, .replace, .startswith, .endswith)
 //   - 管道过滤器（同时兼容 Jinja2 括号与 Pongo2 冒号写法）: replace, select, reject, join, string, int, lower, upper, title, trim, default, length, first, last, zfill
 // - 严格沙盒安全：禁止 include/extends/import/macro/from/ssi 标签、禁止访问 "_" 开头内部属性、零反射执行任意函数。
+// - 已编译 AST 缓存（sync.Map 零锁读取 + 环形有界淘汰），消除重命名批处理重复词法切分与语法解析开销。
 func RenderJinjaTemplate(templateStr string, ctx map[string]any) (string, error) {
-	cleaned := unescapeLegacyTemplateQuotes(templateStr)
-	tokens, err := tokenizeJinjaTemplate(cleaned)
-	if err != nil {
-		return "", err
-	}
-	p := &jinjaBlockParser{tokens: tokens}
-	nodes, err := p.parseBlock(nil)
-	if err != nil {
-		return "", err
+	compiled := getOrCompileJinjaAST(templateStr)
+	if compiled.err != nil {
+		return "", compiled.err
 	}
 	env := make(map[string]any, len(ctx)+4)
 	for k, v := range ctx {
@@ -38,8 +92,8 @@ func RenderJinjaTemplate(templateStr string, ctx map[string]any) (string, error)
 		env[k] = v
 	}
 	var out strings.Builder
-	out.Grow(len(cleaned))
-	if err := evalJinjaNodes(nodes, env, &out); err != nil {
+	out.Grow(compiled.outCapHint)
+	if err := evalJinjaNodes(compiled.nodes, env, &out); err != nil {
 		return "", err
 	}
 	return out.String(), nil

@@ -250,16 +250,28 @@ func (m *releaseGroupMatcher) Match(title string) ReleaseGroupResult {
 	}
 	var validBuf [8]spanHit
 	valid := validBuf[:0]
-	m.ac.Walk(title, func(start, end, _ int) bool {
-		if isGroupLeftDelim(title, start) && isGroupRightDelim(title, end) {
-			valid = append(valid, spanHit{
-				start: start,
-				end:   end,
-				text:  title[start:end],
-			})
+	// 内联 AC 遍历避免闭包捕获 validBuf 导致栈逃逸堆分配
+	if ac := m.ac; ac != nil && len(ac.trans) > 1 {
+		trans := ac.trans
+		outputs := ac.outputs
+		cur := int32(0)
+		for i := 0; i < len(title); i++ {
+			cur = trans[cur][title[i]]
+			if outs := outputs[cur]; len(outs) > 0 {
+				end := i + 1
+				for _, out := range outs {
+					start := end - out.length
+					if isGroupLeftDelim(title, start) && isGroupRightDelim(title, end) {
+						valid = append(valid, spanHit{
+							start: start,
+							end:   end,
+							text:  title[start:end],
+						})
+					}
+				}
+			}
 		}
-		return true
-	})
+	}
 	for _, cre := range m.customRegex {
 		for _, loc := range cre.FindAllStringIndex(title, -1) {
 			if isGroupLeftDelim(title, loc[0]) && isGroupRightDelim(title, loc[1]) {
@@ -279,13 +291,22 @@ func (m *releaseGroupMatcher) Match(title string) ReleaseGroupResult {
 	if len(valid) == 1 {
 		team = valid[0].text
 	} else {
-		// 按起点升序、长度降序排序并去除被包含的重叠短命中（如 ADE vs ADEbook）
-		sort.Slice(valid, func(i, j int) bool {
-			if valid[i].start != valid[j].start {
-				return valid[i].start < valid[j].start
+		// 原地插入排序（len(valid) 通常 2~4），严禁 sort.Slice 闭包捕获 valid 导致 validBuf 栈逃逸堆分配！
+		for i := 1; i < len(valid); i++ {
+			cur := valid[i]
+			curLen := cur.end - cur.start
+			j := i - 1
+			for j >= 0 {
+				prev := valid[j]
+				prevLen := prev.end - prev.start
+				if prev.start < cur.start || (prev.start == cur.start && prevLen >= curLen) {
+					break
+				}
+				valid[j+1] = valid[j]
+				j--
 			}
-			return (valid[i].end - valid[i].start) > (valid[j].end - valid[j].start)
-		})
+			valid[j+1] = cur
+		}
 
 		var filteredBuf [8]spanHit
 		filtered := filteredBuf[:0]

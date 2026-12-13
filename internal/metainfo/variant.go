@@ -383,8 +383,8 @@ var slotExcludedTokens = map[string]struct{}{
 var defaultVariantMatcher = &ContentVariantMatcher{}
 
 var zhVariantHintAC = newACAutomaton(buildHintPatterns([]string{
-	"加更", "加时", "加码", "会员", "vip", "抢先", "抢鲜", "超前", "超长", "纯享", "直拍",
-	"沉浸版", "歌手集结", "预热直播", "观演区", "陪看", "福利篇", "企划", "精编", "精剪", "精华",
+	"加更", "加时", "加码", "会员", "vip版", "抢先", "抢鲜", "超前", "超长", "纯享", "直拍",
+	"沉浸版", "歌手集结", "预热直播", "观演区", "陪看", "福利篇", "特别企划", "重制企划", "精编", "精剪", "精华",
 	"特辑", "一口气", "先导片", "花絮", "番外", "未播", "彩蛋", "全纪实", "全纪录", "长播客",
 }), true)
 
@@ -568,6 +568,16 @@ func (m *ContentVariantMatcher) MatchSubtitleSafe(subtitle string) domain.Conten
 		head = strings.TrimSpace(head[:idx])
 	}
 	if head == "" {
+		return domain.VariantMain
+	}
+
+	// 护栏 0：若无自定义规则且 head 完全不含任何中/英变体词根、特典、SxxExx 或 E00 触发线索，
+	// 无论后续剥离护栏如何删减子串，最终 Match(head) 必然返回正片，直接 20ns 零正则短路！
+	hasRules := m != nil && len(m.rules) > 0
+	if !hasRules && !enVariantHintAC.ContainsAny(head) &&
+		!(containsChinese(head) && zhVariantHintAC.ContainsAny(head)) &&
+		!strings.Contains(head, "特典") &&
+		!containsFastSEHint(head) && !containsFastE00(head) {
 		return domain.VariantMain
 	}
 
@@ -902,17 +912,17 @@ func matchStructuredZHSlot(text string) string {
 	if !containsFastYear4(text) {
 		return ""
 	}
-	// 排除欧美平台/欧美制作组语境（零分配 DFA 词边界快检）
-	if slotWesternCtxAC.ContainsWordBoundary(text) || slotWesternCaseAC.ContainsWordBoundary(text) {
-		return ""
-	}
-	// 要求具备华语综艺语境（中文 / 华语流媒体平台 / 华语 WEB 组）
+	// 先检查华语综艺语境（中文 / 华语流媒体平台 / 华语 WEB 组），95%+ 纯欧美标题免扫西方黑名单 AC
 	hasZH := containsChinese(text)
 	hasZHPlat := zhPlatformCtxAC.ContainsWordBoundary(text)
 	if !hasZH && !hasZHPlat && !zhWebGroupCtxAC.ContainsWordBoundary(text) {
 		return ""
 	}
 	if bluraySourceAC.ContainsWordBoundary(text) && !hasZH && !hasZHPlat {
+		return ""
+	}
+	// 排除欧美平台/欧美制作组语境（零分配 DFA 词边界快检）
+	if slotWesternCtxAC.ContainsWordBoundary(text) || slotWesternCaseAC.ContainsWordBoundary(text) {
 		return ""
 	}
 
@@ -980,28 +990,153 @@ func isUnreleasedFalseHitInTitle(text string, start, end int) bool {
 	return !(prevSep && nextSep)
 }
 
+func lookupZHCanonicalLabel(tok string) string {
+	lowTok := strings.ToLower(tok)
+	for _, entry := range zhCanonicalVariantList {
+		if strings.Contains(lowTok, entry.key) {
+			return entry.label
+		}
+	}
+	return ""
+}
+
+var zhVariantExactTerms, zhVariantExactAC = func() ([]struct {
+	term  string
+	label string
+}, *acAutomaton) {
+	rawTerms := []string{
+		"特别加更",
+		"会员精选",
+		"会员版",
+		"vip版",
+		"加更版",
+		"加更",
+		"加时版",
+		"加时",
+		"加码",
+		"抢先逛",
+		"抢鲜版",
+		"抢先版",
+		"抢鲜",
+		"抢先",
+		"超前营业",
+		"超前营夜",
+		"超前彩蛋",
+		"超前探班",
+		"超前企划",
+		"超长营业",
+		"舞台纯享版",
+		"舞台纯享",
+		"纯享版",
+		"纯享",
+		"直拍",
+		"沉浸版",
+		"歌手集结",
+		"预热直播",
+		"观演区",
+		"陪看",
+		"福利篇",
+		"特别企划",
+		"重制企划",
+		"精编版",
+		"精编",
+		"精剪版",
+		"精剪",
+		"精华版",
+		"精华",
+		"特辑",
+		"一口气",
+		"先导片",
+		"花絮",
+		"番外",
+		"未播",
+		"彩蛋",
+		"全纪实",
+		"全纪录",
+		"长播客",
+	}
+	terms := make([]struct {
+		term  string
+		label string
+	}, len(rawTerms))
+	pats := make([]acPattern, len(rawTerms))
+	for i, t := range rawTerms {
+		terms[i].term = t
+		terms[i].label = lookupZHCanonicalLabel(t)
+		pats[i] = acPattern{Pattern: t, ID: i}
+	}
+	return terms, newACAutomaton(pats, true)
+}()
+
 func matchChineseVariant(text string) string {
-	for _, loc := range reZHVariant.FindAllStringIndex(text, -1) {
-		tok := text[loc[0]:loc[1]]
-		// 护栏：去头尾广告纯享版 / 去广告纯享版 / 无广纯享版 不误判为 Pure
-		if strings.Contains(tok, "纯享") {
-			winStart := loc[0] - 24
+	if strings.Contains(text, "会员") && containsFoldASCII(text, "plus") {
+		for _, loc := range reZHVariant.FindAllStringIndex(text, -1) {
+			tok := text[loc[0]:loc[1]]
+			if strings.Contains(tok, "纯享") {
+				winStart := loc[0] - 24
+				if winStart < 0 {
+					winStart = 0
+				}
+				if rePureFalsePrefix.MatchString(text[winStart:loc[0]]) {
+					continue
+				}
+			}
+			if tok == "未播" && isUnreleasedFalseHitInTitle(text, loc[0], loc[1]) {
+				continue
+			}
+			if label := lookupZHCanonicalLabel(tok); label != "" {
+				return label
+			}
+		}
+		return ""
+	}
+	type zhHit struct {
+		start int
+		end   int
+		id    int
+	}
+	var hitsBuf [8]zhHit
+	hits := hitsBuf[:0]
+	zhVariantExactAC.Walk(text, func(start, end, id int) bool {
+		hits = append(hits, zhHit{start: start, end: end, id: id})
+		return true
+	})
+	if len(hits) == 0 {
+		return ""
+	}
+	// 按正则 leftmost-longest 消费，消除回溯并保持 100% 语义等价
+	pos := 0
+	for pos < len(text) {
+		bestIdx := -1
+		for i, h := range hits {
+			if h.start < pos {
+				continue
+			}
+			if bestIdx < 0 || h.start < hits[bestIdx].start || (h.start == hits[bestIdx].start && h.end > hits[bestIdx].end) {
+				bestIdx = i
+			}
+		}
+		if bestIdx < 0 {
+			break
+		}
+		best := hits[bestIdx]
+		item := zhVariantExactTerms[best.id]
+		if strings.Contains(item.term, "纯享") {
+			winStart := best.start - 24
 			if winStart < 0 {
 				winStart = 0
 			}
-			if rePureFalsePrefix.MatchString(text[winStart:loc[0]]) {
+			if rePureFalsePrefix.MatchString(text[winStart:best.start]) {
+				pos = best.end
+				continue
+			}
+		} else if item.term == "未播" {
+			if isUnreleasedFalseHitInTitle(text, best.start, best.end) {
+				pos = best.end
 				continue
 			}
 		}
-		if tok == "未播" && isUnreleasedFalseHitInTitle(text, loc[0], loc[1]) {
-			continue
-		}
-		lowTok := strings.ToLower(tok)
-		for _, entry := range zhCanonicalVariantList {
-			if strings.Contains(lowTok, entry.key) {
-				return entry.label
-			}
-		}
+		return item.label
 	}
 	return ""
 }
@@ -1019,9 +1154,23 @@ func matchEpisodeZeroPilot(text string) bool {
 }
 
 func containsChinese(s string) bool {
-	for _, r := range s {
-		if r >= 0x4E00 && r <= 0x9FFF {
-			return true
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < 0x80 {
+			i++
+			continue
+		}
+		if b >= 0xE4 && b <= 0xE9 {
+			r, _ := utf8.DecodeRuneInString(s[i:])
+			if r >= 0x4E00 && r <= 0x9FFF {
+				return true
+			}
+		}
+		_, sz := utf8.DecodeRuneInString(s[i:])
+		if sz <= 0 {
+			i++
+		} else {
+			i += sz
 		}
 	}
 	return false

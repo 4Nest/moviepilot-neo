@@ -148,8 +148,8 @@ type compiledWordRule struct {
 type compiledOverlayBundle struct {
 	rules        []compiledWordRule
 	prefilterAC  *acAutomaton
-	literalRuleM map[int][]int // ac pattern ID -> rule indices
-	alwaysRunIdx []int         // 无法安全推导字面量的规则索引
+	literalRules [][]int // literalRules[acID] -> 对应规则下标（1-based 切片直查，零 map 哈希）
+	alwaysRunIdx []int   // 无法安全推导字面量的规则索引
 	epRules      []compiledEpisodeFormatRule
 }
 
@@ -247,13 +247,15 @@ func getCompiledOverlayBundle(words []string, epRules []EpisodeFormatRule) *comp
 	return bundle
 }
 
-func compileOverlayBundle(words []string, epRules []EpisodeFormatRule) *compiledOverlayBundle {
+func compileWordBundle(words []string) *compiledOverlayBundle {
+	if len(words) == 0 {
+		return &compiledOverlayBundle{}
+	}
 	b := &compiledOverlayBundle{
-		rules:        make([]compiledWordRule, 0, len(words)),
-		literalRuleM: make(map[int][]int),
+		rules: make([]compiledWordRule, 0, len(words)),
 	}
 	var acPats []acPattern
-	litToID := make(map[string]int)
+	litToID := make(map[string]int, len(words))
 
 	for _, raw := range words {
 		cleaned := strings.TrimRight(raw, "\r\n")
@@ -279,7 +281,10 @@ func compileOverlayBundle(words []string, epRules []EpisodeFormatRule) *compiled
 					litToID[lit] = pid
 					acPats = append(acPats, acPattern{Pattern: lit, ID: pid})
 				}
-				b.literalRuleM[pid] = append(b.literalRuleM[pid], idx)
+				for len(b.literalRules) <= pid {
+					b.literalRules = append(b.literalRules, nil)
+				}
+				b.literalRules[pid] = append(b.literalRules[pid], idx)
 			}
 		} else {
 			b.alwaysRunIdx = append(b.alwaysRunIdx, idx)
@@ -288,7 +293,14 @@ func compileOverlayBundle(words []string, epRules []EpisodeFormatRule) *compiled
 	if len(acPats) > 0 {
 		b.prefilterAC = newACAutomaton(acPats, true)
 	}
+	return b
+}
 
+func compileEpisodeFormatRules(epRules []EpisodeFormatRule) []compiledEpisodeFormatRule {
+	if len(epRules) == 0 {
+		return nil
+	}
+	out := make([]compiledEpisodeFormatRule, 0, len(epRules))
 	for _, er := range epRules {
 		if strings.TrimSpace(er.Pattern) == "" || hasOverlayReDoSRisk(er.Pattern) {
 			continue
@@ -303,12 +315,18 @@ func compileOverlayBundle(words []string, epRules []EpisodeFormatRule) *compiled
 				astNode = n
 			}
 		}
-		b.epRules = append(b.epRules, compiledEpisodeFormatRule{
+		out = append(out, compiledEpisodeFormatRule{
 			rule: er,
 			re:   re,
 			ast:  astNode,
 		})
 	}
+	return out
+}
+
+func compileOverlayBundle(words []string, epRules []EpisodeFormatRule) *compiledOverlayBundle {
+	b := compileWordBundle(words)
+	b.epRules = compileEpisodeFormatRules(epRules)
 	return b
 }
 
@@ -1060,6 +1078,9 @@ var explicitAnchorHintAC = newACAutomaton(buildHintPatterns([]string{
 // ExtractExplicitAnchor 从字符串中提取显式锚点 {[tmdbid=...;type=...;s=...;e=...]} 及括号 ID，
 // 返回剥离锚点后的干净文本与结构化锚点。
 func ExtractExplicitAnchor(text string) (string, ExplicitAnchor) {
+	if !hasExplicitAnchorDelimiter(text) {
+		return text, ExplicitAnchor{}
+	}
 	if cleaned, anc, handled := extractSimpleTMDBAnchorFast(text); handled {
 		return cleaned, anc
 	}
@@ -1230,9 +1251,25 @@ func parseIntRange(s string) (*int, *int) {
 	return &b, nil
 }
 
+func hasExplicitAnchorDelimiter(text string) bool {
+	return strings.IndexByte(text, '{') >= 0 || strings.IndexByte(text, '[') >= 0 || strings.IndexByte(text, '(') >= 0
+}
+
 // ApplyOverlay 执行 Stage 0 非破坏性词表 Overlay：
 // 保留原串，经字面量预检跳过不命中规则，执行替换/屏蔽/算术集偏移并记录精确 RuneSpanMap。
 func ApplyOverlay(text string, words []string, epRules []EpisodeFormatRule) OverlayResult {
+	if text == "" {
+		return OverlayResult{}
+	}
+	var bundle *compiledOverlayBundle
+	if len(words) > 0 {
+		// ApplyOverlay 仅依赖词表规则，不耦合 epRules，防止主副标题重复构建双份缓存键
+		bundle = getCompiledOverlayBundle(words, nil)
+	}
+	return applyOverlayWithBundle(text, bundle)
+}
+
+func applyOverlayWithBundle(text string, bundle *compiledOverlayBundle) OverlayResult {
 	res := OverlayResult{
 		OriginalText: text,
 		PreparedText: text,
@@ -1242,7 +1279,7 @@ func ApplyOverlay(text string, words []string, epRules []EpisodeFormatRule) Over
 	}
 
 	// 先提取显式锚点（若存在）
-	if explicitAnchorHintAC.ContainsAny(text) {
+	if hasExplicitAnchorDelimiter(text) && explicitAnchorHintAC.ContainsAny(text) {
 		stripped, anchor := ExtractExplicitAnchor(text)
 		if anchor.HasAny() {
 			res.Anchor = anchor
@@ -1250,33 +1287,34 @@ func ApplyOverlay(text string, words []string, epRules []EpisodeFormatRule) Over
 		}
 	}
 
-	if len(words) == 0 && len(epRules) == 0 {
-		return res
-	}
-
-	bundle := getCompiledOverlayBundle(words, epRules)
-	if len(bundle.rules) == 0 {
+	if bundle == nil || len(bundle.rules) == 0 {
 		return res
 	}
 
 	// 快速短路：若既无必须执行的无字面量规则，且 AC 预检也未命中任何必需字面量，直接 O(N) 零分配返回！
-	var acHits []acMatch
-	if bundle.prefilterAC != nil {
-		acHits = bundle.prefilterAC.FindAll(res.PreparedText)
-	}
-	if len(bundle.alwaysRunIdx) == 0 && len(acHits) == 0 {
+	if bundle.prefilterAC != nil && len(bundle.alwaysRunIdx) == 0 && !bundle.prefilterAC.ContainsAny(res.PreparedText) {
 		return res
 	}
 
-	// 计算本次需要执行的规则索引集合（保持原配置顺序）
-	candidateMask := make([]bool, len(bundle.rules))
+	var stackMask [128]bool
+	var candidateMask []bool
+	if len(bundle.rules) <= len(stackMask) {
+		candidateMask = stackMask[:len(bundle.rules)]
+	} else {
+		candidateMask = make([]bool, len(bundle.rules))
+	}
 	for _, idx := range bundle.alwaysRunIdx {
 		candidateMask[idx] = true
 	}
-	for _, m := range acHits {
-		for _, idx := range bundle.literalRuleM[m.ID] {
-			candidateMask[idx] = true
-		}
+	if bundle.prefilterAC != nil {
+		bundle.prefilterAC.Walk(res.PreparedText, func(_, _, id int) bool {
+			if id > 0 && id < len(bundle.literalRules) {
+				for _, idx := range bundle.literalRules[id] {
+					candidateMask[idx] = true
+				}
+			}
+			return true
+		})
 	}
 
 	cur := res.PreparedText
@@ -1312,7 +1350,7 @@ func ApplyOverlay(text string, words []string, epRules []EpisodeFormatRule) Over
 	}
 
 	// 若替换阶段注入了新的显式锚点（例如 `旧词 => {[tmdbid=123;type=tv]}`），再提取一次
-	if cur != res.PreparedText && strings.ContainsAny(cur, "{[(") {
+	if cur != res.PreparedText && hasExplicitAnchorDelimiter(cur) {
 		stripped, anchor2 := ExtractExplicitAnchor(cur)
 		if anchor2.HasAny() {
 			mergeAnchor(&res.Anchor, anchor2)
@@ -1620,7 +1658,81 @@ func isAllASCIIDigits(s string) bool {
 }
 
 func collapseSpaces(s string) string {
-	return strings.Join(strings.Fields(s), " ")
+	// 绝大多数正常片名无前导/尾随空白且无连续空格，O(N) 预检命中即零分配原样返回
+	n := len(s)
+	if n == 0 {
+		return ""
+	}
+	needsNorm := false
+	prevSpace := true // 用于同时检测前导空白
+	for i := 0; i < n; {
+		b := s[i]
+		if b < 0x80 {
+			if b == ' ' {
+				if prevSpace {
+					needsNorm = true
+					break
+				}
+				prevSpace = true
+				i++
+				continue
+			}
+			if b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f' {
+				needsNorm = true
+				break
+			}
+			prevSpace = false
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if unicode.IsSpace(r) {
+			needsNorm = true
+			break
+		}
+		prevSpace = false
+		i += size
+	}
+	if !needsNorm && !prevSpace {
+		return s
+	}
+
+	var b strings.Builder
+	b.Grow(n)
+	inSpace := true
+	for i := 0; i < n; {
+		c := s[i]
+		if c < 0x80 {
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+				if !inSpace && b.Len() > 0 {
+					inSpace = true
+				}
+				i++
+				continue
+			}
+			if inSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+			}
+			inSpace = false
+			b.WriteByte(c)
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if unicode.IsSpace(r) {
+			if !inSpace && b.Len() > 0 {
+				inSpace = true
+			}
+		} else {
+			if inSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+			}
+			inSpace = false
+			b.WriteRune(r)
+		}
+		i += size
+	}
+	return b.String()
 }
 
 // ApplyEpisodeFormatRules 使用 EpisodeFormatRuleTable 尝试从文本提取季集号（自定义兜底规则）。
@@ -1629,7 +1741,14 @@ func ApplyEpisodeFormatRules(text string, epRules []EpisodeFormatRule) (season *
 		return nil, nil, nil, false
 	}
 	bundle := getCompiledOverlayBundle(nil, epRules)
-	for _, cr := range bundle.epRules {
+	return applyEpisodeFormatRulesWithBundle(text, bundle.epRules)
+}
+
+func applyEpisodeFormatRulesWithBundle(text string, epRules []compiledEpisodeFormatRule) (season *int, beginEp *int, endEp *int, matched bool) {
+	if len(epRules) == 0 || text == "" {
+		return nil, nil, nil, false
+	}
+	for _, cr := range epRules {
 		m, err := cr.re.FindStringMatch(text)
 		if err != nil || m == nil {
 			continue
@@ -1670,6 +1789,46 @@ func ApplyEpisodeFormatRules(text string, epRules []EpisodeFormatRule) (season *
 	return nil, nil, nil, false
 }
 
+func chineseDigitVal(r rune) (int, bool) {
+	switch r {
+	case '零', '〇', '0':
+		return 0, true
+	case '一', '壹', '1':
+		return 1, true
+	case '二', '两', '兩', '贰', '貳', '弐', '2':
+		return 2, true
+	case '三', '叁', '參', '参', '3':
+		return 3, true
+	case '四', '肆', '4':
+		return 4, true
+	case '五', '伍', '5':
+		return 5, true
+	case '六', '陆', '陸', '6':
+		return 6, true
+	case '七', '柒', '7':
+		return 7, true
+	case '八', '捌', '8':
+		return 8, true
+	case '九', '玖', '9':
+		return 9, true
+	default:
+		return 0, false
+	}
+}
+
+func chineseUnitVal(r rune) int {
+	switch r {
+	case '十', '拾':
+		return 10
+	case '百', '佰':
+		return 100
+	case '千', '仟':
+		return 1000
+	default:
+		return 0
+	}
+}
+
 // parseChineseOrArabicInt 将阿拉伯数字、中文数字（含两/兩/〇/十/百/千）与日文大写数字（弐/参）解析为整数。
 func parseChineseOrArabicInt(s string) (int, bool) {
 	s = strings.TrimSpace(s)
@@ -1683,28 +1842,10 @@ func parseChineseOrArabicInt(s string) (int, bool) {
 		}
 		return v, true
 	}
-	// 中文数字转换
-	digitMap := map[rune]int{
-		'零': 0, '〇': 0, '0': 0,
-		'一': 1, '壹': 1, '1': 1,
-		'二': 2, '两': 2, '兩': 2, '贰': 2, '貳': 2, '弐': 2, '2': 2,
-		'三': 3, '叁': 3, '參': 3, '参': 3, '3': 3,
-		'四': 4, '肆': 4, '4': 4,
-		'五': 5, '伍': 5, '5': 5,
-		'六': 6, '陆': 6, '陸': 6, '6': 6,
-		'七': 7, '柒': 7, '7': 7,
-		'八': 8, '捌': 8, '8': 8,
-		'九': 9, '玖': 9, '9': 9,
-	}
-	unitMap := map[rune]int{
-		'十': 10, '拾': 10,
-		'百': 100, '佰': 100,
-		'千': 1000, '仟': 1000,
-	}
-	runes := []rune(s)
+	// 零分配遍历 UTF-8 字符（严禁每次构建 map[rune]int 与 []rune 切片）
 	hasUnit := false
-	for _, r := range runes {
-		if _, ok := unitMap[r]; ok {
+	for _, r := range s {
+		if chineseUnitVal(r) != 0 {
 			hasUnit = true
 			break
 		}
@@ -1712,8 +1853,8 @@ func parseChineseOrArabicInt(s string) (int, bool) {
 	if !hasUnit {
 		// 逐位拼接，如 "〇一" -> 1, "一二" -> 12
 		total := 0
-		for _, r := range runes {
-			d, ok := digitMap[r]
+		for _, r := range s {
+			d, ok := chineseDigitVal(r)
 			if !ok {
 				return 0, false
 			}
@@ -1725,11 +1866,11 @@ func parseChineseOrArabicInt(s string) (int, bool) {
 	total := 0
 	current := 0
 	hasDigit := false
-	for _, r := range runes {
-		if d, ok := digitMap[r]; ok {
+	for _, r := range s {
+		if d, ok := chineseDigitVal(r); ok {
 			current = d
 			hasDigit = true
-		} else if u, ok := unitMap[r]; ok {
+		} else if u := chineseUnitVal(r); u != 0 {
 			if !hasDigit && u == 10 {
 				current = 1
 			}

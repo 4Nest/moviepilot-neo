@@ -73,28 +73,56 @@ var (
 //   - Stage 1：纯字面量粗筛（Dolby / DOVI / DV / 杜比），单步淘汰 94%+ 非 DV 种子；
 //   - Stage 2：结合 domain.NegatedFeatures 与无回溯局部原子特征，严格互斥划分 DVP8 / DVP7 / DVP5 / GRAY / NONE。
 func ClassifyDVProfile(title, description string, negated domain.NegatedFeatures) DVProfile {
-	// 否定作用域直接拦停（如 "不含杜比视界" / "无DV"）
 	if negated.NoDV {
 		return DVNone
 	}
-
-	// Stage 1: 纯字面量快速预检
+	// 先在独立字段上零分配预检，94%+ 非 DV 种子连 string 拼接都完全省掉
+	if !dvPrefilterHit(title) && !dvPrefilterHit(description) {
+		return DVNone
+	}
 	combined := title
 	if description != "" {
-		combined = title + " " + description
+		if title != "" {
+			combined = title + " " + description
+		} else {
+			combined = description
+		}
 	}
-	if !dvPrefilterHit(combined) {
+	return classifyDVProfileWithBits(combined, scanCombinedTokens(combined), negated)
+}
+
+func classifyDVProfileCombined(combined string, negated domain.NegatedFeatures) DVProfile {
+	// 否定作用域直接拦停（如 "不含杜比视界" / "无DV"）
+	if negated.NoDV || !dvPrefilterHit(combined) {
+		return DVNone
+	}
+	return classifyDVProfileWithBits(combined, scanCombinedTokens(combined), negated)
+}
+
+func classifyDVProfileWithBits(combined string, bits uint64, negated domain.NegatedFeatures) DVProfile {
+	if negated.NoDV || (bits&(ftDV|ftDolbyWord|ftHasDolbyZH)) == 0 {
 		return DVNone
 	}
 
-	// Stage 2: 精确非否定杜比视界确认
-	if !hasPositiveMatch(combined, reDolbyExact) {
+	// Stage 2: 精确非否定杜比视界确认（常见 DV/DoVi/DolbyVision 且无中文否定词时零正则短路）
+	hasNegZH := (bits & ftHasNegZH) != 0
+	dolbyConfirmed := false
+	if !hasNegZH {
+		if (bits & ftDV) != 0 {
+			dolbyConfirmed = true
+		} else if (bits & (ftDolbyWord | ftHasDolbyZH)) != 0 {
+			dolbyConfirmed = reDolbyExact.MatchString(combined)
+		}
+	} else {
+		dolbyConfirmed = hasPositiveMatchWithNegFlag(combined, reDolbyExact, true)
+	}
+	if !dolbyConfirmed {
 		return DVNone
 	}
 
-	hasExpP8 := dvExplicitP8Hint(combined) && reDVExplicitP8.MatchString(combined)
-	hasExpP7 := dvExplicitP7Hint(combined) && reDVExplicitP7.MatchString(combined)
-	hasExpP5 := dvExplicitP5Hint(combined) && reDVExplicitP5.MatchString(combined)
+	hasExpP8 := (bits&(ftP8Hint|ftSingleLayerZH)) != 0 && reDVExplicitP8.MatchString(combined)
+	hasExpP7 := (bits&(ftP7Hint|ftDualLayerZH)) != 0 && reDVExplicitP7.MatchString(combined)
+	hasExpP5 := (bits&ftP5Hint) != 0 && reDVExplicitP5.MatchString(combined)
 
 	// 显式 Profile 最高优先级（且互相排斥保证两两互斥）
 	if hasExpP7 && !hasExpP8 && !hasExpP5 {
@@ -111,17 +139,28 @@ func ClassifyDVProfile(title, description string, negated domain.NegatedFeatures
 		return DVGray
 	}
 
-	// 隐式片源+动态范围推导（先用纯字节预检短路，防止 5,000+ 汉字超长副标题在 (?i) 正则下触发逐字 Unicode 折叠开销）
-	hasWeb := containsFold(combined, "web") && reDVWebSource.MatchString(combined)
-	hasHDR := !negated.NoHDR && (containsFold(combined, "hdr") || containsFold(combined, "hlg")) && hasPositiveMatch(combined, reDVHDRCompat)
-	hasHybrid := containsFold(combined, "hybrid") && reDVHybrid.MatchString(combined)
-	hasRemux := containsFold(combined, "remux") && reDVRemux.MatchString(combined)
-	hasBDEncode := (containsFold(combined, "265") || containsFold(combined, "bdrip") || containsFold(combined, "brrip") || containsFold(combined, "muhd") || containsFold(combined, "encode")) && reDVBDEncode.MatchString(combined)
-	hasBluRay := containsFold(combined, "blu") && reDVBluRay.MatchString(combined)
-	hasHEVC := (containsFold(combined, "hevc") || containsFold(combined, "265")) && reDVHEVC.MatchString(combined)
-	hasCompFull := (containsFold(combined, "complete") || containsFold(combined, "full")) && reDVCompFull.MatchString(combined)
-	hasBDDisc := (containsFold(combined, "bd") || containsFold(combined, "minibd")) && reDVBDDisc.MatchString(combined)
-	hasBDGuard := (containsFold(combined, "blu") || containsFold(combined, "bd")) && reDVBDGuard.MatchString(combined)
+	// 隐式片源+动态范围推导（直接由单遍扫描位图 O(1) 位运算判别，绝大多数场景零正则调用）
+	hasWeb := (bits&(ftPureWebDL|ftWebRip)) != 0 || ((bits&ftWebWord) != 0 && reDVWebSource.MatchString(combined))
+	hasHDR := false
+	if !negated.NoHDR {
+		if !hasNegZH {
+			if (bits & (ftHDR10Plus | ftHDR10 | ftHDR | ftHDRPlus | ftHDRVivid | ftHLG)) != 0 {
+				hasHDR = true
+			} else if (bits & ftVivid) != 0 {
+				hasHDR = reDVHDRCompat.MatchString(combined)
+			}
+		} else if (bits & (ftHDR10Plus | ftHDR10 | ftHDR | ftHDRPlus | ftHDRVivid | ftHLG | ftVivid)) != 0 {
+			hasHDR = hasPositiveMatchWithNegFlag(combined, reDVHDRCompat, true)
+		}
+	}
+	hasHybrid := (bits & ftHybrid) != 0
+	hasRemux := (bits & ftRemux) != 0
+	hasBDEncode := (bits & ftBDEncode) != 0
+	hasBluRay := (bits & ftBluRay) != 0
+	hasHEVC := (bits & ftHEVCOnly) != 0
+	hasCompFull := (bits & ftCompFull) != 0
+	hasBDDisc := (bits & ftBDDisc) != 0
+	hasBDGuard := (bits & ftBDGuard) != 0
 
 	// DVP8 分支：
 	//   - WEB + HDR 且非 REMUX
@@ -206,7 +245,97 @@ func dvExplicitP7Hint(s string) bool {
 }
 
 func dvExplicitP5Hint(s string) bool {
-	return containsFold(s, "p5") || containsFold(s, "profile") || containsFold(s, "dvhe.05") || containsFold(s, "dvh1.05")
+	if containsFold(s, "profile") || containsFold(s, "dvhe.05") || containsFold(s, "dvh1.05") {
+		return true
+	}
+	// 排除 DDP5.1 中的 "p5" 误触发，消除 90%+ 流媒体种子的无效正则回溯
+	for i := 0; i+1 < len(s); i++ {
+		if (s[i] == 'p' || s[i] == 'P') && s[i+1] == '5' {
+			if i == 0 || (s[i-1] != 'd' && s[i-1] != 'D') {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isASCIIAlphaNumFilter(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+// hasBoundedTokenFold 零分配判断 s 中是否存在被非 ASCII 字母数字定界的大小写无关词元。
+func hasBoundedTokenFold(s, needleLower string) bool {
+	nLen := len(needleLower)
+	sLen := len(s)
+	if nLen == 0 || sLen < nLen {
+		return false
+	}
+	first := needleLower[0]
+	for i := 0; i <= sLen-nLen; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		if i > 0 && isASCIIAlphaNumFilter(s[i-1]) {
+			continue
+		}
+		if i+nLen < sLen && isASCIIAlphaNumFilter(s[i+nLen]) {
+			continue
+		}
+		ok := true
+		for j := 1; j < nLen; j++ {
+			b := s[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != needleLower[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return true
+		}
+	}
+	return false
+}
+
+// hasNegZHTrigger 快速零分配检测文本是否包含 reNegZHPrefix 末尾任意中文否定字。
+func hasNegZHTrigger(text string) bool {
+	for i := 0; i < len(text); i++ {
+		b := text[i]
+		if b < 0xE5 || b > 0xE9 {
+			continue
+		}
+		if i+2 >= len(text) {
+			break
+		}
+		switch b {
+		case 0xE5:
+			b1, b2 := text[i+1], text[i+2]
+			if (b1 == 0x90 && b2 == 0xAB) || (b1 == 0xB8 && (b2 == 0xA6 || b2 == 0xB6)) {
+				return true
+			}
+		case 0xE6:
+			b1, b2 := text[i+1], text[i+2]
+			if (b1 == 0x98 && b2 == 0xAF) || (b1 == 0x8B && b2 == 0xAC) || (b1 == 0x9C && b2 == 0x89) || (b1 == 0x97 && b2 == 0xA0) {
+				return true
+			}
+		case 0xE7:
+			if text[i+1] == 0x84 && text[i+2] == 0xA1 {
+				return true
+			}
+		case 0xE9:
+			b1, b2 := text[i+1], text[i+2]
+			if (b1 == 0x9D && b2 == 0x9E) || (b1 == 0x9C && b2 == 0x80) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func containsFold(s, needleLower string) bool {
@@ -243,14 +372,28 @@ func containsFold(s, needleLower string) bool {
 
 // hasPositiveMatch 确认文本中存在至少一处不被中文否定前缀（无/非/不含/没有等）修饰的正则命中。
 func hasPositiveMatch(text string, re *regexp.Regexp) bool {
-	for _, m := range re.FindAllStringSubmatchIndex(text, -1) {
+	return hasPositiveMatchWithNegFlag(text, re, hasNegZHTrigger(text))
+}
+
+func hasPositiveMatchWithNegFlag(text string, re *regexp.Regexp, hasNegZH bool) bool {
+	if !hasNegZH {
+		return re.MatchString(text)
+	}
+	m := re.FindStringSubmatchIndex(text)
+	if m == nil {
+		return false
+	}
+	check := func(sub []int) bool {
 		// 精准定位首个命中的核心捕获组起点（避免前导 `(?:^|[^A-Za-z0-9])` 吃掉中文否定字 "无"/"非"！）
-		start := m[0]
-		for k := 2; k+1 < len(m); k += 2 {
-			if m[k] >= 0 {
-				start = m[k]
+		start := sub[0]
+		for k := 2; k+1 < len(sub); k += 2 {
+			if sub[k] >= 0 {
+				start = sub[k]
 				break
 			}
+		}
+		if start == 0 {
+			return true
 		}
 		winStart := start - 18
 		if winStart < 0 {
@@ -260,7 +403,14 @@ func hasPositiveMatch(text string, re *regexp.Regexp) bool {
 		for winStart < start && (text[winStart]&0xC0) == 0x80 {
 			winStart++
 		}
-		if !reNegZHPrefix.MatchString(text[winStart:start]) {
+		return !reNegZHPrefix.MatchString(text[winStart:start])
+	}
+	if check(m) {
+		return true
+	}
+	// 仅在首处命中确实被否定时，才继续扫描后续是否还存在未被否定的正向命中
+	for _, sub := range re.FindAllStringSubmatchIndex(text, -1) {
+		if check(sub) {
 			return true
 		}
 	}

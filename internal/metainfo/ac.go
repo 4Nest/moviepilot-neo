@@ -21,9 +21,10 @@ type acOutput struct {
 // acAutomaton 是纯 Go 零回溯、扁平密集表（[256]int32 DFA）Aho-Corasick 多模式自动机。
 // 构造阶段将全部 fail 指针预折叠进 DFA 转移表，运行期每字节仅 1 次 L1 数组索引、零 map 查找、零分支循环。
 type acAutomaton struct {
-	trans      [][256]int32
-	outputs    [][]acOutput
-	ignoreCase bool
+	trans       [][256]int32
+	outputs     [][]acOutput
+	acceptLimit uint32
+	ignoreCase  bool
 }
 
 type acPattern struct {
@@ -117,23 +118,57 @@ func newACAutomaton(patterns []acPattern, ignoreCase bool) *acAutomaton {
 			}
 		}
 	}
+
+	// 状态分区重排：将所有非根 accepting 状态集中到 [1..nAccept]，使热循环仅用一条无符号比较指令
+	// `uint32(cur-1) < acceptLimit` 即可跳过 ac.outputs 切片指针与长度读取。
+	numStates := len(ac.trans)
+	if numStates > 1 {
+		remap := make([]int32, numStates)
+		nAccept := 0
+		for s := 1; s < numStates; s++ {
+			if len(ac.outputs[s]) > 0 {
+				nAccept++
+				remap[s] = int32(nAccept)
+			}
+		}
+		nextNonAccept := nAccept + 1
+		for s := 1; s < numStates; s++ {
+			if len(ac.outputs[s]) == 0 {
+				remap[s] = int32(nextNonAccept)
+				nextNonAccept++
+			}
+		}
+		newTrans := make([][256]int32, numStates)
+		newOutputs := make([][]acOutput, numStates)
+		for s := 0; s < numStates; s++ {
+			ns := remap[s]
+			newOutputs[ns] = ac.outputs[s]
+			for c := 0; c < 256; c++ {
+				newTrans[ns][c] = remap[ac.trans[s][c]]
+			}
+		}
+		ac.trans = newTrans
+		ac.outputs = newOutputs
+		ac.acceptLimit = uint32(nAccept)
+	}
 	return ac
 }
 
 // FindAll 极速 DFA 线性扫描 text 并返回所有命中项（字节偏移）。
 func (ac *acAutomaton) FindAll(text string) []acMatch {
-	if ac == nil || len(ac.trans) <= 1 || text == "" {
+	if ac == nil || ac.acceptLimit == 0 || text == "" {
 		return nil
 	}
 	var matches []acMatch
 	trans := ac.trans
 	outputs := ac.outputs
+	limit := ac.acceptLimit
 	cur := int32(0)
 	for i := 0; i < len(text); i++ {
 		cur = trans[cur][text[i]]
-		if outs := outputs[cur]; len(outs) > 0 {
+		if uint32(cur-1) < limit {
 			end := i + 1
-			for _, out := range outs {
+			for _, out := range outputs[cur] {
 				matches = append(matches, acMatch{
 					Start: end - out.length,
 					End:   end,
@@ -146,17 +181,17 @@ func (ac *acAutomaton) FindAll(text string) []acMatch {
 	return matches
 }
 
-// ContainsAny 极速 DFA 判断 text 是否命中任意模式，命中首项即短路返回。
+// ContainsAny 极速 DFA 判断 text 是否命中任意模式，命中首项即短路返回（热循环零 outputs 访问）。
 func (ac *acAutomaton) ContainsAny(text string) bool {
-	if ac == nil || len(ac.trans) <= 1 || text == "" {
+	if ac == nil || ac.acceptLimit == 0 || text == "" {
 		return false
 	}
 	trans := ac.trans
-	outputs := ac.outputs
+	limit := ac.acceptLimit
 	cur := int32(0)
 	for i := 0; i < len(text); i++ {
 		cur = trans[cur][text[i]]
-		if len(outputs[cur]) > 0 {
+		if uint32(cur-1) < limit {
 			return true
 		}
 	}
@@ -165,17 +200,18 @@ func (ac *acAutomaton) ContainsAny(text string) bool {
 
 // Walk 零分配 DFA 线性扫描，对每个命中项回调 fn(start, end, id)；若 fn 返回 false 则立即提前终止。
 func (ac *acAutomaton) Walk(text string, fn func(start, end, id int) bool) {
-	if ac == nil || len(ac.trans) <= 1 || text == "" {
+	if ac == nil || ac.acceptLimit == 0 || text == "" {
 		return
 	}
 	trans := ac.trans
 	outputs := ac.outputs
+	limit := ac.acceptLimit
 	cur := int32(0)
 	for i := 0; i < len(text); i++ {
 		cur = trans[cur][text[i]]
-		if outs := outputs[cur]; len(outs) > 0 {
+		if uint32(cur-1) < limit {
 			end := i + 1
-			for _, out := range outs {
+			for _, out := range outputs[cur] {
 				if !fn(end-out.length, end, out.id) {
 					return
 				}
@@ -186,17 +222,18 @@ func (ac *acAutomaton) Walk(text string, fn func(start, end, id int) bool) {
 
 // ContainsWordBoundary 零分配 DFA 判断 text 是否包含带 ASCII 词边界的任意模式。
 func (ac *acAutomaton) ContainsWordBoundary(text string) bool {
-	if ac == nil || len(ac.trans) <= 1 || text == "" {
+	if ac == nil || ac.acceptLimit == 0 || text == "" {
 		return false
 	}
 	trans := ac.trans
 	outputs := ac.outputs
+	limit := ac.acceptLimit
 	cur := int32(0)
 	for i := 0; i < len(text); i++ {
 		cur = trans[cur][text[i]]
-		if outs := outputs[cur]; len(outs) > 0 {
+		if uint32(cur-1) < limit {
 			end := i + 1
-			for _, out := range outs {
+			for _, out := range outputs[cur] {
 				if hasASCIIWordBoundary(text, end-out.length, end) {
 					return true
 				}
