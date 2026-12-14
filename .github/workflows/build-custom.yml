@@ -8,11 +8,15 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
-      publish_latest:
-        description: '将本次构建同时发布为 latest（仅稳定代码使用）'
+      publish_channel:
+        description: '镜像发布通道（beta / latest / sha-only）'
         required: true
-        default: false
-        type: boolean
+        default: 'beta'
+        type: choice
+        options:
+          - beta
+          - latest
+          - sha-only
 
 permissions:
   contents: read
@@ -24,47 +28,8 @@ concurrency:
 
 jobs:
   quality:
-    runs-on: ubuntu-latest
     name: Go & Web Quality Gates
-    timeout-minutes: 25
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.27.5'
-          cache-dependency-path: |
-            go.sum
-            pkg/pluginsdk/go.sum
-
-      - name: Set up Node & pnpm
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      - name: Build Web & Official Plugin UIs
-        run: |
-          corepack enable
-          corepack prepare pnpm@10.28.2 --activate
-          cd web
-          pnpm install --frozen-lockfile
-          pnpm typecheck
-          pnpm vitest run src/plugin-runtime/pluginSecurityMount.test.tsx src/features/plugins/pluginsManagement.test.tsx tests/pluginRuntime.test.tsx
-          pnpm build
-          cd ../plugins/embyusermanager/ui && npm run build
-          cd ../../seedcleaner/ui && npm run build
-
-      - name: Run SDK & Go Tests (-race)
-        run: |
-          (cd pkg/pluginsdk && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=1 go test -race -count=1 ./...)
-          CGO_ENABLED=0 go vet ./...
-          CGO_ENABLED=0 go build -o /tmp/mp-neo-static ./cmd/mp-neo
-          CGO_ENABLED=1 go test -race -p 4 -count=1 ./...
-
-      - name: Run NeoLex Corpus Benchmark Gate
-        run: CGO_ENABLED=0 go run ./cmd/mp-corpus bench --fail-on-gate --min-throughput 30000
+    uses: ./.github/workflows/ci.yml
 
   build:
     needs: quality
@@ -76,28 +41,31 @@ jobs:
       packages: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Resolve Build Identity
         id: identity
         run: |
+          short_sha="$(git rev-parse --short HEAD)"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             version="${GITHUB_REF#refs/tags/}"
+          elif [[ "${GITHUB_REF}" == "refs/heads/beta" ]] || [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${{ inputs.publish_channel }}" == "beta" ]]; then
+            version="v2.0.0-beta-${short_sha}"
           else
             version="v2.0.0-go"
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "built_at=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_OUTPUT"
-          echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${short_sha}" >> "$GITHUB_OUTPUT"
 
       - name: Set Up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Set Up Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Login GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -122,20 +90,21 @@ jobs:
 
       - name: Login Docker Hub
         if: steps.dockerhub.outputs.enabled == 'true'
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
       - name: Extract Docker Metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ steps.dockerhub.outputs.images }}
           tags: |
-            type=raw,value=beta,enable=${{ github.ref == 'refs/heads/beta' }}
+            type=raw,value=beta,enable=${{ github.ref == 'refs/heads/beta' || (github.event_name == 'workflow_dispatch' && inputs.publish_channel == 'beta') }}
             type=ref,event=tag
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') || inputs.publish_latest == true }}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_channel == 'latest') }}
+            type=sha,prefix=sha-,enable=${{ github.event_name == 'workflow_dispatch' && inputs.publish_channel == 'sha-only' }}
 
       - name: Build and Push Image
         uses: docker/build-push-action@v7

@@ -1,0 +1,63 @@
+name: CI Quality Gates
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    name: Go & Web Quality Gates
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: |
+            go.sum
+            pkg/pluginsdk/go.sum
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10.28.2
+
+      - name: Set up Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Build Web & Official Plugin UIs
+        run: |
+          cd web
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm test
+          pnpm build
+          cd ../plugins/embyusermanager/ui && npm run build
+          cd ../../seedcleaner/ui && npm run build
+
+      - name: Run SDK & Go Tests (-race)
+        run: |
+          (cd pkg/pluginsdk && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=1 go test -race -count=1 ./...)
+          CGO_ENABLED=0 go vet ./...
+          CGO_ENABLED=0 go build -o /tmp/mp-neo-static ./cmd/mp-neo
+          CGO_ENABLED=1 go test -race -p 4 -count=1 ./...
+
+      - name: Run NeoLex Corpus Benchmark Gate
+        run: CGO_ENABLED=0 go run ./cmd/mp-corpus bench --fail-on-gate --min-throughput 30000

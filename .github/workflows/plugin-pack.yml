@@ -35,7 +35,7 @@ on:
       go_version:
         description: "Go toolchain version"
         required: false
-        default: "1.24"
+        default: "1.27.5"
         type: string
       mp_neo_ref:
         description: "Ref of moviepilot-neo-go used to build mp-neo CLI when not running inside the core repo"
@@ -57,10 +57,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: ${{ inputs.go_version }}
 
@@ -71,7 +71,7 @@ jobs:
           if [ -f "./cmd/mp-neo/main.go" ]; then
             CGO_ENABLED=0 go build -trimpath -o /tmp/mp-neo ./cmd/mp-neo
           else
-            git clone --depth 1 --branch "${{ inputs.mp_neo_ref }}" https://github.com/4Nest/moviepilot-neo-go.git /tmp/mp-neo-src
+            git clone --depth 1 --branch "${{ inputs.mp_neo_ref }}" https://github.com/4Nest/moviepilot-neo.git /tmp/mp-neo-src
             (cd /tmp/mp-neo-src && CGO_ENABLED=0 go build -trimpath -o /tmp/mp-neo ./cmd/mp-neo)
           fi
           chmod +x /tmp/mp-neo
