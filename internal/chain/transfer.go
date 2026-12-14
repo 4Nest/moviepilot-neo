@@ -69,6 +69,8 @@ type TransferTask struct {
 	ReplaceCloudFileID       string                   `json:"-"`                            // 覆盖洗版前云端旧文件 ID，新版本成功落盘后删除以防同名双份残留
 	ReplaceOldTargets        []ReplacedTargetSnapshot `json:"-"`                            // 重新整理前记录的旧目标快照，仅在新目标成功落盘后按需安全清理
 	ForceStrmOverwrite       bool                     `json:"-"`                            // 同路径重新整理或覆写时强制重写 .strm 文件
+	// OnAsyncComplete 在后台延迟秒传/异步上传真正结束（成功、失败或取消）且已移出活跃队列后触发（供调度器延迟打标与释放租约）。
+	OnAsyncComplete func(ctx context.Context, outcome *TransferOutcome, err error) `json:"-"`
 }
 
 // ReplacedTargetSnapshot 描述重新整理前旧历史对应的物理/云端目标与 STRM 快照（先新后旧防丢片）。
@@ -538,6 +540,44 @@ func (c *TransferChain) ActiveTasks() []ActiveTransferTask {
 		return out[i].Key < out[j].Key
 	})
 	return out
+}
+
+// HasActiveDownloadHash 返回指定 download_hash 是否仍有正在执行、延迟等待秒传或后台上传中的活跃任务。
+func (c *TransferChain) HasActiveDownloadHash(hash string) bool {
+	if c == nil {
+		return false
+	}
+	want := strings.ToLower(strings.TrimSpace(hash))
+	if want == "" {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, t := range c.active {
+		if strings.ToLower(strings.TrimSpace(t.DownloadHash)) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// HasActiveSrcPath 返回指定源文件路径是否已在活跃整理/延迟秒传队列中。
+func (c *TransferChain) HasActiveSrcPath(srcPath string) bool {
+	if c == nil {
+		return false
+	}
+	want := strings.TrimSpace(srcPath)
+	if want == "" {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for _, t := range c.active {
+		if strings.TrimSpace(t.Src) == want {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *TransferChain) trackStart(key string, task TransferTask) {
@@ -1810,15 +1850,40 @@ func (c *TransferChain) runAsyncCloud115Upload(
 	progressExec CloudProgressTransferExecutor,
 	startedAt time.Time,
 ) {
-	defer bgCancel()
-	defer unlock()
-	defer c.trackEnd(trackKey)
+	var (
+		finalOutcome *TransferOutcome
+		finalErr     error
+	)
+	defer func() {
+		bgCancel()
+		unlock()
+		c.trackEnd(trackKey)
+		if task.OnAsyncComplete != nil {
+			cbCtx, cbCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cbCancel()
+			task.OnAsyncComplete(cbCtx, finalOutcome, finalErr)
+		}
+	}()
+
+	outcome := &TransferOutcome{MediaRelPath: rel}
+
+	recordUserCanceled := func(reason string) {
+		isShutdown := c.bgCtx != nil && c.bgCtx.Err() != nil
+		if isShutdown {
+			// 服务优雅停机/热更新重启时不写假失败历史，亦不提前贴「已整理」标签，重启后由自动整理巡检自动接管续跑
+			finalErr = context.Canceled
+			return
+		}
+		cancelErr := errors.New(reason)
+		histCtx, histCancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer histCancel()
+		finalOutcome, finalErr = c.failTask(histCtx, task, outcome, cancelErr, startedAt)
+	}
 
 	srcBase := filepath.Base(strings.TrimSpace(task.SrcPath))
 	if srcBase == "" || srcBase == "." {
 		srcBase = rel.Base()
 	}
-	outcome := &TransferOutcome{MediaRelPath: rel}
 	progressCb := c.makeUploadProgressCallback(trackKey)
 
 	// 1. 延迟等待期：按间隔定期轮询秒传，期间命中秒传立即完成；支持随时 ForceUploadNow 跳出等待或 CancelTask 取消
@@ -1865,6 +1930,7 @@ func (c *TransferChain) runAsyncCloud115Upload(
 				if c.deps.Logger != nil {
 					c.deps.Logger.WarnContext(bgCtx, fmt.Sprintf("已取消延迟秒传等待任务：%s", srcBase), "src", task.SrcPath, "rel_path", rel.String())
 				}
+				recordUserCanceled("用户已取消延迟秒传等待任务")
 				return
 			case <-forceCh:
 				timer.Stop()
@@ -1890,7 +1956,7 @@ func (c *TransferChain) runAsyncCloud115Upload(
 					OnProgress: progressCb,
 				})
 				if perr == nil && res != nil && res.Rapid && !res.NeedUpload {
-					_, _ = c.finalizeCloud115Upload(bgCtx, task, rel, proj, storageSlug, transferSource, cloudPath, probedInfo, res, outcome, startedAt, probeStart)
+					finalOutcome, finalErr = c.finalizeCloud115Upload(bgCtx, task, rel, proj, storageSlug, transferSource, cloudPath, probedInfo, res, outcome, startedAt, probeStart)
 					return
 				}
 				if c.deps.Logger != nil {
@@ -1914,6 +1980,7 @@ func (c *TransferChain) runAsyncCloud115Upload(
 		if c.deps.Logger != nil {
 			c.deps.Logger.WarnContext(bgCtx, fmt.Sprintf("上传任务排队期间已取消：%s", srcBase), "src", task.SrcPath)
 		}
+		recordUserCanceled("用户已取消 115 排队上传任务")
 		return
 	}
 	defer releaseSlot()
@@ -1933,6 +2000,7 @@ func (c *TransferChain) runAsyncCloud115Upload(
 			if c.deps.Logger != nil {
 				c.deps.Logger.WarnContext(bgCtx, fmt.Sprintf("已取消 115 分片上传任务（已传分片已保留续传）：%s", srcBase), "src", task.SrcPath)
 			}
+			recordUserCanceled("用户已取消 115 分片上传任务")
 			return
 		}
 		uploadStart := time.Now()
@@ -1954,13 +2022,14 @@ func (c *TransferChain) runAsyncCloud115Upload(
 			OnProgress: progressCb,
 		})
 		if uerr == nil && upRes != nil {
-			_, _ = c.finalizeCloud115Upload(bgCtx, task, rel, proj, storageSlug, transferSource, cloudPath, probedInfo, upRes, outcome, startedAt, uploadStart)
+			finalOutcome, finalErr = c.finalizeCloud115Upload(bgCtx, task, rel, proj, storageSlug, transferSource, cloudPath, probedInfo, upRes, outcome, startedAt, uploadStart)
 			return
 		}
 		if errors.Is(uerr, context.Canceled) || bgCtx.Err() != nil {
 			if c.deps.Logger != nil {
 				c.deps.Logger.WarnContext(bgCtx, fmt.Sprintf("已取消 115 分片上传任务（断点已保留）：%s", srcBase), "src", task.SrcPath)
 			}
+			recordUserCanceled("用户已取消 115 分片上传任务")
 			return
 		}
 		lastErr = uerr
@@ -1981,6 +2050,7 @@ func (c *TransferChain) runAsyncCloud115Upload(
 			select {
 			case <-bgCtx.Done():
 				rt.Stop()
+				recordUserCanceled("用户已取消 115 上传重试任务")
 				return
 			case <-rt.C:
 			}
@@ -1990,7 +2060,7 @@ func (c *TransferChain) runAsyncCloud115Upload(
 	if lastErr == nil {
 		lastErr = errors.New("115 上传失败")
 	}
-	_, _ = c.failTask(bgCtx, task, outcome, lastErr, startedAt)
+	finalOutcome, finalErr = c.failTask(bgCtx, task, outcome, lastErr, startedAt)
 }
 
 func (c *TransferChain) executeCloud115BlurayDir(

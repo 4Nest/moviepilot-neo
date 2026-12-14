@@ -336,6 +336,75 @@ func TestTransferChain115RapidVsUploadAndDelayPolicy(t *testing.T) {
 	if len(rows3) != 1 || rows3[0].Mode != string(TransferModeLocalUpload115) || !rows3[0].Status {
 		t.Fatalf("实传完成后历史记录 mode 必须为 upload_115，实际=%+v", rows3)
 	}
+
+	// 4. 验证 HasActiveDownloadHash、OnAsyncComplete（移出队列后触发）、用户主动取消落失败历史、以及 Close() 停机取消不写假失败
+	rel4, _ := domain.NewMediaRelPath("TV/Signal/Season 02/Signal - S02E04.mkv")
+	doneCh := make(chan bool, 1)
+	out4, err := tcDelay.Execute(ctx, TransferTask{
+		SrcStorage: "local", SrcPath: "/downloads/Signal.S02E04.mkv", DestStorage: "u115",
+		MediaRelPath: rel4, Mode: TransferModeLocalUpload115, FileSize: 200 * 1024 * 1024, AsyncUpload: true,
+		DownloadHash: "HashDelayCancel001",
+		Media:        &domain.MediaInfo{Type: domain.MediaTypeTV, Title: "SignalUserCancel"},
+		OnAsyncComplete: func(_ context.Context, _ *TransferOutcome, _ error) {
+			// 回调时必须已经从活跃队列移除，避免调用方 HasActiveDownloadHash 误判
+			doneCh <- tcDelay.HasActiveDownloadHash("hashdelaycancel001")
+		},
+	})
+	if err != nil || !out4.Queued {
+		t.Fatalf("预期进入延迟秒传队列，实际 out=%+v err=%v", out4, err)
+	}
+	if !tcDelay.HasActiveDownloadHash("hashdelaycancel001") || !tcDelay.HasActiveSrcPath("/downloads/Signal.S02E04.mkv") {
+		t.Fatalf("排队中必须可被 HasActiveDownloadHash 与 HasActiveSrcPath 检出")
+	}
+	if !tcDelay.CancelTask(out4.QueueKey) {
+		t.Fatalf("CancelTask 应取消延迟秒传任务")
+	}
+	select {
+	case stillActive := <-doneCh:
+		if stillActive {
+			t.Fatalf("OnAsyncComplete 触发时该任务不应仍留在活跃队列")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("超时未触发 OnAsyncComplete")
+	}
+	rows4, _, _ := database.ListTransferHistory(ctx, "SignalUserCancel", nil, 1, 10)
+	if len(rows4) != 1 || rows4[0].Status || !strings.Contains(rows4[0].ErrMsg, "取消") {
+		t.Fatalf("用户主动取消延迟秒传应写入可见失败历史供重新整理，实际=%+v", rows4)
+	}
+
+	// 5. 容器停机 Close() 取消延迟秒传：绝不写假失败历史，留待重启后自动巡检重新接管
+	tcShutdown := NewTransferChain(TransferChainDeps{
+		Projector:    domain.PathProjector{LocalRoot: filepath.Join(tmpDir, "media"), CloudRoot: "/media", StrmRoot: filepath.Join(tmpDir, "strm")},
+		CloudExec:    delayExec,
+		StrmWriter:   &mockStrmWriter{},
+		StrmStore:    database,
+		HistoryStore: NewDBTransferHistoryStore(database),
+		UploadPolicy: &delayPol,
+	})
+	rel5, _ := domain.NewMediaRelPath("TV/Signal/Season 02/Signal - S02E05.mkv")
+	shutdownDone := make(chan struct{}, 1)
+	out5, err := tcShutdown.Execute(ctx, TransferTask{
+		SrcStorage: "local", SrcPath: "/downloads/Signal.S02E05.mkv", DestStorage: "u115",
+		MediaRelPath: rel5, Mode: TransferModeLocalUpload115, FileSize: 200 * 1024 * 1024, AsyncUpload: true,
+		DownloadHash: "HashShutdown002",
+		Media:        &domain.MediaInfo{Type: domain.MediaTypeTV, Title: "SignalShutdown"},
+		OnAsyncComplete: func(_ context.Context, _ *TransferOutcome, _ error) {
+			shutdownDone <- struct{}{}
+		},
+	})
+	if err != nil || !out5.Queued {
+		t.Fatalf("预期进入延迟秒传队列，实际 out=%+v err=%v", out5, err)
+	}
+	tcShutdown.Close()
+	select {
+	case <-shutdownDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("Close() 停机取消超时")
+	}
+	rows5, _, _ := database.ListTransferHistory(ctx, "SignalShutdown", nil, 1, 10)
+	if len(rows5) != 0 {
+		t.Fatalf("停机取消不应写入假失败历史（应交由重启后自动巡检无缝续跑），实际=%+v", rows5)
+	}
 }
 
 func TestPublicSiteLivenessWhenDBPublicIsFalse(t *testing.T) {

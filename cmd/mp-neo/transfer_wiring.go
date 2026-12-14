@@ -1086,6 +1086,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 
 	var (
 		transferredFilesAtomic atomic.Int64
+		queuedFilesAtomic      atomic.Int64
 		failedFilesAtomic      atomic.Int64
 		completedTorrents      atomic.Int64
 	)
@@ -1120,6 +1121,11 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			return err
 		}
 		torHash := strings.ToLower(strings.TrimSpace(item.tor.Hash))
+
+		// 若该种子当前仍有文件在 115 延迟秒传或后台分片上传队列中，跳过防定时巡检重复入队
+		if torHash != "" && deps.TransferChain.HasActiveDownloadHash(torHash) {
+			return nil
+		}
 
 		// Step 3: 按 download_hash 查重跳过已成功或已处理失败的种子（防已整理或已失败种子每 5 分钟死循环自动重试；仅上下文取消允许重新整理）
 		// 若历史上已整理成功，同时给下载器种子补打「已整理」标签、释放残余在途租约并同步回填订阅已完成集，彻底阻断状态脱节死循环。
@@ -1345,7 +1351,33 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		discSeq := 0
 		usedBatchRelPaths := make(map[string]int, len(videoFiles))
 		usedBatchCompanions := make(map[string]bool, len(videoFiles)*2)
-		torrentTransferred := false
+		var (
+			torrentSucceeded atomic.Int64
+			torrentPending   atomic.Int64
+			finalizeTagOnce  sync.Once
+		)
+		// 初始引用计数为 1，代表主循环尚未扫完该种子；每有异步排队项 +1，每完成一项或扫完循环 -1，归零且有真实入库时统一贴「已整理」标签并释放租约
+		torrentPending.Store(1)
+		finalizeTorrentIfReady := func(cbCtx context.Context) {
+			if torrentPending.Add(-1) != 0 {
+				return
+			}
+			if torrentSucceeded.Load() <= 0 || torHash == "" {
+				return
+			}
+			if deps.TransferChain != nil && deps.TransferChain.HasActiveDownloadHash(torHash) {
+				return
+			}
+			finalizeTagOnce.Do(func() {
+				if drv, derr := deps.Downloader.Get(item.dlName); derr == nil && drv != nil {
+					_ = drv.SetTorrentTags(cbCtx, []string{torHash}, []string{"已整理"}, true)
+				}
+				if deps.SubscribeChain != nil {
+					deps.SubscribeChain.ReleaseLeasesByHash(torHash)
+				}
+			})
+		}
+		torrentQueued := false
 		torrentFailed := 0
 		skippedReason := ""
 		var endBatchScope func()
@@ -1575,8 +1607,15 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				companions = chain.CollectLocalCompanionFiles(vf, localTarget, relPath.Base(), usedBatchCompanions)
 			}
 
+			if deps.TransferChain.HasActiveSrcPath(vf) {
+				torrentQueued = true
+				continue
+			}
+
 			// Step 7: 调用 TransferChain.Execute 执行整理 + MediaInfo 落库 + transferhistory + EventTransferComplete
-			_, terr := deps.TransferChain.Execute(ctx, chain.TransferTask{
+			// 注意：先预增 torrentPending 以防异步协程在 Execute 返回前瞬间完成导致计数错位；若未走异步则立即减回
+			torrentPending.Add(1)
+			out, terr := deps.TransferChain.Execute(ctx, chain.TransferTask{
 				SrcStorage:     "local",
 				SrcPath:        vf,
 				DestStorage:    dirRule.DestStorage,
@@ -1595,8 +1634,15 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				VersionID:      versionID,
 				FileSize:       fileSize,
 				TransferSource: "organize",
+				OnAsyncComplete: func(cbCtx context.Context, asyncOut *chain.TransferOutcome, asyncErr error) {
+					if asyncErr == nil && asyncOut != nil && asyncOut.Status {
+						torrentSucceeded.Add(1)
+					}
+					finalizeTorrentIfReady(cbCtx)
+				},
 			})
 			if terr != nil {
+				torrentPending.Add(-1)
 				torrentFailed++
 				failedFilesAtomic.Add(1)
 				if deps.Logger != nil {
@@ -1604,15 +1650,22 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 				}
 				continue
 			}
+			if out != nil && out.Queued {
+				// 延迟秒传或后台分片上传任务尚未真正入库：严禁提前贴「已整理」标签，交由 OnAsyncComplete 在真实落盘后打标
+				queuedFilesAtomic.Add(1)
+				torrentQueued = true
+				continue
+			}
+			torrentPending.Add(-1)
 			transferredFilesAtomic.Add(1)
-			torrentTransferred = true
+			torrentSucceeded.Add(1)
 		}
 		if endBatchScope != nil {
 			endBatchScope()
 		}
 
-		// 若整个种子未成功且仅在解析/路径阶段全部跳过（未走 Execute 落失败历史），补充失败历史防下轮巡检重复重试
-		if !torrentTransferred && torrentFailed == 0 && skippedReason != "" && torHash != "" && deps.DB != nil && ctx.Err() == nil {
+		// 若整个种子未成功、未入队且仅在解析/路径阶段全部跳过（未走 Execute 落失败历史），补充失败历史防下轮巡检重复重试
+		if torrentSucceeded.Load() == 0 && !torrentQueued && torrentFailed == 0 && skippedReason != "" && torHash != "" && deps.DB != nil && ctx.Err() == nil {
 			failedFilesAtomic.Add(1)
 			_, _ = chain.NewDBTransferHistoryStore(deps.DB).InsertTransferHistory(ctx, &chain.TransferHistoryRecord{
 				Src:          localTarget,
@@ -1629,16 +1682,8 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 			}
 		}
 
-		// 整理完成后按老 Neo 惯例给下载器种子追加「已整理」标签（防重复扫描并方便用户辨识）
-		if torrentTransferred && torHash != "" {
-			if drv, derr := deps.Downloader.Get(item.dlName); derr == nil && drv != nil {
-				_ = drv.SetTorrentTags(ctx, []string{torHash}, []string{"已整理"}, true)
-			}
-			// 立即释放该种子剩余的在途租约（如半季包/分卷包未包含集数），防止剩余缺集卡死在途等待 6h 死种巡检
-			if deps.SubscribeChain != nil {
-				deps.SubscribeChain.ReleaseLeasesByHash(torHash)
-			}
-		}
+		// 释放主循环引用计数：仅当本种子全部同步完成（无未完结的延迟秒传/后台上传项）且至少有 1 项真实入库时才贴「已整理」标签并释放租约
+		finalizeTorrentIfReady(ctx)
 
 		done := completedTorrents.Add(1)
 		if report != nil && len(queue) > 0 {
@@ -1694,6 +1739,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 	}
 
 	transferredFiles := int(transferredFilesAtomic.Load())
+	queuedFiles := int(queuedFilesAtomic.Load())
 	failedFiles := int(failedFilesAtomic.Load())
 
 	// 等待异步 EventTransferComplete 触发的订阅回消与归档全部落盘完成，杜绝紧随其后的订阅状态读到未收敛窗口
@@ -1710,10 +1756,13 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 	if transferredFiles > 0 {
 		summaryParts = append(summaryParts, fmt.Sprintf("入库 %d 个文件", transferredFiles))
 	}
+	if queuedFiles > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("进入延迟秒传/后台上传队列 %d 个文件", queuedFiles))
+	}
 	if failedFiles > 0 {
 		summaryParts = append(summaryParts, fmt.Sprintf("失败 %d 个文件", failedFiles))
 	}
-	changed := reapedCount > 0 || transferredFiles > 0 || failedFiles > 0
+	changed := reapedCount > 0 || transferredFiles > 0 || queuedFiles > 0 || failedFiles > 0
 	summary := fmt.Sprintf("扫描 %d 个已完成种子，无新增待整理文件", len(queue))
 	if len(summaryParts) > 0 {
 		summary = strings.Join(summaryParts, "，")
@@ -1724,6 +1773,7 @@ func runTransferJob(ctx context.Context, deps transferJobDeps, report scheduler.
 		Metrics: map[string]any{
 			"scanned":   len(queue),
 			"succeeded": transferredFiles,
+			"queued":    queuedFiles,
 			"failed":    failedFiles,
 			"reaped":    reapedCount,
 		},
