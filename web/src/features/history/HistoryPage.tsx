@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -8,8 +8,10 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronsDownUp,
   ChevronsLeft,
   ChevronsRight,
+  ChevronsUpDown,
   Clock,
   Cloud,
   CloudUpload,
@@ -41,6 +43,7 @@ import {
   Badge,
   Button,
   Checkbox,
+  ConfirmDialog,
   DangerConfirmDialog,
   Dialog,
   DialogBody,
@@ -58,6 +61,7 @@ import {
   Input,
   PageTitle,
   QueryErrorState,
+  SegmentedControl,
   Select,
   Skeleton,
   Switch,
@@ -272,16 +276,47 @@ function buildPaginationItems(current: number, total: number): Array<number | 'e
   return [1, 'ellipsis-left', current - 1, current, current + 1, 'ellipsis-right', total]
 }
 
+type HistoryStatusFilter = 'all' | 'success' | 'failed'
+
+interface BatchDeleteProgress {
+  current: number
+  total: number
+  okCount: number
+  failCount: number
+}
+
+const STATUS_FILTER_OPTIONS: Array<{ value: HistoryStatusFilter; label: string }> = [
+  { value: 'all', label: '全部' },
+  { value: 'success', label: '成功' },
+  { value: 'failed', label: '失败' },
+]
+
 export default function HistoryPage() {
   const queryClient = useQueryClient()
   const openLogModal = useUIStore(s => s.openLogModal)
+  const privacyMode = useUIStore(s => s.privacyMode)
+  const safeTitle = (val?: string | null) => (privacyMode || !val ? undefined : val)
+
   const [searchParams] = useSearchParams()
   const urlSearch = (searchParams.get('search') || '').trim()
+  const urlStatusParam = (searchParams.get('status') || '').trim().toLowerCase()
+  const initialStatusFilter: HistoryStatusFilter =
+    urlStatusParam === 'true' || urlStatusParam === 'success'
+      ? 'success'
+      : urlStatusParam === 'false' || urlStatusParam === 'failed'
+        ? 'failed'
+        : 'all'
 
   const [searchInput, setSearchInput] = useState(urlSearch)
   const [debouncedSearch, setDebouncedSearch] = useState(urlSearch)
+  const [statusFilter, setStatusFilter] = useState<HistoryStatusFilter>(initialStatusFilter)
   const [searchSuggestOpen, setSearchSuggestOpen] = useState(false)
+  const [activeSuggestIdx, setActiveSuggestIdx] = useState(-1)
   const searchBoxRef = useRef<HTMLDivElement>(null)
+  const desktopSearchInputRef = useRef<HTMLInputElement>(null)
+  const mobileSearchInputRef = useRef<HTMLInputElement>(null)
+  const suggestListboxId = useId()
+  const deleteAckCheckboxId = useId()
 
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(50)
@@ -303,6 +338,7 @@ export default function HistoryPage() {
     const handleOutside = (e: MouseEvent) => {
       if (searchBoxRef.current && !searchBoxRef.current.contains(e.target as Node)) {
         setSearchSuggestOpen(false)
+        setActiveSuggestIdx(-1)
       }
     }
     document.addEventListener('mousedown', handleOutside)
@@ -314,30 +350,44 @@ export default function HistoryPage() {
   const [mobileBatchMode, setMobileBatchMode] = useState(false)
   const [mobileExpandedPaths, setMobileExpandedPaths] = useState<Record<number, boolean>>({})
   const [desktopExpandedPaths, setDesktopExpandedPaths] = useState<Record<number, boolean>>({})
-  const lastSelectIdxRef = useRef<number | null>(null)
+  const lastSelectedIdRef = useRef<number | null>(null)
   const pendingShiftClickRef = useRef(false)
 
   // 弹窗状态
   const [deleteTargets, setDeleteTargets] = useState<TransferHistoryItem[]>([])
   const [deleteSrcChecked, setDeleteSrcChecked] = useState(false)
   const [deleteDestChecked, setDeleteDestChecked] = useState(false)
+  const [deleteConfirmAck, setDeleteConfirmAck] = useState(false)
+  const [deleteProgress, setDeleteProgress] = useState<BatchDeleteProgress | null>(null)
+  const [deleteAborting, setDeleteAborting] = useState(false)
+  const deleteAbortRef = useRef(false)
   const [reorganizeTargets, setReorganizeTargets] = useState<TransferHistoryItem[]>([])
   const [clearAllOpen, setClearAllOpen] = useState(false)
   const [queueOpen, setQueueOpen] = useState(false)
+  const [cancelQueueTarget, setCancelQueueTarget] = useState<ActiveTransferQueueItem | null>(null)
 
   // 每次打开删除整理记录弹窗时重置为最安全的默认态（仅删记录）
   useEffect(() => {
     if (deleteTargets.length > 0) {
       setDeleteSrcChecked(false)
       setDeleteDestChecked(false)
+      setDeleteConfirmAck(false)
+      setDeleteAborting(false)
+      deleteAbortRef.current = false
     }
   }, [deleteTargets])
+
+  // 删除选项降级时自动重置高危二次确认
+  useEffect(() => {
+    setDeleteConfirmAck(false)
+  }, [deleteSrcChecked, deleteDestChecked])
 
   const deleteSummary = useMemo(() => {
     let totalBytes = 0
     let srcCount = 0
     let destCount = 0
     let cloudDestCount = 0
+    let localDestCount = 0
     let strmCount = 0
     const srcStorages = new Set<string>()
     const destStorages = new Set<string>()
@@ -352,8 +402,11 @@ export default function HistoryPage() {
         destCount += 1
         destStorages.add(getStorageLabel(item.dest_storage))
         const ds = (item.dest_storage || '').toLowerCase()
-        if (ds === 'u115' || ds === '115' || Boolean(item.cloud_path?.trim())) {
+        const isCloudDest = ds === 'u115' || ds === '115' || Boolean(item.cloud_path?.trim())
+        if (isCloudDest) {
           cloudDestCount += 1
+        } else if (item.dest?.trim()) {
+          localDestCount += 1
         }
         if (item.strm_path?.trim()) {
           strmCount += 1
@@ -365,6 +418,7 @@ export default function HistoryPage() {
       srcCount,
       destCount,
       cloudDestCount,
+      localDestCount,
       strmCount,
       srcStorageText: Array.from(srcStorages).join(' / ') || '本地',
       destStorageText: Array.from(destStorages).join(' / ') || '媒体库',
@@ -380,8 +434,14 @@ export default function HistoryPage() {
     return () => window.clearTimeout(t)
   }, [searchInput])
 
-  // 当搜索词为「成功」/「失败」时兼容透传 status 参数 + title 参数，其余按通配符搜索
+  // 状态分段与关键词搜索正交叠加；同时兼容用户在「全部」下手动输入「成功」/「失败」
   const effectiveQuery = useMemo(() => {
+    if (statusFilter === 'success') {
+      return { title: debouncedSearch || undefined, status: 'true' as string | undefined }
+    }
+    if (statusFilter === 'failed') {
+      return { title: debouncedSearch || undefined, status: 'false' as string | undefined }
+    }
     if (debouncedSearch === '成功') {
       return { title: undefined as string | undefined, status: 'true' as string | undefined }
     }
@@ -389,7 +449,9 @@ export default function HistoryPage() {
       return { title: undefined as string | undefined, status: 'false' as string | undefined }
     }
     return { title: debouncedSearch || undefined, status: undefined as string | undefined }
-  }, [debouncedSearch])
+  }, [debouncedSearch, statusFilter])
+
+  const hasActiveFilters = Boolean(searchInput.trim() || statusFilter !== 'all')
 
   const historyQ = useQuery({
     queryKey: ['history', 'transfer', page, pageSize, effectiveQuery.title ?? '', effectiveQuery.status ?? ''],
@@ -415,9 +477,9 @@ export default function HistoryPage() {
   const activeQueueItems = useMemo(() => queueQ.data || [], [queueQ.data])
   const { busyKey: queueBusyKey, forceUploadMut, cancelMut } = useTransferQueueActions()
 
-  // 与当前分页/搜索筛选协同：仅在第 1 页且未限定「失败」时将进行中任务作为置顶记录行融入列表
+  // 与当前分页/搜索/状态筛选协同：仅在第 1 页且未限定特定完成状态时将进行中任务作为置顶记录行融入列表
   const visibleActiveQueueItems = useMemo(() => {
-    if (page !== 1 || effectiveQuery.status === 'false') return []
+    if (page !== 1 || effectiveQuery.status) return []
     const kw = (effectiveQuery.title || '').trim().toLowerCase()
     if (!kw) return activeQueueItems
     const plain = kw.replace(/[*?]+/g, '')
@@ -452,11 +514,29 @@ export default function HistoryPage() {
       deleteDest: boolean
       scope?: 'record' | 'src' | 'dest' | 'all'
     }) => {
+      deleteAbortRef.current = false
+      setDeleteAborting(false)
       let okCount = 0
       let failCount = 0
       let firstError = ''
+      let aborted = false
       const warnings: string[] = []
-      for (const item of items) {
+      const deletedIds: number[] = []
+      const totalItems = items.length
+
+      if (totalItems > 1) {
+        setDeleteProgress({ current: 0, total: totalItems, okCount: 0, failCount: 0 })
+      }
+
+      for (let i = 0; i < totalItems; i++) {
+        if (deleteAbortRef.current) {
+          aborted = true
+          break
+        }
+        const item = items[i]
+        if (totalItems > 1) {
+          setDeleteProgress({ current: i + 1, total: totalItems, okCount, failCount })
+        }
         const res = await api.delete<ApiWriteResult>('history/transfer', {
           params: {
             id: item.id,
@@ -471,14 +551,42 @@ export default function HistoryPage() {
           firstError ||= errMsg
         } else {
           okCount += 1
+          deletedIds.push(item.id)
           if (Array.isArray(res?.data?.warnings) && res.data.warnings.length > 0) {
             warnings.push(...res.data.warnings)
           }
         }
+        if (totalItems > 1) {
+          setDeleteProgress({ current: i + 1, total: totalItems, okCount, failCount })
+        }
+        if (deleteAbortRef.current && i + 1 < totalItems) {
+          aborted = true
+          break
+        }
       }
-      return { okCount, failCount, firstError, warnings, deleteSrc, deleteDest }
+      const remaining = Math.max(0, totalItems - okCount - failCount)
+      return { okCount, failCount, firstError, warnings, deleteSrc, deleteDest, aborted, remaining, deletedIds }
     },
     onSuccess: result => {
+      const removeDeletedFromSelection = () => {
+        if (result.deletedIds.length === 0) return
+        setSelectedIds(prev => {
+          const next = { ...prev }
+          for (const id of result.deletedIds) delete next[id]
+          return next
+        })
+      }
+
+      if (result.aborted) {
+        toast.warning(
+          `已停止剩余删除：已删除 ${result.okCount} 条${result.failCount > 0 ? `，失败 ${result.failCount} 条` : ''}，剩余 ${result.remaining} 条未处理`,
+        )
+        removeDeletedFromSelection()
+        setDeleteTargets([])
+        void queryClient.invalidateQueries({ queryKey: ['history', 'transfer'] })
+        return
+      }
+
       if (result.failCount > 0) {
         toast.error(
           result.okCount > 0
@@ -486,8 +594,8 @@ export default function HistoryPage() {
             : result.firstError || '删除失败',
         )
         if (result.okCount > 0) {
+          removeDeletedFromSelection()
           setDeleteTargets([])
-          setSelectedIds({})
           void queryClient.invalidateQueries({ queryKey: ['history', 'transfer'] })
         }
         return
@@ -505,11 +613,16 @@ export default function HistoryPage() {
       } else {
         toast.success(`已删除 ${result.okCount} 条历史记录${scopeHint}`)
       }
+      removeDeletedFromSelection()
       setDeleteTargets([])
-      setSelectedIds({})
       void queryClient.invalidateQueries({ queryKey: ['history', 'transfer'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '删除失败'),
+    onSettled: () => {
+      setDeleteProgress(null)
+      setDeleteAborting(false)
+      deleteAbortRef.current = false
+    },
   })
 
   const clearAllMut = useMutation({
@@ -537,14 +650,13 @@ export default function HistoryPage() {
   const endIndex = Math.min(total, page * pageSize)
   const paginationItems = useMemo(() => buildPaginationItems(page, totalPages), [page, totalPages])
 
-  // 搜索建议词（与老版一致：固定 失败 / 成功 + 当前页作品名去重）
+  // 搜索建议词（当前页作品名去重；状态筛选已独立至 SegmentedControl）
   const searchSuggestions = useMemo(() => {
-    const titles = Array.from(new Set(rows.map(r => (r.title || '').trim()).filter(Boolean))).slice(0, 10)
-    const all = ['失败', '成功', ...titles]
+    const titles = Array.from(new Set(rows.map(r => (r.title || '').trim()).filter(Boolean))).slice(0, 12)
     const kw = searchInput.trim().toLowerCase()
-    if (!kw || kw === '失败' || kw === '成功') return all
-    const filtered = all.filter(item => item.toLowerCase().includes(kw))
-    return filtered.length > 0 ? filtered : all
+    if (!kw) return titles
+    const filtered = titles.filter(item => item.toLowerCase().includes(kw))
+    return filtered.length > 0 ? filtered : titles
   }, [rows, searchInput])
 
   const applySearchValue = (value: string) => {
@@ -552,12 +664,27 @@ export default function HistoryPage() {
     setDebouncedSearch(value.trim())
     setPage(1)
     setSearchSuggestOpen(false)
+    setActiveSuggestIdx(-1)
   }
 
-  const selectedArray = Object.values(selectedIds)
+  const resetAllFilters = () => {
+    setSearchInput('')
+    setDebouncedSearch('')
+    setStatusFilter('all')
+    setPage(1)
+    setSearchSuggestOpen(false)
+    setActiveSuggestIdx(-1)
+  }
+
+  const selectedArray = useMemo(() => Object.values(selectedIds), [selectedIds])
+  const currentPageIdSet = useMemo(() => new Set(rows.map(r => r.id)), [rows])
+  const otherPageSelectedCount = useMemo(
+    () => selectedArray.filter(item => !currentPageIdSet.has(item.id)).length,
+    [selectedArray, currentPageIdSet],
+  )
   const allRowsSelected = rows.length > 0 && rows.every(r => Boolean(selectedIds[r.id]))
 
-  // 按 title 分组
+  // 按 title 分组，并统计每组失败条目数
   const groupedRows = useMemo(() => {
     const map = new Map<string, TransferHistoryItem[]>()
     for (const r of rows) {
@@ -566,17 +693,105 @@ export default function HistoryPage() {
       if (arr) arr.push(r)
       else map.set(key, [r])
     }
-    return Array.from(map.entries()).map(([title, items]) => ({ title, items }))
+    return Array.from(map.entries()).map(([title, items]) => ({
+      title,
+      items,
+      failedCount: items.filter(i => !i.status).length,
+    }))
   }, [rows])
 
-  const toggleRowSelect = (item: TransferHistoryItem, idx: number, shiftKey: boolean) => {
+  const allGroupsCollapsed = useMemo(
+    () => groupedRows.length > 0 && groupedRows.every(g => Boolean(collapsedGroups[g.title])),
+    [groupedRows, collapsedGroups],
+  )
+
+  const toggleAllGroups = () => {
+    if (allGroupsCollapsed) {
+      setCollapsedGroups({})
+    } else {
+      const next: Record<string, boolean> = {}
+      for (const g of groupedRows) next[g.title] = true
+      setCollapsedGroups(next)
+    }
+  }
+
+  // 严格按当前页面渲染顺序构建可见行序列（分组模式下仅拼接已展开组的条目，折叠组不参与 Shift 连选）
+  const visibleOrderedRows = useMemo(() => {
+    if (!groupMode) return rows
+    const ordered: TransferHistoryItem[] = []
+    for (const group of groupedRows) {
+      if (!collapsedGroups[group.title]) {
+        ordered.push(...group.items)
+      }
+    }
+    return ordered
+  }, [groupMode, rows, groupedRows, collapsedGroups])
+
+  // 全局快捷键：`/` 聚焦搜索框，`Esc` 清空选区
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const hasOpenModal =
+        queueOpen ||
+        clearAllOpen ||
+        deleteTargets.length > 0 ||
+        reorganizeTargets.length > 0 ||
+        Boolean(cancelQueueTarget)
+      if (hasOpenModal) return
+
+      const target = e.target as HTMLElement | null
+      const tagName = target?.tagName || ''
+      const isEditable =
+        tagName === 'INPUT' ||
+        tagName === 'TEXTAREA' ||
+        tagName === 'SELECT' ||
+        Boolean(target?.isContentEditable)
+
+      if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey && !isEditable) {
+        e.preventDefault()
+        const desktopEl = desktopSearchInputRef.current
+        const mobileEl = mobileSearchInputRef.current
+        if (desktopEl && desktopEl.offsetParent !== null) {
+          desktopEl.focus()
+        } else if (mobileEl && mobileEl.offsetParent !== null) {
+          mobileEl.focus()
+        } else {
+          desktopEl?.focus()
+        }
+        return
+      }
+
+      if (e.key === 'Escape' && !searchSuggestOpen && !isEditable && selectedArray.length > 0) {
+        e.preventDefault()
+        setSelectedIds({})
+        lastSelectedIdRef.current = null
+      }
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [
+    queueOpen,
+    clearAllOpen,
+    deleteTargets.length,
+    reorganizeTargets.length,
+    cancelQueueTarget,
+    searchSuggestOpen,
+    selectedArray.length,
+  ])
+
+  const toggleRowSelect = (item: TransferHistoryItem, shiftKey: boolean) => {
+    const curIdx = visibleOrderedRows.findIndex(r => r.id === item.id)
+    const anchorIdx =
+      lastSelectedIdRef.current !== null
+        ? visibleOrderedRows.findIndex(r => r.id === lastSelectedIdRef.current)
+        : -1
+
     setSelectedIds(prev => {
       const next = { ...prev }
-      if (shiftKey && lastSelectIdxRef.current !== null) {
-        const start = Math.min(lastSelectIdxRef.current, idx)
-        const end = Math.max(lastSelectIdxRef.current, idx)
+      if (shiftKey && anchorIdx !== -1 && curIdx !== -1) {
+        const start = Math.min(anchorIdx, curIdx)
+        const end = Math.max(anchorIdx, curIdx)
         for (let i = start; i <= end; i++) {
-          const target = rows[i]
+          const target = visibleOrderedRows[i]
           if (target) next[target.id] = target
         }
       } else if (next[item.id]) {
@@ -586,17 +801,24 @@ export default function HistoryPage() {
       }
       return next
     })
-    lastSelectIdxRef.current = idx
+    lastSelectedIdRef.current = item.id
   }
 
+  // 增量合并本页 ID / 仅移除本页 ID，绝不覆写清除跨页选区
   const toggleAllSelect = () => {
-    if (allRowsSelected) {
-      setSelectedIds({})
-    } else {
-      const next: Record<number, TransferHistoryItem> = {}
-      for (const r of rows) next[r.id] = r
-      setSelectedIds(next)
-    }
+    setSelectedIds(prev => {
+      const next = { ...prev }
+      if (allRowsSelected) {
+        for (const r of rows) {
+          delete next[r.id]
+        }
+      } else {
+        for (const r of rows) {
+          next[r.id] = r
+        }
+      }
+      return next
+    })
   }
 
   const toggleGroupSelect = (items: TransferHistoryItem[]) => {
@@ -611,7 +833,7 @@ export default function HistoryPage() {
     })
   }
 
-  const renderDesktopRow = (item: TransferHistoryItem, idx: number) => {
+  const renderDesktopRow = (item: TransferHistoryItem) => {
     const checked = Boolean(selectedIds[item.id])
     const srcSplit = splitPathDirAndName(item.src)
     const destSplit = splitPathDirAndName(item.dest)
@@ -625,7 +847,7 @@ export default function HistoryPage() {
     const secondaryLine = item.category || [item.year, item.type].filter(Boolean).join(' · ') || item.type || ''
     const pathExpanded = Boolean(desktopExpandedPaths[item.id])
     const hasAnyPath = Boolean(item.src || item.dest || showCloudPath || item.strm_path)
-    // 路径为次要信息：默认仅单行展示文件名（title 悬停可看全路径），展开后显示完整目录 + 文件名
+    // 路径为次要信息：默认仅单行展示文件名（非隐私模式下 title 悬停可看全路径），展开后显示完整目录 + 文件名
     const renderPathText = (split: { dir: string; name: string }, nameClass: string) =>
       pathExpanded ? (
         <>
@@ -639,12 +861,14 @@ export default function HistoryPage() {
       'flex-1 min-w-0 text-[12px] leading-[1.42]',
       pathExpanded ? 'break-words [overflow-wrap:anywhere]' : 'truncate',
     )
+    const copyBtnClass =
+      'h-5 w-5 mp-touch-target mt-[1px] rounded-[5px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] transition-colors cursor-pointer shrink-0'
 
     return (
       <tr
         key={item.id}
         className={cn(
-          'border-b border-[var(--mp-hairline)] transition-colors align-middle',
+          'border-b border-[var(--border-hairline)] transition-colors align-middle',
           checked ? 'bg-[var(--tile-selected-bg)]' : 'hover:bg-[var(--tile-bg)]/70',
         )}
       >
@@ -661,7 +885,7 @@ export default function HistoryPage() {
               onCheckedChange={() => {
                 const shiftKey = pendingShiftClickRef.current
                 pendingShiftClickRef.current = false
-                toggleRowSelect(item, idx, shiftKey)
+                toggleRowSelect(item, shiftKey)
               }}
             />
           </div>
@@ -678,25 +902,25 @@ export default function HistoryPage() {
             {groupMode ? (
               <div
                 className="text-[13px] font-semibold text-[var(--fg-primary)] leading-[1.4] break-words tabular-nums"
-                title={episodeMeta.full || item.title || '未识别'}
+                title={safeTitle(episodeMeta.full || item.title || '未识别')}
               >
                 {episodeMeta.full ? (
                   <span
                     title={episodeMeta.full}
-                    className="inline-block max-w-[140px] truncate align-middle px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11.5px] font-semibold leading-[1.4] tabular-nums"
+                    className="inline-block max-w-[140px] truncate align-middle px-1.5 py-[1px] rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-semibold leading-[1.4] tabular-nums"
                   >
                     {episodeMeta.short || episodeMeta.full}
                   </span>
                 ) : (
-                  <span>{item.year || item.title || '单集'}</span>
+                  <span className={item.year ? undefined : 'mp-privacy'}>{item.year || item.title || '单集'}</span>
                 )}
               </div>
             ) : (
               <div
                 className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-[1.42] break-words"
-                title={[item.title, episodeMeta.full].filter(Boolean).join(' ') || '未识别'}
+                title={safeTitle([item.title, episodeMeta.full].filter(Boolean).join(' ') || '未识别')}
               >
-                <span>{item.title || '未识别'}</span>
+                <span className="mp-privacy">{item.title || '未识别'}</span>
                 {episodeMeta.full && (
                   <span
                     title={episodeMeta.full}
@@ -715,25 +939,37 @@ export default function HistoryPage() {
                   </span>
                 )}
                 {secondaryLine && (
-                  <span className="text-[11.5px] text-[var(--fg-muted)] truncate min-w-0">{secondaryLine}</span>
+                  <span className="text-[11px] text-[var(--fg-muted)] truncate min-w-0">{secondaryLine}</span>
                 )}
               </div>
             )}
           </div>
         </td>
 
-        {/* 3. 多行结构化路径列（次要信息：默认单行文件名，可展开完整路径） */}
+        {/* 3. 多行结构化路径列（次要信息：默认单行文件名，可展开完整路径，支持全路径一键复制） */}
         <td className="relative px-3 py-2.5 min-w-[260px] align-middle">
-          <div className={cn('flex flex-col gap-1 min-w-0 py-0.5', hasAnyPath && 'pr-7')}>
+          <div className={cn('flex flex-col gap-1 min-w-0 py-0.5', hasAnyPath && 'pr-8')}>
             {/* 源路径行 */}
             {item.src && (
               <div className="flex items-start gap-1.5 min-w-0">
                 <span className="inline-flex shrink-0 items-center px-1.5 py-[1px] mt-[1px] rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium leading-[1.4] whitespace-nowrap">
                   {getStorageLabel(item.src_storage)}
                 </span>
-                <span className={cn(pathTextClass, 'mp-privacy')} title={item.src}>
+                <span className={cn(pathTextClass, 'mp-privacy')} title={safeTitle(item.src)}>
                   {renderPathText(srcSplit, 'text-[var(--fg-secondary)]')}
                 </span>
+                <button
+                  type="button"
+                  onClick={e => {
+                    e.stopPropagation()
+                    copyText(item.src || '', '源路径')
+                  }}
+                  title="复制源路径"
+                  aria-label="复制源路径"
+                  className={copyBtnClass}
+                >
+                  <Copy className="h-3 w-3" />
+                </button>
               </div>
             )}
 
@@ -744,9 +980,21 @@ export default function HistoryPage() {
                 <span className="inline-flex shrink-0 items-center px-1.5 py-[1px] mt-[1px] rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium leading-[1.4] whitespace-nowrap">
                   {getStorageLabel(item.dest_storage)}
                 </span>
-                <span className={cn(pathTextClass, 'mp-privacy')} title={item.dest}>
+                <span className={cn(pathTextClass, 'mp-privacy')} title={safeTitle(item.dest)}>
                   {renderPathText(destSplit, 'text-[var(--fg-primary)]/90')}
                 </span>
+                <button
+                  type="button"
+                  onClick={e => {
+                    e.stopPropagation()
+                    copyText(item.dest || '', '目标路径')
+                  }}
+                  title="复制目标路径"
+                  aria-label="复制目标路径"
+                  className={copyBtnClass}
+                >
+                  <Copy className="h-3 w-3" />
+                </button>
               </div>
             )}
 
@@ -758,7 +1006,7 @@ export default function HistoryPage() {
                   <Cloud className="h-3 w-3" />
                   云盘
                 </span>
-                <span className={cn(pathTextClass, 'mp-privacy')} title={item.cloud_path}>
+                <span className={cn(pathTextClass, 'mp-privacy')} title={safeTitle(item.cloud_path)}>
                   {renderPathText(cloudSplit, 'text-[var(--status-info)]')}
                 </span>
                 <button
@@ -769,7 +1017,7 @@ export default function HistoryPage() {
                   }}
                   title="复制云盘路径"
                   aria-label="复制云盘路径"
-                  className="h-5 w-5 mt-[1px] rounded-[5px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--status-info)] hover:bg-[var(--status-info-soft)] transition-colors cursor-pointer shrink-0"
+                  className="h-5 w-5 mp-touch-target mt-[1px] rounded-[5px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--status-info)] hover:bg-[var(--status-info-soft)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] transition-colors cursor-pointer shrink-0"
                 >
                   <Copy className="h-3 w-3" />
                 </button>
@@ -784,16 +1032,66 @@ export default function HistoryPage() {
                   <LayoutGrid className="h-3 w-3" />
                   STRM
                 </span>
-                <span className={pathTextClass} title={item.strm_path}>
+                <span className={cn(pathTextClass, 'mp-privacy')} title={safeTitle(item.strm_path)}>
                   {renderPathText(strmSplit, 'text-[var(--fg-secondary)]')}
                 </span>
+                <button
+                  type="button"
+                  onClick={e => {
+                    e.stopPropagation()
+                    copyText(item.strm_path || '', 'STRM 路径')
+                  }}
+                  title="复制 STRM 路径"
+                  aria-label="复制 STRM 路径"
+                  className={copyBtnClass}
+                >
+                  <Copy className="h-3 w-3" />
+                </button>
               </div>
             )}
 
-            {/* 失败原因 */}
+            {/* 失败原因告警条（内联排障操作闭环） */}
             {!item.status && item.errmsg && (
-              <div className="text-[11.5px] text-[var(--status-err)] bg-[var(--status-err-soft)] rounded-md px-2 py-1 mt-0.5">
-                {item.errmsg}
+              <div className="flex flex-wrap items-start justify-between gap-2 text-xs text-[var(--status-err)] bg-[var(--status-err-soft)] rounded-md px-2.5 py-1.5 mt-0.5">
+                <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] mp-privacy" title={safeTitle(item.errmsg)}>
+                  {item.errmsg}
+                </span>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={e => {
+                      e.stopPropagation()
+                      openLogModal({
+                        scope: 'transfer',
+                        traceId: item.trace_id || undefined,
+                        search: item.trace_id ? undefined : item.title || item.src,
+                      })
+                    }}
+                    className="h-6 px-1.5 rounded text-[11px] font-medium text-[var(--status-err)] hover:bg-[var(--status-err)]/15 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--status-err)] transition-colors cursor-pointer"
+                  >
+                    查看失败日志
+                  </button>
+                  <button
+                    type="button"
+                    onClick={e => {
+                      e.stopPropagation()
+                      setReorganizeTargets([item])
+                    }}
+                    className="h-6 px-1.5 rounded text-[11px] font-medium text-[var(--status-err)] hover:bg-[var(--status-err)]/15 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--status-err)] transition-colors cursor-pointer"
+                  >
+                    重新整理
+                  </button>
+                  <button
+                    type="button"
+                    onClick={e => {
+                      e.stopPropagation()
+                      copyText(item.errmsg || '', '错误信息')
+                    }}
+                    className="h-6 px-1.5 rounded text-[11px] font-medium text-[var(--status-err)] hover:bg-[var(--status-err)]/15 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--status-err)] transition-colors cursor-pointer"
+                  >
+                    复制错误
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -807,7 +1105,7 @@ export default function HistoryPage() {
               title={pathExpanded ? '收起完整路径' : '展开完整路径'}
               aria-label={pathExpanded ? '收起完整路径' : '展开完整路径'}
               aria-expanded={pathExpanded}
-              className="absolute right-2 top-1/2 -translate-y-1/2 h-6 w-6 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer"
+              className="absolute right-2 top-1/2 -translate-y-1/2 h-6 w-6 mp-touch-target rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] transition-colors cursor-pointer"
             >
               <ChevronDown className={cn('h-3.5 w-3.5 transition-transform duration-150', pathExpanded && 'rotate-180')} />
             </button>
@@ -819,20 +1117,20 @@ export default function HistoryPage() {
           <div className="flex flex-col gap-[5px]">
             <div className="flex items-center gap-1.5">
               {item.status ? (
-                <span className="h-[22px] px-2 rounded-[6px] text-[11.5px] font-medium inline-flex items-center bg-[var(--status-ok-soft)] text-[var(--status-ok)]">
+                <span className="h-[22px] px-2 rounded-[6px] text-[11px] font-medium inline-flex items-center bg-[var(--status-ok-soft)] text-[var(--status-ok)]">
                   成功
                 </span>
               ) : (
                 <span
-                  title={item.errmsg || '整理失败'}
-                  className="h-[22px] px-2 rounded-[6px] text-[11.5px] font-medium inline-flex items-center bg-[var(--status-err-soft)] text-[var(--status-err)] cursor-help"
+                  title={safeTitle(item.errmsg) ?? '整理失败'}
+                  className="h-[22px] px-2 rounded-[6px] text-[11px] font-medium inline-flex items-center bg-[var(--status-err-soft)] text-[var(--status-err)] cursor-help"
                 >
                   失败
                 </span>
               )}
               <span
                 className={cn(
-                  'h-[22px] px-2 rounded-[6px] text-[11.5px] font-medium inline-flex items-center gap-1',
+                  'h-[22px] px-2 rounded-[6px] text-[11px] font-medium inline-flex items-center gap-1',
                   item.mode === 'rapid_115'
                     ? 'bg-[var(--status-info-soft)] text-[var(--status-info)]'
                     : item.mode === 'upload_115'
@@ -864,7 +1162,7 @@ export default function HistoryPage() {
             <DropdownMenuTrigger asChild>
               <button
                 type="button"
-                className="h-7 w-7 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer"
+                className="h-7 w-7 mp-touch-target rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] transition-colors cursor-pointer"
                 title="更多操作"
                 aria-label="更多操作"
               >
@@ -965,14 +1263,14 @@ export default function HistoryPage() {
       <tr
         key={`active-${qItem.key}`}
         data-testid="history-active-transfer-row"
-        className="border-b border-[var(--mp-hairline)] bg-[color-mix(in_srgb,var(--accent-primary)_4%,transparent)] hover:bg-[color-mix(in_srgb,var(--accent-primary)_7%,transparent)] transition-colors align-middle"
+        className="border-b border-[var(--border-hairline)] bg-[color-mix(in_srgb,var(--accent-primary)_4%,transparent)] hover:bg-[color-mix(in_srgb,var(--accent-primary)_7%,transparent)] transition-colors align-middle"
       >
         {/* 1. 状态脉冲指示点（对齐复选框列 44px，不参与历史批量删除） */}
         <td className="w-[44px] pl-4 pr-2 py-2.5 align-middle">
           <div className="flex items-center justify-center w-4" title={badge.label}>
             <span
               className={cn(
-                'h-2 w-2 rounded-full mp-dot-pulse',
+                'h-2 w-2 rounded-full mp-dot-pulse motion-reduce:animate-none',
                 isWaiting
                   ? 'bg-[var(--status-warn)]'
                   : isChecking
@@ -995,9 +1293,9 @@ export default function HistoryPage() {
           <div className="min-w-0 space-y-1">
             <div
               className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-[1.42] break-words [overflow-wrap:anywhere]"
-              title={[qItem.title, episodeMeta.full].filter(Boolean).join(' ') || qItem.dest || '整理中'}
+              title={safeTitle([qItem.title, episodeMeta.full].filter(Boolean).join(' ') || qItem.dest || '整理中')}
             >
-              <span>{qItem.title || destSplit.name || srcSplit.name || '整理中'}</span>
+              <span className="mp-privacy">{qItem.title || destSplit.name || srcSplit.name || '整理中'}</span>
               {episodeMeta.full && (
                 <span
                   title={episodeMeta.full}
@@ -1015,14 +1313,14 @@ export default function HistoryPage() {
                   </span>
                 )}
                 {qItem.category && (
-                  <span className="text-[11.5px] text-[var(--fg-muted)] truncate min-w-0">{qItem.category}</span>
+                  <span className="text-[11px] text-[var(--fg-muted)] truncate min-w-0">{qItem.category}</span>
                 )}
               </div>
             )}
           </div>
         </td>
 
-        {/* 3. 路径 + 紧凑内联进度条 + 速率/分片实时指标 */}
+        {/* 3. 路径 + 紧凑内联进度条 + 速率/分片实时指标 + 外露「立即上传」快捷按钮 */}
         <td className="px-3 py-2.5 min-w-[260px] align-middle">
           <div className="flex flex-col gap-1 min-w-0 py-0.5">
             {qItem.src && (
@@ -1030,7 +1328,10 @@ export default function HistoryPage() {
                 <span className="inline-flex shrink-0 items-center px-1.5 py-[1px] mt-[1px] rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium leading-[1.4] whitespace-nowrap">
                   {srcStorageLabel}
                 </span>
-                <span className="flex-1 min-w-0 text-[12px] leading-[1.42] truncate text-[var(--fg-secondary)] mp-privacy" title={qItem.src}>
+                <span
+                  className="flex-1 min-w-0 text-[12px] leading-[1.42] truncate text-[var(--fg-secondary)] mp-privacy"
+                  title={safeTitle(qItem.src)}
+                >
                   {srcSplit.name || qItem.src}
                 </span>
               </div>
@@ -1042,7 +1343,10 @@ export default function HistoryPage() {
                 <span className="inline-flex shrink-0 items-center px-1.5 py-[1px] mt-[1px] rounded-[5px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium leading-[1.4] whitespace-nowrap">
                   {destStorageLabel}
                 </span>
-                <span className="flex-1 min-w-0 text-[12px] leading-[1.42] truncate text-[var(--fg-primary)]/90 mp-privacy" title={qItem.dest}>
+                <span
+                  className="flex-1 min-w-0 text-[12px] leading-[1.42] truncate text-[var(--fg-primary)]/90 mp-privacy"
+                  title={safeTitle(qItem.dest)}
+                >
                   {destSplit.name || qItem.dest}
                 </span>
               </div>
@@ -1059,7 +1363,7 @@ export default function HistoryPage() {
                 className="h-[3px] w-full rounded-full bg-[var(--surface-recessed)] overflow-hidden"
               >
                 {isChecking ? (
-                  <div className="h-full w-1/3 rounded-full bg-[var(--status-info)]/80 animate-pulse" />
+                  <div className="h-full w-1/3 rounded-full bg-[var(--status-info)]/80 animate-pulse motion-reduce:animate-none" />
                 ) : isWaiting ? (
                   <div className="h-full w-full rounded-full bg-[var(--status-warn)]/35" />
                 ) : (
@@ -1072,9 +1376,24 @@ export default function HistoryPage() {
                   />
                 )}
               </div>
-              {metaSegments.length > 0 && (
-                <div className="text-[11.5px] text-[var(--fg-muted)] tabular-nums truncate">
-                  {metaSegments.join(' · ')}
+              {(metaSegments.length > 0 || qItem.can_force_upload) && (
+                <div className="flex items-center justify-between gap-2 min-w-0">
+                  <div className="text-[11px] text-[var(--fg-muted)] tabular-nums truncate min-w-0">
+                    {metaSegments.join(' · ')}
+                  </div>
+                  {qItem.can_force_upload && (
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      disabled={isBusy}
+                      onClick={() => forceUploadMut.mutate(qItem.key)}
+                      title="跳过剩余延迟等待，立即上传至 115"
+                      className="shrink-0"
+                    >
+                      <Play className="h-3 w-3" />
+                      立即上传
+                    </Button>
+                  )}
                 </div>
               )}
             </div>
@@ -1087,7 +1406,7 @@ export default function HistoryPage() {
             <div className="flex items-center gap-1.5">
               <span
                 className={cn(
-                  'h-[22px] px-2 rounded-[6px] text-[11.5px] font-medium inline-flex items-center gap-1',
+                  'h-[22px] px-2 rounded-[6px] text-[11px] font-medium inline-flex items-center gap-1',
                   badge.className,
                 )}
               >
@@ -1096,7 +1415,7 @@ export default function HistoryPage() {
                 ) : isWaiting ? (
                   <Clock className="h-3 w-3 shrink-0" />
                 ) : isChecking ? (
-                  <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                  <Loader2 className="h-3 w-3 shrink-0 animate-spin motion-reduce:animate-none" />
                 ) : null}
                 {badge.label}
               </span>
@@ -1118,7 +1437,7 @@ export default function HistoryPage() {
                 <button
                   type="button"
                   disabled={isBusy}
-                  className="h-7 w-7 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer disabled:opacity-40"
+                  className="h-7 w-7 mp-touch-target rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] transition-colors cursor-pointer disabled:opacity-40"
                   title="任务操作"
                   aria-label={`操作 ${qItem.title || qItem.key}`}
                 >
@@ -1134,7 +1453,7 @@ export default function HistoryPage() {
                 )}
                 {qItem.can_force_upload && qItem.can_cancel && <DropdownMenuSeparator />}
                 {qItem.can_cancel && (
-                  <DropdownMenuItem danger disabled={isBusy} onSelect={() => cancelMut.mutate(qItem.key)}>
+                  <DropdownMenuItem danger disabled={isBusy} onSelect={() => setCancelQueueTarget(qItem)}>
                     <Square className="h-3.5 w-3.5" />
                     取消上传（保留分片续传）
                   </DropdownMenuItem>
@@ -1153,100 +1472,159 @@ export default function HistoryPage() {
       {/* ==================== 桌面端：1:1 老版高密度单卡片工作台 ==================== */}
       <div className="hidden md:flex flex-col mp-card">
         {/* 顶部 54px 标准工具栏 */}
-        <div className="min-h-[54px] px-4 py-2.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2.5">
-          {/* 左：单框组合搜索（支持 * ? 通配符 + 快捷状态/片名下拉建议） */}
-          <div ref={searchBoxRef} className="relative w-[260px] xl:w-[300px]">
-            <Search className="h-3.5 w-3.5 text-[var(--fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <Input
-              value={searchInput}
-              onFocus={() => setSearchSuggestOpen(true)}
-              onChange={e => {
-                setSearchInput(e.target.value)
-                setSearchSuggestOpen(true)
-              }}
-              onKeyDown={e => {
-                if (e.key === 'Escape') setSearchSuggestOpen(false)
-                if (e.key === 'Enter') {
-                  setDebouncedSearch(searchInput.trim())
-                  setPage(1)
-                  setSearchSuggestOpen(false)
+        <div className="min-h-[54px] px-4 py-2.5 border-b border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2.5">
+          {/* 左：搜索框（combobox + 键盘建议选择） + 独立状态分段筛选 */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div ref={searchBoxRef} className="relative w-[240px] xl:w-[280px]">
+              <Search className="h-3.5 w-3.5 text-[var(--fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Input
+                ref={desktopSearchInputRef}
+                role="combobox"
+                aria-expanded={searchSuggestOpen && searchSuggestions.length > 0}
+                aria-controls={suggestListboxId}
+                aria-autocomplete="list"
+                aria-activedescendant={
+                  searchSuggestOpen && activeSuggestIdx >= 0 ? `${suggestListboxId}-opt-${activeSuggestIdx}` : undefined
                 }
-              }}
-              placeholder="搜索 (支持 * ? 通配符)"
-              aria-label="搜索 (支持 * ? 通配符)"
-              className="pl-8 pr-14 h-8 text-xs"
-            />
-            <div className="absolute right-1 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
-              {searchInput && (
-                <button
-                  type="button"
-                  onClick={() => applySearchValue('')}
-                  title="清空搜索"
-                  aria-label="清空搜索"
-                  className="mp-touch-target h-6 w-6 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setSearchSuggestOpen(prev => !prev)}
-                title="快捷筛选"
-                aria-label="快捷筛选"
-                className="mp-touch-target h-6 w-6 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer"
-              >
-                <ChevronDown className={cn('h-3.5 w-3.5 transition-transform', searchSuggestOpen && 'rotate-180')} />
-              </button>
-            </div>
+                value={searchInput}
+                onFocus={() => setSearchSuggestOpen(true)}
+                onChange={e => {
+                  setSearchInput(e.target.value)
+                  setSearchSuggestOpen(true)
+                  setActiveSuggestIdx(-1)
+                }}
+                onKeyDown={e => {
+                  if (e.key === 'ArrowDown') {
+                    if (searchSuggestions.length === 0) return
+                    e.preventDefault()
+                    setSearchSuggestOpen(true)
+                    setActiveSuggestIdx(prev => (prev + 1) % searchSuggestions.length)
+                    return
+                  }
+                  if (e.key === 'ArrowUp') {
+                    if (searchSuggestions.length === 0) return
+                    e.preventDefault()
+                    setSearchSuggestOpen(true)
+                    setActiveSuggestIdx(prev => (prev <= 0 ? searchSuggestions.length - 1 : prev - 1))
+                    return
+                  }
+                  if (e.key === 'Escape') {
+                    setSearchSuggestOpen(false)
+                    setActiveSuggestIdx(-1)
+                    return
+                  }
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    if (searchSuggestOpen && activeSuggestIdx >= 0 && searchSuggestions[activeSuggestIdx]) {
+                      applySearchValue(searchSuggestions[activeSuggestIdx])
+                    } else {
+                      setDebouncedSearch(searchInput.trim())
+                      setPage(1)
+                      setSearchSuggestOpen(false)
+                      setActiveSuggestIdx(-1)
+                    }
+                  }
+                }}
+                placeholder="搜索 (支持 * ?，按 / 聚焦)"
+                aria-label="搜索 (支持 * ? 通配符)"
+                className="pl-8 pr-14 h-8 text-xs"
+              />
+              <div className="absolute right-1 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
+                {searchInput && (
+                  <button
+                    type="button"
+                    onClick={() => applySearchValue('')}
+                    title="清空搜索"
+                    aria-label="清空搜索"
+                    className="mp-touch-target h-6 w-6 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] cursor-pointer"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+                {searchSuggestions.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchSuggestOpen(prev => !prev)
+                      setActiveSuggestIdx(-1)
+                    }}
+                    title="作品快捷建议"
+                    aria-label="作品快捷建议"
+                    aria-expanded={searchSuggestOpen}
+                    className="mp-touch-target h-6 w-6 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] cursor-pointer"
+                  >
+                    <ChevronDown className={cn('h-3.5 w-3.5 transition-transform', searchSuggestOpen && 'rotate-180')} />
+                  </button>
+                )}
+              </div>
 
-            {searchSuggestOpen && (
-              <div
-                className="absolute left-0 right-0 top-[calc(100%+4px)] z-[var(--z-dropdown)] rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] [box-shadow:var(--menu-shadow)] py-1 max-h-[260px] overflow-y-auto"
-              >
-                {searchSuggestions.map((hint, i) => {
-                  const isStatusHint = hint === '失败' || hint === '成功'
-                  const active = searchInput.trim() === hint
-                  return (
-                    <React.Fragment key={hint}>
-                      {i === 2 && searchSuggestions.length > 2 && (
-                        <div className="my-1 border-t border-[var(--mp-hairline)]" />
-                      )}
+              {searchSuggestOpen && searchSuggestions.length > 0 && (
+                <div
+                  id={suggestListboxId}
+                  role="listbox"
+                  aria-label="搜索建议"
+                  className="absolute left-0 right-0 top-[calc(100%+4px)] z-[var(--z-dropdown)] rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-elevated)] [box-shadow:var(--menu-shadow)] py-1 max-h-[260px] overflow-y-auto"
+                >
+                  {searchSuggestions.map((hint, i) => {
+                    const isCurrent = searchInput.trim() === hint
+                    const isFocused = i === activeSuggestIdx
+                    return (
                       <button
+                        key={hint}
+                        id={`${suggestListboxId}-opt-${i}`}
+                        role="option"
+                        aria-selected={isFocused || isCurrent}
                         type="button"
+                        onMouseEnter={() => setActiveSuggestIdx(i)}
                         onClick={() => applySearchValue(hint)}
                         className={cn(
                           'w-full px-3 py-1.5 text-left text-xs flex items-center gap-2 transition-colors cursor-pointer',
-                          active
+                          isFocused || isCurrent
                             ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
                             : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
                         )}
                       >
-                        {isStatusHint && (
-                          <span
-                            className={cn(
-                              'h-1.5 w-1.5 rounded-full shrink-0',
-                              hint === '成功' ? 'bg-[var(--status-ok)]' : 'bg-[var(--status-err)]',
-                            )}
-                          />
-                        )}
-                        <span className="truncate">{hint}</span>
+                        <span className="truncate mp-privacy" title={safeTitle(hint)}>
+                          {hint}
+                        </span>
                       </button>
-                    </React.Fragment>
-                  )
-                })}
-              </div>
-            )}
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+
+            <SegmentedControl
+              size="sm"
+              ariaLabel="按状态筛选"
+              value={statusFilter}
+              onValueChange={val => {
+                setStatusFilter(val)
+                setPage(1)
+              }}
+              options={STATUS_FILTER_OPTIONS}
+            />
           </div>
 
-          {/* 右：批量条（选中才显） + 整理队列 + 分组/列表视图 + 更多 */}
+          {/* 右：批量条（选中才显） + 整理队列 + 分组/展开折叠 + 更多 */}
           <div className="flex items-center gap-1.5 flex-wrap">
             {selectedArray.length > 0 && (
               <>
-                <span className="px-2 h-6 rounded-md text-xs font-medium tabular-nums bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center">
-                  已选 {selectedArray.length} 项
+                <span className="px-2 h-6 rounded-md text-xs font-medium tabular-nums bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center gap-1.5">
+                  <span>已选 {selectedArray.length} 项</span>
+                  {otherPageSelectedCount > 0 && (
+                    <span className="text-[11px] opacity-85">含其他页 {otherPageSelectedCount} 项</span>
+                  )}
                 </span>
-                <Button size="xs" variant="ghost" onClick={() => setSelectedIds({})}>
-                  取消全选
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => {
+                    setSelectedIds({})
+                    lastSelectedIdRef.current = null
+                  }}
+                >
+                  清空全部选中
                 </Button>
                 <Button
                   size="xs"
@@ -1260,7 +1638,7 @@ export default function HistoryPage() {
                   <Trash2 className="h-3 w-3" />
                   批量删除
                 </Button>
-                <span className="h-4 w-px bg-[var(--mp-hairline)] mx-1" />
+                <span className="h-4 w-px bg-[var(--border-hairline)] mx-1" />
               </>
             )}
 
@@ -1273,6 +1651,22 @@ export default function HistoryPage() {
                 </span>
               )}
             </Button>
+
+            {groupMode && groupedRows.length > 0 && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={toggleAllGroups}
+                aria-label={allGroupsCollapsed ? '全部展开分组' : '全部折叠分组'}
+              >
+                {allGroupsCollapsed ? (
+                  <ChevronsUpDown className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronsDownUp className="h-3.5 w-3.5" />
+                )}
+                {allGroupsCollapsed ? '全部展开' : '全部折叠'}
+              </Button>
+            )}
 
             <Button
               size="sm"
@@ -1292,7 +1686,7 @@ export default function HistoryPage() {
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
                 <DropdownMenuItem onSelect={() => void historyQ.refetch()}>
-                  <RefreshCw className={cn('h-3.5 w-3.5', historyQ.isFetching && 'animate-spin')} />
+                  <RefreshCw className={cn('h-3.5 w-3.5', historyQ.isFetching && 'animate-spin motion-reduce:animate-none')} />
                   刷新列表
                 </DropdownMenuItem>
                 <DropdownMenuItem onSelect={() => transferNowMut.mutate()}>
@@ -1333,8 +1727,8 @@ export default function HistoryPage() {
             icon={<FolderTree className="h-8 w-8" />}
             title="暂无整理记录"
             action={
-              searchInput ? (
-                <Button size="sm" variant="tonal" onClick={() => applySearchValue('')}>
+              hasActiveFilters ? (
+                <Button size="sm" variant="tonal" onClick={resetAllFilters}>
                   清空搜索条件
                 </Button>
               ) : undefined
@@ -1344,7 +1738,7 @@ export default function HistoryPage() {
           <div className="overflow-x-auto">
             <table className="w-full min-w-[820px] table-fixed border-collapse text-left">
               <thead>
-                <tr className="h-[38px] bg-[var(--surface-recessed)] border-b border-[var(--mp-hairline)] text-[12px] font-medium text-[var(--fg-muted)]">
+                <tr className="h-[38px] bg-[var(--surface-recessed)] border-b border-[var(--border-hairline)] text-[12px] font-medium text-[var(--fg-muted)]">
                   <th className="w-[44px] pl-4 pr-2">
                     <Checkbox checked={allRowsSelected} onCheckedChange={toggleAllSelect} aria-label="全选本页记录" />
                   </th>
@@ -1369,7 +1763,7 @@ export default function HistoryPage() {
                       const groupAllSelected = group.items.every(i => Boolean(selectedIds[i.id]))
                       return (
                         <React.Fragment key={group.title}>
-                          <tr className="bg-[var(--surface-recessed)] border-b border-[var(--mp-hairline)]">
+                          <tr className="bg-[var(--surface-recessed)] border-b border-[var(--border-hairline)]">
                             <td colSpan={5} className="px-4 py-2">
                               <div className="flex items-center gap-2.5">
                                 <button
@@ -1380,7 +1774,7 @@ export default function HistoryPage() {
                                   title={collapsed ? `展开 ${group.title}` : `收起 ${group.title}`}
                                   aria-label={collapsed ? `展开 ${group.title}` : `收起 ${group.title}`}
                                   aria-expanded={!collapsed}
-                                  className="h-6 w-6 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
+                                  className="h-6 w-6 mp-touch-target rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] cursor-pointer"
                                 >
                                   {collapsed ? (
                                     <ChevronRight className="h-3.5 w-3.5" />
@@ -1393,20 +1787,28 @@ export default function HistoryPage() {
                                   onCheckedChange={() => toggleGroupSelect(group.items)}
                                   aria-label={`选择分组 ${group.title} 全部记录`}
                                 />
-                                <span className="text-[13px] font-semibold text-[var(--fg-primary)]">
+                                <span
+                                  className="text-[13px] font-semibold text-[var(--fg-primary)] mp-privacy"
+                                  title={safeTitle(group.title)}
+                                >
                                   {group.title}
                                 </span>
                                 <span className="px-1.5 h-[18px] rounded-full text-[11px] font-medium tabular-nums bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] inline-flex items-center">
                                   {group.items.length}
                                 </span>
+                                {group.failedCount > 0 && (
+                                  <span className="px-1.5 h-[18px] rounded-full text-[11px] font-medium tabular-nums bg-[var(--status-err-soft)] text-[var(--status-err)] inline-flex items-center">
+                                    {group.failedCount} 失败
+                                  </span>
+                                )}
                               </div>
                             </td>
                           </tr>
-                          {!collapsed && group.items.map((item, idx) => renderDesktopRow(item, idx))}
+                          {!collapsed && group.items.map(item => renderDesktopRow(item))}
                         </React.Fragment>
                       )
                     })
-                  : rows.map((item, idx) => renderDesktopRow(item, idx))}
+                  : rows.map(item => renderDesktopRow(item))}
               </tbody>
             </table>
           </div>
@@ -1414,7 +1816,7 @@ export default function HistoryPage() {
 
         {/* 底部分页栏（空数据时隐藏；1:1 复刻老版完整数字分页条） */}
         {total > 0 && (
-          <div className="px-4 py-2 border-t border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--fg-secondary)]">
+          <div className="px-4 py-2 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--fg-secondary)]">
             <div className="flex items-center gap-3">
               <div className="w-[96px]">
                 <Select
@@ -1430,6 +1832,7 @@ export default function HistoryPage() {
                     { value: '500', label: '500 条/页' },
                     { value: '1000', label: '1000 条/页' },
                   ]}
+                  aria-label="每页显示条数"
                   className="h-[30px] text-xs"
                 />
               </div>
@@ -1445,7 +1848,7 @@ export default function HistoryPage() {
                 onClick={() => setPage(1)}
                 title="首页"
                 aria-label="首页"
-                className="h-7 w-7 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+                className="h-7 w-7 mp-touch-target rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
               >
                 <ChevronsLeft className="h-3.5 w-3.5" />
               </button>
@@ -1455,7 +1858,7 @@ export default function HistoryPage() {
                 onClick={() => setPage(p => Math.max(1, p - 1))}
                 title="上一页"
                 aria-label="上一页"
-                className="h-7 w-7 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+                className="h-7 w-7 mp-touch-target rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
               >
                 <ChevronLeft className="h-3.5 w-3.5" />
               </button>
@@ -1468,7 +1871,7 @@ export default function HistoryPage() {
                     onClick={() => setPage(p)}
                     aria-current={p === page ? 'page' : undefined}
                     className={cn(
-                      'min-w-7 h-7 px-1.5 rounded-[6px] text-xs tabular-nums inline-flex items-center justify-center transition-colors cursor-pointer',
+                      'min-w-7 h-7 mp-touch-target px-1.5 rounded-[6px] text-xs tabular-nums inline-flex items-center justify-center focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] transition-colors cursor-pointer',
                       p === page
                         ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
                         : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
@@ -1492,7 +1895,7 @@ export default function HistoryPage() {
                 onClick={() => setPage(p => Math.min(totalPages, p + 1))}
                 title="下一页"
                 aria-label="下一页"
-                className="h-7 w-7 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+                className="h-7 w-7 mp-touch-target rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
               >
                 <ChevronRight className="h-3.5 w-3.5" />
               </button>
@@ -1502,7 +1905,7 @@ export default function HistoryPage() {
                 onClick={() => setPage(totalPages)}
                 title="尾页"
                 aria-label="尾页"
-                className="h-7 w-7 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
+                className="h-7 w-7 mp-touch-target rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
               >
                 <ChevronsRight className="h-3.5 w-3.5" />
               </button>
@@ -1511,12 +1914,13 @@ export default function HistoryPage() {
         )}
       </div>
 
-      {/* ==================== 移动端（<md）：竖海报卡片流 ==================== */}
+      {/* ==================== 移动端（<md）：紧凑卡片流 ==================== */}
       <div className="md:hidden space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="relative flex-1">
             <Search className="h-3.5 w-3.5 text-[var(--fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <Input
+              ref={mobileSearchInputRef}
               value={searchInput}
               onChange={e => setSearchInput(e.target.value)}
               placeholder="搜索 (支持 * ? 通配符)"
@@ -1528,7 +1932,7 @@ export default function HistoryPage() {
                 type="button"
                 onClick={() => applySearchValue('')}
                 aria-label="清空搜索"
-                className="h-10 w-10 rounded absolute right-0 top-1/2 -translate-y-1/2 inline-flex items-center justify-center text-[var(--fg-muted)] cursor-pointer"
+                className="h-10 w-10 rounded absolute right-0 top-1/2 -translate-y-1/2 inline-flex items-center justify-center text-[var(--fg-muted)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] cursor-pointer"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -1540,11 +1944,28 @@ export default function HistoryPage() {
               size="icon"
               variant="secondary"
               className="h-10 w-10"
+              onClick={() => void historyQ.refetch()}
+              title="刷新列表"
+              aria-label="刷新列表"
+            >
+              <RefreshCw className={cn('h-4 w-4', historyQ.isFetching && 'animate-spin motion-reduce:animate-none')} />
+            </Button>
+            <Button
+              size="icon"
+              variant="secondary"
+              className="h-10 w-10 relative"
               onClick={() => setQueueOpen(true)}
               title="整理队列"
-              aria-label="打开整理队列"
+              aria-label={
+                activeQueueItems.length > 0 ? `打开整理队列（${activeQueueItems.length} 项进行中）` : '打开整理队列'
+              }
             >
               <Hourglass className="h-4 w-4" />
+              {activeQueueItems.length > 0 && (
+                <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[var(--accent-primary)] text-[var(--accent-fg)] text-[11px] font-semibold tabular-nums inline-flex items-center justify-center leading-none">
+                  {activeQueueItems.length}
+                </span>
+              )}
             </Button>
             <Button
               size="icon"
@@ -1553,6 +1974,7 @@ export default function HistoryPage() {
               onClick={() => {
                 setMobileBatchMode(prev => !prev)
                 setSelectedIds({})
+                lastSelectedIdRef.current = null
               }}
               title="批量选择"
               aria-label={mobileBatchMode ? '退出批量选择' : '进入批量选择'}
@@ -1563,14 +1985,61 @@ export default function HistoryPage() {
           </div>
         </div>
 
-        {mobileBatchMode && selectedArray.length > 0 && (
-          <div className="mp-batch-bar flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-[var(--fg-primary)]">已选 {selectedArray.length} 项</span>
-            <div className="flex items-center gap-1.5">
-              <Button size="xs" variant="secondary" onClick={() => setReorganizeTargets(selectedArray)}>
+        {/* 移动端独立状态分段筛选 */}
+        <SegmentedControl
+          size="sm"
+          fullWidth
+          ariaLabel="移动端按状态筛选"
+          value={statusFilter}
+          onValueChange={val => {
+            setStatusFilter(val)
+            setPage(1)
+          }}
+          options={STATUS_FILTER_OPTIONS}
+        />
+
+        {mobileBatchMode && (
+          <div className="mp-batch-bar flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <span className="text-xs font-medium text-[var(--fg-primary)] tabular-nums">
+                已选 {selectedArray.length} 项
+              </span>
+              {otherPageSelectedCount > 0 && (
+                <span className="text-[11px] text-[var(--accent-text)] tabular-nums">
+                  含其他页 {otherPageSelectedCount} 项
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button size="xs" variant="ghost" disabled={rows.length === 0} onClick={toggleAllSelect}>
+                {allRowsSelected ? '取消本页' : '全选本页'}
+              </Button>
+              {selectedArray.length > 0 && (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => {
+                    setSelectedIds({})
+                    lastSelectedIdRef.current = null
+                  }}
+                >
+                  清空全部选中
+                </Button>
+              )}
+              <Button
+                size="xs"
+                variant="secondary"
+                disabled={selectedArray.length === 0}
+                onClick={() => setReorganizeTargets(selectedArray)}
+              >
                 重新整理
               </Button>
-              <Button size="xs" variant="danger" onClick={() => setDeleteTargets(selectedArray)}>
+              <Button
+                size="xs"
+                variant="danger"
+                disabled={selectedArray.length === 0}
+                onClick={() => setDeleteTargets(selectedArray)}
+              >
                 删除
               </Button>
             </div>
@@ -1592,7 +2061,17 @@ export default function HistoryPage() {
           />
         ) : rows.length === 0 && visibleActiveQueueItems.length === 0 ? (
           <div className="mp-card">
-            <EmptyState icon={<FolderTree className="h-7 w-7" />} title="暂无整理记录" />
+            <EmptyState
+              icon={<FolderTree className="h-7 w-7" />}
+              title="暂无整理记录"
+              action={
+                hasActiveFilters ? (
+                  <Button size="sm" variant="tonal" onClick={resetAllFilters}>
+                    清空搜索条件
+                  </Button>
+                ) : undefined
+              }
+            />
           </div>
         ) : (
           <div className="space-y-2.5">
@@ -1621,6 +2100,13 @@ export default function HistoryPage() {
               const episodeMeta = getSeasonEpisodeTagMeta(synthItem)
               const destName = splitPathDirAndName(qItem.dest || qItem.src).name
               const isBusy = queueBusyKey === qItem.key
+              const metricPrefix = [
+                speedText,
+                etaText ? `剩余 ${etaText}` : '',
+                qItem.total_parts ? `分片 ${qItem.part_num || 0}/${qItem.total_parts}` : '',
+              ]
+                .filter(Boolean)
+                .join(' · ')
               return (
                 <div
                   key={`m-active-${qItem.key}`}
@@ -1629,7 +2115,9 @@ export default function HistoryPage() {
                   <div className="grid grid-cols-[1fr_auto] gap-2.5 items-start">
                     <div className="min-w-0">
                       <div className="text-[13.5px] font-semibold text-[var(--fg-primary)] leading-[1.4] break-words [overflow-wrap:anywhere]">
-                        <span>{qItem.title || destName || '整理中'}</span>
+                        <span className="mp-privacy" title={safeTitle(qItem.title || destName)}>
+                          {qItem.title || destName || '整理中'}
+                        </span>
                         {episodeMeta.full && (
                           <span
                             title={episodeMeta.full}
@@ -1649,7 +2137,7 @@ export default function HistoryPage() {
                           </span>
                         )}
                         {totalBytes > 0 && (
-                          <span className="text-[11.5px] text-[var(--fg-muted)] tabular-nums">
+                          <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">
                             {isUploading
                               ? `${formatBytes(uploadedBytes, 1)} / ${formatBytes(totalBytes, 1)}`
                               : formatBytes(totalBytes, 2)}
@@ -1658,11 +2146,12 @@ export default function HistoryPage() {
                       </div>
                     </div>
                     {(qItem.can_force_upload || qItem.can_cancel) && (
-                      <div className="flex items-center gap-1">
+                      <div className="flex items-center gap-2">
                         {qItem.can_force_upload && (
                           <Button
                             size="xs"
                             variant="secondary"
+                            className="mp-touch-target"
                             disabled={isBusy}
                             onClick={() => forceUploadMut.mutate(qItem.key)}
                           >
@@ -1674,8 +2163,8 @@ export default function HistoryPage() {
                             size="xs"
                             variant="ghost"
                             disabled={isBusy}
-                            onClick={() => cancelMut.mutate(qItem.key)}
-                            className="text-[var(--fg-muted)] hover:text-[var(--status-err)]"
+                            onClick={() => setCancelQueueTarget(qItem)}
+                            className="mp-touch-target text-[var(--fg-muted)] hover:text-[var(--status-err)]"
                           >
                             取消
                           </Button>
@@ -1683,27 +2172,41 @@ export default function HistoryPage() {
                       </div>
                     )}
                   </div>
-                  <div className="h-[3px] w-full rounded-full bg-[var(--surface-recessed)] overflow-hidden">
+                  <div
+                    role="progressbar"
+                    aria-valuenow={Math.round(pct)}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-label={`${qItem.title || '整理任务'} 进度`}
+                    className="h-[3px] w-full rounded-full bg-[var(--surface-recessed)] overflow-hidden"
+                  >
                     {isChecking ? (
-                      <div className="h-full w-1/3 rounded-full bg-[var(--status-info)]/80 animate-pulse" />
+                      <div className="h-full w-1/3 rounded-full bg-[var(--status-info)]/80 animate-pulse motion-reduce:animate-none" />
                     ) : isWaiting ? (
                       <div className="h-full w-full rounded-full bg-[var(--status-warn)]/35" />
                     ) : (
                       <div
-                        className="h-full rounded-full bg-[var(--accent-primary)] transition-[width] duration-300 ease-out"
+                        className={cn(
+                          'h-full rounded-full transition-[width] duration-300 ease-out',
+                          qItem.state === 'completing' ? 'bg-[var(--status-ok)]' : 'bg-[var(--accent-primary)]',
+                        )}
                         style={{ width: `${Math.max(pct, isUploading ? 2 : 0)}%` }}
                       />
                     )}
                   </div>
-                  <div className="text-[11.5px] text-[var(--fg-muted)] tabular-nums truncate">
-                    {[speedText, etaText ? `剩余 ${etaText}` : '', qItem.total_parts ? `分片 ${qItem.part_num || 0}/${qItem.total_parts}` : '', destName]
-                      .filter(Boolean)
-                      .join(' · ')}
+                  <div className="text-[11px] text-[var(--fg-muted)] tabular-nums truncate">
+                    {metricPrefix && <span>{metricPrefix}</span>}
+                    {metricPrefix && destName && <span> · </span>}
+                    {destName && (
+                      <span className="mp-privacy" title={safeTitle(qItem.dest || qItem.src)}>
+                        {destName}
+                      </span>
+                    )}
                   </div>
                 </div>
               )
             })}
-            {rows.map((item, idx) => {
+            {rows.map(item => {
               const checked = Boolean(selectedIds[item.id])
               const expanded = Boolean(mobileExpandedPaths[item.id])
               const isTv = isTvItem(item)
@@ -1714,12 +2217,15 @@ export default function HistoryPage() {
               const srcName = splitPathDirAndName(item.src).name
               const destName = splitPathDirAndName(item.dest).name
               const itemLabel = item.title || srcName || `记录 #${item.id}`
+              const mobileCheckboxId = `history-mobile-select-${item.id}`
               return (
                 <div key={item.id} className="mp-card p-3 space-y-2.5">
                   <div className="grid grid-cols-[1fr_40px] gap-2.5 items-start">
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[13.5px] font-semibold text-[var(--fg-primary)] leading-[1.4] break-words">
-                        <span className="min-w-0">{item.title || '未识别'}</span>
+                        <span className="min-w-0 mp-privacy" title={safeTitle(item.title)}>
+                          {item.title || '未识别'}
+                        </span>
                         {episodeMeta.full && (
                           <span
                             title={episodeMeta.full}
@@ -1738,7 +2244,7 @@ export default function HistoryPage() {
                             {qualityTag}
                           </span>
                         )}
-                        <span className="text-[11.5px] text-[var(--fg-muted)] truncate tabular-nums">
+                        <span className="text-[11px] text-[var(--fg-muted)] truncate tabular-nums">
                           {[item.category, item.year].filter(Boolean).join(' · ') || '—'}
                         </span>
                       </div>
@@ -1746,11 +2252,15 @@ export default function HistoryPage() {
 
                     <div className="flex justify-end">
                       {mobileBatchMode ? (
-                        <label className="h-10 w-10 -mt-2 -mr-2 inline-flex items-center justify-center cursor-pointer">
+                        <label
+                          htmlFor={mobileCheckboxId}
+                          className="h-10 w-10 -mt-2 -mr-2 inline-flex items-center justify-center cursor-pointer"
+                        >
                           <Checkbox
+                            id={mobileCheckboxId}
                             checked={checked}
                             aria-label={`选择 ${itemLabel}`}
-                            onCheckedChange={() => toggleRowSelect(item, idx, false)}
+                            onCheckedChange={() => toggleRowSelect(item, false)}
                           />
                         </label>
                       ) : (
@@ -1760,7 +2270,7 @@ export default function HistoryPage() {
                               type="button"
                               title="更多操作"
                               aria-label={`更多操作：${itemLabel}`}
-                              className="h-10 w-10 -mt-2 -mr-2 rounded-lg inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] cursor-pointer"
+                              className="h-10 w-10 -mt-2 -mr-2 rounded-lg inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] cursor-pointer"
                             >
                               <MoreVertical className="h-4 w-4" />
                             </button>
@@ -1781,7 +2291,7 @@ export default function HistoryPage() {
                                 }
                               >
                                 <ScrollText className="h-3.5 w-3.5" />
-                                查看日志
+                                查看失败日志
                               </DropdownMenuItem>
                             )}
                             <DropdownMenuSeparator />
@@ -1795,7 +2305,7 @@ export default function HistoryPage() {
                     </div>
                   </div>
 
-                  {/* 中段路径凹槽（次要信息：默认仅文件名，点击展开完整路径与云盘/STRM 路径） */}
+                  {/* 中段路径凹槽（次要信息：默认仅文件名，点击展开完整路径与云盘/STRM 路径，支持一键复制） */}
                   <div
                     role="button"
                     tabIndex={0}
@@ -1810,21 +2320,35 @@ export default function HistoryPage() {
                         setMobileExpandedPaths(prev => ({ ...prev, [item.id]: !expanded }))
                       }
                     }}
-                    className="mp-well p-2.5 space-y-1.5 text-[11.5px] cursor-pointer"
+                    className="mp-well p-2.5 space-y-1.5 text-xs cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)]"
                   >
                     <div className="flex items-start gap-1.5 min-w-0">
                       <span className="px-1.5 py-[1px] rounded text-[11px] bg-[var(--bg-surface)] text-[var(--fg-secondary)] shrink-0">
                         {getStorageLabel(item.src_storage)}
                       </span>
                       <span
-                        title={item.src}
+                        title={safeTitle(item.src)}
                         className={cn(
-                          'min-w-0 text-[var(--fg-secondary)] mp-privacy',
+                          'flex-1 min-w-0 text-[var(--fg-secondary)] mp-privacy',
                           expanded ? 'break-words [overflow-wrap:anywhere]' : 'truncate',
                         )}
                       >
                         {(expanded ? item.src : srcName) || '—'}
                       </span>
+                      {item.src && (
+                        <button
+                          type="button"
+                          onClick={e => {
+                            e.stopPropagation()
+                            copyText(item.src || '', '源路径')
+                          }}
+                          title="复制源路径"
+                          aria-label="复制源路径"
+                          className="h-5 w-5 mp-touch-target rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] shrink-0 cursor-pointer"
+                        >
+                          <Copy className="h-3 w-3" />
+                        </button>
+                      )}
                     </div>
                     <div className="pl-2 text-[var(--fg-muted)]">
                       <ArrowDown className="h-3 w-3" />
@@ -1834,30 +2358,103 @@ export default function HistoryPage() {
                         {getStorageLabel(item.dest_storage)}
                       </span>
                       <span
-                        title={item.dest}
+                        title={safeTitle(item.dest)}
                         className={cn(
-                          'min-w-0 text-[var(--fg-primary)] font-medium mp-privacy',
+                          'flex-1 min-w-0 text-[var(--fg-primary)] font-medium mp-privacy',
                           expanded ? 'break-words [overflow-wrap:anywhere]' : 'truncate',
                         )}
                       >
                         {(expanded ? item.dest : destName) || '—'}
                       </span>
+                      {item.dest && (
+                        <button
+                          type="button"
+                          onClick={e => {
+                            e.stopPropagation()
+                            copyText(item.dest || '', '目标路径')
+                          }}
+                          title="复制目标路径"
+                          aria-label="复制目标路径"
+                          className="h-5 w-5 mp-touch-target rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] shrink-0 cursor-pointer"
+                        >
+                          <Copy className="h-3 w-3" />
+                        </button>
+                      )}
                     </div>
                     {expanded && item.cloud_path && item.cloud_path !== item.dest && (
-                      <div className="pt-1 border-t border-[var(--mp-hairline)] text-[var(--status-info)] break-words [overflow-wrap:anywhere] mp-privacy">
-                        云盘：{item.cloud_path}
+                      <div className="pt-1 border-t border-[var(--border-hairline)] flex items-start justify-between gap-1.5 text-[var(--status-info)]">
+                        <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] mp-privacy" title={safeTitle(item.cloud_path)}>
+                          云盘：{item.cloud_path}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={e => {
+                            e.stopPropagation()
+                            copyText(item.cloud_path || '', '云盘路径')
+                          }}
+                          title="复制云盘路径"
+                          aria-label="复制云盘路径"
+                          className="h-5 w-5 mp-touch-target rounded inline-flex items-center justify-center text-[var(--status-info)] hover:bg-[var(--status-info-soft)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] shrink-0 cursor-pointer"
+                        >
+                          <Copy className="h-3 w-3" />
+                        </button>
                       </div>
                     )}
                     {expanded && item.strm_path && (
-                      <div className="pt-1 border-t border-[var(--mp-hairline)] text-[var(--fg-secondary)] break-words [overflow-wrap:anywhere]">
-                        STRM：{item.strm_path}
+                      <div className="pt-1 border-t border-[var(--border-hairline)] flex items-start justify-between gap-1.5 text-[var(--fg-secondary)]">
+                        <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] mp-privacy" title={safeTitle(item.strm_path)}>
+                          STRM：{item.strm_path}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={e => {
+                            e.stopPropagation()
+                            copyText(item.strm_path || '', 'STRM 路径')
+                          }}
+                          title="复制 STRM 路径"
+                          aria-label="复制 STRM 路径"
+                          className="h-5 w-5 mp-touch-target rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] shrink-0 cursor-pointer"
+                        >
+                          <Copy className="h-3 w-3" />
+                        </button>
                       </div>
                     )}
                   </div>
 
                   {!item.status && item.errmsg && (
-                    <div className="rounded-lg bg-[var(--status-err-soft)] px-2.5 py-1.5 text-[11.5px] text-[var(--status-err)]">
-                      {item.errmsg}
+                    <div className="rounded-lg bg-[var(--status-err-soft)] px-2.5 py-2 space-y-1.5 text-xs text-[var(--status-err)]">
+                      <div className="break-words [overflow-wrap:anywhere] mp-privacy" title={safeTitle(item.errmsg)}>
+                        {item.errmsg}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            openLogModal({
+                              scope: 'transfer',
+                              traceId: item.trace_id || undefined,
+                              search: item.trace_id ? undefined : item.title || item.src,
+                            })
+                          }
+                          className="h-7 px-2 rounded text-[11px] font-medium bg-[var(--status-err)]/12 text-[var(--status-err)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--status-err)] cursor-pointer"
+                        >
+                          查看失败日志
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setReorganizeTargets([item])}
+                          className="h-7 px-2 rounded text-[11px] font-medium bg-[var(--status-err)]/12 text-[var(--status-err)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--status-err)] cursor-pointer"
+                        >
+                          重新整理
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => copyText(item.errmsg || '', '错误信息')}
+                          className="h-7 px-2 rounded text-[11px] font-medium bg-[var(--status-err)]/12 text-[var(--status-err)] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--status-err)] cursor-pointer"
+                        >
+                          复制错误
+                        </button>
+                      </div>
                     </div>
                   )}
 
@@ -1876,7 +2473,7 @@ export default function HistoryPage() {
                         {getModeLabel(item.mode)}
                       </Badge>
                     </div>
-                    <span className="text-[11.5px] text-[var(--fg-muted)] tabular-nums">
+                    <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">
                       {fileSize > 0 ? `${formatBytes(fileSize, 2)} · ` : ''}
                       {timeMeta.compact}
                     </span>
@@ -1914,7 +2511,7 @@ export default function HistoryPage() {
         )}
       </div>
 
-      {/* 重新设计的「删除整理记录」确认面板：摘要预览 + 正交范围开关 + 动态确认防误删 */}
+      {/* 重新设计的「删除整理记录」确认面板：摘要预览 + 无框凹槽范围开关 + 高危防错确认 + 可控批量进度 */}
       <Dialog
         open={deleteTargets.length > 0}
         onOpenChange={open => (!open && !deleteMut.isPending ? setDeleteTargets([]) : undefined)}
@@ -1924,6 +2521,8 @@ export default function HistoryPage() {
             const willDeleteSrc = deleteSrcChecked && deleteSummary.srcCount > 0
             const willDeleteDest = deleteDestChecked && deleteSummary.destCount > 0
             const isDestructiveFileOp = willDeleteSrc || willDeleteDest
+            const needsExtraConfirm =
+              isDestructiveFileOp && (deleteTargets.length >= 5 || (willDeleteSrc && willDeleteDest))
             const singleItem = deleteTargets.length === 1 ? deleteTargets[0] : null
             const singleEpTag = singleItem ? getSeasonEpisodeTag(singleItem) : ''
             const confirmLabel =
@@ -1942,6 +2541,26 @@ export default function HistoryPage() {
                   : willDeleteDest
                     ? 'dest'
                     : 'record'
+            const destDetailParts: string[] = []
+            if (deleteSummary.cloudDestCount > 0) {
+              destDetailParts.push(`含 ${deleteSummary.cloudDestCount} 个 115 云盘远端文件`)
+            }
+            if (deleteSummary.localDestCount > 0) {
+              destDetailParts.push(`${deleteSummary.localDestCount} 个本地媒体库目标文件`)
+            }
+            if (deleteSummary.strmCount > 0) {
+              destDetailParts.push(`${deleteSummary.strmCount} 个本地 .strm 文件`)
+            }
+            const destDetailText =
+              deleteSummary.destCount === 0
+                ? '所选记录无已入库的目标文件'
+                : destDetailParts.length > 0
+                  ? `同步删除：${destDetailParts.join('、')}`
+                  : '移除整理后的媒体库目标文件'
+            const deleteProgressPct =
+              deleteProgress && deleteProgress.total > 0
+                ? Math.min(100, Math.round((deleteProgress.current / deleteProgress.total) * 100))
+                : 0
 
             return (
               <>
@@ -1960,9 +2579,17 @@ export default function HistoryPage() {
                     <div className="min-w-0 flex-1">
                       <DialogTitle>删除整理记录</DialogTitle>
                       <DialogDescription className="mt-0.5 tabular-nums">
-                        {singleItem
-                          ? `${singleItem.title || splitPathDirAndName(singleItem.src).name || '未识别条目'}${singleEpTag ? ` ${singleEpTag}` : ''}${deleteSummary.totalBytes > 0 ? ` · ${formatBytes(deleteSummary.totalBytes, 2)}` : ''}`
-                          : `已选 ${deleteTargets.length} 条记录${deleteSummary.totalBytes > 0 ? ` · 合计 ${formatBytes(deleteSummary.totalBytes, 2)}` : ''}`}
+                        {singleItem ? (
+                          <>
+                            <span className="mp-privacy">
+                              {singleItem.title || splitPathDirAndName(singleItem.src).name || '未识别条目'}
+                            </span>
+                            {singleEpTag ? ` ${singleEpTag}` : ''}
+                            {deleteSummary.totalBytes > 0 ? ` · ${formatBytes(deleteSummary.totalBytes, 2)}` : ''}
+                          </>
+                        ) : (
+                          `已选 ${deleteTargets.length} 条记录${deleteSummary.totalBytes > 0 ? ` · 合计 ${formatBytes(deleteSummary.totalBytes, 2)}` : ''}`
+                        )}
                       </DialogDescription>
                     </div>
                   </div>
@@ -1970,7 +2597,7 @@ export default function HistoryPage() {
 
                 <DialogBody className="space-y-3.5">
                   {/* 区块 1：受影响对象紧凑摘要 */}
-                  <div className="rounded-xl bg-[var(--surface-recessed)]/70 px-3.5 py-2.5 text-xs space-y-1.5">
+                  <div className="mp-well px-3.5 py-2.5 text-xs space-y-1.5">
                     {singleItem ? (
                       <>
                         {singleItem.src && (
@@ -1979,8 +2606,8 @@ export default function HistoryPage() {
                               源 · {getStorageLabel(singleItem.src_storage)}
                             </span>
                             <span
-                              className="font-mono text-[11.5px] text-[var(--fg-secondary)] break-words [overflow-wrap:anywhere] mp-privacy"
-                              title={singleItem.src}
+                              className="font-mono text-xs text-[var(--fg-secondary)] break-words [overflow-wrap:anywhere] mp-privacy"
+                              title={safeTitle(singleItem.src)}
                             >
                               {splitPathDirAndName(singleItem.src).name || singleItem.src}
                             </span>
@@ -1992,8 +2619,8 @@ export default function HistoryPage() {
                               库 · {getStorageLabel(singleItem.dest_storage)}
                             </span>
                             <span
-                              className="font-mono text-[11.5px] text-[var(--fg-primary)] break-words [overflow-wrap:anywhere] mp-privacy"
-                              title={singleItem.dest || singleItem.cloud_path || ''}
+                              className="font-mono text-xs text-[var(--fg-primary)] break-words [overflow-wrap:anywhere] mp-privacy"
+                              title={safeTitle(singleItem.dest || singleItem.cloud_path)}
                             >
                               {splitPathDirAndName(singleItem.dest || singleItem.cloud_path).name ||
                                 singleItem.dest ||
@@ -2007,8 +2634,8 @@ export default function HistoryPage() {
                               STRM
                             </span>
                             <span
-                              className="font-mono text-[11px] text-[var(--fg-muted)] truncate"
-                              title={singleItem.strm_path}
+                              className="font-mono text-[11px] text-[var(--fg-muted)] truncate mp-privacy"
+                              title={safeTitle(singleItem.strm_path)}
                             >
                               {splitPathDirAndName(singleItem.strm_path).name || singleItem.strm_path}
                             </span>
@@ -2028,7 +2655,10 @@ export default function HistoryPage() {
                                     it.status ? 'bg-[var(--status-ok)]' : 'bg-[var(--status-err)]',
                                   )}
                                 />
-                                <span className="text-[var(--fg-primary)] font-medium truncate">
+                                <span
+                                  className="text-[var(--fg-primary)] font-medium truncate mp-privacy"
+                                  title={safeTitle(it.title || it.src)}
+                                >
                                   {it.title || splitPathDirAndName(it.src).name || '未识别条目'}
                                   {ep ? ` ${ep}` : ''}
                                 </span>
@@ -2048,8 +2678,8 @@ export default function HistoryPage() {
                     )}
                   </div>
 
-                  {/* 区块 2：删除范围（单容器细分割，默认仅删历史记录，物理文件需显式开启） */}
-                  <div className="rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] overflow-hidden divide-y divide-[var(--border-hairline)]">
+                  {/* 区块 2：删除范围（无框凹槽 + 发丝分割，杜绝子卡片套娃；默认仅删历史记录） */}
+                  <div className="mp-well overflow-hidden divide-y divide-[var(--border-hairline)]">
                     {/* 固定项：历史记录 */}
                     <div className="px-3.5 py-2.5 flex items-center justify-between gap-3">
                       <div className="flex items-center gap-2.5 min-w-0">
@@ -2066,7 +2696,7 @@ export default function HistoryPage() {
                       </span>
                     </div>
 
-                    {/* 可选项 1：同时删除源文件（纯布局容器，由 Switch 唯一承担键盘焦点，消除双焦点嵌套） */}
+                    {/* 可选项 1：同时删除源文件（纯布局容器，由 Switch 唯一承担键盘焦点） */}
                     <div
                       onClick={() => {
                         if (deleteSummary.srcCount > 0 && !deleteMut.isPending) {
@@ -2093,7 +2723,7 @@ export default function HistoryPage() {
                           <HardDrive className="h-3.5 w-3.5" />
                         </span>
                         <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-1.5 flex-wrap">
                             <span className="text-[13px] font-medium text-[var(--fg-primary)]">同时删除源文件</span>
                             {deleteSummary.srcCount > 0 && (
                               <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
@@ -2118,7 +2748,7 @@ export default function HistoryPage() {
                       </div>
                     </div>
 
-                    {/* 可选项 2：同时删除媒体库文件（纯布局容器，由 Switch 唯一承担键盘焦点） */}
+                    {/* 可选项 2：同时删除媒体库文件（显式区分 115 云盘远端文件与本地 .strm / 媒体库目标文件） */}
                     <div
                       onClick={() => {
                         if (deleteSummary.destCount > 0 && !deleteMut.isPending) {
@@ -2142,24 +2772,27 @@ export default function HistoryPage() {
                               : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
                           )}
                         >
-                          <FolderOpen className="h-3.5 w-3.5" />
+                          {deleteSummary.cloudDestCount > 0 ? (
+                            <Cloud className="h-3.5 w-3.5" />
+                          ) : (
+                            <FolderOpen className="h-3.5 w-3.5" />
+                          )}
                         </span>
                         <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-1.5 flex-wrap">
                             <span className="text-[13px] font-medium text-[var(--fg-primary)]">同时删除媒体库文件</span>
                             {deleteSummary.destCount > 0 && (
                               <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
                                 {deleteSummary.destStorageText} · {deleteSummary.destCount} 项
                               </span>
                             )}
+                            {deleteSummary.cloudDestCount > 0 && (
+                              <span className="px-1.5 py-[1px] rounded text-[11px] font-medium tabular-nums bg-[var(--status-info-soft)] text-[var(--status-info)]">
+                                含 {deleteSummary.cloudDestCount} 个 115 云盘远端文件
+                              </span>
+                            )}
                           </div>
-                          <div className="text-[11px] text-[var(--fg-muted)]">
-                            {deleteSummary.destCount === 0
-                              ? '所选记录无已入库的目标文件'
-                              : deleteSummary.strmCount > 0
-                                ? `同步删除目标文件与 ${deleteSummary.strmCount} 个 .strm 文件`
-                                : '移除整理后的媒体库目标文件'}
-                          </div>
+                          <div className="text-[11px] text-[var(--fg-muted)] tabular-nums">{destDetailText}</div>
                         </div>
                       </div>
                       <div onClick={e => e.stopPropagation()}>
@@ -2175,51 +2808,107 @@ export default function HistoryPage() {
 
                   {/* 开启物理/云端删除时才显现的克制高危警示条 */}
                   {isDestructiveFileOp && (
-                    <div className="rounded-lg bg-[var(--status-err-soft)] px-3 py-2 flex items-center gap-2 text-[11.5px] text-[var(--status-err)]">
-                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                      <span>
-                        物理或云端文件删除后无法恢复，请确认无保种或播放依赖后再执行。
+                    <div className="rounded-lg bg-[var(--status-err-soft)] px-3 py-2 flex items-start gap-2 text-xs text-[var(--status-err)]">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                      <span className="tabular-nums">
+                        {willDeleteDest && deleteSummary.cloudDestCount > 0
+                          ? `将同步删除 ${deleteSummary.cloudDestCount} 个 115 云盘远端文件，物理或云端文件删除后无法恢复，请确认无保种或播放依赖后再执行。`
+                          : '物理或云端文件删除后无法恢复，请确认无保种或播放依赖后再执行。'}
                       </span>
+                    </div>
+                  )}
+
+                  {/* 批量高危（≥5 条）或源+目标双删强制二次确认勾选 */}
+                  {needsExtraConfirm && (
+                    <div className="flex items-center gap-2 px-1">
+                      <Checkbox
+                        id={deleteAckCheckboxId}
+                        checked={deleteConfirmAck}
+                        disabled={deleteMut.isPending}
+                        onCheckedChange={v => setDeleteConfirmAck(v === true)}
+                      />
+                      <label
+                        htmlFor={deleteAckCheckboxId}
+                        className="text-xs text-[var(--fg-primary)] cursor-pointer select-none"
+                      >
+                        我已知晓上述文件将被删除且无法恢复
+                      </label>
+                    </div>
+                  )}
+
+                  {/* 批量串行删除实时进度条 */}
+                  {deleteMut.isPending && deleteProgress && (
+                    <div className="mp-well px-3.5 py-2.5 space-y-2">
+                      <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
+                        <span className="font-medium text-[var(--fg-primary)]">
+                          正在删除 {deleteProgress.current} / {deleteProgress.total}
+                        </span>
+                        <span className="text-[11px] text-[var(--fg-muted)]">
+                          成功 {deleteProgress.okCount}
+                          {deleteProgress.failCount > 0 ? ` · 失败 ${deleteProgress.failCount}` : ''}
+                        </span>
+                      </div>
+                      <div
+                        role="progressbar"
+                        aria-valuenow={deleteProgressPct}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-label="批量删除进度"
+                        className="h-1.5 w-full rounded-full bg-[var(--surface-recessed)] overflow-hidden"
+                      >
+                        <div
+                          className="h-full rounded-full bg-[var(--status-err)] transition-[width] duration-200 ease-out"
+                          style={{ width: `${Math.max(deleteProgressPct, 4)}%` }}
+                        />
+                      </div>
                     </div>
                   )}
                 </DialogBody>
 
                 <DialogFooter className="justify-between">
                   <div>
-                    {(deleteSummary.srcCount > 0 || deleteSummary.destCount > 0) && (
+                    {isDestructiveFileOp && !deleteMut.isPending && (
                       <button
                         type="button"
-                        disabled={deleteMut.isPending}
                         onClick={() => {
-                          const selectAll = !(
-                            (deleteSummary.srcCount === 0 || deleteSrcChecked) &&
-                            (deleteSummary.destCount === 0 || deleteDestChecked)
-                          )
-                          setDeleteSrcChecked(selectAll && deleteSummary.srcCount > 0)
-                          setDeleteDestChecked(selectAll && deleteSummary.destCount > 0)
+                          setDeleteSrcChecked(false)
+                          setDeleteDestChecked(false)
                         }}
-                        className="text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer disabled:opacity-40"
+                        className="text-xs text-[var(--fg-muted)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] rounded transition-colors cursor-pointer"
                       >
-                        {(deleteSummary.srcCount === 0 || deleteSrcChecked) &&
-                        (deleteSummary.destCount === 0 || deleteDestChecked)
-                          ? '重置为仅删记录'
-                          : '同时勾选全部文件'}
+                        重置为仅删记录
                       </button>
                     )}
                   </div>
                   <div className="flex items-center gap-2">
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      disabled={deleteMut.isPending}
-                      onClick={() => setDeleteTargets([])}
-                    >
-                      取消
-                    </Button>
+                    {deleteMut.isPending && deleteProgress ? (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={deleteAborting}
+                        onClick={() => {
+                          deleteAbortRef.current = true
+                          setDeleteAborting(true)
+                        }}
+                      >
+                        <Square className="h-3 w-3" />
+                        {deleteAborting ? '正在停止…' : '停止剩余'}
+                      </Button>
+                    ) : (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={deleteMut.isPending}
+                        onClick={() => setDeleteTargets([])}
+                      >
+                        取消
+                      </Button>
+                    )}
                     <Button
                       variant={isDestructiveFileOp ? 'danger' : 'primary'}
                       size="sm"
                       loading={deleteMut.isPending}
+                      disabled={needsExtraConfirm && !deleteConfirmAck}
                       onClick={() =>
                         deleteMut.mutate({
                           items: deleteTargets,
@@ -2265,11 +2954,12 @@ export default function HistoryPage() {
         onSuccess={() => {
           setReorganizeTargets([])
           setSelectedIds({})
+          lastSelectedIdRef.current = null
           void queryClient.invalidateQueries({ queryKey: ['history', 'transfer'] })
         }}
       />
 
-      {/* 整理队列弹窗（实时字节进度条 / 速度 / 分片 / 延迟秒传倒计时与立即上传） */}
+      {/* 整理队列弹窗（实时字节进度条 / 速度 / 分片 / 延迟秒传倒计时与立即上传；接口出错展示 QueryErrorState） */}
       <Dialog open={queueOpen} onOpenChange={setQueueOpen}>
         <DialogContent size="lg">
           <DialogHeader>
@@ -2281,13 +2971,21 @@ export default function HistoryPage() {
               <div className="p-4">
                 <Skeleton className="h-24 w-full rounded-lg" />
               </div>
+            ) : queueQ.isError && activeQueueItems.length === 0 ? (
+              <QueryErrorState
+                framed={false}
+                title="加载整理队列失败"
+                error={queueQ.error}
+                onRetry={() => void queueQ.refetch()}
+                retrying={queueQ.isFetching}
+              />
             ) : activeQueueItems.length === 0 ? (
               <div className="p-6">
                 <EmptyState icon={<ListOrdered className="h-7 w-7" />} title="当前整理队列为空" />
               </div>
             ) : (
               <div className="max-h-[420px] overflow-y-auto">
-                <TransferQueueList items={activeQueueItems} />
+                <TransferQueueList items={activeQueueItems} onRequestCancel={setCancelQueueTarget} />
               </div>
             )}
           </DialogBody>
@@ -2307,6 +3005,35 @@ export default function HistoryPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* 取消 115 上传任务二次确认弹窗（桌面/移动活跃行与队列弹窗共用） */}
+      <ConfirmDialog
+        open={Boolean(cancelQueueTarget)}
+        onOpenChange={open => {
+          if (!open && !cancelMut.isPending) setCancelQueueTarget(null)
+        }}
+        title="取消 115 上传任务？"
+        description={
+          cancelQueueTarget ? (
+            <span>
+              将中止「
+              <span className="mp-privacy font-medium text-[var(--fg-primary)]">
+                {cancelQueueTarget.title || cancelQueueTarget.dest || cancelQueueTarget.key}
+              </span>
+              」的上传任务，已上传分片会保留以便后续续传。
+            </span>
+          ) : undefined
+        }
+        confirmText="确认取消"
+        tone="danger"
+        loading={cancelMut.isPending}
+        onConfirm={() => {
+          if (!cancelQueueTarget) return
+          cancelMut.mutate(cancelQueueTarget.key, {
+            onSettled: () => setCancelQueueTarget(null),
+          })
+        }}
+      />
     </div>
   )
 }

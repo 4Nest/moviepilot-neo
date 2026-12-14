@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useQueries, useQuery } from '@tanstack/react-query'
-import { CheckCheck, SlidersHorizontal, Sparkles, XCircle } from 'lucide-react'
+import { AlertTriangle, CheckCheck, RefreshCw, SlidersHorizontal, Sparkles, XCircle } from 'lucide-react'
 import {
   Badge,
   Button,
+  DangerConfirmDialog,
   Dialog,
   DialogBody,
   DialogContent,
@@ -237,6 +238,7 @@ export default function RecommendPage() {
     readLocalEnableConfig(RECOMMEND_SHELVES),
   )
   const [savingConfig, setSavingConfig] = useState(false)
+  const [discardConfigOpen, setDiscardConfigOpen] = useState(false)
 
   const [subTarget, setSubTarget] = useState<ExtendedMediaItem | null>(null)
   const [seasonSubTarget, setSeasonSubTarget] = useState<ExtendedMediaItem | null>(null)
@@ -393,6 +395,20 @@ export default function RecommendPage() {
     [allShelves, draftConfig],
   )
 
+  const isConfigDirty = useMemo(
+    () => allShelves.some(s => (draftConfig[s.title] ?? true) !== (enableConfig[s.title] ?? true)),
+    [allShelves, draftConfig, enableConfig],
+  )
+
+  const handleConfigDialogOpenChange = (next: boolean) => {
+    if (savingConfig) return
+    if (!next && isConfigDirty) {
+      setDiscardConfigOpen(true)
+      return
+    }
+    setConfigOpen(next)
+  }
+
   const allLoadedError =
     visibleShelves.length > 0 &&
     shelfQueries.every(q => !q.isLoading && q.isError)
@@ -402,10 +418,11 @@ export default function RecommendPage() {
   const allLoadedEmpty =
     visibleShelves.length > 0 &&
     !allLoadedError &&
-    shelfQueries.every(q => !q.isLoading && (!q.data || q.data.length === 0))
+    shelfQueries.every(q => !q.isLoading && !q.isError && (!q.data || q.data.length === 0))
 
   return (
     <div className="space-y-6">
+      <h1 className="sr-only">推荐榜单</h1>
       {/* 顶栏第二行动态 HeaderTab */}
       <HeaderTab
         items={RECOMMEND_TABS}
@@ -457,6 +474,37 @@ export default function RecommendPage() {
         <div className="space-y-6">
           {visibleShelves.map((shelf, index) => {
             const q = shelfQueries[index]
+            if (q?.isError && (!q.data || q.data.length === 0)) {
+              const errMsg =
+                q.error instanceof Error && q.error.message.trim()
+                  ? q.error.message.trim()
+                  : '上游数据源响应异常或超时'
+              return (
+                <section key={shelf.id} className="space-y-2">
+                  <div className="flex items-center justify-between gap-3">
+                    <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)]">
+                      {shelf.title}
+                    </h2>
+                  </div>
+                  <div className="mp-well px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
+                    <span className="inline-flex items-center gap-2 text-[var(--fg-secondary)] min-w-0">
+                      <AlertTriangle className="h-3.5 w-3.5 text-[var(--status-err)] shrink-0" />
+                      <span className="truncate">加载失败：{errMsg}</span>
+                    </span>
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      loading={q.isFetching}
+                      onClick={() => void q.refetch()}
+                      className="mp-touch-target shrink-0"
+                    >
+                      {!q.isFetching && <RefreshCw className="h-3 w-3" />}
+                      重试
+                    </Button>
+                  </div>
+                </section>
+              )
+            }
             return (
               <MediaRail
                 key={shelf.id}
@@ -489,8 +537,8 @@ export default function RecommendPage() {
         </div>
       )}
 
-      {/* 自定义推荐内容弹窗：支持全选 / 全不选并持久化 /user/config/Recommend */}
-      <Dialog open={configOpen} onOpenChange={setConfigOpen}>
+      {/* 自定义推荐内容弹窗：支持全选 / 全不选并持久化 /user/config/Recommend（带脏态关闭保护） */}
+      <Dialog open={configOpen} onOpenChange={handleConfigDialogOpenChange}>
         <DialogContent size="md">
           <DialogHeader>
             <div className="flex items-center justify-between gap-3 pr-6">
@@ -530,6 +578,7 @@ export default function RecommendPage() {
                     </div>
                     <Switch
                       checked={enabled}
+                      aria-label={`启用推荐榜单：${shelf.title}`}
                       onCheckedChange={checked =>
                         setDraftConfig(prev => ({
                           ...prev,
@@ -543,7 +592,12 @@ export default function RecommendPage() {
             </div>
           </DialogBody>
           <DialogFooter>
-            <Button variant="ghost" size="sm" onClick={() => setConfigOpen(false)} disabled={savingConfig}>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => handleConfigDialogOpenChange(false)}
+              disabled={savingConfig}
+            >
               取消
             </Button>
             <Button
@@ -557,6 +611,19 @@ export default function RecommendPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <DangerConfirmDialog
+        open={discardConfigOpen}
+        onOpenChange={setDiscardConfigOpen}
+        title="放弃未保存的榜单配置？"
+        description="您对推荐榜单显示项的修改尚未保存，关闭弹窗将还原为当前已生效配置。"
+        confirmText="放弃修改"
+        cancelText="继续编辑"
+        onConfirm={() => {
+          setDiscardConfigOpen(false)
+          setConfigOpen(false)
+        }}
+      />
 
       {/* 一键订阅电影 / 编辑已有订阅弹窗 */}
       <SubscribeFormDialog

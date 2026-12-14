@@ -1,11 +1,26 @@
-import { useEffect, useMemo, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Link, useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { CalendarDays, Compass, RefreshCw, Tv } from 'lucide-react'
+import {
+  CalendarDays,
+  Compass,
+  ExternalLink,
+  MoreHorizontal,
+  Pencil,
+  RefreshCw,
+  Search,
+  Tv,
+} from 'lucide-react'
 import {
   Badge,
   Button,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
   EmptyState,
+  InlineNote,
+  PageTitle,
   QueryErrorState,
   Skeleton,
   StatusDot,
@@ -20,7 +35,9 @@ import type {
   SubscribeItem,
 } from '@/lib/api/types'
 import { resolveMediaImageUrl } from '@/lib/mediaImage'
+import { useUIStore } from '@/stores/uiStore'
 import { SubscribeFormDialog } from '@/features/subscribe/SubscribeFormDialog'
+import { getSubscribeProgress } from '@/features/subscribe/normalizeSubscribe'
 
 interface RollingDaySlot {
   dateKey: string
@@ -36,6 +53,7 @@ interface RollingDaySlot {
 interface DayShowCardItem {
   subscribeId: number
   name: string
+  season?: number
   poster?: string
   episodeBadge: string
   episodeTitle?: string
@@ -68,7 +86,7 @@ function formatDateHeading(dateKey: string): string {
 }
 
 /**
- * 构建自今天起连续 7 天的周历槽位（今天、明天、周几...）。
+ * 构建自基准日起连续 7 天的周历槽位（今天、明天、周几...）。
  */
 function buildRolling7DaySlots(now = new Date()): RollingDaySlot[] {
   const todayDate = new Date(now.getFullYear(), now.getMonth(), now.getDate())
@@ -132,9 +150,82 @@ function resolveDayEpisodeTitle(eps: SubscribeCalendarEpisode[]): string | undef
 }
 
 /**
- * 2:3 圆角海报：统一处理防盗链与 TMDB 相对路径，带柔和渐变兜底占位与淡入过渡。
+ * 解析日历条目对应的站内影视详情路径（仅当关联有效 TMDB / Douban / Bangumi / media_id 时返回）。
  */
-function CalendarPoster({ src, alt }: { src?: string; alt: string }) {
+function resolveCalendarDetailPath(sub?: SubscribeItem): string | null {
+  if (!sub) return null
+  const mediaType = encodeURIComponent(sub.type || '电视剧')
+  if (sub.tmdbid) return `/media/tmdb:${sub.tmdbid}?type=${mediaType}`
+  if (sub.doubanid) return `/media/douban:${sub.doubanid}?type=${mediaType}`
+  if (sub.bangumiid) return `/media/bangumi:${sub.bangumiid}?type=${mediaType}`
+  if (sub.media_id) return `/media/${encodeURIComponent(sub.media_id)}?type=${mediaType}`
+  return null
+}
+
+/**
+ * 构造「搜索资源」跳转链接：优先使用绑定媒体 ID + 季号精准聚合搜索，否则按片名搜。
+ */
+function buildCalendarSearchPath(item: DayShowCardItem): string {
+  const sub = item.subscribe
+  const qs = new URLSearchParams()
+  const mediaId = sub?.tmdbid
+    ? `tmdb:${sub.tmdbid}`
+    : sub?.doubanid
+      ? `douban:${sub.doubanid}`
+      : sub?.bangumiid
+        ? `bangumi:${sub.bangumiid}`
+        : sub?.media_id || ''
+
+  if (mediaId) {
+    qs.set('mediaid', mediaId)
+    qs.set('title', item.name)
+    if (sub?.year) qs.set('year', sub.year)
+    qs.set('type', sub?.type || '电视剧')
+    const season = item.season ?? sub?.season
+    if (season !== undefined && season !== null) qs.set('season', String(season))
+  } else {
+    qs.set('keyword', item.name)
+    qs.set('area', 'title')
+  }
+  return `/search?${qs.toString()}`
+}
+
+/**
+ * 计算日历卡片追更状态微标（基于 subscribeQuery 已拉取数据）。
+ */
+function resolveTrackingStatus(sub?: SubscribeItem): { label: string; tone: 'ok' | 'warn' | 'neutral' } | null {
+  if (!sub) return null
+  const state = (sub.state || '').toUpperCase()
+  if (state === 'S') {
+    return { label: '已暂停', tone: 'neutral' }
+  }
+  const progress = getSubscribeProgress(sub)
+  if (progress.lack > 0) {
+    return { label: `缺 ${progress.lack} 集`, tone: 'warn' }
+  }
+  if (
+    state === 'H' ||
+    progress.total > 0 ||
+    progress.completed > 0 ||
+    (typeof sub.lack_episode === 'number' && sub.lack_episode === 0)
+  ) {
+    return { label: '已追平', tone: 'ok' }
+  }
+  return null
+}
+
+/**
+ * 2:3 圆角海报：统一处理防盗链与 TMDB 相对路径，带柔和渐变兜底占位与隐私模式保护。
+ */
+function CalendarPoster({
+  src,
+  alt,
+  privacyMode,
+}: {
+  src?: string
+  alt: string
+  privacyMode: boolean
+}) {
   const resolvedSrc = useMemo(() => resolveMediaImageUrl(src, 'w342'), [src])
   const [loaded, setLoaded] = useState(false)
   const [failed, setFailed] = useState(false)
@@ -159,7 +250,7 @@ function CalendarPoster({ src, alt }: { src?: string; alt: string }) {
         >
           <Tv className="h-4 w-4 opacity-60" />
           {!showImg && initialChar && (
-            <span className="text-[11px] font-semibold tracking-wider opacity-70">{initialChar}</span>
+            <span className="text-[11px] font-semibold tracking-wider opacity-70 mp-privacy">{initialChar}</span>
           )}
         </div>
       )}
@@ -167,7 +258,7 @@ function CalendarPoster({ src, alt }: { src?: string; alt: string }) {
       {showImg && (
         <img
           src={resolvedSrc}
-          alt={alt}
+          alt={privacyMode ? '海报' : alt}
           loading="lazy"
           onLoad={() => setLoaded(true)}
           onError={() => {
@@ -175,7 +266,7 @@ function CalendarPoster({ src, alt }: { src?: string; alt: string }) {
             setLoaded(true)
           }}
           className={cn(
-            'relative z-10 w-full h-full object-cover transition-[opacity,transform] duration-300 group-hover:scale-[1.03]',
+            'relative z-10 w-full h-full object-cover transition-[opacity,transform] duration-300 group-hover:scale-[1.03] mp-privacy-media',
             loaded ? 'opacity-100' : 'opacity-0',
           )}
         />
@@ -185,70 +276,180 @@ function CalendarPoster({ src, alt }: { src?: string; alt: string }) {
 }
 
 /**
- * 极简播出排期卡片：仅展示 2:3 海报 + 片名 + 当天播出集号徽标 + 可选单集标题。
- * 点击整卡打开编辑订阅弹窗。
+ * 极简播出排期卡片：
+ * - 点击整卡直达影视详情页 `/media/:id`（使用原生 `<Link className="after:absolute after:inset-0">` 杜绝嵌套交互；缺少有效媒体 ID 时优雅降级为编辑订阅或搜索资源）；
+ * - 右上角轻量「更多操作」菜单提供「查看详情」「搜索资源」「编辑订阅」；
+ * - 展示基于订阅数据的追更/缺集状态角标。
  */
 function SchedulePosterCard({
   item,
+  privacyMode,
   onEdit,
 }: {
   item: DayShowCardItem
+  privacyMode: boolean
   onEdit: (sub: SubscribeItem) => void
 }) {
-  const clickable = Boolean(item.subscribe)
+  const navigate = useNavigate()
+  const safeTitle = (val?: string | null) => (privacyMode || !val ? undefined : val)
+  const detailPath = resolveCalendarDetailPath(item.subscribe)
+  const searchPath = buildCalendarSearchPath(item)
+  const trackingStatus = resolveTrackingStatus(item.subscribe)
 
   return (
-    <div
-      role={clickable ? 'button' : undefined}
-      tabIndex={clickable ? 0 : undefined}
-      onClick={() => item.subscribe && onEdit(item.subscribe)}
-      onKeyDown={e => {
-        if (!item.subscribe || e.target !== e.currentTarget) return
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault()
-          onEdit(item.subscribe)
-        }
-      }}
+    <article
       className={cn(
-        'group relative rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] p-2.5 flex items-center gap-3.5 overflow-hidden min-w-0 transition-all duration-150 ease-linear',
-        clickable &&
-          'cursor-pointer hover:border-[var(--border-strong)] hover:[box-shadow:var(--card-hover-shadow)] hover:-translate-y-0.5',
+        'group relative rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] p-2.5 flex items-center gap-3.5 overflow-hidden min-w-0 transition-all duration-150 ease-linear',
+        'hover:border-[var(--border-strong)] hover:[box-shadow:var(--card-hover-shadow)] hover:-translate-y-0.5 focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/40',
       )}
     >
-      <CalendarPoster src={item.poster} alt={item.name} />
+      <CalendarPoster src={item.poster} alt={item.name} privacyMode={privacyMode} />
 
       <div className="flex-1 min-w-0 flex flex-col justify-center gap-1.5">
-        <h3
-          title={item.name}
-          className="text-[14.5px] font-semibold leading-snug tracking-[-0.01em] text-[var(--fg-primary)] truncate group-hover:text-[var(--accent-text)] transition-colors"
-        >
-          {item.name}
-        </h3>
+        <div className="flex items-start justify-between gap-1.5 min-w-0">
+          <h3 className="flex-1 min-w-0 text-sm font-semibold leading-snug tracking-[-0.01em] text-[var(--fg-primary)] truncate">
+            {detailPath ? (
+              <Link
+                to={detailPath}
+                title={safeTitle(item.name)}
+                className="block truncate group-hover:text-[var(--accent-text)] transition-colors after:absolute after:inset-0 focus-visible:outline-none mp-privacy"
+              >
+                {item.name}
+              </Link>
+            ) : item.subscribe ? (
+              <button
+                type="button"
+                onClick={() => onEdit(item.subscribe!)}
+                title={safeTitle(item.name)}
+                className="block w-full text-left truncate cursor-pointer group-hover:text-[var(--accent-text)] transition-colors after:absolute after:inset-0 focus-visible:outline-none mp-privacy"
+              >
+                {item.name}
+              </button>
+            ) : (
+              <Link
+                to={searchPath}
+                title={safeTitle(item.name)}
+                className="block truncate group-hover:text-[var(--accent-text)] transition-colors after:absolute after:inset-0 focus-visible:outline-none mp-privacy"
+              >
+                {item.name}
+              </Link>
+            )}
+          </h3>
 
-        {item.episodeBadge && (
-          <span className="inline-flex items-center w-fit h-[22px] px-2 rounded-[6px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11.5px] font-semibold tracking-tight tabular-nums">
-            {item.episodeBadge}
-          </span>
-        )}
+          {/* 角落轻量更多操作菜单（z-10 位于覆盖链接之上，不构成嵌套交互） */}
+          <div className="relative z-10 shrink-0 -mr-1 -mt-0.5">
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  size="icon-xs"
+                  variant="ghost"
+                  aria-label={`更多操作：${item.name}`}
+                  title="更多操作"
+                  className="mp-touch-target text-[var(--fg-muted)] hover:text-[var(--fg-primary)] sm:opacity-75 sm:group-hover:opacity-100 focus-visible:opacity-100"
+                >
+                  <MoreHorizontal className="h-3.5 w-3.5" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="min-w-[144px]">
+                <DropdownMenuItem
+                  disabled={!detailPath}
+                  onSelect={() => {
+                    if (detailPath) navigate(detailPath)
+                  }}
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  查看详情
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => navigate(searchPath)}>
+                  <Search className="h-3.5 w-3.5" />
+                  搜索资源
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  disabled={!item.subscribe}
+                  onSelect={() => {
+                    if (item.subscribe) onEdit(item.subscribe)
+                  }}
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                  编辑订阅
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {item.episodeBadge && (
+            <span className="inline-flex items-center w-fit h-[22px] px-2 rounded-[6px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-semibold tracking-tight tabular-nums">
+              {item.episodeBadge}
+            </span>
+          )}
+          {trackingStatus && (
+            <Badge tone={trackingStatus.tone} className="h-[22px] text-[11px]">
+              {trackingStatus.label}
+            </Badge>
+          )}
+        </div>
 
         {item.episodeTitle && (
           <p
-            title={item.episodeTitle}
-            className="text-[12px] leading-snug text-[var(--fg-secondary)] truncate"
+            title={safeTitle(item.episodeTitle)}
+            className="text-[12px] leading-snug text-[var(--fg-secondary)] truncate mp-privacy"
           >
             {item.episodeTitle}
           </p>
         )}
       </div>
-    </div>
+    </article>
   )
 }
 
 export function BroadcastCalendarPage() {
   const queryClient = useQueryClient()
+  const privacyMode = useUIStore(s => s.privacyMode)
+
+  const [todayKey, setTodayKey] = useState<string>(() => formatLocalDateKey(new Date()))
   const [selectedDayKey, setSelectedDayKey] = useState<string | null>(null)
+  const [focusedTabIdx, setFocusedTabIdx] = useState<number>(0)
   const [editingSub, setEditingSub] = useState<SubscribeItem | null>(null)
   const [refreshing, setRefreshing] = useState(false)
+
+  const tablistRef = useRef<HTMLDivElement | null>(null)
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([])
+  const [canScrollLeft, setCanScrollLeft] = useState(false)
+  const [canScrollRight, setCanScrollRight] = useState(false)
+
+  // 跨零点自动刷新 & PWA 后台切回前台检查日期变更
+  useEffect(() => {
+    const syncToday = () => {
+      const nextKey = formatLocalDateKey(new Date())
+      setTodayKey(prev => {
+        if (prev !== nextKey) {
+          void queryClient.invalidateQueries({ queryKey: ['subscribe', 'calendar'] })
+          void queryClient.invalidateQueries({ queryKey: ['subscribes'] })
+          return nextKey
+        }
+        return prev
+      })
+    }
+
+    const now = new Date()
+    const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 1)
+    const msUntilMidnight = Math.max(1000, nextMidnight.getTime() - now.getTime())
+    const timer = window.setTimeout(syncToday, msUntilMidnight)
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        syncToday()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+
+    return () => {
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [todayKey, queryClient])
 
   const subscribeQuery = useQuery({
     queryKey: ['subscribes'],
@@ -286,7 +487,8 @@ export function BroadcastCalendarPage() {
   }
 
   const weekDays = useMemo(() => {
-    const slots = buildRolling7DaySlots()
+    const baseDate = parseLocalDateKey(todayKey) ?? new Date()
+    const slots = buildRolling7DaySlots(baseDate)
     const subById = new Map<number, SubscribeItem>()
     for (const sub of subscribeQuery.data ?? []) {
       subById.set(sub.id, sub)
@@ -320,6 +522,7 @@ export function BroadcastCalendarPage() {
         list.push({
           subscribeId: cal.subscribe_id,
           name: sub?.name || cal.name,
+          season: cal.season ?? sub?.season,
           poster: sub?.poster || cal.poster,
           episodeBadge: formatDayEpisodesBadge(cal.season ?? sub?.season, dayEps),
           episodeTitle: resolveDayEpisodeTitle(dayEps),
@@ -332,8 +535,16 @@ export function BroadcastCalendarPage() {
       ...slot,
       items: (byDate.get(slot.dateKey) ?? []).sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')),
     }))
-  }, [calendarQuery.data, subscribeQuery.data])
+  }, [calendarQuery.data, subscribeQuery.data, todayKey])
 
+  // 跨天时若已选日期已滑出 7 天窗口则自动清空选中态
+  useEffect(() => {
+    if (selectedDayKey && !weekDays.some(d => d.dateKey === selectedDayKey)) {
+      setSelectedDayKey(null)
+    }
+  }, [selectedDayKey, weekDays])
+
+  const todayCount = weekDays[0]?.items.length ?? 0
   const totalScheduledSlots = useMemo(
     () => weekDays.reduce((acc, day) => acc + day.items.length, 0),
     [weekDays],
@@ -348,21 +559,101 @@ export function BroadcastCalendarPage() {
 
   const isLoadingInitial = calendarQuery.isLoading && !calendarQuery.data
 
-  const handleSelectDay = (dateKey: string) => {
+  const updateScrollEdges = useCallback(() => {
+    const el = tablistRef.current
+    if (!el) return
+    setCanScrollLeft(el.scrollLeft > 4)
+    setCanScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 4)
+  }, [])
+
+  useEffect(() => {
+    updateScrollEdges()
+    const el = tablistRef.current
+    if (!el || typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', updateScrollEdges)
+      return () => window.removeEventListener('resize', updateScrollEdges)
+    }
+    const ro = new ResizeObserver(updateScrollEdges)
+    ro.observe(el)
+    window.addEventListener('resize', updateScrollEdges)
+    return () => {
+      ro.disconnect()
+      window.removeEventListener('resize', updateScrollEdges)
+    }
+  }, [updateScrollEdges, weekDays.length, isLoadingInitial])
+
+  const scrollTabIntoView = useCallback((idx: number) => {
+    const btn = tabRefs.current[idx]
+    if (btn && typeof btn.scrollIntoView === 'function') {
+      btn.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' })
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!selectedDayKey) return
+    const idx = weekDays.findIndex(d => d.dateKey === selectedDayKey)
+    if (idx >= 0) {
+      setFocusedTabIdx(idx)
+      scrollTabIntoView(idx)
+    }
+  }, [selectedDayKey, weekDays, scrollTabIntoView])
+
+  const handleSelectDay = (dateKey: string, idx: number) => {
+    setFocusedTabIdx(idx)
     setSelectedDayKey(prev => (prev === dateKey ? null : dateKey))
   }
 
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const total = weekDays.length
+    if (total === 0) return
+    let nextIdx: number | null = null
+    if (e.key === 'ArrowRight') {
+      nextIdx = (focusedTabIdx + 1) % total
+    } else if (e.key === 'ArrowLeft') {
+      nextIdx = (focusedTabIdx - 1 + total) % total
+    } else if (e.key === 'Home') {
+      nextIdx = 0
+    } else if (e.key === 'End') {
+      nextIdx = total - 1
+    }
+    if (nextIdx === null) return
+    e.preventDefault()
+    setFocusedTabIdx(nextIdx)
+    const target = tabRefs.current[nextIdx]
+    target?.focus()
+    scrollTabIntoView(nextIdx)
+  }
+
+  const scrollMaskImage =
+    canScrollLeft && canScrollRight
+      ? 'linear-gradient(to right, transparent 0%, black 24px, black calc(100% - 24px), transparent 100%)'
+      : canScrollRight
+        ? 'linear-gradient(to right, black 0%, black calc(100% - 28px), transparent 100%)'
+        : canScrollLeft
+          ? 'linear-gradient(to right, transparent 0%, black 28px, black 100%)'
+          : undefined
+
   return (
     <div className="space-y-5">
-      {/* 极简顶栏：标题 + 刷新按钮 */}
+      {/* 极简顶栏：20px PageTitle + 7 天汇总 + 刷新按钮 */}
       <div className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
           <span className="h-9 w-9 rounded-xl bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
             <CalendarDays className="h-[18px] w-[18px]" />
           </span>
-          <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] truncate">
-            播出日历
-          </h1>
+          <div className="flex items-baseline gap-2.5 min-w-0 flex-wrap">
+            <PageTitle visible className="truncate">
+              播出日历
+            </PageTitle>
+            {!isLoadingInitial && !calendarQuery.isError && (
+              <span
+                data-testid="calendar-summary"
+                className="text-xs text-[var(--fg-muted)] tabular-nums"
+              >
+                今日 {todayCount} 部 · 7 天共 {totalScheduledSlots} 部
+              </span>
+            )}
+          </div>
         </div>
 
         <Button
@@ -377,17 +668,35 @@ export function BroadcastCalendarPage() {
         </Button>
       </div>
 
+      {/* 订阅列表同步报错提示条（替代静默降级） */}
+      {subscribeQuery.isError && (
+        <InlineNote tone="warn" data-testid="calendar-subscribe-error">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>订阅信息同步失败，追更状态角标与编辑订阅入口暂不可用。</span>
+            <Button
+              size="xs"
+              variant="secondary"
+              className="mp-touch-target shrink-0"
+              loading={subscribeQuery.isFetching}
+              onClick={() => void subscribeQuery.refetch()}
+            >
+              重试
+            </Button>
+          </div>
+        </InlineNote>
+      )}
+
       {/* 7 天周历胶囊导航条（保留顶部留白防止悬停上移裁边） */}
       {isLoadingInitial ? (
         <div className="space-y-5">
           <div className="flex sm:grid sm:grid-cols-7 gap-2 sm:gap-2.5 overflow-x-auto sm:overflow-visible mp-no-scrollbar">
             {Array.from({ length: 7 }).map((_, i) => (
-              <Skeleton key={i} className="h-[92px] min-w-[92px] flex-1 sm:min-w-0 w-full rounded-2xl shrink-0" />
+              <Skeleton key={i} className="h-[92px] min-w-[92px] flex-1 sm:min-w-0 w-full rounded-xl shrink-0" />
             ))}
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
             {Array.from({ length: 8 }).map((_, i) => (
-              <Skeleton key={i} className="h-[108px] w-full rounded-2xl" />
+              <Skeleton key={i} className="h-[108px] w-full rounded-xl" />
             ))}
           </div>
         </div>
@@ -401,27 +710,46 @@ export function BroadcastCalendarPage() {
       ) : (
         <>
           <div
+            ref={tablistRef}
             role="tablist"
             aria-label="未来 7 天周历导航"
+            onScroll={updateScrollEdges}
+            onKeyDown={handleTabKeyDown}
+            style={
+              scrollMaskImage
+                ? {
+                    maskImage: scrollMaskImage,
+                    WebkitMaskImage: scrollMaskImage,
+                  }
+                : undefined
+            }
             className="flex sm:grid sm:grid-cols-7 gap-2 sm:gap-2.5 overflow-x-auto sm:overflow-visible pt-1 -mt-1 pb-2 -mb-1 px-0.5 -mx-0.5 sm:px-0 sm:mx-0 mp-no-scrollbar"
           >
-            {weekDays.map(day => {
+            {weekDays.map((day, idx) => {
               const isSelected = selectedDayKey === day.dateKey
               const count = day.items.length
+              const isEmptyDay = count === 0 && !isSelected && !day.isToday
               return (
                 <button
                   key={day.dateKey}
+                  ref={el => {
+                    tabRefs.current[idx] = el
+                  }}
                   type="button"
                   role="tab"
                   aria-selected={isSelected}
-                  onClick={() => handleSelectDay(day.dateKey)}
+                  tabIndex={idx === focusedTabIdx ? 0 : -1}
+                  onFocus={() => setFocusedTabIdx(idx)}
+                  onClick={() => handleSelectDay(day.dateKey, idx)}
                   className={cn(
-                    'relative min-w-[92px] flex-1 sm:min-w-0 rounded-2xl px-3 py-3 flex flex-col items-center justify-between gap-2 border transition-all duration-150 ease-linear cursor-pointer select-none overflow-hidden',
+                    'relative min-w-[92px] flex-1 sm:min-w-0 rounded-xl px-3 py-3 flex flex-col items-center justify-between gap-2 border transition-all duration-150 ease-linear cursor-pointer select-none overflow-hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)]',
                     isSelected
-                      ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)] [box-shadow:var(--card-hover-shadow)]'
+                      ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]'
                       : day.isToday
                         ? 'bg-[var(--bg-surface)] border-[color-mix(in_srgb,var(--accent-primary)_48%,transparent)] [box-shadow:var(--card-shadow)] hover:border-[var(--accent-primary)] hover:-translate-y-0.5'
-                        : 'bg-[var(--bg-surface)] border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] hover:border-[var(--border-strong)] hover:-translate-y-0.5',
+                        : isEmptyDay
+                          ? 'bg-[var(--surface-recessed)] border-[var(--border-subtle)] opacity-75 hover:opacity-100 hover:border-[var(--border-hairline)]'
+                          : 'bg-[var(--bg-surface)] border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] hover:border-[var(--border-strong)] hover:-translate-y-0.5',
                   )}
                 >
                   {(day.isToday || isSelected) && (
@@ -434,7 +762,11 @@ export function BroadcastCalendarPage() {
                   <div className="flex items-center gap-1 text-[12px] font-semibold leading-none">
                     <span
                       className={cn(
-                        isSelected || day.isToday ? 'text-[var(--accent-text)]' : 'text-[var(--fg-secondary)]',
+                        isSelected || day.isToday
+                          ? 'text-[var(--accent-text)]'
+                          : isEmptyDay
+                            ? 'text-[var(--fg-muted)]'
+                            : 'text-[var(--fg-secondary)]',
                       )}
                     >
                       {day.primaryLabel}
@@ -451,7 +783,11 @@ export function BroadcastCalendarPage() {
                     <span
                       className={cn(
                         'text-[21px] font-bold tracking-[-0.03em] leading-none',
-                        isSelected || day.isToday ? 'text-[var(--fg-primary)]' : 'text-[var(--fg-primary)]/90',
+                        isSelected || day.isToday
+                          ? 'text-[var(--fg-primary)]'
+                          : isEmptyDay
+                            ? 'text-[var(--fg-secondary)]'
+                            : 'text-[var(--fg-primary)]/90',
                       )}
                     >
                       {day.dayNum}
@@ -465,14 +801,14 @@ export function BroadcastCalendarPage() {
                         isSelected
                           ? 'bg-[var(--accent-primary)] text-[var(--accent-fg)]'
                           : day.isToday
-                            ? 'bg-[var(--status-ok-soft)] text-[color-mix(in_srgb,var(--status-ok)_74%,var(--fg-primary))]'
+                            ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
                             : 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
                       )}
                     >
                       {count} 部
                     </span>
                   ) : (
-                    <span className="inline-flex items-center justify-center h-[20px] px-2 text-[11px] text-[var(--fg-secondary)]">
+                    <span className="inline-flex items-center justify-center h-[20px] px-2 text-[11px] text-[var(--fg-muted)]">
                       无更新
                     </span>
                   )}
@@ -493,7 +829,12 @@ export function BroadcastCalendarPage() {
                   </span>
                 </span>
               </div>
-              <Button size="xs" variant="tonal" onClick={() => setSelectedDayKey(null)}>
+              <Button
+                size="xs"
+                variant="tonal"
+                className="mp-touch-target"
+                onClick={() => setSelectedDayKey(null)}
+              >
                 全部 7 天
               </Button>
             </div>
@@ -528,7 +869,7 @@ export function BroadcastCalendarPage() {
                           day.isToday ? 'bg-[var(--status-ok)] mp-dot-pulse' : 'bg-[var(--accent-primary)]/75',
                         )}
                       />
-                      <h2 className="text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)]">
+                      <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)]">
                         {day.isToday || day.isTomorrow
                           ? `${day.primaryLabel} · ${day.monthNum}月${day.dayNum}日 ${day.weekdayLabel}`
                           : `${day.monthNum}月${day.dayNum}日 · ${day.weekdayLabel}`}
@@ -536,14 +877,7 @@ export function BroadcastCalendarPage() {
                       <span className="hidden sm:inline text-xs text-[var(--fg-muted)] tabular-nums">
                         {day.dateKey}
                       </span>
-                      {day.isToday && (
-                        <Badge
-                          tone="ok"
-                          className="text-[color-mix(in_srgb,var(--status-ok)_74%,var(--fg-primary))]"
-                        >
-                          今日
-                        </Badge>
-                      )}
+                      {day.isToday && <Badge tone="ok">今日</Badge>}
                     </div>
 
                     <Badge tone={day.items.length > 0 ? 'accent' : 'neutral'}>{day.items.length} 部</Badge>
@@ -555,7 +889,12 @@ export function BroadcastCalendarPage() {
                         <p className="text-xs text-[var(--fg-muted)]">
                           {day.isToday ? '今日暂无更新排期' : '当天暂无更新排期'}
                         </p>
-                        <Button size="xs" variant="secondary" onClick={() => setSelectedDayKey(null)}>
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          className="mp-touch-target"
+                          onClick={() => setSelectedDayKey(null)}
+                        >
                           查看全部 7 天
                         </Button>
                       </div>
@@ -566,6 +905,7 @@ export function BroadcastCalendarPage() {
                         <SchedulePosterCard
                           key={`${day.dateKey}-${item.subscribeId}`}
                           item={item}
+                          privacyMode={privacyMode}
                           onEdit={setEditingSub}
                         />
                       ))}
@@ -578,7 +918,7 @@ export function BroadcastCalendarPage() {
         </>
       )}
 
-      {/* 点击卡片打开编辑订阅弹窗 */}
+      {/* 通过卡片「编辑订阅」菜单项打开编辑订阅弹窗 */}
       <SubscribeFormDialog
         open={Boolean(editingSub)}
         onOpenChange={open => {

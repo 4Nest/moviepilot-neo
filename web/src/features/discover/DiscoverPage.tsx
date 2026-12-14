@@ -1,7 +1,20 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
-import { ArrowDown, ArrowUp, Calendar, CalendarCheck2, CalendarClock, ChevronDown, Film, Filter, RotateCcw, X } from 'lucide-react'
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  Calendar,
+  CalendarCheck2,
+  CalendarClock,
+  ChevronDown,
+  Film,
+  Filter,
+  RefreshCw,
+  RotateCcw,
+  X,
+} from 'lucide-react'
 import {
   Button,
   EmptyState,
@@ -9,6 +22,7 @@ import {
   InfiniteScrollSentinel,
   NumberInput,
   ProgressiveGrid,
+  QueryErrorState,
   Skeleton,
   Slider,
   cn,
@@ -309,7 +323,7 @@ function FilterChip({
       onClick={onClick}
       aria-pressed={active}
       className={cn(
-        'h-[26px] px-2.5 rounded-[6px] border text-[12.5px] whitespace-nowrap shrink-0 inline-flex items-center gap-1 transition-colors duration-150 cursor-pointer',
+        'mp-touch-target h-[26px] px-2.5 rounded-[6px] border text-xs whitespace-nowrap shrink-0 inline-flex items-center gap-1 transition-colors duration-150 cursor-pointer',
         active
           ? 'border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
           : 'border-[var(--border-hairline)] bg-transparent text-[var(--fg-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--tile-bg)] hover:text-[var(--fg-primary)] font-normal',
@@ -330,24 +344,41 @@ function FilterRow({
   children,
   trailing,
   wrap = true,
+  scrollOnMobile = true,
 }: {
   label: string
   children: React.ReactNode
   trailing?: React.ReactNode
   wrap?: boolean
+  scrollOnMobile?: boolean
 }) {
   return (
     <div className="flex items-start gap-2.5 min-h-[28px] flex-wrap sm:flex-nowrap">
       <span className="w-[44px] shrink-0 text-[12px] font-medium text-[var(--fg-muted)] h-[30px] inline-flex items-center">
         {label}
       </span>
-      <div
-        className={cn(
-          'flex-1 min-w-0 flex items-center gap-1 py-0.5',
-          wrap ? 'flex-wrap' : 'overflow-x-auto mp-no-scrollbar pr-2',
+      <div className="relative flex-1 min-w-0">
+        <div
+          className={cn(
+            'flex items-center gap-1 py-0.5',
+            !wrap
+              ? 'flex-nowrap overflow-x-auto mp-no-scrollbar pr-6'
+              : scrollOnMobile
+                ? 'flex-nowrap overflow-x-auto sm:flex-wrap sm:overflow-visible mp-no-scrollbar pr-6 sm:pr-0'
+                : 'flex-wrap',
+          )}
+        >
+          {children}
+        </div>
+        {(!wrap || scrollOnMobile) && (
+          <div
+            aria-hidden="true"
+            className={cn(
+              'pointer-events-none absolute right-0 top-0 bottom-0 w-7 bg-gradient-to-l from-[var(--bg-canvas)] to-transparent',
+              wrap && 'sm:hidden',
+            )}
+          />
         )}
-      >
-        {children}
       </div>
       {trailing && <div className="flex items-center gap-1.5 shrink-0 min-h-[30px]">{trailing}</div>}
     </div>
@@ -394,14 +425,14 @@ function ActiveFilterSummary({ pills }: { pills: ActiveFilterPill[] }) {
         {pills.map(p => (
           <span
             key={p.key}
-            className="h-[26px] pl-2.5 pr-1 rounded-[6px] border border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[12.5px] font-medium whitespace-nowrap inline-flex items-center gap-1"
+            className="h-[26px] pl-2.5 pr-1 rounded-[6px] border border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] text-xs font-medium whitespace-nowrap inline-flex items-center gap-1"
           >
             <span>{p.label}</span>
             <button
               type="button"
               onClick={p.onRemove}
               aria-label={`移除筛选：${p.label}`}
-              className="h-5 w-5 rounded-[4px] inline-flex items-center justify-center hover:bg-[var(--accent-primary)]/18 transition-colors duration-150 cursor-pointer"
+              className="h-6 w-6 mp-touch-target rounded-[4px] inline-flex items-center justify-center hover:bg-[var(--accent-primary)]/18 transition-colors duration-150 cursor-pointer"
             >
               <X className="h-3 w-3" />
             </button>
@@ -420,46 +451,126 @@ export default function DiscoverPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const initSource = (searchParams.get('source') || 'tmdb') as DiscoverSourceKey
   const initType = searchParams.get('type') === 'tv' ? 'tv' : 'movie'
+  const initScore = Number(searchParams.get('score') || 0)
+  const initVotes = Number(searchParams.get('votes') || 0)
+  const initBgmDayRaw = searchParams.get('bgm_day')
+  const initBgmDay = initBgmDayRaw !== null && Number.isFinite(Number(initBgmDayRaw)) ? Number(initBgmDayRaw) : TODAY_WEEKDAY
 
   const [source, setSource] = useState<DiscoverSourceKey>(
     DISCOVER_SOURCE_TABS.some(t => t.value === initSource) ? initSource : 'tmdb',
   )
   const [filtersExpanded, setFiltersExpanded] = useState<boolean>(false)
-  const [excludeShortDrama, setExcludeShortDrama] = useState<boolean>(true)
+  const [excludeShortDrama, setExcludeShortDrama] = useState<boolean>(searchParams.get('short') !== '0')
 
-  // TMDB 筛选状态
+  // TMDB 筛选状态（与 URL searchParams 同步，进详情返回后不重置）
   const [tmdbType, setTmdbType] = useState<'movie' | 'tv'>(initType)
-  const [sortBy, setSortBy] = useState<string>('popularity.desc')
-  const [genre, setGenre] = useState<string>('')
-  const [withNetwork, setWithNetwork] = useState<string>('')
-  const [year, setYear] = useState<string>('')
-  const [language, setLanguage] = useState<string>('')
-  const [minScore, setMinScore] = useState<number>(0)
-  const [minVoteCount, setMinVoteCount] = useState<number>(0)
-  const [includeUpcoming, setIncludeUpcoming] = useState<boolean>(false)
+  const [sortBy, setSortBy] = useState<string>(searchParams.get('sort') || 'popularity.desc')
+  const [genre, setGenre] = useState<string>(searchParams.get('genre') || '')
+  const [withNetwork, setWithNetwork] = useState<string>(searchParams.get('network') || '')
+  const [year, setYear] = useState<string>(searchParams.get('year') || '')
+  const [language, setLanguage] = useState<string>(searchParams.get('lang') || '')
+  const [minScore, setMinScore] = useState<number>(Number.isFinite(initScore) && initScore > 0 ? initScore : 0)
+  const [minVoteCount, setMinVoteCount] = useState<number>(Number.isFinite(initVotes) && initVotes > 0 ? Math.trunc(initVotes) : 0)
+  const [includeUpcoming, setIncludeUpcoming] = useState<boolean>(searchParams.get('upcoming') === '1')
 
   // 豆瓣 6 维状态
-  const [doubanType, setDoubanType] = useState<'movies' | 'tvs'>('movies')
-  const [doubanSort, setDoubanSort] = useState<string>('U')
-  const [doubanGenre, setDoubanGenre] = useState<string>('')
-  const [doubanZone, setDoubanZone] = useState<string>('')
-  const [doubanYear, setDoubanYear] = useState<string>('')
+  const [doubanType, setDoubanType] = useState<'movies' | 'tvs'>(searchParams.get('db_type') === 'tvs' ? 'tvs' : 'movies')
+  const [doubanSort, setDoubanSort] = useState<string>(searchParams.get('db_sort') || 'U')
+  const [doubanGenre, setDoubanGenre] = useState<string>(searchParams.get('db_genre') || '')
+  const [doubanZone, setDoubanZone] = useState<string>(searchParams.get('db_zone') || '')
+  const [doubanYear, setDoubanYear] = useState<string>(searchParams.get('db_year') || '')
 
   // Bangumi 双模状态
-  const [bangumiMode, setBangumiMode] = useState<BangumiMode>('index')
-  const [bangumiCat, setBangumiCat] = useState<string>('')
-  const [bangumiSort, setBangumiSort] = useState<string>('rank')
-  const [bangumiYear, setBangumiYear] = useState<string>('')
-  const [bangumiWeekday, setBangumiWeekday] = useState<number>(TODAY_WEEKDAY)
+  const [bangumiMode, setBangumiMode] = useState<BangumiMode>(searchParams.get('bgm_mode') === 'calendar' ? 'calendar' : 'index')
+  const [bangumiCat, setBangumiCat] = useState<string>(searchParams.get('bgm_cat') || '')
+  const [bangumiSort, setBangumiSort] = useState<string>(searchParams.get('bgm_sort') || 'rank')
+  const [bangumiYear, setBangumiYear] = useState<string>(searchParams.get('bgm_year') || '')
+  const [bangumiWeekday, setBangumiWeekday] = useState<number>(initBgmDay)
 
   // AniList 7 维状态
-  const [anilistSort, setAnilistSort] = useState<string>('POPULARITY_DESC')
-  const [anilistFormat, setAnilistFormat] = useState<string>('')
-  const [anilistGenre, setAnilistGenre] = useState<string>('')
-  const [anilistSeason, setAnilistSeason] = useState<string>('')
-  const [anilistYear, setAnilistYear] = useState<string>('')
-  const [anilistStatus, setAnilistStatus] = useState<string>('')
-  const [anilistCountry, setAnilistCountry] = useState<string>('')
+  const [anilistSort, setAnilistSort] = useState<string>(searchParams.get('ali_sort') || 'POPULARITY_DESC')
+  const [anilistFormat, setAnilistFormat] = useState<string>(searchParams.get('ali_fmt') || '')
+  const [anilistGenre, setAnilistGenre] = useState<string>(searchParams.get('ali_genre') || '')
+  const [anilistSeason, setAnilistSeason] = useState<string>(searchParams.get('ali_season') || '')
+  const [anilistYear, setAnilistYear] = useState<string>(searchParams.get('ali_year') || '')
+  const [anilistStatus, setAnilistStatus] = useState<string>(searchParams.get('ali_status') || '')
+  const [anilistCountry, setAnilistCountry] = useState<string>(searchParams.get('ali_country') || '')
+
+  // 将当前非默认筛选条件持久化至 URL searchParams，确保进入详情页后退回不丢失筛选
+  useEffect(() => {
+    const next = new URLSearchParams()
+    if (source !== 'tmdb') next.set('source', source)
+    if (!excludeShortDrama) next.set('short', '0')
+    if (source === 'tmdb') {
+      if (tmdbType !== 'movie') next.set('type', tmdbType)
+      if (sortBy !== 'popularity.desc') next.set('sort', sortBy)
+      if (genre) next.set('genre', genre)
+      if (tmdbType === 'tv' && withNetwork) next.set('network', withNetwork)
+      if (year) next.set('year', year)
+      if (language) next.set('lang', language)
+      if (minScore > 0) next.set('score', String(minScore))
+      if (minVoteCount > 0) next.set('votes', String(minVoteCount))
+      if (includeUpcoming) next.set('upcoming', '1')
+    } else if (source === 'douban') {
+      if (doubanType !== 'movies') next.set('db_type', doubanType)
+      if (doubanSort !== 'U') next.set('db_sort', doubanSort)
+      if (doubanGenre) next.set('db_genre', doubanGenre)
+      if (doubanZone) next.set('db_zone', doubanZone)
+      if (doubanYear) next.set('db_year', doubanYear)
+    } else if (source === 'bangumi') {
+      if (bangumiMode !== 'index') next.set('bgm_mode', bangumiMode)
+      if (bangumiMode === 'calendar') {
+        if (bangumiWeekday !== TODAY_WEEKDAY) next.set('bgm_day', String(bangumiWeekday))
+      } else {
+        if (bangumiCat) next.set('bgm_cat', bangumiCat)
+        if (bangumiSort !== 'rank') next.set('bgm_sort', bangumiSort)
+        if (bangumiYear) next.set('bgm_year', bangumiYear)
+      }
+    } else if (source === 'anilist') {
+      if (anilistSort !== 'POPULARITY_DESC') next.set('ali_sort', anilistSort)
+      if (anilistFormat) next.set('ali_fmt', anilistFormat)
+      if (anilistGenre) next.set('ali_genre', anilistGenre)
+      if (anilistSeason) next.set('ali_season', anilistSeason)
+      if (anilistYear) next.set('ali_year', anilistYear)
+      if (anilistStatus) next.set('ali_status', anilistStatus)
+      if (anilistCountry) next.set('ali_country', anilistCountry)
+    }
+    const nextStr = next.toString()
+    if (nextStr !== searchParams.toString()) {
+      setSearchParams(next, { replace: true })
+    }
+  }, [
+    source,
+    excludeShortDrama,
+    tmdbType,
+    sortBy,
+    genre,
+    withNetwork,
+    year,
+    language,
+    minScore,
+    minVoteCount,
+    includeUpcoming,
+    doubanType,
+    doubanSort,
+    doubanGenre,
+    doubanZone,
+    doubanYear,
+    bangumiMode,
+    bangumiCat,
+    bangumiSort,
+    bangumiYear,
+    bangumiWeekday,
+    anilistSort,
+    anilistFormat,
+    anilistGenre,
+    anilistSeason,
+    anilistYear,
+    anilistStatus,
+    anilistCountry,
+    searchParams,
+    setSearchParams,
+  ])
 
   const [subTarget, setSubTarget] = useState<ExtendedMediaItem | null>(null)
   const [editingSub, setEditingSub] = useState<SubscribeItem | null>(null)
@@ -780,11 +891,6 @@ export default function DiscoverPage() {
   const handleSourceChange = (next: string) => {
     const val = next as DiscoverSourceKey
     setSource(val)
-    setSearchParams(prev => {
-      const p = new URLSearchParams(prev)
-      p.set('source', val)
-      return p
-    })
   }
 
   // 折叠区内已激活的筛选（收起时以摘要胶囊展示，可逐个移除）
@@ -877,7 +983,7 @@ export default function DiscoverPage() {
           aria-pressed={excludeShortDrama}
           onClick={() => setExcludeShortDrama(v => !v)}
           className={cn(
-            'h-[26px] px-2 rounded-[6px] border inline-flex items-center gap-1 text-[12px] transition-colors duration-150 cursor-pointer',
+            'mp-touch-target h-[26px] px-2 rounded-[6px] border inline-flex items-center gap-1 text-[12px] transition-colors duration-150 cursor-pointer',
             excludeShortDrama
               ? 'border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
               : 'border-[var(--border-hairline)] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
@@ -891,7 +997,7 @@ export default function DiscoverPage() {
         <button
           type="button"
           onClick={resetFilters}
-          className="h-[26px] px-2 rounded-[6px] border border-[var(--border-hairline)] inline-flex items-center gap-1 text-[12px] bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors duration-150 cursor-pointer"
+          className="mp-touch-target h-[26px] px-2 rounded-[6px] border border-[var(--border-hairline)] inline-flex items-center gap-1 text-[12px] bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors duration-150 cursor-pointer"
         >
           <RotateCcw className="h-3 w-3" />
           <span>重置</span>
@@ -907,7 +1013,7 @@ export default function DiscoverPage() {
           aria-controls={filterPanelId}
           onClick={() => setFiltersExpanded(v => !v)}
           className={cn(
-            'h-[26px] px-2 rounded-[6px] border inline-flex items-center gap-1 text-[12px] transition-colors duration-150 cursor-pointer',
+            'mp-touch-target h-[26px] px-2 rounded-[6px] border inline-flex items-center gap-1 text-[12px] transition-colors duration-150 cursor-pointer',
             filtersExpanded || collapsedCount > 0
               ? 'border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
               : 'border-[var(--border-hairline)] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
@@ -928,6 +1034,7 @@ export default function DiscoverPage() {
 
   return (
     <div className="space-y-4">
+      <h1 className="sr-only">探索发现</h1>
       {/* 顶栏动态 Source HeaderTab */}
       <HeaderTab items={DISCOVER_SOURCE_TABS} value={source} onChange={handleSourceChange} />
 
@@ -948,7 +1055,7 @@ export default function DiscoverPage() {
                   aria-pressed={includeUpcoming}
                   onClick={() => setIncludeUpcoming(v => !v)}
                   className={cn(
-                    'h-[26px] px-2 rounded-[6px] border inline-flex items-center gap-1 text-[12px] transition-colors duration-150 cursor-pointer',
+                    'mp-touch-target h-[26px] px-2 rounded-[6px] border inline-flex items-center gap-1 text-[12px] transition-colors duration-150 cursor-pointer',
                     includeUpcoming
                       ? 'border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
                       : 'border-[var(--border-hairline)] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
@@ -976,7 +1083,7 @@ export default function DiscoverPage() {
               aria-label={sortDir === 'desc' ? '当前降序，点击切换为升序' : '当前升序，点击切换为降序'}
               title={sortDir === 'desc' ? '切换为升序' : '切换为降序'}
               className={cn(
-                'h-[26px] px-2 rounded-[6px] border text-[12px] whitespace-nowrap shrink-0 inline-flex items-center gap-1 transition-colors duration-150 cursor-pointer',
+                'mp-touch-target h-[26px] px-2 rounded-[6px] border text-[12px] whitespace-nowrap shrink-0 inline-flex items-center gap-1 transition-colors duration-150 cursor-pointer',
                 sortDir === 'asc'
                   ? 'border-[var(--tile-selected-border)] bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
                   : 'border-[var(--border-hairline)] bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:border-[var(--border-strong)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
@@ -1025,7 +1132,7 @@ export default function DiscoverPage() {
                 ))}
               </FilterRow>
 
-              <FilterRow label="评分">
+              <FilterRow label="评分" scrollOnMobile={false}>
                 <div className="flex items-center gap-x-6 gap-y-2.5 flex-wrap w-full">
                   <div className="flex items-center gap-3 w-full min-w-0 sm:w-auto sm:min-w-[220px] flex-1 sm:max-w-[300px]">
                     <span className="text-[12px] text-[var(--fg-muted)] shrink-0">最低评分</span>
@@ -1143,7 +1250,7 @@ export default function DiscoverPage() {
                 aria-pressed={bangumiMode === 'index'}
                 onClick={() => setBangumiMode('index')}
                 className={cn(
-                  'h-[24px] px-2.5 rounded-[5px] text-[12px] cursor-pointer transition-all',
+                  'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-[12px] cursor-pointer transition-all',
                   bangumiMode === 'index'
                     ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
                     : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
@@ -1156,7 +1263,7 @@ export default function DiscoverPage() {
                 aria-pressed={bangumiMode === 'calendar'}
                 onClick={() => setBangumiMode('calendar')}
                 className={cn(
-                  'h-[24px] px-2.5 rounded-[5px] text-[12px] inline-flex items-center gap-1 cursor-pointer transition-all',
+                  'mp-touch-target h-[24px] px-2.5 rounded-[5px] text-[12px] inline-flex items-center gap-1 cursor-pointer transition-all',
                   bangumiMode === 'calendar'
                     ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold [box-shadow:var(--mp-tab-active-shadow)]'
                     : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
@@ -1314,20 +1421,12 @@ export default function DiscoverPage() {
             <Skeleton key={idx} className="aspect-[2/3] w-full rounded-[12px]" />
           ))}
         </ProgressiveGrid>
-      ) : listQuery.isError ? (
-        <EmptyState
-          icon={<Film className="h-8 w-8" />}
+      ) : listQuery.isError && visibleItems.length === 0 ? (
+        <QueryErrorState
           title="数据源连接异常"
-          description={
-            listQuery.error instanceof Error && listQuery.error.message
-              ? listQuery.error.message
-              : '上游影视数据源暂时不可达或响应超时，请稍后重试或检查网络代理。'
-          }
-          action={
-            <Button variant="secondary" size="sm" onClick={() => void listQuery.refetch()}>
-              重新加载
-            </Button>
-          }
+          error={listQuery.error}
+          onRetry={() => void listQuery.refetch()}
+          retrying={listQuery.isFetching}
         />
       ) : visibleItems.length === 0 ? (
         <EmptyState
@@ -1358,15 +1457,39 @@ export default function DiscoverPage() {
             ))}
           </ProgressiveGrid>
 
-          <InfiniteScrollSentinel
-            hasMore={hasMore}
-            isLoadingMore={listQuery.isFetchingNextPage}
-            onLoadMore={() => {
-              void listQuery.fetchNextPage()
-            }}
-            loadedCount={visibleItems.length}
-            nextPageNumber={loadedPageCount + 1}
-          />
+          {listQuery.isFetchNextPageError ? (
+            <div className="mp-well px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
+              <span className="inline-flex items-center gap-1.5 text-[var(--status-err)] min-w-0">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">
+                  加载第 {loadedPageCount + 1} 页失败：
+                  {listQuery.error instanceof Error && listQuery.error.message
+                    ? listQuery.error.message
+                    : '上游影视数据源响应超时或异常'}
+                </span>
+              </span>
+              <Button
+                size="xs"
+                variant="secondary"
+                loading={listQuery.isFetchingNextPage}
+                onClick={() => void listQuery.fetchNextPage()}
+                className="mp-touch-target shrink-0"
+              >
+                {!listQuery.isFetchingNextPage && <RefreshCw className="h-3 w-3" />}
+                重试翻页
+              </Button>
+            </div>
+          ) : (
+            <InfiniteScrollSentinel
+              hasMore={hasMore}
+              isLoadingMore={listQuery.isFetchingNextPage}
+              onLoadMore={() => {
+                void listQuery.fetchNextPage()
+              }}
+              loadedCount={visibleItems.length}
+              nextPageNumber={loadedPageCount + 1}
+            />
+          )}
         </>
       )}
 

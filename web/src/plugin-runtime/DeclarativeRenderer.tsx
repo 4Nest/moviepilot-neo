@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useId, useMemo, useState } from 'react'
+import { Copy } from 'lucide-react'
 import {
   Badge,
   Button,
@@ -6,7 +7,9 @@ import {
   InlineNote,
   Input,
   Label,
+  QueryErrorState,
   Select,
+  Skeleton,
   StatusDot,
   Surface,
   Switch,
@@ -15,12 +18,16 @@ import {
   TabsList,
   TabsTrigger,
   Textarea,
+  UnsavedChangesBar,
   cn,
   formatBytes,
   toast,
+  useUnsavedGuard,
   type ButtonProps,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { assertApiSuccess } from '@/lib/api/assertSuccess'
+import { copyTextToClipboard } from '@/lib/clipboard'
 
 // 100% 对齐 pkg/pluginsdk/ui_schema.go 协议
 export interface PluginKPICard {
@@ -137,6 +144,34 @@ function resolveActionVariant(variant?: string): ButtonProps['variant'] {
   return 'secondary'
 }
 
+function getDefaultFieldValue(field: PluginFormField): any {
+  if (field.default !== undefined) return field.default
+  if (field.type === 'boolean') return false
+  if (field.type === 'multiselect' || field.type === 'tags') return []
+  return ''
+}
+
+function normalizeComparableValue(val: unknown): string {
+  if (val === undefined || val === null) return ''
+  if (Array.isArray(val)) return JSON.stringify(val.map(v => String(v)))
+  if (typeof val === 'object') return JSON.stringify(val)
+  return String(val)
+}
+
+function isFieldValueEmpty(field: PluginFormField, val: any): boolean {
+  if (val === undefined || val === null) return true
+  if (field.type === 'boolean') return val !== true
+  if (field.type === 'multiselect' || field.type === 'tags') {
+    if (Array.isArray(val)) return val.length === 0
+    return String(val).trim().length === 0
+  }
+  if (field.type === 'number') {
+    if (val === '') return true
+    return !Number.isFinite(Number(val))
+  }
+  return String(val).trim().length === 0
+}
+
 /**
  * 模式 A：零前端构建声明式 JSON UI 渲染器（完整对接 pkg/pluginsdk.UISchema v1.0）。
  */
@@ -149,52 +184,204 @@ export function DeclarativeRenderer({
   schema: DeclarativeSchema
   onRefresh?: () => void
 }) {
+  const formUid = useId()
   const [formValues, setFormValues] = useState<Record<string, any>>({})
+  const [initialFormValues, setInitialFormValues] = useState<Record<string, any>>({})
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({})
   const [dynamicRows, setDynamicRows] = useState<Record<string, Record<string, any>[]>>({})
+  const [loadingActions, setLoadingActions] = useState<Record<string, boolean>>({})
+  const [actionErrors, setActionErrors] = useState<Record<string, unknown>>({})
+  const [retryTick, setRetryTick] = useState(0)
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [dryRunRows, setDryRunRows] = useState<Record<string, any>[] | null>(null)
-  const [pendingConfirm, setPendingConfirm] = useState<{ btn: PluginActionButton; bodyOverride?: unknown } | null>(null)
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    btn: PluginActionButton
+    bodyOverride?: unknown
+    onSuccessSnapshot?: Record<string, any>
+  } | null>(null)
 
-  const buildActionUrl = (actionPath: string) =>
-    actionPath.startsWith('/api/')
-      ? actionPath
-      : `plugin/${encodeURIComponent(pluginId)}/action/${actionPath.replace(/^\/+/, '')}`
+  const allSections = useMemo(
+    () => (schema.tabs || []).flatMap(t => t.sections || []),
+    [schema],
+  )
 
-  // 拉取各区块声明的 data_action 初始数据
+  const formSections = useMemo(
+    () => allSections.filter(sec => sec.kind === 'form'),
+    [allSections],
+  )
+
+  const defaultFormValues = useMemo(() => {
+    const defaults: Record<string, any> = {}
+    for (const sec of formSections) {
+      for (const field of sec.fields || []) {
+        if (!(field.key in defaults)) {
+          defaults[field.key] = getDefaultFieldValue(field)
+        }
+      }
+    }
+    return defaults
+  }, [formSections])
+
+  const buildActionUrl = useCallback(
+    (actionPath: string) =>
+      actionPath.startsWith('/api/')
+        ? actionPath
+        : `plugin/${encodeURIComponent(pluginId)}/action/${actionPath.replace(/^\/+/, '')}`,
+    [pluginId],
+  )
+
+  // 拉取各区块声明的 data_action 初始数据，并在失败时记录错误而非静默吞错
   useEffect(() => {
-    const sections = (schema.tabs || []).flatMap(t => t.sections || [])
     const actionsToFetch = new Set<string>()
-    for (const sec of sections) {
+    for (const sec of allSections) {
       if (sec.data_action) actionsToFetch.add(sec.data_action)
     }
-    if (actionsToFetch.size === 0) return
+
+    setFieldErrors({})
+
+    if (actionsToFetch.size === 0) {
+      setFormValues(defaultFormValues)
+      setInitialFormValues(defaultFormValues)
+      setLoadingActions({})
+      setActionErrors({})
+      return
+    }
 
     let active = true
+    const initLoading: Record<string, boolean> = {}
+    actionsToFetch.forEach(act => {
+      initLoading[act] = true
+    })
+    setLoadingActions(initLoading)
+    setActionErrors({})
+
+    // 若本次拉取包含 form 区块，先以默认值初始化，待后端数据返回后再合并为基线快照
+    const hasFormDataAction = formSections.some(sec => Boolean(sec.data_action))
+    if (!hasFormDataAction) {
+      setFormValues(defaultFormValues)
+      setInitialFormValues(defaultFormValues)
+    }
+
     actionsToFetch.forEach(act => {
       api
         .get<any>(buildActionUrl(act))
         .then(res => {
           if (!active) return
+          assertApiSuccess(res, '加载插件数据失败')
           const payload = res && typeof res === 'object' && 'data' in res ? res.data : res
-          for (const sec of sections) {
+          const mergedFormPatch: Record<string, any> = {}
+          let hasFormPatch = false
+          for (const sec of allSections) {
             if (sec.data_action !== act) continue
             const extracted = resolveDotPath(payload, sec.data_path)
             if (sec.kind === 'form' && extracted && typeof extracted === 'object' && !Array.isArray(extracted)) {
-              setFormValues(prev => ({ ...prev, ...extracted }))
+              Object.assign(mergedFormPatch, extracted)
+              hasFormPatch = true
             } else if (Array.isArray(extracted)) {
               setDynamicRows(prev => ({ ...prev, [sec.id]: extracted }))
             }
           }
+          if (hasFormPatch) {
+            setFormValues(prev => ({ ...defaultFormValues, ...prev, ...mergedFormPatch }))
+            setInitialFormValues(prev => ({ ...defaultFormValues, ...prev, ...mergedFormPatch }))
+          } else if (formSections.some(sec => sec.data_action === act)) {
+            setFormValues(prev => ({ ...defaultFormValues, ...prev }))
+            setInitialFormValues(prev => ({ ...defaultFormValues, ...prev }))
+          }
+          setActionErrors(prev => {
+            if (!(act in prev)) return prev
+            const next = { ...prev }
+            delete next[act]
+            return next
+          })
         })
-        .catch(() => {})
+        .catch(err => {
+          if (!active) return
+          setActionErrors(prev => ({
+            ...prev,
+            [act]: err instanceof Error ? err : new Error(String(err || '加载插件数据失败')),
+          }))
+        })
+        .finally(() => {
+          if (!active) return
+          setLoadingActions(prev => ({ ...prev, [act]: false }))
+        })
     })
     return () => {
       active = false
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pluginId, schema])
+  }, [pluginId, allSections, formSections, defaultFormValues, buildActionUrl, retryTick])
 
-  const executeAction = async (btn: PluginActionButton, bodyOverride?: unknown) => {
+  // 计算脏字段数量（仅针对当前未处于加载或失败状态的表单字段）
+  const dirtyFieldKeys = useMemo(() => {
+    const dirty = new Set<string>()
+    for (const sec of formSections) {
+      if (sec.data_action && (loadingActions[sec.data_action] || actionErrors[sec.data_action])) {
+        continue
+      }
+      for (const field of sec.fields || []) {
+        const currentVal = formValues[field.key] ?? getDefaultFieldValue(field)
+        const baseVal = initialFormValues[field.key] ?? getDefaultFieldValue(field)
+        if (normalizeComparableValue(currentVal) !== normalizeComparableValue(baseVal)) {
+          dirty.add(field.key)
+        }
+      }
+    }
+    return Array.from(dirty)
+  }, [formSections, formValues, initialFormValues, loadingActions, actionErrors])
+
+  const isDirty = dirtyFieldKeys.length > 0
+  const { guardDialog } = useUnsavedGuard(isDirty, { count: dirtyFieldKeys.length })
+
+  const updateFieldValue = (sectionId: string, fieldKey: string, nextValue: any) => {
+    setFormValues(prev => ({ ...prev, [fieldKey]: nextValue }))
+    const errKey = `${sectionId}:${fieldKey}`
+    setFieldErrors(prev => {
+      if (!(errKey in prev)) return prev
+      const next = { ...prev }
+      delete next[errKey]
+      return next
+    })
+  }
+
+  const validateFormSection = (sec: PluginUISection): boolean => {
+    const nextErrors: Record<string, string> = {}
+    let firstMissingLabel = ''
+    for (const field of sec.fields || []) {
+      if (field.visible_when) {
+        const cur = formValues[field.visible_when.field] ?? defaultFormValues[field.visible_when.field]
+        if (cur !== field.visible_when.equals) continue
+      }
+      if (!field.required) continue
+      const val = formValues[field.key] ?? getDefaultFieldValue(field)
+      if (isFieldValueEmpty(field, val)) {
+        const errKey = `${sec.id}:${field.key}`
+        nextErrors[errKey] = `请填写「${field.label}」`
+        if (!firstMissingLabel) firstMissingLabel = field.label
+      }
+    }
+
+    setFieldErrors(prev => {
+      const cleaned: Record<string, string> = {}
+      const prefix = `${sec.id}:`
+      for (const [k, v] of Object.entries(prev)) {
+        if (!k.startsWith(prefix)) cleaned[k] = v
+      }
+      return { ...cleaned, ...nextErrors }
+    })
+
+    if (Object.keys(nextErrors).length > 0) {
+      toast.error(`请先补全必填项：${firstMissingLabel}`)
+      return false
+    }
+    return true
+  }
+
+  const executeAction = async (
+    btn: PluginActionButton,
+    bodyOverride?: unknown,
+    onSuccessSnapshot?: Record<string, any>,
+  ) => {
     setBusyAction(btn.id || btn.action)
     try {
       const url = buildActionUrl(btn.action)
@@ -212,6 +399,9 @@ export function DeclarativeRenderer({
         toast.error(res.message || '执行失败')
       } else {
         toast.success((res && res.message) || `${btn.label}完成`)
+        if (onSuccessSnapshot) {
+          setInitialFormValues({ ...onSuccessSnapshot })
+        }
         if (btn.opens_dry_run_view) {
           const items = res?.data?.candidates || res?.data?.items || res?.data?.matched || []
           if (Array.isArray(items)) setDryRunRows(items)
@@ -225,12 +415,53 @@ export function DeclarativeRenderer({
     }
   }
 
-  const invokeAction = (btn: PluginActionButton, bodyOverride?: unknown) => {
+  const invokeAction = (
+    btn: PluginActionButton,
+    bodyOverride?: unknown,
+    onSuccessSnapshot?: Record<string, any>,
+  ) => {
     if (btn.confirm_message || btn.confirm_title) {
-      setPendingConfirm({ btn, bodyOverride })
+      setPendingConfirm({ btn, bodyOverride, onSuccessSnapshot })
       return
     }
-    void executeAction(btn, bodyOverride)
+    void executeAction(btn, bodyOverride, onSuccessSnapshot)
+  }
+
+  const submitFormSection = (sec: PluginUISection) => {
+    if (!sec.submit_action) return
+    if (!validateFormSection(sec)) return
+    invokeAction(
+      {
+        id: sec.submit_action,
+        label: '保存配置',
+        action: sec.submit_action,
+        method: sec.submit_method || 'POST',
+      },
+      formValues,
+      formValues,
+    )
+  }
+
+  const discardFormChanges = () => {
+    setFormValues({ ...initialFormValues })
+    setFieldErrors({})
+  }
+
+  const primarySubmitSection = useMemo(
+    () =>
+      formSections.find(
+        sec =>
+          Boolean(sec.submit_action) &&
+          !(sec.data_action && (loadingActions[sec.data_action] || actionErrors[sec.data_action])),
+      ) || null,
+    [formSections, loadingActions, actionErrors],
+  )
+
+  const handleCopySecret = async (text: string) => {
+    if (!text) return
+    const ok = await copyTextToClipboard(text)
+    if (ok) toast.info('已复制到剪贴板')
+    else toast.error('复制失败，请手动选中复制')
   }
 
   const renderCell = (col: PluginTableColumn, value: any): React.ReactNode => {
@@ -279,7 +510,41 @@ export function DeclarativeRenderer({
           </div>
         )
 
-      case 'form':
+      case 'form': {
+        const secAction = sec.data_action
+        const secError = secAction ? actionErrors[secAction] : undefined
+        const secLoading = secAction ? Boolean(loadingActions[secAction]) : false
+
+        if (secError) {
+          return (
+            <QueryErrorState
+              key={sec.id}
+              title={sec.title ? `加载「${sec.title}」配置失败` : '加载插件配置失败'}
+              error={secError}
+              onRetry={() => setRetryTick(t => t + 1)}
+              retrying={secLoading}
+            />
+          )
+        }
+
+        if (secLoading) {
+          return (
+            <Surface key={sec.id} padding="md" className="space-y-3">
+              <Skeleton className="h-5 w-40" />
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                <Skeleton className="h-12 w-full" />
+                <Skeleton className="h-12 w-full" />
+              </div>
+            </Surface>
+          )
+        }
+
+        const sectionDirtyCount = (sec.fields || []).reduce((acc, field) => {
+          const curVal = formValues[field.key] ?? getDefaultFieldValue(field)
+          const baseVal = initialFormValues[field.key] ?? getDefaultFieldValue(field)
+          return normalizeComparableValue(curVal) !== normalizeComparableValue(baseVal) ? acc + 1 : acc
+        }, 0)
+
         return (
           <Surface key={sec.id} padding="md" className="space-y-4">
             {sec.title && (
@@ -291,24 +556,48 @@ export function DeclarativeRenderer({
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
               {(sec.fields || []).map(field => {
                 if (field.visible_when) {
-                  const cur = formValues[field.visible_when.field]
+                  const cur = formValues[field.visible_when.field] ?? defaultFormValues[field.visible_when.field]
                   if (cur !== field.visible_when.equals) return null
                 }
-                const val =
-                  formValues[field.key] ??
-                  field.default ??
-                  (field.type === 'boolean' ? false : field.type === 'multiselect' ? [] : '')
+                const fieldId = `${formUid}-${sec.id}-${field.key}`
+                const labelId = `${fieldId}-label`
+                const errKey = `${sec.id}:${field.key}`
+                const fieldError = fieldErrors[errKey]
+                const val = formValues[field.key] ?? getDefaultFieldValue(field)
+
                 if (field.type === 'boolean') {
                   return (
-                    <div key={field.key} className="mp-switch-card flex items-center justify-between gap-3 px-3 py-2">
-                      <div>
-                        <div className="text-xs font-medium text-[var(--fg-primary)]">{field.label}</div>
-                        {field.help && <div className="text-[11px] text-[var(--fg-muted)]">{field.help}</div>}
+                    <div key={field.key} className="space-y-1">
+                      <div className="mp-switch-card flex items-center justify-between gap-3 px-3 py-2">
+                        <label htmlFor={fieldId} className="cursor-pointer min-w-0 flex-1">
+                          <div className="text-xs font-medium text-[var(--fg-primary)]">
+                            {field.label}
+                            {field.required && (
+                              <span className="text-[var(--status-err)] ml-0.5" aria-hidden="true">
+                                *
+                              </span>
+                            )}
+                          </div>
+                          {field.help && <div className="text-[11px] text-[var(--fg-muted)]">{field.help}</div>}
+                        </label>
+                        <Switch
+                          id={fieldId}
+                          checked={Boolean(val)}
+                          onCheckedChange={checked => updateFieldValue(sec.id, field.key, checked)}
+                        />
                       </div>
-                      <Switch checked={Boolean(val)} onCheckedChange={checked => setFormValues(prev => ({ ...prev, [field.key]: checked }))} />
+                      {fieldError && (
+                        <p role="alert" className="text-[11px] text-[var(--status-err)]">
+                          {fieldError}
+                        </p>
+                      )}
                     </div>
                   )
                 }
+
+                const isSecretField = field.type === 'password'
+                const strVal = Array.isArray(val) ? val.join(',') : String(val ?? '')
+
                 return (
                   <div
                     key={field.key}
@@ -318,22 +607,42 @@ export function DeclarativeRenderer({
                         : ''
                     }
                   >
-                    <Label>{field.label}</Label>
+                    <Label
+                      id={labelId}
+                      htmlFor={field.type === 'multiselect' ? undefined : fieldId}
+                    >
+                      {field.label}
+                      {field.required && (
+                        <span className="text-[var(--status-err)] ml-0.5" aria-hidden="true">
+                          *
+                        </span>
+                      )}
+                    </Label>
                     {field.type === 'textarea' ? (
                       <Textarea
+                        id={fieldId}
                         rows={3}
-                        value={Array.isArray(val) ? val.join('\n') : String(val)}
+                        required={field.required}
+                        aria-invalid={Boolean(fieldError) || undefined}
+                        value={Array.isArray(val) ? val.join('\n') : String(val ?? '')}
                         placeholder={field.placeholder}
-                        onChange={e => setFormValues(prev => ({ ...prev, [field.key]: e.target.value }))}
+                        className={fieldError ? 'border-[var(--status-err)]' : undefined}
+                        onChange={e => updateFieldValue(sec.id, field.key, e.target.value)}
                       />
                     ) : field.type === 'select' ? (
                       <Select
-                        value={String(val)}
+                        id={fieldId}
+                        value={String(val ?? '')}
                         options={(field.options || []).map(o => ({ value: o.value, label: o.label }))}
-                        onValueChange={v => setFormValues(prev => ({ ...prev, [field.key]: v }))}
+                        className={fieldError ? 'border-[var(--status-err)]' : undefined}
+                        onValueChange={v => updateFieldValue(sec.id, field.key, v)}
                       />
                     ) : field.type === 'multiselect' ? (
-                      <div className="flex flex-wrap gap-1.5">
+                      <div
+                        role="group"
+                        aria-labelledby={labelId}
+                        className="flex flex-wrap gap-1.5"
+                      >
                         {(field.options || []).map(opt => {
                           const selectedList = Array.isArray(val)
                             ? val.map(String)
@@ -349,14 +658,15 @@ export function DeclarativeRenderer({
                               key={opt.value}
                               type="button"
                               title={opt.description}
+                              aria-pressed={active}
                               onClick={() => {
                                 const next = active
                                   ? selectedList.filter(v => v !== opt.value)
                                   : [...selectedList, opt.value]
-                                setFormValues(prev => ({ ...prev, [field.key]: next }))
+                                updateFieldValue(sec.id, field.key, next)
                               }}
                               className={cn(
-                                'mp-tile px-2.5 py-1 text-xs font-medium cursor-pointer',
+                                'mp-tile mp-touch-target px-2.5 py-1 text-xs font-medium cursor-pointer',
                                 active && 'is-selected text-[var(--accent-text)]',
                               )}
                             >
@@ -365,24 +675,69 @@ export function DeclarativeRenderer({
                           )
                         })}
                       </div>
+                    ) : isSecretField ? (
+                      // 严格遵守本项目凭据红线：禁用 type="password"，统一明文 + mp-privacy + 一键复制
+                      <div className="relative">
+                        <Input
+                          id={fieldId}
+                          type="text"
+                          autoComplete="off"
+                          required={field.required}
+                          aria-invalid={Boolean(fieldError) || undefined}
+                          value={strVal}
+                          placeholder={field.placeholder || '留空或输入凭据'}
+                          className={cn(
+                            'font-mono text-xs mp-privacy',
+                            strVal && 'pr-9',
+                            fieldError && 'border-[var(--status-err)]',
+                          )}
+                          onChange={e => updateFieldValue(sec.id, field.key, e.target.value)}
+                        />
+                        {strVal && (
+                          <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center">
+                            <button
+                              type="button"
+                              title={`复制 ${field.label}`}
+                              aria-label={`复制 ${field.label}`}
+                              onClick={() => void handleCopySecret(strVal)}
+                              className="mp-touch-target h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40 cursor-pointer transition-colors"
+                            >
+                              <Copy className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     ) : (
                       <Input
-                        type={field.type === 'password' ? 'password' : field.type === 'number' ? 'number' : 'text'}
-                        value={Array.isArray(val) ? val.join(',') : String(val)}
+                        id={fieldId}
+                        type={field.type === 'number' ? 'number' : 'text'}
+                        required={field.required}
+                        aria-invalid={Boolean(fieldError) || undefined}
+                        value={strVal}
                         placeholder={field.placeholder}
-                        className={field.type === 'regex' || field.type === 'cron' ? 'font-mono text-xs' : ''}
+                        className={cn(
+                          (field.type === 'regex' || field.type === 'cron') && 'font-mono text-xs',
+                          fieldError && 'border-[var(--status-err)]',
+                        )}
                         onChange={e =>
-                          setFormValues(prev => ({
-                            ...prev,
-                            [field.key]:
-                              field.type === 'number'
-                                ? Number(e.target.value)
-                                : field.type === 'tags'
-                                  ? e.target.value.split(',').map(s => s.trim()).filter(Boolean)
-                                  : e.target.value,
-                          }))
+                          updateFieldValue(
+                            sec.id,
+                            field.key,
+                            field.type === 'number'
+                              ? e.target.value === ''
+                                ? ''
+                                : Number(e.target.value)
+                              : field.type === 'tags'
+                                ? e.target.value.split(',').map(s => s.trim()).filter(Boolean)
+                                : e.target.value,
+                          )
                         }
                       />
+                    )}
+                    {fieldError && (
+                      <p role="alert" className="mt-1 text-[11px] text-[var(--status-err)]">
+                        {fieldError}
+                      </p>
                     )}
                     {field.help && <p className="mt-1 text-[11px] text-[var(--fg-muted)]">{field.help}</p>}
                   </div>
@@ -390,28 +745,60 @@ export function DeclarativeRenderer({
               })}
             </div>
             {sec.submit_action && (
-              <div className="pt-3 border-t border-[var(--border-hairline)] flex justify-end">
-                <Button
-                  size="sm"
-                  variant="primary"
-                  loading={busyAction === sec.submit_action}
-                  onClick={() =>
-                    invokeAction(
-                      { id: sec.submit_action!, label: '保存配置', action: sec.submit_action!, method: sec.submit_method || 'POST' },
-                      formValues,
-                    )
-                  }
-                >
-                  保存配置
-                </Button>
+              <div className="pt-3 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs text-[var(--fg-muted)]">
+                  {sectionDirtyCount > 0 ? (
+                    <span className="inline-flex items-center gap-1.5 text-[var(--status-warn)] font-medium">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-warn)]" />
+                      有 {sectionDirtyCount} 项未保存更改
+                    </span>
+                  ) : (
+                    <span>当前配置已同步</span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  {sectionDirtyCount > 0 && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={busyAction === sec.submit_action}
+                      onClick={discardFormChanges}
+                    >
+                      放弃更改
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={busyAction === sec.submit_action}
+                    onClick={() => submitFormSection(sec)}
+                  >
+                    保存配置
+                  </Button>
+                </div>
               </div>
             )}
           </Surface>
         )
+      }
 
       case 'data_table':
       case 'rule_table':
       case 'dry_run_table': {
+        const secAction = sec.data_action
+        const secError = secAction ? actionErrors[secAction] : undefined
+        const secLoading = secAction ? Boolean(loadingActions[secAction]) : false
+        if (secError) {
+          return (
+            <QueryErrorState
+              key={sec.id}
+              title={sec.title ? `加载「${sec.title}」失败` : '加载表格数据失败'}
+              error={secError}
+              onRetry={() => setRetryTick(t => t + 1)}
+              retrying={secLoading}
+            />
+          )
+        }
         const rows = sec.kind === 'dry_run_table' && dryRunRows ? dryRunRows : dynamicRows[sec.id] || sec.rows || []
         const cols = sec.columns || []
         return (
@@ -538,6 +925,20 @@ export function DeclarativeRenderer({
         </Tabs>
       )}
 
+      {primarySubmitSection && (
+        <UnsavedChangesBar
+          visible={isDirty}
+          count={dirtyFieldKeys.length}
+          saving={busyAction === primarySubmitSection.submit_action}
+          onSave={() => submitFormSection(primarySubmitSection)}
+          onDiscard={discardFormChanges}
+          saveText="保存配置"
+          discardText="放弃"
+        />
+      )}
+
+      {guardDialog}
+
       <ConfirmDialog
         open={Boolean(pendingConfirm)}
         onOpenChange={open => {
@@ -552,8 +953,8 @@ export function DeclarativeRenderer({
         )}
         onConfirm={async () => {
           if (!pendingConfirm) return
-          const { btn, bodyOverride } = pendingConfirm
-          await executeAction(btn, bodyOverride)
+          const { btn, bodyOverride, onSuccessSnapshot } = pendingConfirm
+          await executeAction(btn, bodyOverride, onSuccessSnapshot)
           setPendingConfirm(null)
         }}
       />

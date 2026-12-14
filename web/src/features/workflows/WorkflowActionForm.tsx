@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Check, ChevronDown, Search, X } from 'lucide-react'
-import { Input, Label, Popover, PopoverContent, PopoverTrigger, Select, StatusDot, Switch, Textarea, cn, toast } from '@/design-system'
+import { Check, ChevronDown, Code2, Search, X } from 'lucide-react'
+import { Input, Label, NumberInput, Popover, PopoverContent, PopoverTrigger, Select, StatusDot, Switch, Textarea, cn } from '@/design-system'
 import { api } from '@/lib/api/client'
 import type { PluginInfo, SiteItem } from '@/lib/api/types'
 
@@ -44,6 +44,53 @@ function unwrapSettingList(res: unknown): any[] {
     if (Array.isArray(obj.value)) return obj.value
   }
   return []
+}
+
+const KNOWN_ACTION_TYPES = new Set<string>([
+  'FetchRssAction',
+  'FetchTorrentsAction',
+  'FilterTorrentsAction',
+  'AddDownloadAction',
+  'AddSubscribeAction',
+  'FetchMediasAction',
+  'FilterMediasAction',
+  'FetchDownloadsAction',
+  'ScanFileAction',
+  'ScrapeFileAction',
+  'TransferFileAction',
+  'SendMessageAction',
+  'SendEventAction',
+  'InvokePluginAction',
+  'NoteAction',
+])
+
+function validateJsonObjectText(raw: string, objectOnlyMsg: string): {
+  valid: boolean
+  parsed?: Record<string, any>
+  error: string | null
+} {
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    return { valid: true, parsed: {}, error: null }
+  }
+  try {
+    const parsed = JSON.parse(trimmed)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { valid: false, error: objectOnlyMsg }
+    }
+    return { valid: true, parsed: parsed as Record<string, any>, error: null }
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : ''
+    return {
+      valid: false,
+      error: detail ? `JSON 语法有误：${detail}` : 'JSON 语法有误，请检查引号、逗号或括号匹配',
+    }
+  }
+}
+
+function stringifyJsonObject(val: unknown): string {
+  const obj = val && typeof val === 'object' && !Array.isArray(val) ? val : {}
+  return JSON.stringify(obj, null, 2)
 }
 
 function normalizeActionType(raw: string): string {
@@ -166,7 +213,7 @@ function CompactMultiCombobox({
   if (options.length === 0) {
     return (
       <div className="space-y-1.5">
-        <Label className="mb-0">{label}</Label>
+        <div className="block text-xs font-medium text-[var(--fg-secondary)]">{label}</div>
         <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-recessed)]/55 px-3 py-2 text-xs text-[var(--fg-muted)]">
           {emptyHint}
         </div>
@@ -177,7 +224,7 @@ function CompactMultiCombobox({
   return (
     <div className="space-y-1.5">
       <div className="flex items-center justify-between gap-2">
-        <Label className="mb-0">{label}</Label>
+        <div className="block text-xs font-medium text-[var(--fg-secondary)]">{label}</div>
         <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
           {selected.length > 0 ? `已选 ${selected.length}/${options.length}` : `共 ${options.length} ${unit}`}
         </span>
@@ -190,82 +237,63 @@ function CompactMultiCombobox({
           if (!nextOpen) setQuery('')
         }}
       >
-        <PopoverTrigger asChild>
-          <div
-            role="combobox"
-            aria-expanded={open}
-            aria-label={label}
-            tabIndex={0}
-            onKeyDown={e => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault()
-                setOpen(v => !v)
-              }
-            }}
-            className="min-h-[36px] w-full rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] px-2.5 py-1.5 border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus:border-[var(--accent-primary)] focus:outline-none flex items-center justify-between gap-2 cursor-pointer transition-colors"
-          >
-            <div className="flex flex-wrap items-center gap-1 flex-1 min-w-0">
-              {selected.length === 0 ? (
-                <span className="text-xs text-[var(--fg-muted)] truncate">{placeholder}</span>
-              ) : (
-                <>
-                  {visibleSelected.map((val, idx) => {
-                    const opt = optionMap.get(val)
-                    const text = opt?.label || val
-                    return (
-                      <span
-                        key={val}
-                        className="inline-flex items-center gap-1 h-[22px] pl-2 pr-1 rounded-md text-[11.5px] font-medium bg-[var(--accent-soft)] text-[var(--accent-text)] max-w-full"
-                      >
-                        {ordered && <span className="text-[10px] tabular-nums opacity-80">{idx + 1}.</span>}
-                        <span className="truncate">{text}</span>
-                        <button
-                          type="button"
-                          aria-label={`移除 ${text}`}
-                          onClick={e => {
-                            e.stopPropagation()
-                            toggleValue(val)
-                          }}
-                          className="h-3.5 w-3.5 rounded hover:bg-black/15 inline-flex items-center justify-center cursor-pointer shrink-0"
+        <div className="min-h-[36px] w-full rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus-within:border-[var(--accent-primary)] focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/30 flex items-center gap-1 pr-1.5 transition-colors">
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              role="combobox"
+              aria-expanded={open}
+              aria-label={label}
+              className="min-h-[34px] flex-1 min-w-0 px-2.5 py-1.5 flex items-center justify-between gap-2 text-left bg-transparent border-0 outline-none cursor-pointer"
+            >
+              <span className="flex flex-wrap items-center gap-1 flex-1 min-w-0">
+                {selected.length === 0 ? (
+                  <span className="text-xs text-[var(--fg-muted)] truncate">{placeholder}</span>
+                ) : (
+                  <>
+                    {visibleSelected.map((val, idx) => {
+                      const opt = optionMap.get(val)
+                      const text = opt?.label || val
+                      return (
+                        <span
+                          key={val}
+                          className="inline-flex items-center gap-1 h-[22px] px-2 rounded-md text-[11px] font-medium bg-[var(--accent-soft)] text-[var(--accent-text)] max-w-full"
                         >
-                          <X className="h-2.5 w-2.5" />
-                        </button>
+                          {ordered && <span className="text-[11px] tabular-nums opacity-80">{idx + 1}.</span>}
+                          <span className="truncate">{text}</span>
+                        </span>
+                      )
+                    })}
+                    {overflowCount > 0 && (
+                      <span className="inline-flex items-center h-[22px] px-1.5 rounded-md text-[11px] tabular-nums bg-[var(--tile-bg)] text-[var(--fg-secondary)]">
+                        +{overflowCount}
                       </span>
-                    )
-                  })}
-                  {overflowCount > 0 && (
-                    <span className="inline-flex items-center h-[22px] px-1.5 rounded-md text-[11px] tabular-nums bg-[var(--tile-bg)] text-[var(--fg-secondary)]">
-                      +{overflowCount}
-                    </span>
-                  )}
-                </>
-              )}
-            </div>
+                    )}
+                  </>
+                )}
+              </span>
 
-            <div className="flex items-center gap-1 shrink-0">
-              {selected.length > 0 && (
-                <button
-                  type="button"
-                  title={`清空${label}`}
-                  aria-label={`清空${label}`}
-                  onClick={e => {
-                    e.stopPropagation()
-                    onChange([])
-                  }}
-                  className="h-5 w-5 rounded hover:bg-[var(--tile-hover-bg)] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] inline-flex items-center justify-center cursor-pointer transition-colors"
-                >
-                  <X className="h-3 w-3" />
-                </button>
-              )}
               <ChevronDown
                 className={cn(
-                  'h-3.5 w-3.5 text-[var(--fg-muted)] transition-transform duration-150',
+                  'h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0 transition-transform duration-150',
                   open && 'rotate-180',
                 )}
               />
-            </div>
-          </div>
-        </PopoverTrigger>
+            </button>
+          </PopoverTrigger>
+
+          {selected.length > 0 && (
+            <button
+              type="button"
+              title={`清空${label}`}
+              aria-label={`清空${label}`}
+              onClick={() => onChange([])}
+              className="h-6 w-6 rounded hover:bg-[var(--tile-hover-bg)] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] inline-flex items-center justify-center cursor-pointer shrink-0 transition-colors"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          )}
+        </div>
 
         <PopoverContent
           align="start"
@@ -323,7 +351,7 @@ function CompactMultiCombobox({
               groupedOptions.map(group => (
                 <div key={group.name || '__default__'} className="space-y-0.5">
                   {group.name && (
-                    <div className="px-2 pt-1.5 pb-0.5 text-[10.5px] font-medium text-[var(--fg-muted)] flex items-center justify-between">
+                    <div className="px-2 pt-1.5 pb-0.5 text-[11px] font-medium text-[var(--fg-muted)] flex items-center justify-between">
                       <span>{group.name}</span>
                       <span className="tabular-nums">{group.items.length}</span>
                     </div>
@@ -358,19 +386,19 @@ function CompactMultiCombobox({
                           {opt.status && <StatusDot status={opt.status} />}
                           <span className="truncate">{opt.label}</span>
                           {opt.badge && (
-                            <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[var(--tile-bg)] text-[var(--fg-muted)] shrink-0">
+                            <span className="px-1.5 py-0.5 rounded text-[11px] font-medium bg-[var(--tile-bg)] text-[var(--fg-muted)] shrink-0">
                               {opt.badge}
                             </span>
                           )}
                         </span>
                         <span className="inline-flex items-center gap-1.5 shrink-0">
                           {opt.meta && (
-                            <span className="text-[10.5px] text-[var(--fg-muted)] max-w-[110px] truncate">
+                            <span className="text-[11px] text-[var(--fg-muted)] max-w-[110px] truncate">
                               {opt.meta}
                             </span>
                           )}
                           {ordered && active && (
-                            <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--accent-primary)]/15 text-[var(--accent-text)] font-semibold tabular-nums">
+                            <span className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--accent-primary)]/15 text-[var(--accent-text)] font-semibold tabular-nums">
                               #{orderIdx + 1}
                             </span>
                           )}
@@ -436,28 +464,160 @@ function SwitchRow({
   )
 }
 
+export interface WorkflowActionJsonDraft {
+  plugin?: string
+  advanced?: string
+}
+
 export interface WorkflowActionFormProps {
   nodeId: string
   actionType: string
   params: Record<string, any>
   onChange: (nextParams: Record<string, any>) => void
+  onJsonErrorChange?: (nodeId: string, error: string | null) => void
+  invalidDraft?: WorkflowActionJsonDraft
+  onInvalidDraftChange?: (nodeId: string, draft: WorkflowActionJsonDraft | null) => void
 }
 
 /**
  * 工作流节点可视化参数编辑器：
- * 为 15 种内置工作流动作提供动态拉取业务实体的结构化表单。
+ * 为 15 种内置工作流动作提供动态拉取业务实体的结构化表单，并为全部动作提供真实可用的高级参数 JSON 编辑器。
  */
-export function WorkflowActionForm({ nodeId, actionType, params, onChange }: WorkflowActionFormProps) {
+export function WorkflowActionForm({
+  nodeId,
+  actionType,
+  params,
+  onChange,
+  onJsonErrorChange,
+  invalidDraft,
+  onInvalidDraftChange,
+}: WorkflowActionFormProps) {
+  const idPrefix = useId()
   const canonicalType = normalizeActionType(actionType)
-  const [pluginParamsDraft, setPluginParamsDraft] = useState(() =>
-    JSON.stringify((params?.action_params && typeof params.action_params === 'object' ? params.action_params : {}), null, 2),
-  )
+  const isKnownAction = KNOWN_ACTION_TYPES.has(canonicalType)
 
+  const serializedPluginParams = useMemo(() => stringifyJsonObject(params?.action_params), [params?.action_params])
+  const serializedAllParams = useMemo(() => stringifyJsonObject(params), [params])
+
+  const [pluginParamsDraft, setPluginParamsDraft] = useState<string>(() =>
+    invalidDraft?.plugin !== undefined ? invalidDraft.plugin : serializedPluginParams,
+  )
+  const [pluginParamsError, setPluginParamsError] = useState<string | null>(() => {
+    if (invalidDraft?.plugin !== undefined) {
+      return validateJsonObjectText(invalidDraft.plugin, '动作入参必须是 JSON 对象（以 { } 包裹）').error
+    }
+    return null
+  })
+
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(() => !isKnownAction || invalidDraft?.advanced !== undefined)
+  const [advancedJsonDraft, setAdvancedJsonDraft] = useState<string>(() =>
+    invalidDraft?.advanced !== undefined ? invalidDraft.advanced : serializedAllParams,
+  )
+  const [advancedJsonError, setAdvancedJsonError] = useState<string | null>(() => {
+    if (invalidDraft?.advanced !== undefined) {
+      return validateJsonObjectText(invalidDraft.advanced, '节点参数必须是 JSON 对象（以 { } 包裹）').error
+    }
+    return null
+  })
+
+  const lastNodeIdRef = useRef(nodeId)
+  const lastCommittedPluginJsonRef = useRef(serializedPluginParams)
+  const lastCommittedAllJsonRef = useRef(serializedAllParams)
+
+  // 切换节点时重新初始化两个 JSON 草稿（若父级保留了该节点的非法草稿则恢复回显，避免切节点丢草稿）
   useEffect(() => {
-    setPluginParamsDraft(
-      JSON.stringify((params?.action_params && typeof params.action_params === 'object' ? params.action_params : {}), null, 2),
+    if (lastNodeIdRef.current === nodeId) return
+    lastNodeIdRef.current = nodeId
+    lastCommittedPluginJsonRef.current = serializedPluginParams
+    lastCommittedAllJsonRef.current = serializedAllParams
+
+    const nextPluginDraft = invalidDraft?.plugin !== undefined ? invalidDraft.plugin : serializedPluginParams
+    setPluginParamsDraft(nextPluginDraft)
+    setPluginParamsError(
+      invalidDraft?.plugin !== undefined
+        ? validateJsonObjectText(invalidDraft.plugin, '动作入参必须是 JSON 对象（以 { } 包裹）').error
+        : null,
     )
-  }, [nodeId, params])
+
+    const nextAdvDraft = invalidDraft?.advanced !== undefined ? invalidDraft.advanced : serializedAllParams
+    setAdvancedJsonDraft(nextAdvDraft)
+    setAdvancedJsonError(
+      invalidDraft?.advanced !== undefined
+        ? validateJsonObjectText(invalidDraft.advanced, '节点参数必须是 JSON 对象（以 { } 包裹）').error
+        : null,
+    )
+    setAdvancedOpen(!isKnownAction || invalidDraft?.advanced !== undefined)
+  }, [invalidDraft?.advanced, invalidDraft?.plugin, isKnownAction, nodeId, serializedAllParams, serializedPluginParams])
+
+  // 仅当 action_params 从外部真正变化（如 Undo/Redo 或高级 JSON 联动）时同步插件入参草稿；
+  // 绝不因同节点其他字段（如 plugin_id / action_id）变更而重置用户正在编写的草稿。
+  useEffect(() => {
+    if (serializedPluginParams === lastCommittedPluginJsonRef.current) return
+    lastCommittedPluginJsonRef.current = serializedPluginParams
+    setPluginParamsDraft(serializedPluginParams)
+    setPluginParamsError(null)
+  }, [serializedPluginParams])
+
+  // 仅当整体 params 从外部（上方表单字段 / Undo / Redo）真正变化且当前高级 JSON 无语法错误时同步草稿
+  useEffect(() => {
+    if (serializedAllParams === lastCommittedAllJsonRef.current) return
+    lastCommittedAllJsonRef.current = serializedAllParams
+    if (!advancedJsonError) {
+      setAdvancedJsonDraft(serializedAllParams)
+    }
+  }, [serializedAllParams, advancedJsonError])
+
+  // 将当前节点的 JSON 校验错误透传给画布编辑器
+  useEffect(() => {
+    const activePluginErr = canonicalType === 'InvokePluginAction' ? pluginParamsError : null
+    const combined = activePluginErr || advancedJsonError || null
+    onJsonErrorChange?.(nodeId, combined)
+  }, [advancedJsonError, canonicalType, nodeId, onJsonErrorChange, pluginParamsError])
+
+  const emitInvalidDraft = (nextPluginErr: string | null, nextPluginText: string, nextAdvErr: string | null, nextAdvText: string) => {
+    const draft: WorkflowActionJsonDraft = {}
+    if (canonicalType === 'InvokePluginAction' && nextPluginErr) {
+      draft.plugin = nextPluginText
+    }
+    if (nextAdvErr) {
+      draft.advanced = nextAdvText
+    }
+    onInvalidDraftChange?.(nodeId, Object.keys(draft).length > 0 ? draft : null)
+  }
+
+  const handlePluginParamsChange = (nextText: string) => {
+    setPluginParamsDraft(nextText)
+    const result = validateJsonObjectText(nextText, '动作入参必须是 JSON 对象（以 { } 包裹）')
+    setPluginParamsError(result.error)
+    emitInvalidDraft(result.error, nextText, advancedJsonError, advancedJsonDraft)
+    if (result.valid && result.parsed) {
+      const nextParams = { ...(params || {}), action_params: result.parsed }
+      lastCommittedPluginJsonRef.current = stringifyJsonObject(result.parsed)
+      lastCommittedAllJsonRef.current = stringifyJsonObject(nextParams)
+      if (!advancedJsonError) {
+        setAdvancedJsonDraft(lastCommittedAllJsonRef.current)
+      }
+      onChange(nextParams)
+    }
+  }
+
+  const handleAdvancedJsonChange = (nextText: string) => {
+    setAdvancedJsonDraft(nextText)
+    const result = validateJsonObjectText(nextText, '节点参数必须是 JSON 对象（以 { } 包裹）')
+    setAdvancedJsonError(result.error)
+    emitInvalidDraft(pluginParamsError, pluginParamsDraft, result.error, nextText)
+    if (result.valid && result.parsed) {
+      lastCommittedAllJsonRef.current = stringifyJsonObject(result.parsed)
+      if (canonicalType === 'InvokePluginAction') {
+        const syncedPlugin = stringifyJsonObject(result.parsed.action_params)
+        lastCommittedPluginJsonRef.current = syncedPlugin
+        if (!pluginParamsError) {
+          setPluginParamsDraft(syncedPlugin)
+        }
+      }
+      onChange(result.parsed)
+    }
+  }
 
   // 按需动态拉取站点、过滤规则组、下载器、存储、通知渠道、插件列表
   const needSites = canonicalType === 'FetchTorrentsAction'
@@ -579,28 +739,29 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
         return (
           <div className="space-y-3">
             <div>
-              <Label>RSS 订阅地址</Label>
+              <Label htmlFor={`${idPrefix}-rss-url`}>RSS 订阅地址</Label>
               <Input
+                id={`${idPrefix}-rss-url`}
                 value={String(params?.url ?? '')}
                 onChange={e => patch('url', e.target.value)}
                 placeholder="https://example.com/rss.xml"
-                className="font-mono text-xs"
+                className="font-mono text-xs mp-privacy"
               />
             </div>
             <div className="grid grid-cols-2 gap-2.5">
               <div>
-                <Label>请求超时（秒）</Label>
-                <Input
-                  type="number"
+                <Label htmlFor={`${idPrefix}-rss-timeout`}>请求超时（秒）</Label>
+                <NumberInput
+                  id={`${idPrefix}-rss-timeout`}
                   min={1}
                   value={params?.timeout ?? 15}
-                  onChange={e => patch('timeout', Number(e.target.value) || 15)}
-                  className="tabular-nums text-xs"
+                  onValueChange={n => patch('timeout', n)}
                 />
               </div>
               <div>
-                <Label>Content-Type（可选）</Label>
+                <Label htmlFor={`${idPrefix}-rss-content-type`}>Content-Type（可选）</Label>
                 <Input
+                  id={`${idPrefix}-rss-content-type`}
                   value={String(params?.content_type ?? '')}
                   onChange={e => patch('content_type', e.target.value || null)}
                   placeholder="application/xml"
@@ -609,8 +770,9 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
               </div>
             </div>
             <div>
-              <Label>自定义 User-Agent（可选）</Label>
+              <Label htmlFor={`${idPrefix}-rss-ua`}>自定义 User-Agent（可选）</Label>
               <Input
+                id={`${idPrefix}-rss-ua`}
                 value={String(params?.ua ?? '')}
                 onChange={e => patch('ua', e.target.value || null)}
                 placeholder="默认使用系统 UA"
@@ -618,8 +780,9 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
               />
             </div>
             <div>
-              <Label>Referer（可选）</Label>
+              <Label htmlFor={`${idPrefix}-rss-referer`}>Referer（可选）</Label>
               <Input
+                id={`${idPrefix}-rss-referer`}
                 value={String(params?.referer ?? '')}
                 onChange={e => patch('referer', e.target.value || null)}
                 placeholder="https://..."
@@ -674,8 +837,9 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
         return (
           <div className="space-y-3">
             <div>
-              <Label>搜索模式</Label>
+              <Label htmlFor={`${idPrefix}-torrents-search-type`}>搜索模式</Label>
               <Select
+                id={`${idPrefix}-torrents-search-type`}
                 value={searchType}
                 onValueChange={v => patch('search_type', v)}
                 options={[
@@ -687,8 +851,9 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
             {searchType === 'keyword' && (
               <>
                 <div>
-                  <Label>搜索关键词 / 官组名</Label>
+                  <Label htmlFor={`${idPrefix}-torrents-name`}>搜索关键词 / 官组名</Label>
                   <Input
+                    id={`${idPrefix}-torrents-name`}
                     value={String(params?.name ?? '')}
                     onChange={e => patch('name', e.target.value)}
                     placeholder="如：葬送的芙莉莲 或 FRDS"
@@ -696,8 +861,9 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
                 </div>
                 <div className="grid grid-cols-3 gap-2">
                   <div>
-                    <Label>媒体类型</Label>
+                    <Label htmlFor={`${idPrefix}-torrents-type`}>媒体类型</Label>
                     <Select
+                      id={`${idPrefix}-torrents-type`}
                       value={String(params?.type ?? '')}
                       onValueChange={v => patch('type', v || null)}
                       options={[
@@ -708,8 +874,9 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
                     />
                   </div>
                   <div>
-                    <Label>年份</Label>
+                    <Label htmlFor={`${idPrefix}-torrents-year`}>年份</Label>
                     <Input
+                      id={`${idPrefix}-torrents-year`}
                       value={String(params?.year ?? '')}
                       onChange={e => patch('year', e.target.value || null)}
                       placeholder="2024"
@@ -717,14 +884,15 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
                     />
                   </div>
                   <div>
-                    <Label>季号</Label>
-                    <Input
-                      type="number"
+                    <Label htmlFor={`${idPrefix}-torrents-season`}>季号</Label>
+                    <NumberInput
+                      id={`${idPrefix}-torrents-season`}
                       min={0}
+                      allowEmpty
                       value={params?.season ?? ''}
-                      onChange={e => patch('season', e.target.value === '' ? null : Number(e.target.value))}
+                      onValueChange={n => patch('season', n)}
+                      onEmpty={() => patch('season', null)}
                       placeholder="不限"
-                      className="tabular-nums text-xs"
                     />
                   </div>
                 </div>
@@ -776,8 +944,9 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
             />
             <div className="grid grid-cols-2 gap-2.5">
               <div>
-                <Label>质量正则（可选）</Label>
+                <Label htmlFor={`${idPrefix}-filter-quality`}>质量正则（可选）</Label>
                 <Input
+                  id={`${idPrefix}-filter-quality`}
                   value={String(params?.quality ?? '')}
                   onChange={e => patch('quality', e.target.value || null)}
                   placeholder="Remux|BluRay|WEB-DL"
@@ -785,8 +954,9 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
                 />
               </div>
               <div>
-                <Label>分辨率正则（可选）</Label>
+                <Label htmlFor={`${idPrefix}-filter-resolution`}>分辨率正则（可选）</Label>
                 <Input
+                  id={`${idPrefix}-filter-resolution`}
                   value={String(params?.resolution ?? '')}
                   onChange={e => patch('resolution', e.target.value || null)}
                   placeholder="2160p|1080p"
@@ -795,8 +965,9 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
               </div>
             </div>
             <div>
-              <Label>特效 / 动态范围正则（可选）</Label>
+              <Label htmlFor={`${idPrefix}-filter-effect`}>特效 / 动态范围正则（可选）</Label>
               <Input
+                id={`${idPrefix}-filter-effect`}
                 value={String(params?.effect ?? '')}
                 onChange={e => patch('effect', e.target.value || null)}
                 placeholder="DV|HDR10"
@@ -804,8 +975,9 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
               />
             </div>
             <div>
-              <Label>包含关键词正则</Label>
+              <Label htmlFor={`${idPrefix}-filter-include`}>包含关键词正则</Label>
               <Input
+                id={`${idPrefix}-filter-include`}
                 value={String(params?.include ?? '')}
                 onChange={e => patch('include', e.target.value || null)}
                 placeholder="FRDS|ANi|中字"
@@ -813,8 +985,9 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
               />
             </div>
             <div>
-              <Label>排除关键词正则</Label>
+              <Label htmlFor={`${idPrefix}-filter-exclude`}>排除关键词正则</Label>
               <Input
+                id={`${idPrefix}-filter-exclude`}
                 value={String(params?.exclude ?? '')}
                 onChange={e => patch('exclude', e.target.value || null)}
                 placeholder="CAM|TS|预告"
@@ -823,8 +996,9 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
             </div>
             <div className="grid grid-cols-2 gap-2.5">
               <div>
-                <Label>体积区间 (MB)</Label>
+                <Label htmlFor={`${idPrefix}-filter-size`}>体积区间 (MB)</Label>
                 <Input
+                  id={`${idPrefix}-filter-size`}
                   value={String(params?.size ?? '')}
                   onChange={e => patch('size', e.target.value || null)}
                   placeholder="500-20000"
@@ -832,14 +1006,15 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
                 />
               </div>
               <div>
-                <Label>最大发布时效（小时）</Label>
-                <Input
-                  type="number"
+                <Label htmlFor={`${idPrefix}-filter-max-age`}>最大发布时效（小时）</Label>
+                <NumberInput
+                  id={`${idPrefix}-filter-max-age`}
                   min={0}
+                  allowEmpty
                   value={params?.max_age_hours ?? ''}
-                  onChange={e => patch('max_age_hours', e.target.value === '' ? null : Number(e.target.value))}
+                  onValueChange={n => patch('max_age_hours', n)}
+                  onEmpty={() => patch('max_age_hours', null)}
                   placeholder="不限"
-                  className="tabular-nums text-xs"
                 />
               </div>
             </div>
@@ -851,16 +1026,18 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
         return (
           <div className="space-y-3">
             <div>
-              <Label>目标下载器</Label>
+              <Label htmlFor={`${idPrefix}-dl-downloader`}>目标下载器</Label>
               <Select
+                id={`${idPrefix}-dl-downloader`}
                 value={String(params?.downloader ?? '')}
                 onValueChange={v => patch('downloader', v || null)}
                 options={downloaderOptions}
               />
             </div>
             <div>
-              <Label>保存路径（留空跟随下载器默认）</Label>
+              <Label htmlFor={`${idPrefix}-dl-save-path`}>保存路径（留空跟随下载器默认）</Label>
               <Input
+                id={`${idPrefix}-dl-save-path`}
                 value={String(params?.save_path ?? '')}
                 onChange={e => patch('save_path', e.target.value || null)}
                 placeholder="/downloads/tv"
@@ -869,8 +1046,9 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
             </div>
             <div className="grid grid-cols-2 gap-2.5">
               <div>
-                <Label>种子标签（逗号分隔）</Label>
+                <Label htmlFor={`${idPrefix}-dl-labels`}>种子标签（逗号分隔）</Label>
                 <Input
+                  id={`${idPrefix}-dl-labels`}
                   value={String(params?.labels ?? '')}
                   onChange={e => patch('labels', e.target.value || null)}
                   placeholder="workflow,auto"
@@ -878,14 +1056,15 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
                 />
               </div>
               <div>
-                <Label>单次最大添加数</Label>
-                <Input
-                  type="number"
+                <Label htmlFor={`${idPrefix}-dl-max-downloads`}>单次最大添加数</Label>
+                <NumberInput
+                  id={`${idPrefix}-dl-max-downloads`}
                   min={0}
+                  allowEmpty
                   value={params?.max_downloads ?? ''}
-                  onChange={e => patch('max_downloads', e.target.value === '' ? null : Number(e.target.value))}
+                  onValueChange={n => patch('max_downloads', n)}
+                  onEmpty={() => patch('max_downloads', null)}
                   placeholder="不限"
-                  className="tabular-nums text-xs"
                 />
               </div>
             </div>
@@ -903,7 +1082,7 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
         const selectedGroups = Array.isArray(params?.filter_groups) ? params.filter_groups.map(String) : []
         return (
           <div className="space-y-3">
-            <div className="mp-well px-3 py-2 text-[11.5px] text-[var(--fg-secondary)] leading-5">
+            <div className="mp-well px-3 py-2 text-xs text-[var(--fg-secondary)] leading-5">
               将上游获取并过滤后的媒体列表自动创建为订阅任务，已存在订阅自动跳过防重。
             </div>
             <CompactMultiCombobox
@@ -927,8 +1106,9 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
         return (
           <div className="space-y-3">
             <div>
-              <Label>获取方式</Label>
+              <Label htmlFor={`${idPrefix}-medias-source-type`}>获取方式</Label>
               <Select
+                id={`${idPrefix}-medias-source-type`}
                 value={sourceType}
                 onValueChange={v => patch('source_type', v)}
                 options={[
@@ -949,8 +1129,9 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
               />
             ) : (
               <div>
-                <Label>内部 API 路径（仅限 /api/v1/recommend/ 或 /api/v1/discover/）</Label>
+                <Label htmlFor={`${idPrefix}-medias-api-path`}>内部 API 路径（仅限 /api/v1/recommend/ 或 /api/v1/discover/）</Label>
                 <Input
+                  id={`${idPrefix}-medias-api-path`}
                   value={String(params?.api_path ?? '')}
                   onChange={e => patch('api_path', e.target.value)}
                   placeholder="/api/v1/discover/tmdb_movies?sort_by=popularity.desc"
@@ -966,8 +1147,9 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
         return (
           <div className="space-y-3">
             <div>
-              <Label>限定媒体类型</Label>
+              <Label htmlFor={`${idPrefix}-filter-media-type`}>限定媒体类型</Label>
               <Select
+                id={`${idPrefix}-filter-media-type`}
                 value={String(params?.type ?? '')}
                 onValueChange={v => patch('type', v || null)}
                 options={[
@@ -979,21 +1161,23 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
             </div>
             <div className="grid grid-cols-2 gap-2.5">
               <div>
-                <Label>最低评分（0-10）</Label>
-                <Input
-                  type="number"
-                  step="0.1"
+                <Label htmlFor={`${idPrefix}-filter-media-vote`}>最低评分（0-10）</Label>
+                <NumberInput
+                  id={`${idPrefix}-filter-media-vote`}
+                  step={0.1}
                   min={0}
                   max={10}
+                  allowEmpty
                   value={params?.vote ?? params?.min_vote ?? ''}
-                  onChange={e => patch('vote', e.target.value === '' ? null : Number(e.target.value))}
+                  onValueChange={n => patch('vote', n)}
+                  onEmpty={() => patch('vote', null)}
                   placeholder="7.0"
-                  className="tabular-nums text-xs"
                 />
               </div>
               <div>
-                <Label>限定年份（可选）</Label>
+                <Label htmlFor={`${idPrefix}-filter-media-year`}>限定年份（可选）</Label>
                 <Input
+                  id={`${idPrefix}-filter-media-year`}
                   value={String(params?.year ?? '')}
                   onChange={e => patch('year', e.target.value || null)}
                   placeholder="2025"
@@ -1008,8 +1192,9 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
         return (
           <div className="space-y-3">
             <div>
-              <Label>目标下载器</Label>
+              <Label htmlFor={`${idPrefix}-fetch-dl-downloader`}>目标下载器</Label>
               <Select
+                id={`${idPrefix}-fetch-dl-downloader`}
                 value={String(params?.downloader ?? '')}
                 onValueChange={v => patch('downloader', v || '')}
                 options={downloaderOptions}
@@ -1024,13 +1209,12 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
             />
             {Boolean(params?.loop) && (
               <div>
-                <Label>轮询间隔（秒）</Label>
-                <Input
-                  type="number"
+                <Label htmlFor={`${idPrefix}-fetch-dl-interval`}>轮询间隔（秒）</Label>
+                <NumberInput
+                  id={`${idPrefix}-fetch-dl-interval`}
                   min={5}
                   value={params?.loop_interval ?? 60}
-                  onChange={e => patch('loop_interval', Number(e.target.value) || 0)}
-                  className="tabular-nums text-xs"
+                  onValueChange={n => patch('loop_interval', n)}
                 />
               </div>
             )}
@@ -1045,16 +1229,18 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
         return (
           <div className="space-y-3">
             <div>
-              <Label>目标存储</Label>
+              <Label htmlFor={`${idPrefix}-scan-storage`}>目标存储</Label>
               <Select
+                id={`${idPrefix}-scan-storage`}
                 value={String(params?.storage || 'local')}
                 onValueChange={v => patch('storage', v)}
                 options={storageOptions}
               />
             </div>
             <div>
-              <Label>待扫描目录路径</Label>
+              <Label htmlFor={`${idPrefix}-scan-directory`}>待扫描目录路径</Label>
               <Input
+                id={`${idPrefix}-scan-directory`}
                 value={String(params?.directory ?? '')}
                 onChange={e => patch('directory', e.target.value)}
                 placeholder="/downloads/incoming"
@@ -1073,14 +1259,15 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
         return (
           <div className="space-y-3">
             <div>
-              <Label>默认存储域</Label>
+              <Label htmlFor={`${idPrefix}-scrape-storage`}>默认存储域</Label>
               <Select
+                id={`${idPrefix}-scrape-storage`}
                 value={String(params?.storage || 'local')}
                 onValueChange={v => patch('storage', v)}
                 options={storageOptions}
               />
             </div>
-            <div className="mp-well px-3 py-2 text-[11.5px] text-[var(--fg-secondary)] leading-5">
+            <div className="mp-well px-3 py-2 text-xs text-[var(--fg-secondary)] leading-5">
               对上游扫描或整理产出的文件队列补齐 NFO、海报与背景图元数据。
             </div>
           </div>
@@ -1091,8 +1278,9 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
         return (
           <div className="space-y-3">
             <div>
-              <Label>整理文件来源</Label>
+              <Label htmlFor={`${idPrefix}-transfer-source`}>整理文件来源</Label>
               <Select
+                id={`${idPrefix}-transfer-source`}
                 value={String(params?.source || 'downloads')}
                 onValueChange={v => patch('source', v)}
                 options={[
@@ -1101,7 +1289,7 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
                 ]}
               />
             </div>
-            <div className="mp-well px-3 py-2 text-[11.5px] text-[var(--fg-secondary)] leading-5">
+            <div className="mp-well px-3 py-2 text-xs text-[var(--fg-secondary)] leading-5">
               按「设置中心 → 存储 &amp; 目录」中的整理流水线规则执行重命名、整理（硬链/移动/复制）及 STRM 生成。
             </div>
           </div>
@@ -1126,8 +1314,9 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
               unit="个"
             />
             <div>
-              <Label>指定接收用户 ID（可选）</Label>
+              <Label htmlFor={`${idPrefix}-msg-userid`}>指定接收用户 ID（可选）</Label>
               <Input
+                id={`${idPrefix}-msg-userid`}
                 value={String(params?.userid ?? '')}
                 onChange={e => patch('userid', e.target.value || null)}
                 placeholder="留空按通知开关默认范围发送"
@@ -1142,15 +1331,16 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
         return (
           <div className="space-y-3">
             <div>
-              <Label>附加事件标识（可选）</Label>
+              <Label htmlFor={`${idPrefix}-event-type`}>附加事件标识（可选）</Label>
               <Input
+                id={`${idPrefix}-event-type`}
                 value={String(params?.event_type ?? '')}
                 onChange={e => patch('event_type', e.target.value)}
                 placeholder="默认广播 workflow.execution 事件"
                 className="font-mono text-xs"
               />
             </div>
-            <div className="mp-well px-3 py-2 text-[11.5px] text-[var(--fg-secondary)] leading-5">
+            <div className="mp-well px-3 py-2 text-xs text-[var(--fg-secondary)] leading-5">
               向内核 EventBus 派发工作流执行事件，可供已启用插件拦截或联动处理当前上下文。
             </div>
           </div>
@@ -1170,16 +1360,18 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
         return (
           <div className="space-y-3">
             <div>
-              <Label>目标插件</Label>
+              <Label htmlFor={`${idPrefix}-plugin-id`}>目标插件</Label>
               <Select
+                id={`${idPrefix}-plugin-id`}
                 value={String(params?.plugin_id ?? '')}
                 onValueChange={v => patch('plugin_id', v || null)}
                 options={pluginOptions}
               />
             </div>
             <div>
-              <Label>插件动作 ID</Label>
+              <Label htmlFor={`${idPrefix}-plugin-action-id`}>插件动作 ID</Label>
               <Input
+                id={`${idPrefix}-plugin-action-id`}
                 value={String(params?.action_id ?? params?.action ?? '')}
                 onChange={e => patch('action_id', e.target.value || null)}
                 placeholder="例如 /sync 或 refresh_library"
@@ -1187,25 +1379,24 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
               />
             </div>
             <div>
-              <Label>动作入参（JSON）</Label>
+              <Label htmlFor={`${idPrefix}-plugin-params`}>动作入参（JSON）</Label>
               <Textarea
+                id={`${idPrefix}-plugin-params`}
                 rows={4}
                 value={pluginParamsDraft}
-                onChange={e => setPluginParamsDraft(e.target.value)}
-                onBlur={() => {
-                  try {
-                    const parsed = JSON.parse(pluginParamsDraft || '{}')
-                    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-                      toast.warning('动作入参必须是 JSON 对象')
-                      return
-                    }
-                    patch('action_params', parsed)
-                  } catch {
-                    toast.warning('动作入参 JSON 语法有误')
-                  }
-                }}
-                className="font-mono text-xs"
+                aria-invalid={Boolean(pluginParamsError)}
+                aria-describedby={pluginParamsError ? `${idPrefix}-plugin-params-err` : undefined}
+                onChange={e => handlePluginParamsChange(e.target.value)}
+                className={cn(
+                  'font-mono text-xs',
+                  pluginParamsError && 'border-[var(--status-err)] focus:border-[var(--status-err)]',
+                )}
               />
+              {pluginParamsError && (
+                <p id={`${idPrefix}-plugin-params-err`} role="alert" className="mt-1 text-xs text-[var(--status-err)] leading-4">
+                  {pluginParamsError}
+                </p>
+              )}
             </div>
           </div>
         )
@@ -1214,8 +1405,9 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
       case 'NoteAction':
         return (
           <div>
-            <Label>流程备注内容</Label>
+            <Label htmlFor={`${idPrefix}-note-text`}>流程备注内容</Label>
             <Textarea
+              id={`${idPrefix}-note-text`}
               rows={5}
               value={String(params?.text ?? params?.comment ?? '')}
               onChange={e => patch('text', e.target.value)}
@@ -1227,12 +1419,87 @@ export function WorkflowActionForm({ nodeId, actionType, params, onChange }: Wor
 
       default:
         return (
-          <div className="mp-well px-3 py-2 text-[11.5px] text-[var(--fg-muted)]">
-            未知自定义动作类型（{actionType}），请展开下方高级 JSON 编辑参数。
+          <div className="mp-well px-3 py-2 text-xs text-[var(--fg-secondary)] leading-5">
+            自定义动作类型（<code className="font-mono text-[var(--fg-primary)]">{actionType}</code>），可在下方高级参数 JSON 编辑器中直接维护完整入参。
           </div>
         )
     }
   }
 
-  return <div className="space-y-3">{renderFields()}</div>
+  return (
+    <div className="space-y-3">
+      {renderFields()}
+
+      {/* 通用可折叠高级参数 JSON 编辑器（未知自定义动作默认展开，所有动作均可直接编辑原始 params） */}
+      <div className="pt-2.5 border-t border-[var(--mp-hairline)] space-y-2">
+        <button
+          type="button"
+          aria-expanded={advancedOpen}
+          onClick={() => setAdvancedOpen(v => !v)}
+          className="w-full flex items-center justify-between gap-2 text-left text-xs font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer py-0.5"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <Code2 className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
+            <span>高级参数 JSON</span>
+            {advancedJsonError && (
+              <span className="px-1.5 py-[1px] rounded text-[11px] font-medium bg-[var(--status-err-soft)] text-[var(--status-err)]">
+                语法有误
+              </span>
+            )}
+          </span>
+          <ChevronDown
+            className={cn(
+              'h-3.5 w-3.5 text-[var(--fg-muted)] transition-transform duration-150',
+              advancedOpen && 'rotate-180',
+            )}
+          />
+        </button>
+
+        {advancedOpen && (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <Label htmlFor={`${idPrefix}-advanced-json`} className="mb-0 text-[11px] text-[var(--fg-muted)]">
+                原始节点参数对象（自动双向同步）
+              </Label>
+              <button
+                type="button"
+                disabled={Boolean(advancedJsonError)}
+                onClick={() => {
+                  const res = validateJsonObjectText(advancedJsonDraft, '节点参数必须是 JSON 对象（以 { } 包裹）')
+                  if (res.valid && res.parsed) {
+                    setAdvancedJsonDraft(stringifyJsonObject(res.parsed))
+                  }
+                }}
+                className="text-[11px] text-[var(--accent-text)] hover:underline disabled:opacity-40 disabled:no-underline cursor-pointer disabled:cursor-not-allowed"
+              >
+                格式化
+              </button>
+            </div>
+            <Textarea
+              id={`${idPrefix}-advanced-json`}
+              rows={isKnownAction ? 5 : 7}
+              value={advancedJsonDraft}
+              aria-invalid={Boolean(advancedJsonError)}
+              aria-describedby={advancedJsonError ? `${idPrefix}-advanced-json-err` : undefined}
+              onChange={e => handleAdvancedJsonChange(e.target.value)}
+              placeholder="{}"
+              className={cn(
+                'font-mono text-xs',
+                advancedJsonError && 'border-[var(--status-err)] focus:border-[var(--status-err)]',
+              )}
+            />
+            {advancedJsonError && (
+              <p
+                id={`${idPrefix}-advanced-json-err`}
+                role="alert"
+                className="text-xs text-[var(--status-err)] leading-4"
+              >
+                {advancedJsonError}
+              </p>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  )
 }

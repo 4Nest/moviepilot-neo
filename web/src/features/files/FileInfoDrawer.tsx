@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react'
 import { Check, Copy, Download, Pencil, ScanSearch, Sparkles, Trash2, Wand2 } from 'lucide-react'
 import { Button, Drawer, formatBytes, toast } from '@/design-system'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import type { FileItem } from '@/lib/api/types'
+import { useUIStore } from '@/stores/uiStore'
 
 function formatFullDate(tsSec?: number): string {
   if (!tsSec) return '—'
@@ -9,32 +11,6 @@ function formatFullDate(tsSec?: number): string {
   if (Number.isNaN(d.getTime())) return '—'
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
-}
-
-// 局域网 HTTP 访问时 navigator.clipboard 不可用，回退到 execCommand 复制
-async function copyText(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(text)
-      return true
-    }
-  } catch {
-    // 继续走回退方案
-  }
-  try {
-    const ta = document.createElement('textarea')
-    ta.value = text
-    ta.setAttribute('readonly', '')
-    ta.style.position = 'fixed'
-    ta.style.opacity = '0'
-    document.body.appendChild(ta)
-    ta.select()
-    const ok = document.execCommand('copy')
-    document.body.removeChild(ta)
-    return ok
-  } catch {
-    return false
-  }
 }
 
 function InfoRow({ label, children }: { label: string; children: React.ReactNode }) {
@@ -74,6 +50,7 @@ export function FileInfoDrawer({
   onDelete,
 }: FileInfoDrawerProps) {
   const [copied, setCopied] = useState(false)
+  const privacyMode = useUIStore(s => s.privacyMode)
 
   useEffect(() => {
     setCopied(false)
@@ -87,7 +64,7 @@ export function FileInfoDrawer({
 
   const handleCopyPath = async () => {
     if (!item) return
-    const ok = await copyText(item.path)
+    const ok = await copyTextToClipboard(item.path)
     if (ok) {
       setCopied(true)
       toast.success('已复制完整路径')
@@ -99,12 +76,17 @@ export function FileInfoDrawer({
   const ext = item ? (item.extension || item.name.split('.').pop() || '').toUpperCase() : ''
 
   return (
-    <Drawer open={Boolean(item)} onOpenChange={onOpenChange} title="文件信息" description={item?.name}>
+    <Drawer
+      open={Boolean(item)}
+      onOpenChange={onOpenChange}
+      title="文件信息"
+      description={privacyMode ? undefined : item?.name}
+    >
       {item && (
         <div className="space-y-5">
           <dl className="mp-well px-3.5 py-1">
             <InfoRow label="名称">
-              <span className="break-all">{item.name}</span>
+              <span className="break-all mp-privacy">{item.name}</span>
             </InfoRow>
             <InfoRow label="大小">
               <span className="tabular-nums">{formatBytes(item.size || 0)}</span>
@@ -116,7 +98,7 @@ export function FileInfoDrawer({
             </InfoRow>
             <InfoRow label="完整路径">
               <div className="flex items-start gap-1.5">
-                <span className="flex-1 min-w-0 font-mono break-all select-all text-[var(--fg-secondary)]">
+                <span className="flex-1 min-w-0 font-mono break-all select-all text-[var(--fg-secondary)] mp-privacy">
                   {item.path}
                 </span>
                 <Button
@@ -125,7 +107,7 @@ export function FileInfoDrawer({
                   onClick={() => void handleCopyPath()}
                   aria-label="复制完整路径"
                   title="复制完整路径"
-                  className="-mt-1 shrink-0"
+                  className="-mt-1 shrink-0 mp-touch-target"
                 >
                   {copied ? (
                     <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
@@ -146,7 +128,7 @@ export function FileInfoDrawer({
             )}
             {item.pickcode && (
               <InfoRow label="提取码">
-                <span className="font-mono">{item.pickcode}</span>
+                <span className="font-mono mp-privacy">{item.pickcode}</span>
               </InfoRow>
             )}
           </dl>

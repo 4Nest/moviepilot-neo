@@ -125,11 +125,13 @@ export function CategoryYamlEditor({ onDirtyChange }: { onDirtyChange?: (dirty: 
     const name = newCatName.trim()
     if (!name) return
     const next = structuredClone(currentData)
-    if (!next[section][name]) {
-      next[section][name] = {}
-      syncFromData(next)
-      setNewCatName('')
+    if (next[section][name]) {
+      toast.warning(`分类「${name}」已存在，请使用其他名称`)
+      return
     }
+    next[section][name] = {}
+    syncFromData(next)
+    setNewCatName('')
   }
 
   const removeCategory = (catName: string) => {
@@ -210,6 +212,12 @@ export function CategoryYamlEditor({ onDirtyChange }: { onDirtyChange?: (dirty: 
                 aria-label="新增二级分类名称"
                 value={newCatName}
                 onChange={e => setNewCatName(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    addCategory()
+                  }
+                }}
                 placeholder="新增分类名..."
                 className="h-7.5 w-40 text-xs"
               />
@@ -224,7 +232,14 @@ export function CategoryYamlEditor({ onDirtyChange }: { onDirtyChange?: (dirty: 
               <div key={catName} className="rounded-lg bg-[var(--bg-surface)]/85 p-3 space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-[var(--fg-primary)]">{catName}</span>
-                  <Button size="icon" variant="ghost" onClick={() => removeCategory(catName)} title="移除分类" aria-label={`移除分类 ${catName}`} className="h-6 w-6">
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    onClick={() => removeCategory(catName)}
+                    title="移除分类"
+                    aria-label={`移除分类 ${catName}`}
+                    className="mp-touch-target h-6 w-6"
+                  >
                     <Trash2 className="h-3.5 w-3.5 text-[var(--status-err)]" />
                   </Button>
                 </div>

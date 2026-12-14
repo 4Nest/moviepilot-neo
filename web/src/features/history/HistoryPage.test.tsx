@@ -175,8 +175,8 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
     expect(within(dialog).queryByDisplayValue('01')).toBeNull()
     const cleanupLabel = within(dialog).getByText('清理原目标')
     expect(cleanupLabel).toBeTruthy()
-    // 多文件右栏采用独立「实时预览 / 待整理 (2)」标签页，点击可完整查看待整理清单
-    const queueTab = within(dialog).getByRole('tab', { name: /待整理 \(2\)/ })
+    // 多文件右栏采用独立「实时预览 / 待整理 2」标签页，点击可完整查看待整理清单
+    const queueTab = within(dialog).getByRole('tab', { name: /待整理.*2/ })
     fireEvent.click(queueTab)
     expect(within(dialog).getByTestId('reorganize-queue-list')).toBeTruthy()
     expect(within(dialog).getByText('Show.S01E02.mkv')).toBeTruthy()
@@ -217,5 +217,191 @@ describe('HistoryPage 实时上传与秒传置顶记录行', () => {
 
     getSpy.mockRestore()
     postSpy.mockRestore()
+  })
+
+  it('分组模式 Shift 连选严格按当前可见渲染顺序切片，绝不越界误选无关分组或折叠分组', async () => {
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
+      if (url === 'transfer/queue') return []
+      if (url === 'history/transfer') {
+        return {
+          data: {
+            list: [
+              {
+                id: 501,
+                title: '作品A',
+                type: '电视剧',
+                seasons: 'S01',
+                episodes: 'E01',
+                src: '/media/Raw/ShowA.S01E01.mkv',
+                dest: '/media/TV/ShowA/S01E01.mkv',
+                status: true,
+              },
+              {
+                id: 502,
+                title: '作品B',
+                type: '电视剧',
+                seasons: 'S01',
+                episodes: 'E01',
+                src: '/media/Raw/ShowB.S01E01.mkv',
+                dest: '/media/TV/ShowB/S01E01.mkv',
+                status: true,
+              },
+              {
+                id: 503,
+                title: '作品A',
+                type: '电视剧',
+                seasons: 'S01',
+                episodes: 'E02',
+                src: '/media/Raw/ShowA.S01E02.mkv',
+                dest: '/media/TV/ShowA/S01E02.mkv',
+                status: true,
+              },
+              {
+                id: 504,
+                title: '作品C',
+                type: '电视剧',
+                seasons: 'S01',
+                episodes: 'E01',
+                src: '/media/Raw/ShowC.S01E01.mkv',
+                dest: '/media/TV/ShowC/S01E01.mkv',
+                status: true,
+              },
+            ],
+            total: 4,
+          },
+        }
+      }
+      return []
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <HistoryPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    await screen.findAllByText('作品A')
+    fireEvent.click(screen.getByRole('button', { name: '切换分组视图' }))
+
+    // 分组后可见顺序为：作品A(501, 503) -> 作品B(502) -> 作品C(504)
+    const cbA = screen.getAllByRole('checkbox', { name: '选择 作品A' })
+    const cbB = screen.getByRole('checkbox', { name: '选择 作品B' })
+    const cbC = screen.getByRole('checkbox', { name: '选择 作品C' })
+
+    // 点击 作品A 第 1 条，再 Shift+点击 作品A 第 2 条：仅选 作品A 两条，绝不误选原始下标夹在中间的 作品B
+    fireEvent.click(cbA[0])
+    fireEvent.click(cbA[1], { shiftKey: true })
+
+    expect(screen.getByText('已选 2 项')).toBeTruthy()
+    expect(cbA[0].getAttribute('data-state')).toBe('checked')
+    expect(cbA[1].getAttribute('data-state')).toBe('checked')
+    expect(cbB.getAttribute('data-state')).toBe('unchecked')
+    expect(cbC.getAttribute('data-state')).toBe('unchecked')
+
+    // 折叠 作品B 后，从 作品A 第 2 条 Shift+点击 作品C：跳过折叠组 作品B，仅多选 作品C（总计 3 项）
+    fireEvent.click(screen.getByRole('button', { name: '收起 作品B' }))
+    fireEvent.click(cbC, { shiftKey: true })
+
+    expect(screen.getByText('已选 3 项')).toBeTruthy()
+    expect(cbC.getAttribute('data-state')).toBe('checked')
+    fireEvent.click(screen.getByRole('button', { name: '展开 作品B' }))
+    expect(screen.getByRole('checkbox', { name: '选择 作品B' }).getAttribute('data-state')).toBe('unchecked')
+
+    getSpy.mockRestore()
+  })
+
+  it('状态分段（失败）与关键词搜索支持正交叠加筛选', async () => {
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
+      if (url === 'transfer/queue') return []
+      if (url === 'history/transfer') {
+        return {
+          data: {
+            list: [
+              {
+                id: 601,
+                title: '光阴之外',
+                type: '电视剧',
+                seasons: 'S01',
+                episodes: 'E09',
+                src: '/media/Raw/Beyond.Time.S01E09.mkv',
+                dest: '/media/TV/光阴之外/S01E09.mkv',
+                status: false,
+                errmsg: '115 秒传超时',
+              },
+            ],
+            total: 1,
+          },
+        }
+      }
+      return []
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <HistoryPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    await screen.findAllByText('光阴之外')
+
+    // 点击桌面状态分段中的「失败」
+    const desktopStatusGroup = screen.getByRole('radiogroup', { name: '按状态筛选' })
+    fireEvent.click(within(desktopStatusGroup).getByRole('radio', { name: '失败' }))
+
+    // 在搜索框输入关键词并回车
+    const searchInput = screen.getByRole('combobox', { name: '搜索 (支持 * ? 通配符)' })
+    fireEvent.change(searchInput, { target: { value: '光阴之外' } })
+    fireEvent.keyDown(searchInput, { key: 'Enter' })
+
+    await waitFor(() => {
+      expect(getSpy).toHaveBeenCalledWith(
+        'history/transfer',
+        expect.objectContaining({
+          page: 1,
+          status: 'false',
+          title: '光阴之外',
+        }),
+      )
+    })
+
+    getSpy.mockRestore()
+  })
+
+  it('队列接口出错时弹窗展示 QueryErrorState 与重试按钮，而非伪装为空队列', async () => {
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
+      if (url === 'transfer/queue') {
+        throw new Error('队列服务连接超时')
+      }
+      if (url === 'history/transfer') {
+        return { data: { list: [], total: 0 } }
+      }
+      return []
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <HistoryPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    // 打开整理队列弹窗
+    fireEvent.click(screen.getByRole('button', { name: '整理队列' }))
+    const dialog = await screen.findByRole('dialog')
+
+    expect(await within(dialog).findByText('加载整理队列失败')).toBeTruthy()
+    expect(within(dialog).getByText('队列服务连接超时')).toBeTruthy()
+    expect(within(dialog).getByRole('button', { name: /重新加载/ })).toBeTruthy()
+    expect(within(dialog).queryByText('当前整理队列为空')).toBeNull()
+
+    getSpy.mockRestore()
   })
 })

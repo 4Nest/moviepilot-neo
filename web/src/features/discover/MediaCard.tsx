@@ -267,6 +267,7 @@ export function MediaCard({
   const HeadingTag = headingLevel
   const navigate = useNavigate()
   const theme = useUIStore(s => s.theme)
+  const privacyMode = useUIStore(s => s.privacyMode)
   const [imgFailed, setImgFailed] = useState(false)
   const [imgLoaded, setImgLoaded] = useState(false)
   const [hovering, setHovering] = useState(false)
@@ -461,7 +462,7 @@ export function MediaCard({
               setImgLoaded(false)
             }}
             className={cn(
-              'relative z-[1] w-full h-full object-cover transition-[transform,opacity] duration-300 ease-out',
+              'mp-privacy-media relative z-[1] w-full h-full object-cover transition-[transform,opacity] duration-300 ease-out',
               imgLoaded ? 'opacity-100' : 'opacity-0',
               isOverlayVisible && 'scale-[1.035]',
             )}
@@ -482,17 +483,17 @@ export function MediaCard({
           >
             <div
               className={cn(
-                'text-[13px] font-semibold tracking-[-0.01em] leading-[1.32] line-clamp-2',
+                'mp-privacy text-[13px] font-semibold tracking-[-0.01em] leading-[1.32] line-clamp-2',
                 isLightFallback ? 'text-[var(--fg-primary)]' : 'text-[var(--media-stage-fg)]/95',
               )}
-              title={title}
+              title={privacyMode ? undefined : title}
             >
               {title}
             </div>
             {fallbackSubtext && (
               <div
                 className={cn(
-                  'text-[11px] leading-[1.35] truncate tabular-nums',
+                  'mp-privacy text-[11px] leading-[1.35] truncate tabular-nums',
                   isLightFallback ? 'text-[var(--fg-secondary)]' : 'text-[var(--media-stage-fg)]/70',
                 )}
               >
@@ -508,8 +509,8 @@ export function MediaCard({
             className={cn(
               'pointer-events-none absolute top-[7px] left-[7px] z-[2] h-[20px] px-[6px] rounded-[5px] inline-flex items-center gap-1 text-[11px] font-semibold leading-none whitespace-nowrap border',
               isLightFallback
-                ? 'bg-[var(--bg-elevated)]/95 border-[var(--border-hairline)] text-[var(--fg-primary)] shadow-[0_2px_6px_rgba(15,23,42,0.08)]'
-                : 'bg-[var(--media-pill-bg)] border-white/12 text-[var(--media-stage-fg)] shadow-[0_2px_6px_rgba(0,0,0,0.24)]',
+                ? 'bg-[var(--bg-elevated)]/95 border-[var(--border-hairline)] text-[var(--fg-primary)]'
+                : 'bg-[var(--media-pill-bg)] border-white/12 text-[var(--media-stage-fg)]',
             )}
           >
             <span className={cn('h-[5px] w-[5px] rounded-full shrink-0', typeDotClass)} />
@@ -523,7 +524,7 @@ export function MediaCard({
             <span
               title="已入库"
               className={cn(
-                'pointer-events-none absolute top-[7px] right-[7px] z-[2] h-[20px] w-[20px] rounded-[5px] text-white inline-flex items-center justify-center shadow-[0_2px_6px_rgba(0,0,0,0.26)]',
+                'pointer-events-none absolute top-[7px] right-[7px] z-[2] h-[20px] w-[20px] rounded-[5px] text-white inline-flex items-center justify-center',
                 isLightFallback
                   ? 'bg-[var(--status-ok)]'
                   : 'bg-[color-mix(in_srgb,var(--status-ok)_72%,rgb(0,0,0))]',
@@ -540,7 +541,7 @@ export function MediaCard({
                   : 'bg-[var(--media-pill-bg)] border-white/12 text-[var(--media-stage-fg)] shadow-[0_2px_6px_rgba(0,0,0,0.24)]',
               )}
             >
-              <Star className={cn('h-[11px] w-[11px] fill-current', isLightFallback ? 'text-[var(--status-warn)]' : 'text-amber-400')} />
+              <Star className={cn('h-[11px] w-[11px] fill-current', isLightFallback ? 'text-[var(--status-warn)]' : 'text-[color-mix(in_srgb,var(--tone-amber)_68%,white)]')} />
               <span>{score.toFixed(1)}</span>
             </span>
           ) : null)}
@@ -593,7 +594,7 @@ export function MediaCard({
                         : 'bg-[var(--media-pill-bg)] border-white/12 text-[var(--media-stage-fg)]',
                     )}
                   >
-                    <Star className={cn('h-[11px] w-[11px] fill-current', isLightFallback ? 'text-[var(--status-warn)]' : 'text-amber-400')} />
+                    <Star className={cn('h-[11px] w-[11px] fill-current', isLightFallback ? 'text-[var(--status-warn)]' : 'text-[color-mix(in_srgb,var(--tone-amber)_68%,white)]')} />
                     <span>{score.toFixed(1)}</span>
                   </span>
                 )}
@@ -605,9 +606,9 @@ export function MediaCard({
 
             {/* 2 行精致片名（自然沉底，不遮挡海报人物主体） */}
             <HeadingTag
-              title={title}
+              title={privacyMode ? undefined : title}
               className={cn(
-                'text-[13px] font-semibold tracking-[-0.01em] leading-[1.3] line-clamp-2 mb-1',
+                'mp-privacy text-[13px] font-semibold tracking-[-0.01em] leading-[1.3] line-clamp-2 mb-1',
                 isLightFallback ? 'text-[var(--fg-primary)]' : 'text-white [text-shadow:0_1px_8px_rgba(0,0,0,0.72)]',
               )}
             >
@@ -619,9 +620,9 @@ export function MediaCard({
               <div className="flex flex-col gap-[2px] mb-2 min-w-0">
                 {tagsText && (
                   <p
-                    title={tagsText}
+                    title={privacyMode ? undefined : tagsText}
                     className={cn(
-                      'text-[11px] leading-[15px] font-medium truncate',
+                      'mp-privacy text-[11px] leading-[15px] font-medium truncate',
                       isLightFallback ? 'text-[var(--fg-secondary)]' : 'text-white/88 [text-shadow:0_1px_4px_rgba(0,0,0,0.65)]',
                     )}
                   >
@@ -630,9 +631,9 @@ export function MediaCard({
                 )}
                 {subLineText && (
                   <p
-                    title={subLineText}
+                    title={privacyMode ? undefined : subLineText}
                     className={cn(
-                      'text-[11px] leading-[15px] truncate',
+                      'mp-privacy text-[11px] leading-[15px] truncate',
                       isLightFallback ? 'text-[var(--fg-muted)]' : 'text-white/75 [text-shadow:0_1px_4px_rgba(0,0,0,0.65)]',
                     )}
                   >
@@ -649,7 +650,7 @@ export function MediaCard({
                 onClick={handleSearchClick}
                 aria-label={`搜索 ${title}`}
                 className={cn(
-                  'h-[28px] px-2 rounded-[6px] inline-flex items-center justify-center gap-1 text-[11px] font-medium whitespace-nowrap border transition-colors cursor-pointer',
+                  'mp-touch-target h-[28px] px-2 rounded-[6px] inline-flex items-center justify-center gap-1 text-[11px] font-medium whitespace-nowrap border transition-colors cursor-pointer',
                   isLightFallback
                     ? 'bg-[var(--bg-elevated)]/90 hover:bg-[var(--bg-elevated)] border-[var(--border-hairline)] text-[var(--fg-primary)]'
                     : 'bg-[var(--media-pill-bg)] hover:bg-[var(--media-pill-hover-bg)] border-white/14 text-[var(--media-stage-fg)]',
@@ -664,11 +665,11 @@ export function MediaCard({
                 onClick={handleSubscribeClick}
                 aria-label={subscribed ? `已订阅 ${title}` : `订阅 ${title}`}
                 className={cn(
-                  'h-[28px] px-2 rounded-[6px] inline-flex items-center justify-center gap-1 text-[11px] font-medium whitespace-nowrap border transition-colors cursor-pointer',
+                  'mp-touch-target h-[28px] px-2 rounded-[6px] inline-flex items-center justify-center gap-1 text-[11px] font-medium whitespace-nowrap border transition-colors cursor-pointer',
                   subscribed
                     ? isLightFallback
                       ? 'bg-[var(--status-ok-soft)] hover:bg-[color-mix(in_srgb,var(--status-ok)_18%,transparent)] border-[color-mix(in_srgb,var(--status-ok)_32%,transparent)] text-[var(--status-ok)]'
-                      : 'bg-[color-mix(in_srgb,var(--status-ok)_26%,var(--media-stage-bg))] hover:bg-[color-mix(in_srgb,var(--status-ok)_34%,var(--media-stage-bg))] border-[color-mix(in_srgb,var(--status-ok)_40%,transparent)] text-emerald-300'
+                      : 'bg-[color-mix(in_srgb,var(--status-ok)_26%,var(--media-stage-bg))] hover:bg-[color-mix(in_srgb,var(--status-ok)_34%,var(--media-stage-bg))] border-[color-mix(in_srgb,var(--status-ok)_40%,transparent)] text-[color-mix(in_srgb,var(--tone-emerald)_52%,white)]'
                     : isLightFallback
                       ? 'bg-[var(--bg-elevated)]/90 hover:bg-[var(--bg-elevated)] border-[var(--border-hairline)] text-[var(--fg-primary)]'
                       : 'bg-[var(--media-pill-bg)] hover:bg-[var(--media-pill-hover-bg)] border-white/14 text-[var(--media-stage-fg)]',
@@ -766,7 +767,7 @@ export function MediaRail({
         {moreHref && (
           <Link
             to={moreHref}
-            className="inline-flex items-center gap-0.5 text-[12.5px] font-medium text-[var(--accent-text)] hover:underline"
+            className="inline-flex items-center gap-0.5 text-xs font-medium text-[var(--accent-text)] hover:underline"
           >
             <span>更多</span>
             <ChevronRight className="h-3.5 w-3.5" />
@@ -780,7 +781,7 @@ export function MediaRail({
             type="button"
             onClick={() => scrollByPage('left')}
             aria-label={`向左滚动 ${title}`}
-            className="hidden md:inline-flex items-center justify-center absolute left-2 top-1/2 -translate-y-1/2 z-10 h-10 w-10 rounded-full bg-[rgba(22,23,29,0.88)] border border-white/16 text-white shadow-lg opacity-0 group-hover/rail:opacity-100 focus-visible:opacity-100 hover:bg-[rgba(22,23,29,0.96)] transition-opacity cursor-pointer"
+            className="hidden md:inline-flex items-center justify-center absolute left-2 top-1/2 -translate-y-1/2 z-10 h-10 w-10 rounded-full bg-[var(--media-pill-bg)] border border-white/16 text-[var(--media-stage-fg)] opacity-0 group-hover/rail:opacity-100 focus-visible:opacity-100 hover:bg-[var(--media-pill-hover-bg)] transition-opacity cursor-pointer"
           >
             <ChevronLeft className="h-5 w-5" />
           </button>
@@ -818,7 +819,7 @@ export function MediaRail({
             type="button"
             onClick={() => scrollByPage('right')}
             aria-label={`向右滚动 ${title}`}
-            className="hidden md:inline-flex items-center justify-center absolute right-2 top-1/2 -translate-y-1/2 z-10 h-10 w-10 rounded-full bg-[rgba(22,23,29,0.88)] border border-white/16 text-white shadow-lg opacity-0 group-hover/rail:opacity-100 focus-visible:opacity-100 hover:bg-[rgba(22,23,29,0.96)] transition-opacity cursor-pointer"
+            className="hidden md:inline-flex items-center justify-center absolute right-2 top-1/2 -translate-y-1/2 z-10 h-10 w-10 rounded-full bg-[var(--media-pill-bg)] border border-white/16 text-[var(--media-stage-fg)] opacity-0 group-hover/rail:opacity-100 focus-visible:opacity-100 hover:bg-[var(--media-pill-hover-bg)] transition-opacity cursor-pointer"
           >
             <ChevronRight className="h-5 w-5" />
           </button>

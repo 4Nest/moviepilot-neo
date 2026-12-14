@@ -26,6 +26,7 @@ import {
   resolveMediaRouteId,
 } from '@/features/discover/MediaCard'
 import { SubscribeSeasonDialog } from '@/features/discover/SubscribeSeasonDialog'
+import { useUIStore } from '@/stores/uiStore'
 
 interface ExtendedPersonItem extends PersonItem {
   deathday?: string
@@ -118,6 +119,7 @@ export default function PersonDetailPage() {
   const { id = '' } = useParams()
   const [params] = useSearchParams()
   const navigate = useNavigate()
+  const privacyMode = useUIStore(s => s.privacyMode)
   const [bioExpanded, setBioExpanded] = useState(false)
   const [avatarError, setAvatarError] = useState(false)
   const [subTarget, setSubTarget] = useState<ExtendedMediaItem | null>(null)
@@ -240,7 +242,7 @@ export default function PersonDetailPage() {
         <button
           type="button"
           onClick={() => (window.history.length > 1 ? navigate(-1) : navigate('/discover'))}
-          className="inline-flex items-center gap-1.5 h-8 px-2 -ml-2 rounded-[8px] text-xs font-medium text-[var(--fg-secondary)] hover:bg-[var(--tile-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+          className="mp-touch-target inline-flex items-center gap-1.5 h-8 px-2 -ml-2 rounded-[8px] text-xs font-medium text-[var(--fg-secondary)] hover:bg-[var(--tile-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
           <span>返回</span>
@@ -253,10 +255,11 @@ export default function PersonDetailPage() {
           {person.profile_path && !avatarError ? (
             <img
               src={person.profile_path}
-              alt={person.name || ''}
+              alt={privacyMode ? '人物肖像' : person.name || ''}
+              decoding="async"
               referrerPolicy="no-referrer"
               onError={() => setAvatarError(true)}
-              className="w-full h-full object-cover"
+              className="mp-privacy-media w-full h-full object-cover"
             />
           ) : (
             <User className="h-10 w-10 text-[var(--fg-muted)]" />
@@ -265,7 +268,7 @@ export default function PersonDetailPage() {
 
         <div className="min-w-0 flex-1 space-y-2 text-center md:text-left">
           <div className="flex flex-wrap items-center justify-center md:justify-start gap-2.5">
-            <h1 className="text-[26px] font-bold tracking-[-0.02em] text-[var(--fg-primary)] leading-tight">
+            <h1 className="mp-privacy text-[26px] font-bold tracking-[-0.02em] text-[var(--fg-primary)] leading-tight">
               {person.name || decodeURIComponent(id)}
             </h1>
             {person.known_for_department && (
@@ -284,7 +287,7 @@ export default function PersonDetailPage() {
               {person.place_of_birth && (
                 <span className="inline-flex items-center gap-1.5">
                   <MapPin className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
-                  <span>{person.place_of_birth}</span>
+                  <span className="mp-privacy">{person.place_of_birth}</span>
                 </span>
               )}
             </div>
@@ -295,7 +298,7 @@ export default function PersonDetailPage() {
               {aliases.slice(0, 8).map(alias => (
                 <span
                   key={alias}
-                  className="inline-flex items-center h-6 px-2 rounded-[6px] bg-[var(--tile-bg)] text-[11.5px] text-[var(--fg-secondary)]"
+                  className="mp-privacy inline-flex items-center h-6 px-2 rounded-[6px] bg-[var(--tile-bg)] text-[11px] text-[var(--fg-secondary)]"
                 >
                   {alias}
                 </span>
@@ -312,8 +315,8 @@ export default function PersonDetailPage() {
           <p
             className={
               bioExpanded
-                ? 'text-[13.75px] leading-[1.72] text-[var(--fg-secondary)] whitespace-pre-line'
-                : 'text-[13.75px] leading-[1.72] text-[var(--fg-secondary)] whitespace-pre-line line-clamp-4'
+                ? 'mp-privacy text-[13.5px] leading-[1.72] text-[var(--fg-secondary)] whitespace-pre-line'
+                : 'mp-privacy text-[13.5px] leading-[1.72] text-[var(--fg-secondary)] whitespace-pre-line line-clamp-4'
             }
           >
             {bio}
@@ -321,8 +324,9 @@ export default function PersonDetailPage() {
           {canToggleBio && (
             <button
               type="button"
+              aria-expanded={bioExpanded}
               onClick={() => setBioExpanded(v => !v)}
-              className="mt-2 text-xs font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
+              className="mp-touch-target mt-2 text-xs font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
             >
               {bioExpanded ? '收起简介' : '展开全部'}
             </button>
@@ -343,6 +347,13 @@ export default function PersonDetailPage() {
               <Skeleton key={i} className="aspect-[2/3] w-full rounded-[12px]" />
             ))}
           </ProgressiveGrid>
+        ) : creditsQ.isError && works.length === 0 ? (
+          <QueryErrorState
+            title="加载参演作品失败"
+            error={creditsQ.error}
+            onRetry={() => void creditsQ.refetch()}
+            retrying={creditsQ.isFetching}
+          />
         ) : works.length === 0 ? (
           <Well padding="md">
             <EmptyState icon={<Film className="h-7 w-7" />} title="暂无关联作品记录" className="py-6" />

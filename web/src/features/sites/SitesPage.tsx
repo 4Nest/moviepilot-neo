@@ -1,8 +1,9 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Activity,
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
@@ -21,6 +22,7 @@ import {
   Sprout,
   Table2,
   Upload,
+  X,
 } from 'lucide-react'
 import {
   Button,
@@ -32,6 +34,7 @@ import {
   DropdownMenuTrigger,
   EmptyState,
   HeaderTab,
+  ProgressBar,
   ProgressiveGrid,
   QueryErrorState,
   SearchInput,
@@ -63,6 +66,7 @@ import {
   SITE_STATUS_FILTER_OPTIONS,
   getApiFailureMessage,
   getConnectionStatus,
+  getSiteResourceItemKey,
   parseSiteNote,
   type DownloaderClientOption,
   type SiteFormDraft,
@@ -85,12 +89,26 @@ export default function SitesPage() {
   const qc = useQueryClient()
   const [searchParams, setSearchParams] = useSearchParams()
   const activeTab: 'list' | 'setting' = searchParams.get('tab') === 'setting' ? 'setting' : 'list'
+  const settingsConfirmLeaveRef = useRef<((proceed: () => void) => void) | null>(null)
 
-  const setActiveTab = (tab: string) => {
+  const handleRegisterSettingsConfirmLeave = useCallback((fn: ((proceed: () => void) => void) | null) => {
+    settingsConfirmLeaveRef.current = fn
+  }, [])
+
+  const applyActiveTab = (tab: string) => {
     const next = new URLSearchParams(searchParams)
     if (tab === 'setting') next.set('tab', 'setting')
     else next.delete('tab')
     setSearchParams(next, { replace: true })
+  }
+
+  const setActiveTab = (tab: string) => {
+    if (tab === activeTab) return
+    if (activeTab === 'setting' && settingsConfirmLeaveRef.current) {
+      settingsConfirmLeaveRef.current(() => applyActiveTab(tab))
+      return
+    }
+    applyActiveTab(tab)
   }
 
   // 列表视图、筛选与按需排序模式（默认卡片视图，默认关闭拖拽排序防误触）
@@ -105,17 +123,27 @@ export default function SitesPage() {
   // 弹窗状态
   const [resourceSite, setResourceSite] = useState<SiteItem | null>(null)
   const [editing, setEditing] = useState<SiteFormDraft | null>(null)
+  const [savingMode, setSavingMode] = useState<'save' | 'saveAndTest' | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<SiteItem | null>(null)
   const [statsDialogOpen, setStatsDialogOpen] = useState(false)
   const [exportDialogOpen, setExportDialogOpen] = useState(false)
   const [importDialogOpen, setImportDialogOpen] = useState(false)
   const [downloadItems, setDownloadItems] = useState<SearchResultContext[]>([])
   const [downloadedEnclosures, setDownloadedEnclosures] = useState<Set<string>>(new Set())
+  const [lastDownloadedBatch, setLastDownloadedBatch] = useState<{ seq: number; keys: string[] } | null>(null)
 
   // 单站与批量操作态
   const [testingId, setTestingId] = useState<number | null>(null)
   const [syncingId, setSyncingId] = useState<number | null>(null)
+  const [resettingCircuitDomain, setResettingCircuitDomain] = useState<string | null>(null)
   const [batchTesting, setBatchTesting] = useState(false)
+  const [batchTestProgress, setBatchTestProgress] = useState<{
+    total: number
+    done: number
+    ok: number
+    fail: number
+  } | null>(null)
+  const [batchTestAlert, setBatchTestAlert] = useState<{ ok: number; fail: number } | null>(null)
 
   // 拖拽状态
   const [draggedId, setDraggedId] = useState<number | null>(null)
@@ -124,6 +152,7 @@ export default function SitesPage() {
 
   const handleViewModeChange = (mode: SiteViewMode) => {
     setViewMode(mode)
+    setSelectedIds(new Set())
     if (mode === 'table') setSortMode(false)
     try {
       window.localStorage?.setItem(SITE_VIEW_STORAGE_KEY, mode)
@@ -262,6 +291,21 @@ export default function SitesPage() {
     })
   }, [sites, typeFilter, statusFilter, searchQuery, statMap])
 
+  // 筛选结果变化时自动清理不可见的僵尸选区
+  useEffect(() => {
+    const visibleIdSet = new Set(filteredSites.map(s => s.id))
+    setSelectedIds(prev => {
+      if (prev.size === 0) return prev
+      let changed = false
+      const next = new Set<number>()
+      for (const id of prev) {
+        if (visibleIdSet.has(id)) next.add(id)
+        else changed = true
+      }
+      return changed ? next : prev
+    })
+  }, [filteredSites])
+
   // ==================== 写操作 ====================
 
   const cookieCloudAllMut = useMutation({
@@ -291,8 +335,49 @@ export default function SitesPage() {
     onError: err => toast.error(err instanceof Error ? err.message : '刷新站点流量数据失败，请稍后重试'),
   })
 
+  const resetCircuitMut = useMutation({
+    mutationFn: async ({ domain }: { domain: string; label?: string }) => {
+      setResettingCircuitDomain(domain)
+      const res = await api.post<unknown>('site/circuit/reset', { domain })
+      const fail = getApiFailureMessage(res, '解除站点熔断失败，请稍后重试')
+      if (fail) throw new Error(fail)
+    },
+    onSuccess: (_, vars) => {
+      toast.success(`已解除 ${vars.label || vars.domain} 熔断`)
+      void qc.invalidateQueries({ queryKey: ['sites', 'statistic'] })
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '解除站点熔断失败，请稍后重试'),
+    onSettled: () => setResettingCircuitDomain(null),
+  })
+
+  const testSite = async (site: Pick<SiteItem, 'id' | 'name'>) => {
+    setTestingId(site.id)
+    try {
+      const res = await api.get<{ success?: boolean; message?: string }>(`site/test/${site.id}`)
+      if (res?.success === false) {
+        toast.error(`${site.name}：${res.message || '连通性测试失败'}`)
+      } else {
+        toast.success(`${site.name} 连通正常`)
+      }
+      void qc.invalidateQueries({ queryKey: ['sites', 'statistic'] })
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : `${site.name} 测试失败`)
+    } finally {
+      setTestingId(null)
+    }
+  }
+
   const saveSiteMut = useMutation({
-    mutationFn: async ({ draft, rateLimitEnabled }: { draft: SiteFormDraft; rateLimitEnabled: boolean }) => {
+    mutationFn: async ({
+      draft,
+      rateLimitEnabled,
+      testAfterSave = false,
+    }: {
+      draft: SiteFormDraft
+      rateLimitEnabled: boolean
+      testAfterSave?: boolean
+    }) => {
+      setSavingMode(testAfterSave ? 'saveAndTest' : 'save')
       const prevNote = parseSiteNote(draft)
       const payload: Record<string, unknown> = {
         ...draft,
@@ -320,18 +405,28 @@ export default function SitesPage() {
         }
       }
       const res = draft.id
-        ? await api.put<unknown>('site/', payload)
-        : await api.post<unknown>('site/', payload)
+        ? await api.put<{ success?: boolean; message?: string; data?: SiteItem }>('site/', payload)
+        : await api.post<{ success?: boolean; message?: string; data?: SiteItem }>('site/', payload)
       const fail = getApiFailureMessage(res, '保存站点失败')
       if (fail) throw new Error(fail)
-      return res
+      const savedSite =
+        res && typeof res === 'object' && res.data && typeof res.data.id === 'number'
+          ? res.data
+          : draft.id
+            ? { id: draft.id, name: String(payload.name) }
+            : null
+      return { savedSite, testAfterSave }
     },
-    onSuccess: () => {
-      toast.success('站点配置已保存')
+    onSuccess: ({ savedSite, testAfterSave }) => {
+      toast.success(testAfterSave ? '站点配置已保存，正在测活...' : '站点配置已保存')
       setEditing(null)
       void qc.invalidateQueries({ queryKey: ['sites'] })
+      if (testAfterSave && savedSite?.id) {
+        void testSite(savedSite)
+      }
     },
     onError: err => toast.error(err instanceof Error ? err.message : '保存站点配置失败，请检查参数后重试'),
+    onSettled: () => setSavingMode(null),
   })
 
   const deleteSiteMut = useMutation({
@@ -366,23 +461,6 @@ export default function SitesPage() {
     },
   })
 
-  const testSite = async (site: SiteItem) => {
-    setTestingId(site.id)
-    try {
-      const res = await api.get<{ success?: boolean; message?: string }>(`site/test/${site.id}`)
-      if (res?.success === false) {
-        toast.error(`${site.name}：${res.message || '连通性测试失败'}`)
-      } else {
-        toast.success(`${site.name} 连通正常`)
-      }
-      void qc.invalidateQueries({ queryKey: ['sites', 'statistic'] })
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : `${site.name} 测试失败`)
-    } finally {
-      setTestingId(null)
-    }
-  }
-
   const syncSingleSite = async (site: SiteItem) => {
     setSyncingId(site.id)
     try {
@@ -405,8 +483,12 @@ export default function SitesPage() {
   const runBatchTest = async (targets: SiteItem[]) => {
     if (targets.length === 0 || batchTesting) return
     setBatchTesting(true)
+    setBatchTestAlert(null)
+    const total = targets.length
+    let done = 0
     let ok = 0
     let fail = 0
+    setBatchTestProgress({ total, done: 0, ok: 0, fail: 0 })
     try {
       const queue = [...targets]
       const concurrency = Math.min(4, queue.length)
@@ -421,14 +503,23 @@ export default function SitesPage() {
               else ok += 1
             } catch {
               fail += 1
+            } finally {
+              done += 1
+              setBatchTestProgress({ total, done, ok, fail })
             }
           }
         }),
       )
-      toast.success(`批量测活完成：正常 ${ok}${fail > 0 ? `，异常 ${fail}` : ''}`)
+      if (fail > 0) {
+        toast.warning(`批量测活完成：正常 ${ok}，失败 ${fail}`, '可点击页面上方「筛选异常站点」快速排查')
+        setBatchTestAlert({ ok, fail })
+      } else {
+        toast.success(`批量测活完成：全部 ${ok} 个站点正常`)
+      }
       void qc.invalidateQueries({ queryKey: ['sites', 'statistic'] })
     } finally {
       setBatchTesting(false)
+      setBatchTestProgress(null)
     }
   }
 
@@ -477,12 +568,63 @@ export default function SitesPage() {
     })
   }
 
+  const toggleQuickStatusFilter = (target: SiteStatusFilter) => {
+    setSortMode(false)
+    setStatusFilter(prev => (prev === target ? 'all' : target))
+  }
+
   const activeStatusLabel =
     SITE_STATUS_FILTER_OPTIONS.find(o => o.value === statusFilter)?.label || '全部状态'
 
   const canDragSort = sortMode && viewMode === 'card' && statusFilter === 'all' && typeFilter === 'all' && !searchQuery.trim()
   const mobileActiveFilterCount = (statusFilter !== 'all' ? 1 : 0) + (typeFilter !== 'all' ? 1 : 0) + (sortMode ? 1 : 0)
   const selectedSites = useMemo(() => filteredSites.filter(s => selectedIds.has(s.id)), [filteredSites, selectedIds])
+
+  const quickStatusItems: Array<{
+    key: SiteStatusFilter
+    label: string
+    count: number
+    dotCls: string
+    activeCls: string
+    alwaysShow?: boolean
+  }> = [
+    {
+      key: 'connected',
+      label: '正常',
+      count: filterCounts.connected,
+      dotCls: 'bg-[var(--status-ok)]',
+      activeCls: 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]',
+      alwaysShow: true,
+    },
+    {
+      key: 'slow',
+      label: '较慢',
+      count: filterCounts.slow,
+      dotCls: 'bg-[var(--status-warn)]',
+      activeCls: 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
+    },
+    {
+      key: 'failed',
+      label: '异常',
+      count: filterCounts.failed,
+      dotCls: 'bg-[var(--status-err)]',
+      activeCls: 'bg-[var(--status-err-soft)] text-[var(--status-err)]',
+    },
+    {
+      key: 'unknown',
+      label: '未测',
+      count: filterCounts.unknown,
+      dotCls: 'bg-[var(--fg-muted)]',
+      activeCls: 'bg-[var(--tile-hover-bg)] text-[var(--fg-primary)]',
+    },
+    {
+      key: 'inactive',
+      label: '停用',
+      count: filterCounts.inactive,
+      dotCls: 'bg-[var(--fg-muted)]/60',
+      activeCls: 'bg-[var(--tile-hover-bg)] text-[var(--fg-primary)]',
+    },
+  ]
 
   return (
     <div className="space-y-4">
@@ -617,7 +759,7 @@ export default function SitesPage() {
                     options={[
                       { value: 'all', label: '全部' },
                       { value: 'private', label: 'PT' },
-                      { value: 'public', label: 'BT' },
+                      { value: 'public', label: '公开' },
                     ]}
                   />
                 </div>
@@ -710,47 +852,116 @@ export default function SitesPage() {
             </div>
           )}
 
-          {/* 轻量全站资产汇总微条（点击直达统计弹窗，支持全局隐私打码） */}
+          {/* 轻量全站汇总微条：左侧状态快筛按钮组 + 右侧流量统计弹窗入口 */}
           {sites.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setStatsDialogOpen(true)}
-              className="w-full mp-well px-3.5 py-2 flex flex-wrap items-center justify-between gap-x-5 gap-y-1.5 text-xs hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer text-left"
-            >
-              <div className="flex items-center gap-3 flex-wrap">
-                <span className="inline-flex items-center gap-1.5 text-[var(--fg-secondary)]">
-                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--status-ok)]" />
-                  正常 <strong className="text-[var(--fg-primary)] tabular-nums">{filterCounts.connected}</strong>
-                </span>
-                {filterCounts.slow > 0 && (
-                  <span className="inline-flex items-center gap-1.5 text-[var(--status-warn)]">
-                    较慢 <strong className="tabular-nums">{filterCounts.slow}</strong>
-                  </span>
-                )}
-                {filterCounts.failed > 0 && (
-                  <span className="inline-flex items-center gap-1.5 text-[var(--status-err)]">
-                    异常 <strong className="tabular-nums">{filterCounts.failed}</strong>
-                  </span>
-                )}
+            <div className="mp-well px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 text-xs">
+              <div className="flex items-center gap-1 flex-wrap" role="group" aria-label="按健康状态快速筛选">
+                {quickStatusItems
+                  .filter(item => item.alwaysShow || item.count > 0 || statusFilter === item.key)
+                  .map(item => {
+                    const active = statusFilter === item.key
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => toggleQuickStatusFilter(item.key)}
+                        className={cn(
+                          'mp-touch-target inline-flex items-center gap-1.5 h-6.5 px-2 rounded-md text-xs transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1',
+                          active
+                            ? cn(item.activeCls, 'font-medium')
+                            : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
+                        )}
+                      >
+                        <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', item.dotCls)} aria-hidden="true" />
+                        <span>{item.label}</span>
+                        <strong className="tabular-nums font-semibold">{item.count}</strong>
+                      </button>
+                    )
+                  })}
               </div>
 
-              <div className="flex items-center gap-4 flex-wrap text-[11.5px] tabular-nums mp-privacy">
+              <button
+                type="button"
+                onClick={() => setStatsDialogOpen(true)}
+                aria-label="查看站点流量统计明细"
+                className="mp-touch-target px-2 py-1 rounded-md hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer flex items-center gap-3.5 flex-wrap text-xs tabular-nums mp-privacy focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1"
+              >
                 <span className="inline-flex items-center gap-1 text-[var(--fg-secondary)]">
-                  <ArrowUp className="h-3 w-3 text-[var(--status-ok)]" />
+                  <ArrowUp className="h-3 w-3 text-[var(--status-ok)]" aria-hidden="true" />
                   <strong className="text-[var(--fg-primary)]">{formatBytes(totals.upload)}</strong>
                 </span>
                 <span className="inline-flex items-center gap-1 text-[var(--fg-secondary)]">
-                  <ArrowDown className="h-3 w-3 text-[var(--status-info)]" />
+                  <ArrowDown className="h-3 w-3 text-[var(--status-info)]" aria-hidden="true" />
                   <span>{formatBytes(totals.download)}</span>
                 </span>
                 <span className="inline-flex items-center gap-1 text-[var(--fg-secondary)]">
-                  <Sprout className="h-3 w-3 text-[var(--fg-muted)]" />
+                  <Sprout className="h-3 w-3 text-[var(--fg-muted)]" aria-hidden="true" />
                   <span>
                     {totals.seeding} 种 · {formatBytes(totals.seedingSize)}
                   </span>
                 </span>
+              </button>
+            </div>
+          )}
+
+          {/* 批量测活实时进度条 */}
+          {batchTestProgress && (
+            <div role="status" aria-live="polite" className="mp-well px-3.5 py-2.5 space-y-1.5 text-xs">
+              <div className="flex items-center justify-between gap-2 tabular-nums">
+                <span className="font-medium text-[var(--fg-primary)]">
+                  正在批量测活 ({batchTestProgress.done} / {batchTestProgress.total})
+                </span>
+                <span className="text-[11px] text-[var(--fg-secondary)]">
+                  正常 <strong className="text-[var(--status-ok)]">{batchTestProgress.ok}</strong>
+                  {batchTestProgress.fail > 0 && (
+                    <>
+                      {' · '}失败 <strong className="text-[var(--status-err)]">{batchTestProgress.fail}</strong>
+                    </>
+                  )}
+                </span>
               </div>
-            </button>
+              <ProgressBar
+                value={batchTestProgress.total > 0 ? (batchTestProgress.done / batchTestProgress.total) * 100 : 0}
+                tone={batchTestProgress.fail > 0 ? 'warn' : 'accent'}
+              />
+            </div>
+          )}
+
+          {/* 批量测活含失败结果条：提供一键筛选「异常站点」入口 */}
+          {batchTestAlert && batchTestAlert.fail > 0 && !batchTestProgress && (
+            <div
+              role="status"
+              className="rounded-xl bg-[var(--status-warn-soft)] px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--status-warn)]"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="tabular-nums">
+                  批量测活发现 <strong>{batchTestAlert.fail}</strong> 个异常站点（正常 {batchTestAlert.ok}）
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  onClick={() => {
+                    setStatusFilter('failed')
+                    setSortMode(false)
+                    setBatchTestAlert(null)
+                  }}
+                >
+                  筛选异常站点
+                </Button>
+                <Button
+                  size="icon-xs"
+                  variant="ghost"
+                  aria-label="关闭测活提醒"
+                  onClick={() => setBatchTestAlert(null)}
+                >
+                  <X className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            </div>
           )}
 
           {/* 按需排序模式状态条（仅开启排序时出现） */}
@@ -767,7 +978,7 @@ export default function SitesPage() {
           {sitesQ.isLoading ? (
             <ProgressiveGrid minItemWidth={296} gap={14}>
               {Array.from({ length: 8 }).map((_, i) => (
-                <Skeleton key={i} className="h-[168px] rounded-[13px]" />
+                <Skeleton key={i} className="h-[168px] rounded-xl" />
               ))}
             </ProgressiveGrid>
           ) : sitesQ.isError ? (
@@ -812,6 +1023,7 @@ export default function SitesPage() {
               selectedIds={selectedIds}
               testingId={testingId}
               syncingId={syncingId}
+              resettingCircuitDomain={resettingCircuitDomain}
               onToggleSelect={id =>
                 setSelectedIds(prev => {
                   const next = new Set(prev)
@@ -829,6 +1041,7 @@ export default function SitesPage() {
               onSync={s => void syncSingleSite(s)}
               onEdit={setEditing}
               onDelete={setDeleteTarget}
+              onResetCircuit={s => resetCircuitMut.mutate({ domain: s.domain, label: s.name })}
             />
           ) : (
             <ProgressiveGrid minItemWidth={296} gap={14}>
@@ -847,11 +1060,13 @@ export default function SitesPage() {
                   isDragOver={dragOverId === site.id && draggedId !== site.id}
                   testing={testingId === site.id}
                   syncing={syncingId === site.id}
+                  resettingCircuit={resettingCircuitDomain === site.domain}
                   onOpenResource={() => setResourceSite(site)}
                   onTest={() => void testSite(site)}
                   onSync={() => void syncSingleSite(site)}
                   onEdit={() => setEditing(site)}
                   onDelete={() => setDeleteTarget(site)}
+                  onResetCircuit={() => resetCircuitMut.mutate({ domain: site.domain, label: site.name })}
                   onDragStart={e => {
                     if (!canDragSort) return
                     setDraggedId(site.id)
@@ -884,6 +1099,7 @@ export default function SitesPage() {
           stats={statQ.data || []}
           cookieCloudSyncing={cookieCloudAllMut.isPending}
           onTriggerCookieCloudSync={() => cookieCloudAllMut.mutate()}
+          onRegisterConfirmLeave={handleRegisterSettingsConfirmLeave}
         />
       )}
 
@@ -892,6 +1108,7 @@ export default function SitesPage() {
         site={resourceSite}
         userData={resourceSite ? userDataMap.get(resourceSite.domain) : undefined}
         downloadedEnclosures={downloadedEnclosures}
+        lastDownloadedBatch={lastDownloadedBatch}
         onOpenChange={open => (!open ? setResourceSite(null) : undefined)}
         onEditSite={setEditing}
         onDownloadItems={items => setDownloadItems(items)}
@@ -900,11 +1117,17 @@ export default function SitesPage() {
       {/* 新增 / 编辑站点弹窗 */}
       <SiteEditDialog
         editing={editing}
+        stat={editing?.domain ? statMap.get(editing.domain) : undefined}
         downloaders={downloadersQ.data || []}
         saving={saveSiteMut.isPending}
+        savingMode={savingMode}
+        resettingCircuit={Boolean(editing?.domain && resettingCircuitDomain === editing.domain)}
         onChange={setEditing}
         onClose={() => setEditing(null)}
-        onSave={(draft, rateLimitEnabled) => saveSiteMut.mutate({ draft, rateLimitEnabled })}
+        onSave={(draft, rateLimitEnabled, options) =>
+          saveSiteMut.mutate({ draft, rateLimitEnabled, testAfterSave: options?.testAfterSave })
+        }
+        onResetCircuit={domain => resetCircuitMut.mutate({ domain, label: editing?.name || domain })}
       />
 
       {/* 统计 / 导出 / 导入弹窗 */}
@@ -936,6 +1159,11 @@ export default function SitesPage() {
             }
             return next
           })
+          const doneKeys = downloaded.map(item => getSiteResourceItemKey(item))
+          setLastDownloadedBatch(prev => ({
+            seq: (prev?.seq || 0) + 1,
+            keys: doneKeys,
+          }))
         }}
       />
 

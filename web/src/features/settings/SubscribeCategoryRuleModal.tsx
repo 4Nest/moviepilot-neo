@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import {
   AlertCircle,
   ArrowDown,
@@ -118,6 +118,7 @@ export function SubscribeCategoryRuleModal({
   onDelete,
   onMove,
 }: SubscribeCategoryRuleModalProps) {
+  const uid = useId()
   const [draft, setDraft] = useState<SubscribeCategoryRule | null>(null)
   const [baselineJson, setBaselineJson] = useState('')
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
@@ -332,8 +333,9 @@ export function SubscribeCategoryRuleModal({
 
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-start">
                 <div className="sm:col-span-4">
-                  <Label>媒体类型</Label>
+                  <Label htmlFor={`${uid}-type`}>媒体类型</Label>
                   <Select
+                    id={`${uid}-type`}
                     value={draft.type}
                     onValueChange={v => handleTypeChange(v === '电影' ? '电影' : '电视剧')}
                     options={[
@@ -343,7 +345,9 @@ export function SubscribeCategoryRuleModal({
                   />
                 </div>
                 <div className="sm:col-span-8">
-                  <Label>适用二级分类（可多选）</Label>
+                  <div className="block text-xs font-medium text-[var(--fg-secondary)] mb-1.5">
+                    适用二级分类（可多选）
+                  </div>
                   <div className="flex flex-wrap gap-1.5 pt-0.5">
                     {mergedCategories.map(item => {
                       const active = draft.categories.includes(item.name)
@@ -380,24 +384,27 @@ export function SubscribeCategoryRuleModal({
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <Label>分辨率</Label>
+                  <Label htmlFor={`${uid}-resolution`}>分辨率</Label>
                   <Select
+                    id={`${uid}-resolution`}
                     value={draft.resolution || ''}
                     onValueChange={v => setDraft(prev => (prev ? { ...prev, resolution: v || undefined } : prev))}
                     options={resolutionOptions}
                   />
                 </div>
                 <div>
-                  <Label>质量</Label>
+                  <Label htmlFor={`${uid}-quality`}>质量</Label>
                   <Select
+                    id={`${uid}-quality`}
                     value={draft.quality || ''}
                     onValueChange={v => setDraft(prev => (prev ? { ...prev, quality: v || undefined } : prev))}
                     options={qualityOptions}
                   />
                 </div>
                 <div>
-                  <Label>特效</Label>
+                  <Label htmlFor={`${uid}-effect`}>特效</Label>
                   <Select
+                    id={`${uid}-effect`}
                     value={draft.effect || ''}
                     onValueChange={v => setDraft(prev => (prev ? { ...prev, effect: v || undefined } : prev))}
                     options={effectOptions}
@@ -407,8 +414,9 @@ export function SubscribeCategoryRuleModal({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <Label>包含（关键词或正则）</Label>
+                  <Label htmlFor={`${uid}-include`}>包含（关键词或正则）</Label>
                   <Input
+                    id={`${uid}-include`}
                     name="mp-autofill-include"
                     autoComplete="off"
                     data-1p-ignore
@@ -426,8 +434,9 @@ export function SubscribeCategoryRuleModal({
                   )}
                 </div>
                 <div>
-                  <Label>排除（关键词或正则）</Label>
+                  <Label htmlFor={`${uid}-exclude`}>排除（关键词或正则）</Label>
                   <Input
+                    id={`${uid}-exclude`}
                     name="mp-autofill-exclude"
                     autoComplete="off"
                     data-1p-ignore
@@ -451,7 +460,7 @@ export function SubscribeCategoryRuleModal({
                 {/* 订阅站点 */}
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <Label className="mb-0">订阅站点</Label>
+                    <div className="block text-xs font-medium text-[var(--fg-secondary)] mb-0">订阅站点</div>
                     <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
                       {selectedSites.length > 0 ? `已选 ${selectedSites.length} 站` : '跟随系统默认'}
                     </span>
@@ -490,7 +499,7 @@ export function SubscribeCategoryRuleModal({
                                   <span
                                     key={id}
                                     className={cn(
-                                      'inline-flex items-center gap-1 h-[22px] pl-2 pr-1 rounded-md text-[11.5px] font-medium max-w-full',
+                                      'inline-flex items-center gap-1 h-[22px] pl-2 pr-1 rounded-md text-[11px] font-medium max-w-full',
                                       inactive
                                         ? 'bg-[var(--tile-bg)] text-[var(--fg-muted)]'
                                         : 'bg-[var(--accent-soft)] text-[var(--accent-text)]',
@@ -590,7 +599,7 @@ export function SubscribeCategoryRuleModal({
                             .map(group => (
                               <div key={group.label || 'all'} className="space-y-0.5">
                                 {group.label && (
-                                  <div className="px-2 pt-1 pb-0.5 text-[10.5px] font-medium text-[var(--fg-muted)]">
+                                  <div className="px-2 pt-1 pb-0.5 text-[11px] font-medium text-[var(--fg-muted)]">
                                     {group.label}（{group.items.length}）
                                   </div>
                                 )}
@@ -624,7 +633,7 @@ export function SubscribeCategoryRuleModal({
                                         <span className="truncate">{site.name}</span>
                                       </span>
                                       {site.domain && (
-                                        <span className="text-[10.5px] text-[var(--fg-muted)] truncate max-w-[100px]">
+                                        <span className="text-[11px] text-[var(--fg-muted)] truncate max-w-[100px]">
                                           {site.domain}
                                         </span>
                                       )}
@@ -652,7 +661,9 @@ export function SubscribeCategoryRuleModal({
                 {/* 过滤规则组多选 */}
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <Label className="mb-0">过滤规则组（可多选）</Label>
+                    <div className="block text-xs font-medium text-[var(--fg-secondary)] mb-0">
+                      过滤规则组（可多选）
+                    </div>
                     <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
                       {selectedGroups.length > 0 ? `已选 ${selectedGroups.length} 组` : '跟随全局默认'}
                     </span>
@@ -686,9 +697,9 @@ export function SubscribeCategoryRuleModal({
                               {selectedGroups.slice(0, 3).map((name, idx) => (
                                 <span
                                   key={name}
-                                  className="inline-flex items-center gap-1 h-[22px] pl-1.5 pr-1 rounded-md text-[11.5px] font-medium bg-[var(--accent-soft)] text-[var(--accent-text)] max-w-full"
+                                  className="inline-flex items-center gap-1 h-[22px] pl-1.5 pr-1 rounded-md text-[11px] font-medium bg-[var(--accent-soft)] text-[var(--accent-text)] max-w-full"
                                 >
-                                  <span className="text-[10px] tabular-nums opacity-80">{idx + 1}.</span>
+                                  <span className="text-[11px] tabular-nums opacity-80">{idx + 1}.</span>
                                   <span className="truncate">{name}</span>
                                   <button
                                     type="button"
@@ -776,7 +787,7 @@ export function SubscribeCategoryRuleModal({
                                   </span>
                                 </span>
                                 {active && (
-                                  <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-[var(--accent-primary)]/15 text-[var(--accent-text)] font-semibold tabular-nums shrink-0">
+                                  <span className="text-[11px] px-1.5 py-0.5 rounded bg-[var(--accent-primary)]/15 text-[var(--accent-text)] font-semibold tabular-nums shrink-0">
                                     #{orderIdx + 1}
                                   </span>
                                 )}
@@ -806,17 +817,19 @@ export function SubscribeCategoryRuleModal({
               <span className="text-xs font-semibold text-[var(--fg-primary)] block">下载目标</span>
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-start">
                 <div className="sm:col-span-4">
-                  <Label>下载器</Label>
+                  <Label htmlFor={`${uid}-downloader`}>下载器</Label>
                   <Select
+                    id={`${uid}-downloader`}
                     value={draft.downloader || ''}
                     onValueChange={v => setDraft(prev => (prev ? { ...prev, downloader: v || undefined } : prev))}
                     options={downloaderOptions}
                   />
                 </div>
                 <div className="sm:col-span-8">
-                  <Label>保存路径（可选）</Label>
+                  <Label htmlFor={`${uid}-save-path`}>保存路径（可选）</Label>
                   <div className="flex items-center gap-1.5">
                     <Input
+                      id={`${uid}-save-path`}
                       name="mp-autofill-save-path"
                       autoComplete="off"
                       data-1p-ignore
@@ -841,7 +854,7 @@ export function SubscribeCategoryRuleModal({
                           </Button>
                         </PopoverTrigger>
                         <PopoverContent align="end" className="w-72 p-1.5 space-y-0.5">
-                          <div className="px-2 py-1 text-[10.5px] font-medium text-[var(--fg-muted)]">
+                          <div className="px-2 py-1 text-[11px] font-medium text-[var(--fg-muted)]">
                             已配置下载目录
                           </div>
                           {directoryPresets.map(dir => (

@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useInRouterContext, useNavigate } from 'react-router-dom'
-import { AlertTriangle, RefreshCw, ShieldAlert } from 'lucide-react'
-import { Button, Skeleton, Surface } from '@/design-system'
+import { AlertTriangle, RefreshCw, ScrollText, ShieldAlert, ShieldCheck } from 'lucide-react'
+import { Button, InlineNote, Skeleton, Surface } from '@/design-system'
 import { useUIStore } from '@/stores/uiStore'
 import {
   attachCommunityIframeBridge,
@@ -58,31 +58,54 @@ function RouterNavigateBridge({ children }: { children: (nav: (to: string) => vo
   return <>{children(to => navigate(to))}</>
 }
 
+const IFRAME_LOAD_TIMEOUT_MS = 12_000
+
+function openPluginLogs(pluginId: string) {
+  useUIStore.getState().openLogModal({ scope: `plugin:${pluginId}` })
+}
+
 class PluginErrorBoundary extends React.Component<
-  { pluginId: string; children: React.ReactNode },
-  { error: Error | null }
+  { pluginId: string; onRemount?: () => void; children: React.ReactNode },
+  { error: Error | null; remountCount: number }
 > {
-  state: { error: Error | null } = { error: null }
+  state: { error: Error | null; remountCount: number } = { error: null, remountCount: 0 }
 
   static getDerivedStateFromError(error: Error) {
     return { error }
+  }
+
+  handleRemount = () => {
+    this.setState(prev => ({ error: null, remountCount: prev.remountCount + 1 }))
+    this.props.onRemount?.()
   }
 
   render() {
     if (this.state.error) {
       return (
         <Surface padding="md" className="border-[var(--status-err)]/40">
-          <div className="flex items-start gap-2.5 text-[var(--status-err)]">
-            <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
-            <div className="min-w-0">
-              <p className="text-sm font-medium">插件面板运行异常 ({this.props.pluginId})</p>
-              <p className="mt-1 text-xs text-[var(--fg-secondary)] font-mono break-all">{this.state.error.message}</p>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 text-[var(--status-err)] min-w-0 flex-1">
+              <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
+              <div className="min-w-0">
+                <p className="text-sm font-medium">插件面板运行异常 ({this.props.pluginId})</p>
+                <p className="mt-1 text-xs text-[var(--fg-secondary)] font-mono break-all">{this.state.error.message}</p>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <Button size="xs" variant="primary" onClick={this.handleRemount}>
+                <RefreshCw className="h-3 w-3" />
+                重新挂载
+              </Button>
+              <Button size="xs" variant="secondary" onClick={() => openPluginLogs(this.props.pluginId)}>
+                <ScrollText className="h-3 w-3" />
+                查看插件日志
+              </Button>
             </div>
           </div>
         </Surface>
       )
     }
-    return this.props.children
+    return <React.Fragment key={this.state.remountCount}>{this.props.children}</React.Fragment>
   }
 }
 
@@ -147,6 +170,7 @@ function ShadowDomPluginContainer({
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null)
   const [mountError, setMountError] = useState<string | null>(null)
+  const [mountNonce, setMountNonce] = useState(0)
 
   useEffect(() => {
     const hostEl = hostRef.current
@@ -233,23 +257,45 @@ function ShadowDomPluginContainer({
       managed.dispose()
       shadowRoot.replaceChildren()
     }
-  }, [pluginId, trustLevel, mountFn, unmountFn, cssUrls, navigate])
+  }, [pluginId, trustLevel, mountFn, unmountFn, cssUrls, navigate, mountNonce])
 
-  if (mountError) {
-    return (
-      <Surface padding="md" className="border-[var(--status-err)]/40">
-        <div className="flex items-start gap-2.5 text-[var(--status-err)]">
-          <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
-          <div className="min-w-0">
-            <p className="text-sm font-medium">插件 Shadow DOM 挂载失败 ({pluginId})</p>
-            <p className="mt-1 text-xs text-[var(--fg-secondary)] font-mono break-all">{mountError}</p>
-          </div>
-        </div>
-      </Surface>
-    )
+  const handleRemount = () => {
+    setMountError(null)
+    setMountNonce(n => n + 1)
   }
 
-  return <div ref={hostRef} data-plugin-shadow-host={pluginId} className="w-full min-w-0" />
+  return (
+    <div className="w-full min-w-0 space-y-3">
+      {mountError && (
+        <Surface padding="md" className="border-[var(--status-err)]/40">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 text-[var(--status-err)] min-w-0 flex-1">
+              <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" />
+              <div className="min-w-0">
+                <p className="text-sm font-medium">插件 Shadow DOM 挂载失败 ({pluginId})</p>
+                <p className="mt-1 text-xs text-[var(--fg-secondary)] font-mono break-all">{mountError}</p>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <Button size="xs" variant="primary" onClick={handleRemount}>
+                <RefreshCw className="h-3 w-3" />
+                重新挂载
+              </Button>
+              <Button size="xs" variant="secondary" onClick={() => openPluginLogs(pluginId)}>
+                <ScrollText className="h-3 w-3" />
+                查看插件日志
+              </Button>
+            </div>
+          </div>
+        </Surface>
+      )}
+      <div
+        ref={hostRef}
+        data-plugin-shadow-host={pluginId}
+        className={mountError ? 'hidden' : 'w-full min-w-0'}
+      />
+    </div>
+  )
 }
 
 function CommunityIframeMount({
@@ -263,6 +309,23 @@ function CommunityIframeMount({
 }) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
   const [height, setHeight] = useState(420)
+  const [reloadNonce, setReloadNonce] = useState(0)
+  const [iframeLoaded, setIframeLoaded] = useState(false)
+  const [loadTimedOut, setLoadTimedOut] = useState(false)
+
+  const effectiveSrc = useMemo(() => {
+    if (reloadNonce === 0) return iframeSrc
+    return `${iframeSrc}${iframeSrc.includes('?') ? '&' : '?'}reload=${reloadNonce}`
+  }, [iframeSrc, reloadNonce])
+
+  useEffect(() => {
+    setIframeLoaded(false)
+    setLoadTimedOut(false)
+    const timer = window.setTimeout(() => {
+      setLoadTimedOut(true)
+    }, IFRAME_LOAD_TIMEOUT_MS)
+    return () => window.clearTimeout(timer)
+  }, [effectiveSrc])
 
   useEffect(() => {
     const iframe = iframeRef.current
@@ -276,27 +339,93 @@ function CommunityIframeMount({
     })
 
     const detach = attachCommunityIframeBridge(iframe, managed.ctx, {
-      onResize: nextHeight => setHeight(nextHeight),
+      onResize: nextHeight => {
+        setHeight(nextHeight)
+        setIframeLoaded(true)
+        setLoadTimedOut(false)
+      },
     })
 
     return () => {
       detach()
       managed.dispose()
     }
-  }, [pluginId, iframeSrc, navigate])
+  }, [pluginId, effectiveSrc, navigate])
+
+  const handleReload = () => {
+    setIframeLoaded(false)
+    setLoadTimedOut(false)
+    setReloadNonce(n => n + 1)
+  }
 
   return (
-    <div className="w-full min-w-0 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
-      <iframe
-        ref={iframeRef}
-        title={`${pluginId} 社区插件沙箱面板`}
-        src={iframeSrc}
-        // 安全硬约束：严禁添加 allow-same-origin，确保社区插件无法读取主站 localStorage 中的 JWT
-        sandbox="allow-scripts allow-forms"
-        referrerPolicy="no-referrer"
-        data-plugin-iframe={pluginId}
-        style={{ width: '100%', height: `${height}px`, border: 0, display: 'block' }}
-      />
+    <div className="w-full min-w-0 space-y-2.5">
+      {/* 极简沙箱隔离状态条 */}
+      <div className="flex items-center justify-between gap-2 px-1">
+        <span
+          title="社区插件运行于无同源权限（无 allow-same-origin）的沙箱 iframe 中，无法读取主站登录态与本地存储"
+          className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--fg-muted)]"
+        >
+          <ShieldCheck className="h-3.5 w-3.5 text-[var(--status-ok)] shrink-0" />
+          <span>沙箱隔离运行中</span>
+        </span>
+        <Button
+          size="xs"
+          variant="ghost"
+          onClick={handleReload}
+          title="重新挂载沙箱界面"
+          className="h-6 px-2 text-[11px]"
+        >
+          <RefreshCw className="h-3 w-3" />
+          重新挂载
+        </Button>
+      </div>
+
+      {loadTimedOut && !iframeLoaded && (
+        <InlineNote tone="warn" icon={<AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />}>
+          <div className="flex flex-wrap items-center justify-between gap-2 w-full">
+            <span>沙箱插件面板加载超时，可能前端资源缺失或插件初始化阻塞。</span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <Button size="xs" variant="primary" onClick={handleReload}>
+                <RefreshCw className="h-3 w-3" />
+                重新挂载
+              </Button>
+              <Button size="xs" variant="secondary" onClick={() => openPluginLogs(pluginId)}>
+                <ScrollText className="h-3 w-3" />
+                查看插件日志
+              </Button>
+            </div>
+          </div>
+        </InlineNote>
+      )}
+
+      <div className="relative w-full min-w-0 overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+        {!iframeLoaded && (
+          <div
+            data-testid="community-iframe-skeleton"
+            className="absolute inset-0 z-10 p-4 space-y-3 bg-[var(--bg-surface)] pointer-events-none"
+          >
+            <Skeleton className="h-6 w-44" />
+            <Skeleton className="h-28 w-full" />
+            <Skeleton className="h-20 w-full" />
+          </div>
+        )}
+        <iframe
+          key={reloadNonce}
+          ref={iframeRef}
+          title={`${pluginId} 社区插件沙箱面板`}
+          src={effectiveSrc}
+          // 安全硬约束：严禁添加 allow-same-origin，确保社区插件无法读取主站 localStorage 中的 JWT
+          sandbox="allow-scripts allow-forms"
+          referrerPolicy="no-referrer"
+          data-plugin-iframe={pluginId}
+          onLoad={() => {
+            setIframeLoaded(true)
+            setLoadTimedOut(false)
+          }}
+          style={{ width: '100%', height: `${height}px`, border: 0, display: 'block' }}
+        />
+      </div>
     </div>
   )
 }
@@ -442,7 +571,7 @@ function EsmPluginMountInner({
 
   if (loadedMod?.mountFn) {
     return (
-      <PluginErrorBoundary pluginId={pluginId}>
+      <PluginErrorBoundary pluginId={pluginId} onRemount={() => setReloadNonce(n => n + 1)}>
         <ShadowDomPluginContainer
           pluginId={pluginId}
           trustLevel={effectiveTrust === 'official' ? 'official' : 'verified'}
@@ -458,7 +587,7 @@ function EsmPluginMountInner({
   if (loadedMod?.legacyComponent && sdk) {
     const LegacyComp = loadedMod.legacyComponent
     return (
-      <PluginErrorBoundary pluginId={pluginId}>
+      <PluginErrorBoundary pluginId={pluginId} onRemount={() => setReloadNonce(n => n + 1)}>
         <LegacyComp pluginId={pluginId} sdk={sdk} />
       </PluginErrorBoundary>
     )
@@ -469,17 +598,23 @@ function EsmPluginMountInner({
   }
 
   return (
-    <Surface padding="md" className="flex items-center justify-between gap-4">
-      <div className="min-w-0">
+    <Surface padding="md" className="flex flex-wrap items-center justify-between gap-4">
+      <div className="min-w-0 flex-1">
         <p className="text-sm font-medium text-[var(--fg-primary)]">未加载到插件 ESM 面板</p>
         <p className="mt-0.5 text-xs text-[var(--fg-muted)] font-mono break-all">
           {failed || resolvedEsmUrl || '未提供资产路径'}
         </p>
       </div>
-      <Button size="sm" variant="outline" onClick={() => setReloadNonce(n => n + 1)}>
-        <RefreshCw className="h-3.5 w-3.5" />
-        重试加载
-      </Button>
+      <div className="flex items-center gap-1.5 shrink-0">
+        <Button size="sm" variant="outline" onClick={() => setReloadNonce(n => n + 1)}>
+          <RefreshCw className="h-3.5 w-3.5" />
+          重新挂载
+        </Button>
+        <Button size="sm" variant="secondary" onClick={() => openPluginLogs(pluginId)}>
+          <ScrollText className="h-3.5 w-3.5" />
+          查看插件日志
+        </Button>
+      </div>
     </Surface>
   )
 }

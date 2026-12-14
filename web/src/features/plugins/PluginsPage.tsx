@@ -26,6 +26,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
   EmptyState,
+  HeaderTab,
   ProgressiveGrid,
   QueryErrorState,
   SearchInput,
@@ -33,6 +34,7 @@ import {
   Switch,
   cn,
   toast,
+  type HeaderTabItem,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
@@ -50,12 +52,12 @@ import { PluginTrustBadge } from './PluginTrustBadge'
 import { PluginUninstallDialog } from './PluginUninstallDialog'
 
 const ICON_TONE_PALETTE = [
-  'bg-sky-500/12 text-sky-400',
-  'bg-emerald-500/12 text-emerald-400',
-  'bg-violet-500/12 text-violet-400',
-  'bg-amber-500/12 text-amber-400',
-  'bg-rose-500/12 text-rose-400',
-  'bg-cyan-500/12 text-cyan-400',
+  'bg-[var(--tone-sky-soft)] text-[var(--tone-sky)]',
+  'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]',
+  'bg-[var(--tone-violet-soft)] text-[var(--tone-violet)]',
+  'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]',
+  'bg-[var(--tone-rose-soft)] text-[var(--tone-rose)]',
+  'bg-[var(--tone-cyan-soft)] text-[var(--tone-cyan)]',
 ]
 
 function hashString(input: string): number {
@@ -269,9 +271,33 @@ export default function PluginsPage() {
 
   const plugins = useMemo(() => listQ.data || [], [listQ.data])
   const enabledCount = useMemo(() => plugins.filter(p => p.enabled || p.running).length, [plugins])
+  const disabledCount = useMemo(() => plugins.length - enabledCount, [plugins.length, enabledCount])
   const attentionCount = useMemo(
-    () => plugins.filter(p => isPendingGrant(p) || p.missing_binaries.length > 0 || p.health === 'circuit_open').length,
+    () =>
+      plugins.filter(
+        p =>
+          isPendingGrant(p) ||
+          p.missing_binaries.length > 0 ||
+          p.health === 'circuit_open' ||
+          p.health === 'degraded',
+      ).length,
     [plugins],
+  )
+
+  useEffect(() => {
+    if (stateFilter === 'attention' && attentionCount === 0) {
+      setStateFilter('all')
+    }
+  }, [stateFilter, attentionCount])
+
+  const headerTabItems: HeaderTabItem[] = useMemo(
+    () => [
+      { value: 'all', label: '全部', badge: plugins.length || undefined },
+      { value: 'enabled', label: '运行中', badge: enabledCount || undefined },
+      { value: 'disabled', label: '已停用', badge: disabledCount || undefined },
+      ...(attentionCount > 0 ? [{ value: 'attention', label: '待处理', badge: attentionCount }] : []),
+    ],
+    [plugins.length, enabledCount, disabledCount, attentionCount],
   )
 
   const filteredPlugins = useMemo(() => {
@@ -280,7 +306,13 @@ export default function PluginsPage() {
       const active = p.enabled || p.running
       if (stateFilter === 'enabled' && !active) return false
       if (stateFilter === 'disabled' && active) return false
-      if (stateFilter === 'attention' && !isPendingGrant(p) && p.missing_binaries.length === 0 && p.health !== 'circuit_open') {
+      if (
+        stateFilter === 'attention' &&
+        !isPendingGrant(p) &&
+        p.missing_binaries.length === 0 &&
+        p.health !== 'circuit_open' &&
+        p.health !== 'degraded'
+      ) {
         return false
       }
       if (!q) return true
@@ -290,76 +322,44 @@ export default function PluginsPage() {
 
   return (
     <div className="space-y-4">
-      {/* 单行极简顶栏 */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)]">插件</h1>
-          {plugins.length > 0 && (
-            <span className="h-5 px-2 rounded-full bg-[var(--tile-bg)] text-[11px] tabular-nums text-[var(--fg-secondary)] inline-flex items-center">
-              {enabledCount}/{plugins.length} 运行中
-            </span>
-          )}
-        </div>
-
-        <div className="flex items-center gap-2 flex-wrap">
-          {plugins.length > 0 && (
-            <div className="mp-tab-groove inline-flex items-center gap-0.5">
-              {(
-                [
-                  { id: 'all', label: '全部' },
-                  { id: 'enabled', label: '运行中' },
-                  { id: 'disabled', label: '已停用' },
-                  ...(attentionCount > 0 ? [{ id: 'attention', label: `待处理 (${attentionCount})` }] : []),
-                ] as Array<{ id: 'all' | 'enabled' | 'disabled' | 'attention'; label: string }>
-              ).map(item => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setStateFilter(item.id)}
-                  className={cn(
-                    'h-[26px] px-2.5 rounded-[6px] text-xs font-medium transition-all cursor-pointer border',
-                    stateFilter === item.id
-                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
-                      : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                  )}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {plugins.length > 2 && (
+      {/* 全站统一 HeaderTab 顶栏：左侧凹槽状态分组，右侧固定搜索框 + 主动作 + 刷新（消除阈值跳跃） */}
+      <HeaderTab
+        title="插件"
+        items={headerTabItems}
+        value={stateFilter}
+        onChange={val => setStateFilter(val as 'all' | 'enabled' | 'disabled' | 'attention')}
+        append={
+          <div className="flex items-center gap-1.5 flex-wrap sm:flex-nowrap justify-end">
             <SearchInput
               size="sm"
               value={search}
               onValueChange={setSearch}
               placeholder="搜索插件..."
               aria-label="搜索插件"
-              className="w-44 sm:w-52"
+              className="w-40 sm:w-48"
             />
-          )}
 
-          <Button
-            size="sm"
-            variant="primary"
-            onClick={() => setRegistryDrawerOpen(true)}
-          >
-            <PackagePlus className="h-3.5 w-3.5" />
-            插件源与安装
-          </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              onClick={() => setRegistryDrawerOpen(true)}
+            >
+              <PackagePlus className="h-3.5 w-3.5" />
+              插件源与安装
+            </Button>
 
-          <Button
-            size="icon"
-            variant="secondary"
-            onClick={() => void listQ.refetch()}
-            title="刷新插件列表"
-            aria-label="刷新插件列表"
-          >
-            <RefreshCw className={cn('h-3.5 w-3.5', listQ.isFetching && 'animate-spin')} />
-          </Button>
-        </div>
-      </div>
+            <Button
+              size="icon"
+              variant="secondary"
+              onClick={() => void listQ.refetch()}
+              title="刷新插件列表"
+              aria-label="刷新插件列表"
+            >
+              <RefreshCw className={cn('h-3.5 w-3.5', listQ.isFetching && 'animate-spin')} />
+            </Button>
+          </div>
+        }
+      />
 
       {/* 插件网格 */}
       {listQ.isLoading ? (
@@ -416,7 +416,7 @@ export default function PluginsPage() {
                     />
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                        <h2 className="text-[14.5px] font-semibold text-[var(--fg-primary)] truncate leading-snug">
+                        <h2 className="text-sm font-semibold text-[var(--fg-primary)] truncate leading-snug">
                           {/* 原生链接覆盖整卡（after 伪元素铺满），支持右键 / 中键新标签页打开详情 */}
                           <Link
                             to={detailPath}
@@ -432,7 +432,7 @@ export default function PluginsPage() {
                         )}
                         <PluginTrustBadge level={plugin.trust_level} author={plugin.publisher || plugin.author} />
                       </div>
-                      <div className="mt-0.5 flex items-center gap-1.5 text-[11.5px]">
+                      <div className="mt-0.5 flex items-center gap-1.5 text-[11px]">
                         <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', health.dotClass)} />
                         <span className={cn('font-medium', health.textClass)}>{health.statusText}</span>
                         {plugin.author && (
@@ -460,7 +460,7 @@ export default function PluginsPage() {
                         <button
                           type="button"
                           aria-label={`${displayName} 更多操作`}
-                          className="h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer"
+                          className="h-7 w-7 mp-touch-target rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer"
                         >
                           <MoreHorizontal className="h-4 w-4" />
                         </button>
@@ -515,7 +515,7 @@ export default function PluginsPage() {
                 {(pendingGrant || hasMissingBins) && (
                   <div className="relative z-10 space-y-1.5">
                     {pendingGrant && (
-                      <div className="flex items-center justify-between gap-2 rounded-lg bg-[var(--status-warn-soft)] px-2.5 py-1.5 text-[11.5px] text-[var(--status-warn)]">
+                      <div className="flex items-center justify-between gap-2 rounded-lg bg-[var(--status-warn-soft)] px-2.5 py-1.5 text-xs text-[var(--status-warn)]">
                         <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
                           <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
                           <span className="truncate">
@@ -533,7 +533,7 @@ export default function PluginsPage() {
                       </div>
                     )}
                     {hasMissingBins && (
-                      <div className="flex items-center gap-1.5 rounded-lg bg-[var(--status-err-soft)] px-2.5 py-1.5 text-[11.5px] text-[var(--status-err)]">
+                      <div className="flex items-center gap-1.5 rounded-lg bg-[var(--status-err-soft)] px-2.5 py-1.5 text-xs text-[var(--status-err)]">
                         <Terminal className="h-3.5 w-3.5 shrink-0" />
                         <span className="truncate">
                           依赖缺失：<span className="font-mono">{plugin.missing_binaries.join(', ')}</span>
@@ -554,7 +554,7 @@ export default function PluginsPage() {
                         可回滚
                       </Badge>
                     )}
-                    <span className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-[var(--fg-muted)] group-hover:text-[var(--accent-text)] transition-colors">
+                    <span className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[var(--fg-muted)] group-hover:text-[var(--accent-text)] transition-colors">
                       进入
                       <ArrowRight className="h-3.5 w-3.5 transition-transform duration-150 group-hover:translate-x-0.5" />
                     </span>

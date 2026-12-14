@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
   AlertTriangle,
@@ -17,6 +17,7 @@ import {
   Badge,
   Button,
   Collapsible,
+  DangerConfirmDialog,
   Dialog,
   DialogBody,
   DialogContent,
@@ -39,6 +40,7 @@ import {
 import { api } from '@/lib/api/client'
 import type { SearchResultContext } from '@/lib/api/types'
 import { StoragePathPickerDialog } from '@/features/files/StoragePathPickerDialog'
+import { useUIStore } from '@/stores/uiStore'
 import {
   MEDIA_SOURCE_OPTIONS,
   MediaIdField,
@@ -187,17 +189,31 @@ function requiresUnrecognizedConfirmation(res: ApiWriteResult | null | undefined
  * - 折叠「高级媒体绑定」区：4 大数据源 + 复用 `MediaIdSelector` 实时检索绑定；
  * - 遇到后端 `requires_confirmation` 时弹出应用内二次确认并携带 `allow_unrecognized: true` 自动重试。
  */
+const EMPTY_PRESET_ITEMS: SearchResultContext[] = []
+
 export function AddDownloadDialog({
   open,
   onOpenChange,
-  items = [],
+  items = EMPTY_PRESET_ITEMS,
   manualMode = false,
   defaultDownloader,
   onSuccess,
 }: AddDownloadDialogProps) {
+  const fieldIdPrefix = useId()
+  const privacyMode = useUIStore(s => s.privacyMode)
+  const [presetItems, setPresetItems] = useState<SearchResultContext[]>(items)
+  const [presetFailedReasons, setPresetFailedReasons] = useState<Record<string, string>>({})
+  const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false)
+  const wasOpenRef = useRef(false)
+
+  const getPresetItemKey = (ctx: SearchResultContext, idx: number) =>
+    ctx.torrent_info?.enclosure || ctx.torrent_info?.page_url || `${ctx.torrent_info?.site_name || ''}:${ctx.torrent_info?.title || ''}:${idx}`
+
+  const hasPresetFailures = Object.keys(presetFailedReasons).length > 0
   const isManual = Boolean(manualMode || items.length === 0)
-  const isPresetBatch = !isManual && items.length > 1
-  const singleCtx = !isManual ? items[0] : undefined
+  const activePresetItems = isManual ? [] : presetItems
+  const isPresetBatch = !isManual && (activePresetItems.length > 1 || hasPresetFailures)
+  const singleCtx = !isManual && !isPresetBatch ? activePresetItems[0] : undefined
 
   // 下载器与目录组合框
   const [selectedDownloader, setSelectedDownloader] = useState('')
@@ -266,9 +282,17 @@ export function AddDownloadDialog({
     )
   }, [directories, savePath])
 
-  // 打开弹窗时重置状态
+  // 仅在弹窗从关闭切换为打开时重置状态（避免默认空数组引用变更导致无限重渲染）
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      wasOpenRef.current = false
+      return
+    }
+    if (wasOpenRef.current) return
+    wasOpenRef.current = true
+    setPresetItems(items)
+    setPresetFailedReasons({})
+    setDiscardConfirmOpen(false)
     setDownloaderTouched(false)
     setSelectedDownloader(defaultDownloader || '')
     setSavePath('')
@@ -287,7 +311,7 @@ export function AddDownloadDialog({
     setPickedMediaMeta(null)
     setSubmitting(false)
     setConfirmState(null)
-  }, [open, defaultDownloader])
+  }, [open, defaultDownloader, items])
 
   // 下载器列表加载后自动选中默认下载器
   useEffect(() => {
@@ -328,7 +352,25 @@ export function AddDownloadDialog({
 
   const manualPendingCount = manualInputTab === 'file' ? torrentFiles.length : manualUrlLines.length
   const isManualBatch = isManual && manualPendingCount > 1
-  const canSubmit = isManual ? manualPendingCount > 0 : items.length > 0
+  const canSubmit = isManual ? manualPendingCount > 0 : activePresetItems.length > 0
+  const isManualDirty =
+    isManual &&
+    (manualUrls.trim().length > 0 ||
+      torrentFiles.length > 0 ||
+      manualTitle.trim().length > 0 ||
+      manualCategory.trim().length > 0 ||
+      manualLabels.trim().length > 0 ||
+      savePath.trim().length > 0 ||
+      mediaId.trim().length > 0)
+
+  const handleDialogOpenChange = (next: boolean) => {
+    if (submitting) return
+    if (!next && isManualDirty) {
+      setDiscardConfirmOpen(true)
+      return
+    }
+    onOpenChange(next)
+  }
 
   const requestUnrecognizedConfirm = (label: string): Promise<boolean> => {
     return new Promise(resolve => {
@@ -596,37 +638,45 @@ export function AddDownloadDialog({
         return
       }
 
-      // ==================== 分支 C：搜索预设种子批量模式 ====================
+      // ==================== 分支 C：搜索预设种子批量模式（部分失败保留清单与失败原因支持一键重试） ====================
       const succeeded: SearchResultContext[] = []
-      let failed = 0
+      const failedItems: SearchResultContext[] = []
+      const nextReasons: Record<string, string> = {}
       let firstError = ''
-      for (const ctx of items) {
+      for (let i = 0; i < activePresetItems.length; i += 1) {
+        const ctx = activePresetItems[i]
         const label = ctx.torrent_info?.title || getTorrentMediaTitle(ctx)
         try {
           const res = await postWithUnrecognizedRetry(buildPresetPayload(ctx, false), label)
           if (res && res.success === false) {
-            failed += 1
-            firstError ||= res.message || '推送下载失败'
+            const reason = res.message || '推送下载失败'
+            failedItems.push(ctx)
+            nextReasons[getPresetItemKey(ctx, failedItems.length - 1)] = reason
+            firstError ||= reason
           } else {
             succeeded.push(ctx)
           }
         } catch (err) {
-          failed += 1
-          firstError ||= err instanceof Error ? err.message : '推送下载失败'
+          const reason = err instanceof Error ? err.message : '推送下载失败'
+          failedItems.push(ctx)
+          nextReasons[getPresetItemKey(ctx, failedItems.length - 1)] = reason
+          firstError ||= reason
         }
       }
 
       if (succeeded.length > 0) {
         onSuccess?.(succeeded)
       }
-      if (failed > 0) {
+      if (failedItems.length > 0) {
+        setPresetItems(failedItems)
+        setPresetFailedReasons(nextReasons)
         toast.error(
           succeeded.length > 0
-            ? `批量推送部分失败：成功 ${succeeded.length} / ${items.length}（${firstError || '推送失败'}）`
+            ? `批量推送部分失败：成功 ${succeeded.length} 项，失败 ${failedItems.length} 项（已保留失败清单可直接重试）`
             : firstError || '批量推送下载失败',
         )
-        if (succeeded.length > 0) onOpenChange(false)
       } else {
+        setPresetFailedReasons({})
         toast.success(`批量推送完成：成功 ${succeeded.length} 个资源`)
         onOpenChange(false)
       }
@@ -645,12 +695,14 @@ export function AddDownloadDialog({
   const submitButtonLabel = isManual
     ? '推送下载'
     : isPresetBatch
-      ? `批量开始下载 (${items.length})`
+      ? hasPresetFailures
+        ? `重试失败项 (${activePresetItems.length})`
+        : `批量开始下载 (${activePresetItems.length})`
       : '开始下载'
 
   return (
     <>
-      <Dialog open={open} onOpenChange={next => (!submitting ? onOpenChange(next) : undefined)}>
+      <Dialog open={open} onOpenChange={handleDialogOpenChange}>
         <DialogContent size="md">
           <DialogHeader>
             <div className="flex items-center gap-2.5 min-w-0">
@@ -661,13 +713,15 @@ export function AddDownloadDialog({
                 <DialogTitle>
                   {isManual ? '添加下载任务' : isPresetBatch ? '批量添加下载' : '添加下载'}
                 </DialogTitle>
-                <DialogDescription className="truncate">
+                <DialogDescription className={cn('truncate', !isManual && !isPresetBatch && 'mp-privacy')}>
                   {isManual
                     ? manualPendingCount > 1
                       ? `已准备 ${manualPendingCount} 个待推送项目，将依次推送至下载器`
                       : '支持磁力/种子直链批量输入或拖拽上传 .torrent 文件'
                     : isPresetBatch
-                      ? `已选择 ${items.length} 个种子，统一推送至指定下载器`
+                      ? hasPresetFailures
+                        ? `剩余 ${activePresetItems.length} 个失败种子，可检查原因或修改配置后一键重试`
+                        : `已选择 ${activePresetItems.length} 个种子，统一推送至指定下载器`
                       : singleCtx?.torrent_info?.site_name ||
                         getTorrentMediaTitle(singleCtx || ({} as SearchResultContext))}
                 </DialogDescription>
@@ -703,7 +757,9 @@ export function AddDownloadDialog({
                     <div key="manual-url" className="space-y-2.5 mp-anim-tab-in">
                       <div>
                         <div className="flex items-center justify-between mb-1.5">
-                          <Label className="mb-0">种子 / 磁力链接（支持每行一条批量添加）</Label>
+                          <Label htmlFor={`${fieldIdPrefix}-urls`} className="mb-0">
+                            种子 / 磁力链接（支持每行一条批量添加）
+                          </Label>
                           {manualUrlLines.length > 0 && (
                             <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
                               {manualUrlLines.length} 条
@@ -711,12 +767,13 @@ export function AddDownloadDialog({
                           )}
                         </div>
                         <Textarea
+                          id={`${fieldIdPrefix}-urls`}
                           rows={5}
                           value={manualUrls}
                           aria-label="种子或磁力链接"
                           onChange={e => setManualUrls(e.target.value)}
                           placeholder={'每行一条 magnet:?xt=urn:btih:... 或 https://.../download.torrent'}
-                          className="font-mono text-xs min-h-[126px]"
+                          className="font-mono text-xs min-h-[126px] mp-privacy"
                         />
                       </div>
                     </div>
@@ -756,7 +813,7 @@ export function AddDownloadDialog({
                         }}
                         onDrop={handleDropFiles}
                         className={cn(
-                          'min-h-[148px] flex flex-col items-center justify-center rounded-xl border border-dashed px-4 py-5 text-center transition-all duration-150 cursor-pointer select-none',
+                          'min-h-[148px] flex flex-col items-center justify-center rounded-xl border border-dashed px-4 py-5 text-center transition-all duration-150 cursor-pointer select-none focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:outline-offset-2',
                           draggingOver
                             ? 'border-[var(--accent-primary)] bg-[var(--accent-soft)] scale-[1.005]'
                             : 'border-[var(--border-strong)] bg-[var(--surface-recessed)] hover:border-[var(--accent-primary)]/60 hover:bg-[var(--tile-hover-bg)]',
@@ -766,7 +823,7 @@ export function AddDownloadDialog({
                         <div className="text-[13px] font-medium text-[var(--fg-primary)]">
                           点击选择或拖拽 .torrent 文件到此处
                         </div>
-                        <div className="mt-1 text-[11.5px] text-[var(--fg-muted)]">
+                        <div className="mt-1 text-xs text-[var(--fg-muted)]">
                           支持单选或多选批量上传，读取后安全推送至下载器
                         </div>
                       </div>
@@ -780,7 +837,7 @@ export function AddDownloadDialog({
                             <button
                               type="button"
                               onClick={() => setTorrentFiles([])}
-                              className="text-[11px] text-[var(--fg-muted)] hover:text-[var(--status-err)] cursor-pointer transition-colors"
+                              className="mp-touch-target text-[11px] text-[var(--fg-muted)] hover:text-[var(--status-err)] cursor-pointer transition-colors"
                             >
                               清空
                             </button>
@@ -792,7 +849,10 @@ export function AddDownloadDialog({
                                 className="px-3 py-2 flex items-center justify-between gap-2 text-xs"
                               >
                                 <div className="min-w-0 flex-1">
-                                  <div className="font-medium text-[var(--fg-primary)] truncate" title={tf.name}>
+                                  <div
+                                    className="font-medium text-[var(--fg-primary)] truncate mp-privacy"
+                                    title={privacyMode ? undefined : tf.name}
+                                  >
                                     {tf.name}
                                   </div>
                                   <div className="text-[11px] tabular-nums text-[var(--fg-muted)]">
@@ -803,7 +863,7 @@ export function AddDownloadDialog({
                                   type="button"
                                   aria-label={`移除 ${tf.name}`}
                                   onClick={() => setTorrentFiles(prev => prev.filter((_, i) => i !== idx))}
-                                  className="h-6 w-6 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--status-err-soft)] hover:text-[var(--status-err)] cursor-pointer transition-colors shrink-0"
+                                  className="mp-touch-target h-6 w-6 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--status-err-soft)] hover:text-[var(--status-err)] cursor-pointer transition-colors shrink-0"
                                 >
                                   <Trash2 className="h-3.5 w-3.5" />
                                 </button>
@@ -819,18 +879,21 @@ export function AddDownloadDialog({
                 {/* 可选标题 / 分类 / 标签 */}
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <div>
-                    <Label>种子标题（可选）</Label>
+                    <Label htmlFor={`${fieldIdPrefix}-title`}>种子标题（可选）</Label>
                     <Input
+                      id={`${fieldIdPrefix}-title`}
                       value={manualTitle}
                       disabled={isManualBatch}
                       onChange={e => setManualTitle(e.target.value)}
                       placeholder={isManualBatch ? '批量模式自动识别' : '留空自动识别'}
                       aria-label="种子标题"
+                      className="mp-privacy"
                     />
                   </div>
                   <div>
-                    <Label>分类</Label>
+                    <Label htmlFor={`${fieldIdPrefix}-category`}>分类</Label>
                     <Input
+                      id={`${fieldIdPrefix}-category`}
                       value={manualCategory}
                       onChange={e => setManualCategory(e.target.value)}
                       placeholder="可选，如 Movie"
@@ -838,8 +901,9 @@ export function AddDownloadDialog({
                     />
                   </div>
                   <div>
-                    <Label>标签（逗号分隔）</Label>
+                    <Label htmlFor={`${fieldIdPrefix}-labels`}>标签（逗号分隔）</Label>
                     <Input
+                      id={`${fieldIdPrefix}-labels`}
                       value={manualLabels}
                       onChange={e => setManualLabels(e.target.value)}
                       placeholder="MoviePilot, 4K"
@@ -851,26 +915,36 @@ export function AddDownloadDialog({
             ) : isPresetBatch ? (
               <div className="mp-well overflow-hidden">
                 <div className="px-3.5 py-2 border-b border-[var(--mp-hairline)] flex items-center justify-between text-xs">
-                  <span className="font-medium text-[var(--fg-primary)]">待下载种子清单</span>
-                  <Badge tone="accent">{items.length} 项</Badge>
+                  <span className="font-medium text-[var(--fg-primary)]">
+                    {hasPresetFailures ? '以下资源推送失败，可直接重试' : '待下载种子清单'}
+                  </span>
+                  <Badge tone={hasPresetFailures ? 'err' : 'accent'}>{activePresetItems.length} 项</Badge>
                 </div>
                 <div className="max-h-44 overflow-y-auto divide-y divide-[var(--mp-hairline)]">
-                  {items.map((ctx, idx) => {
+                  {activePresetItems.map((ctx, idx) => {
                     const t = ctx.torrent_info
                     const m = ctx.meta_info
                     const promo = getPromotionInfo(t)
+                    const itemKey = getPresetItemKey(ctx, idx)
+                    const failReason = presetFailedReasons[itemKey]
                     return (
                       <div
-                        key={`${t.enclosure || t.title || idx}-${idx}`}
-                        className="px-3.5 py-2 flex items-center justify-between gap-2.5 text-xs"
+                        key={`${itemKey}-${idx}`}
+                        className={cn(
+                          'px-3.5 py-2 flex items-center justify-between gap-2.5 text-xs',
+                          failReason && 'bg-[var(--status-err-soft)]/45',
+                        )}
                       >
                         <div className="min-w-0 flex-1 space-y-0.5">
-                          <div className="font-medium text-[var(--fg-primary)] truncate">
+                          <div
+                            title={privacyMode ? undefined : t.title || getTorrentMediaTitle(ctx)}
+                            className="font-medium text-[var(--fg-primary)] truncate mp-privacy"
+                          >
                             {t.title || getTorrentMediaTitle(ctx)}
                           </div>
                           <div className="flex items-center gap-1.5 flex-wrap">
                             {t.site_name && (
-                              <span className="text-[11px] text-[var(--fg-muted)]">{t.site_name}</span>
+                              <span className="text-[11px] text-[var(--fg-muted)] mp-privacy">{t.site_name}</span>
                             )}
                             {m?.season_episode && (
                               <span className="px-1.5 py-0 rounded bg-[var(--tile-bg)] text-[11px] tabular-nums text-[var(--fg-secondary)]">
@@ -888,6 +962,12 @@ export function AddDownloadDialog({
                               </span>
                             )}
                           </div>
+                          {failReason && (
+                            <div className="text-[11px] text-[var(--status-err)] flex items-center gap-1 pt-0.5">
+                              <AlertTriangle className="h-3 w-3 shrink-0" />
+                              <span className="truncate">{failReason}</span>
+                            </div>
+                          )}
                         </div>
                         <span className="text-[11px] tabular-nums text-[var(--fg-secondary)] shrink-0">
                           {formatSize(t.size)}
@@ -899,17 +979,19 @@ export function AddDownloadDialog({
               </div>
             ) : singleCtx ? (
               <div className="mp-well p-3.5 space-y-2">
-                <div className="text-[13.5px] font-semibold leading-snug text-[var(--fg-primary)] break-all">
+                <div className="text-[13.5px] font-semibold leading-snug text-[var(--fg-primary)] break-all mp-privacy">
                   {singleCtx.torrent_info?.title || getTorrentMediaTitle(singleCtx)}
                 </div>
                 {singleDesc && (
-                  <div className="text-xs leading-relaxed text-[var(--fg-muted)] line-clamp-2 break-words">
+                  <div className="text-xs leading-relaxed text-[var(--fg-muted)] line-clamp-2 break-words mp-privacy">
                     {singleDesc}
                   </div>
                 )}
                 <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                   {singleCtx.torrent_info?.site_name && (
-                    <Badge tone="neutral">{singleCtx.torrent_info.site_name}</Badge>
+                    <Badge tone="neutral" className="mp-privacy">
+                      {singleCtx.torrent_info.site_name}
+                    </Badge>
                   )}
                   {singleCtx.meta_info?.season_episode && (
                     <span className="inline-flex items-center h-5 px-1.5 rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-semibold tabular-nums">
@@ -945,8 +1027,9 @@ export function AddDownloadDialog({
             {/* 区域 2：下载器 & 保存目录联想组合框 */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               <div>
-                <Label>下载器</Label>
+                <Label htmlFor={`${fieldIdPrefix}-downloader`}>下载器</Label>
                 <Select
+                  id={`${fieldIdPrefix}-downloader`}
                   value={selectedDownloader}
                   onValueChange={val => {
                     setDownloaderTouched(true)
@@ -958,12 +1041,13 @@ export function AddDownloadDialog({
               </div>
 
               <div className="relative">
-                <Label>保存路径</Label>
+                <Label htmlFor={`${fieldIdPrefix}-save-path`}>保存路径</Label>
                 <div className="flex items-center gap-1.5">
                   <Popover open={dirSuggestOpen && directories.length > 0} onOpenChange={setDirSuggestOpen}>
                     <PopoverTrigger asChild>
                       <div className="relative flex-1 min-w-0">
                         <Input
+                          id={`${fieldIdPrefix}-save-path`}
                           ref={savePathInputRef}
                           value={savePath}
                           aria-label="保存路径"
@@ -981,7 +1065,7 @@ export function AddDownloadDialog({
                             if (e.key === 'Escape') setDirSuggestOpen(false)
                           }}
                           placeholder="留空使用下载器默认目录"
-                          className="font-mono text-xs"
+                          className="font-mono text-xs mp-privacy"
                         />
                       </div>
                     </PopoverTrigger>
@@ -1032,17 +1116,17 @@ export function AddDownloadDialog({
                                   ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
                                   : 'text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)]',
                               )}
-                              title={dir.label}
+                              title={privacyMode ? undefined : dir.label}
                             >
                               {aliasTitle ? (
                                 <>
-                                  <span className="text-xs leading-4 truncate">{aliasTitle}</span>
-                                  <span className="text-[11px] font-mono leading-3.5 text-[var(--fg-muted)] truncate">
+                                  <span className="text-xs leading-4 truncate mp-privacy">{aliasTitle}</span>
+                                  <span className="text-[11px] font-mono leading-3.5 text-[var(--fg-muted)] truncate mp-privacy">
                                     {dir.value}
                                   </span>
                                 </>
                               ) : (
-                                <span className="text-xs font-mono leading-4 truncate">{dir.value}</span>
+                                <span className="text-xs font-mono leading-4 truncate mp-privacy">{dir.value}</span>
                               )}
                             </button>
                           )
@@ -1076,6 +1160,7 @@ export function AddDownloadDialog({
               <div className="mp-well overflow-hidden">
                 <button
                   type="button"
+                  aria-expanded={advancedOpen}
                   onClick={() => setAdvancedOpen(v => !v)}
                   className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left text-xs font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer transition-colors"
                 >
@@ -1098,8 +1183,9 @@ export function AddDownloadDialog({
                   <div className="px-3.5 pb-3.5 pt-2 border-t border-[var(--mp-hairline)] space-y-3">
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                       <div>
-                        <Label>数据源</Label>
+                        <Label htmlFor={`${fieldIdPrefix}-media-source`}>数据源</Label>
                         <Select
+                          id={`${fieldIdPrefix}-media-source`}
                           value={mediaSource}
                           onValueChange={v => {
                             setMediaSource(v as MediaDataSource)
@@ -1110,8 +1196,9 @@ export function AddDownloadDialog({
                         />
                       </div>
                       <div className="sm:col-span-2">
-                        <Label>{getMediaIdLabel(mediaSource)}</Label>
+                        <Label htmlFor={`${fieldIdPrefix}-media-id`}>{getMediaIdLabel(mediaSource)}</Label>
                         <MediaIdField
+                          id={`${fieldIdPrefix}-media-id`}
                           source={mediaSource}
                           value={mediaId}
                           onChange={val => {
@@ -1126,9 +1213,9 @@ export function AddDownloadDialog({
                       </div>
                     </div>
                     {pickedMediaMeta && (
-                      <div className="text-[11.5px] text-[var(--accent-text)] flex items-center gap-1.5">
+                      <div className="text-xs text-[var(--accent-text)] flex items-center gap-1.5">
                         <span>已绑定媒体：</span>
-                        <span className="font-medium text-[var(--fg-primary)]">{pickedMediaMeta.title}</span>
+                        <span className="font-medium text-[var(--fg-primary)] mp-privacy">{pickedMediaMeta.title}</span>
                         {pickedMediaMeta.type && <Badge tone="neutral">{pickedMediaMeta.type}</Badge>}
                       </div>
                     )}
@@ -1139,7 +1226,7 @@ export function AddDownloadDialog({
           </DialogBody>
 
           <DialogFooter>
-            <Button variant="ghost" size="sm" disabled={submitting} onClick={() => onOpenChange(false)}>
+            <Button variant="ghost" size="sm" disabled={submitting} onClick={() => handleDialogOpenChange(false)}>
               取消
             </Button>
             <Button
@@ -1186,7 +1273,7 @@ export function AddDownloadDialog({
               <DialogTitle>未识别到媒体信息</DialogTitle>
             </div>
             <DialogDescription className="break-all">
-              资源「{confirmState?.label}」未能自动匹配影视元数据，仍要强制推送至下载器吗？
+              资源「<span className="mp-privacy">{confirmState?.label}</span>」未能自动匹配影视元数据，仍要强制推送至下载器吗？
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -1199,6 +1286,20 @@ export function AddDownloadDialog({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* 手动添加存在未推送输入时的关闭脏态拦截确认 */}
+      <DangerConfirmDialog
+        open={discardConfirmOpen}
+        onOpenChange={setDiscardConfirmOpen}
+        title="放弃未推送的下载配置？"
+        description="当前已填写的链接、种子文件或路径设置尚未提交，关闭后将会清空。"
+        confirmText="放弃并关闭"
+        cancelText="继续编辑"
+        onConfirm={() => {
+          setDiscardConfirmOpen(false)
+          onOpenChange(false)
+        }}
+      />
     </>
   )
 }

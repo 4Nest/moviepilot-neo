@@ -157,13 +157,15 @@ describe('SubscribePage 与 Go 后端契约对齐验证', () => {
     renderWithProviders(<SubscribePage />)
 
     // 状态、进度（已去除「已完成」）、在途集数、备注（绝无 [object Object]）；默认展示剧集订阅（电影独立在 /subscribe/movie）
-    expect(await screen.findByText('葬送的芙莉莲')).toBeInTheDocument()
+    const cardTitle = await screen.findByText('葬送的芙莉莲')
+    const cardEl = cardTitle.closest('[data-sub-card="true"]')
+    expect(cardEl).toBeTruthy()
     expect(screen.getByText('4 / 28')).toBeInTheDocument()
     expect(screen.queryByText(/已完成\s*4/)).not.toBeInTheDocument()
-    expect(screen.queryByText('订阅中')).not.toBeInTheDocument()
+    expect(cardEl?.textContent).not.toContain('订阅中')
     expect(screen.getByText('在途 E05–E06')).toBeInTheDocument()
     expect(screen.getByText('备注：优先 ANi 简繁')).toBeInTheDocument()
-    expect(screen.getByText('完结洗版待机')).toBeInTheDocument()
+    expect(screen.getAllByText('完结洗版待机').length).toBeGreaterThanOrEqual(1)
     expect(screen.queryByText('沙丘 2')).not.toBeInTheDocument()
     expect(screen.queryByText(/\[object Object\]/)).not.toBeInTheDocument()
 
@@ -196,7 +198,7 @@ describe('SubscribePage 与 Go 后端契约对齐验证', () => {
     expect(await screen.findByText(/本轮已为你选中并推送 1 个最佳资源/)).toBeInTheDocument()
     expect(screen.getAllByText('规则未通过').length).toBeGreaterThanOrEqual(1)
     expect(screen.getAllByText('已推送下载').length).toBeGreaterThanOrEqual(1)
-    expect(screen.getByText('无需重复')).toBeInTheDocument()
+    expect(screen.getAllByText('已跳过').length).toBeGreaterThanOrEqual(1)
 
     // 展开通俗评分与过滤依据
     fireEvent.click(screen.getByText('查看评分与过滤依据（2 项）'))

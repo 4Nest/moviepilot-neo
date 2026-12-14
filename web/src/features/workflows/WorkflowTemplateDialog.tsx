@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useId, useState } from 'react'
 import {
   ArrowRight,
   Clock,
@@ -323,6 +323,7 @@ export function WorkflowTemplateDialog({
   creating,
   onCreateFromTemplate,
 }: WorkflowTemplateDialogProps) {
+  const idPrefix = useId()
   const [selectedId, setSelectedId] = useState<string>(BUILTIN_WORKFLOW_TEMPLATES[0].id)
   const [customName, setCustomName] = useState('')
 
@@ -410,8 +411,9 @@ export function WorkflowTemplateDialog({
 
           <div className="mp-well p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
             <div>
-              <Label>自定义工作流名称（留空默认模板名）</Label>
+              <Label htmlFor={`${idPrefix}-custom-name`}>自定义工作流名称（留空默认模板名）</Label>
               <Input
+                id={`${idPrefix}-custom-name`}
                 value={customName}
                 onChange={e => setCustomName(e.target.value)}
                 placeholder={selected.name}

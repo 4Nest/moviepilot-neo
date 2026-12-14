@@ -111,6 +111,20 @@ html.dark {
 
   --tone-violet: #A78BFA;
   --tone-violet-soft: rgba(167, 139, 250, 0.14);
+  --tone-sky: #58B4FF;
+  --tone-sky-soft: rgba(56, 189, 248, 0.14);
+  --tone-emerald: #34D399;
+  --tone-emerald-soft: rgba(52, 211, 153, 0.14);
+  --tone-amber: #F5B74F;
+  --tone-amber-soft: rgba(245, 183, 79, 0.15);
+  --tone-rose: #FB7185;
+  --tone-rose-soft: rgba(251, 113, 133, 0.14);
+  --tone-cyan: #22D3EE;
+  --tone-cyan-soft: rgba(34, 211, 238, 0.14);
+  --tone-teal: #2DD4BF;
+  --tone-teal-soft: rgba(45, 212, 191, 0.14);
+  --tone-indigo: #818CF8;
+  --tone-indigo-soft: rgba(129, 140, 248, 0.15);
 
   --overlay-scrim: rgba(7, 8, 10, 0.66);
   /* 影院媒体海报/Hero 专用表面 Token：在亮暗双主题下均保持深暗角高对比度 */
@@ -241,6 +255,20 @@ html.light {
 
   --tone-violet: #5B47C2;
   --tone-violet-soft: rgba(91, 71, 194, 0.1);
+  --tone-sky: #0369A1;
+  --tone-sky-soft: rgba(3, 105, 161, 0.1);
+  --tone-emerald: #047857;
+  --tone-emerald-soft: rgba(4, 120, 87, 0.1);
+  --tone-amber: #9A4A06;
+  --tone-amber-soft: rgba(154, 74, 6, 0.11);
+  --tone-rose: #BE123C;
+  --tone-rose-soft: rgba(190, 18, 60, 0.1);
+  --tone-cyan: #0E7490;
+  --tone-cyan-soft: rgba(14, 116, 144, 0.1);
+  --tone-teal: #0F766E;
+  --tone-teal-soft: rgba(15, 118, 110, 0.1);
+  --tone-indigo: #4338CA;
+  --tone-indigo-soft: rgba(67, 56, 202, 0.1);
 
   --overlay-scrim: rgba(15, 23, 42, 0.42);
   --media-stage-bg: #10121a;

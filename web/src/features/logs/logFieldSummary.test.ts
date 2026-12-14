@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { extractHighValueFieldPills } from './logFieldSummary'
+import { extractHighValueFieldPills, sanitizeLogFields } from './logFieldSummary'
 
 describe('extractHighValueFieldPills', () => {
   it('按高信噪比优先级提炼最多 4 个字段并跳过敏感键与时间/追踪元字段', () => {
@@ -63,5 +63,39 @@ describe('extractHighValueFieldPills', () => {
     expect(pills[0]).toMatchObject({ key: 'error', tone: 'err' })
     expect(pills[1]).toMatchObject({ key: 'reason', tone: 'warn' })
     expect(pills[2]).toMatchObject({ key: 'downloader', tone: 'accent' })
+  })
+})
+
+describe('sanitizeLogFields', () => {
+  it('递归脱敏顶层与嵌套对象/数组中的敏感凭据字段为 [REDACTED]', () => {
+    const sanitized = sanitizeLogFields({
+      site: 'audiences',
+      cookie: 'UID=123; SEID=abc',
+      token: 'tok_secret_value',
+      uid: 'u-999',
+      cid: 'c-888',
+      nested: {
+        authorization: 'Bearer xyz',
+        api_key: 'sk-12345',
+        passkey: 'pk-secret',
+        safe: 'keep-me',
+      },
+      items: [{ password: 'pwd', label: 'ok' }],
+    })
+
+    expect(sanitized).toEqual({
+      site: 'audiences',
+      cookie: '[REDACTED]',
+      token: '[REDACTED]',
+      uid: '[REDACTED]',
+      cid: '[REDACTED]',
+      nested: {
+        authorization: '[REDACTED]',
+        api_key: '[REDACTED]',
+        passkey: '[REDACTED]',
+        safe: 'keep-me',
+      },
+      items: [{ password: '[REDACTED]', label: 'ok' }],
+    })
   })
 })

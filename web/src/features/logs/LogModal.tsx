@@ -32,7 +32,7 @@ export function LogModal() {
     <Dialog open={logModal.open} onOpenChange={open => (!open ? closeLogModal() : undefined)}>
       <DialogContent
         size="full"
-        className="max-w-[90rem] w-[calc(100vw-24px)] h-[86vh] p-0 overflow-hidden"
+        className="max-w-[90rem] w-[calc(100vw-24px)] h-[min(86dvh,calc(100dvh-var(--safe-top)-var(--safe-bottom)-24px))] p-0 overflow-hidden"
       >
         <DialogHeader className="px-4 py-3 pr-14 flex flex-row items-center justify-between gap-3">
           <div className="flex items-center gap-2 min-w-0">

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { keepPreviousData, useIsFetching, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
   ArrowLeft,
@@ -13,7 +13,9 @@ import {
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
+  Undo2,
   Wand2,
+  X,
 } from 'lucide-react'
 import {
   Badge,
@@ -34,13 +36,18 @@ import type {
   Cloud115AccountInfo,
   CloudGuardStatus,
   DownloaderInfo,
+  DownloadingTask,
   MediaItem,
   MediaStatistic,
+  SiteStatisticItem,
   StorageStat,
+  SubscribeCalendarItem,
+  SubscribeItem,
   TransferHistoryItem,
 } from '@/lib/api/types'
 import { type BentoWidgetId, DEFAULT_BENTO_WIDGETS, useUIStore } from '@/stores/uiStore'
 import {
+  AiringTodayWidget,
   Cloud115Widget,
   CpuWidget,
   DASHBOARD_RECOMMEND_SOURCES,
@@ -57,6 +64,7 @@ import {
   MemoryWidget,
   NeoWarpWidget,
   NetworkWidget,
+  OpsStatusStrip,
   PlayingWidget,
   QuickActionsWidget,
   RecentImportsWidget,
@@ -133,7 +141,7 @@ class WidgetErrorBoundary extends React.Component<WidgetErrorBoundaryProps, Widg
             <div className="text-xs font-semibold text-[var(--fg-primary)]">
               「{this.props.widgetTitle}」渲染异常
             </div>
-            <p className="text-[11.5px] text-[var(--fg-muted)] break-words line-clamp-2">
+            <p className="text-xs text-[var(--fg-muted)] break-words line-clamp-2">
               {this.state.errorMessage}
             </p>
           </div>
@@ -155,36 +163,23 @@ interface PersistedGridLayout {
   hidden?: BentoWidgetId[]
 }
 
+interface LayoutSnapshot {
+  order: BentoWidgetId[]
+  spans: Partial<Record<BentoWidgetId, WidgetColSpan>>
+  heights: Partial<Record<BentoWidgetId, number>>
+  visibleIds: BentoWidgetId[]
+}
+
 const DEFAULT_WIDGET_SPANS: Partial<Record<BentoWidgetId, WidgetColSpan>> = {
   storage: 4,
   mediaStatistic: 8,
-  mediaRecommend: 8,
-  recentImports: 4,
   cloud115: 4,
   neowarp: 8,
-  speed: 4,
+  recentImports: 6,
+  airingToday: 6,
   scheduler: 8,
-  library: 12,
-  latest: 12,
-  playing: 12,
-  weeklyOverview: 4,
-  cpu: 4,
-  memory: 4,
-  network: 4,
-  quickActions: 4,
-  systemInfo: 4,
-}
-
-// 兼容已保存布局但未显式记录 span 的老用户默认值，避免升级后意外改宽其现有布局
-const LEGACY_WIDGET_SPANS: Partial<Record<BentoWidgetId, WidgetColSpan>> = {
-  storage: 4,
-  mediaStatistic: 8,
+  speed: 4,
   mediaRecommend: 8,
-  recentImports: 4,
-  cloud115: 4,
-  neowarp: 8,
-  speed: 4,
-  scheduler: 8,
   library: 12,
   latest: 12,
   playing: 12,
@@ -199,12 +194,13 @@ const LEGACY_WIDGET_SPANS: Partial<Record<BentoWidgetId, WidgetColSpan>> = {
 const DEFAULT_LAYOUT_ORDER: BentoWidgetId[] = [
   'storage',
   'mediaStatistic',
-  'mediaRecommend',
-  'recentImports',
   'cloud115',
   'neowarp',
-  'speed',
+  'recentImports',
+  'airingToday',
   'scheduler',
+  'speed',
+  'mediaRecommend',
   'library',
   'latest',
   'playing',
@@ -224,19 +220,8 @@ const LAYOUT_PRESETS: Array<{
 }> = [
   {
     id: 'default',
-    label: '默认均衡',
-    visible: [
-      'storage',
-      'mediaStatistic',
-      'mediaRecommend',
-      'recentImports',
-      'cloud115',
-      'neowarp',
-      'speed',
-      'scheduler',
-      'library',
-      'latest',
-    ],
+    label: '默认精简',
+    visible: ['storage', 'mediaStatistic', 'cloud115', 'neowarp', 'recentImports', 'airingToday'],
     spans: DEFAULT_WIDGET_SPANS,
   },
   {
@@ -245,22 +230,23 @@ const LAYOUT_PRESETS: Array<{
     visible: [
       'cloud115',
       'neowarp',
-      'mediaRecommend',
+      'airingToday',
       'recentImports',
+      'mediaRecommend',
       'library',
       'latest',
       'playing',
-      'storage',
-      'mediaStatistic',
     ],
     spans: {
       ...DEFAULT_WIDGET_SPANS,
       cloud115: 4,
       neowarp: 8,
-      mediaRecommend: 8,
-      recentImports: 4,
-      storage: 4,
-      mediaStatistic: 8,
+      airingToday: 6,
+      recentImports: 6,
+      mediaRecommend: 12,
+      library: 12,
+      latest: 12,
+      playing: 12,
     },
   },
   {
@@ -304,10 +290,10 @@ const COL_SPAN_OPTIONS: Array<{ value: WidgetColSpan; label: string }> = [
 ]
 
 function getColSpanClass(span: WidgetColSpan): string {
-  if (span === 4) return 'lg:col-span-4'
-  if (span === 6) return 'lg:col-span-6'
-  if (span === 8) return 'lg:col-span-8'
-  return 'lg:col-span-12'
+  if (span === 4) return 'md:col-span-3 lg:col-span-4'
+  if (span === 6) return 'md:col-span-3 lg:col-span-6'
+  if (span === 8) return 'md:col-span-6 lg:col-span-8'
+  return 'md:col-span-6 lg:col-span-12'
 }
 
 function getColSpanLabel(span: WidgetColSpan): string {
@@ -451,14 +437,19 @@ function unwrapArray<T>(res: unknown): T[] {
  */
 export default function DashboardPage() {
   const queryClient = useQueryClient()
+  const isFetchingCount = useIsFetching()
+  const isFetching = isFetchingCount > 0
   const [editLayout, setEditLayout] = useState(false)
   const [addCardOpen, setAddCardOpen] = useState(false)
-  const [runningJobId, setRunningJobId] = useState<string | null>(null)
+  const [runningJobIds, setRunningJobIds] = useState<Set<string>>(() => new Set())
+  const [undoToast, setUndoToast] = useState<{ id: string; message: string; snapshot: LayoutSnapshot } | null>(null)
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<number>(() => Date.now())
   const [draggingId, setDraggingId] = useState<BentoWidgetId | null>(null)
   const [dragOverId, setDragOverId] = useState<BentoWidgetId | null>(null)
   const [resizingState, setResizingState] = useState<{ id: BentoWidgetId; height: number } | null>(null)
   const lastLiveSwapRef = useRef<number>(0)
   const cardBodyRefs = useRef<Partial<Record<BentoWidgetId, HTMLDivElement | null>>>({})
+  const undoTimerRef = useRef<number | null>(null)
 
   const [recommendSource, setRecommendSource] = useState<string>(() => {
     try {
@@ -498,9 +489,7 @@ export default function DashboardPage() {
 
   const [layoutSpans, setLayoutSpans] = useState<Partial<Record<BentoWidgetId, WidgetColSpan>>>(() => {
     const saved = loadLocalGridLayout()
-    const merged: Partial<Record<BentoWidgetId, WidgetColSpan>> = saved
-      ? { ...LEGACY_WIDGET_SPANS }
-      : { ...DEFAULT_WIDGET_SPANS }
+    const merged: Partial<Record<BentoWidgetId, WidgetColSpan>> = { ...DEFAULT_WIDGET_SPANS }
     if (saved?.spans && typeof saved.spans === 'object') {
       for (const [k, v] of Object.entries(saved.spans)) {
         if (isValidSpan(v)) merged[k as BentoWidgetId] = v
@@ -530,8 +519,24 @@ export default function DashboardPage() {
       unmountedRef.current = true
       resizeCleanupRef.current?.()
       resizeCleanupRef.current = null
+      if (undoTimerRef.current) {
+        window.clearTimeout(undoTimerRef.current)
+        undoTimerRef.current = null
+      }
     }
   }, [])
+
+  // 编辑态支持按 Esc 退出（添加卡片浮层打开时交由 Popover 优先消费 Esc）
+  useEffect(() => {
+    if (!editLayout) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || addCardOpen) return
+      setEditLayout(false)
+      setAddCardOpen(false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [editLayout, addCardOpen])
 
   const persistLayout = useCallback(
     (
@@ -556,8 +561,12 @@ export default function DashboardPage() {
       saveLocalGridLayout(payload)
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current)
       saveTimerRef.current = window.setTimeout(() => {
-        void api.post('user/config/DashboardGridLayout', payload).catch(() => {
-          // 远端持久化失败时本地仍保留
+        void api.post('user/config/DashboardGridLayout', payload).catch(err => {
+          if (unmountedRef.current) return
+          toast.warning(
+            '布局云端同步失败，已暂存本地',
+            err instanceof Error && err.message.trim() ? err.message.trim() : '稍后刷新或再次调整将重试同步',
+          )
         })
       }, 350)
     },
@@ -581,7 +590,7 @@ export default function DashboardPage() {
           setLayoutOrder(valid)
         }
         if (remote.spans && typeof remote.spans === 'object') {
-          const nextSpans: Partial<Record<BentoWidgetId, WidgetColSpan>> = { ...LEGACY_WIDGET_SPANS }
+          const nextSpans: Partial<Record<BentoWidgetId, WidgetColSpan>> = { ...DEFAULT_WIDGET_SPANS }
           for (const [k, v] of Object.entries(remote.spans)) {
             if (isValidSpan(v)) nextSpans[k as BentoWidgetId] = v
           }
@@ -767,8 +776,57 @@ export default function DashboardPage() {
     persistLayout(nextOrder, layoutSpans, layoutHeights, hidden)
   }
 
+  const captureLayoutSnapshot = useCallback((): LayoutSnapshot => {
+    return {
+      order: [...orderedWidgets.map(w => w.id)],
+      spans: { ...layoutSpans },
+      heights: { ...layoutHeights },
+      visibleIds: visibleWidgets.map(w => w.id),
+    }
+  }, [orderedWidgets, layoutSpans, layoutHeights, visibleWidgets])
+
+  const showUndoToast = useCallback((message: string, snapshot: LayoutSnapshot) => {
+    if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current)
+    setUndoToast({
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      message,
+      snapshot,
+    })
+    undoTimerRef.current = window.setTimeout(() => {
+      setUndoToast(null)
+      undoTimerRef.current = null
+    }, 6000)
+  }, [])
+
+  const handleUndoLayout = useCallback(() => {
+    if (!undoToast) return
+    const { snapshot } = undoToast
+    if (undoTimerRef.current) {
+      window.clearTimeout(undoTimerRef.current)
+      undoTimerRef.current = null
+    }
+    setUndoToast(null)
+    const allIds = DEFAULT_BENTO_WIDGETS.map(w => w.id)
+    const nextHidden = allIds.filter(id => !snapshot.visibleIds.includes(id))
+    setBentoWidgetsVisible(snapshot.visibleIds)
+    setLayoutOrder(snapshot.order)
+    setLayoutSpans(snapshot.spans)
+    setLayoutHeights(snapshot.heights)
+    persistLayout(snapshot.order, snapshot.spans, snapshot.heights, nextHidden)
+    toast.info('已撤销布局更改')
+  }, [undoToast, setBentoWidgetsVisible, persistLayout])
+
+  const dismissUndoToast = useCallback(() => {
+    if (undoTimerRef.current) {
+      window.clearTimeout(undoTimerRef.current)
+      undoTimerRef.current = null
+    }
+    setUndoToast(null)
+  }, [])
+
   const handleAutoArrange = () => {
     if (visibleWidgets.length === 0) return
+    const prevSnapshot = captureLayoutSnapshot()
     const { order: arrangedVisible, spans: arrangedSpans } = autoArrangeWidgets(
       visibleWidgets.map(w => w.id),
       layoutSpans,
@@ -779,12 +837,13 @@ export default function DashboardPage() {
     setLayoutSpans(arrangedSpans)
     setLayoutHeights(nextHeights)
     persistLayout(nextOrder, arrangedSpans, nextHeights)
-    toast.success('已按 12 列自动整齐排版')
+    showUndoToast('已按 12 列自动整齐排版', prevSnapshot)
   }
 
   const applyPreset = (presetId: string) => {
     const preset = LAYOUT_PRESETS.find(p => p.id === presetId)
     if (!preset) return
+    const prevSnapshot = captureLayoutSnapshot()
     const allIds = DEFAULT_BENTO_WIDGETS.map(w => w.id)
     const nextOrder: BentoWidgetId[] = [
       ...preset.visible,
@@ -800,10 +859,11 @@ export default function DashboardPage() {
     setLayoutSpans(nextSpans)
     setLayoutHeights({})
     persistLayout(nextOrder, nextSpans, {}, nextHidden)
-    toast.success(`已套用「${preset.label}」布局`)
+    showUndoToast(`已套用「${preset.label}」布局`, prevSnapshot)
   }
 
   const handleResetAllLayout = () => {
+    const prevSnapshot = captureLayoutSnapshot()
     resetBentoWidgets()
     const defaultOrder = [...DEFAULT_LAYOUT_ORDER]
     const defaultSpans = { ...DEFAULT_WIDGET_SPANS }
@@ -812,7 +872,7 @@ export default function DashboardPage() {
     setLayoutSpans(defaultSpans)
     setLayoutHeights({})
     persistLayout(defaultOrder, defaultSpans, {}, defaultHidden)
-    toast.success('已恢复默认仪表板布局')
+    showUndoToast('已恢复默认仪表板布局', prevSnapshot)
   }
 
   const storageQ = useQuery({
@@ -830,10 +890,39 @@ export default function DashboardPage() {
   const cloudGuardQ = useQuery({
     queryKey: ['cloud', 'guard'],
     queryFn: async () => {
-      const res: any = await api.get('cloud/guard').catch(() => null)
+      const res: any = await api.get('cloud/guard')
       return (res?.data || res || null) as (CloudGuardStatus & { tripped?: boolean; reason?: string; cooldown_end?: string }) | null
     },
     refetchInterval: 30_000,
+    retry: false,
+  })
+
+  const subscribesQ = useQuery({
+    queryKey: ['subscribes'],
+    queryFn: async () => unwrapArray<SubscribeItem>(await api.get('subscribe/')),
+    staleTime: 30_000,
+    retry: false,
+  })
+
+  const calendarQ = useQuery({
+    queryKey: ['subscribe', 'calendar'],
+    queryFn: async () => unwrapArray<SubscribeCalendarItem>(await api.get('subscribe/calendar')),
+    enabled: visibleSet.has('airingToday'),
+    staleTime: 60_000,
+    retry: false,
+  })
+
+  const activeDownloadsQ = useQuery({
+    queryKey: ['dashboard', 'activeDownloads'],
+    queryFn: async () => unwrapArray<DownloadingTask>(await api.get('download/', { status: 'active' })),
+    refetchInterval: 15_000,
+    retry: false,
+  })
+
+  const siteStatsQ = useQuery({
+    queryKey: ['dashboard', 'siteStats'],
+    queryFn: async () => unwrapArray<SiteStatisticItem>(await api.get('site/statistic')),
+    staleTime: 60_000,
     retry: false,
   })
 
@@ -942,6 +1031,48 @@ export default function DashboardPage() {
     enabled: visibleSet.has('systemInfo'),
   })
 
+  // 聚合最新刷新时间（供顶栏低噪展示）
+  const latestDataUpdatedAt = Math.max(
+    lastRefreshedAt,
+    storageQ.dataUpdatedAt,
+    cloud115UsageQ.dataUpdatedAt,
+    cloudGuardQ.dataUpdatedAt,
+    dlQ.dataUpdatedAt,
+    statQ.dataUpdatedAt,
+    recentImportsQ.dataUpdatedAt,
+    warpQ.dataUpdatedAt,
+    calendarQ.dataUpdatedAt,
+    scheduleQ.dataUpdatedAt,
+  )
+
+  const refreshedTimeLabel = useMemo(() => {
+    const d = new Date(latestDataUpdatedAt)
+    if (Number.isNaN(d.getTime())) return ''
+    return d.toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  }, [latestDataUpdatedAt])
+
+  // OpsStatusStrip 实时态势聚合
+  const activeSubCount = useMemo(
+    () => (subscribesQ.data || []).filter(s => s.state === 'R' || s.state === 'N').length,
+    [subscribesQ.data],
+  )
+  const totalSubCount = subscribesQ.data?.length ?? 0
+  const activeDownloadCount = activeDownloadsQ.data?.length ?? 0
+  const failedSiteCount = useMemo(
+    () =>
+      (siteStatsQ.data || []).filter(
+        s => Boolean(s.circuit_open) || s.lst_state === 0 || (typeof s.consecutive_fails === 'number' && s.consecutive_fails > 0),
+      ).length,
+    [siteStatsQ.data],
+  )
+  const cloud115IssueLabel = useMemo(() => {
+    const g = cloudGuardQ.data
+    if (g?.tripped || g?.state === 'cooldown' || g?.state === 'openapi_cooldown') return '115 冷却中'
+    if (g?.state === 'degraded') return '115 通道降级'
+    if (cloudGuardQ.isError) return '115 状态异常'
+    return null
+  }, [cloudGuardQ.data, cloudGuardQ.isError])
+
   useEffect(() => {
     if (typeof cpuQ.data === 'number' && Number.isFinite(cpuQ.data)) {
       setCpuHistory(prev => [...prev.slice(-29), cpuQ.data!])
@@ -968,9 +1099,13 @@ export default function DashboardPage() {
   }, [networkQ.data, networkQ.dataUpdatedAt])
 
   const triggerJobMut = useMutation({
-    mutationFn: (jobid: string) => {
-      setRunningJobId(jobid)
-      return api.get<{ success?: boolean; message?: string }>('system/runscheduler', { jobid })
+    mutationFn: (jobid: string) => api.get<{ success?: boolean; message?: string }>('system/runscheduler', { jobid }),
+    onMutate: jobid => {
+      setRunningJobIds(prev => {
+        const next = new Set(prev)
+        next.add(jobid)
+        return next
+      })
     },
     onSuccess: res => {
       if (res?.success === false) toast.warning(res.message || '触发任务失败')
@@ -978,8 +1113,23 @@ export default function DashboardPage() {
       void queryClient.invalidateQueries({ queryKey: ['dashboard', 'schedule'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '触发任务失败'),
-    onSettled: () => setRunningJobId(null),
+    onSettled: (_data, _err, jobid) => {
+      setRunningJobIds(prev => {
+        if (!prev.has(jobid)) return prev
+        const next = new Set(prev)
+        next.delete(jobid)
+        return next
+      })
+    },
   })
+
+  const handleTriggerJob = useCallback(
+    (jobId: string) => {
+      if (runningJobIds.has(jobId)) return
+      triggerJobMut.mutate(jobId)
+    },
+    [runningJobIds, triggerJobMut],
+  )
 
   const handleChangeRecommendSource = (next: string) => {
     setRecommendSource(next)
@@ -997,12 +1147,15 @@ export default function DashboardPage() {
   }
 
   const refreshAll = () => {
+    setLastRefreshedAt(Date.now())
     void queryClient.invalidateQueries({ queryKey: ['dashboard'] })
     void queryClient.invalidateQueries({ queryKey: ['mediaproxy'] })
     void queryClient.invalidateQueries({ queryKey: ['mediaserver'] })
     void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
     void queryClient.invalidateQueries({ queryKey: ['history', 'transfer', 'dashboard'] })
     void queryClient.invalidateQueries({ queryKey: ['storage', 'usage', 'u115'] })
+    void queryClient.invalidateQueries({ queryKey: ['subscribes'] })
+    void queryClient.invalidateQueries({ queryKey: ['subscribe', 'calendar'] })
   }
 
   const renderWidgetContent = (id: BentoWidgetId, hasCustomHeight: boolean): React.ReactNode => {
@@ -1014,6 +1167,9 @@ export default function DashboardPage() {
             cloud115={cloud115UsageQ.data}
             hideCloud115Summary={visibleSet.has('cloud115')}
             loading={storageQ.isLoading}
+            error={storageQ.isError ? storageQ.error || true : null}
+            retrying={storageQ.isFetching && !storageQ.isLoading}
+            onRetry={() => void storageQ.refetch()}
           />
         )
       case 'cloud115':
@@ -1021,11 +1177,26 @@ export default function DashboardPage() {
           <Cloud115Widget
             account={cloud115UsageQ.data}
             guard={cloudGuardQ.data}
-            loading={cloud115UsageQ.isLoading && !cloudGuardQ.data}
+            loading={cloud115UsageQ.isLoading && !cloudGuardQ.data && !cloud115UsageQ.isError}
+            error={cloud115UsageQ.isError ? cloud115UsageQ.error || true : null}
+            guardError={cloudGuardQ.isError ? cloudGuardQ.error || true : null}
+            retrying={(cloud115UsageQ.isFetching || cloudGuardQ.isFetching) && !cloud115UsageQ.isLoading}
+            onRetry={() => {
+              void cloud115UsageQ.refetch()
+              void cloudGuardQ.refetch()
+            }}
           />
         )
       case 'mediaStatistic':
-        return <MediaStatisticWidget stat={statQ.data} loading={statQ.isLoading} />
+        return (
+          <MediaStatisticWidget
+            stat={statQ.data}
+            loading={statQ.isLoading}
+            error={statQ.isError ? statQ.error || true : null}
+            retrying={statQ.isFetching && !statQ.isLoading}
+            onRetry={() => void statQ.refetch()}
+          />
+        )
       case 'mediaRecommend':
         return (
           <MediaRecommendHeroWidget
@@ -1040,35 +1211,131 @@ export default function DashboardPage() {
           />
         )
       case 'recentImports':
-        return <RecentImportsWidget items={recentImportsQ.data || []} loading={recentImportsQ.isLoading} />
+        return (
+          <RecentImportsWidget
+            items={recentImportsQ.data || []}
+            loading={recentImportsQ.isLoading}
+            error={recentImportsQ.isError ? recentImportsQ.error || true : null}
+            retrying={recentImportsQ.isFetching && !recentImportsQ.isLoading}
+            onRetry={() => void recentImportsQ.refetch()}
+          />
+        )
+      case 'airingToday':
+        return (
+          <AiringTodayWidget
+            calendarItems={calendarQ.data || []}
+            subscribes={subscribesQ.data || []}
+            loading={calendarQ.isLoading && subscribesQ.isLoading}
+            error={calendarQ.isError && subscribesQ.isError ? calendarQ.error || subscribesQ.error || true : null}
+            retrying={(calendarQ.isFetching || subscribesQ.isFetching) && !calendarQ.isLoading}
+            onRetry={() => {
+              void calendarQ.refetch()
+              void subscribesQ.refetch()
+            }}
+          />
+        )
       case 'speed':
-        return <SpeedWidget dl={dlQ.data} loading={dlQ.isLoading} />
+        return (
+          <SpeedWidget
+            dl={dlQ.data}
+            loading={dlQ.isLoading}
+            error={dlQ.isError ? dlQ.error || true : null}
+            retrying={dlQ.isFetching && !dlQ.isLoading}
+            onRetry={() => void dlQ.refetch()}
+          />
+        )
       case 'scheduler':
         return (
           <SchedulerWidget
             jobs={scheduleQ.data || []}
             loading={scheduleQ.isLoading}
-            runningJobId={runningJobId}
+            runningJobIds={runningJobIds}
             hasCustomHeight={hasCustomHeight}
-            onTrigger={jobId => triggerJobMut.mutate(jobId)}
+            onTrigger={handleTriggerJob}
+            error={scheduleQ.isError ? scheduleQ.error || true : null}
+            retrying={scheduleQ.isFetching && !scheduleQ.isLoading}
+            onRetry={() => void scheduleQ.refetch()}
           />
         )
       case 'neowarp':
-        return <NeoWarpWidget warp={warpQ.data} loading={warpQ.isLoading} />
+        return (
+          <NeoWarpWidget
+            warp={warpQ.data}
+            loading={warpQ.isLoading}
+            error={warpQ.isError ? warpQ.error || true : null}
+            retrying={warpQ.isFetching && !warpQ.isLoading}
+            onRetry={() => void warpQ.refetch()}
+          />
+        )
       case 'library':
-        return <MediaServerLibraryWidget items={libraryQ.data || []} loading={libraryQ.isLoading} />
+        return (
+          <MediaServerLibraryWidget
+            items={libraryQ.data || []}
+            loading={libraryQ.isLoading}
+            error={libraryQ.isError ? libraryQ.error || true : null}
+            retrying={libraryQ.isFetching && !libraryQ.isLoading}
+            onRetry={() => void libraryQ.refetch()}
+          />
+        )
       case 'latest':
-        return <MediaServerLatestWidget items={latestQ.data || []} loading={latestQ.isLoading} />
+        return (
+          <MediaServerLatestWidget
+            items={latestQ.data || []}
+            loading={latestQ.isLoading}
+            error={latestQ.isError ? latestQ.error || true : null}
+            retrying={latestQ.isFetching && !latestQ.isLoading}
+            onRetry={() => void latestQ.refetch()}
+          />
+        )
       case 'playing':
-        return <PlayingWidget items={playingQ.data || []} />
+        return (
+          <PlayingWidget
+            items={playingQ.data || []}
+            loading={playingQ.isLoading}
+            error={playingQ.isError ? playingQ.error || true : null}
+            retrying={playingQ.isFetching && !playingQ.isLoading}
+            onRetry={() => void playingQ.refetch()}
+          />
+        )
       case 'weeklyOverview':
-        return <WeeklyOverviewWidget counts={weeklyQ.data || []} loading={weeklyQ.isLoading} />
+        return (
+          <WeeklyOverviewWidget
+            counts={weeklyQ.data || []}
+            loading={weeklyQ.isLoading}
+            error={weeklyQ.isError ? weeklyQ.error || true : null}
+            retrying={weeklyQ.isFetching && !weeklyQ.isLoading}
+            onRetry={() => void weeklyQ.refetch()}
+          />
+        )
       case 'cpu':
-        return <CpuWidget history={cpuHistory} />
+        return (
+          <CpuWidget
+            history={cpuHistory}
+            error={cpuQ.isError ? cpuQ.error || true : null}
+            retrying={cpuQ.isFetching && !cpuQ.isLoading}
+            onRetry={() => void cpuQ.refetch()}
+          />
+        )
       case 'memory':
-        return <MemoryWidget history={memHistory} latest={memoryQ.data} />
+        return (
+          <MemoryWidget
+            history={memHistory}
+            latest={memoryQ.data}
+            error={memoryQ.isError ? memoryQ.error || true : null}
+            retrying={memoryQ.isFetching && !memoryQ.isLoading}
+            onRetry={() => void memoryQ.refetch()}
+          />
+        )
       case 'network':
-        return <NetworkWidget upHistory={netUpHistory} downHistory={netDownHistory} />
+        return (
+          <NetworkWidget
+            upHistory={netUpHistory}
+            downHistory={netDownHistory}
+            error={networkQ.isError ? networkQ.error || true : null}
+            retrying={networkQ.isFetching && !networkQ.isLoading}
+            onRetry={() => void networkQ.refetch()}
+          />
+        )
       case 'quickActions':
         return (
           <QuickActionsWidget
@@ -1077,7 +1344,15 @@ export default function DashboardPage() {
           />
         )
       case 'systemInfo':
-        return <SystemInfoWidget sys={systemQ.data} loading={systemQ.isLoading} />
+        return (
+          <SystemInfoWidget
+            sys={systemQ.data}
+            loading={systemQ.isLoading}
+            error={systemQ.isError ? systemQ.error || true : null}
+            retrying={systemQ.isFetching && !systemQ.isLoading}
+            onRetry={() => void systemQ.refetch()}
+          />
+        )
       default:
         return null
     }
@@ -1089,9 +1364,23 @@ export default function DashboardPage() {
         title="仪表板"
         actions={
           <>
-            <Button variant="ghost" size="sm" onClick={refreshAll} aria-label="刷新仪表板">
-              <RefreshCw className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">刷新</span>
+            {refreshedTimeLabel && (
+              <span
+                data-testid="dashboard-last-refreshed"
+                className="hidden md:inline-flex items-center text-[11px] text-[var(--fg-muted)] tabular-nums"
+              >
+                更新于 {refreshedTimeLabel}
+              </span>
+            )}
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={refreshAll}
+              aria-label="刷新仪表板"
+              aria-busy={isFetching}
+            >
+              <RefreshCw className={cn('h-3.5 w-3.5', isFetching && 'animate-spin')} />
+              <span className="hidden sm:inline">{isFetching ? '刷新中' : '刷新'}</span>
             </Button>
             <Button
               variant={editLayout ? 'primary' : 'secondary'}
@@ -1110,6 +1399,47 @@ export default function DashboardPage() {
         }
       />
 
+      {/* 首屏顶部固定挂载运行态势带：速率 · 活跃任务 · 异常告警 · 存储水位 */}
+      <OpsStatusStrip
+        dl={dlQ.data}
+        activeSubCount={activeSubCount}
+        totalSubCount={totalSubCount}
+        activeDownloadCount={activeDownloadCount}
+        failedSiteCount={failedSiteCount}
+        cloud115IssueLabel={cloud115IssueLabel}
+        storage={storageQ.data}
+        cloud115={cloud115UsageQ.data}
+        loading={subscribesQ.isLoading && activeDownloadsQ.isLoading}
+      />
+
+      {/* 布局变更撤销浮动 Toast（支持一键回滚预设 / 自动排版 / 恢复默认） */}
+      {undoToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="dashboard-undo-toast"
+          className="fixed bottom-[calc(var(--safe-bottom)+18px)] left-1/2 xl:left-[calc(50%+var(--mp-sidebar-offset,0px)/2)] -translate-x-1/2 z-[var(--z-toast)] mp-anim-toast-in flex items-center gap-2.5 rounded-full pl-3.5 pr-2 py-1.5 bg-[var(--bg-elevated)] border border-[var(--border-strong)] [box-shadow:var(--menu-shadow)] text-[12.5px] max-w-[calc(100vw-24px)]"
+        >
+          <span className="font-medium text-[var(--fg-primary)] truncate">{undoToast.message}</span>
+          <button
+            type="button"
+            onClick={handleUndoLayout}
+            className="mp-touch-target inline-flex items-center gap-1 h-7 px-2.5 rounded-full bg-[var(--accent-soft)] text-[var(--accent-text)] hover:bg-[var(--accent-primary)] hover:text-[var(--accent-fg)] text-xs font-semibold transition-colors cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1"
+          >
+            <Undo2 className="h-3 w-3" />
+            <span>撤销</span>
+          </button>
+          <button
+            type="button"
+            aria-label="关闭撤销提示"
+            onClick={dismissUndoToast}
+            className="mp-touch-target h-6 w-6 rounded-full inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer shrink-0 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* 一体化所见即所得编辑工具条 */}
       {editLayout && (
         <div className="mp-card px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 border-[var(--tile-selected-border)]">
@@ -1121,7 +1451,7 @@ export default function DashboardPage() {
                   key={p.id}
                   type="button"
                   onClick={() => applyPreset(p.id)}
-                  className="h-6 px-2.5 rounded-[5px] text-[12px] font-medium text-[var(--fg-secondary)] hover:bg-[var(--mp-tab-active-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+                  className="mp-touch-target h-6 px-2.5 rounded-[5px] text-[12px] font-medium text-[var(--fg-secondary)] hover:bg-[var(--mp-tab-active-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1"
                 >
                   {p.label}
                 </button>
@@ -1130,12 +1460,13 @@ export default function DashboardPage() {
             <Badge tone="neutral">
               已启用 {visibleWidgets.length} / {orderedWidgets.length}
             </Badge>
+            <span className="hidden md:inline text-[11px] text-[var(--fg-muted)]">按 Esc 退出编辑</span>
           </div>
           <div className="flex items-center gap-1.5 flex-wrap">
             {hiddenWidgets.length > 0 ? (
               <Popover open={addCardOpen} onOpenChange={setAddCardOpen}>
                 <PopoverTrigger asChild>
-                  <Button size="xs" variant="tonal">
+                  <Button size="xs" variant="tonal" className="mp-touch-target">
                     <Plus className="h-3 w-3" />
                     <span>添加卡片 ({hiddenWidgets.length})</span>
                   </Button>
@@ -1153,7 +1484,7 @@ export default function DashboardPage() {
                           key={w.id}
                           type="button"
                           onClick={() => handleToggleVisible(w.id, 'start')}
-                          className="group/add mp-tile h-10 px-2.5 rounded-[8px] flex items-center justify-between gap-1.5 text-left hover:border-[var(--accent-primary)] transition-colors cursor-pointer"
+                          className="group/add mp-tile mp-touch-target h-10 px-2.5 rounded-[8px] flex items-center justify-between gap-1.5 text-left hover:border-[var(--accent-primary)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1"
                         >
                           <div className="min-w-0 flex flex-col">
                             <span className="text-xs font-medium text-[var(--fg-primary)] group-hover/add:text-[var(--accent-text)] truncate">
@@ -1182,11 +1513,12 @@ export default function DashboardPage() {
               disabled={visibleWidgets.length === 0}
               onClick={handleAutoArrange}
               title="清除自定义高度并按 12 列紧凑整齐排版"
+              className="mp-touch-target"
             >
               <Wand2 className="h-3 w-3" /> 自动排版
             </Button>
 
-            <Button size="xs" variant="ghost" onClick={handleResetAllLayout}>
+            <Button size="xs" variant="ghost" onClick={handleResetAllLayout} className="mp-touch-target">
               <RotateCcw className="h-3 w-3" /> 恢复默认
             </Button>
           </div>
@@ -1206,7 +1538,7 @@ export default function DashboardPage() {
           />
         </Surface>
       ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+        <div className="grid grid-cols-1 md:grid-cols-6 lg:grid-cols-12 gap-4 items-stretch">
           {visibleWidgets.map((w, visIdx) => {
             const span = layoutSpans[w.id] ?? DEFAULT_WIDGET_SPANS[w.id] ?? 4
             const activeResizeH = resizingState?.id === w.id ? resizingState.height : undefined
@@ -1271,7 +1603,7 @@ export default function DashboardPage() {
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0">
-                      {/* 4 档宽度快捷切换（≥24×24px 符合 WCAG 2.5.8） */}
+                      {/* 4 档宽度快捷切换（≥24×24px + 触控热区 44px） */}
                       <div className="hidden sm:inline-flex items-center gap-0.5 rounded-[6px] bg-[var(--mp-tab-groove-bg)] p-[2px]">
                         {COL_SPAN_OPTIONS.map(opt => (
                           <button
@@ -1282,7 +1614,7 @@ export default function DashboardPage() {
                               updateWidgetSpan(w.id, opt.value)
                             }}
                             className={cn(
-                              'h-6 min-w-6 px-1.5 rounded-[4px] text-[11px] tabular-nums cursor-pointer transition-colors',
+                              'mp-touch-target h-6 min-w-6 px-1.5 rounded-[4px] text-[11px] tabular-nums cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1',
                               span === opt.value
                                 ? 'bg-[var(--accent-primary)] text-[var(--accent-fg)] font-semibold'
                                 : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
@@ -1303,7 +1635,7 @@ export default function DashboardPage() {
                         }}
                         aria-label={`前移 ${w.label}`}
                         title="前移"
-                        className="h-6 w-6 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] disabled:opacity-30 cursor-pointer"
+                        className="mp-touch-target h-6 w-6 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] disabled:opacity-30 cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1"
                       >
                         <ArrowLeft className="h-3.5 w-3.5" />
                       </button>
@@ -1316,7 +1648,7 @@ export default function DashboardPage() {
                         }}
                         aria-label={`后移 ${w.label}`}
                         title="后移"
-                        className="h-6 w-6 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] disabled:opacity-30 cursor-pointer"
+                        className="mp-touch-target h-6 w-6 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] disabled:opacity-30 cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1"
                       >
                         <ArrowRight className="h-3.5 w-3.5" />
                       </button>
@@ -1330,7 +1662,7 @@ export default function DashboardPage() {
                         }}
                         aria-label={`隐藏 ${w.label}`}
                         title="隐藏此卡片"
-                        className="h-6 w-6 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--status-err-soft)] hover:text-[var(--status-err)] cursor-pointer transition-colors"
+                        className="mp-touch-target h-6 w-6 rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--status-err-soft)] hover:text-[var(--status-err)] cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1"
                       >
                         <EyeOff className="h-3.5 w-3.5" />
                       </button>
@@ -1360,13 +1692,13 @@ export default function DashboardPage() {
                 {isResizingThis && (
                   <span
                     data-testid="dashboard-resize-height-badge"
-                    className="pointer-events-none absolute right-4 bottom-10 z-20 inline-flex items-center px-2 py-0.5 rounded-full bg-[var(--accent-primary)] text-[var(--accent-fg)] text-[11px] font-semibold leading-tight tabular-nums shadow"
+                    className="pointer-events-none absolute right-4 bottom-10 z-[var(--z-dropdown)] inline-flex items-center px-2 py-0.5 rounded-full bg-[var(--accent-primary)] text-[var(--accent-fg)] text-[11px] font-semibold leading-tight tabular-nums shadow"
                   >
                     {explicitHeight}px
                   </span>
                 )}
 
-                {/* 编辑态底部高度调节条：按住上下拖拉自由调高 + ±32px 快捷步进 + 一键恢复自动 */}
+                {/* 编辑态底部高度调节条：桌面端可上下拖拉自由调高 + ±32px 快捷步进 + 一键恢复自动；触屏端自动隐藏防误触 */}
                 {editLayout && (
                   <div
                     draggable={false}
@@ -1380,7 +1712,7 @@ export default function DashboardPage() {
                       updateWidgetHeight(w.id, null)
                     }}
                     title="按住上下拖拽调节高度，双击恢复自动"
-                    className="group/resize mt-1.5 min-h-7 py-0.5 px-2 rounded-[7px] hover:bg-[var(--tile-hover-bg)] flex items-center justify-between gap-2 cursor-ns-resize select-none touch-none transition-colors"
+                    className="group/resize [@media(pointer:coarse)]:hidden mt-1.5 min-h-7 py-0.5 px-2 rounded-[7px] hover:bg-[var(--tile-hover-bg)] flex items-center justify-between gap-2 cursor-ns-resize select-none touch-none transition-colors"
                   >
                     <span className="text-[11px] text-[var(--fg-muted)] shrink-0">高度</span>
                     <span
@@ -1399,7 +1731,7 @@ export default function DashboardPage() {
                         }}
                         aria-label={`降低 ${w.label} 高度`}
                         title="降低高度 (-32px)"
-                        className="h-6 w-6 rounded-[4px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] cursor-pointer"
+                        className="mp-touch-target h-6 w-6 rounded-[4px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1"
                       >
                         <Minus className="h-3 w-3" />
                       </button>
@@ -1412,7 +1744,7 @@ export default function DashboardPage() {
                         aria-label={hasCustomHeight ? `恢复 ${w.label} 自动高度` : `${w.label} 当前自动高度`}
                         title={hasCustomHeight ? '点击恢复自动高度' : '当前自动高度'}
                         className={cn(
-                          'h-6 min-w-[44px] px-1.5 rounded-[4px] text-[11px] tabular-nums transition-colors',
+                          'mp-touch-target h-6 min-w-[44px] px-1.5 rounded-[4px] text-[11px] tabular-nums transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1',
                           hasCustomHeight
                             ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] hover:bg-[var(--accent-primary)] hover:text-[var(--accent-fg)] cursor-pointer font-semibold'
                             : 'text-[var(--fg-muted)] cursor-default',
@@ -1428,7 +1760,7 @@ export default function DashboardPage() {
                         }}
                         aria-label={`增加 ${w.label} 高度`}
                         title="增加高度 (+32px)"
-                        className="h-6 w-6 rounded-[4px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] cursor-pointer"
+                        className="mp-touch-target h-6 w-6 rounded-[4px] inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1"
                       >
                         <Plus className="h-3 w-3" />
                       </button>

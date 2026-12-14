@@ -326,35 +326,35 @@ export const DEFAULT_NOTIFICATION_SCENARIOS: NotificationSwitchItem[] = [
 ]
 
 export const DOWNLOADER_TYPE_META: Record<string, { label: string; short: string; toneClass: string }> = {
-  qbittorrent: { label: 'qBittorrent', short: 'qB', toneClass: 'bg-sky-500/15 text-sky-400' },
-  transmission: { label: 'Transmission', short: 'TR', toneClass: 'bg-rose-500/15 text-rose-400' },
-  rtorrent: { label: 'rTorrent', short: 'rT', toneClass: 'bg-amber-500/15 text-amber-400' },
+  qbittorrent: { label: 'qBittorrent', short: 'qB', toneClass: 'bg-[var(--tone-sky-soft)] text-[var(--tone-sky)]' },
+  transmission: { label: 'Transmission', short: 'TR', toneClass: 'bg-[var(--tone-rose-soft)] text-[var(--tone-rose)]' },
+  rtorrent: { label: 'rTorrent', short: 'rT', toneClass: 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]' },
   custom: { label: '自定义下载器', short: 'DL', toneClass: 'bg-[var(--accent-soft)] text-[var(--accent-text)]' },
 }
 
 export const MEDIASERVER_TYPE_META: Record<string, { label: string; short: string; toneClass: string }> = {
-  emby: { label: 'Emby', short: 'EM', toneClass: 'bg-emerald-500/15 text-emerald-400' },
-  jellyfin: { label: 'Jellyfin', short: 'JF', toneClass: 'bg-violet-500/15 text-violet-400' },
-  plex: { label: 'Plex', short: 'PX', toneClass: 'bg-amber-500/15 text-amber-400' },
+  emby: { label: 'Emby', short: 'EM', toneClass: 'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]' },
+  jellyfin: { label: 'Jellyfin', short: 'JF', toneClass: 'bg-[var(--tone-violet-soft)] text-[var(--tone-violet)]' },
+  plex: { label: 'Plex', short: 'PX', toneClass: 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]' },
   custom: { label: '自定义媒体服', short: 'MS', toneClass: 'bg-[var(--accent-soft)] text-[var(--accent-text)]' },
 }
 
 export const STORAGE_TYPE_META: Record<string, { label: string; short: string; toneClass: string }> = {
-  local: { label: '本地存储', short: '本地', toneClass: 'bg-slate-500/15 text-[var(--fg-secondary)]' },
-  u115: { label: '115 网盘', short: '115', toneClass: 'bg-sky-500/15 text-sky-400' },
-  alipan: { label: '阿里云盘', short: '阿里', toneClass: 'bg-indigo-500/15 text-indigo-400' },
-  openlist: { label: 'OpenList', short: 'OL', toneClass: 'bg-cyan-500/15 text-cyan-400' },
-  alist: { label: 'Alist / WebDAV', short: 'AL', toneClass: 'bg-teal-500/15 text-teal-400' },
-  rclone: { label: 'Rclone', short: 'RC', toneClass: 'bg-emerald-500/15 text-emerald-400' },
-  smb: { label: 'SMB / NAS', short: 'SMB', toneClass: 'bg-amber-500/15 text-amber-400' },
+  local: { label: '本地存储', short: '本地', toneClass: 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]' },
+  u115: { label: '115 网盘', short: '115', toneClass: 'bg-[var(--tone-sky-soft)] text-[var(--tone-sky)]' },
+  alipan: { label: '阿里云盘', short: '阿里', toneClass: 'bg-[var(--tone-indigo-soft)] text-[var(--tone-indigo)]' },
+  openlist: { label: 'OpenList', short: 'OL', toneClass: 'bg-[var(--tone-cyan-soft)] text-[var(--tone-cyan)]' },
+  alist: { label: 'Alist / WebDAV', short: 'AL', toneClass: 'bg-[var(--tone-teal-soft)] text-[var(--tone-teal)]' },
+  rclone: { label: 'Rclone', short: 'RC', toneClass: 'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]' },
+  smb: { label: 'SMB / NAS', short: 'SMB', toneClass: 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]' },
   custom: { label: '自定义存储', short: '盘', toneClass: 'bg-[var(--accent-soft)] text-[var(--accent-text)]' },
 }
 
 export const NOTIFICATION_TYPE_META: Record<string, { label: string; short: string; toneClass: string }> = {
-  telegram: { label: 'Telegram', short: 'TG', toneClass: 'bg-sky-500/15 text-sky-400' },
-  wechat: { label: '企业微信', short: '企微', toneClass: 'bg-emerald-500/15 text-emerald-400' },
-  webhook: { label: 'Webhook', short: 'WH', toneClass: 'bg-amber-500/15 text-amber-400' },
-  apppush: { label: 'App 推送', short: 'APP', toneClass: 'bg-violet-500/15 text-violet-400' },
+  telegram: { label: 'Telegram', short: 'TG', toneClass: 'bg-[var(--tone-sky-soft)] text-[var(--tone-sky)]' },
+  wechat: { label: '企业微信', short: '企微', toneClass: 'bg-[var(--tone-emerald-soft)] text-[var(--tone-emerald)]' },
+  webhook: { label: 'Webhook', short: 'WH', toneClass: 'bg-[var(--tone-amber-soft)] text-[var(--tone-amber)]' },
+  apppush: { label: 'App 推送', short: 'APP', toneClass: 'bg-[var(--tone-violet-soft)] text-[var(--tone-violet)]' },
 }
 
 export const TRANSFER_TYPE_LABELS: Record<string, string> = {

@@ -1,28 +1,44 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import type { ColumnDef } from '@tanstack/react-table'
+import * as DropdownMenuPrimitive from '@radix-ui/react-dropdown-menu'
 import {
+  Activity,
   ArrowUpDown,
   Check,
   CheckSquare,
   ChevronDown,
   ClipboardList,
+  Edit3,
+  ExternalLink,
   Film,
+  FolderOpen,
   History,
+  Layers,
+  LayoutGrid,
   MoreHorizontal,
   Pause,
   Play,
+  Plus,
   RefreshCw,
+  RotateCcw,
+  ScrollText,
   Search,
   SlidersHorizontal,
+  Sparkles,
+  Table2,
   Trash2,
   Tv,
   X,
+  Zap,
 } from 'lucide-react'
 import {
   Badge,
   Button,
+  Checkbox,
   DangerConfirmDialog,
+  DataTable,
   Dialog,
   DialogBody,
   DialogContent,
@@ -36,15 +52,18 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
   EmptyState,
-  Input,
   Popover,
   PopoverContent,
   PopoverTrigger,
   ProgressiveGrid,
   QueryErrorState,
+  SearchInput,
+  SegmentedControl,
   Skeleton,
+  StatusDot,
   Surface,
   cn,
+  formatRelativeTime,
   toast,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
@@ -57,13 +76,18 @@ import { SubscribeFilesDialog } from './SubscribeFilesDialog'
 import { SubscribeFormDialog } from './SubscribeFormDialog'
 import { SubscribeVersionsDialog } from './SubscribeVersionsDialog'
 import {
+  extractUserNote,
   getInFlightEpisodes,
   getNextToggleState,
+  getSubscribeProgress,
+  getSubscribeStateMeta,
   normalizeDecisionHistory,
   type NormalizedDecisionCandidate,
 } from './normalizeSubscribe'
 import {
   filterAndSortSubscribes,
+  formatSeasonBadge,
+  resolveSubscribeMediaRoute,
   type SubscribeMediaTypeFilter,
   type SubscribeSortKey,
   type SubscribeStateFilter,
@@ -89,12 +113,34 @@ interface SubscribeHistoryItem {
 
 const STATE_FILTER_OPTIONS: Array<{ value: SubscribeStateFilter; label: string }> = [
   { value: 'all', label: '全部状态' },
-  { value: 'R', label: '运行中' },
-  { value: 'H', label: '待机洗版' },
+  { value: 'R', label: '订阅中' },
+  { value: 'H', label: '完结洗版待机' },
   { value: 'S', label: '已暂停' },
   { value: 'P', label: '待定' },
   { value: 'completed', label: '已完成' },
 ]
+
+const DESKTOP_STATE_SEGMENTS: Array<{ value: SubscribeStateFilter; label: string }> = [
+  { value: 'all', label: '全部' },
+  { value: 'R', label: '订阅中' },
+  { value: 'H', label: '完结洗版待机' },
+  { value: 'S', label: '已暂停' },
+]
+
+type SubscribeViewMode = 'card' | 'table'
+type BatchActionKind = 'search' | 'enable' | 'pause' | 'delete' | null
+
+const VIEW_MODE_STORAGE_KEY = 'mp_subscribe_view_mode'
+
+function readStoredViewMode(): SubscribeViewMode {
+  if (typeof window === 'undefined') return 'card'
+  try {
+    const raw = window.localStorage.getItem(VIEW_MODE_STORAGE_KEY)
+    return raw === 'table' ? 'table' : 'card'
+  } catch {
+    return 'card'
+  }
+}
 
 type ExtendedSubscribeSortKey = SubscribeSortKey | 'custom'
 
@@ -108,8 +154,8 @@ const SORT_OPTIONS: Array<{ value: ExtendedSubscribeSortKey; label: string }> = 
 interface ConfirmActionState {
   title: string
   description: string
+  impacts: string[]
   confirmLabel: string
-  danger?: boolean
   onConfirm: () => void | Promise<void>
 }
 
@@ -197,20 +243,35 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
     }
   }, [queryTab, navigate])
 
-  // 筛选与排序（含原生 HTML5 Drag-and-Drop 自定义排序）
+  // 筛选、视图与排序（含原生 HTML5 Drag-and-Drop 自定义排序）
   const [searchKeyword, setSearchKeyword] = useState('')
   const [stateFilter, setStateFilter] = useState<SubscribeStateFilter>('all')
   const [sortBy, setSortBy] = useState<ExtendedSubscribeSortKey>('last_update')
+  const [viewMode, setViewMode] = useState<SubscribeViewMode>(readStoredViewMode)
   const [filterOpen, setFilterOpen] = useState(false)
   const [sortMode, setSortMode] = useState(false)
   const [customOrderIds, setCustomOrderIds] = useState<number[]>([])
   const [draggingSubId, setDraggingSubId] = useState<number | null>(null)
   const [dragOverSubId, setDragOverSubId] = useState<number | null>(null)
+  const desktopSearchRef = useRef<HTMLInputElement | null>(null)
+
+  const handleViewModeChange = (next: SubscribeViewMode) => {
+    setViewMode(next)
+    if (next === 'table' && sortMode) {
+      setSortMode(false)
+    }
+    try {
+      window.localStorage.setItem(VIEW_MODE_STORAGE_KEY, next)
+    } catch {
+      // 忽略隐私模式或存储受限
+    }
+  }
 
   // 批量管理
   const [batchMode, setBatchMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<number[]>([])
-  const [batchBusy, setBatchBusy] = useState(false)
+  const [batchAction, setBatchAction] = useState<BatchActionKind>(null)
+  const batchBusy = batchAction !== null
 
   // 弹窗、应用内确认弹窗与决策追踪抽屉
   const [editingSub, setEditingSub] = useState<SubscribeItem | null>(null)
@@ -622,9 +683,50 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
     setSelectedIds([])
   }
 
+  const runBatchSearch = async () => {
+    if (selectedIds.length === 0 || batchBusy) return
+    setBatchAction('search')
+    try {
+      const settled = await Promise.allSettled(
+        selectedIds.map(id => api.get<ApiWriteResult>(`subscribe/search/${id}`)),
+      )
+      let okCount = 0
+      let failCount = 0
+      let firstError = ''
+      for (const r of settled) {
+        if (r.status === 'fulfilled') {
+          const errMsg = getApiFailureMessage(r.value, '触发搜索失败')
+          if (errMsg) {
+            failCount += 1
+            firstError ||= errMsg
+          } else {
+            okCount += 1
+          }
+        } else {
+          failCount += 1
+          firstError ||= r.reason instanceof Error ? r.reason.message : '触发搜索失败'
+        }
+      }
+      if (failCount > 0) {
+        toast.error(
+          okCount > 0
+            ? `批量立即搜索部分失败：成功 ${okCount} 项，失败 ${failCount} 项（${firstError}）`
+            : firstError || '批量立即搜索失败',
+        )
+      } else {
+        toast.success(`已触发 ${okCount} 项订阅立即搜索`)
+      }
+      if (okCount > 0) {
+        await queryClient.invalidateQueries({ queryKey: ['subscribe'] })
+      }
+    } finally {
+      setBatchAction(null)
+    }
+  }
+
   const runBatchStateChange = async (targetState: 'R' | 'S') => {
     if (selectedIds.length === 0 || batchBusy) return
-    setBatchBusy(true)
+    setBatchAction(targetState === 'R' ? 'enable' : 'pause')
     try {
       const settled = await Promise.allSettled(
         selectedIds.map(id =>
@@ -663,13 +765,13 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         if (failCount === 0) setSelectedIds([])
       }
     } finally {
-      setBatchBusy(false)
+      setBatchAction(null)
     }
   }
 
   const executeBatchDelete = async () => {
     if (selectedIds.length === 0 || batchBusy) return
-    setBatchBusy(true)
+    setBatchAction('delete')
     try {
       const settled = await Promise.allSettled(selectedIds.map(id => api.delete<ApiWriteResult>(`subscribe/${id}`)))
       let okCount = 0
@@ -703,17 +805,18 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         if (failCount === 0) exitBatchMode()
       }
     } finally {
-      setBatchBusy(false)
+      setBatchAction(null)
     }
   }
 
   const runBatchDelete = () => {
     if (selectedIds.length === 0 || batchBusy) return
+    const count = selectedIds.length
     setConfirmDialog({
-      title: '批量取消订阅',
-      description: `确认取消已选的 ${selectedIds.length} 项订阅？取消后将停止对应影视的自动追更监控。`,
-      confirmLabel: `取消订阅 (${selectedIds.length})`,
-      danger: true,
+      title: `批量取消已选的 ${count} 项订阅？`,
+      description: '取消后将停止所选影视的自动搜种与追更监控，且无法批量撤销。',
+      impacts: [`将从订阅列表中移除已选的 ${count} 条订阅记录`, '不会删除媒体库已有文件与下载器历史任务'],
+      confirmLabel: `取消订阅 (${count})`,
       onConfirm: executeBatchDelete,
     })
   }
@@ -724,24 +827,24 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
 
   const handleClearProgress = (sub: SubscribeItem) => {
     setConfirmDialog({
-      title: '清空订阅进度',
-      description: `确认清空「${sub.name}」的已完成集记录与进度计数？订阅将从头重新评估缺集。`,
+      title: `清空「${sub.name}」的订阅进度？`,
+      description: '将重置已完成集记录与缺集计数，系统将在下轮巡检时重新评估缺集。',
+      impacts: ['清空该订阅的已完成集记录与进度计数', '不会删除媒体库已有文件与下载器历史任务'],
       confirmLabel: '清空订阅进度',
-      danger: true,
-      onConfirm: () => {
-        clearProgressMut.mutate(sub.id)
+      onConfirm: async () => {
+        await clearProgressMut.mutateAsync(sub.id)
       },
     })
   }
 
   const handleDeleteSub = (sub: SubscribeItem) => {
     setConfirmDialog({
-      title: '确认取消订阅',
-      description: `确认删除订阅「${sub.name}」？此操作不会删除媒体库中的已有文件。`,
+      title: `取消订阅「${sub.name}」？`,
+      description: '取消后将停止该影视的自动搜种与追更监控。',
+      impacts: ['从订阅列表中永久移除该订阅记录', '不会删除媒体库已有文件'],
       confirmLabel: '取消订阅',
-      danger: true,
-      onConfirm: () => {
-        deleteMut.mutate(sub.id)
+      onConfirm: async () => {
+        await deleteMut.mutateAsync(sub.id)
       },
     })
   }
@@ -752,10 +855,36 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
     try {
       await confirmDialog.onConfirm()
       setConfirmDialog(null)
+    } catch {
+      // mutation onError 已处理 toast，保持弹窗或安全收尾
     } finally {
       setConfirmBusy(false)
     }
   }
+
+  // 全局 `/` 快捷键聚焦桌面外置搜索框
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey) return
+      if (createOpen || editingSub || defaultRuleOpen || historyOpen || activeDecisionSub || confirmDialog) return
+      const target = e.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+      const inputEl = desktopSearchRef.current
+      if (!inputEl || inputEl.offsetParent === null) return
+      e.preventDefault()
+      inputEl.focus()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [createOpen, editingSub, defaultRuleOpen, historyOpen, activeDecisionSub, confirmDialog])
 
   const mediaTypeCounts = useMemo(() => {
     let movie = 0
@@ -780,6 +909,374 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
   const activeDecisionInFlight = activeDecisionSub ? getInFlightEpisodes(activeDecisionSub) : []
   const activeDecisionInFlightLabel = formatEpisodeNumbersRange(activeDecisionInFlight).short
 
+  const activeStateLabel = useMemo(
+    () => STATE_FILTER_OPTIONS.find(opt => opt.value === stateFilter)?.label || '',
+    [stateFilter],
+  )
+  const hasActiveChips = Boolean(searchKeyword.trim() || stateFilter !== 'all')
+
+  const resetAllFilters = () => {
+    setSearchKeyword('')
+    setStateFilter('all')
+    setSortBy('last_update')
+  }
+
+  const allSelected = filteredSubs.length > 0 && selectedIds.length === filteredSubs.length
+
+  const tableColumns = useMemo<ColumnDef<SubscribeItem, unknown>[]>(() => {
+    const cols: ColumnDef<SubscribeItem, unknown>[] = []
+
+    if (batchMode) {
+      cols.push({
+        id: 'select',
+        enableSorting: false,
+        header: () => (
+          <div onClick={e => e.stopPropagation()} className="flex items-center">
+            <Checkbox
+              checked={allSelected}
+              onCheckedChange={() => handleSelectAll()}
+              aria-label={allSelected ? '取消全选当前列表' : '全选当前列表'}
+            />
+          </div>
+        ),
+        cell: ({ row }) => {
+          const sub = row.original
+          const checked = selectedIds.includes(sub.id)
+          return (
+            <div onClick={e => e.stopPropagation()} className="flex items-center">
+              <Checkbox
+                checked={checked}
+                onCheckedChange={() => toggleSelectSub(sub.id)}
+                aria-label={`选择 ${sub.name}`}
+              />
+            </div>
+          )
+        },
+      })
+    }
+
+    cols.push(
+      {
+        accessorKey: 'name',
+        header: '片名 / 季',
+        cell: ({ row }) => {
+          const sub = row.original
+          const seasonBadge = formatSeasonBadge(sub.season, sub.type)
+          const userNote = extractUserNote(sub)
+          const thumbSrc = sub.poster || sub.backdrop || ''
+          return (
+            <div className="flex items-center gap-2.5 min-w-[200px] max-w-[340px]">
+              {thumbSrc ? (
+                <img
+                  src={thumbSrc}
+                  alt={sub.name}
+                  loading="lazy"
+                  className="w-8 h-12 rounded-[5px] object-cover shrink-0 border border-[var(--border-hairline)] bg-[var(--tile-bg)] mp-privacy-media"
+                />
+              ) : (
+                <div className="w-8 h-12 rounded-[5px] shrink-0 bg-[var(--tile-bg)] border border-[var(--border-subtle)] flex items-center justify-center text-[var(--fg-muted)]">
+                  {sub.type === '电影' ? <Film className="h-3.5 w-3.5" /> : <Tv className="h-3.5 w-3.5" />}
+                </div>
+              )}
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="font-semibold text-[13px] text-[var(--fg-primary)] truncate" title={sub.name}>
+                    {sub.name}
+                  </span>
+                  {seasonBadge && (
+                    <Badge tone="accent" className="shrink-0">
+                      {seasonBadge}
+                    </Badge>
+                  )}
+                  {sub.year && (
+                    <span className="text-[11px] text-[var(--fg-muted)] tabular-nums shrink-0">{sub.year}</span>
+                  )}
+                </div>
+                {(userNote || sub.username) && (
+                  <div className="flex items-center gap-2 text-[11px] text-[var(--fg-muted)] min-w-0">
+                    {sub.username && (
+                      <span className="shrink-0 truncate max-w-[96px] mp-privacy" title={`订阅用户：${sub.username}`}>
+                        {sub.username}
+                      </span>
+                    )}
+                    {userNote && (
+                      <span className="truncate mp-privacy" title={userNote}>
+                        备注：{userNote}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )
+        },
+      },
+      {
+        accessorKey: 'state',
+        header: '状态',
+        cell: ({ row }) => {
+          const stateMeta = getSubscribeStateMeta(row.original.state)
+          return (
+            <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
+              <StatusDot status={stateMeta.dot} pulse={stateMeta.pulse} />
+              <span className="text-xs font-medium text-[var(--fg-primary)]">{stateMeta.label}</span>
+            </div>
+          )
+        },
+      },
+      {
+        id: 'progress',
+        header: '进度 / 在途',
+        accessorFn: row => getSubscribeProgress(row).percent,
+        cell: ({ row }) => {
+          const sub = row.original
+          const progress = getSubscribeProgress(sub)
+          const safeTotal = Math.max(progress.total, progress.completed)
+          const inFlightRange = formatEpisodeNumbersRange(getInFlightEpisodes(sub))
+          const enabledVersions = (sub.version_rules || []).filter(v => v && v.enabled !== false)
+          const showMultiVersion = enabledVersions.length > 1
+          const completedVersionCount = showMultiVersion
+            ? enabledVersions.filter((vr, idx) => {
+                const vid = vr.version_id || vr.id || `v-${idx}`
+                const vp = sub.version_progress?.[vid]
+                return Boolean(vp?.completed || (vp?.lack_episode !== undefined && vp.lack_episode === 0))
+              }).length
+            : 0
+
+          return (
+            <div className="space-y-1 min-w-[116px]">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {sub.type !== '电影' && (safeTotal > 0 || progress.completed > 0) ? (
+                  <span className="text-xs font-semibold tabular-nums whitespace-nowrap text-[var(--fg-primary)]">
+                    {progress.completed} / {safeTotal || '?'}
+                  </span>
+                ) : (
+                  <span className="text-xs text-[var(--fg-muted)] whitespace-nowrap">
+                    {sub.type === '电影' ? '单部电影' : '待统计'}
+                  </span>
+                )}
+                {inFlightRange.short && (
+                  <Badge tone="info" title={`在途 ${inFlightRange.full}`}>
+                    在途 {inFlightRange.short}
+                  </Badge>
+                )}
+                {showMultiVersion && (
+                  <button
+                    type="button"
+                    onClick={e => {
+                      e.stopPropagation()
+                      setVersionsSubRef(sub)
+                    }}
+                    title={`已启用 ${enabledVersions.length} 个版本，已完成 ${completedVersionCount} 个（点击管理多版本）`}
+                    className="inline-flex items-center gap-0.5 h-[18px] px-1.5 rounded-[4px] bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[11px] font-semibold text-[var(--fg-primary)] tabular-nums whitespace-nowrap cursor-pointer transition-colors"
+                  >
+                    <Layers className="h-2.5 w-2.5 text-[var(--fg-muted)]" />
+                    {completedVersionCount} / {enabledVersions.length}
+                  </button>
+                )}
+              </div>
+              {sub.type !== '电影' && safeTotal > 0 && (
+                <div
+                  role="progressbar"
+                  aria-valuenow={Math.round(progress.percent)}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-label={`${sub.name} 进度 ${Math.round(progress.percent)}%`}
+                  className="h-1 w-24 rounded-full bg-[var(--tile-hover-bg)] overflow-hidden"
+                >
+                  <div
+                    className="h-full rounded-full bg-[var(--status-ok)] transition-[width] duration-300"
+                    style={{ width: `${Math.min(100, Math.max(0, Math.round(progress.percent)))}%` }}
+                  />
+                </div>
+              )}
+            </div>
+          )
+        },
+      },
+      {
+        id: 'filter_groups',
+        header: '过滤规则组',
+        accessorFn: row => (row.filter_groups || []).join(','),
+        cell: ({ row }) => {
+          const groups = Array.isArray(row.original.filter_groups)
+            ? row.original.filter_groups.map(g => (typeof g === 'string' ? g.trim() : '')).filter(Boolean)
+            : []
+          if (groups.length === 0) {
+            return <span className="text-xs text-[var(--fg-muted)] whitespace-nowrap">默认规则</span>
+          }
+          return (
+            <Badge
+              tone="neutral"
+              title={`过滤规则组：${groups.join('、')}`}
+              className="max-w-[160px] truncate mp-privacy"
+            >
+              {groups[0]}
+              {groups.length > 1 ? ` +${groups.length - 1}` : ''}
+            </Badge>
+          )
+        },
+      },
+      {
+        id: 'best_version',
+        header: '洗版',
+        accessorFn: row => (row.best_version ? (row.best_version_full ? 2 : 1) : 0),
+        cell: ({ row }) => {
+          const sub = row.original
+          if (!sub.best_version) {
+            return <span className="text-xs text-[var(--fg-muted)]">—</span>
+          }
+          const label = sub.type === '电影' ? '洗版' : sub.best_version_full ? '整季洗版' : '分集洗版'
+          return (
+            <Badge tone={sub.best_version_full ? 'warn' : 'accent'} className="whitespace-nowrap">
+              <Sparkles className="h-3 w-3" />
+              {label}
+            </Badge>
+          )
+        },
+      },
+      {
+        accessorKey: 'last_update',
+        header: '最近更新',
+        cell: ({ row }) => (
+          <span className="text-xs text-[var(--fg-secondary)] tabular-nums whitespace-nowrap">
+            {row.original.last_update ? formatRelativeTime(row.original.last_update) : '—'}
+          </span>
+        ),
+      },
+      {
+        id: 'actions',
+        header: '快捷操作',
+        enableSorting: false,
+        cell: ({ row }) => {
+          const sub = row.original
+          const stateMeta = getSubscribeStateMeta(sub.state)
+          const history = normalizeDecisionHistory(sub.decision_summary)
+          const roundsCount = history.rounds.length
+          const traceId = sub.last_error_trace_id || history.latest?.trace_id
+          const enabledVersions = (sub.version_rules || []).filter(v => v && v.enabled !== false)
+          const mediaDetailRoute = resolveSubscribeMediaRoute(sub)
+
+          return (
+            <div className="flex items-center gap-1 shrink-0" onClick={e => e.stopPropagation()}>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                title="编辑订阅"
+                aria-label={`编辑 ${sub.name}`}
+                onClick={() => openEditWithVersion(sub)}
+              >
+                <Edit3 className="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                title="立即搜索（仅搜缺集）"
+                aria-label={`立即搜索 ${sub.name}`}
+                onClick={() => searchNowMut.mutate(sub.id)}
+              >
+                <Search className="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                title={roundsCount > 0 ? `查看决策追踪卡 (${roundsCount})` : '查看决策追踪卡'}
+                aria-label={`查看 ${sub.name} 决策追踪卡`}
+                onClick={() => openDecisionDrawer(sub)}
+                className={roundsCount > 0 ? 'text-[var(--tone-violet)]' : undefined}
+              >
+                <Activity className="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                title={stateMeta.isPaused ? '恢复订阅' : '暂停订阅'}
+                aria-label={`${stateMeta.isPaused ? '恢复' : '暂停'} ${sub.name}`}
+                onClick={() => toggleStateMut.mutate(sub)}
+              >
+                {stateMeta.isPaused ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
+              </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    title="更多操作"
+                    aria-label={`${sub.name} 更多操作`}
+                  >
+                    <MoreHorizontal className="h-3.5 w-3.5" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="min-w-48">
+                  <DropdownMenuPrimitive.Label className="px-2.5 pt-1.5 pb-1 text-[11px] font-medium text-[var(--fg-muted)] select-none">
+                    搜索
+                  </DropdownMenuPrimitive.Label>
+                  <DropdownMenuItem onSelect={() => searchNowMut.mutate(sub.id)}>
+                    <Search className="h-3.5 w-3.5" />
+                    仅搜索缺集
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => forceReSearchMut.mutate(sub.id)}>
+                    <Zap className="h-3.5 w-3.5" />
+                    强制重新搜索
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuPrimitive.Label className="px-2.5 pt-1.5 pb-1 text-[11px] font-medium text-[var(--fg-muted)] select-none">
+                    追踪与详情
+                  </DropdownMenuPrimitive.Label>
+                  <DropdownMenuItem onSelect={() => openDecisionDrawer(sub)}>
+                    <Activity className="h-3.5 w-3.5" />
+                    决策追踪卡{roundsCount > 0 ? ` (${roundsCount})` : ''}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => setFilesSubRef(sub)}>
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    订阅文件
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => setVersionsSubRef(sub)}>
+                    <Layers className="h-3.5 w-3.5" />
+                    多版本管理{enabledVersions.length > 0 ? ` (${enabledVersions.length})` : ''}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => openEditWithVersion(sub, undefined, true)}>
+                    <Plus className="h-3.5 w-3.5" />
+                    新增版本
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => navigate(mediaDetailRoute)}>
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    查看媒体详情
+                  </DropdownMenuItem>
+                  {traceId && (
+                    <DropdownMenuItem onSelect={() => openLogModal({ scope: 'subscribe', traceId })}>
+                      <ScrollText className="h-3.5 w-3.5" />
+                      查看追踪日志
+                    </DropdownMenuItem>
+                  )}
+                  <DropdownMenuSeparator />
+                  <DropdownMenuPrimitive.Label className="px-2.5 pt-1.5 pb-1 text-[11px] font-medium text-[var(--fg-muted)] select-none">
+                    维护
+                  </DropdownMenuPrimitive.Label>
+                  <DropdownMenuItem onSelect={() => handleRecomputeProgress(sub)}>
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    重算进度
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => handleClearProgress(sub)}>
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    清空进度
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem danger onSelect={() => handleDeleteSub(sub)}>
+                    <Trash2 className="h-3.5 w-3.5" />
+                    取消订阅
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+          )
+        },
+      },
+    )
+
+    return cols
+  }, [batchMode, allSelected, selectedIds, filteredSubs, navigate, openLogModal])
+
   return (
     <div className="space-y-4">
       {/* 精简独立页头：全断点共用单一语义 <h1>（桌面端 >=xl 静态展示，移动/平板端 <xl 叠加轻量下拉切换电影 / 剧集） */}
@@ -797,7 +1294,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
               <h1 className="text-[17px] xl:text-[19px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-6 truncate">
                 {currentTypeTitle}
               </h1>
-              <span className="px-1.5 xl:px-2 h-[19px] xl:h-[20px] rounded-md bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] xl:text-[11.5px] font-medium tabular-nums inline-flex items-center justify-center shrink-0">
+              <span className="px-1.5 xl:px-2 h-[19px] xl:h-[20px] rounded-md bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-medium tabular-nums inline-flex items-center justify-center shrink-0">
                 {currentTypeCount}
               </span>
               <ChevronDown
@@ -844,162 +1341,181 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         </div>
 
         <div className="inline-flex items-center gap-1.5 shrink-0">
-          {/* 筛选与排序 Popover */}
-            <Popover open={filterOpen} onOpenChange={setFilterOpen}>
-              <PopoverTrigger asChild>
-                <Button
-                  variant={activeFilterCount > 0 ? 'tonal' : 'secondary'}
-                  size="sm"
-                  title="筛选与排序"
-                >
-                  <SlidersHorizontal className="h-3.5 w-3.5" />
-                  <span className="hidden md:inline">筛选</span>
-                  {activeFilterCount > 0 && (
-                    <span className="h-4 min-w-4 px-1 rounded bg-[var(--accent-primary)] text-[var(--accent-fg)] text-[11px] font-semibold inline-flex items-center justify-center tabular-nums">
-                      {activeFilterCount}
-                    </span>
-                  )}
-                </Button>
-              </PopoverTrigger>
-              <PopoverContent align="end" className="w-[264px] p-3 space-y-3">
-                {/* 搜索框 */}
-                <div className="relative">
-                  <Search className="h-3.5 w-3.5 text-[var(--fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <Input
-                    value={searchKeyword}
-                    onChange={e => setSearchKeyword(e.target.value)}
-                    aria-label="搜索订阅片名、备注或规则组"
-                    placeholder="搜索片名 / 备注 / 规则组..."
-                    className="pl-8 pr-7 h-8 text-xs"
-                  />
-                  {searchKeyword && (
-                    <button
-                      type="button"
-                      onClick={() => setSearchKeyword('')}
-                      aria-label="清空搜索"
-                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  )}
-                </div>
-
-                {/* 5 态单选 */}
-                <div className="space-y-1.5">
-                  <div className="text-[11px] font-medium text-[var(--fg-muted)]">订阅状态</div>
-                  <div className="grid grid-cols-2 gap-1">
-                    {STATE_FILTER_OPTIONS.map(opt => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => setStateFilter(opt.value)}
-                        className={cn(
-                          'mp-tile h-7 px-2 rounded-[7px] text-xs flex items-center justify-between cursor-pointer',
-                          stateFilter === opt.value && 'is-selected text-[var(--accent-text)] font-medium',
-                        )}
-                      >
-                        <span className="truncate">{opt.label}</span>
-                        {stateFilter === opt.value && <Check className="h-3 w-3 shrink-0" />}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* 排序方式 */}
-                <div className="space-y-1.5 pt-2 border-t border-[var(--border-subtle)]">
-                  <div className="text-[11px] font-medium text-[var(--fg-muted)]">排序方式</div>
-                  <div className="space-y-1">
-                    {SORT_OPTIONS.map(opt => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => setSortBy(opt.value)}
-                        className={cn(
-                          'mp-tile w-full h-7 px-2.5 rounded-[7px] text-xs flex items-center justify-between cursor-pointer',
-                          sortBy === opt.value && 'is-selected text-[var(--accent-text)] font-medium',
-                        )}
-                      >
-                        <span>{opt.label}</span>
-                        {sortBy === opt.value && <Check className="h-3 w-3 shrink-0" />}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
+          {/* 筛选与排序 Popover（供窄屏与综合排序/筛选使用） */}
+          <Popover open={filterOpen} onOpenChange={setFilterOpen}>
+            <PopoverTrigger asChild>
+              <Button
+                variant={activeFilterCount > 0 ? 'tonal' : 'secondary'}
+                size="sm"
+                title="筛选与排序"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <span className="hidden md:inline">筛选</span>
                 {activeFilterCount > 0 && (
-                  <div className="pt-2 border-t border-[var(--border-subtle)] flex justify-end">
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      onClick={() => {
-                        setSearchKeyword('')
-                        setStateFilter('all')
-                        setSortBy('last_update')
-                      }}
-                    >
-                      重置筛选
-                    </Button>
-                  </div>
+                  <span className="h-4 min-w-4 px-1 rounded bg-[var(--accent-primary)] text-[var(--accent-fg)] text-[11px] font-semibold inline-flex items-center justify-center tabular-nums">
+                    {activeFilterCount}
+                  </span>
                 )}
-              </PopoverContent>
-            </Popover>
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-[272px] p-3 space-y-3">
+              {/* 搜索框 */}
+              <SearchInput
+                size="sm"
+                value={searchKeyword}
+                onValueChange={setSearchKeyword}
+                aria-label="筛选订阅片名、备注或规则组"
+                placeholder="搜索片名 / 备注 / 规则组..."
+              />
 
-            {/* 更多操作菜单（收敛：默认规则 / 订阅历史 / 刷新 / 排序 / 批量管理） */}
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button
-                  variant={sortMode || batchMode ? 'primary' : 'secondary'}
-                  size="sm"
-                  aria-label="订阅工具菜单"
-                  title="更多操作"
-                >
-                  <MoreHorizontal className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">更多</span>
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                <DropdownMenuItem onSelect={() => refreshMut.mutate()} disabled={refreshMut.isPending}>
-                  <RefreshCw className={cn('h-3.5 w-3.5', refreshMut.isPending && 'animate-spin')} />
-                  刷新订阅
-                </DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => setDefaultRuleOpen(true)}>
-                  <ClipboardList className="h-3.5 w-3.5" />
-                  默认订阅规则
-                </DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => setHistoryOpen(true)}>
-                  <History className="h-3.5 w-3.5" />
-                  订阅历史
-                </DropdownMenuItem>
-                <DropdownMenuSeparator />
-                <DropdownMenuItem
-                  onSelect={() => {
-                    const next = !sortMode
-                    if (next) {
-                      if (batchMode) exitBatchMode()
-                      setSortBy('custom')
-                    }
-                    setSortMode(next)
-                  }}
-                >
-                  <ArrowUpDown className="h-3.5 w-3.5" />
-                  {sortMode ? '完成排序' : '排序'}
-                </DropdownMenuItem>
-                <DropdownMenuItem
-                  onSelect={() => {
-                    if (batchMode) {
-                      exitBatchMode()
-                    } else {
-                      setSortMode(false)
-                      setBatchMode(true)
-                    }
-                  }}
-                >
-                  <CheckSquare className="h-3.5 w-3.5" />
-                  {batchMode ? '退出批量管理' : '批量管理'}
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
+              {/* 订阅状态单选 */}
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-medium text-[var(--fg-muted)]">订阅状态</div>
+                <div className="grid grid-cols-2 gap-1">
+                  {STATE_FILTER_OPTIONS.map(opt => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setStateFilter(opt.value)}
+                      className={cn(
+                        'mp-tile h-7 px-2 rounded-[7px] text-xs flex items-center justify-between cursor-pointer',
+                        stateFilter === opt.value && 'is-selected text-[var(--accent-text)] font-medium',
+                      )}
+                    >
+                      <span className="truncate">{opt.label}</span>
+                      {stateFilter === opt.value && <Check className="h-3 w-3 shrink-0" />}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* 排序方式 */}
+              <div className="space-y-1.5 pt-2 border-t border-[var(--border-subtle)]">
+                <div className="text-[11px] font-medium text-[var(--fg-muted)]">排序方式</div>
+                <div className="space-y-1">
+                  {SORT_OPTIONS.map(opt => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setSortBy(opt.value)}
+                      className={cn(
+                        'mp-tile w-full h-7 px-2.5 rounded-[7px] text-xs flex items-center justify-between cursor-pointer',
+                        sortBy === opt.value && 'is-selected text-[var(--accent-text)] font-medium',
+                      )}
+                    >
+                      <span>{opt.label}</span>
+                      {sortBy === opt.value && <Check className="h-3 w-3 shrink-0" />}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {activeFilterCount > 0 && (
+                <div className="pt-2 border-t border-[var(--border-subtle)] flex justify-end">
+                  <Button variant="ghost" size="xs" onClick={resetAllFilters}>
+                    重置筛选
+                  </Button>
+                </div>
+              )}
+            </PopoverContent>
+          </Popover>
+
+          {/* 更多操作菜单（收敛：默认规则 / 订阅历史 / 刷新 / 排序 / 批量管理） */}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                variant={sortMode || batchMode ? 'tonal' : 'secondary'}
+                size="sm"
+                aria-label="订阅工具菜单"
+                title="更多操作"
+              >
+                <MoreHorizontal className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">更多</span>
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onSelect={() => refreshMut.mutate()} disabled={refreshMut.isPending}>
+                <RefreshCw className={cn('h-3.5 w-3.5', refreshMut.isPending && 'animate-spin')} />
+                刷新订阅
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setDefaultRuleOpen(true)}>
+                <ClipboardList className="h-3.5 w-3.5" />
+                默认订阅规则
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => setHistoryOpen(true)}>
+                <History className="h-3.5 w-3.5" />
+                订阅历史
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                onSelect={() => {
+                  const next = !sortMode
+                  if (next) {
+                    if (batchMode) exitBatchMode()
+                    if (viewMode === 'table') setViewMode('card')
+                    setSortBy('custom')
+                  }
+                  setSortMode(next)
+                }}
+              >
+                <ArrowUpDown className="h-3.5 w-3.5" />
+                {sortMode ? '完成排序' : '排序'}
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                onSelect={() => {
+                  if (batchMode) {
+                    exitBatchMode()
+                  } else {
+                    setSortMode(false)
+                    setBatchMode(true)
+                  }
+                }}
+              >
+                <CheckSquare className="h-3.5 w-3.5" />
+                {batchMode ? '退出批量管理' : '批量管理'}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+
+          {/* 页内主操作：新建订阅 */}
+          <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
+            <Plus className="h-3.5 w-3.5" />
+            <span>新建订阅</span>
+          </Button>
         </div>
+      </div>
+
+      {/* 桌面端外置搜索、紧凑状态分段与卡片/表格双视图切换 */}
+      <div className="hidden md:flex items-center justify-between gap-2.5 flex-wrap">
+        <div className="flex items-center gap-2 flex-wrap min-w-0">
+          <SearchInput
+            ref={desktopSearchRef}
+            size="sm"
+            value={searchKeyword}
+            onValueChange={setSearchKeyword}
+            aria-label="搜索订阅片名、备注或规则组"
+            placeholder="搜索片名 / 备注 / 规则组 (按 / 聚焦)"
+            className="w-[232px] lg:w-[272px]"
+          />
+          <SegmentedControl<SubscribeStateFilter>
+            size="sm"
+            value={stateFilter}
+            onValueChange={setStateFilter}
+            ariaLabel="按订阅状态快速筛选"
+            options={DESKTOP_STATE_SEGMENTS}
+          />
+        </div>
+
+        <SegmentedControl<SubscribeViewMode>
+          size="sm"
+          value={viewMode}
+          onValueChange={handleViewModeChange}
+          ariaLabel="切换订阅视图模式"
+          options={[
+            { value: 'card', label: '卡片', icon: <LayoutGrid /> },
+            { value: 'table', label: '表格', icon: <Table2 /> },
+          ]}
+        />
       </div>
 
       {/* 拖拽排序提示条 */}
@@ -1021,14 +1537,25 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
           <div className="flex items-center gap-2 text-xs text-[var(--fg-secondary)] tabular-nums">
             <Badge tone="accent">已选 {selectedIds.length} / {filteredSubs.length} 项</Badge>
             <Button variant="ghost" size="xs" onClick={handleSelectAll}>
-              {selectedIds.length === filteredSubs.length && filteredSubs.length > 0 ? '取消全选' : '全选当前'}
+              {allSelected ? '取消全选' : '全选当前'}
             </Button>
           </div>
           <div className="flex items-center gap-1.5 flex-wrap">
             <Button
               variant="secondary"
               size="xs"
-              disabled={selectedIds.length === 0 || batchBusy}
+              loading={batchAction === 'search'}
+              disabled={selectedIds.length === 0 || (batchBusy && batchAction !== 'search')}
+              onClick={() => void runBatchSearch()}
+            >
+              <Search className="h-3 w-3" />
+              批量立即搜索
+            </Button>
+            <Button
+              variant="secondary"
+              size="xs"
+              loading={batchAction === 'enable'}
+              disabled={selectedIds.length === 0 || (batchBusy && batchAction !== 'enable')}
               onClick={() => void runBatchStateChange('R')}
             >
               <Play className="h-3 w-3" />
@@ -1037,7 +1564,8 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
             <Button
               variant="secondary"
               size="xs"
-              disabled={selectedIds.length === 0 || batchBusy}
+              loading={batchAction === 'pause'}
+              disabled={selectedIds.length === 0 || (batchBusy && batchAction !== 'pause')}
               onClick={() => void runBatchStateChange('S')}
             >
               <Pause className="h-3 w-3" />
@@ -1046,30 +1574,87 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
             <Button
               variant="danger"
               size="xs"
-              disabled={selectedIds.length === 0 || batchBusy}
-              onClick={() => void runBatchDelete()}
+              loading={batchAction === 'delete'}
+              disabled={selectedIds.length === 0 || (batchBusy && batchAction !== 'delete')}
+              onClick={() => runBatchDelete()}
             >
               <Trash2 className="h-3 w-3" />
               批量删除
             </Button>
-            <Button variant="ghost" size="xs" onClick={exitBatchMode}>
+            <Button variant="ghost" size="xs" disabled={batchBusy} onClick={exitBatchMode}>
               退出
             </Button>
           </div>
         </div>
       )}
 
+      {/* Active Filter Chips（当关键词或状态筛选生效时一键清除） */}
+      {hasActiveChips && (
+        <div className="flex items-center gap-1.5 flex-wrap" aria-label="当前生效筛选条件">
+          {searchKeyword.trim() && (
+            <span className="inline-flex items-center gap-1 h-7 pl-2.5 pr-1 rounded-lg bg-[var(--tile-bg)] border border-[var(--border-subtle)] text-xs text-[var(--fg-primary)]">
+              <span className="text-[var(--fg-muted)]">关键词：</span>
+              <span className="max-w-[180px] truncate">{searchKeyword.trim()}</span>
+              <button
+                type="button"
+                onClick={() => setSearchKeyword('')}
+                aria-label="清除关键词筛选"
+                className="h-6 w-6 mp-touch-target inline-flex items-center justify-center rounded text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </span>
+          )}
+          {stateFilter !== 'all' && (
+            <span className="inline-flex items-center gap-1 h-7 pl-2.5 pr-1 rounded-lg bg-[var(--tile-bg)] border border-[var(--border-subtle)] text-xs text-[var(--fg-primary)]">
+              <span className="text-[var(--fg-muted)]">状态：</span>
+              <span>{activeStateLabel}</span>
+              <button
+                type="button"
+                onClick={() => setStateFilter('all')}
+                aria-label="清除状态筛选"
+                className="h-6 w-6 mp-touch-target inline-flex items-center justify-center rounded text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] transition-colors cursor-pointer"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </span>
+          )}
+          <Button variant="ghost" size="xs" onClick={resetAllFilters}>
+            重置筛选
+          </Button>
+        </div>
+      )}
+
       {/* ==================== 我的订阅列表 ==================== */}
       {listQuery.isLoading ? (
-        <ProgressiveGrid
-          minItemWidth={isMobile ? 148 : 240}
-          gap={isMobile ? 10 : 16}
-          className="auto-rows-fr items-stretch"
-        >
-          {Array.from({ length: 8 }).map((_, i) => (
-            <Skeleton key={i} className="h-[142px] w-full rounded-xl" />
-          ))}
-        </ProgressiveGrid>
+        isMobile ? (
+          <div className="grid grid-cols-2 gap-2.5 auto-rows-fr items-stretch">
+            {Array.from({ length: 6 }).map((_, i) => (
+              <div
+                key={i}
+                className="overflow-hidden rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] flex flex-col"
+              >
+                <Skeleton className="w-full aspect-[16/9] rounded-none" />
+                <div className="p-2 h-[58px] flex flex-col justify-between">
+                  <Skeleton className="h-3.5 w-3/4 rounded" />
+                  <Skeleton className="h-3 w-1/2 rounded" />
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : viewMode === 'table' ? (
+          <DataTable data={[]} columns={tableColumns} loading compact />
+        ) : (
+          <ProgressiveGrid
+            minItemWidth={280}
+            gap={16}
+            className="auto-rows-fr items-stretch"
+          >
+            {Array.from({ length: 8 }).map((_, i) => (
+              <Skeleton key={i} className="h-[142px] w-full rounded-xl" />
+            ))}
+          </ProgressiveGrid>
+        )
       ) : listQuery.isError ? (
         <QueryErrorState
           title="加载订阅列表失败"
@@ -1093,24 +1678,23 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
             description={
               allSubs.length > 0 && (searchKeyword.trim() || stateFilter !== 'all')
                 ? '可尝试清空关键词或切换订阅状态筛选'
-                : '前往「探索」或「搜索」找片后一键添加订阅'
+                : '直接新建订阅，或前往「探索」找片后一键添加'
             }
             action={
               allSubs.length > 0 && (searchKeyword.trim() || stateFilter !== 'all') ? (
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => {
-                    setSearchKeyword('')
-                    setStateFilter('all')
-                  }}
-                >
+                <Button variant="secondary" size="sm" onClick={resetAllFilters}>
                   清除筛选
                 </Button>
               ) : (
-                <Button asChild variant="secondary" size="sm">
-                  <Link to="/discover">前往探索</Link>
-                </Button>
+                <div className="flex items-center justify-center gap-2 flex-wrap">
+                  <Button variant="primary" size="sm" onClick={() => setCreateOpen(true)}>
+                    <Plus className="h-3.5 w-3.5" />
+                    新建订阅
+                  </Button>
+                  <Button asChild variant="secondary" size="sm">
+                    <Link to="/discover">前往探索</Link>
+                  </Button>
+                </div>
               )
             }
           />
@@ -1152,8 +1736,15 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
             />
           ))}
         </div>
+      ) : viewMode === 'table' ? (
+        <DataTable
+          data={filteredSubs}
+          columns={tableColumns}
+          compact
+          onRowClick={sub => (batchMode ? toggleSelectSub(sub.id) : openEditWithVersion(sub))}
+        />
       ) : (
-        <ProgressiveGrid minItemWidth={240} gap={16} className="auto-rows-fr items-stretch">
+        <ProgressiveGrid minItemWidth={280} gap={16} className="auto-rows-fr items-stretch">
           {filteredSubs.map((sub, idx) => (
             <SubscribeCard
               key={sub.id}
@@ -1200,6 +1791,9 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         subscribe={activeDecisionSub}
         history={activeDecisionHistory}
         inFlightLabel={activeDecisionInFlightLabel}
+        loading={decisionDetailQuery.isLoading}
+        error={decisionDetailQuery.isError}
+        onRetry={() => void decisionDetailQuery.refetch()}
         searchPending={searchNowMut.isPending}
         togglePending={toggleStateMut.isPending}
         forceReleasePending={forceReleaseMut.isPending}
@@ -1220,29 +1814,17 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
           </DialogHeader>
           <DialogBody className="space-y-3">
             <div className="flex items-center justify-between gap-2 flex-wrap">
-              <div className="mp-tab-groove inline-flex items-center gap-0.5">
-                {(
-                  [
-                    { value: 'all', label: '全部' },
-                    { value: '电影', label: '电影' },
-                    { value: '电视剧', label: '剧集' },
-                  ] as const
-                ).map(opt => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => setHistoryType(opt.value)}
-                    className={cn(
-                      'h-7 px-3 rounded-[6px] text-xs font-medium cursor-pointer border transition-colors',
-                      historyType === opt.value
-                        ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] border-[var(--mp-tab-active-border)]'
-                        : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                    )}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
+              <SegmentedControl<'all' | '电影' | '电视剧'>
+                size="sm"
+                value={historyType}
+                onValueChange={setHistoryType}
+                ariaLabel="按类型筛选订阅历史"
+                options={[
+                  { value: 'all', label: '全部' },
+                  { value: '电影', label: '电影' },
+                  { value: '电视剧', label: '剧集' },
+                ]}
+              />
               <span className="text-xs text-[var(--fg-muted)] tabular-nums">
                 共 {(historyQuery.data || []).length} 条记录
               </span>
@@ -1283,7 +1865,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                           src={item.poster}
                           alt={item.name}
                           loading="lazy"
-                          className="w-9 aspect-[2/3] rounded object-cover shrink-0 border border-[var(--mp-hairline)]"
+                          className="w-9 aspect-[2/3] rounded object-cover shrink-0 border border-[var(--mp-hairline)] mp-privacy-media"
                         />
                       ) : (
                         <div className="w-9 aspect-[2/3] rounded bg-[var(--tile-bg)] flex items-center justify-center shrink-0 text-[var(--fg-muted)]">
@@ -1324,7 +1906,7 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
                           ) : null}
                         </div>
                         <div className="flex items-center gap-2 text-[11px] text-[var(--fg-muted)] tabular-nums">
-                          {item.username && <span>用户：{item.username}</span>}
+                          {item.username && <span className="mp-privacy">用户：{item.username}</span>}
                           {item.date && <span>归档于 {item.date}</span>}
                         </div>
                       </div>
@@ -1412,28 +1994,19 @@ export default function SubscribePage({ defaultMediaType }: SubscribePageProps =
         }}
       />
 
-      {/* 统一应用内确认弹窗（彻底消除全部 window.confirm） */}
-      <Dialog open={Boolean(confirmDialog)} onOpenChange={open => (!open && !confirmBusy ? setConfirmDialog(null) : undefined)}>
-        <DialogContent size="sm">
-          <DialogHeader>
-            <DialogTitle>{confirmDialog?.title || '请确认'}</DialogTitle>
-            <DialogDescription>{confirmDialog?.description}</DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button variant="ghost" size="sm" disabled={confirmBusy} onClick={() => setConfirmDialog(null)}>
-              取消
-            </Button>
-            <Button
-              variant={confirmDialog?.danger ? 'danger' : 'primary'}
-              size="sm"
-              loading={confirmBusy}
-              onClick={() => void handleExecuteConfirm()}
-            >
-              {confirmDialog?.confirmLabel || '确认'}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {/* 统一高危操作确认弹窗（取消订阅 / 批量取消订阅 / 清空进度） */}
+      <DangerConfirmDialog
+        open={Boolean(confirmDialog)}
+        onOpenChange={open => {
+          if (!open && !confirmBusy) setConfirmDialog(null)
+        }}
+        title={confirmDialog?.title || '请确认操作'}
+        description={confirmDialog?.description}
+        impacts={confirmDialog?.impacts}
+        confirmText={confirmDialog?.confirmLabel || '确认'}
+        loading={confirmBusy}
+        onConfirm={handleExecuteConfirm}
+      />
     </div>
   )
 }

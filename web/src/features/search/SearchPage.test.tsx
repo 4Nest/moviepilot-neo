@@ -26,6 +26,7 @@ import { api } from '@/lib/api/client'
 import * as sseModule from '@/lib/api/sse'
 import { AppShell } from '@/app/AppShell'
 import { useAuthStore } from '@/stores/authStore'
+import { useUIStore } from '@/stores/uiStore'
 import { toast } from '@/design-system'
 import { MediaCard } from '@/features/discover/MediaCard'
 import MediaBrowsePage from '@/features/discover/MediaBrowsePage'
@@ -461,7 +462,7 @@ describe('SearchPage 1:1 复刻：清爽页头、双接口精准搜索、8 维�
 
     // 切换到过滤规则 Tab 并选择不过滤
     fireEvent.click(screen.getByRole('tab', { name: /过滤规则/ }))
-    fireEvent.click(screen.getByRole('button', { name: '不过滤' }))
+    fireEvent.click(screen.getByRole('radio', { name: '不过滤' }))
     fireEvent.click(screen.getByRole('button', { name: '开始搜索' }))
 
     await waitFor(() => {
@@ -1081,7 +1082,9 @@ describe('前端组 B 1:1 复刻行为回归：交互反转修复、站点图标
     const origScrollIntoView = Element.prototype.scrollIntoView
     Element.prototype.scrollIntoView = vi.fn()
     try {
-      fireEvent.click(screen.getByRole('combobox'))
+      const pageSizeTrigger = screen.getAllByRole('combobox').find(el => el.tagName === 'BUTTON')
+      expect(pageSizeTrigger).toBeTruthy()
+      fireEvent.click(pageSizeTrigger!)
       expect(await screen.findByRole('option', { name: '500 条/页' })).toBeInTheDocument()
       expect(screen.getByRole('option', { name: '1000 条/页' })).toBeInTheDocument()
       fireEvent.keyDown(document.activeElement || document.body, { key: 'Escape' })
@@ -1248,6 +1251,7 @@ describe('前端组 B 1:1 复刻行为回归：交互反转修复、站点图标
         expect(postSpy).toHaveBeenCalledWith(
           'media/scrape/local',
           expect.objectContaining({ path: '/media/Frieren.S01E01.mkv', storage: 'local' }),
+          expect.anything(),
         )
       })
       expect(postSpy).not.toHaveBeenCalledWith('transfer/manual', expect.anything())
@@ -1487,5 +1491,120 @@ describe('前端组 B 1:1 复刻行为回归：交互反转修复、站点图标
     } finally {
       useAuthStore.setState({ token: prevToken })
     }
+  })
+
+  it('Search 模块 P0/P1/P2 回归：SSE 报错渲染 QueryErrorState、TorrentCard 消除嵌套与隐私抑制、AddDownloadDialog 脏态拦截与批量部分失败重试', async () => {
+    // 1. SSE 报错且无结果时展示 QueryErrorState 而非「暂无搜索结果」
+    vi.spyOn(api, 'get').mockResolvedValue([])
+    vi.spyOn(sseModule, 'createFetchSSE').mockImplementation((_path, opts) => {
+      queueMicrotask(() => {
+        opts.onEvent({ event: 'error', data: JSON.stringify({ message: '索引器响应超时' }) })
+      })
+      return { close: vi.fn(), getLastEventId: () => undefined }
+    })
+    const rErr = renderSearchPage('/resource?keyword=Frieren&area=title')
+    expect(await screen.findByText('资源搜索失败')).toBeInTheDocument()
+    expect(screen.getByText('索引器响应超时')).toBeInTheDocument()
+    expect(screen.queryByText('暂无搜索结果')).not.toBeInTheDocument()
+    rErr.unmount()
+
+    // 2. TorrentCard 语义 article 容器 + 批量模式独立 checkbox 且禁用单卡下载 + 隐私态抑制原生 title
+    useUIStore.setState({ privacyMode: true })
+    try {
+      vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+        if (path === 'search/last') {
+          return [
+            {
+              media_info: { title: '葬送的芙莉莲' },
+              meta_info: { title: '葬送的芙莉莲', resource_pix: '1080p' },
+              torrent_info: {
+                site_name: 'PrivateSite',
+                title: 'Frieren.S01E01.1080p',
+                enclosure: 'https://priv.example/1.torrent',
+                size: 1024 * 1024 * 1024,
+                seeders: 50,
+                peers: 2,
+              },
+            },
+          ]
+        }
+        return []
+      })
+      const rCard = renderSearchPage('/resource')
+      const titleBtn = await screen.findByRole('button', { name: 'Frieren.S01E01.1080p' })
+      expect(titleBtn.className).toContain('mp-privacy')
+      expect(titleBtn.getAttribute('title')).toBeNull()
+      expect(titleBtn.closest('article')).toBeTruthy()
+
+      // 进入批量模式：独立 checkbox 出现且单卡下载按钮禁用
+      fireEvent.click(screen.getByRole('button', { name: '批量选择资源' }))
+      const cb = await screen.findByRole('checkbox', { name: /选择资源/ })
+      expect(cb).toHaveAttribute('aria-checked', 'false')
+      fireEvent.click(cb)
+      expect(cb).toHaveAttribute('aria-checked', 'true')
+      expect(screen.getByRole('button', { name: '下载' })).toBeDisabled()
+      rCard.unmount()
+    } finally {
+      useUIStore.setState({ privacyMode: false })
+    }
+
+    // 3. AddDownloadDialog 手动模式脏态拦截 + 预设批量部分失败保留失败项与原因并支持重试
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'download/clients') return [{ name: 'qBittorrent', default: true }]
+      return []
+    })
+    const onOpenChange = vi.fn()
+    const qc = makeQueryClient()
+    const rDirty = render(
+      <QueryClientProvider client={qc}>
+        <AddDownloadDialog open manualMode onOpenChange={onOpenChange} />
+      </QueryClientProvider>,
+    )
+    fireEvent.change(screen.getByLabelText('种子或磁力链接'), {
+      target: { value: 'magnet:?xt=urn:btih:abcdef123456' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(await screen.findByText('放弃未推送的下载配置？')).toBeInTheDocument()
+    expect(onOpenChange).not.toHaveBeenCalledWith(false)
+    fireEvent.click(screen.getByRole('button', { name: '放弃并关闭' }))
+    expect(onOpenChange).toHaveBeenCalledWith(false)
+    rDirty.unmount()
+
+    let batchCall = 0
+    vi.spyOn(api, 'post').mockImplementation(async () => {
+      batchCall += 1
+      if (batchCall === 1) return { success: true }
+      return { success: false, message: '种子已存在于队列' }
+    })
+    const batchClose = vi.fn()
+    const batchSuccess = vi.fn()
+    const qc2 = makeQueryClient()
+    const rBatch = render(
+      <QueryClientProvider client={qc2}>
+        <AddDownloadDialog
+          open
+          onOpenChange={batchClose}
+          onSuccess={batchSuccess}
+          items={[
+            {
+              meta_info: { title: '片A' },
+              media_info: { title: '片A' },
+              torrent_info: { title: 'Torrent-OK', enclosure: 'm1', size: 100, seeders: 10, peers: 1 },
+            },
+            {
+              meta_info: { title: '片B' },
+              media_info: { title: '片B' },
+              torrent_info: { title: 'Torrent-FAIL', enclosure: 'm2', size: 200, seeders: 5, peers: 1 },
+            },
+          ]}
+        />
+      </QueryClientProvider>,
+    )
+    fireEvent.click(screen.getByRole('button', { name: '批量开始下载 (2)' }))
+    expect(await screen.findByText('种子已存在于队列')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '重试失败项 (1)' })).toBeInTheDocument()
+    expect(batchClose).not.toHaveBeenCalledWith(false)
+    expect(batchSuccess).toHaveBeenCalledTimes(1)
+    rBatch.unmount()
   })
 })

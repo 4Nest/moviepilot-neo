@@ -56,8 +56,8 @@ export function MediaSourceBadge({
       className={cn(
         'pointer-events-none inline-flex items-center justify-center h-[20px] w-[20px] rounded-[6px] border',
         lightSurface
-          ? 'bg-[var(--bg-elevated)]/95 border-[var(--border-hairline)] shadow-[0_2px_6px_rgba(15,23,42,0.08)]'
-          : 'bg-[var(--media-pill-hover-bg)] border-white/14 shadow-[0_2px_6px_rgba(0,0,0,0.28)]',
+          ? 'bg-[var(--bg-elevated)]/95 border-[var(--border-hairline)]'
+          : 'bg-[var(--media-pill-hover-bg)] border-white/14',
         className,
       )}
     >
@@ -72,7 +72,10 @@ export function MediaSourceBadge({
         />
       ) : (
         <svg viewBox="0 0 24 24" className="h-[13.5px] w-[13.5px]" aria-hidden="true">
-          <path d="M9.7 4.2L3.2 19.8h3.7l1.2-3.2h4.7l1.2 3.2h3.7L11.2 4.2H9.7zm-.6 9.5l1.4-3.9 1.4 3.9H9.1z" fill="#ffffff" />
+          <path
+            d="M9.7 4.2L3.2 19.8h3.7l1.2-3.2h4.7l1.2 3.2h3.7L11.2 4.2H9.7zm-.6 9.5l1.4-3.9 1.4 3.9H9.1z"
+            fill={lightSurface ? 'var(--fg-primary)' : '#ffffff'}
+          />
           <path d="M15.4 5.4h3.2v11.5h3.2v2.9h-6.4V5.4z" fill="#02a9ff" />
         </svg>
       )}

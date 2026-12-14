@@ -104,11 +104,11 @@ describe('老 Neo 逐页对标审计 P0 + P1 清零回归验证', () => {
     fireEvent.change(screen.getByDisplayValue('/downloads/anime'), { target: { value: '' } })
     fireEvent.change(screen.getByDisplayValue('原备注'), { target: { value: '' } })
     fireEvent.click(await screen.findByRole('button', { name: '移除 Mikan' }))
+    // 优先级过滤规则组已提至「基本」Tab 紧凑多选 Combobox，支持点击芯片内移除按钮直接清空
+    fireEvent.click(await screen.findByRole('button', { name: '移除 番剧优选' }))
     fireEvent.click(screen.getByRole('tab', { name: /高级/ }))
     // 普通剧集/番剧不应显示「包含衍生内容变体」
     expect(screen.queryByText('包含衍生内容变体')).not.toBeInTheDocument()
-    // 优先级过滤规则组已升级为紧凑多选 Combobox，支持点击芯片内移除按钮直接清空
-    fireEvent.click(await screen.findByRole('button', { name: '移除 番剧优选' }))
     fireEvent.change(screen.getByDisplayValue('ANi|LoliHouse'), { target: { value: '' } })
     fireEvent.change(screen.getByDisplayValue('ANi'), { target: { value: '' } })
     fireEvent.change(screen.getByDisplayValue('CAM'), { target: { value: '' } })
@@ -260,14 +260,13 @@ describe('老 Neo 逐页对标审计 P0 + P1 清零回归验证', () => {
     expect(await screen.findByText('/动漫/ep01.mkv')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: /^整理$/ }))
     expect(await screen.findByRole('heading', { name: '手动整理' })).toBeInTheDocument()
-    // 单文件模式已去除重复的「预览重命名」按钮，点击「执行整理」验证 dest_root 与无 target_path 契约
+    // 单文件模式已去除重复的「预览重命名」按钮，默认自动按系统目录规则整理（不强塞 dest_root 且无 target_path）
     expect(screen.queryByRole('button', { name: '预览重命名' })).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '执行整理' }))
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith(
         'transfer/manual',
         expect.objectContaining({
-          dest_root: '/media',
           src_storage: 'u115',
           fileitems: [expect.objectContaining({ path: '/动漫/ep01.mkv', fileid: 'fid-1' })],
         }),
@@ -275,10 +274,12 @@ describe('老 Neo 逐页对标审计 P0 + P1 清零回归验证', () => {
     })
     const transferCall = postSpy.mock.calls.find(c => c[0] === 'transfer/manual')
     expect(transferCall?.[1]).not.toHaveProperty('target_path')
+    expect((transferCall?.[1] as Record<string, unknown>)?.dest_root).toBeFalsy()
   })
 
   it('4. 站点管理单站刷新调 site/userdata/refresh 且兼容 auth 结构；设置中心 CookieCloud 双键分离、测试调 download/test、ScrapingSwitchs 回显', async () => {
     const postSpy = vi.spyOn(api, 'post').mockResolvedValue({ success: true })
+    const putSpy = vi.spyOn(api, 'put').mockResolvedValue({ success: true })
     const getSpy = vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
       if (path === 'site/') {
         return [{ id: 12, name: '观众', domain: 'audiences.me', url: 'https://audiences.me', is_active: true, note: { cookiecloud_blacklist: false } }]
@@ -315,21 +316,31 @@ describe('老 Neo 逐页对标审计 P0 + P1 清零回归验证', () => {
     })
     const errSpy = vi.spyOn(toast, 'error')
 
-    // 4a. SitesPage 单站刷新 & 黑名单开关 + 站点配置 Tab（CookieCloud 双键分离 + 立即复验）
+    // 4a. SitesPage 单站同步数据（收口至卡片更多菜单）& 黑名单纳入草稿随保存提交 + 站点配置 Tab（CookieCloud 双键分离 + 立即复验）
     const { unmount } = renderWithRouter(<SitesPage />, ['/sites'])
     expect(await screen.findByText('观众')).toBeInTheDocument()
-    fireEvent.click(screen.getByTitle('刷新站点数据'))
+    const siteMoreBtn = screen.getByRole('button', { name: '观众 更多操作' })
+    fireEvent.keyDown(siteMoreBtn, { key: 'Enter' })
+    fireEvent.click(await screen.findByRole('menuitem', { name: /同步数据/ }))
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith('site/userdata/refresh', { domain: 'audiences.me' })
     })
     fireEvent.click(screen.getByTitle('编辑站点'))
     expect(await screen.findByText('CookieCloud 黑名单')).toBeInTheDocument()
-    const switches = screen.getAllByRole('switch')
-    fireEvent.click(switches[switches.length - 1])
+    const blacklistSwitch = screen.getByRole('switch', { name: 'CookieCloud 黑名单' })
+    fireEvent.click(blacklistSwitch)
+    // 黑名单纳入草稿，拨动开关尚未写库，点击「保存」后随 PUT site/ 原子落库
+    expect(postSpy).not.toHaveBeenCalledWith('site/12/cookiecloud-blacklist', { blacklist: true })
+    fireEvent.click(screen.getByRole('button', { name: /^保存$/ }))
     await waitFor(() => {
-      expect(postSpy).toHaveBeenCalledWith('site/12/cookiecloud-blacklist', { blacklist: true })
+      expect(putSpy).toHaveBeenCalledWith(
+        'site/',
+        expect.objectContaining({
+          id: 12,
+          note: expect.objectContaining({ cookiecloud_blacklist: true }),
+        }),
+      )
     })
-    fireEvent.click(screen.getByRole('button', { name: '取消' }))
 
     // 切到「站点配置」Tab：验证 CookieCloud 双键分离 + 认证复验调 site/auth/reverify
     fireEvent.click(screen.getByRole('tab', { name: /站点配置/ }))

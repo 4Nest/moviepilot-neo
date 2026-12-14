@@ -1,7 +1,9 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useId, useRef, useState } from 'react'
 import {
   Activity,
+  ArrowDown,
   ArrowRight,
+  ArrowUp,
   Bell,
   ChevronDown,
   ChevronRight,
@@ -24,7 +26,19 @@ import {
   Tv,
   X,
 } from 'lucide-react'
-import { Badge, Button, Input, Label, Popover, PopoverContent, PopoverTrigger, Select, Switch, cn } from '@/design-system'
+import {
+  Badge,
+  Button,
+  InlineNote,
+  Input,
+  Label,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+  Select,
+  Switch,
+  cn,
+} from '@/design-system'
 import {
   DOWNLOADER_TYPE_META,
   MEDIASERVER_TYPE_META,
@@ -149,7 +163,7 @@ export function SettingSectionCard({
           </div>
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5 truncate">
+              <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5 truncate">
                 {title}
               </h2>
               {help && <FieldHelpTip label={help.label || title} summary={help.summary} recommended={help.recommended} />}
@@ -211,7 +225,7 @@ export function SettingSwitchTile({
     >
       <div className="min-w-0">
         <div className="flex items-center gap-1.5 min-w-0">
-          <span className="text-[12.5px] font-medium text-[var(--fg-primary)] leading-4 truncate">{label}</span>
+          <span className="text-[13px] font-medium text-[var(--fg-primary)] leading-4 truncate">{label}</span>
           {help && <FieldHelpTip label={help.label || label} summary={help.summary} recommended={help.recommended} />}
           {instant && (
             <span className="px-1.5 py-0.5 rounded bg-[var(--status-ok-soft)] text-[var(--status-ok)] text-[11px] font-medium leading-none shrink-0">
@@ -264,6 +278,10 @@ export interface CardDragProps {
   draggable?: boolean
   isDragging?: boolean
   isDragOver?: boolean
+  canMoveUp?: boolean
+  canMoveDown?: boolean
+  onMoveUp?: () => void
+  onMoveDown?: () => void
   onDragStart?: (e: React.DragEvent<HTMLDivElement>) => void
   onDragOver?: (e: React.DragEvent<HTMLDivElement>) => void
   onDragLeave?: (e: React.DragEvent<HTMLDivElement>) => void
@@ -297,13 +315,14 @@ function InstanceCardShell({
       onDragEnd={dragProps?.onDragEnd}
       onClick={onClick}
       onKeyDown={e => {
+        if (e.target !== e.currentTarget) return
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault()
           onClick()
         }
       }}
       className={cn(
-        'mp-tile group relative min-h-[66px] px-3.5 py-3 cursor-pointer overflow-hidden flex flex-col justify-center',
+        'mp-tile group relative min-h-[66px] px-3.5 py-3 cursor-pointer overflow-hidden flex flex-col justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
         disabledVisual && 'opacity-70',
         dragProps?.isDragging && 'opacity-45 scale-[0.99]',
         dragProps?.isDragOver && 'is-selected ring-2 ring-[var(--accent-primary)]/40',
@@ -330,16 +349,20 @@ function DragHandleIcon({ visible }: { visible?: boolean }) {
 
 function CardIconAction({
   title,
+  ariaLabel,
   onClick,
   danger,
   loading,
+  disabled,
   alwaysVisible,
   children,
 }: {
   title: string
+  ariaLabel?: string
   onClick: () => void
   danger?: boolean
   loading?: boolean
+  disabled?: boolean
   alwaysVisible?: boolean
   children: React.ReactNode
 }) {
@@ -347,14 +370,14 @@ function CardIconAction({
     <button
       type="button"
       title={title}
-      aria-label={title}
-      disabled={loading}
+      aria-label={ariaLabel || title}
+      disabled={loading || disabled}
       onClick={e => {
         e.stopPropagation()
         onClick()
       }}
       className={cn(
-        'mp-touch-target h-[26px] w-[26px] rounded-md flex items-center justify-center transition-all cursor-pointer disabled:opacity-50',
+        'mp-touch-target h-[26px] w-[26px] rounded-md flex items-center justify-center transition-all cursor-pointer disabled:opacity-35 disabled:pointer-events-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
         alwaysVisible
           ? 'opacity-100'
           : 'opacity-100 [@media(hover:hover)]:opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:group-focus-within:opacity-100 [@media(hover:hover)]:focus-visible:opacity-100',
@@ -365,6 +388,35 @@ function CardIconAction({
     >
       {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : children}
     </button>
+  )
+}
+
+function CardMoveActions({ label, dragProps }: { label: string; dragProps?: CardDragProps }) {
+  if (!dragProps || (!dragProps.onMoveUp && !dragProps.onMoveDown)) return null
+  if (!dragProps.canMoveUp && !dragProps.canMoveDown) return null
+  return (
+    <>
+      {dragProps.onMoveUp && (
+        <CardIconAction
+          title={`上移 ${label}`}
+          ariaLabel={`上移 ${label}`}
+          disabled={!dragProps.canMoveUp}
+          onClick={dragProps.onMoveUp}
+        >
+          <ArrowUp className="h-3.5 w-3.5" />
+        </CardIconAction>
+      )}
+      {dragProps.onMoveDown && (
+        <CardIconAction
+          title={`下移 ${label}`}
+          ariaLabel={`下移 ${label}`}
+          disabled={!dragProps.canMoveDown}
+          onClick={dragProps.onMoveDown}
+        >
+          <ArrowDown className="h-3.5 w-3.5" />
+        </CardIconAction>
+      )}
+    </>
   )
 }
 
@@ -437,6 +489,7 @@ export function DownloaderCard({
             </div>
 
             <div className="flex items-center gap-0.5 shrink-0">
+              <CardMoveActions label={`下载器 ${downloader.name}`} dragProps={dragProps} />
               {onTest && (
                 <CardIconAction title="连通测活" loading={testing} onClick={onTest}>
                   <Activity className="h-3.5 w-3.5" />
@@ -450,7 +503,7 @@ export function DownloaderCard({
 
           <div
             className={cn(
-              'mt-1 flex items-center gap-x-1.5 gap-y-0.5 text-[11.5px] text-[var(--fg-muted)] min-w-0',
+              'mt-1 flex items-center gap-x-1.5 gap-y-0.5 text-[11px] text-[var(--fg-muted)] min-w-0',
               enabled && stats && (stats.upload_speed || stats.download_speed) ? 'flex-wrap' : 'truncate',
             )}
           >
@@ -470,7 +523,7 @@ export function DownloaderCard({
                 <span className={cn('truncate text-[11px] mp-privacy', host && 'font-mono')}>{host || (enabled ? '待填写地址' : '未启用')}</span>
               </>
             )}
-            {hasSecret && <Lock className="h-2.5 w-2.5 shrink-0 opacity-75" aria-label="凭据已掩码" />}
+            {hasSecret && <Lock className="h-2.5 w-2.5 shrink-0 opacity-75" aria-label="已配置凭据" />}
           </div>
         </div>
       </div>
@@ -536,6 +589,7 @@ export function MediaServerCard({
             </div>
 
             <div className="flex items-center gap-0.5 shrink-0">
+              <CardMoveActions label={`媒体服务器 ${server.name}`} dragProps={dragProps} />
               {onRefresh && enabled && (
                 <CardIconAction title="触发媒体库刷新" loading={refreshing} onClick={onRefresh}>
                   <RefreshCw className="h-3.5 w-3.5" />
@@ -547,11 +601,11 @@ export function MediaServerCard({
             </div>
           </div>
 
-          <div className="mt-1 flex items-center gap-1.5 text-[11.5px] text-[var(--fg-muted)] truncate">
+          <div className="mt-1 flex items-center gap-1.5 text-[11px] text-[var(--fg-muted)] truncate">
             <span className="shrink-0">{meta.label}</span>
             <span>·</span>
             <span className={cn('truncate text-[11px] mp-privacy', host && 'font-mono')}>{host || (enabled ? '待填写地址' : '未启用')}</span>
-            {hasSecret && <Lock className="h-2.5 w-2.5 shrink-0 opacity-75" aria-label="API Key 已掩码" />}
+            {hasSecret && <Lock className="h-2.5 w-2.5 shrink-0 opacity-75" aria-label="已配置 API Key" />}
           </div>
         </div>
       </div>
@@ -640,6 +694,7 @@ export function StorageCard({
             </div>
 
             <div className="flex items-center gap-0.5 shrink-0">
+              <CardMoveActions label={`存储 ${storage.name}`} dragProps={dragProps} />
               {!isLocal && (
                 <CardIconAction title="删除存储" danger onClick={onDelete}>
                   <Trash2 className="h-3.5 w-3.5" />
@@ -648,7 +703,7 @@ export function StorageCard({
             </div>
           </div>
 
-          <div className="mt-1 flex items-center gap-1.5 text-[11.5px] text-[var(--fg-muted)] truncate">
+          <div className="mt-1 flex items-center gap-1.5 text-[11px] text-[var(--fg-muted)] truncate">
             {total > 0 ? (
               <span className="tabular-nums text-[var(--fg-secondary)] truncate">
                 {typeKey === 'u115' && account?.user_name ? <span className="mp-privacy">{account.user_name}</span> : null}
@@ -728,6 +783,7 @@ export function NotificationChannelCard({
             </div>
 
             <div className="flex items-center gap-0.5 shrink-0">
+              <CardMoveActions label={`通知渠道 ${channel.name}`} dragProps={dragProps} />
               <CardIconAction title="发送测试消息" loading={testing} alwaysVisible onClick={onTest}>
                 <Send className="h-3.5 w-3.5" />
               </CardIconAction>
@@ -737,7 +793,7 @@ export function NotificationChannelCard({
             </div>
           </div>
 
-          <div className="mt-1 flex items-center gap-1.5 text-[11.5px] text-[var(--fg-muted)] truncate">
+          <div className="mt-1 flex items-center gap-1.5 text-[11px] text-[var(--fg-muted)] truncate">
             <span>{meta.label}</span>
             <span>·</span>
             <span>{enabled ? '已启用' : '未启用'}</span>
@@ -839,6 +895,7 @@ export function FilterRuleGroupCard({
             </div>
 
             <div className="flex items-center gap-0.5 shrink-0">
+              <CardMoveActions label={`规则组 ${profile.name}`} dragProps={dragProps} />
               <CardIconAction title="删除规则组" danger onClick={onDelete}>
                 <Trash2 className="h-3.5 w-3.5" />
               </CardIconAction>
@@ -846,7 +903,7 @@ export function FilterRuleGroupCard({
           </div>
 
           {tierChain && (
-            <div className="mt-1 text-[11.5px] text-[var(--fg-secondary)] truncate" title={tierChain}>
+            <div className="mt-1 text-[11px] text-[var(--fg-secondary)] truncate" title={tierChain}>
               {tierChain}
               {!isPreFilter && tierCount > 3 ? ` 等 ${tierCount} 档` : ''}
             </div>
@@ -945,7 +1002,7 @@ export function CustomRuleCard({
             </div>
           </div>
 
-          <div className="mt-1 text-[11.5px] font-mono text-[var(--fg-muted)] truncate" title={exprSummary}>
+          <div className="mt-1 text-[11px] font-mono text-[var(--fg-muted)] truncate" title={exprSummary}>
             {exprSummary}
           </div>
         </div>
@@ -964,7 +1021,9 @@ export function DirectoryCard({
   storages,
   defaultExpanded = false,
   saving = false,
+  resetVersion = 0,
   dragProps,
+  onDirtyChange,
   onSave,
   onDelete,
 }: {
@@ -973,12 +1032,18 @@ export function DirectoryCard({
   storages: StorageConf[]
   defaultExpanded?: boolean
   saving?: boolean
+  resetVersion?: number
   dragProps?: CardDragProps
-  onSave: (next: TransferDirectoryConf) => void
+  onDirtyChange?: (dirty: boolean, draft: TransferDirectoryConf) => void
+  onSave: (next: TransferDirectoryConf) => Promise<boolean> | boolean
   onDelete: () => void
 }) {
+  const uid = useId()
   const [expanded, setExpanded] = useState(defaultExpanded)
   const [draft, setDraft] = useState<TransferDirectoryConf>(() => structuredClone(directory))
+  const [submitting, setSubmitting] = useState(false)
+  const onDirtyChangeRef = useRef(onDirtyChange)
+  onDirtyChangeRef.current = onDirtyChange
 
   useEffect(() => {
     if (!expanded) {
@@ -986,7 +1051,25 @@ export function DirectoryCard({
     }
   }, [directory, expanded])
 
+  useEffect(() => {
+    if (resetVersion > 0) {
+      setDraft(structuredClone(directory))
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resetVersion])
+
   const isDirty = JSON.stringify(draft) !== JSON.stringify(directory)
+
+  useEffect(() => {
+    onDirtyChangeRef.current?.(isDirty, draft)
+  }, [isDirty, draft])
+
+  useEffect(() => {
+    return () => {
+      onDirtyChangeRef.current?.(false, directory)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   const storageOptions = (storages.length > 0
     ? storages
@@ -1013,6 +1096,44 @@ export function DirectoryCard({
     setDraft(prev => ({ ...prev, [key]: value }))
   }
 
+  // 实时路径与跨存储策略预警
+  const normalizePath = (p?: string) => (p || '').trim().replace(/\/+$/, '') || ''
+  const srcStorage = (draft.storage || 'local').toLowerCase()
+  const dstStorage = (draft.library_storage || 'local').toLowerCase()
+  const srcPath = normalizePath(draft.download_path)
+  const dstPath = normalizePath(draft.library_path)
+  const needsOrganize = Boolean(draft.monitor_type)
+  const warnings: string[] = []
+  if (!srcPath) {
+    warnings.push('源目录路径为空，自动整理与监控将无法定位源文件。')
+  }
+  if (needsOrganize && !dstPath) {
+    warnings.push('已开启整理触发，但目标媒体库路径为空，入库将无法完成。')
+  }
+  if (needsOrganize && srcPath && dstPath && srcStorage === dstStorage && srcPath === dstPath) {
+    warnings.push('源目录路径与目标媒体库路径相同，可能引发重复扫描或覆盖风险。')
+  }
+  if (needsOrganize && srcStorage !== dstStorage && (draft.transfer_type === 'link' || draft.transfer_type === 'move')) {
+    warnings.push(
+      draft.transfer_type === 'link'
+        ? '跨存储（源存储与目标存储不同）不支持硬链接，请改选「复制」或「移动」。'
+        : '跨存储选择「移动」会在传输完成后删除源文件，若需继续保种请改选「复制」。',
+    )
+  }
+
+  const handleSaveClick = async () => {
+    if (saving || submitting) return
+    setSubmitting(true)
+    try {
+      const ok = await onSave(draft)
+      if (ok) {
+        setExpanded(false)
+      }
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
   return (
     <div
       draggable={!expanded && Boolean(dragProps?.draggable)}
@@ -1034,14 +1155,16 @@ export function DirectoryCard({
       <div
         role="button"
         tabIndex={0}
+        aria-expanded={expanded}
         onClick={() => setExpanded(v => !v)}
         onKeyDown={e => {
+          if (e.target !== e.currentTarget) return
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault()
             setExpanded(v => !v)
           }
         }}
-        className="px-3.5 py-2.5 grid grid-cols-1 lg:grid-cols-[minmax(200px,240px)_1fr_auto_auto] items-center gap-2.5 sm:gap-3 cursor-pointer select-none"
+        className="px-3.5 py-2.5 grid grid-cols-1 lg:grid-cols-[minmax(200px,240px)_1fr_auto_auto] items-center gap-2.5 sm:gap-3 cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent-primary)]/40"
       >
         <div className="flex items-center gap-2.5 min-w-0">
           {!expanded && dragProps?.draggable && (
@@ -1077,7 +1200,7 @@ export function DirectoryCard({
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] shrink-0">
             {resolveStorageName(draft.storage)}
           </span>
-          <span className="font-mono text-[11.5px] text-[var(--fg-primary)] truncate" title={draft.download_path}>
+          <span className="font-mono text-xs text-[var(--fg-primary)] truncate" title={draft.download_path}>
             {draft.download_path || '/downloads'}
           </span>
           {draft.monitor_type && (
@@ -1086,7 +1209,7 @@ export function DirectoryCard({
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] shrink-0">
                 {resolveStorageName(draft.library_storage)}
               </span>
-              <span className="font-mono text-[11.5px] text-[var(--fg-primary)] truncate" title={draft.library_path}>
+              <span className="font-mono text-xs text-[var(--fg-primary)] truncate" title={draft.library_path}>
                 {draft.library_path || '/media'}
               </span>
             </>
@@ -1101,11 +1224,39 @@ export function DirectoryCard({
 
         {/* 尾操作 */}
         <div className="flex items-center justify-end gap-1 shrink-0" onClick={e => e.stopPropagation()}>
+          {(dragProps?.onMoveUp || dragProps?.onMoveDown) && (dragProps.canMoveUp || dragProps.canMoveDown) && (
+            <>
+              {dragProps.onMoveUp && (
+                <button
+                  type="button"
+                  disabled={!dragProps.canMoveUp}
+                  onClick={dragProps.onMoveUp}
+                  title={`上移目录 ${draft.name || `#${index + 1}`}`}
+                  aria-label={`上移目录 ${draft.name || `#${index + 1}`}`}
+                  className="h-7 w-7 mp-touch-target rounded-md flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-bg)] hover:text-[var(--fg-primary)] disabled:opacity-35 disabled:pointer-events-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40"
+                >
+                  <ArrowUp className="h-3.5 w-3.5" />
+                </button>
+              )}
+              {dragProps.onMoveDown && (
+                <button
+                  type="button"
+                  disabled={!dragProps.canMoveDown}
+                  onClick={dragProps.onMoveDown}
+                  title={`下移目录 ${draft.name || `#${index + 1}`}`}
+                  aria-label={`下移目录 ${draft.name || `#${index + 1}`}`}
+                  className="h-7 w-7 mp-touch-target rounded-md flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-bg)] hover:text-[var(--fg-primary)] disabled:opacity-35 disabled:pointer-events-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40"
+                >
+                  <ArrowDown className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </>
+          )}
           <button
             type="button"
             onClick={() => setExpanded(v => !v)}
             aria-label={expanded ? '收起目录配置' : '展开目录配置'}
-            className="h-7 w-7 rounded-md flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-bg)] hover:text-[var(--fg-primary)] cursor-pointer"
+            className="h-7 w-7 mp-touch-target rounded-md flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--tile-bg)] hover:text-[var(--fg-primary)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40"
           >
             {expanded ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
           </button>
@@ -1114,7 +1265,7 @@ export function DirectoryCard({
             onClick={onDelete}
             title="删除目录配置"
             aria-label="删除目录配置"
-            className="h-7 w-7 rounded-md flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--status-err)] hover:bg-[var(--status-err-soft)] cursor-pointer"
+            className="h-7 w-7 mp-touch-target rounded-md flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--status-err)] hover:bg-[var(--status-err-soft)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40"
           >
             <Trash2 className="h-3.5 w-3.5" />
           </button>
@@ -1135,8 +1286,9 @@ export function DirectoryCard({
               />
             </div>
             <div>
-              <Label>适用媒体类型</Label>
+              <Label htmlFor={`${uid}-media-type`}>适用媒体类型</Label>
               <Select
+                id={`${uid}-media-type`}
                 value={draft.media_type || ''}
                 onValueChange={v => updateDraft('media_type', v)}
                 options={[
@@ -1163,16 +1315,18 @@ export function DirectoryCard({
               <div className="text-xs font-semibold text-[var(--fg-primary)]">源目录与触发方式</div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <Label>源存储</Label>
+                  <Label htmlFor={`${uid}-storage`}>源存储</Label>
                   <Select
+                    id={`${uid}-storage`}
                     value={draft.storage || 'local'}
                     onValueChange={v => updateDraft('storage', v)}
                     options={storageOptions}
                   />
                 </div>
                 <div>
-                  <Label>自动整理触发</Label>
+                  <Label htmlFor={`${uid}-monitor-type`}>自动整理触发</Label>
                   <Select
+                    id={`${uid}-monitor-type`}
                     value={draft.monitor_type ?? 'downloader'}
                     onValueChange={v => updateDraft('monitor_type', v)}
                     options={[
@@ -1194,8 +1348,9 @@ export function DirectoryCard({
                   />
                 </div>
                 <div>
-                  <Label>整理方式</Label>
+                  <Label htmlFor={`${uid}-transfer-type`}>整理方式</Label>
                   <Select
+                    id={`${uid}-transfer-type`}
                     value={draft.transfer_type || 'link'}
                     onValueChange={v => updateDraft('transfer_type', v)}
                     options={[
@@ -1207,8 +1362,9 @@ export function DirectoryCard({
                   />
                 </div>
                 <div>
-                  <Label>覆盖模式</Label>
+                  <Label htmlFor={`${uid}-overwrite-mode`}>覆盖模式</Label>
                   <Select
+                    id={`${uid}-overwrite-mode`}
                     value={draft.overwrite_mode || 'size'}
                     onValueChange={v => updateDraft('overwrite_mode', v)}
                     options={[
@@ -1227,16 +1383,18 @@ export function DirectoryCard({
               <div className="text-xs font-semibold text-[var(--fg-primary)]">目标媒体库与入库行为</div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <Label>目标存储</Label>
+                  <Label htmlFor={`${uid}-library-storage`}>目标存储</Label>
                   <Select
+                    id={`${uid}-library-storage`}
                     value={draft.library_storage || 'local'}
                     onValueChange={v => updateDraft('library_storage', v)}
                     options={storageOptions}
                   />
                 </div>
                 <div>
-                  <Label>监控模式</Label>
+                  <Label htmlFor={`${uid}-monitor-mode`}>监控模式</Label>
                   <Select
+                    id={`${uid}-monitor-mode`}
                     value={draft.monitor_mode || 'fast'}
                     onValueChange={v => updateDraft('monitor_mode', v)}
                     options={[
@@ -1294,10 +1452,21 @@ export function DirectoryCard({
             </div>
           </div>
 
+          {warnings.length > 0 && (
+            <InlineNote tone="warn" role="alert">
+              <div className="space-y-0.5">
+                {warnings.map((msg, i) => (
+                  <div key={i}>{msg}</div>
+                ))}
+              </div>
+            </InlineNote>
+          )}
+
           <div className="flex items-center justify-end gap-2 pt-1">
             <Button
               size="sm"
               variant="ghost"
+              disabled={saving || submitting}
               onClick={() => {
                 setDraft(structuredClone(directory))
                 setExpanded(false)
@@ -1307,12 +1476,9 @@ export function DirectoryCard({
             </Button>
             <Button
               size="sm"
-              variant="secondary"
-              loading={saving}
-              onClick={() => {
-                onSave(draft)
-                setExpanded(false)
-              }}
+              variant={isDirty ? 'primary' : 'secondary'}
+              loading={saving || submitting}
+              onClick={() => void handleSaveClick()}
             >
               <Save className="h-3.5 w-3.5" /> 保存目录
             </Button>

@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Check,
+  ChevronDown,
+  ChevronRight,
   Cloud,
   Cookie,
   Copy,
@@ -20,6 +22,7 @@ import {
   Settings,
   ShieldAlert,
   ShieldCheck,
+  Square,
   Trash2,
   Upload,
   Zap,
@@ -28,6 +31,7 @@ import {
   Badge,
   Button,
   Checkbox,
+  Collapsible,
   DangerConfirmDialog,
   EmptyState,
   HeaderTab,
@@ -35,7 +39,9 @@ import {
   Label,
   NumberInput,
   ProgressBar,
+  QueryErrorState,
   Select,
+  Skeleton,
   StatusDot,
   Switch,
   Textarea,
@@ -295,6 +301,7 @@ function countDiffKeys<T extends Record<string, any>>(a: T, b: T): number {
 }
 
 export default function CloudWorkbenchPage() {
+  const formId = useId()
   const queryClient = useQueryClient()
   const openLogModal = useUIStore(s => s.openLogModal)
   const location = useLocation()
@@ -340,6 +347,32 @@ export default function CloudWorkbenchPage() {
   const [strmPolicy, setStrmPolicy] = useState<StrmPolicyForm>(DEFAULT_STRM_POLICY)
   const [strmBaseline, setStrmBaseline] = useState<StrmPolicyForm>(DEFAULT_STRM_POLICY)
   const [strmOutputPickerOpen, setStrmOutputPickerOpen] = useState(false)
+  const [rewriteConfirmOpen, setRewriteConfirmOpen] = useState(false)
+  const [uploadAdvancedOpen, setUploadAdvancedOpen] = useState(false)
+
+  // 表单水合守卫与最新服务端基线快照（防止后台 refetch 覆写未保存草稿）
+  const rateHydratedRef = useRef(false)
+  const strmHydratedRef = useRef(false)
+  const neoWarpHydratedRef = useRef(false)
+  const uploadHydratedRef = useRef(false)
+  const latestRateServerRef = useRef<Cloud115RateForm | null>(null)
+  const latestStrmServerRef = useRef<StrmPolicyForm | null>(null)
+  const latestNeoWarpServerRef = useRef<NeoWarpConfigForm | null>(null)
+  const latestUploadServerRef = useRef<Cloud115UploadPolicyForm | null>(null)
+  const rateDirtyRef = useRef(0)
+  const strmDirtyRef = useRef(0)
+  const neoWarpDirtyRef = useRef(0)
+  const uploadDirtyRef = useRef(0)
+
+  // STRM 模板输入框 Ref（用于变量芯片在光标处精准插入）与存量转换中止控制器
+  const strmTemplateInputRef = useRef<HTMLInputElement | null>(null)
+  const rewriteAbortRef = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    return () => {
+      rewriteAbortRef.current?.abort()
+    }
+  }, [])
 
   const guardQ = useQuery({
     queryKey: ['cloud', 'guard'],
@@ -440,12 +473,20 @@ export default function CloudWorkbenchPage() {
 
   useEffect(() => {
     if (rateConfigQ.data?.form) {
-      setRateForm(rateConfigQ.data.form)
-      setRateBaseline(rateConfigQ.data.form)
+      latestRateServerRef.current = rateConfigQ.data.form
+      if (rateDirtyRef.current === 0) {
+        setRateForm(rateConfigQ.data.form)
+        setRateBaseline(rateConfigQ.data.form)
+        rateHydratedRef.current = true
+      }
     }
     if (rateConfigQ.data?.strmPolicy) {
-      setStrmPolicy(rateConfigQ.data.strmPolicy)
-      setStrmBaseline(rateConfigQ.data.strmPolicy)
+      latestStrmServerRef.current = rateConfigQ.data.strmPolicy
+      if (strmDirtyRef.current === 0) {
+        setStrmPolicy(rateConfigQ.data.strmPolicy)
+        setStrmBaseline(rateConfigQ.data.strmPolicy)
+        strmHydratedRef.current = true
+      }
     }
   }, [rateConfigQ.data])
 
@@ -532,8 +573,12 @@ export default function CloudWorkbenchPage() {
 
   useEffect(() => {
     if (neoWarpConfigQ.data?.form) {
-      setNeoWarpForm(neoWarpConfigQ.data.form)
-      setNeoWarpBaseline(neoWarpConfigQ.data.form)
+      latestNeoWarpServerRef.current = neoWarpConfigQ.data.form
+      if (neoWarpDirtyRef.current === 0) {
+        setNeoWarpForm(neoWarpConfigQ.data.form)
+        setNeoWarpBaseline(neoWarpConfigQ.data.form)
+        neoWarpHydratedRef.current = true
+      }
     }
   }, [neoWarpConfigQ.data])
 
@@ -573,8 +618,12 @@ export default function CloudWorkbenchPage() {
       upload_retry_interval:
         typeof d.upload_retry_interval === 'number' ? d.upload_retry_interval : DEFAULT_UPLOAD_POLICY.upload_retry_interval,
     }
-    setUploadPolicy(merged)
-    setUploadPolicyBaseline(merged)
+    latestUploadServerRef.current = merged
+    if (uploadDirtyRef.current === 0) {
+      setUploadPolicy(merged)
+      setUploadPolicyBaseline(merged)
+      uploadHydratedRef.current = true
+    }
   }, [uploadPolicyQ.data])
 
   const warpQ = useQuery({
@@ -663,6 +712,7 @@ export default function CloudWorkbenchPage() {
     },
     onSuccess: () => {
       setRateBaseline(rateForm)
+      latestRateServerRef.current = rateForm
       toast.success('115 速率与风控参数已保存')
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'u115-rate-config'] })
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'guard'] })
@@ -680,6 +730,7 @@ export default function CloudWorkbenchPage() {
     },
     onSuccess: res => {
       setUploadPolicyBaseline(uploadPolicy)
+      latestUploadServerRef.current = uploadPolicy
       toast.success(res?.message || '115 秒传与上传策略已保存并生效')
       void queryClient.invalidateQueries({ queryKey: ['cloud115', 'upload-policy'] })
     },
@@ -721,6 +772,7 @@ export default function CloudWorkbenchPage() {
     },
     onSuccess: () => {
       setNeoWarpBaseline(neoWarpForm)
+      latestNeoWarpServerRef.current = neoWarpForm
       toast.success('Neo-Warp 302 反代配置已保存')
       void queryClient.invalidateQueries({ queryKey: ['mediaproxy'] })
     },
@@ -740,20 +792,28 @@ export default function CloudWorkbenchPage() {
     queryKey: ['cloud', 'strm', 'preview', strmPolicy.strm_url_template],
     queryFn: async () => {
       const res: any = await api.get('cloud/strm/overview', { template: strmPolicy.strm_url_template })
-      return String(res?.data?.sample_strm_url || res?.sample_strm_url || '')
+      return {
+        sampleUrl: String(res?.data?.sample_strm_url || res?.sample_strm_url || ''),
+        totalStrm: Number(res?.data?.total_strm ?? res?.total_strm ?? 0) || 0,
+      }
     },
     enabled: activeTab === 'settings' || activeTab === 'strm',
   })
 
   useEffect(() => {
-    if (typeof strmPreviewQ.data === 'string' && strmPreviewQ.data) {
-      setStrmDraftPreview(strmPreviewQ.data)
+    if (typeof strmPreviewQ.data?.sampleUrl === 'string' && strmPreviewQ.data.sampleUrl) {
+      setStrmDraftPreview(strmPreviewQ.data.sampleUrl)
     }
   }, [strmPreviewQ.data])
 
+  const strmOverviewTotal = strmPreviewQ.data?.totalStrm ?? 0
+
   const rewriteStrmMut = useMutation({
-    mutationFn: () =>
-      api.post<{
+    mutationFn: () => {
+      rewriteAbortRef.current?.abort()
+      const controller = new AbortController()
+      rewriteAbortRef.current = controller
+      return api.post<{
         success?: boolean
         message?: string
         data?: {
@@ -767,10 +827,15 @@ export default function CloudWorkbenchPage() {
           }
           sample_strm_url?: string
         }
-      }>('cloud/strm/rewrite', {
-        save_template: true,
-        strm_url_template: strmPolicy.strm_url_template,
-      }),
+      }>(
+        'cloud/strm/rewrite',
+        {
+          save_template: true,
+          strm_url_template: strmPolicy.strm_url_template,
+        },
+        { signal: controller.signal },
+      )
+    },
     onSuccess: res => {
       const errMsg = getApiFailureMessage(res, '批量转换存量 STRM 失败')
       if (errMsg) {
@@ -780,12 +845,54 @@ export default function CloudWorkbenchPage() {
       if (res?.data?.stats) setStrmRewriteResult(res.data.stats)
       if (res?.data?.sample_strm_url) setStrmDraftPreview(res.data.sample_strm_url)
       setStrmBaseline(strmPolicy)
+      latestStrmServerRef.current = strmPolicy
       toast.success(res?.message || '存量 STRM 格式转换已完成（已保持修改时间不变）')
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'u115-rate-config'] })
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'strm'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '转换失败'),
+    onError: err => {
+      if (err instanceof Error && err.name === 'AbortError') {
+        toast.info('已中止存量 STRM 格式转换（已写入文件保持原子完整）')
+        void queryClient.invalidateQueries({ queryKey: ['cloud', 'strm'] })
+        return
+      }
+      toast.error(err instanceof Error ? err.message : '转换失败')
+    },
+    onSettled: () => {
+      rewriteAbortRef.current = null
+    },
   })
+
+  const handleCancelRewriteStrm = () => {
+    if (!rewriteAbortRef.current) return
+    rewriteAbortRef.current.abort()
+  }
+
+  const insertStrmTemplateToken = (token: string) => {
+    const input = strmTemplateInputRef.current
+    const rawCur = strmPolicy.strm_url_template
+    if (!rawCur.trim()) {
+      const baseInit = '{{redirect_base}}/{{filename}}?pick_code={{pick_code}}&sig={{sig}}'
+      const nextVal = baseInit.includes(token) ? baseInit : `${baseInit}${token}`
+      setStrmPolicy(prev => ({ ...prev, strm_url_template: nextVal }))
+      requestAnimationFrame(() => {
+        if (!input) return
+        input.focus()
+        input.setSelectionRange(nextVal.length, nextVal.length)
+      })
+      return
+    }
+    const start = input?.selectionStart ?? rawCur.length
+    const end = input?.selectionEnd ?? rawCur.length
+    const nextVal = `${rawCur.slice(0, start)}${token}${rawCur.slice(end)}`
+    const nextCursor = start + token.length
+    setStrmPolicy(prev => ({ ...prev, strm_url_template: nextVal }))
+    requestAnimationFrame(() => {
+      if (!input) return
+      input.focus()
+      input.setSelectionRange(nextCursor, nextCursor)
+    })
+  }
 
   const saveStrmPolicyMut = useMutation({
     mutationFn: async () => {
@@ -803,6 +910,7 @@ export default function CloudWorkbenchPage() {
     },
     onSuccess: () => {
       setStrmBaseline(strmPolicy)
+      latestStrmServerRef.current = strmPolicy
       toast.success('STRM 与云端变更同步策略已保存')
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'u115-rate-config'] })
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'strm'] })
@@ -1021,16 +1129,22 @@ export default function CloudWorkbenchPage() {
     }
   }
 
-  const neoWarpDirtyCount = useMemo(
-    () => (activeTab === 'neowarp' ? countDiffKeys(neoWarpForm, neoWarpBaseline) : 0),
-    [activeTab, neoWarpBaseline, neoWarpForm],
+  const neoWarpDirtyRaw = useMemo(
+    () => countDiffKeys(neoWarpForm, neoWarpBaseline),
+    [neoWarpBaseline, neoWarpForm],
   )
+  const neoWarpDirtyCount = activeTab === 'neowarp' ? neoWarpDirtyRaw : 0
   const rateDirtyCount = useMemo(() => countDiffKeys(rateForm, rateBaseline), [rateBaseline, rateForm])
   const strmDirtyCount = useMemo(() => countDiffKeys(strmPolicy, strmBaseline), [strmBaseline, strmPolicy])
   const uploadDirtyCount = useMemo(
     () => countDiffKeys(uploadPolicy, uploadPolicyBaseline),
     [uploadPolicy, uploadPolicyBaseline],
   )
+  rateDirtyRef.current = rateDirtyCount
+  strmDirtyRef.current = strmDirtyCount
+  neoWarpDirtyRef.current = neoWarpDirtyRaw
+  uploadDirtyRef.current = uploadDirtyCount
+
   const settingsDirtyCount = useMemo(
     () => (activeTab === 'settings' ? rateDirtyCount + strmDirtyCount + uploadDirtyCount : 0),
     [activeTab, rateDirtyCount, strmDirtyCount, uploadDirtyCount],
@@ -1046,11 +1160,19 @@ export default function CloudWorkbenchPage() {
 
   const discardActiveTabChanges = () => {
     if (activeTab === 'neowarp') {
-      setNeoWarpForm(neoWarpBaseline)
+      const target = latestNeoWarpServerRef.current ?? neoWarpBaseline
+      setNeoWarpForm(target)
+      setNeoWarpBaseline(target)
     } else if (activeTab === 'settings') {
-      setRateForm(rateBaseline)
-      setStrmPolicy(strmBaseline)
-      setUploadPolicy(uploadPolicyBaseline)
+      const rateTarget = latestRateServerRef.current ?? rateBaseline
+      const strmTarget = latestStrmServerRef.current ?? strmBaseline
+      const uploadTarget = latestUploadServerRef.current ?? uploadPolicyBaseline
+      setRateForm(rateTarget)
+      setRateBaseline(rateTarget)
+      setStrmPolicy(strmTarget)
+      setStrmBaseline(strmTarget)
+      setUploadPolicy(uploadTarget)
+      setUploadPolicyBaseline(uploadTarget)
     } else if (activeTab === 'sync-delete') {
       setSyncDeleteDirtyCount(0)
     }
@@ -1099,6 +1221,7 @@ export default function CloudWorkbenchPage() {
             <Button
               size="sm"
               variant="ghost"
+              className="mp-touch-target"
               aria-label={activeTab === 'neowarp' ? '查看反代日志' : '查看 115 日志'}
               onClick={() => openLogModal({ scope: activeTab === 'neowarp' ? 'mediaproxy' : 'cloud115' })}
             >
@@ -1117,6 +1240,46 @@ export default function CloudWorkbenchPage() {
         <div key="cloud-tab-cloud115" className="space-y-4 mp-anim-tab-in">
           {/* 1. 账号、双通道与容量一体化概览卡（三段式均衡排布，零盒套盒、零中部留白黑洞） */}
           <section className="mp-card overflow-hidden">
+            {guardQ.isLoading ? (
+              <div className="p-4 sm:px-5 sm:py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4" aria-label="正在加载 115 账号状态">
+                <div className="flex items-center gap-3.5">
+                  <Skeleton className="h-11 w-11 rounded-full shrink-0" />
+                  <div className="space-y-1.5">
+                    <Skeleton className="h-4 w-32" />
+                    <Skeleton className="h-3.5 w-44" />
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Skeleton className="h-6 w-28 rounded-full" />
+                  <Skeleton className="h-6 w-28 rounded-full" />
+                  <Skeleton className="h-6 w-36 rounded-full" />
+                </div>
+                <div className="flex items-center gap-2">
+                  <Skeleton className="h-8 w-24" />
+                  <Skeleton className="h-8 w-24" />
+                </div>
+              </div>
+            ) : guardQ.isError ? (
+              <div className="p-4 sm:px-5 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 text-xs text-[var(--status-err)]">
+                  <ShieldAlert className="h-4 w-4 shrink-0" />
+                  <span>
+                    加载 115 账号与风控状态失败：
+                    {guardQ.error instanceof Error ? guardQ.error.message : '请检查服务连接后重试'}
+                  </span>
+                </div>
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  className="mp-touch-target"
+                  loading={guardQ.isFetching}
+                  onClick={() => void guardQ.refetch()}
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  重试
+                </Button>
+              </div>
+            ) : (
             <div className="p-4 sm:px-5 sm:py-4 grid grid-cols-1 lg:grid-cols-[minmax(220px,auto)_1fr_minmax(260px,auto)] items-center gap-4 lg:gap-6">
               {/* 左段：115 账号身份 */}
               {account ? (
@@ -1178,7 +1341,7 @@ export default function CloudWorkbenchPage() {
                   onClick={() => openQrModal('oauth')}
                   title="点击管理 115 OpenAPI 授权"
                   className={cn(
-                    'inline-flex items-center gap-1.5 rounded-full px-2.5 h-6 text-[11.5px] font-medium cursor-pointer transition-opacity hover:opacity-85',
+                    'mp-touch-target inline-flex items-center gap-1.5 rounded-full px-2.5 h-6 text-[11px] font-medium cursor-pointer transition-opacity hover:opacity-85',
                     hasOpenAPI
                       ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
                       : 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
@@ -1198,7 +1361,7 @@ export default function CloudWorkbenchPage() {
                   onClick={() => openQrModal('cookie')}
                   title="点击扫码管理 115 Cookie 通道"
                   className={cn(
-                    'inline-flex items-center gap-1.5 rounded-full px-2.5 h-6 text-[11.5px] font-medium cursor-pointer transition-opacity hover:opacity-85',
+                    'mp-touch-target inline-flex items-center gap-1.5 rounded-full px-2.5 h-6 text-[11px] font-medium cursor-pointer transition-opacity hover:opacity-85',
                     hasCookie
                       ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
                       : 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
@@ -1248,6 +1411,7 @@ export default function CloudWorkbenchPage() {
                     <Button
                       size="sm"
                       variant="secondary"
+                      className="mp-touch-target"
                       loading={lifeEventMut.isPending}
                       onClick={() => lifeEventMut.mutate()}
                     >
@@ -1258,6 +1422,7 @@ export default function CloudWorkbenchPage() {
                   <Button
                     size="sm"
                     variant={account ? 'ghost' : 'primary'}
+                    className="mp-touch-target"
                     onClick={() => openQrModal(account ? defaultAuthModalMode : 'oauth')}
                   >
                     <QrCode className="h-3.5 w-3.5" />
@@ -1275,6 +1440,7 @@ export default function CloudWorkbenchPage() {
                 </div>
               </div>
             </div>
+            )}
 
             {(guardTripped || openApiCooling) && (
               <div
@@ -1300,6 +1466,7 @@ export default function CloudWorkbenchPage() {
                   <Button
                     size="xs"
                     variant="secondary"
+                    className="mp-touch-target"
                     loading={resetGuardMut.isPending}
                     onClick={() => setResetGuardConfirmOpen(true)}
                   >
@@ -1345,7 +1512,7 @@ export default function CloudWorkbenchPage() {
                 </header>
                 <div className="p-4 space-y-2">
                   {!isCloudAuthorized && (
-                    <p className="text-[11.5px] text-[var(--fg-muted)]">
+                    <p className="text-xs text-[var(--fg-muted)]">
                       请先完成上方 115 授权登录，再提交离线下载任务。
                     </p>
                   )}
@@ -1355,7 +1522,7 @@ export default function CloudWorkbenchPage() {
                     onChange={e => setOfflineLinks(e.target.value)}
                     aria-label="离线下载链接（每行一条）"
                     placeholder="每行一条 magnet:?xt=... 或 ed2k://... 链接"
-                    className="font-mono text-xs min-h-[104px] resize-y"
+                    className="font-mono text-xs min-h-[104px] resize-y mp-privacy"
                   />
                 </div>
               </section>
@@ -1391,7 +1558,7 @@ export default function CloudWorkbenchPage() {
 
                 <div className="p-4 space-y-3 flex-1 flex flex-col">
                   {!isCloudAuthorized && (
-                    <p className="text-[11.5px] text-[var(--fg-muted)]">
+                    <p className="text-xs text-[var(--fg-muted)]">
                       请先完成上方 115 授权登录，再解析或转存 115 分享链接。
                     </p>
                   )}
@@ -1401,14 +1568,14 @@ export default function CloudWorkbenchPage() {
                       onChange={e => setShareUrl(e.target.value)}
                       aria-label="115 分享链接"
                       placeholder="粘贴 115 分享链接（https://115cdn.com/s/...）"
-                      className="font-mono text-xs flex-1 min-w-0"
+                      className="font-mono text-xs flex-1 min-w-0 mp-privacy"
                     />
                     <Input
                       value={shareCode}
                       onChange={e => setShareCode(e.target.value)}
                       aria-label="分享访问码"
                       placeholder="访问码"
-                      className="font-mono text-xs w-24 shrink-0"
+                      className="font-mono text-xs w-24 shrink-0 mp-privacy"
                     />
                   </div>
 
@@ -1427,7 +1594,7 @@ export default function CloudWorkbenchPage() {
                                   setSelectedShareIds(prev => ({ ...prev, [node.file_id]: Boolean(v) }))
                                 }
                               />
-                              <span className="truncate text-[var(--fg-primary)]">{node.name}</span>
+                              <span className="truncate text-[var(--fg-primary)] mp-privacy">{node.name}</span>
                             </div>
                             <span className="tabular-nums text-[var(--fg-muted)] shrink-0">
                               {node.is_dir ? '目录' : formatBytes(node.size)}
@@ -1439,6 +1606,7 @@ export default function CloudWorkbenchPage() {
                         <Button
                           size="xs"
                           variant="secondary"
+                          className="mp-touch-target"
                           loading={transferShareMut.isPending && transferShareMut.variables === 'share_mount'}
                           disabled={transferShareMut.isPending}
                           onClick={() => transferShareMut.mutate('share_mount')}
@@ -1448,6 +1616,7 @@ export default function CloudWorkbenchPage() {
                         <Button
                           size="xs"
                           variant="primary"
+                          className="mp-touch-target"
                           loading={transferShareMut.isPending && transferShareMut.variables === 'transfer'}
                           disabled={transferShareMut.isPending}
                           onClick={() => transferShareMut.mutate('transfer')}
@@ -1470,13 +1639,42 @@ export default function CloudWorkbenchPage() {
                     {(offlineQ.data || []).length}
                   </Badge>
                 </div>
-                <Button size="xs" variant="ghost" loading={offlineQ.isFetching} onClick={() => void offlineQ.refetch()}>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  className="mp-touch-target"
+                  loading={offlineQ.isFetching}
+                  onClick={() => void offlineQ.refetch()}
+                >
                   <RefreshCw className="h-3 w-3" />
                   刷新
                 </Button>
               </header>
 
-              {(offlineQ.data || []).length === 0 ? (
+              {offlineQ.isLoading ? (
+                <div className="p-4 space-y-3.5 flex-1" aria-label="正在加载离线任务列表">
+                  {[0, 1, 2, 3].map(idx => (
+                    <div key={idx} className="space-y-2">
+                      <div className="flex items-center justify-between gap-3">
+                        <Skeleton className="h-4 w-56" />
+                        <Skeleton className="h-4 w-10" />
+                      </div>
+                      <Skeleton className="h-1.5 w-full rounded-full" />
+                    </div>
+                  ))}
+                </div>
+              ) : offlineQ.isError ? (
+                <div className="flex-1 min-h-[260px] flex items-center justify-center p-4">
+                  <QueryErrorState
+                    framed={false}
+                    title="加载离线任务失败"
+                    error={offlineQ.error}
+                    retrying={offlineQ.isFetching}
+                    onRetry={() => void offlineQ.refetch()}
+                    className="py-6"
+                  />
+                </div>
+              ) : (offlineQ.data || []).length === 0 ? (
                 <div className="flex-1 min-h-[260px] flex items-center justify-center p-6">
                   <EmptyState
                     icon={<Cloud className="h-8 w-8" />}
@@ -1501,10 +1699,12 @@ export default function CloudWorkbenchPage() {
                           >
                             {formatTransferStateLabel(task.transfer_state)}
                           </Badge>
-                          <span className="text-[13px] font-medium text-[var(--fg-primary)] truncate">{task.name}</span>
+                          <span className="text-[13px] font-medium text-[var(--fg-primary)] truncate mp-privacy">
+                            {task.name}
+                          </span>
                         </div>
                         <ProgressBar value={task.percent} tone={task.transfer_state === 'failed' ? 'err' : 'accent'} />
-                        {task.last_error && <p className="text-xs text-[var(--status-err)]">{task.last_error}</p>}
+                        {task.last_error && <p className="text-xs text-[var(--status-err)] mp-privacy">{task.last_error}</p>}
                       </div>
                       <div className="flex items-center gap-2 shrink-0 text-xs tabular-nums text-[var(--fg-muted)]">
                         <span>{Number.isFinite(task.percent) ? `${task.percent.toFixed(0)}%` : '—'}</span>
@@ -1512,6 +1712,7 @@ export default function CloudWorkbenchPage() {
                           <Button
                             size="xs"
                             variant="secondary"
+                            className="mp-touch-target"
                             onClick={() => openLogModal({ scope: 'cloud115', traceId: task.trace_id, search: task.info_hash })}
                           >
                             查日志
@@ -1553,7 +1754,7 @@ export default function CloudWorkbenchPage() {
                 </div>
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
-                    <h2 className="text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
+                    <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
                       Neo-Warp 302 反代
                     </h2>
                     <Badge tone={warp?.enabled ? 'ok' : 'neutral'} className="tabular-nums">
@@ -1650,8 +1851,9 @@ export default function CloudWorkbenchPage() {
               <div className="p-4 sm:p-[18px] space-y-4 flex-1">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
-                    <Label>监听端口</Label>
+                    <Label htmlFor={`${formId}-neowarp-port`}>监听端口</Label>
                     <NumberInput
+                      id={`${formId}-neowarp-port`}
                       min={1}
                       max={65535}
                       value={neoWarpForm.port}
@@ -1659,8 +1861,9 @@ export default function CloudWorkbenchPage() {
                     />
                   </div>
                   <div>
-                    <Label>上游服务器类型</Label>
+                    <Label htmlFor={`${formId}-neowarp-server-type`}>上游服务器类型</Label>
                     <Select
+                      id={`${formId}-neowarp-server-type`}
                       value={neoWarpForm.server_type}
                       onValueChange={v =>
                         setNeoWarpForm(prev => ({ ...prev, server_type: v === 'jellyfin' ? 'jellyfin' : 'emby' }))
@@ -1674,9 +1877,10 @@ export default function CloudWorkbenchPage() {
                 </div>
 
                 <div>
-                  <Label>上游 Emby / Jellyfin 地址</Label>
-                  <div className="flex gap-2">
+                  <Label htmlFor={`${formId}-neowarp-upstream-url`}>上游 Emby / Jellyfin 地址</Label>
+                  <div className="flex flex-col sm:flex-row gap-2">
                     <Input
+                      id={`${formId}-neowarp-upstream-url`}
                       value={neoWarpForm.upstream_url}
                       onChange={e => setNeoWarpForm(prev => ({ ...prev, upstream_url: e.target.value }))}
                       placeholder="http://192.168.1.10:8096"
@@ -1705,7 +1909,7 @@ export default function CloudWorkbenchPage() {
                             value: String(s.name),
                             label: String(s.name),
                           }))}
-                        className="w-36 shrink-0"
+                        className="w-full sm:w-36 shrink-0"
                       />
                     )}
                   </div>
@@ -1713,8 +1917,9 @@ export default function CloudWorkbenchPage() {
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-[var(--mp-hairline)]">
                   <div>
-                    <Label>直链分桶模式</Label>
+                    <Label htmlFor={`${formId}-neowarp-ip-bucket`}>直链分桶模式</Label>
                     <Select
+                      id={`${formId}-neowarp-ip-bucket`}
                       value={neoWarpForm.ip_bucket_mode}
                       onValueChange={v =>
                         setNeoWarpForm(prev => ({
@@ -1729,8 +1934,9 @@ export default function CloudWorkbenchPage() {
                     />
                   </div>
                   <div>
-                    <Label>下一集预热提前</Label>
+                    <Label htmlFor={`${formId}-neowarp-lead-seconds`}>下一集预热提前</Label>
                     <NumberInput
+                      id={`${formId}-neowarp-lead-seconds`}
                       min={30}
                       unit="秒"
                       value={neoWarpForm.lead_seconds}
@@ -1738,8 +1944,9 @@ export default function CloudWorkbenchPage() {
                     />
                   </div>
                   <div>
-                    <Label>客户端 UA 策略</Label>
+                    <Label htmlFor={`${formId}-neowarp-ua-mode`}>客户端 UA 策略</Label>
                     <Select
+                      id={`${formId}-neowarp-ua-mode`}
                       value={neoWarpForm.ua_mode}
                       onValueChange={v =>
                         setNeoWarpForm(prev => ({
@@ -1755,8 +1962,9 @@ export default function CloudWorkbenchPage() {
                     />
                   </div>
                   <div>
-                    <Label>UA 匹配关键词（逗号分隔）</Label>
+                    <Label htmlFor={`${formId}-neowarp-ua-list`}>UA 匹配关键词（逗号分隔）</Label>
                     <Input
+                      id={`${formId}-neowarp-ua-list`}
                       value={neoWarpForm.ua_list}
                       onChange={e => setNeoWarpForm(prev => ({ ...prev, ua_list: e.target.value }))}
                       placeholder="Infuse,VidHub,SenPlayer"
@@ -1806,7 +2014,7 @@ export default function CloudWorkbenchPage() {
                     className="mp-switch-card px-3.5 py-2.5 flex items-center justify-between gap-3 cursor-pointer select-none hover:bg-[var(--tile-hover-bg)] transition-colors"
                   >
                     <div className="min-w-0">
-                      <div className="text-[12.5px] font-medium text-[var(--fg-primary)] leading-4">{item.title}</div>
+                      <div className="text-[13px] font-medium text-[var(--fg-primary)] leading-4">{item.title}</div>
                       <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] leading-4">{item.desc}</div>
                     </div>
                     <Switch
@@ -1835,6 +2043,9 @@ export default function CloudWorkbenchPage() {
         <div key="cloud-tab-sync-delete" className="mp-anim-tab-in">
           <SyncDeleteTab
             records={deleteRecords}
+            recordsLoading={deleteConfirmQ.isLoading}
+            recordsError={deleteConfirmQ.isError ? deleteConfirmQ.error : null}
+            recordsFetching={deleteConfirmQ.isFetching}
             onRefreshRecords={() => void deleteConfirmQ.refetch()}
             onDirtyChange={setSyncDeleteDirtyCount}
           />
@@ -1862,7 +2073,7 @@ export default function CloudWorkbenchPage() {
                       <KeyRound className="h-[17px] w-[17px]" />
                     </div>
                     <div className="min-w-0">
-                      <h2 className="text-[14.5px] font-semibold text-[var(--fg-primary)] leading-5">
+                      <h2 className="text-sm font-semibold text-[var(--fg-primary)] leading-5">
                         115 OpenAPI 通道
                       </h2>
                       <p className="mt-0.5 text-xs text-[var(--fg-muted)]">稳定上传与目录同步</p>
@@ -1870,7 +2081,7 @@ export default function CloudWorkbenchPage() {
                   </div>
                   <span
                     className={cn(
-                      'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium shrink-0',
+                      'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium shrink-0',
                       hasOpenAPI
                         ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
                         : 'bg-[var(--tile-bg)] text-[var(--fg-muted)]',
@@ -1895,7 +2106,7 @@ export default function CloudWorkbenchPage() {
                           {account?.user_name || (hasOpenAPI ? '已授权账号' : '未绑定')}
                         </span>
                         {account?.vip_level && (
-                          <Badge tone="info" className="text-[10px] shrink-0">
+                          <Badge tone="info" className="shrink-0">
                             {account.vip_level}
                           </Badge>
                         )}
@@ -1904,7 +2115,12 @@ export default function CloudWorkbenchPage() {
 
                     <div className="min-w-0">
                       <div className="text-[11px] text-[var(--fg-muted)]">AppID</div>
-                      <div className={cn('mt-0.5 text-[var(--fg-primary)] truncate', openApiAppId && 'font-mono')}>
+                      <div
+                        className={cn(
+                          'mt-0.5 text-[var(--fg-primary)] truncate',
+                          openApiAppId && 'font-mono mp-privacy',
+                        )}
+                      >
                         {openApiAppId || (hasOpenAPI ? '默认公用应用' : '—')}
                       </div>
                     </div>
@@ -1924,7 +2140,7 @@ export default function CloudWorkbenchPage() {
                       <ProgressBar value={spaceUsedPct} tone={spaceUsedPct > 90 ? 'warn' : 'accent'} />
                     </div>
                   ) : (
-                    <div className="pt-1 border-t border-[var(--mp-hairline)] text-[11.5px] text-[var(--fg-muted)]">
+                    <div className="pt-1 border-t border-[var(--mp-hairline)] text-xs text-[var(--fg-muted)]">
                       {hasOpenAPI
                         ? '令牌运行正常，支持自动续期与秒传上传。'
                         : '授权后解锁网盘空间统计、目录树同步与高可靠分片上传。'}
@@ -1934,12 +2150,13 @@ export default function CloudWorkbenchPage() {
               </div>
 
               <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
-                <Button size="xs" variant="ghost" onClick={() => openQrModal('pkce')}>
+                <Button size="xs" variant="ghost" className="mp-touch-target" onClick={() => openQrModal('pkce')}>
                   PKCE 自建应用
                 </Button>
                 <Button
                   size="sm"
                   variant={hasOpenAPI ? 'secondary' : 'primary'}
+                  className="mp-touch-target"
                   onClick={() => openQrModal('oauth')}
                 >
                   <QrCode className="h-3.5 w-3.5" />
@@ -1964,7 +2181,7 @@ export default function CloudWorkbenchPage() {
                       <Cookie className="h-[17px] w-[17px]" />
                     </div>
                     <div className="min-w-0">
-                      <h2 className="text-[14.5px] font-semibold text-[var(--fg-primary)] leading-5">
+                      <h2 className="text-sm font-semibold text-[var(--fg-primary)] leading-5">
                         115 Cookie 通道
                       </h2>
                       <p className="mt-0.5 text-xs text-[var(--fg-muted)]">302 极速直链主通道</p>
@@ -1972,7 +2189,7 @@ export default function CloudWorkbenchPage() {
                   </div>
                   <span
                     className={cn(
-                      'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium shrink-0',
+                      'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium shrink-0',
                       hasCookie
                         ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
                         : 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
@@ -2018,7 +2235,7 @@ export default function CloudWorkbenchPage() {
                     </div>
                   </div>
 
-                  <div className="pt-1 border-t border-[var(--mp-hairline)] text-[11.5px] text-[var(--fg-muted)]">
+                  <div className="pt-1 border-t border-[var(--mp-hairline)] text-xs text-[var(--fg-muted)]">
                     {hasCookie
                       ? `已激活 ${Math.max(cookieApps.length, 1)} 个终端凭证，302 直链优先走 Cookie 通道并支持多端轮转。`
                       : '扫码登录网页/安卓/电视端 Cookie 后，302 起播响应更快且降低接口限频压力。'}
@@ -2031,6 +2248,7 @@ export default function CloudWorkbenchPage() {
                 <Button
                   size="sm"
                   variant={hasCookie ? 'secondary' : 'primary'}
+                  className="mp-touch-target"
                   onClick={() => openQrModal('cookie')}
                 >
                   <QrCode className="h-3.5 w-3.5" />
@@ -2050,7 +2268,7 @@ export default function CloudWorkbenchPage() {
                     <ShieldCheck className="h-[17px] w-[17px]" />
                   </div>
                   <div className="min-w-0">
-                    <h2 className="text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
+                    <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
                       115 速率与防风控
                     </h2>
                     <p className="mt-0.5 text-xs text-[var(--fg-muted)]">
@@ -2058,15 +2276,18 @@ export default function CloudWorkbenchPage() {
                     </p>
                   </div>
                 </div>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  loading={saveRateMut.isPending}
-                  onClick={() => saveRateMut.mutate()}
-                >
-                  <Save className="h-3.5 w-3.5" />
-                  保存
-                </Button>
+                {rateDirtyCount > 0 && (
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    className="mp-touch-target"
+                    loading={saveRateMut.isPending}
+                    onClick={() => saveRateMut.mutate()}
+                  >
+                    <Save className="h-3 w-3" />
+                    保存本区
+                  </Button>
+                )}
               </header>
 
               <div className="p-4 sm:p-[18px] space-y-4 flex-1">
@@ -2094,8 +2315,9 @@ export default function CloudWorkbenchPage() {
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
-                    <Label>直链通道优先级</Label>
+                    <Label htmlFor={`${formId}-rate-channel-priority`}>直链通道优先级</Label>
                     <Select
+                      id={`${formId}-rate-channel-priority`}
                       value={rateForm.channel_priority}
                       onValueChange={v =>
                         setRateForm(prev => ({ ...prev, channel_priority: normalizePriority(v) }))
@@ -2109,8 +2331,9 @@ export default function CloudWorkbenchPage() {
                     />
                   </div>
                   <div>
-                    <Label>风控最大冷却（阶梯封顶）</Label>
+                    <Label htmlFor={`${formId}-rate-cooldown`}>风控最大冷却（阶梯封顶）</Label>
                     <NumberInput
+                      id={`${formId}-rate-cooldown`}
                       min={1}
                       max={240}
                       unit="分钟"
@@ -2119,8 +2342,9 @@ export default function CloudWorkbenchPage() {
                     />
                   </div>
                   <div>
-                    <Label>目录 QPS 限流（平滑单发）</Label>
+                    <Label htmlFor={`${formId}-rate-api-qps`}>目录 QPS 限流（平滑单发）</Label>
                     <NumberInput
+                      id={`${formId}-rate-api-qps`}
                       min={0.5}
                       max={10}
                       step={0.5}
@@ -2130,8 +2354,9 @@ export default function CloudWorkbenchPage() {
                     />
                   </div>
                   <div>
-                    <Label>直链 QPS 限流</Label>
+                    <Label htmlFor={`${formId}-rate-downurl-qps`}>直链 QPS 限流</Label>
                     <NumberInput
+                      id={`${formId}-rate-downurl-qps`}
                       min={0.5}
                       max={10}
                       step={0.5}
@@ -2152,72 +2377,70 @@ export default function CloudWorkbenchPage() {
                     <RefreshCw className="h-[17px] w-[17px]" />
                   </div>
                   <div className="min-w-0">
-                    <h2 className="text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
+                    <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
                       STRM 与云端变更同步（LifeEvent）
                     </h2>
                     <p className="mt-0.5 text-xs text-[var(--fg-muted)]">
-                      输出目录、访问基址、伴生字幕与增量轮询
+                      输出根目录、伴生字幕、定时巡检与增量轮询
                     </p>
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <Button
-                    size="sm"
+                    size="xs"
                     variant="secondary"
+                    className="mp-touch-target"
                     loading={lifeEventMut.isPending}
                     onClick={() => lifeEventMut.mutate()}
                   >
-                    <RefreshCw className="h-3.5 w-3.5" />
+                    <RefreshCw className="h-3 w-3" />
                     立即同步
                   </Button>
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    loading={saveStrmPolicyMut.isPending}
-                    onClick={() => saveStrmPolicyMut.mutate()}
-                  >
-                    <Save className="h-3.5 w-3.5" />
-                    保存
-                  </Button>
+                  {strmDirtyCount > 0 && (
+                    <Button
+                      size="xs"
+                      variant="secondary"
+                      className="mp-touch-target"
+                      loading={saveStrmPolicyMut.isPending}
+                      onClick={() => saveStrmPolicyMut.mutate()}
+                    >
+                      <Save className="h-3 w-3" />
+                      保存本区
+                    </Button>
+                  )}
                 </div>
               </header>
 
               <div className="p-4 sm:p-[18px] space-y-4 flex-1">
+                <div>
+                  <Label htmlFor={`${formId}-strm-output-dir`}>STRM 本地输出根目录</Label>
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      id={`${formId}-strm-output-dir`}
+                      value={strmPolicy.strm_output_dir}
+                      onChange={e => setStrmPolicy(prev => ({ ...prev, strm_output_dir: e.target.value }))}
+                      placeholder="/media/strm"
+                      className="font-mono text-xs flex-1 min-w-0 mp-privacy"
+                    />
+                    <Button
+                      type="button"
+                      size="icon"
+                      variant="secondary"
+                      title="浏览并选择本地 STRM 输出根目录"
+                      aria-label="浏览并选择本地 STRM 输出根目录"
+                      className="h-8.5 w-8.5 shrink-0"
+                      onClick={() => setStrmOutputPickerOpen(true)}
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                </div>
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
-                    <Label>STRM 本地输出根目录</Label>
-                    <div className="flex items-center gap-1.5">
-                      <Input
-                        value={strmPolicy.strm_output_dir}
-                        onChange={e => setStrmPolicy(prev => ({ ...prev, strm_output_dir: e.target.value }))}
-                        placeholder="/media/strm"
-                        className="font-mono text-xs flex-1 min-w-0"
-                      />
-                      <Button
-                        type="button"
-                        size="icon"
-                        variant="secondary"
-                        title="浏览并选择本地 STRM 输出根目录"
-                        aria-label="浏览并选择本地 STRM 输出根目录"
-                        className="h-8.5 w-8.5 shrink-0"
-                        onClick={() => setStrmOutputPickerOpen(true)}
-                      >
-                        <FolderOpen className="h-3.5 w-3.5" />
-                      </Button>
-                    </div>
-                  </div>
-                  <div>
-                    <Label>分类子库定时巡检（Cron）</Label>
-                    <Input
-                      value={strmPolicy.audit_12libs_cron}
-                      onChange={e => setStrmPolicy(prev => ({ ...prev, audit_12libs_cron: e.target.value }))}
-                      placeholder="0 4 * * *"
-                      className="font-mono text-xs"
-                    />
-                  </div>
-                  <div>
-                    <Label>云端变更轮询间隔（LifeEvent）</Label>
+                    <Label htmlFor={`${formId}-strm-lifeevent-interval`}>云端变更轮询间隔（LifeEvent）</Label>
                     <NumberInput
+                      id={`${formId}-strm-lifeevent-interval`}
                       min={30}
                       unit="秒"
                       value={strmPolicy.lifeevent_interval_sec}
@@ -2225,18 +2448,19 @@ export default function CloudWorkbenchPage() {
                     />
                   </div>
                   <div>
-                    <Label>STRM 访问基址（留空自动生成）</Label>
+                    <Label htmlFor={`${formId}-strm-audit-cron`}>分类子库定时巡检（Cron）</Label>
                     <Input
-                      value={strmPolicy.strm_url_template}
-                      onChange={e => setStrmPolicy(prev => ({ ...prev, strm_url_template: e.target.value }))}
-                      placeholder="留空自动生成，或使用下方格式模板"
+                      id={`${formId}-strm-audit-cron`}
+                      value={strmPolicy.audit_12libs_cron}
+                      onChange={e => setStrmPolicy(prev => ({ ...prev, audit_12libs_cron: e.target.value }))}
+                      placeholder="0 4 * * *"
                       className="font-mono text-xs"
                     />
                   </div>
                 </div>
 
                 <label className="mp-switch-card h-[36px] flex items-center justify-between gap-3 px-3 cursor-pointer select-none">
-                  <span className="text-[12.5px] font-medium text-[var(--fg-primary)]">
+                  <span className="text-[13px] font-medium text-[var(--fg-primary)]">
                     上传 115 时伴生外挂字幕同步至 STRM 同目录
                   </span>
                   <Switch
@@ -2248,7 +2472,7 @@ export default function CloudWorkbenchPage() {
             </section>
           </div>
 
-          {/* 3.5 STRM 命名与直链格式（Muvyo 风格自定义模板 + 变量插入 + 实时预览 + 保 mtime 一键转换） */}
+          {/* 3.5 STRM 命名与直链格式（自定义模板 + 光标变量插入 + 实时预览 + 防呆原子转换） */}
           <section className="mp-setting-card overflow-hidden">
             <header className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-[18px] py-3.5 border-b border-[var(--mp-hairline)]">
               <div className="flex items-center gap-3 min-w-0">
@@ -2256,7 +2480,7 @@ export default function CloudWorkbenchPage() {
                   <FileCode2 className="h-[17px] w-[17px]" />
                 </div>
                 <div className="min-w-0">
-                  <h2 className="text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
+                  <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
                     STRM 命名与直链格式
                   </h2>
                   <p className="mt-0.5 text-xs text-[var(--fg-muted)]">
@@ -2264,45 +2488,81 @@ export default function CloudWorkbenchPage() {
                   </p>
                 </div>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  loading={rewriteStrmMut.isPending}
-                  onClick={() => rewriteStrmMut.mutate()}
-                  title="保存当前格式并原地原子重写存量 .strm（保留原有 mtime 不触发 Emby 全库重扫）"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  转换存量 STRM
-                </Button>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  loading={saveStrmPolicyMut.isPending}
-                  onClick={() => saveStrmPolicyMut.mutate()}
-                >
-                  <Save className="h-3.5 w-3.5" />
-                  保存格式
-                </Button>
+              <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                {rewriteStrmMut.isPending ? (
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    className="mp-touch-target"
+                    onClick={handleCancelRewriteStrm}
+                  >
+                    <Square className="h-3.5 w-3.5" />
+                    取消转换
+                  </Button>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="mp-touch-target"
+                    onClick={() => setRewriteConfirmOpen(true)}
+                    title="保存当前格式并原地原子重写存量 .strm（保留原有 mtime 不触发 Emby 全库重扫）"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    转换存量 STRM
+                  </Button>
+                )}
+                {strmDirtyCount > 0 && !rewriteStrmMut.isPending && (
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    className="mp-touch-target"
+                    loading={saveStrmPolicyMut.isPending}
+                    onClick={() => saveStrmPolicyMut.mutate()}
+                  >
+                    <Save className="h-3 w-3" />
+                    保存格式
+                  </Button>
+                )}
               </div>
             </header>
 
             <div className="p-4 sm:p-[18px] grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
               <div className="xl:col-span-7 space-y-3">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <div
+                  role="radiogroup"
+                  aria-label="STRM URL 模板预设"
+                  onKeyDown={e => {
+                    const idx = STRM_TEMPLATE_PRESETS.findIndex(
+                      p => strmPolicy.strm_url_template.trim() === p.template,
+                    )
+                    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+                      e.preventDefault()
+                      const next = STRM_TEMPLATE_PRESETS[(idx + 1) % STRM_TEMPLATE_PRESETS.length]
+                      setStrmPolicy(prev => ({ ...prev, strm_url_template: next.template }))
+                    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+                      e.preventDefault()
+                      const next =
+                        STRM_TEMPLATE_PRESETS[(idx <= 0 ? STRM_TEMPLATE_PRESETS.length - 1 : idx - 1)]
+                      setStrmPolicy(prev => ({ ...prev, strm_url_template: next.template }))
+                    }
+                  }}
+                  className="grid grid-cols-1 sm:grid-cols-3 gap-2"
+                >
                   {STRM_TEMPLATE_PRESETS.map(preset => {
                     const active = strmPolicy.strm_url_template.trim() === preset.template
                     return (
                       <button
                         key={preset.id}
                         type="button"
+                        role="radio"
+                        aria-checked={active}
                         onClick={() => setStrmPolicy(prev => ({ ...prev, strm_url_template: preset.template }))}
                         title={preset.desc}
                         className={cn(
-                          'rounded-lg px-3 py-2 text-left transition-colors cursor-pointer border',
+                          'rounded-[10px] px-3 py-2 text-left transition-colors cursor-pointer border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
                           active
                             ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/45 text-[var(--accent-text)]'
-                            : 'bg-[var(--surface-recessed)] border-[var(--mp-hairline)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)]',
+                            : 'bg-[var(--surface-recessed)] border-transparent text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)]',
                         )}
                       >
                         <div className="flex items-center justify-between gap-1.5">
@@ -2317,7 +2577,9 @@ export default function CloudWorkbenchPage() {
 
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
-                    <Label className="mb-0">URL 模板表达式（留空默认输出精简直读直链）</Label>
+                    <Label htmlFor={`${formId}-strm-url-template`} className="mb-0">
+                      URL 模板表达式（留空默认输出精简直读直链）
+                    </Label>
                     {strmPolicy.strm_url_template.includes('{{') &&
                       !strmPolicy.strm_url_template.includes('{{sig}}') && (
                         <span className="text-[11px] text-[var(--status-warn)]">
@@ -2326,10 +2588,12 @@ export default function CloudWorkbenchPage() {
                       )}
                   </div>
                   <Input
+                    ref={strmTemplateInputRef}
+                    id={`${formId}-strm-url-template`}
                     value={strmPolicy.strm_url_template}
                     onChange={e => setStrmPolicy(prev => ({ ...prev, strm_url_template: e.target.value }))}
                     placeholder="留空默认极简直链；点击下方变量或选择上方预设快速填充"
-                    className="font-mono text-xs"
+                    className="font-mono text-xs mp-privacy"
                   />
                 </div>
 
@@ -2339,21 +2603,12 @@ export default function CloudWorkbenchPage() {
                     <button
                       key={item.token}
                       type="button"
-                      onClick={() =>
-                        setStrmPolicy(prev => {
-                          const cur = prev.strm_url_template.trim()
-                          const baseInit = cur || '{{redirect_base}}/{{filename}}?pick_code={{pick_code}}&sig={{sig}}'
-                          if (baseInit.includes(item.token)) {
-                            return { ...prev, strm_url_template: baseInit }
-                          }
-                          return { ...prev, strm_url_template: `${cur}${item.token}` }
-                        })
-                      }
-                      title={`点击插入 ${item.token}（${item.label}）`}
-                      className="h-6 px-2 rounded-md border border-[var(--mp-hairline)] bg-[var(--surface-recessed)] hover:bg-[var(--tile-hover-bg)] text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] inline-flex items-center gap-1 cursor-pointer transition-colors"
+                      onClick={() => insertStrmTemplateToken(item.token)}
+                      title={`在光标处插入 ${item.token}（${item.label}）`}
+                      className="mp-touch-target h-6 px-2 rounded-md bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] inline-flex items-center gap-1 cursor-pointer transition-colors"
                     >
                       <code className="font-mono text-[var(--accent-text)]">{item.token}</code>
-                      <span className="text-[10.5px] text-[var(--fg-muted)]">{item.label}</span>
+                      <span className="text-[11px] text-[var(--fg-muted)]">{item.label}</span>
                     </button>
                   ))}
                 </div>
@@ -2361,7 +2616,7 @@ export default function CloudWorkbenchPage() {
 
               <div className="xl:col-span-5 mp-well p-3.5 space-y-2.5 flex flex-col justify-between">
                 <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                  <div className="flex items-center justify-between gap-2 text-xs">
                     <span className="font-medium text-[var(--fg-secondary)]">写入内容实时预览（沙丘2 样例）</span>
                     {strmDraftPreview && (
                       <button
@@ -2371,19 +2626,38 @@ export default function CloudWorkbenchPage() {
                           if (ok) toast.success('已复制预览 STRM URL')
                           else toast.error('复制预览 STRM URL 失败，请手动选中复制')
                         }}
-                        className="inline-flex items-center gap-1 text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
+                        className="mp-touch-target inline-flex items-center gap-1 text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
                       >
                         <Copy className="h-3 w-3" />
                         复制
                       </button>
                     )}
                   </div>
-                  <div className="rounded-lg border border-[var(--mp-hairline)] bg-[var(--bg-surface)] px-2.5 py-2 font-mono text-[11.5px] leading-relaxed text-[var(--fg-primary)] break-all select-all min-h-[58px]">
+                  <div className="rounded-lg bg-[var(--field-bg)] px-2.5 py-2 font-mono text-xs leading-relaxed text-[var(--fg-primary)] break-all select-all min-h-[58px] mp-privacy">
                     {strmDraftPreview || '正在生成实时预览...'}
                   </div>
                 </div>
 
-                {strmRewriteResult ? (
+                {rewriteStrmMut.isPending ? (
+                  <div className="pt-2 border-t border-[var(--mp-hairline)] space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--accent-text)]">
+                      <span className="inline-flex items-center gap-1.5 font-medium">
+                        <StatusDot status="accent" pulse />
+                        正在原子重写存量 .strm（保留原 mtime）…
+                      </span>
+                      <span className="tabular-nums text-[var(--fg-muted)]">
+                        {strmOverviewTotal > 0 ? `共约 ${strmOverviewTotal} 项` : '处理中'}
+                      </span>
+                    </div>
+                    <div
+                      role="progressbar"
+                      aria-label="正在转换存量 STRM"
+                      className="h-1.5 w-full rounded-full bg-[var(--tile-hover-bg)] overflow-hidden"
+                    >
+                      <div className="h-full w-full rounded-full bg-[var(--accent-primary)]/75 animate-pulse" />
+                    </div>
+                  </div>
+                ) : strmRewriteResult ? (
                   <div className="pt-2 border-t border-[var(--mp-hairline)] text-[11px] tabular-nums text-[var(--fg-secondary)] flex flex-wrap items-center gap-x-3 gap-y-1">
                     <span>
                       转换完成（{formatTimeMs(strmRewriteResult.duration_ms)}，保 mtime）：
@@ -2406,7 +2680,7 @@ export default function CloudWorkbenchPage() {
             </div>
           </section>
 
-          {/* 4. 115 秒传与上传策略（内部左右双栏参数面板） */}
+          {/* 4. 115 秒传与上传策略（核心常显 + 高级延迟/重试参数渐进披露） */}
           <section className="mp-setting-card overflow-hidden">
             <header className="flex flex-wrap items-center justify-between gap-3 px-4 sm:px-[18px] py-3.5 border-b border-[var(--mp-hairline)]">
               <div className="flex items-center gap-3 min-w-0">
@@ -2414,7 +2688,7 @@ export default function CloudWorkbenchPage() {
                   <Upload className="h-[17px] w-[17px]" />
                 </div>
                 <div className="min-w-0">
-                  <h2 className="text-[14.5px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
+                  <h2 className="text-sm font-semibold tracking-[-0.01em] text-[var(--fg-primary)] leading-5">
                     115 秒传与上传策略
                   </h2>
                   <p className="mt-0.5 text-xs text-[var(--fg-muted)]">
@@ -2422,22 +2696,46 @@ export default function CloudWorkbenchPage() {
                   </p>
                 </div>
               </div>
-              <Button
-                size="sm"
-                variant="primary"
-                loading={saveUploadPolicyMut.isPending}
-                onClick={() => saveUploadPolicyMut.mutate()}
-              >
-                <Save className="h-3.5 w-3.5" />
-                保存
-              </Button>
+              {uploadDirtyCount > 0 && (
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  className="mp-touch-target"
+                  loading={saveUploadPolicyMut.isPending}
+                  onClick={() => saveUploadPolicyMut.mutate()}
+                >
+                  <Save className="h-3 w-3" />
+                  保存本区
+                </Button>
+              )}
             </header>
 
             <div className="p-4 sm:p-[18px] space-y-4">
               {/* 未命中秒传处理方案三选卡片 */}
               <div className="space-y-2">
-                <Label>未命中秒传处理方案</Label>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                <div className="block text-xs font-medium text-[var(--fg-secondary)] mb-1.5">未命中秒传处理方案</div>
+                <div
+                  role="radiogroup"
+                  aria-label="未命中秒传处理方案"
+                  onKeyDown={e => {
+                    const order = ['direct', 'delay_then_upload', 'rapid_only'] as const
+                    const curIdx = order.indexOf(uploadPolicy.non_rapid_strategy)
+                    if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+                      e.preventDefault()
+                      setUploadPolicy(prev => ({
+                        ...prev,
+                        non_rapid_strategy: order[(curIdx + 1) % order.length],
+                      }))
+                    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+                      e.preventDefault()
+                      setUploadPolicy(prev => ({
+                        ...prev,
+                        non_rapid_strategy: order[(curIdx - 1 + order.length) % order.length],
+                      }))
+                    }
+                  }}
+                  className="grid grid-cols-1 md:grid-cols-3 gap-2.5"
+                >
                   {(
                     [
                       { value: 'direct', title: '立即上传', desc: '未命中秒传即刻走分片上传' },
@@ -2450,9 +2748,11 @@ export default function CloudWorkbenchPage() {
                       <button
                         key={opt.value}
                         type="button"
+                        role="radio"
+                        aria-checked={active}
                         onClick={() => setUploadPolicy(prev => ({ ...prev, non_rapid_strategy: opt.value }))}
                         className={cn(
-                          'rounded-xl px-3.5 py-2.5 text-left transition-colors cursor-pointer border',
+                          'rounded-[10px] px-3.5 py-2.5 text-left transition-colors cursor-pointer border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
                           active
                             ? 'bg-[var(--accent-soft)] border-[var(--accent-primary)]/45'
                             : 'bg-[var(--surface-recessed)] border-transparent hover:bg-[var(--tile-hover-bg)]',
@@ -2473,131 +2773,164 @@ export default function CloudWorkbenchPage() {
                             </Badge>
                           )}
                         </div>
-                        <p className="mt-1 text-[11.5px] text-[var(--fg-muted)]">{opt.desc}</p>
+                        <p className="mt-1 text-xs text-[var(--fg-muted)]">{opt.desc}</p>
                       </button>
                     )
                   })}
                 </div>
               </div>
 
-              {/* 双栏参数面板：左延迟复检 | 右上传并发与重试 */}
-              <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-stretch">
-                <div
-                  inert={uploadPolicy.non_rapid_strategy !== 'delay_then_upload' || undefined}
-                  aria-disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload' || undefined}
-                  className={cn(
-                    'mp-well p-3.5 space-y-3.5 transition-opacity flex flex-col justify-between',
-                    uploadPolicy.non_rapid_strategy !== 'delay_then_upload' && 'opacity-50 pointer-events-none',
-                  )}
+              {/* 常显核心控制：并发数 + 预校验秒传 */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
+                <div>
+                  <Label htmlFor={`${formId}-upload-max-tasks`}>分片上传并发数</Label>
+                  <NumberInput
+                    id={`${formId}-upload-max-tasks`}
+                    min={1}
+                    max={6}
+                    value={uploadPolicy.max_upload_tasks}
+                    onValueChange={v => setUploadPolicy(prev => ({ ...prev, max_upload_tasks: v }))}
+                  />
+                </div>
+                <label className="mp-switch-card h-8.5 flex items-center justify-between gap-3 px-3 cursor-pointer select-none">
+                  <span className="text-[13px] font-medium text-[var(--fg-primary)] truncate">
+                    上传前预校验秒传
+                  </span>
+                  <Switch
+                    checked={uploadPolicy.check_instant_upload}
+                    onCheckedChange={checked =>
+                      setUploadPolicy(prev => ({ ...prev, check_instant_upload: checked }))
+                    }
+                  />
+                </label>
+              </div>
+
+              {/* 渐进披露：低频高级参数（延迟等待秒传、复检间隔与失败重试）默认折叠 */}
+              <div className="border-t border-[var(--mp-hairline)] pt-3">
+                <button
+                  type="button"
+                  aria-expanded={uploadAdvancedOpen}
+                  onClick={() => setUploadAdvancedOpen(v => !v)}
+                  className="mp-touch-target w-full flex items-center justify-between gap-2 text-left text-xs font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
                 >
-                  <div className="space-y-3">
-                    <div className="text-xs font-semibold text-[var(--fg-secondary)]">延迟等待与秒传复检</div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div>
-                        <Label>延迟等待时长</Label>
-                        <NumberInput
-                          min={0}
-                          unit="秒"
-                          disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
-                          value={uploadPolicy.delay_upload_seconds}
-                          onValueChange={v => setUploadPolicy(prev => ({ ...prev, delay_upload_seconds: v }))}
-                        />
+                  <span className="inline-flex items-center gap-1.5">
+                    {uploadAdvancedOpen ? (
+                      <ChevronDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
+                    )}
+                    高级参数（延迟等待秒传与失败重试）
+                  </span>
+                  <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">
+                    重试 {uploadPolicy.upload_retry_count} 次 · 延迟 {uploadPolicy.delay_upload_seconds}s
+                  </span>
+                </button>
+
+                <Collapsible open={uploadAdvancedOpen}>
+                  <div className="mt-3 mp-well p-3.5 space-y-4">
+                    <div
+                      inert={uploadPolicy.non_rapid_strategy !== 'delay_then_upload' || undefined}
+                      aria-disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload' || undefined}
+                      className={cn(
+                        'space-y-3 transition-opacity',
+                        uploadPolicy.non_rapid_strategy !== 'delay_then_upload' && 'opacity-50 pointer-events-none',
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-[var(--fg-secondary)]">延迟等待与秒传复检</span>
+                        {uploadPolicy.non_rapid_strategy !== 'delay_then_upload' && (
+                          <span className="text-[11px] text-[var(--fg-muted)]">仅「延迟等待秒传」方案生效</span>
+                        )}
                       </div>
-                      <div>
-                        <Label>秒传重试间隔</Label>
-                        <NumberInput
-                          min={10}
-                          unit="秒"
-                          disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
-                          value={uploadPolicy.instant_check_interval}
-                          onValueChange={v => setUploadPolicy(prev => ({ ...prev, instant_check_interval: v }))}
-                        />
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                        <div>
+                          <Label htmlFor={`${formId}-upload-delay-sec`}>延迟等待时长</Label>
+                          <NumberInput
+                            id={`${formId}-upload-delay-sec`}
+                            min={0}
+                            unit="秒"
+                            disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
+                            value={uploadPolicy.delay_upload_seconds}
+                            onValueChange={v => setUploadPolicy(prev => ({ ...prev, delay_upload_seconds: v }))}
+                          />
+                        </div>
+                        <div>
+                          <Label htmlFor={`${formId}-upload-instant-interval`}>秒传重试间隔</Label>
+                          <NumberInput
+                            id={`${formId}-upload-instant-interval`}
+                            min={10}
+                            unit="秒"
+                            disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
+                            value={uploadPolicy.instant_check_interval}
+                            onValueChange={v => setUploadPolicy(prev => ({ ...prev, instant_check_interval: v }))}
+                          />
+                        </div>
+                        <div>
+                          <Label htmlFor={`${formId}-upload-instant-count`}>最大秒传重试</Label>
+                          <NumberInput
+                            id={`${formId}-upload-instant-count`}
+                            min={0}
+                            max={50}
+                            unit="次"
+                            disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
+                            value={uploadPolicy.instant_check_count}
+                            onValueChange={v => setUploadPolicy(prev => ({ ...prev, instant_check_count: v }))}
+                          />
+                        </div>
+                        <div>
+                          <Label htmlFor={`${formId}-upload-small-threshold`}>小文件直传阈值</Label>
+                          <NumberInput
+                            id={`${formId}-upload-small-threshold`}
+                            min={0}
+                            unit="MB"
+                            disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
+                            value={uploadPolicy.small_file_threshold_mb}
+                            onValueChange={v => setUploadPolicy(prev => ({ ...prev, small_file_threshold_mb: v }))}
+                          />
+                        </div>
                       </div>
-                      <div>
-                        <Label>最大秒传重试</Label>
-                        <NumberInput
-                          min={0}
-                          max={50}
-                          unit="次"
+                      <label className="flex items-center justify-between gap-3 pt-1 cursor-pointer select-none">
+                        <span className="text-[12.5px] text-[var(--fg-secondary)]">
+                          等待上传期间先生成本地 STRM
+                        </span>
+                        <Switch
                           disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
-                          value={uploadPolicy.instant_check_count}
-                          onValueChange={v => setUploadPolicy(prev => ({ ...prev, instant_check_count: v }))}
+                          checked={uploadPolicy.pre_upload_local_strm}
+                          onCheckedChange={checked =>
+                            setUploadPolicy(prev => ({ ...prev, pre_upload_local_strm: checked }))
+                          }
                         />
-                      </div>
-                      <div>
-                        <Label>小文件直传阈值</Label>
-                        <NumberInput
-                          min={0}
-                          unit="MB"
-                          disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
-                          value={uploadPolicy.small_file_threshold_mb}
-                          onValueChange={v => setUploadPolicy(prev => ({ ...prev, small_file_threshold_mb: v }))}
-                        />
+                      </label>
+                    </div>
+
+                    <div className="pt-3 border-t border-[var(--mp-hairline)] space-y-3">
+                      <div className="text-xs font-semibold text-[var(--fg-secondary)]">分片上传失败重试</div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <Label htmlFor={`${formId}-upload-retry-count`}>失败自动重试</Label>
+                          <NumberInput
+                            id={`${formId}-upload-retry-count`}
+                            min={0}
+                            max={10}
+                            unit="次"
+                            value={uploadPolicy.upload_retry_count}
+                            onValueChange={v => setUploadPolicy(prev => ({ ...prev, upload_retry_count: v }))}
+                          />
+                        </div>
+                        <div>
+                          <Label htmlFor={`${formId}-upload-retry-interval`}>失败重试间隔</Label>
+                          <NumberInput
+                            id={`${formId}-upload-retry-interval`}
+                            min={5}
+                            unit="秒"
+                            value={uploadPolicy.upload_retry_interval}
+                            onValueChange={v => setUploadPolicy(prev => ({ ...prev, upload_retry_interval: v }))}
+                          />
+                        </div>
                       </div>
                     </div>
                   </div>
-
-                  <label className="mp-switch-card h-[36px] flex items-center justify-between gap-3 px-3 cursor-pointer select-none">
-                    <span className="text-[12.5px] font-medium text-[var(--fg-primary)] truncate">
-                      等待上传期间先生成本地 STRM
-                    </span>
-                    <Switch
-                      disabled={uploadPolicy.non_rapid_strategy !== 'delay_then_upload'}
-                      checked={uploadPolicy.pre_upload_local_strm}
-                      onCheckedChange={checked =>
-                        setUploadPolicy(prev => ({ ...prev, pre_upload_local_strm: checked }))
-                      }
-                    />
-                  </label>
-                </div>
-
-                <div className="mp-well p-3.5 space-y-3.5 flex flex-col justify-between">
-                  <div className="space-y-3">
-                    <div className="text-xs font-semibold text-[var(--fg-secondary)]">分片上传并发与失败重试</div>
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                      <div>
-                        <Label>上传并发数</Label>
-                        <NumberInput
-                          min={1}
-                          max={6}
-                          value={uploadPolicy.max_upload_tasks}
-                          onValueChange={v => setUploadPolicy(prev => ({ ...prev, max_upload_tasks: v }))}
-                        />
-                      </div>
-                      <div>
-                        <Label>失败自动重试</Label>
-                        <NumberInput
-                          min={0}
-                          max={10}
-                          unit="次"
-                          value={uploadPolicy.upload_retry_count}
-                          onValueChange={v => setUploadPolicy(prev => ({ ...prev, upload_retry_count: v }))}
-                        />
-                      </div>
-                      <div>
-                        <Label>失败重试间隔</Label>
-                        <NumberInput
-                          min={5}
-                          unit="秒"
-                          value={uploadPolicy.upload_retry_interval}
-                          onValueChange={v => setUploadPolicy(prev => ({ ...prev, upload_retry_interval: v }))}
-                        />
-                      </div>
-                    </div>
-                  </div>
-
-                  <label className="mp-switch-card h-[36px] flex items-center justify-between gap-3 px-3 cursor-pointer select-none">
-                    <span className="text-[12.5px] font-medium text-[var(--fg-primary)] truncate">
-                      上传前预校验秒传
-                    </span>
-                    <Switch
-                      checked={uploadPolicy.check_instant_upload}
-                      onCheckedChange={checked =>
-                        setUploadPolicy(prev => ({ ...prev, check_instant_upload: checked }))
-                      }
-                    />
-                  </label>
-                </div>
+                </Collapsible>
               </div>
             </div>
           </section>
@@ -2670,6 +3003,29 @@ export default function CloudWorkbenchPage() {
         confirmText="停止反代"
         loading={toggleWarpMut.isPending}
         onConfirm={() => toggleWarpMut.mutate(false)}
+      />
+
+      {/* 批量转换存量 STRM 二次确认 */}
+      <DangerConfirmDialog
+        open={rewriteConfirmOpen}
+        onOpenChange={setRewriteConfirmOpen}
+        title="转换全部存量 STRM 文件？"
+        description="执行前将同步保存当前 URL 模板配置，并原地原子重写存量 .strm 文件（保留原文件修改时间）。"
+        impacts={[
+          <span className="mp-privacy">
+            {`目标模板：${strmPolicy.strm_url_template.trim() || '极简直读（默认模板）'}`}
+          </span>,
+          <span className="font-mono text-xs break-all mp-privacy">
+            {`样例预览 URL：${strmDraftPreview || '待生成'}`}
+          </span>,
+          `预计扫描并重写 ${strmOverviewTotal > 0 ? `${strmOverviewTotal} 个` : '全部'}存量 .strm 文件`,
+          '将同步保存当前 URL 模板为全局默认格式，执行期间可随时点击「取消转换」中止',
+        ]}
+        confirmText="确认保存并转换"
+        onConfirm={() => {
+          setRewriteConfirmOpen(false)
+          rewriteStrmMut.mutate()
+        }}
       />
 
       {/* 清理失效 STRM 二次确认 */}

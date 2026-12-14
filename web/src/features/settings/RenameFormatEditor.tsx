@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowRight,
@@ -30,6 +30,7 @@ import {
   PopoverTrigger,
   SegmentedControl,
   Select,
+  Switch,
   Textarea,
   cn,
 } from '@/design-system'
@@ -290,6 +291,7 @@ export function RenameFormatEditor({
   onChange,
   serverPreview,
 }: RenameFormatEditorProps) {
+  const uid = useId()
   const [mode, setMode] = useState<EditorMode>(() => {
     try {
       return window.localStorage?.getItem(MODE_STORAGE_KEY) === 'advanced' ? 'advanced' : 'simple'
@@ -569,7 +571,7 @@ export function RenameFormatEditor({
             预览
           </span>
           {serverPreview?.error ? (
-            <span className="text-[var(--status-err)] font-mono text-[11.5px]">{serverPreview.error}</span>
+            <span className="text-[var(--status-err)] font-mono text-xs">{serverPreview.error}</span>
           ) : previewSegments.length > 0 ? (
             <div className="flex items-center gap-1 min-w-0 font-mono text-[12px]">
               {previewSegments.map((seg, i) => {
@@ -669,7 +671,7 @@ export function RenameFormatEditor({
                                 }}
                                 onDragEnd={() => setDraggingIdx(null)}
                                 className={cn(
-                                  'group inline-flex items-center gap-1 h-6.5 px-2 rounded-md text-[11.5px] cursor-grab active:cursor-grabbing select-none border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45',
+                                  'group inline-flex items-center gap-1 h-6.5 px-2 rounded-md text-[11px] cursor-grab active:cursor-grabbing select-none border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45',
                                   token.type === 'field'
                                     ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--accent-primary)]/25 font-medium'
                                     : token.type === 'raw'
@@ -686,7 +688,7 @@ export function RenameFormatEditor({
                                     e.stopPropagation()
                                     removeToken(index)
                                   }}
-                                  className="opacity-55 hover:opacity-100 rounded hover:bg-black/10 p-0.5 cursor-pointer"
+                                  className="mp-touch-target opacity-55 hover:opacity-100 rounded hover:bg-black/10 p-0.5 cursor-pointer"
                                 >
                                   <X className="h-2.5 w-2.5" />
                                 </button>
@@ -696,8 +698,9 @@ export function RenameFormatEditor({
                               {token.type === 'field' ? (
                                 <>
                                   <div>
-                                    <Label>字段</Label>
+                                    <Label htmlFor={`${uid}-token-${index}-field`}>字段</Label>
                                     <Select
+                                      id={`${uid}-token-${index}-field`}
                                       size="sm"
                                       value={token.value}
                                       onValueChange={nextKey => {
@@ -709,8 +712,9 @@ export function RenameFormatEditor({
                                     />
                                   </div>
                                   <div>
-                                    <Label>自定义表达式（可选）</Label>
+                                    <Label htmlFor={`${uid}-token-${index}-expr`}>自定义表达式（可选）</Label>
                                     <Input
+                                      id={`${uid}-token-${index}-expr`}
                                       value={exprBody(token)}
                                       onChange={e => {
                                         const cloned = tokens.map(t => ({ ...t }))
@@ -724,8 +728,11 @@ export function RenameFormatEditor({
                                 </>
                               ) : (
                                 <div>
-                                  <Label>{token.type === 'raw' ? '条件/模板语法片段（Jinja2）' : '固定文本'}</Label>
+                                  <Label htmlFor={`${uid}-token-${index}-val`}>
+                                    {token.type === 'raw' ? '条件/模板语法片段（Jinja2）' : '固定文本'}
+                                  </Label>
                                   <Input
+                                    id={`${uid}-token-${index}-val`}
                                     value={token.value}
                                     onChange={e => {
                                       const cloned = tokens.map(t => ({ ...t }))
@@ -738,8 +745,9 @@ export function RenameFormatEditor({
                               )}
                               {token.type !== 'raw' && (
                                 <div>
-                                  <Label>可选显示条件（留空常显）</Label>
+                                  <Label htmlFor={`${uid}-token-${index}-cond`}>可选显示条件（留空常显）</Label>
                                   <Input
+                                    id={`${uid}-token-${index}-cond`}
                                     value={token.cond || ''}
                                     onChange={e => {
                                       const cloned = tokens.map(t => ({ ...t }))
@@ -797,7 +805,7 @@ export function RenameFormatEditor({
                           type="button"
                           aria-label="删除目录分隔符"
                           onClick={() => removeToken(level.separator!.index)}
-                          className="opacity-55 hover:opacity-100 p-0.5 cursor-pointer"
+                          className="mp-touch-target opacity-55 hover:opacity-100 p-0.5 cursor-pointer"
                         >
                           <X className="h-2.5 w-2.5" />
                         </button>
@@ -874,35 +882,22 @@ export function RenameFormatEditor({
             ))}
           </div>
 
-          <button
-            type="button"
-            role="switch"
-            aria-checked={insertOptional}
+          <div
             title="开启后，插入字段将自动包裹 {% if 字段 %}...{% endif %} 条件判断"
-            onClick={() => setInsertOptional(v => !v)}
-            className={cn(
-              'inline-flex items-center gap-2 h-7 px-2.5 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer select-none',
-              insertOptional
-                ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
-                : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
-            )}
+            className="inline-flex items-center gap-2 select-none"
           >
-            <span
-              aria-hidden="true"
-              className={cn(
-                'inline-flex items-center h-3.5 w-6 rounded-full p-0.5 transition-colors duration-150 shrink-0',
-                insertOptional ? 'bg-[var(--accent-primary)]' : 'bg-[var(--mp-switch-off-bg)]',
-              )}
+            <Switch
+              id={`${uid}-insert-optional`}
+              checked={insertOptional}
+              onCheckedChange={setInsertOptional}
+            />
+            <Label
+              htmlFor={`${uid}-insert-optional`}
+              className="mb-0 text-xs font-medium text-[var(--fg-secondary)] cursor-pointer"
             >
-              <span
-                className={cn(
-                  'block h-2.5 w-2.5 rounded-full bg-white shadow-xs transition-transform duration-150',
-                  insertOptional ? 'translate-x-2.5' : 'translate-x-0',
-                )}
-              />
-            </span>
-            <span>按可选条件插入</span>
-          </button>
+              按可选条件插入
+            </Label>
+          </div>
         </div>
       </div>
     </div>

@@ -41,10 +41,47 @@ const SENSITIVE_KEY_PARTS = [
   'private_key',
 ]
 
-function isSensitiveKey(key: string): boolean {
+export function isSensitiveKey(key: string): boolean {
   const low = key.trim().toLowerCase()
   if (low === 'uid' || low === 'cid' || low === 'kid' || low === 'seid') return true
   return SENSITIVE_KEY_PARTS.some(part => low.includes(part))
+}
+
+const REDACTED_VALUE = '[REDACTED]'
+
+function sanitizeLogValue(value: unknown, seen: WeakSet<object>, depth: number): unknown {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value
+  }
+  if (depth > 12) return '[TRUNCATED]'
+  if (seen.has(value)) return '[CIRCULAR]'
+  seen.add(value)
+
+  if (Array.isArray(value)) {
+    return value.map(item => sanitizeLogValue(item, seen, depth + 1))
+  }
+
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (isSensitiveKey(k)) {
+      out[k] = v === null || v === undefined || v === '' ? v : REDACTED_VALUE
+    } else {
+      out[k] = sanitizeLogValue(v, seen, depth + 1)
+    }
+  }
+  return out
+}
+
+/**
+ * 递归脱敏结构化日志字段中的敏感凭据键（cookie/token/secret/passkey/password/authorization/uid/cid 等），
+ * 在展开 JSON 预览、链路树详情及一键复制输出前统一调用。
+ */
+export function sanitizeLogFields<T extends Record<string, unknown>>(fields: T): Record<string, unknown>
+export function sanitizeLogFields(fields: undefined | null): undefined
+export function sanitizeLogFields(fields?: Record<string, unknown> | null): Record<string, unknown> | undefined
+export function sanitizeLogFields(fields?: Record<string, unknown> | null): Record<string, unknown> | undefined {
+  if (!fields || typeof fields !== 'object') return undefined
+  return sanitizeLogValue(fields, new WeakSet<object>(), 0) as Record<string, unknown>
 }
 
 function compactPath(raw: unknown): string {

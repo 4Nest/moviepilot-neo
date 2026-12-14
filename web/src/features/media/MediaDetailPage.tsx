@@ -2,10 +2,12 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
+  AlertTriangle,
   ArrowLeft,
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Clock,
   Disc,
@@ -15,6 +17,7 @@ import {
   Layers,
   Loader2,
   Play,
+  RefreshCw,
   Search,
   Star,
   Tv,
@@ -48,6 +51,7 @@ import {
   normalizeMediaTypeText,
 } from '@/features/discover/MediaCard'
 import { type NotExistMediaInfo, SubscribeSeasonDialog } from '@/features/discover/SubscribeSeasonDialog'
+import { useUIStore } from '@/stores/uiStore'
 
 interface RawPersonLike {
   id?: string | number
@@ -381,6 +385,18 @@ function buildCastList(media: DetailMediaPayload): PersonItem[] {
   return out
 }
 
+function isNavigablePersonId(id: string | number | undefined | null, name?: string): boolean {
+  if (id === undefined || id === null) return false
+  const raw = String(id).trim()
+  if (!raw || raw === '0') return false
+  if (typeof id === 'number') return Number.isFinite(id) && id > 0
+  if (/^\d+$/.test(raw)) return Number(raw) > 0
+  // 允许非纯数字合法 ID（如豆瓣/Bangumi/AniList/带前缀 ID），仅排除与人物纯姓名完全相同的回退占位串
+  const cleanName = (name || '').trim()
+  if (cleanName && raw === cleanName) return false
+  return /^[a-zA-Z0-9._:-]+$/.test(raw)
+}
+
 function buildNormalizedSeasons(media: DetailMediaPayload): NormalizedSeason[] {
   const list: NormalizedSeason[] = []
 
@@ -440,6 +456,7 @@ export default function MediaDetailPage() {
   const { id = '' } = useParams()
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
+  const privacyMode = useUIStore(s => s.privacyMode)
   const typeParam = searchParams.get('type') || '电影'
 
   const [subTarget, setSubTarget] = useState<MediaItem | null>(null)
@@ -447,12 +464,14 @@ export default function MediaDetailPage() {
   const [seasonDialogTarget, setSeasonDialogTarget] = useState<{ media: MediaItem; season?: number } | null>(null)
   const [searchSiteDialogOpen, setSearchSiteDialogOpen] = useState(false)
   const [pendingSearchArea, setPendingSearchArea] = useState<'title' | 'imdbid'>('title')
+  const [pendingSearchSeason, setPendingSearchSeason] = useState<number | undefined>(undefined)
   const [selectedEpisodeGroup, setSelectedEpisodeGroup] = useState<string>('')
   const [groupSeasons, setGroupSeasons] = useState<NormalizedSeason[] | null>(null)
   const [groupSeasonsLoading, setGroupSeasonsLoading] = useState(false)
   const [openSeason, setOpenSeason] = useState<number | null>(null)
   const [seasonEpisodesMap, setSeasonEpisodesMap] = useState<Record<number, TmdbEpisodeDetail[]>>({})
   const [seasonEpisodesLoading, setSeasonEpisodesLoading] = useState<Record<number, boolean>>({})
+  const [seasonEpisodesError, setSeasonEpisodesError] = useState<Record<number, string | null>>({})
   const [existsRemoteMap, setExistsRemoteMap] = useState<Record<number, number[]>>({})
   const [existsRemoteLoaded, setExistsRemoteLoaded] = useState(false)
   const [notExistsMap, setNotExistsMap] = useState<Record<number, NotExistMediaInfo>>({})
@@ -460,22 +479,32 @@ export default function MediaDetailPage() {
   const [backdropFailed, setBackdropFailed] = useState(false)
   const [posterFailed, setPosterFailed] = useState(false)
   const [heroSubHover, setHeroSubHover] = useState(false)
+  const [overviewExpanded, setOverviewExpanded] = useState(false)
+  const [failedCastAvatars, setFailedCastAvatars] = useState<Record<string, boolean>>({})
+  const [castCanLeft, setCastCanLeft] = useState(false)
+  const [castCanRight, setCastCanRight] = useState(false)
 
   const groupReqSeq = useRef(0)
   const episodeReqGen = useRef(0)
   const notExistsReqSeq = useRef(0)
+  const existsRemoteReqSeq = useRef(0)
+  const castScrollerRef = useRef<HTMLDivElement | null>(null)
 
   const decodedId = decodeURIComponent(id)
 
   useEffect(() => {
     setBackdropFailed(false)
     setPosterFailed(false)
+    setOverviewExpanded(false)
+    setFailedCastAvatars({})
+    setPendingSearchSeason(undefined)
     setSelectedEpisodeGroup('')
     setGroupSeasons(null)
     setGroupSeasonsLoading(false)
     setOpenSeason(null)
     setSeasonEpisodesMap({})
     setSeasonEpisodesLoading({})
+    setSeasonEpisodesError({})
     setExistsRemoteMap({})
     setExistsRemoteLoaded(false)
     setNotExistsMap({})
@@ -483,6 +512,7 @@ export default function MediaDetailPage() {
     groupReqSeq.current += 1
     episodeReqGen.current += 1
     notExistsReqSeq.current += 1
+    existsRemoteReqSeq.current += 1
   }, [decodedId])
 
   const mediaQuery = useQuery({
@@ -610,16 +640,24 @@ export default function MediaDetailPage() {
 
   const subscribedKeys = useMemo(() => buildSubscribedMediaKeySet(subscribesQ.data), [subscribesQ.data])
 
+  // 剧集组精确联动过滤：切换剧集组时仅匹配当前剧集组下的订阅，避免误改默认季订阅
   const matchedSubscribes = useMemo(() => {
     if (!media || !Array.isArray(subscribesQ.data)) return []
+    const normGroup = selectedEpisodeGroup.trim()
     return subscribesQ.data.filter(sub => {
-      if (media.tmdb_id && sub.tmdbid === media.tmdb_id) return true
-      if (media.douban_id && sub.doubanid === media.douban_id) return true
-      if (media.bangumi_id && String(sub.bangumiid) === String(media.bangumi_id)) return true
-      if (media.title && sub.name?.toLowerCase() === media.title.toLowerCase()) return true
-      return false
+      const idMatched =
+        (media.tmdb_id && sub.tmdbid === media.tmdb_id) ||
+        (media.douban_id && String(sub.doubanid) === String(media.douban_id)) ||
+        (media.bangumi_id && String(sub.bangumiid) === String(media.bangumi_id)) ||
+        (media.title && sub.name?.toLowerCase() === media.title.toLowerCase())
+      if (!idMatched) return false
+      if (isTV) {
+        const subGroup = typeof sub.episode_group === 'string' ? sub.episode_group.trim() : ''
+        if (subGroup !== normGroup) return false
+      }
+      return true
     })
-  }, [media, subscribesQ.data])
+  }, [media, subscribesQ.data, isTV, selectedEpisodeGroup])
 
   const subscribedSeasonSet = useMemo(() => {
     const s = new Set<number>()
@@ -634,15 +672,19 @@ export default function MediaDetailPage() {
   const defaultSeasons = useMemo(() => (media ? buildNormalizedSeasons(media) : []), [media])
   const activeSeasons = selectedEpisodeGroup && groupSeasons !== null ? groupSeasons : defaultSeasons
 
-  // 切换剧集组：立即调用 GET media/group/seasons/{groupId}?tmdbid=... 并清空单集缓存
+  // 切换剧集组：立即调用 GET media/group/seasons/{groupId}?tmdbid=... 并清空单集缓存与逐集入库状态
   const handleSelectEpisodeGroup = (groupId: string) => {
     if (groupId === selectedEpisodeGroup) return
     const reqId = ++groupReqSeq.current
     episodeReqGen.current += 1
+    existsRemoteReqSeq.current += 1
     setSelectedEpisodeGroup(groupId)
     setOpenSeason(null)
     setSeasonEpisodesMap({})
     setSeasonEpisodesLoading({})
+    setSeasonEpisodesError({})
+    setExistsRemoteMap({})
+    setExistsRemoteLoaded(false)
     setNotExistsMap({})
     setNotExistsReady(false)
 
@@ -744,41 +786,14 @@ export default function MediaDetailPage() {
       })
   }, [media?.tmdb_id, media?.title, isTV, selectedEpisodeGroup, activeSeasons.length])
 
-  // 按需展开分季：调 GET tmdb/{tmdbid}/{season} 拉取单集详情 + POST mediaserver/exists_remote 拉取逐集入库绿勾
-  const handleToggleSeason = (season: NormalizedSeason) => {
-    const sn = season.season_number
-    if (openSeason === sn) {
-      setOpenSeason(null)
-      return
-    }
-    setOpenSeason(sn)
-
-    // 1. 拉取单集入库状态映射（仅首次或切换媒体后查询一次）
-    if (!existsRemoteLoaded && media) {
-      setExistsRemoteLoaded(true)
-      void api
-        .post<unknown>('mediaserver/exists_remote', {
-          tmdbid: media.tmdb_id,
-          imdbid: media.imdb_id,
-          title: media.title,
-          year: media.year,
-          mtype: '电视剧',
-        })
-        .then(res => {
-          setExistsRemoteMap(unwrapExistsRemoteMap(res))
-        })
-        .catch(() => {
-          // 忽略失败，不阻断单集列表展示
-        })
-    }
-
-    // 2. 按需拉取 TMDB 单集剧照/评分/简介
+  const fetchSeasonEpisodes = (sn: number, force = false) => {
     if (!media?.tmdb_id) return
     const existingEps = seasonEpisodesMap[sn]
-    if ((existingEps && existingEps.length > 0) || seasonEpisodesLoading[sn]) return
+    if (!force && ((existingEps && existingEps.length > 0) || seasonEpisodesLoading[sn])) return
 
     const gen = episodeReqGen.current
     setSeasonEpisodesLoading(prev => ({ ...prev, [sn]: true }))
+    setSeasonEpisodesError(prev => ({ ...prev, [sn]: null }))
     const req = selectedEpisodeGroup
       ? api.get<TmdbEpisodeDetail[]>(`tmdb/${media.tmdb_id}/${sn}`, { episode_group: selectedEpisodeGroup })
       : api.get<TmdbEpisodeDetail[]>(`tmdb/${media.tmdb_id}/${sn}`)
@@ -792,15 +807,77 @@ export default function MediaDetailPage() {
         }))
         setSeasonEpisodesMap(prev => ({ ...prev, [sn]: eps }))
       })
-      .catch(() => {
+      .catch(err => {
         if (gen !== episodeReqGen.current) return
         setSeasonEpisodesMap(prev => ({ ...prev, [sn]: [] }))
+        setSeasonEpisodesError(prev => ({
+          ...prev,
+          [sn]: err instanceof Error && err.message.trim() ? err.message.trim() : '加载单集详情失败，请重试',
+        }))
       })
       .finally(() => {
         if (gen === episodeReqGen.current) {
           setSeasonEpisodesLoading(prev => ({ ...prev, [sn]: false }))
         }
       })
+  }
+
+  // 按需展开分季：调 GET tmdb/{tmdbid}/{season} 拉取单集详情 + POST mediaserver/exists_remote 拉取逐集入库绿勾
+  const handleToggleSeason = (season: NormalizedSeason) => {
+    const sn = season.season_number
+    if (openSeason === sn) {
+      setOpenSeason(null)
+      return
+    }
+    setOpenSeason(sn)
+
+    // 1. 拉取单集入库状态映射（带递增序号守卫，防快切剧集/剧集组串数据）
+    if (!existsRemoteLoaded && media) {
+      setExistsRemoteLoaded(true)
+      const remoteReqId = ++existsRemoteReqSeq.current
+      void api
+        .post<unknown>('mediaserver/exists_remote', {
+          tmdbid: media.tmdb_id,
+          imdbid: media.imdb_id,
+          title: media.title,
+          year: media.year,
+          mtype: '电视剧',
+          episode_group: selectedEpisodeGroup || '',
+        })
+        .then(res => {
+          if (remoteReqId !== existsRemoteReqSeq.current) return
+          setExistsRemoteMap(unwrapExistsRemoteMap(res))
+        })
+        .catch(() => {
+          if (remoteReqId !== existsRemoteReqSeq.current) return
+          // 忽略失败，不阻断单集列表展示
+        })
+    }
+
+    // 2. 按需拉取 TMDB 单集剧照/评分/简介
+    fetchSeasonEpisodes(sn, false)
+  }
+
+  const syncCastArrows = () => {
+    const el = castScrollerRef.current
+    if (!el) return
+    setCastCanLeft(el.scrollLeft > 8)
+    setCastCanRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 8)
+  }
+
+  const castList = useMemo(() => (media ? buildCastList(media) : []), [media])
+
+  useEffect(() => {
+    syncCastArrows()
+    window.addEventListener('resize', syncCastArrows)
+    return () => window.removeEventListener('resize', syncCastArrows)
+  }, [castList.length, decodedId])
+
+  const scrollCastByPage = (dir: 'left' | 'right') => {
+    const el = castScrollerRef.current
+    if (!el) return
+    const delta = Math.max(el.clientWidth * 0.82, 280)
+    el.scrollBy({ left: dir === 'left' ? -delta : delta, behavior: 'smooth' })
   }
 
   if (mediaQuery.isLoading) {
@@ -857,7 +934,6 @@ export default function MediaDetailPage() {
     : []
 
   const crewGroups = buildCrewGroups(media)
-  const castList = buildCastList(media)
   const seasons = activeSeasons
   const digitalRelease = !isTV ? extractEarliestMovieRelease(media, 4) : null
   const physicalRelease = !isTV ? extractEarliestMovieRelease(media, 5) : null
@@ -963,6 +1039,26 @@ export default function MediaDetailPage() {
   ].filter(Boolean) as Array<{ label: string; value: string; badge?: string }>
 
   const openSubscribe = (seasonNum?: number) => {
+    // 多季电视剧在 Hero 点击「管理订阅」时直接打开分季管理弹窗，方便统一勾选/退订/改洗版模式
+    if (seasonNum === undefined && isTV && seasons.length > 1) {
+      setSeasonDialogTarget({
+        media: {
+          ...media,
+          type: '电视剧',
+          season_info: seasons.map(s => ({
+            season_number: s.season_number,
+            name: s.name,
+            episode_count: s.episode_count,
+            air_date: s.air_date,
+            overview: s.overview,
+            poster_path: s.poster_path,
+          })),
+          episode_groups: episodeGroups,
+        },
+        season: undefined,
+      })
+      return
+    }
     const matched =
       seasonNum !== undefined
         ? matchedSubscribes.find(sub => sub.season === seasonNum)
@@ -1011,28 +1107,39 @@ export default function MediaDetailPage() {
     }
   }
 
-  const buildResourceSearchHref = (area: 'title' | 'imdbid', siteIds?: number[], ruleGroups?: string) => {
+  const buildResourceSearchHref = (
+    area: 'title' | 'imdbid',
+    siteIds?: number[],
+    ruleGroups?: string,
+    seasonNum?: number,
+  ) => {
     const params = new URLSearchParams()
     const targetMediaId = media.tmdb_id ? `tmdb:${media.tmdb_id}` : decodedId || media.imdb_id || ''
     if (targetMediaId) params.set('mediaid', targetMediaId)
     params.set('type', isTV ? '电视剧' : '电影')
     if (media.title) params.set('title', media.title)
     if (media.year) params.set('year', String(media.year))
+    if (seasonNum !== undefined) params.set('season', String(seasonNum))
     params.set('area', area)
     if (siteIds && siteIds.length > 0) params.set('sites', siteIds.join(','))
     if (ruleGroups) params.set('rule_groups', ruleGroups)
     return `/resource?${params.toString()}`
   }
 
-  const searchByTitle = () => {
+  const searchByTitle = (seasonNum?: number) => {
     setPendingSearchArea('title')
+    setPendingSearchSeason(seasonNum)
     setSearchSiteDialogOpen(true)
   }
 
   const searchByImdb = () => {
     setPendingSearchArea('imdbid')
+    setPendingSearchSeason(undefined)
     setSearchSiteDialogOpen(true)
   }
+
+  const overviewText = media.overview?.trim() || ''
+  const isLongOverview = overviewText.length > 180
 
   return (
     <div className="space-y-5">
@@ -1041,7 +1148,7 @@ export default function MediaDetailPage() {
         <button
           type="button"
           onClick={() => (window.history.length > 1 ? navigate(-1) : navigate('/discover'))}
-          className="inline-flex items-center gap-1.5 h-8 px-2 -ml-2 rounded-[8px] text-xs font-medium text-[var(--fg-secondary)] hover:bg-[var(--tile-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+          className="mp-touch-target inline-flex items-center gap-1.5 h-8 px-2 -ml-2 rounded-[8px] text-xs font-medium text-[var(--fg-secondary)] hover:bg-[var(--tile-bg)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
           <span>返回</span>
@@ -1052,7 +1159,7 @@ export default function MediaDetailPage() {
       <section
         className={cn(
           'relative overflow-hidden rounded-[14px] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] min-h-[17.5rem] xl:min-h-[20rem] flex items-end',
-          hasBackdrop ? 'bg-[#0f1118] text-white' : 'bg-[var(--surface-recessed)] text-[var(--fg-primary)]',
+          hasBackdrop ? 'bg-[var(--media-stage-bg)] text-white' : 'bg-[var(--surface-recessed)] text-[var(--fg-primary)]',
         )}
       >
         {hasBackdrop && (
@@ -1060,12 +1167,14 @@ export default function MediaDetailPage() {
             <img
               src={heroBackdrop}
               alt=""
+              loading="lazy"
+              decoding="async"
               referrerPolicy="no-referrer"
               onError={() => {
                 if (rawHeroBackdrop) setBackdropFailed(true)
               }}
               className={cn(
-                'w-full h-full object-cover object-center',
+                'mp-privacy-media w-full h-full object-cover object-center',
                 isPosterBackdropFallback && 'scale-110 blur-2xl opacity-40',
               )}
             />
@@ -1087,17 +1196,18 @@ export default function MediaDetailPage() {
             className={cn(
               'w-[7.75rem] md:w-[9.5rem] xl:w-[10.5rem] aspect-[2/3] rounded-[10px] overflow-hidden shrink-0',
               hasBackdrop
-                ? 'border border-white/16 shadow-[0_4px_12px_rgba(0,0,0,0.28)] bg-[#171922]'
+                ? 'border border-white/16 [box-shadow:var(--card-hover-shadow)] bg-[var(--media-stage-bg)]'
                 : 'border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] bg-[var(--bg-elevated)]',
             )}
           >
             {posterUrl ? (
               <img
                 src={posterUrl}
-                alt={media.title || ''}
+                alt={privacyMode ? '媒体海报' : media.title || ''}
+                decoding="async"
                 referrerPolicy="no-referrer"
                 onError={() => setPosterFailed(true)}
-                className="w-full h-full object-cover"
+                className="mp-privacy-media w-full h-full object-cover"
               />
             ) : (
               <div className="w-full h-full flex items-center justify-center opacity-40">
@@ -1111,14 +1221,29 @@ export default function MediaDetailPage() {
             {/* 已入库绿标与类型微标 */}
             <div className="flex flex-wrap items-center justify-center xl:justify-start gap-2">
               {existsInLibrary && (
-                <span className="inline-flex items-center gap-1 h-[22px] px-2 rounded-full bg-[#0e2a1c]/92 border border-[#4ade80]/28 text-[#4ade80] text-[11.5px] font-semibold">
+                <span
+                  className={cn(
+                    'inline-flex items-center gap-1 h-[22px] px-2 rounded-full border text-[11px] font-semibold',
+                    hasBackdrop
+                      ? 'bg-[color-mix(in_srgb,var(--tone-emerald)_24%,var(--media-stage-bg))] border-[color-mix(in_srgb,var(--tone-emerald)_40%,transparent)] text-[color-mix(in_srgb,var(--tone-emerald)_52%,white)]'
+                      : 'bg-[var(--status-ok-soft)] border-[color-mix(in_srgb,var(--status-ok)_28%,transparent)] text-[var(--status-ok)]',
+                  )}
+                >
                   <CheckCircle2 className="h-3.5 w-3.5" />
-                  <span>已入库{existsItem?.server ? ` · ${existsItem.server}` : ''}</span>
+                  <span>
+                    已入库
+                    {existsItem?.server ? (
+                      <>
+                        {' · '}
+                        <span className="mp-privacy">{existsItem.server}</span>
+                      </>
+                    ) : null}
+                  </span>
                 </span>
               )}
               <span
                 className={cn(
-                  'inline-flex items-center gap-1.5 h-[22px] px-2 rounded-full text-[11.5px] font-medium',
+                  'inline-flex items-center gap-1.5 h-[22px] px-2 rounded-full text-[11px] font-medium',
                   hasBackdrop ? 'bg-white/12 text-white/90' : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
                 )}
               >
@@ -1139,7 +1264,7 @@ export default function MediaDetailPage() {
 
             {/* 片名 + 年份 */}
             <div className="flex flex-wrap items-baseline justify-center xl:justify-start gap-x-2.5 gap-y-1">
-              <h1 className="text-[23px] sm:text-[27px] font-bold tracking-[-0.02em] leading-tight">
+              <h1 className="mp-privacy text-[23px] sm:text-[27px] font-bold tracking-[-0.02em] leading-tight">
                 {media.title}
               </h1>
               {media.year && (
@@ -1152,8 +1277,20 @@ export default function MediaDetailPage() {
             {/* 星级评分 + 时长 + 流派胶囊 */}
             <div className="flex flex-wrap items-center justify-center xl:justify-start gap-2">
               {score && (
-                <span className="inline-flex items-center gap-1 h-6 px-2.5 rounded-full bg-black/55 border border-white/12 text-amber-300 text-[12.5px] font-bold tabular-nums">
-                  <Star className="h-3.5 w-3.5 fill-amber-400 text-amber-400" />
+                <span
+                  className={cn(
+                    'inline-flex items-center gap-1 h-6 px-2.5 rounded-full border text-xs font-bold tabular-nums',
+                    hasBackdrop
+                      ? 'bg-[var(--media-pill-bg)] border-white/12 text-[var(--media-stage-fg)]'
+                      : 'bg-[var(--tone-amber-soft)] border-[color-mix(in_srgb,var(--tone-amber)_26%,transparent)] text-[var(--tone-amber)]',
+                  )}
+                >
+                  <Star
+                    className={cn(
+                      'h-3.5 w-3.5 fill-current',
+                      hasBackdrop && 'text-[color-mix(in_srgb,var(--tone-amber)_68%,white)]',
+                    )}
+                  />
                   <span>{score.toFixed(1)}</span>
                 </span>
               )}
@@ -1185,7 +1322,7 @@ export default function MediaDetailPage() {
             {(tagline || (media.original_title && media.original_title !== media.title)) && (
               <p
                 className={cn(
-                  'text-[13px] italic',
+                  'mp-privacy text-[13px] italic',
                   hasBackdrop ? 'text-white/70' : 'text-[var(--fg-muted)]',
                 )}
               >
@@ -1203,7 +1340,7 @@ export default function MediaDetailPage() {
                   <button
                     type="button"
                     className={cn(
-                      'h-9 px-4 rounded-full text-[13px] font-medium inline-flex items-center justify-center gap-1.5 border transition-colors cursor-pointer',
+                      'mp-touch-target h-9 px-4 rounded-full text-[13px] font-medium inline-flex items-center justify-center gap-1.5 border transition-colors cursor-pointer',
                       hasBackdrop
                         ? 'bg-white/14 hover:bg-white/24 border-white/20 text-white'
                         : 'bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] border-[var(--border-hairline)] text-[var(--fg-primary)]',
@@ -1215,16 +1352,16 @@ export default function MediaDetailPage() {
                   </button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
-                  <DropdownMenuItem onSelect={searchByTitle}>按片名搜索</DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => searchByTitle()}>按片名搜索</DropdownMenuItem>
                   <DropdownMenuItem onSelect={searchByImdb}>按 IMDb ({media.imdb_id}) 搜索</DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
             ) : (
               <button
                 type="button"
-                onClick={searchByTitle}
+                onClick={() => searchByTitle()}
                 className={cn(
-                  'h-9 px-4 rounded-full text-[13px] font-medium inline-flex items-center justify-center gap-1.5 border transition-colors cursor-pointer',
+                  'mp-touch-target h-9 px-4 rounded-full text-[13px] font-medium inline-flex items-center justify-center gap-1.5 border transition-colors cursor-pointer',
                   hasBackdrop
                     ? 'bg-white/14 hover:bg-white/24 border-white/20 text-white'
                     : 'bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] border-[var(--border-hairline)] text-[var(--fg-primary)]',
@@ -1235,7 +1372,7 @@ export default function MediaDetailPage() {
               </button>
             )}
 
-            {/* 订阅 / 已订阅（统一成功绿已激活语义，hover/聚焦时才提示「取消订阅」） */}
+            {/* 订阅 / 已订阅（悬停切换为中性「管理订阅」，避免误导成直接取消订阅） */}
             <button
               type="button"
               onClick={() => openSubscribe()}
@@ -1243,22 +1380,22 @@ export default function MediaDetailPage() {
               onMouseLeave={() => setHeroSubHover(false)}
               onFocus={() => setHeroSubHover(true)}
               onBlur={() => setHeroSubHover(false)}
-              title={isSubscribed ? '编辑或取消订阅' : '创建订阅'}
-              aria-label={isSubscribed ? '已订阅，点击编辑或取消订阅' : '订阅'}
+              title={isSubscribed ? '管理订阅设置' : '创建订阅'}
+              aria-label={isSubscribed ? '已订阅，点击管理订阅' : '订阅'}
               className={cn(
-                'h-9 px-4 rounded-full text-[13px] font-semibold inline-flex items-center justify-center gap-1.5 border transition-colors duration-150 cursor-pointer',
+                'mp-touch-target h-9 px-4 rounded-full text-[13px] font-semibold inline-flex items-center justify-center gap-1.5 border transition-colors duration-150 cursor-pointer',
                 isSubscribed
                   ? heroSubHover
-                    ? 'bg-[var(--status-err-soft)] border-[color-mix(in_srgb,var(--status-err)_42%,transparent)] text-[var(--status-err)]'
+                    ? 'bg-[var(--accent-soft)] border-[var(--tile-selected-border)] text-[var(--accent-text)]'
                     : 'bg-[var(--status-ok-soft)] border-[color-mix(in_srgb,var(--status-ok)_42%,transparent)] text-[var(--status-ok)]'
                   : 'bg-[var(--accent-primary)] border-transparent text-[var(--accent-fg)] [box-shadow:var(--primary-btn-shadow)] hover:brightness-105',
               )}
             >
               {isSubscribed ? <Check className="h-3.5 w-3.5 stroke-[2.5]" /> : <Heart className="h-3.5 w-3.5" />}
-              <span>{isSubscribed ? (heroSubHover ? '取消订阅' : '已订阅') : '订阅'}</span>
+              <span>{isSubscribed ? (heroSubHover ? '管理订阅' : '已订阅') : '订阅'}</span>
             </button>
 
-            {/* 在线播放（已入库时展示，直开媒体服务器真实播放链接） */}
+            {/* 在线播放（已入库时展示；无图亮色背景切为高对比色调样式，隐私态隐藏本地磁盘路径） */}
             {existsInLibrary && (
               <button
                 type="button"
@@ -1266,15 +1403,22 @@ export default function MediaDetailPage() {
                   const playUrl = (existsItem?.play_url || existsItem?.url || '').trim()
                   if (playUrl) {
                     window.open(playUrl, '_blank', 'noopener')
+                  } else if (privacyMode) {
+                    toast.info('未配置外链播放地址，请前往系统设置检查媒体服务器访问地址')
                   } else {
                     toast.info(
                       existsItem?.path
                         ? `当前媒体服务器未配置外链播放地址，媒体库路径：${existsItem.path}`
-                        : '当前媒体服务器未返回在线播放链接，请在设定中检查媒体服务器访问地址',
+                        : '未配置外链播放地址，请前往系统设置检查媒体服务器访问地址',
                     )
                   }
                 }}
-                className="col-span-2 sm:col-span-1 h-9 px-4 rounded-full text-[13px] font-medium inline-flex items-center justify-center gap-1.5 bg-[color-mix(in_srgb,var(--accent-primary)_26%,transparent)] hover:bg-[color-mix(in_srgb,var(--accent-primary)_38%,transparent)] border border-[color-mix(in_srgb,var(--accent-primary)_42%,transparent)] text-white transition-colors cursor-pointer"
+                className={cn(
+                  'mp-touch-target col-span-2 sm:col-span-1 h-9 px-4 rounded-full text-[13px] font-medium inline-flex items-center justify-center gap-1.5 border transition-colors cursor-pointer',
+                  hasBackdrop
+                    ? 'bg-[color-mix(in_srgb,var(--accent-primary)_26%,transparent)] hover:bg-[color-mix(in_srgb,var(--accent-primary)_38%,transparent)] border-[color-mix(in_srgb,var(--accent-primary)_42%,transparent)] text-white'
+                    : 'bg-[var(--accent-soft)] hover:bg-[color-mix(in_srgb,var(--accent-primary)_18%,transparent)] border-[var(--tile-selected-border)] text-[var(--accent-text)]',
+                )}
               >
                 <Play className="h-3.5 w-3.5 fill-current" />
                 <span>在线播放</span>
@@ -1292,9 +1436,24 @@ export default function MediaDetailPage() {
           <Well padding="none" className="p-[18px_20px] space-y-4">
             <div>
               <h2 className="text-[13.5px] font-semibold text-[var(--fg-primary)] mb-2">剧情简介</h2>
-              <p className="text-[13.75px] leading-[1.72] text-[var(--fg-secondary)]">
-                {media.overview?.trim() || '暂无剧情简介。'}
+              <p
+                className={cn(
+                  'mp-privacy text-[13.5px] leading-[1.72] text-[var(--fg-secondary)]',
+                  isLongOverview && !overviewExpanded && 'line-clamp-4 sm:line-clamp-none',
+                )}
+              >
+                {overviewText || '暂无剧情简介。'}
               </p>
+              {isLongOverview && (
+                <button
+                  type="button"
+                  aria-expanded={overviewExpanded}
+                  onClick={() => setOverviewExpanded(v => !v)}
+                  className="mp-touch-target sm:hidden mt-1.5 text-xs font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
+                >
+                  {overviewExpanded ? '收起简介' : '展开全部'}
+                </button>
+              )}
             </div>
 
             {crewGroups.length > 0 && (
@@ -1305,14 +1464,13 @@ export default function MediaDetailPage() {
                 >
                   {crewGroups.map(group => (
                     <div key={group.role} className="min-w-0">
-                      <div className="text-[11.5px] font-medium text-[var(--fg-muted)]">{group.role}</div>
+                      <div className="text-[11px] font-medium text-[var(--fg-muted)]">{group.role}</div>
                       <div className="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[13px] font-medium text-[var(--fg-primary)]">
                         {group.members.map((m, idx) => {
-                          const hasValidPersonId =
-                            m.id !== undefined && m.id !== null && /^\d+$/.test(String(m.id).trim()) && Number(m.id) > 0
+                          const hasValidPersonId = isNavigablePersonId(m.id, m.name)
                           if (!hasValidPersonId) {
                             return (
-                              <span key={`${m.name}-${idx}`} className="text-[var(--fg-primary)]">
+                              <span key={`${m.name}-${idx}`} className="text-[var(--fg-primary)] mp-privacy">
                                 {m.name}
                               </span>
                             )
@@ -1323,7 +1481,7 @@ export default function MediaDetailPage() {
                               to={`/person/${encodeURIComponent(String(m.id))}?source=${encodeURIComponent(
                                 media.source || 'tmdb',
                               )}`}
-                              className="hover:text-[var(--accent-text)] transition-colors"
+                              className="hover:text-[var(--accent-text)] transition-colors mp-privacy"
                             >
                               {m.name}
                             </Link>
@@ -1344,7 +1502,7 @@ export default function MediaDetailPage() {
                     href={link.href}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="mp-tile h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                    className="mp-tile mp-touch-target h-7 px-2.5 inline-flex items-center gap-1 text-xs font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
                   >
                     <span>{link.label}</span>
                     <ExternalLink className="h-3 w-3 opacity-65" />
@@ -1374,7 +1532,7 @@ export default function MediaDetailPage() {
                       )}
                     >
                       <div className="text-[13px] font-semibold text-[var(--fg-primary)] truncate">默认播出季</div>
-                      <div className="mt-0.5 text-[11.5px] text-[var(--fg-muted)] tabular-nums">
+                      <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] tabular-nums">
                         {defaultSeasons.length} 季 · {defaultSeasons.reduce((a, s) => a + s.episode_count, 0)} 集
                       </div>
                     </button>
@@ -1389,7 +1547,7 @@ export default function MediaDetailPage() {
                         )}
                       >
                         <div className="text-[13px] font-semibold text-[var(--fg-primary)] truncate">{grp.name}</div>
-                        <div className="mt-0.5 text-[11.5px] text-[var(--fg-muted)] tabular-nums">
+                        <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] tabular-nums">
                           {grp.group_count} 组 · {grp.episode_count} 集
                         </div>
                       </button>
@@ -1450,6 +1608,7 @@ export default function MediaDetailPage() {
                           <div className="px-4 py-3 flex items-center justify-between gap-3">
                             <button
                               type="button"
+                              aria-expanded={isOpen}
                               onClick={() => handleToggleSeason(season)}
                               className="flex-1 min-w-0 flex items-center gap-2.5 text-left cursor-pointer flex-wrap sm:flex-nowrap"
                             >
@@ -1461,7 +1620,7 @@ export default function MediaDetailPage() {
                               <span className="text-xs font-semibold tabular-nums text-[var(--accent-text)] shrink-0">
                                 S{String(season.season_number).padStart(2, '0')}
                               </span>
-                              <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate">
+                              <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate mp-privacy">
                                 {season.name}
                               </span>
                               <Badge tone="neutral">{season.episode_count} 集</Badge>
@@ -1477,13 +1636,23 @@ export default function MediaDetailPage() {
                               )}
                             </button>
 
-                            <div className="flex items-center gap-2 shrink-0">
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => searchByTitle(season.season_number)}
+                                title={`搜索 ${season.name} 资源`}
+                                aria-label={`搜索 ${season.name} 资源`}
+                                className="mp-touch-target h-7 px-2 rounded-[7px] inline-flex items-center gap-1 text-xs font-medium bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
+                              >
+                                <Search className="h-3.5 w-3.5" />
+                                <span className="hidden sm:inline">搜种</span>
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => openSubscribe(season.season_number)}
                                 title={seasonSub ? '编辑本季订阅' : '订阅本季'}
                                 className={cn(
-                                  'h-7 px-2.5 rounded-[7px] inline-flex items-center gap-1 text-xs font-medium border border-transparent transition-colors cursor-pointer',
+                                  'mp-touch-target h-7 px-2.5 rounded-[7px] inline-flex items-center gap-1 text-xs font-medium border border-transparent transition-colors cursor-pointer',
                                   seasonSub
                                     ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)] hover:bg-[color-mix(in_srgb,var(--status-ok)_22%,transparent)]'
                                     : 'bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-primary)]',
@@ -1503,12 +1672,28 @@ export default function MediaDetailPage() {
                           {isOpen && (
                             <div className="border-t border-[var(--mp-hairline)] px-4 py-3 space-y-2.5">
                               {season.overview && (
-                                <p className="text-xs leading-5 text-[var(--fg-secondary)]">{season.overview}</p>
+                                <p className="text-xs leading-5 text-[var(--fg-secondary)] mp-privacy">{season.overview}</p>
                               )}
                               {epLoading ? (
                                 <div className="flex items-center gap-2 py-4 text-xs text-[var(--fg-muted)]">
                                   <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-text)]" />
                                   <span>正在加载单集详情...</span>
+                                </div>
+                              ) : seasonEpisodesError[season.season_number] ? (
+                                <div className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] px-3 py-2.5 flex items-center justify-between gap-3 text-xs">
+                                  <span className="inline-flex items-center gap-1.5 text-[var(--status-err)] min-w-0">
+                                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                                    <span className="truncate">{seasonEpisodesError[season.season_number]}</span>
+                                  </span>
+                                  <Button
+                                    size="xs"
+                                    variant="secondary"
+                                    onClick={() => fetchSeasonEpisodes(season.season_number, true)}
+                                    className="mp-touch-target shrink-0"
+                                  >
+                                    <RefreshCw className="h-3 w-3" />
+                                    重试
+                                  </Button>
                                 </div>
                               ) : displayEpisodes.some(ep => ep.still_path || ep.name || ep.overview || ep.air_date) ? (
                                 <div className="divide-y divide-[var(--mp-hairline)]">
@@ -1524,7 +1709,7 @@ export default function MediaDetailPage() {
                                             <span className="text-xs font-semibold tabular-nums text-[var(--accent-text)]">
                                               E{String(ep.episode_number).padStart(2, '0')}
                                             </span>
-                                            <span className="text-[13px] font-semibold text-[var(--fg-primary)]">
+                                            <span className="text-[13px] font-semibold text-[var(--fg-primary)] mp-privacy">
                                               {ep.name || `第 ${ep.episode_number} 集`}
                                             </span>
                                             {epExists && (
@@ -1535,7 +1720,7 @@ export default function MediaDetailPage() {
                                             )}
                                             {ep.air_date && <Badge tone="neutral">{ep.air_date}</Badge>}
                                             {typeof ep.vote_average === 'number' && ep.vote_average > 0 && (
-                                              <span className="inline-flex items-center gap-0.5 text-[11px] text-amber-400 tabular-nums">
+                                              <span className="inline-flex items-center gap-0.5 text-[11px] text-[var(--tone-amber)] tabular-nums">
                                                 <Star className="h-3 w-3 fill-current" />
                                                 {ep.vote_average.toFixed(1)}
                                               </span>
@@ -1547,7 +1732,7 @@ export default function MediaDetailPage() {
                                             )}
                                           </div>
                                           {ep.overview && (
-                                            <p className="text-xs leading-5 text-[var(--fg-secondary)] line-clamp-2">
+                                            <p className="text-xs leading-5 text-[var(--fg-secondary)] line-clamp-2 mp-privacy">
                                               {ep.overview}
                                             </p>
                                           )}
@@ -1555,10 +1740,10 @@ export default function MediaDetailPage() {
                                         {ep.still_path && (
                                           <img
                                             src={ep.still_path}
-                                            alt={ep.name || `E${ep.episode_number}`}
+                                            alt={privacyMode ? `第 ${ep.episode_number} 集剧照` : ep.name || `E${ep.episode_number}`}
                                             loading="lazy"
                                             referrerPolicy="no-referrer"
-                                            className="w-full sm:w-[176px] aspect-video rounded-[8px] object-cover bg-[var(--bg-elevated)] shrink-0 border border-[var(--border-hairline)]"
+                                            className="mp-privacy-media w-full sm:w-[176px] aspect-video rounded-[8px] object-cover bg-[var(--bg-elevated)] shrink-0 border border-[var(--border-hairline)]"
                                           />
                                         )}
                                       </div>
@@ -1611,13 +1796,13 @@ export default function MediaDetailPage() {
                     {row.label === '实体蓝光' && <Disc className="h-3 w-3 text-[var(--accent-text)]" />}
                     <span>{row.label}</span>
                   </dt>
-                  <dd className="text-[12.5px] font-medium text-[var(--fg-primary)] text-right break-all tabular-nums inline-flex items-center justify-end gap-1.5">
+                  <dd className="text-[13px] font-medium text-[var(--fg-primary)] text-right break-all tabular-nums inline-flex items-center justify-end gap-1.5">
                     {row.badge && (
                       <span className="px-1.5 h-[18px] rounded-[4px] bg-[var(--tile-bg)] text-[11px] font-semibold tabular-nums text-[var(--fg-secondary)] inline-flex items-center">
                         {row.badge}
                       </span>
                     )}
-                    <span>{row.value}</span>
+                    <span className={cn(row.label === '原名' && 'mp-privacy')}>{row.value}</span>
                   </dd>
                 </div>
               ))}
@@ -1626,72 +1811,104 @@ export default function MediaDetailPage() {
         </aside>
       </div>
 
-      {/* 3. 演职员横滑轨道（2:3 肖像卡 + 姓名/角色） */}
+      {/* 3. 演职员横滑轨道（2:3 肖像卡 + 姓名/角色 + 桌面端悬停翻页箭 + 头像破图兜底） */}
       {castList.length > 0 && (
         <section className="space-y-2.5">
           <div className="flex items-center justify-between">
             <h2 className="text-[16px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)]">演职员</h2>
             <span className="text-xs text-[var(--fg-muted)] tabular-nums">{castList.length} 人</span>
           </div>
-          <div className="flex gap-3 sm:gap-4 overflow-x-auto mp-no-scrollbar pb-2 snap-x">
-            {castList.slice(0, 20).map((person, idx) => {
-              const hasValidPersonId =
-                person.id !== undefined &&
-                person.id !== null &&
-                /^\d+$/.test(String(person.id).trim()) &&
-                Number(person.id) > 0
-              const cardContent = (
-                <>
-                <div className="aspect-[2/3] w-full rounded-[10px] overflow-hidden bg-[var(--surface-recessed)] border border-[var(--border-hairline)] group-hover:border-[var(--border-strong)] transition-all flex items-center justify-center">
-                  {person.profile_path ? (
-                    <img
-                      src={person.profile_path}
-                      alt={person.name || ''}
-                      loading="lazy"
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                    />
-                  ) : (
-                    <div className="flex flex-col items-center gap-1 text-[var(--fg-muted)]">
-                      <User className="h-7 w-7 opacity-50" />
-                      <span className="text-xs font-semibold">{(person.name || '?').slice(0, 2)}</span>
+          <div className="group/cast relative -mx-3">
+            {castCanLeft && (
+              <button
+                type="button"
+                onClick={() => scrollCastByPage('left')}
+                aria-label="向左滚动演职员"
+                className="hidden md:inline-flex items-center justify-center absolute left-2 top-1/2 -translate-y-1/2 z-10 h-10 w-10 rounded-full bg-[var(--media-pill-bg)] border border-white/16 text-[var(--media-stage-fg)] opacity-0 group-hover/cast:opacity-100 focus-visible:opacity-100 hover:bg-[var(--media-pill-hover-bg)] transition-opacity cursor-pointer"
+              >
+                <ChevronLeft className="h-5 w-5" />
+              </button>
+            )}
+            <div
+              ref={castScrollerRef}
+              onScroll={syncCastArrows}
+              className="flex gap-3 sm:gap-4 overflow-x-auto mp-no-scrollbar px-3 pb-2 snap-x"
+            >
+              {castList.slice(0, 20).map((person, idx) => {
+                const avatarKey = `${person.id ?? person.name}-${idx}`
+                const hasValidPersonId = isNavigablePersonId(person.id, person.name)
+                const showAvatar = Boolean(person.profile_path && !failedCastAvatars[avatarKey])
+                const subText = person.character || formatDepartmentLabel(person.known_for_department)
+                const cardContent = (
+                  <>
+                    <div className="aspect-[2/3] w-full rounded-[10px] overflow-hidden bg-[var(--surface-recessed)] border border-[var(--border-hairline)] group-hover:border-[var(--border-strong)] transition-all flex items-center justify-center">
+                      {showAvatar ? (
+                        <img
+                          src={person.profile_path}
+                          alt={privacyMode ? '演职员头像' : person.name || ''}
+                          loading="lazy"
+                          referrerPolicy="no-referrer"
+                          onError={() => setFailedCastAvatars(prev => ({ ...prev, [avatarKey]: true }))}
+                          className="mp-privacy-media w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
+                        />
+                      ) : (
+                        <div className="flex flex-col items-center gap-1 text-[var(--fg-muted)]">
+                          <User className="h-7 w-7 opacity-50" />
+                          <span className="text-xs font-semibold mp-privacy">{(person.name || '?').slice(0, 2)}</span>
+                        </div>
+                      )}
                     </div>
-                  )}
-                </div>
-                <div className="mt-2 text-center px-1">
-                  <div className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate group-hover:text-[var(--accent-text)] transition-colors">
-                    {person.name}
-                  </div>
-                  {(person.character || person.known_for_department) && (
-                    <div className="mt-0.5 text-[11.5px] text-[var(--fg-muted)] truncate">
-                      {person.character || formatDepartmentLabel(person.known_for_department)}
+                    <div className="mt-2 text-center px-1">
+                      <div
+                        title={privacyMode ? undefined : person.name}
+                        className="mp-privacy text-[13.5px] font-semibold text-[var(--fg-primary)] truncate group-hover:text-[var(--accent-text)] transition-colors"
+                      >
+                        {person.name}
+                      </div>
+                      {subText && (
+                        <div
+                          title={privacyMode ? undefined : subText}
+                          className="mp-privacy mt-0.5 text-[11px] text-[var(--fg-muted)] truncate"
+                        >
+                          {subText}
+                        </div>
+                      )}
                     </div>
-                  )}
-                </div>
-                </>
-              )
-              if (!hasValidPersonId) {
+                  </>
+                )
+                if (!hasValidPersonId) {
+                  return (
+                    <div
+                      key={avatarKey}
+                      className="w-[124px] sm:w-[136px] shrink-0 snap-start flex flex-col"
+                    >
+                      {cardContent}
+                    </div>
+                  )
+                }
                 return (
-                  <div
-                    key={`${person.id ?? person.name}-${idx}`}
-                    className="w-[124px] sm:w-[136px] shrink-0 snap-start flex flex-col"
+                  <Link
+                    key={avatarKey}
+                    to={`/person/${encodeURIComponent(String(person.id))}?source=${encodeURIComponent(
+                      person.source || media.source || 'tmdb',
+                    )}`}
+                    className="group w-[124px] sm:w-[136px] shrink-0 snap-start flex flex-col"
                   >
                     {cardContent}
-                  </div>
+                  </Link>
                 )
-              }
-              return (
-                <Link
-                  key={`${person.id ?? person.name}-${idx}`}
-                  to={`/person/${encodeURIComponent(String(person.id))}?source=${encodeURIComponent(
-                    person.source || media.source || 'tmdb',
-                  )}`}
-                  className="group w-[124px] sm:w-[136px] shrink-0 snap-start flex flex-col"
-                >
-                  {cardContent}
-                </Link>
-              )
-            })}
+              })}
+            </div>
+            {castCanRight && (
+              <button
+                type="button"
+                onClick={() => scrollCastByPage('right')}
+                aria-label="向右滚动演职员"
+                className="hidden md:inline-flex items-center justify-center absolute right-2 top-1/2 -translate-y-1/2 z-10 h-10 w-10 rounded-full bg-[var(--media-pill-bg)] border border-white/16 text-[var(--media-stage-fg)] opacity-0 group-hover/cast:opacity-100 focus-visible:opacity-100 hover:bg-[var(--media-pill-hover-bg)] transition-opacity cursor-pointer"
+              >
+                <ChevronRight className="h-5 w-5" />
+              </button>
+            )}
           </div>
         </section>
       )}
@@ -1723,12 +1940,19 @@ export default function MediaDetailPage() {
       {searchSiteDialogOpen && (
         <SearchSiteDialog
           open={searchSiteDialogOpen}
-          onOpenChange={setSearchSiteDialogOpen}
+          onOpenChange={open => {
+            setSearchSiteDialogOpen(open)
+            if (!open) setPendingSearchSeason(undefined)
+          }}
           initialSiteIds={loadStoredSearchSelection()?.sites}
           initialRuleGroups={loadStoredSearchSelection()?.ruleGroups}
-          title={`搜索「${media.title}」`}
+          title={
+            pendingSearchSeason !== undefined
+              ? `搜索「${media.title}」S${String(pendingSearchSeason).padStart(2, '0')}`
+              : `搜索「${media.title}」`
+          }
           onConfirm={(siteIds, ruleGroups) => {
-            navigate(buildResourceSearchHref(pendingSearchArea, siteIds, ruleGroups))
+            navigate(buildResourceSearchHref(pendingSearchArea, siteIds, ruleGroups, pendingSearchSeason))
           }}
         />
       )}

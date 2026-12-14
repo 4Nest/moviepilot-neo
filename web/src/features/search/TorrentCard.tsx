@@ -25,6 +25,7 @@ import {
   formatRelativeTime,
 } from '@/design-system'
 import type { FilterTrace, SearchResultContext } from '@/lib/api/types'
+import { useUIStore } from '@/stores/uiStore'
 import {
   getEditionLabel,
   getPromotionInfo,
@@ -48,6 +49,7 @@ export function SiteIconBadge({
   size?: 'sm' | 'md'
   className?: string
 }) {
+  const privacyMode = useUIStore(s => s.privacyMode)
   const { iconUrl } = useSiteIcon(siteId)
   const [imgError, setImgError] = useState(false)
 
@@ -62,12 +64,12 @@ export function SiteIconBadge({
     return (
       <img
         src={iconUrl}
-        alt={siteName || '站点图标'}
+        alt={privacyMode ? '站点图标' : siteName || '站点图标'}
         loading="lazy"
         onError={() => setImgError(true)}
         className={cn(
           dimClass,
-          'object-cover shrink-0 bg-[var(--tile-bg)] border border-[var(--border-hairline)]',
+          'mp-privacy-media object-cover shrink-0 bg-[var(--tile-bg)] border border-[var(--border-hairline)]',
           className,
         )}
       />
@@ -81,7 +83,7 @@ export function SiteIconBadge({
         size === 'md'
           ? 'bg-[var(--tile-hover-bg)] text-[var(--fg-primary)]'
           : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)]',
-        'font-semibold inline-flex items-center justify-center shrink-0 select-none',
+        'mp-privacy font-semibold inline-flex items-center justify-center shrink-0 select-none',
         className,
       )}
     >
@@ -164,6 +166,7 @@ function TechChipCluster({
   chipHeightClass: string
   trailing?: React.ReactNode
 }) {
+  const privacyMode = useUIStore(s => s.privacyMode)
   const [expanded, setExpanded] = useState(false)
   const { keyChips, secondaryChips } = splitTechChips(chips)
   const limit = maxSecondary === undefined || expanded ? secondaryChips.length : maxSecondary
@@ -178,7 +181,7 @@ function TechChipCluster({
       {keyChips.map((chip, idx) => (
         <span
           key={`key-${chip.label}-${idx}`}
-          title={chip.label}
+          title={privacyMode ? undefined : chip.label}
           className={cn(
             'inline-block px-1.5 rounded-[5px] text-[11px] font-medium tabular-nums leading-[19px] max-w-[128px] truncate align-middle',
             chipHeightClass,
@@ -192,7 +195,7 @@ function TechChipCluster({
       {visibleSecondary.map((chip, idx) => (
         <span
           key={`sec-${chip.label}-${idx}`}
-          title={chip.label}
+          title={privacyMode ? undefined : chip.label}
           className="inline-block px-1 text-[11px] leading-[19px] text-[var(--fg-muted)] tabular-nums max-w-[110px] truncate align-middle"
         >
           {chip.label}
@@ -203,13 +206,13 @@ function TechChipCluster({
           type="button"
           aria-expanded={false}
           aria-label={`展开其余 ${hiddenSecondary.length} 个标签`}
-          title={hiddenSecondary.map(c => c.label).join(' · ')}
+          title={privacyMode ? undefined : hiddenSecondary.map(c => c.label).join(' · ')}
           onClick={e => {
             e.stopPropagation()
             setExpanded(true)
           }}
           className={cn(
-            'inline-flex items-center px-1.5 rounded-[5px] text-[11px] font-medium tabular-nums leading-none cursor-pointer transition-colors duration-150 ease-linear text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)]',
+            'mp-touch-target inline-flex items-center px-1.5 rounded-[5px] text-[11px] font-medium tabular-nums leading-none cursor-pointer transition-colors duration-150 ease-linear text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)]',
             chipHeightClass,
           )}
         >
@@ -225,7 +228,7 @@ function TechChipCluster({
             setExpanded(false)
           }}
           className={cn(
-            'inline-flex items-center px-1.5 rounded-[5px] text-[11px] tabular-nums leading-none cursor-pointer transition-colors duration-150 ease-linear text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)]',
+            'mp-touch-target inline-flex items-center px-1.5 rounded-[5px] text-[11px] tabular-nums leading-none cursor-pointer transition-colors duration-150 ease-linear text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)]',
             chipHeightClass,
           )}
         >
@@ -311,7 +314,7 @@ export function FilterTracePanel({ trace }: { trace?: FilterTrace }) {
           {trace.l1_passed ? '硬门槛通过（L1）' : '硬门槛拦截（L1）'}
         </Badge>
         {trace.l2_tier && <Badge tone="accent">品质分档（L2）· {trace.l2_tier}</Badge>}
-        <span className="text-[11.5px] font-semibold tabular-nums text-[var(--fg-primary)]">
+        <span className="text-xs font-semibold tabular-nums text-[var(--fg-primary)]">
           特征加权（L3）
           <span className="ml-1">{trace.l3_score >= 0 ? `+${trace.l3_score}` : trace.l3_score}</span>
         </span>
@@ -354,7 +357,9 @@ export function FilterTracePanel({ trace }: { trace?: FilterTrace }) {
               <div className="flex items-center gap-2 min-w-0">
                 <span className="text-[var(--fg-primary)]">{item.label || item.feature}</span>
                 {item.matched_text && (
-                  <span className="font-mono text-[11px] text-[var(--fg-muted)] truncate">{item.matched_text}</span>
+                  <span className="font-mono text-[11px] text-[var(--fg-muted)] truncate mp-privacy">
+                    {item.matched_text}
+                  </span>
                 )}
               </div>
               <span
@@ -427,6 +432,7 @@ export function TorrentCard({
   onToggleTrace,
   onOpenMoreSources,
 }: TorrentCardProps) {
+  const privacyMode = useUIStore(s => s.privacyMode)
   const [sourcesExpanded, setSourcesExpanded] = useState(false)
   const t = ctx.torrent_info
   const m = ctx.meta_info
@@ -437,7 +443,7 @@ export function TorrentCard({
   const pubDateText = formatPubDate(ctx)
   const description = cleanTorrentDescription(m?.subtitle) || cleanTorrentDescription(t?.description)
 
-  const handleCardClick = () => {
+  const handlePrimaryAction = () => {
     if (batchMode) {
       onSelectToggle?.()
       return
@@ -445,46 +451,34 @@ export function TorrentCard({
     onDownload(ctx)
   }
 
-  const handleCardKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (e.key !== 'Enter' && e.key !== ' ') return
-    if (
-      e.target !== e.currentTarget &&
-      e.target instanceof HTMLElement &&
-      e.target.closest('button, a, input, select, textarea, [role="button"], [role="checkbox"], [role="switch"]')
-    ) {
-      return
-    }
-    e.preventDefault()
-    handleCardClick()
-  }
-
   return (
     <div className="mp-hover-area h-full">
-      <div
-        role="button"
-        tabIndex={0}
-        aria-label={batchMode ? `选择资源：${mediaTitle}` : `下载资源：${mediaTitle}`}
-        onClick={handleCardClick}
-        onKeyDown={handleCardKeyDown}
+      <article
+        aria-label={privacyMode ? '种子资源卡片' : mediaTitle}
         className={cn(
-          'mp-hover-lift relative h-full flex flex-col justify-between overflow-hidden rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:outline-offset-2',
+          'mp-hover-lift relative h-full flex flex-col justify-between overflow-hidden rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] transition-colors',
           rejectedStyle && 'opacity-82',
           isDownloaded && !selected && 'border-[var(--status-ok)]/40',
           batchMode && selected && 'ring-2 ring-[var(--accent-primary)] bg-[var(--accent-soft)]/35',
         )}
       >
-        {/* 批量选择角标 */}
+        {/* 批量选择独立 checkbox 控件（彻底消除外层 role="button" 嵌套子按钮） */}
         {batchMode && (
-          <span
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={selected}
+            aria-label={selected ? `取消选择资源：${mediaTitle}` : `选择资源：${mediaTitle}`}
+            onClick={() => onSelectToggle?.()}
             className={cn(
-              'absolute top-3 left-3 z-10 h-5 w-5 rounded-full flex items-center justify-center border transition-colors',
+              'mp-touch-target absolute top-3 left-3 z-10 h-5 w-5 rounded-full flex items-center justify-center border transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:outline-offset-2',
               selected
                 ? 'bg-[var(--accent-primary)] border-transparent text-white'
                 : 'bg-[var(--field-bg)] border-[var(--border-strong)] text-transparent',
             )}
           >
             <Check className="h-3 w-3 stroke-[2.5]" />
-          </span>
+          </button>
         )}
 
         {/* 上半内容区：严格定型节奏，不无限撑高 */}
@@ -493,8 +487,8 @@ export function TorrentCard({
           <div className={cn('px-[15px] pt-[13px] flex items-start justify-between gap-2', batchMode && 'pl-10')}>
             <div className="min-w-0 flex-1 flex items-center gap-1.5">
               <span
-                title={mediaTitle}
-                className="text-[14.5px] font-semibold leading-[1.35] text-[var(--fg-primary)] truncate"
+                title={privacyMode ? undefined : mediaTitle}
+                className="text-sm font-semibold leading-[1.35] text-[var(--fg-primary)] truncate mp-privacy"
               >
                 {mediaTitle}
               </span>
@@ -541,19 +535,21 @@ export function TorrentCard({
             )}
           </div>
 
-          {/* 主体：2 行定型种子标题 + 弱化副标题 + 语义微色特征标签（最多 6 + +N） */}
+          {/* 主体：2 行定型种子标题（语义按钮直达下载/批量切换）+ 弱化副标题 + 语义微色特征标签 */}
           <div className="px-[15px] pt-2 pb-3 flex-1 flex flex-col gap-1.5">
-            <div
-              title={t.title || mediaTitle}
-              className="text-[12.5px] font-medium leading-[1.4] text-[var(--fg-primary)]/86 line-clamp-2 min-h-[2.2rem] break-words [overflow-wrap:anywhere]"
+            <button
+              type="button"
+              onClick={handlePrimaryAction}
+              title={privacyMode ? undefined : t.title || mediaTitle}
+              className="w-full text-left text-xs font-medium leading-[1.4] text-[var(--fg-primary)]/86 hover:text-[var(--accent-text)] transition-colors line-clamp-2 min-h-[2.2rem] break-words [overflow-wrap:anywhere] cursor-pointer mp-privacy focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:rounded-sm"
             >
               {t.title || mediaTitle}
-            </div>
+            </button>
 
             {description && (
               <div
-                title={description}
-                className="text-[11.5px] leading-[1.4] text-[var(--fg-muted)] line-clamp-2 break-words [overflow-wrap:anywhere]"
+                title={privacyMode ? undefined : description}
+                className="text-xs leading-[1.4] text-[var(--fg-muted)] line-clamp-2 break-words [overflow-wrap:anywhere] mp-privacy"
               >
                 {description}
               </div>
@@ -577,17 +573,14 @@ export function TorrentCard({
         </div>
 
         {/* 底部固定两段式 Footer：无论有无聚合多源严格同高齐平 */}
-        <div
-          className="mt-auto px-[14px] pt-2.5 pb-2.5 border-t border-[var(--border-hairline)] space-y-2"
-          onClick={e => e.stopPropagation()}
-        >
+        <div className="mt-auto px-[14px] pt-2.5 pb-2.5 border-t border-[var(--border-hairline)] space-y-2">
           {/* 第 1 行（信息行）：左站点/时间/+N 源 · 右做种/下载/文件大小 */}
           <div className="h-[22px] flex items-center justify-between gap-2 min-w-0">
             <div className="flex items-center gap-1.5 min-w-0">
               <SiteIconBadge siteId={t.site} siteName={t.site_name} size="sm" />
               <span
-                title={t.site_name || '未知站点'}
-                className="text-[12px] font-semibold text-[var(--fg-primary)]/90 truncate"
+                title={privacyMode ? undefined : t.site_name || '未知站点'}
+                className="text-[12px] font-semibold text-[var(--fg-primary)]/90 truncate mp-privacy"
               >
                 {t.site_name || '未知站点'}
               </span>
@@ -603,7 +596,7 @@ export function TorrentCard({
                   onClick={() => setSourcesExpanded(v => !v)}
                   title={sourcesExpanded ? '收起同源站点列表' : `展开其余 ${more.length} 个同源站点`}
                   className={cn(
-                    'inline-flex items-center gap-0.5 h-[19px] px-1.5 rounded-[5px] text-[11px] font-semibold tabular-nums whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 ease-linear border',
+                    'mp-touch-target inline-flex items-center gap-0.5 h-[19px] px-1.5 rounded-[5px] text-[11px] font-semibold tabular-nums whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 ease-linear border',
                     sourcesExpanded
                       ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--tile-selected-border)]'
                       : 'bg-[var(--accent-soft)]/75 text-[var(--accent-text)] border-transparent hover:bg-[var(--accent-soft)]',
@@ -645,14 +638,11 @@ export function TorrentCard({
               {ft ? (
                 <button
                   type="button"
-                  onClick={e => {
-                    e.stopPropagation()
-                    onToggleTrace()
-                  }}
+                  onClick={onToggleTrace}
                   title="展开规则评分明细（L1-L3）"
                   aria-expanded={traceExpanded}
                   className={cn(
-                    'inline-flex items-center gap-1 h-[22px] px-1.5 rounded-[6px] text-[11px] font-semibold tabular-nums cursor-pointer transition-colors border shrink-0',
+                    'mp-touch-target inline-flex items-center gap-1 h-[22px] px-1.5 rounded-[6px] text-[11px] font-semibold tabular-nums cursor-pointer transition-colors border shrink-0',
                     traceExpanded
                       ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--tile-selected-border)]'
                       : !ft.l1_passed
@@ -667,7 +657,7 @@ export function TorrentCard({
                 <button
                   type="button"
                   onClick={() => setSourcesExpanded(v => !v)}
-                  className="text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] truncate cursor-pointer transition-colors"
+                  className="mp-touch-target text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] truncate cursor-pointer transition-colors"
                 >
                   {sourcesExpanded ? '收起同源列表' : `含 ${more.length + 1} 站同源`}
                 </button>
@@ -682,7 +672,7 @@ export function TorrentCard({
                   rel="noreferrer"
                   title="打开站点详情"
                   aria-label="打开站点详情"
-                  className="h-[26px] w-[26px] rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors"
+                  className="mp-touch-target h-[26px] w-[26px] rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors"
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
                 </a>
@@ -692,10 +682,11 @@ export function TorrentCard({
                 size="xs"
                 variant="tonal"
                 loading={downloading}
+                disabled={batchMode}
                 onClick={() => onDownload(ctx)}
                 aria-label="下载"
-                title="下载"
-                className="h-[26px] px-2.5"
+                title={batchMode ? '批量选择模式下已禁用单卡下载' : '下载'}
+                className="mp-touch-target h-[26px] px-2.5"
               >
                 <Download className="h-3 w-3" />
                 下载
@@ -706,17 +697,14 @@ export function TorrentCard({
 
         {/* 原地展开同源多站点列表 */}
         {sourcesExpanded && more.length > 0 && (
-          <div
-            className="px-[14px] py-2.5 border-t border-[var(--mp-hairline)] bg-[var(--surface-recessed)]/65 space-y-1.5"
-            onClick={e => e.stopPropagation()}
-          >
+          <div className="px-[14px] py-2.5 border-t border-[var(--mp-hairline)] bg-[var(--surface-recessed)]/65 space-y-1.5">
             <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--fg-muted)]">
               <span>其他同源站点 ({more.length})</span>
               {onOpenMoreSources && (
                 <button
                   type="button"
                   onClick={onOpenMoreSources}
-                  className="text-[var(--accent-text)] hover:underline cursor-pointer"
+                  className="mp-touch-target text-[var(--accent-text)] hover:underline cursor-pointer"
                 >
                   弹窗查看全部
                 </button>
@@ -734,7 +722,10 @@ export function TorrentCard({
                   >
                     <div className="flex items-center gap-1.5 min-w-0">
                       <SiteIconBadge siteId={altInfo.site} siteName={altInfo.site_name} size="sm" />
-                      <span className="text-[11.5px] font-medium text-[var(--fg-primary)] truncate">
+                      <span
+                        title={privacyMode ? undefined : altInfo.site_name || '未知站点'}
+                        className="text-xs font-medium text-[var(--fg-primary)] truncate mp-privacy"
+                      >
                         {altInfo.site_name || '未知站点'}
                       </span>
                       {altPromo && (
@@ -760,20 +751,23 @@ export function TorrentCard({
                           target="_blank"
                           rel="noreferrer"
                           title="打开站点详情"
-                          className="h-5 w-5 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)]"
+                          aria-label="打开站点详情"
+                          className="mp-touch-target h-5 w-5 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)]"
                         >
                           <ExternalLink className="h-3 w-3" />
                         </a>
                       )}
-                      <button
-                        type="button"
+                      <Button
+                        size="xs"
+                        variant="tonal"
+                        disabled={batchMode}
                         onClick={() => onDownload(alt)}
-                        title="从此站点下载"
-                        className="h-[22px] px-2 rounded-[5px] bg-[var(--accent-soft)] text-[var(--accent-text)] hover:bg-[var(--accent-primary)] hover:text-[var(--accent-fg)] text-[11px] font-medium inline-flex items-center gap-0.5 cursor-pointer transition-colors duration-150 ease-linear"
+                        title={batchMode ? '批量选择模式下已禁用单卡下载' : '从此站点下载'}
+                        className="mp-touch-target h-[22px] px-2 text-[11px]"
                       >
                         <Download className="h-2.5 w-2.5" />
                         下载
-                      </button>
+                      </Button>
                     </div>
                   </div>
                 )
@@ -784,14 +778,11 @@ export function TorrentCard({
 
         {/* 原地展开 L1-L3 FilterTrace 评分账单（无额外 .mp-well 框套娃） */}
         {traceExpanded && (
-          <div
-            className="px-[15px] py-3 border-t border-[var(--mp-hairline)] bg-[var(--surface-recessed)]/50"
-            onClick={e => e.stopPropagation()}
-          >
+          <div className="px-[15px] py-3 border-t border-[var(--mp-hairline)] bg-[var(--surface-recessed)]/50">
             <FilterTracePanel trace={ft} />
           </div>
         )}
-      </div>
+      </article>
     </div>
   )
 }
@@ -812,6 +803,7 @@ export function TorrentRowItem({
   onDownload,
   onToggleTrace,
 }: Omit<TorrentCardProps, 'more' | 'onOpenMoreSources'>) {
+  const privacyMode = useUIStore(s => s.privacyMode)
   const t = ctx.torrent_info
   const m = ctx.meta_info
   const ft = ctx.filter_trace
@@ -821,7 +813,7 @@ export function TorrentRowItem({
   const pubDateText = formatPubDate(ctx)
   const description = cleanTorrentDescription(m?.subtitle) || cleanTorrentDescription(t?.description)
 
-  const handleRowClick = () => {
+  const handlePrimaryAction = () => {
     if (batchMode) {
       onSelectToggle?.()
       return
@@ -829,29 +821,12 @@ export function TorrentRowItem({
     onDownload(ctx)
   }
 
-  const handleRowKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (e.key !== 'Enter' && e.key !== ' ') return
-    if (
-      e.target !== e.currentTarget &&
-      e.target instanceof HTMLElement &&
-      e.target.closest('button, a, input, select, textarea, [role="button"], [role="checkbox"], [role="switch"]')
-    ) {
-      return
-    }
-    e.preventDefault()
-    handleRowClick()
-  }
-
   return (
     <div className="mp-hover-area w-full">
-      <div
-        role="button"
-        tabIndex={0}
-        aria-label={batchMode ? `选择资源：${mediaTitle}` : `下载资源：${mediaTitle}`}
-        onClick={handleRowClick}
-        onKeyDown={handleRowKeyDown}
+      <article
+        aria-label={privacyMode ? '种子资源行' : mediaTitle}
         className={cn(
-          'mp-hover-lift rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] overflow-hidden cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:outline-offset-2',
+          'mp-hover-lift rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] [box-shadow:var(--card-shadow)] overflow-hidden transition-colors',
           rejectedStyle && 'opacity-82',
           isDownloaded && !selected && 'border-[var(--status-ok)]/40',
           batchMode && selected && 'ring-2 ring-[var(--accent-primary)] bg-[var(--accent-soft)]/35',
@@ -861,23 +836,28 @@ export function TorrentRowItem({
           {/* 左段：批量勾选 + 56px 宽 .mp-well 站点徽章盒 */}
           <div className="flex items-center gap-2.5 shrink-0">
             {batchMode && (
-              <span
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={selected}
+                aria-label={selected ? `取消选择资源：${mediaTitle}` : `选择资源：${mediaTitle}`}
+                onClick={() => onSelectToggle?.()}
                 className={cn(
-                  'h-5 w-5 rounded-full flex items-center justify-center border shrink-0 transition-colors',
+                  'mp-touch-target h-5 w-5 rounded-full flex items-center justify-center border shrink-0 transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:outline-offset-2',
                   selected
                     ? 'bg-[var(--accent-primary)] border-transparent text-white'
                     : 'bg-[var(--field-bg)] border-[var(--border-strong)] text-transparent',
                 )}
               >
                 <Check className="h-3 w-3 stroke-[2.5]" />
-              </span>
+              </button>
             )}
             <div
-              title={t.site_name || '未知站点'}
+              title={privacyMode ? undefined : t.site_name || '未知站点'}
               className="mp-well w-[46px] py-1.5 px-1 flex flex-col items-center justify-center gap-1 shrink-0"
             >
               <SiteIconBadge siteId={t.site} siteName={t.site_name} size="md" />
-              <span className="text-[11px] font-medium text-[var(--fg-secondary)] truncate max-w-[42px] leading-tight">
+              <span className="text-[11px] font-medium text-[var(--fg-secondary)] truncate max-w-[42px] leading-tight mp-privacy">
                 {t.site_name || '未知'}
               </span>
             </div>
@@ -887,7 +867,7 @@ export function TorrentRowItem({
           <div className="min-w-0 flex-1 space-y-1">
             {/* 行 1：媒体名 + 季集 + 已下载 + 促销 + 倒计时 + 发布时间 */}
             <div className="flex items-center flex-wrap gap-1.5">
-              <span className="text-[14.5px] font-semibold leading-[1.35] text-[var(--fg-primary)]">
+              <span className="text-sm font-semibold leading-[1.35] text-[var(--fg-primary)] mp-privacy">
                 {mediaTitle}
               </span>
               {m?.season_episode && (
@@ -924,14 +904,22 @@ export function TorrentRowItem({
               )}
             </div>
 
-            {/* 行 2：种子原始标题 */}
-            <div className="text-[12.5px] font-medium leading-[1.45] text-[var(--fg-primary)]/84 break-words [overflow-wrap:anywhere]">
+            {/* 行 2：种子原始标题（语义按钮直达下载/批量切换） */}
+            <button
+              type="button"
+              onClick={handlePrimaryAction}
+              title={privacyMode ? undefined : t.title || mediaTitle}
+              className="w-full text-left text-xs font-medium leading-[1.45] text-[var(--fg-primary)]/84 hover:text-[var(--accent-text)] transition-colors break-words [overflow-wrap:anywhere] cursor-pointer mp-privacy focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:rounded-sm"
+            >
               {t.title || mediaTitle}
-            </div>
+            </button>
 
             {/* 行 3：副标题/描述 */}
             {description && (
-              <div className="text-[12px] text-[var(--fg-muted)] line-clamp-1 break-words [overflow-wrap:anywhere]">
+              <div
+                title={privacyMode ? undefined : description}
+                className="text-[12px] text-[var(--fg-muted)] line-clamp-1 break-words [overflow-wrap:anywhere] mp-privacy"
+              >
                 {description}
               </div>
             )}
@@ -953,20 +941,17 @@ export function TorrentRowItem({
             </div>
 
             {rejectedStyle && ft?.l1_reject_reasons && ft.l1_reject_reasons.length > 0 && (
-              <div className="pt-1 text-[11.5px] text-[var(--status-warn)]">
+              <div className="pt-1 text-xs text-[var(--status-warn)]">
                 过滤原因：{ft.l1_reject_reasons.join('；')}
               </div>
             )}
           </div>
 
           {/* 右段：竖发丝线分隔的两行统计与评分/下载动作 */}
-          <div
-            className="md:border-l md:border-[var(--mp-hairline)] md:pl-3.5 flex items-center justify-between md:justify-end gap-2.5 shrink-0"
-            onClick={e => e.stopPropagation()}
-          >
+          <div className="md:border-l md:border-[var(--mp-hairline)] md:pl-3.5 flex items-center justify-between md:justify-end gap-2.5 shrink-0">
             <div className="flex md:flex-col items-center md:items-end gap-1">
               <div className="flex items-center gap-1">
-                <span className="inline-flex items-center gap-0.5 h-[21px] px-1.5 rounded-[6px] bg-[var(--status-ok-soft)] text-[var(--status-ok)] text-[11.5px] font-semibold tabular-nums">
+                <span className="inline-flex items-center gap-0.5 h-[21px] px-1.5 rounded-[6px] bg-[var(--status-ok-soft)] text-[var(--status-ok)] text-[11px] font-semibold tabular-nums">
                   <ArrowUp className="h-3 w-3" />
                   {t.seeders ?? 0}
                 </span>
@@ -975,7 +960,7 @@ export function TorrentRowItem({
                   {t.peers ?? 0}
                 </span>
               </div>
-              <span className="inline-flex items-center gap-1 h-[21px] px-1.5 rounded-[6px] bg-[var(--tile-bg)] text-[var(--fg-primary)] text-[11.5px] font-semibold tabular-nums">
+              <span className="inline-flex items-center gap-1 h-[21px] px-1.5 rounded-[6px] bg-[var(--tile-bg)] text-[var(--fg-primary)] text-[11px] font-semibold tabular-nums">
                 <HardDrive className="h-2.5 w-2.5 opacity-75" />
                 {formatTorrentSize(t.size)}
               </span>
@@ -985,14 +970,11 @@ export function TorrentRowItem({
               {ft && (
                 <button
                   type="button"
-                  onClick={e => {
-                    e.stopPropagation()
-                    onToggleTrace()
-                  }}
+                  onClick={onToggleTrace}
                   title="展开规则评分明细（L1-L3）"
                   aria-expanded={traceExpanded}
                   className={cn(
-                    'inline-flex items-center gap-1 h-[26px] px-2 rounded-[6px] text-[11px] font-semibold tabular-nums cursor-pointer transition-colors border',
+                    'mp-touch-target inline-flex items-center gap-1 h-[26px] px-2 rounded-[6px] text-[11px] font-semibold tabular-nums cursor-pointer transition-colors border',
                     traceExpanded
                       ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] border-[var(--tile-selected-border)]'
                       : !ft.l1_passed
@@ -1012,7 +994,7 @@ export function TorrentRowItem({
                   rel="noreferrer"
                   title="打开站点详情"
                   aria-label="打开站点详情"
-                  className="h-[26px] w-[26px] rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors"
+                  className="mp-touch-target h-[26px] w-[26px] rounded-[6px] inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors"
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
                 </a>
@@ -1020,12 +1002,13 @@ export function TorrentRowItem({
 
               <Button
                 size="xs"
-                variant="ghost"
+                variant="tonal"
                 loading={downloading}
+                disabled={batchMode}
                 onClick={() => onDownload(ctx)}
                 aria-label="下载"
-                title="下载"
-                className="h-[26px] px-2 text-[var(--fg-secondary)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent-text)]"
+                title={batchMode ? '批量选择模式下已禁用单卡下载' : '下载'}
+                className="mp-touch-target h-[26px] px-2.5"
               >
                 <Download className="h-3 w-3" />
                 下载
@@ -1036,14 +1019,11 @@ export function TorrentRowItem({
 
         {/* 原地展开 L1-L3 FilterTrace 评分账单 */}
         {traceExpanded && (
-          <div
-            className="px-[15px] py-3 border-t border-[var(--mp-hairline)] bg-[var(--surface-recessed)]/50"
-            onClick={e => e.stopPropagation()}
-          >
+          <div className="px-[15px] py-3 border-t border-[var(--mp-hairline)] bg-[var(--surface-recessed)]/50">
             <FilterTracePanel trace={ft} />
           </div>
         )}
-      </div>
+      </article>
     </div>
   )
 }
@@ -1072,7 +1052,9 @@ export function MoreSourcesDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent size="lg">
         <DialogHeader>
-          <DialogTitle>同源站点列表 · {title}</DialogTitle>
+          <DialogTitle>
+            同源站点列表 · <span className="mp-privacy">{title}</span>
+          </DialogTitle>
         </DialogHeader>
         <DialogBody className="space-y-2">
           {items.map((ctx, idx) => {
@@ -1088,7 +1070,9 @@ export function MoreSourcesDialog({
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <SiteIconBadge siteId={t.site} siteName={t.site_name} size="sm" />
-                    <Badge tone="neutral">{t.site_name || '未知站点'}</Badge>
+                    <Badge tone="neutral" className="mp-privacy">
+                      {t.site_name || '未知站点'}
+                    </Badge>
                     {promo && (
                       <span
                         className={cn(
@@ -1107,14 +1091,16 @@ export function MoreSourcesDialog({
                       </span>
                     )}
                   </div>
-                  <div className="text-xs font-medium text-[var(--fg-primary)] break-words [overflow-wrap:anywhere]">{t.title}</div>
+                  <div className="text-xs font-medium text-[var(--fg-primary)] break-words [overflow-wrap:anywhere] mp-privacy">
+                    {t.title}
+                  </div>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
-                  <span className="inline-flex items-center gap-0.5 h-[21px] px-1.5 rounded-[6px] bg-[var(--status-ok-soft)] text-[var(--status-ok)] text-[11.5px] font-semibold tabular-nums">
+                  <span className="inline-flex items-center gap-0.5 h-[21px] px-1.5 rounded-[6px] bg-[var(--status-ok-soft)] text-[var(--status-ok)] text-[11px] font-semibold tabular-nums">
                     <ArrowUp className="h-3 w-3" />
                     {t.seeders ?? 0}
                   </span>
-                  <span className="inline-flex items-center gap-1 h-[21px] px-1.5 rounded-[6px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11.5px] font-semibold tabular-nums">
+                  <span className="inline-flex items-center gap-1 h-[21px] px-1.5 rounded-[6px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] text-[11px] font-semibold tabular-nums">
                     {formatTorrentSize(t.size)}
                   </span>
                   {t.page_url && (
@@ -1123,16 +1109,18 @@ export function MoreSourcesDialog({
                       target="_blank"
                       rel="noreferrer"
                       title="打开站点详情"
-                      className="h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]"
+                      aria-label="打开站点详情"
+                      className="mp-touch-target h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]"
                     >
                       <ExternalLink className="h-3.5 w-3.5" />
                     </a>
                   )}
                   <Button
                     size="xs"
-                    variant="primary"
+                    variant="tonal"
                     loading={downloadingKey === key}
                     onClick={() => onDownload(ctx, key)}
+                    className="mp-touch-target h-[26px] px-2.5"
                   >
                     <Download className="h-3 w-3" />
                     下载

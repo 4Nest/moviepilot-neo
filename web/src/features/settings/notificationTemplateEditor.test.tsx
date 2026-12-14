@@ -284,7 +284,7 @@ describe('NotificationTemplateDialog 双栏富文本模板编辑器', () => {
     )
 
     // 3. 切换剧集预览样例 & 随机换图
-    fireEvent.click(screen.getByRole('button', { name: '剧集' }))
+    fireEvent.click(screen.getByRole('radio', { name: '剧集' }))
     expect(screen.getByTestId('template-preview-plain').textContent).toContain('示例剧集 (2024) S01E01-E12 开始下载')
 
     postSpy.mockClear()
@@ -312,7 +312,7 @@ describe('NotificationTemplateDialog 双栏富文本模板编辑器', () => {
     })
 
     // 5. 切到 富文本模板 Tab，预览区安全渲染 Rich HTML 且剥离 <script>，支持点击 tg-spoiler 显隐
-    fireEvent.click(screen.getByRole('button', { name: '电影' }))
+    fireEvent.click(screen.getByRole('radio', { name: '电影' }))
     fireEvent.click(screen.getByRole('tab', { name: /富文本模板/ }))
     const richPreview = await screen.findByTestId('template-preview-rich')
     expect(richPreview.querySelector('table[bordered][striped][compact]')).not.toBeNull()

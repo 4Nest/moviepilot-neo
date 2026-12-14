@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { keepPreviousData, useMutation, useQuery } from '@tanstack/react-query'
 import {
   ArrowUp,
@@ -34,6 +34,7 @@ import {
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import type { FileItem } from '@/lib/api/types'
+import { useUIStore } from '@/stores/uiStore'
 
 export interface PathPickerStorageOption {
   value: string
@@ -115,6 +116,8 @@ export function StoragePathPickerDialog({
     return selectableStorages[0]?.value || 'local'
   }
 
+  const privacyMode = useUIStore(s => s.privacyMode)
+  const breadcrumbScrollRef = useRef<HTMLDivElement | null>(null)
   const [activeStorage, setActiveStorage] = useState<string>(resolveInitialStorage)
   const [currentPath, setCurrentPath] = useState<string>('/')
   const [currentFileId, setCurrentFileId] = useState<string>('')
@@ -122,6 +125,13 @@ export function StoragePathPickerDialog({
   const [search, setSearch] = useState('')
   const [creatingDir, setCreatingDir] = useState(false)
   const [newDirName, setNewDirName] = useState('')
+
+  useEffect(() => {
+    const el = breadcrumbScrollRef.current
+    if (el) {
+      el.scrollLeft = el.scrollWidth
+    }
+  }, [open, currentPath, activeStorage])
 
   useEffect(() => {
     if (!open) return
@@ -283,12 +293,15 @@ export function StoragePathPickerDialog({
               )}
 
               {/* 面包屑路径条 */}
-              <div className="flex-1 min-w-[180px] h-8 px-2 rounded-lg bg-[var(--surface-recessed)] border border-[var(--border-subtle)] flex items-center gap-1 text-xs overflow-x-auto">
+              <div
+                ref={breadcrumbScrollRef}
+                className="flex-1 min-w-[180px] h-8 px-2 rounded-lg bg-[var(--surface-recessed)] border border-[var(--border-subtle)] flex items-center gap-1 text-xs overflow-x-auto mp-no-scrollbar"
+              >
                 <button
                   type="button"
                   onClick={() => navigateInto('/')}
                   className={cn(
-                    'inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--tile-hover-bg)] cursor-pointer shrink-0 transition-colors',
+                    'mp-touch-target inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-[var(--tile-hover-bg)] cursor-pointer shrink-0 transition-colors',
                     currentPath === '/' ? 'text-[var(--fg-primary)] font-medium' : 'text-[var(--fg-secondary)]',
                   )}
                 >
@@ -304,10 +317,10 @@ export function StoragePathPickerDialog({
                         type="button"
                         onClick={() => navigateInto(crumb.path)}
                         className={cn(
-                          'px-1.5 py-0.5 rounded hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors max-w-[160px] truncate',
+                          'mp-touch-target px-1.5 py-0.5 rounded hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors max-w-[160px] truncate mp-privacy',
                           isLast ? 'text-[var(--fg-primary)] font-medium' : 'text-[var(--fg-secondary)]',
                         )}
-                        title={crumb.path}
+                        title={privacyMode ? undefined : crumb.path}
                       >
                         {crumb.label}
                       </button>
@@ -364,12 +377,12 @@ export function StoragePathPickerDialog({
                     type="button"
                     onClick={() => navigateInto(preset.value)}
                     className={cn(
-                      'px-2 py-0.5 rounded-md text-[11px] transition-colors cursor-pointer whitespace-nowrap shrink-0 max-w-[200px] truncate',
+                      'mp-touch-target px-2 py-0.5 rounded-md text-[11px] transition-colors cursor-pointer whitespace-nowrap shrink-0 max-w-[200px] truncate mp-privacy',
                       selectedPath === normalizeBrowsePath(preset.value)
                         ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
                         : 'bg-[var(--bg-surface)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
                     )}
-                    title={preset.label}
+                    title={privacyMode ? undefined : preset.label}
                   >
                     {formatPresetChipLabel(preset)}
                   </button>
@@ -411,8 +424,8 @@ export function StoragePathPickerDialog({
                   autoFocus
                   value={newDirName}
                   onChange={e => setNewDirName(e.target.value)}
-                  placeholder={`在 ${currentPath} 下新建文件夹...`}
-                  className="h-7 text-xs flex-1"
+                  placeholder={privacyMode ? '在当前目录下新建文件夹...' : `在 ${currentPath} 下新建文件夹...`}
+                  className="h-7 text-xs flex-1 mp-privacy"
                 />
                 <Button type="submit" size="xs" variant="primary" loading={mkdirMut.isPending}>
                   创建
@@ -421,6 +434,7 @@ export function StoragePathPickerDialog({
                   type="button"
                   size="xs"
                   variant="ghost"
+                  className="mp-touch-target"
                   title="取消"
                   aria-label="取消新建文件夹"
                   onClick={() => {
@@ -465,48 +479,44 @@ export function StoragePathPickerDialog({
                   </div>
                 </div>
               ) : (
-                <div className={cn('space-y-0.5 transition-opacity duration-150', listQ.isPlaceholderData && 'opacity-65')}>
+                <div
+                  role="list"
+                  aria-label="子文件夹列表"
+                  className={cn('space-y-0.5 transition-opacity duration-150', listQ.isPlaceholderData && 'opacity-65')}
+                >
                   {dirs.map(dir => {
                     const normDir = normalizeBrowsePath(dir.path)
                     const isSelected = selectedPath === normDir
                     return (
                       <div
                         key={dir.fileid || normDir}
-                        role="button"
-                        tabIndex={0}
-                        aria-label={`选择目录 ${dir.name}`}
-                        aria-pressed={isSelected}
-                        onClick={() => setSelectedPath(normDir)}
-                        onDoubleClick={() => navigateInto(normDir, dir.fileid)}
-                        onKeyDown={e => {
-                          if (e.target !== e.currentTarget) return
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault()
-                            setSelectedPath(normDir)
-                          }
-                        }}
+                        role="listitem"
                         className={cn(
-                          'group h-9 px-2.5 rounded-md flex items-center justify-between gap-2 text-xs cursor-pointer select-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45',
+                          'group h-9 px-1.5 rounded-md flex items-center justify-between gap-1 text-xs select-none transition-colors',
                           isSelected
                             ? 'bg-[var(--tile-selected-bg)] text-[var(--fg-primary)] font-medium'
                             : 'text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
                         )}
                       >
-                        <div className="flex items-center gap-2 min-w-0 flex-1">
+                        <button
+                          type="button"
+                          aria-label={`选择目录 ${dir.name}`}
+                          aria-pressed={isSelected}
+                          onClick={() => setSelectedPath(normDir)}
+                          onDoubleClick={() => navigateInto(normDir, dir.fileid)}
+                          className="flex items-center gap-2 min-w-0 flex-1 h-full px-1 text-left rounded cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45"
+                        >
                           <Folder className="h-4 w-4 text-[var(--status-warn)] shrink-0" />
-                          <span className="truncate">{dir.name}</span>
-                        </div>
+                          <span className="truncate mp-privacy">{dir.name}</span>
+                        </button>
                         <div className="flex items-center gap-1 shrink-0">
                           {isSelected && <Check className="h-3.5 w-3.5 text-[var(--accent-text)]" />}
                           <button
                             type="button"
-                            title={`进入 ${dir.name}`}
+                            title={privacyMode ? '进入下级目录' : `进入 ${dir.name}`}
                             aria-label={`进入 ${dir.name}`}
-                            onClick={e => {
-                              e.stopPropagation()
-                              navigateInto(normDir, dir.fileid)
-                            }}
-                            className="h-6 px-1.5 rounded text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--bg-surface)] inline-flex items-center gap-0.5 cursor-pointer transition-colors"
+                            onClick={() => navigateInto(normDir, dir.fileid)}
+                            className="mp-touch-target h-6 px-1.5 rounded text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--bg-surface)] inline-flex items-center gap-0.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/45"
                           >
                             <span>进入</span>
                             <ChevronRight className="h-3 w-3" />
@@ -528,7 +538,10 @@ export function StoragePathPickerDialog({
                   <HardDrive className="h-3.5 w-3.5 text-[var(--accent-text)] shrink-0" />
                 )}
                 <span className="text-[var(--fg-muted)] shrink-0">目标路径：</span>
-                <span className="font-mono text-[var(--fg-primary)] truncate" title={selectedPath}>
+                <span
+                  className="font-mono text-[var(--fg-primary)] truncate mp-privacy"
+                  title={privacyMode ? undefined : selectedPath}
+                >
                   {selectedPath}
                 </span>
               </div>

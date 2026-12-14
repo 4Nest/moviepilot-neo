@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   CheckCircle2,
@@ -13,13 +13,17 @@ import {
 import {
   Badge,
   Button,
+  ConfirmDialog,
   Input,
   Label,
   NumberInput,
   Select,
   Switch,
+  UnsavedChangesBar,
+  cn,
   formatRelativeTime,
   toast,
+  useUnsavedGuard,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import { copyTextToClipboard } from '@/lib/clipboard'
@@ -33,18 +37,26 @@ export interface SiteSettingsTabProps {
   stats: SiteStatisticItem[]
   onTriggerCookieCloudSync: () => void
   cookieCloudSyncing: boolean
+  onRegisterConfirmLeave?: (fn: ((proceed: () => void) => void) | null) => void
 }
 
+const INLINE_COPY_BTN_CLS =
+  'mp-touch-target absolute right-1 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] focus-visible:outline-offset-1'
+
 /**
- * 站点配置 Tab（统一收口：站点认证 + CookieCloud 同步 + 健康与熔断保护），
- * 消除与系统设置页的重复配置，统一使用 NumberInput 与对齐栅格并精简文案。
+ * 站点配置 Tab（统一收口：站点认证 + CookieCloud 同步 + 健康与熔断保护）：
+ * - CookieCloud 卡与熔断保护卡彻底解耦，各自只提交本卡字段，杜绝跨卡串写；
+ * - 接入 useUnsavedGuard 与底部 UnsavedChangesBar 统一护栏，严格收敛同屏 primary 按钮数量；
+ * - 全部敏感凭据/主认证站/熔断域名与报错均纳入 .mp-privacy 保护。
  */
 export function SiteSettingsTab({
   stats,
   onTriggerCookieCloudSync,
   cookieCloudSyncing,
+  onRegisterConfirmLeave,
 }: SiteSettingsTabProps) {
   const qc = useQueryClient()
+  const formId = useId()
 
   const siteAuthQ = useQuery({
     queryKey: ['sites', 'auth'],
@@ -88,14 +100,40 @@ export function SiteSettingsTab({
   const [authSiteKey, setAuthSiteKey] = useState('')
   const [authParams, setAuthParams] = useState<Record<string, string>>({})
 
-  // CookieCloud 与站点网络策略
+  // CookieCloud 同步卡字段
   const [ccHost, setCcHost] = useState('')
   const [ccKey, setCcKey] = useState('')
   const [ccPassword, setCcPassword] = useState('')
   const [ccInterval, setCcInterval] = useState(1440)
   const [ccOnlyOnInvalid, setCcOnlyOnInvalid] = useState(true)
   const [globalUa, setGlobalUa] = useState('')
+
+  // 健康与熔断保护卡字段
   const [failThreshold, setFailThreshold] = useState(3)
+  const [resetAllConfirmOpen, setResetAllConfirmOpen] = useState(false)
+
+  // 服务端基线值（用于精确计算各卡脏态与「放弃」回滚）
+  const baseline = useMemo(() => {
+    const env = envQ.data || {}
+    const sn = siteNetQ.data && typeof siteNetQ.data === 'object' ? siteNetQ.data : {}
+    return {
+      ccHost: String(env.COOKIECLOUD_HOST ?? ''),
+      ccKey: String(env.COOKIECLOUD_KEY ?? ''),
+      ccPassword: String(env.COOKIECLOUD_PASSWORD ?? ''),
+      ccInterval: Number(env.COOKIECLOUD_INTERVAL) || 1440,
+      globalUa: String(env.USER_AGENT ?? ''),
+      ccOnlyOnInvalid:
+        typeof sn.cookiecloud_only_on_invalid === 'boolean'
+          ? sn.cookiecloud_only_on_invalid
+          : typeof env.COOKIECLOUD_ONLY_ON_INVALID === 'boolean'
+            ? env.COOKIECLOUD_ONLY_ON_INVALID
+            : true,
+      failThreshold:
+        Number.isFinite(Number(sn.sentinel_fail_threshold)) && Number(sn.sentinel_fail_threshold) > 0
+          ? Number(sn.sentinel_fail_threshold)
+          : 3,
+    }
+  }, [envQ.data, siteNetQ.data])
 
   useEffect(() => {
     const auth = siteAuthQ.data
@@ -107,27 +145,65 @@ export function SiteSettingsTab({
   }, [siteAuthQ.data, authSiteKey])
 
   useEffect(() => {
-    const env = envQ.data
-    if (!env) return
-    setCcHost(String(env.COOKIECLOUD_HOST ?? ''))
-    setCcKey(String(env.COOKIECLOUD_KEY ?? ''))
-    setCcPassword(String(env.COOKIECLOUD_PASSWORD ?? ''))
-    setCcInterval(Number(env.COOKIECLOUD_INTERVAL) || 1440)
-    setGlobalUa(String(env.USER_AGENT ?? ''))
-  }, [envQ.data])
+    if (!envQ.data) return
+    setCcHost(baseline.ccHost)
+    setCcKey(baseline.ccKey)
+    setCcPassword(baseline.ccPassword)
+    setCcInterval(baseline.ccInterval)
+    setGlobalUa(baseline.globalUa)
+  }, [envQ.data, baseline.ccHost, baseline.ccKey, baseline.ccPassword, baseline.ccInterval, baseline.globalUa])
 
   useEffect(() => {
-    const sn = siteNetQ.data
-    if (!sn || typeof sn !== 'object') return
-    if (typeof sn.cookiecloud_only_on_invalid === 'boolean') {
-      setCcOnlyOnInvalid(sn.cookiecloud_only_on_invalid)
-    }
-    if (Number.isFinite(Number(sn.sentinel_fail_threshold)) && Number(sn.sentinel_fail_threshold) > 0) {
-      setFailThreshold(Number(sn.sentinel_fail_threshold))
-    }
-  }, [siteNetQ.data])
+    if (!siteNetQ.data) return
+    setCcOnlyOnInvalid(baseline.ccOnlyOnInvalid)
+    setFailThreshold(baseline.failThreshold)
+  }, [siteNetQ.data, baseline.ccOnlyOnInvalid, baseline.failThreshold])
 
-  const selectedAuthSpec = useMemoSpec(siteAuthQ.data?.available_sites || [], authSiteKey)
+  const selectedAuthSpec = useMemo(() => {
+    const list = siteAuthQ.data?.available_sites || []
+    return list.find(s => s.site === authSiteKey) || null
+  }, [siteAuthQ.data?.available_sites, authSiteKey])
+
+  const dataReady = Boolean(envQ.data && siteNetQ.data)
+
+  const ccDirtyCount = useMemo(() => {
+    if (!dataReady) return 0
+    let n = 0
+    if (ccHost.trim() !== baseline.ccHost.trim()) n += 1
+    if (ccKey.trim() !== baseline.ccKey.trim()) n += 1
+    if (ccPassword !== baseline.ccPassword) n += 1
+    if ((ccInterval || 1440) !== baseline.ccInterval) n += 1
+    if (globalUa.trim() !== baseline.globalUa.trim()) n += 1
+    if (ccOnlyOnInvalid !== baseline.ccOnlyOnInvalid) n += 1
+    return n
+  }, [dataReady, ccHost, ccKey, ccPassword, ccInterval, globalUa, ccOnlyOnInvalid, baseline])
+
+  const sentinelDirtyCount = useMemo(() => {
+    if (!dataReady) return 0
+    return (failThreshold || 3) !== baseline.failThreshold ? 1 : 0
+  }, [dataReady, failThreshold, baseline.failThreshold])
+
+  const totalDirtyCount = ccDirtyCount + sentinelDirtyCount
+  const isDirty = totalDirtyCount > 0
+
+  const { confirmLeave, guardDialog } = useUnsavedGuard(isDirty, { count: totalDirtyCount })
+
+  useEffect(() => {
+    onRegisterConfirmLeave?.(confirmLeave)
+    return () => {
+      onRegisterConfirmLeave?.(null)
+    }
+  }, [confirmLeave, onRegisterConfirmLeave])
+
+  const handleDiscardAll = () => {
+    setCcHost(baseline.ccHost)
+    setCcKey(baseline.ccKey)
+    setCcPassword(baseline.ccPassword)
+    setCcInterval(baseline.ccInterval)
+    setGlobalUa(baseline.globalUa)
+    setCcOnlyOnInvalid(baseline.ccOnlyOnInvalid)
+    setFailThreshold(baseline.failThreshold)
+  }
 
   const siteAuthMut = useMutation({
     mutationFn: async () => {
@@ -161,8 +237,10 @@ export function SiteSettingsTab({
     onError: err => toast.error(err instanceof Error ? err.message : '站点认证复验失败，请稍后重试'),
   })
 
+  // CookieCloud 同步卡独立保存：绝不写入未保存的 sentinel_fail_threshold
   const saveCookieCloudMut = useMutation({
     mutationFn: async () => {
+      const serverNet = siteNetQ.data && typeof siteNetQ.data === 'object' ? siteNetQ.data : {}
       const [envRes, netRes] = await Promise.all([
         api.post<unknown>('system/env', {
           COOKIECLOUD_HOST: ccHost.trim(),
@@ -173,29 +251,29 @@ export function SiteSettingsTab({
           USER_AGENT: globalUa.trim(),
         }),
         api.post<unknown>('system/setting/SiteNetwork', {
-          ...(siteNetQ.data && typeof siteNetQ.data === 'object' ? siteNetQ.data : {}),
+          ...serverNet,
           cookiecloud_only_on_invalid: ccOnlyOnInvalid,
-          sentinel_fail_threshold: Math.max(1, failThreshold || 3),
         }),
       ])
       const fail =
         getApiFailureMessage(envRes, '保存 CookieCloud 配置失败，请稍后重试') ||
-        getApiFailureMessage(netRes, '保存站点网络保护配置失败，请稍后重试')
+        getApiFailureMessage(netRes, '保存 CookieCloud 覆盖策略失败，请稍后重试')
       if (fail) throw new Error(fail)
     },
     onSuccess: () => {
-      toast.success('站点同步与保护配置已保存')
+      toast.success('CookieCloud 同步配置已保存')
       void qc.invalidateQueries({ queryKey: ['system', 'env'] })
       void qc.invalidateQueries({ queryKey: ['system', 'setting', 'SiteNetwork'] })
     },
-    onError: err => toast.error(err instanceof Error ? err.message : '保存站点同步与保护配置失败，请稍后重试'),
+    onError: err => toast.error(err instanceof Error ? err.message : '保存 CookieCloud 配置失败，请稍后重试'),
   })
 
+  // 健康与熔断保护卡独立保存：绝不写入未保存的 cookiecloud_only_on_invalid
   const saveSentinelMut = useMutation({
     mutationFn: async () => {
+      const serverNet = siteNetQ.data && typeof siteNetQ.data === 'object' ? siteNetQ.data : {}
       const res = await api.post<unknown>('system/setting/SiteNetwork', {
-        ...(siteNetQ.data && typeof siteNetQ.data === 'object' ? siteNetQ.data : {}),
-        cookiecloud_only_on_invalid: ccOnlyOnInvalid,
+        ...serverNet,
         sentinel_fail_threshold: Math.max(1, failThreshold || 3),
       })
       const fail = getApiFailureMessage(res, '保存熔断阈值失败，请稍后重试')
@@ -208,6 +286,58 @@ export function SiteSettingsTab({
     onError: err => toast.error(err instanceof Error ? err.message : '保存熔断阈值失败，请稍后重试'),
   })
 
+  // 底部 UnsavedChangesBar 统一保存全部脏卡（合并单次 SiteNetwork 提交，避免并发覆写）
+  const saveAllDirtyMut = useMutation({
+    mutationFn: async () => {
+      const serverNet = siteNetQ.data && typeof siteNetQ.data === 'object' ? siteNetQ.data : {}
+      const tasks: Array<Promise<{ res: unknown; fallback: string }>> = []
+      const nextNet: Record<string, unknown> = { ...serverNet }
+      let needUpdateNet = false
+
+      if (ccDirtyCount > 0) {
+        tasks.push(
+          api
+            .post<unknown>('system/env', {
+              COOKIECLOUD_HOST: ccHost.trim(),
+              COOKIECLOUD_KEY: ccKey.trim(),
+              COOKIECLOUD_PASSWORD: ccPassword,
+              COOKIECLOUD_INTERVAL: Math.max(5, ccInterval || 1440),
+              COOKIECLOUD_ONLY_ON_INVALID: ccOnlyOnInvalid,
+              USER_AGENT: globalUa.trim(),
+            })
+            .then(res => ({ res, fallback: '保存 CookieCloud 配置失败，请稍后重试' })),
+        )
+        nextNet.cookiecloud_only_on_invalid = ccOnlyOnInvalid
+        needUpdateNet = true
+      }
+
+      if (sentinelDirtyCount > 0) {
+        nextNet.sentinel_fail_threshold = Math.max(1, failThreshold || 3)
+        needUpdateNet = true
+      }
+
+      if (needUpdateNet) {
+        tasks.push(
+          api
+            .post<unknown>('system/setting/SiteNetwork', nextNet)
+            .then(res => ({ res, fallback: '保存站点网络保护配置失败，请稍后重试' })),
+        )
+      }
+
+      const settled = await Promise.all(tasks)
+      for (const item of settled) {
+        const fail = getApiFailureMessage(item.res, item.fallback)
+        if (fail) throw new Error(fail)
+      }
+    },
+    onSuccess: () => {
+      toast.success('站点配置已全部保存')
+      void qc.invalidateQueries({ queryKey: ['system', 'env'] })
+      void qc.invalidateQueries({ queryKey: ['system', 'setting', 'SiteNetwork'] })
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '保存站点配置失败，请稍后重试'),
+  })
+
   const resetCircuitMut = useMutation({
     mutationFn: async (domain?: string) => {
       const res = await api.post<unknown>('site/circuit/reset', domain ? { domain } : {})
@@ -216,12 +346,15 @@ export function SiteSettingsTab({
     },
     onSuccess: (_, domain) => {
       toast.success(domain ? `已解除 ${domain} 熔断` : '已解除全部站点熔断')
+      if (!domain) setResetAllConfirmOpen(false)
       void qc.invalidateQueries({ queryKey: ['sites', 'statistic'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '解除站点熔断失败，请稍后重试'),
   })
 
   const circuitSites = stats.filter(s => s.circuit_open || (s.consecutive_fails || 0) > 0)
+  const savingAny = saveCookieCloudMut.isPending || saveSentinelMut.isPending || saveAllDirtyMut.isPending
+  const hasAuthParamInput = Object.values(authParams).some(v => v.trim().length > 0)
 
   return (
     <div className="space-y-4">
@@ -232,9 +365,12 @@ export function SiteSettingsTab({
           <header className="px-[18px] py-3.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
               <div className="h-[34px] w-[34px] rounded-[9px] bg-[var(--status-info-soft)] text-[var(--status-info)] inline-flex items-center justify-center shrink-0">
-                <KeyRound className="h-[17px] w-[17px]" />
+                <KeyRound className="h-[17px] w-[17px]" aria-hidden="true" />
               </div>
-              <h2 className="text-[14.5px] font-semibold text-[var(--fg-primary)]">CookieCloud 同步</h2>
+              <div className="flex items-center gap-2 min-w-0">
+                <h2 className="text-sm font-semibold text-[var(--fg-primary)]">CookieCloud 同步</h2>
+                {ccDirtyCount > 0 && <Badge tone="warn">未保存</Badge>}
+              </div>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
               <Button size="sm" variant="secondary" loading={cookieCloudSyncing} onClick={onTriggerCookieCloudSync}>
@@ -242,7 +378,8 @@ export function SiteSettingsTab({
               </Button>
               <Button
                 size="sm"
-                variant="primary"
+                variant="secondary"
+                disabled={savingAny}
                 loading={saveCookieCloudMut.isPending}
                 onClick={() => saveCookieCloudMut.mutate()}
               >
@@ -255,13 +392,15 @@ export function SiteSettingsTab({
           <div className="p-[18px] space-y-4 flex-1">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="sm:col-span-2">
-                <Label>服务地址</Label>
+                <Label htmlFor={`${formId}-cc-host`}>服务地址</Label>
                 <div className="relative">
                   <Input
+                    id={`${formId}-cc-host`}
+                    type="text"
                     value={ccHost}
                     onChange={e => setCcHost(e.target.value)}
                     placeholder="https://cookiecloud.example.com"
-                    className={`font-mono text-xs mp-privacy ${ccHost ? 'pr-8' : ''}`}
+                    className={cn('font-mono text-xs mp-privacy', ccHost && 'pr-8')}
                   />
                   {ccHost && (
                     <button
@@ -273,7 +412,7 @@ export function SiteSettingsTab({
                         if (ok) toast.info('已复制服务地址')
                         else toast.error('复制服务地址失败，请手动选中复制')
                       }}
-                      className="absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
+                      className={INLINE_COPY_BTN_CLS}
                     >
                       <Copy className="h-3.5 w-3.5" />
                     </button>
@@ -281,13 +420,15 @@ export function SiteSettingsTab({
                 </div>
               </div>
               <div>
-                <Label>用户 Key (UUID)</Label>
+                <Label htmlFor={`${formId}-cc-key`}>用户 Key (UUID)</Label>
                 <div className="relative">
                   <Input
+                    id={`${formId}-cc-key`}
+                    type="text"
                     value={ccKey}
                     onChange={e => setCcKey(e.target.value)}
                     placeholder="CookieCloud UUID"
-                    className={`font-mono text-xs mp-privacy ${ccKey ? 'pr-8' : ''}`}
+                    className={cn('font-mono text-xs mp-privacy', ccKey && 'pr-8')}
                   />
                   {ccKey && (
                     <button
@@ -299,7 +440,7 @@ export function SiteSettingsTab({
                         if (ok) toast.info('已复制用户 Key')
                         else toast.error('复制用户 Key 失败，请手动选中复制')
                       }}
-                      className="absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
+                      className={INLINE_COPY_BTN_CLS}
                     >
                       <Copy className="h-3.5 w-3.5" />
                     </button>
@@ -307,14 +448,15 @@ export function SiteSettingsTab({
                 </div>
               </div>
               <div>
-                <Label>端对端密码</Label>
+                <Label htmlFor={`${formId}-cc-password`}>端对端密码</Label>
                 <div className="relative">
                   <Input
+                    id={`${formId}-cc-password`}
                     type="text"
                     value={ccPassword}
                     onChange={e => setCcPassword(e.target.value)}
                     placeholder="端对端加密密码"
-                    className={`font-mono text-xs mp-privacy ${ccPassword ? 'pr-8' : ''}`}
+                    className={cn('font-mono text-xs mp-privacy', ccPassword && 'pr-8')}
                   />
                   {ccPassword && (
                     <button
@@ -326,7 +468,7 @@ export function SiteSettingsTab({
                         if (ok) toast.info('已复制端对端密码')
                         else toast.error('复制端对端密码失败，请手动选中复制')
                       }}
-                      className="absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
+                      className={INLINE_COPY_BTN_CLS}
                     >
                       <Copy className="h-3.5 w-3.5" />
                     </button>
@@ -334,12 +476,13 @@ export function SiteSettingsTab({
                 </div>
               </div>
               <div>
-                <Label>同步间隔</Label>
-                <NumberInput min={5} unit="分钟" value={ccInterval} onValueChange={setCcInterval} />
+                <Label htmlFor={`${formId}-cc-interval`}>同步间隔</Label>
+                <NumberInput id={`${formId}-cc-interval`} min={5} unit="分钟" value={ccInterval} onValueChange={setCcInterval} />
               </div>
               <div>
-                <Label>全局 User-Agent</Label>
+                <Label htmlFor={`${formId}-global-ua`}>全局 User-Agent</Label>
                 <Input
+                  id={`${formId}-global-ua`}
                   value={globalUa}
                   onChange={e => setGlobalUa(e.target.value)}
                   placeholder="Mozilla/5.0 ..."
@@ -349,10 +492,19 @@ export function SiteSettingsTab({
             </div>
 
             <div>
-              <label className="mp-switch-card flex items-center justify-between min-h-[38px] px-3.5 cursor-pointer select-none">
-                <span className="text-xs font-medium text-[var(--fg-primary)]">仅在 Cookie 失效时同步覆盖</span>
-                <Switch checked={ccOnlyOnInvalid} onCheckedChange={setCcOnlyOnInvalid} />
-              </label>
+              <div className="mp-switch-card flex items-center justify-between min-h-[38px] px-3.5">
+                <label
+                  htmlFor={`${formId}-cc-only-invalid`}
+                  className="text-xs font-medium text-[var(--fg-primary)] cursor-pointer select-none flex-1"
+                >
+                  仅在 Cookie 失效时同步覆盖
+                </label>
+                <Switch
+                  id={`${formId}-cc-only-invalid`}
+                  checked={ccOnlyOnInvalid}
+                  onCheckedChange={setCcOnlyOnInvalid}
+                />
+              </div>
             </div>
           </div>
         </section>
@@ -362,11 +514,11 @@ export function SiteSettingsTab({
           <header className="px-[18px] py-3.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3 min-w-0">
               <div className="h-[34px] w-[34px] rounded-[9px] bg-[var(--accent-soft)] text-[var(--accent-text)] inline-flex items-center justify-center shrink-0">
-                <ShieldCheck className="h-[17px] w-[17px]" />
+                <ShieldCheck className="h-[17px] w-[17px]" aria-hidden="true" />
               </div>
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <h2 className="text-[14.5px] font-semibold text-[var(--fg-primary)]">站点认证</h2>
+                  <h2 className="text-sm font-semibold text-[var(--fg-primary)]">站点认证</h2>
                   <Badge tone={siteAuthQ.data?.authenticated ? 'ok' : 'warn'}>
                     {siteAuthQ.data?.authenticated ? `Lv.${siteAuthQ.data.auth_level} 已认证` : '未认证'}
                   </Badge>
@@ -374,7 +526,7 @@ export function SiteSettingsTab({
                 </div>
                 {siteAuthQ.data?.primary_site && (
                   <div className="text-[11px] text-[var(--fg-muted)] tabular-nums mt-0.5 truncate">
-                    {siteAuthQ.data.primary_site}
+                    <span className="mp-privacy">{siteAuthQ.data.primary_site}</span>
                     {siteAuthQ.data.last_verified_at ? ` · ${formatRelativeTime(siteAuthQ.data.last_verified_at)}` : ''}
                   </div>
                 )}
@@ -392,7 +544,7 @@ export function SiteSettingsTab({
               </Button>
               <Button
                 size="sm"
-                variant="primary"
+                variant={!isDirty && hasAuthParamInput ? 'primary' : 'secondary'}
                 disabled={!authSiteKey}
                 loading={siteAuthMut.isPending}
                 onClick={() => siteAuthMut.mutate()}
@@ -405,8 +557,9 @@ export function SiteSettingsTab({
 
           <div className="p-[18px] space-y-3.5 flex-1">
             <div>
-              <Label>认证站点</Label>
+              <Label htmlFor={`${formId}-auth-site`}>认证站点</Label>
               <Select
+                id={`${formId}-auth-site`}
                 value={authSiteKey}
                 onValueChange={v => {
                   setAuthSiteKey(v)
@@ -419,50 +572,72 @@ export function SiteSettingsTab({
                 }))}
               />
             </div>
-            {selectedAuthSpec?.params.map(p => (
-              <div key={p.key}>
-                <Label>{p.label}</Label>
-                <Input
-                  type="text"
-                  value={authParams[p.key] || ''}
-                  onChange={e => setAuthParams(prev => ({ ...prev, [p.key]: e.target.value }))}
-                  placeholder={p.placeholder || `输入 ${p.label}`}
-                  className="font-mono text-xs mp-privacy"
-                />
-              </div>
-            ))}
+            {selectedAuthSpec?.params.map(p => {
+              const val = authParams[p.key] || ''
+              return (
+                <div key={p.key}>
+                  <Label htmlFor={`${formId}-auth-param-${p.key}`}>{p.label}</Label>
+                  <div className="relative">
+                    <Input
+                      id={`${formId}-auth-param-${p.key}`}
+                      type="text"
+                      value={val}
+                      onChange={e => setAuthParams(prev => ({ ...prev, [p.key]: e.target.value }))}
+                      placeholder={p.placeholder || `输入 ${p.label}`}
+                      className={cn('font-mono text-xs mp-privacy', val && 'pr-8')}
+                    />
+                    {val && (
+                      <button
+                        type="button"
+                        title={`复制 ${p.label}`}
+                        aria-label={`复制 ${p.label}`}
+                        onClick={async () => {
+                          const ok = await copyTextToClipboard(val)
+                          if (ok) toast.info(`已复制 ${p.label}`)
+                          else toast.error(`复制 ${p.label} 失败，请手动选中复制`)
+                        }}
+                        className={INLINE_COPY_BTN_CLS}
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
           </div>
         </section>
       </div>
 
-      {/* 行 2：健康与熔断保护（左阈值配置｜右异常熔断列表，彻底消除大片空荡） */}
+      {/* 行 2：健康与熔断保护（左阈值配置｜右异常熔断列表） */}
       <section className="mp-setting-card overflow-hidden">
         <header className="px-[18px] py-3.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <div className="h-[34px] w-[34px] rounded-[9px] bg-[var(--status-warn-soft)] text-[var(--status-warn)] inline-flex items-center justify-center shrink-0">
-              <ShieldAlert className="h-[17px] w-[17px]" />
+              <ShieldAlert className="h-[17px] w-[17px]" aria-hidden="true" />
             </div>
-            <div className="flex items-center gap-2">
-              <h2 className="text-[14.5px] font-semibold text-[var(--fg-primary)]">健康与熔断保护</h2>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="text-sm font-semibold text-[var(--fg-primary)]">健康与熔断保护</h2>
               <Badge tone={circuitSites.length > 0 ? 'err' : 'ok'}>
                 {circuitSites.length > 0 ? `${circuitSites.length} 异常` : '全部正常'}
               </Badge>
+              {sentinelDirtyCount > 0 && <Badge tone="warn">未保存</Badge>}
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <Button
               size="sm"
               variant="secondary"
-              disabled={circuitSites.length === 0}
-              loading={resetCircuitMut.isPending}
-              onClick={() => resetCircuitMut.mutate(undefined)}
+              disabled={circuitSites.length === 0 || resetCircuitMut.isPending}
+              onClick={() => setResetAllConfirmOpen(true)}
             >
               <RotateCcw className="h-3.5 w-3.5" />
               全部解除
             </Button>
             <Button
               size="sm"
-              variant="primary"
+              variant="secondary"
+              disabled={savingAny}
               loading={saveSentinelMut.isPending}
               onClick={() => saveSentinelMut.mutate()}
             >
@@ -474,8 +649,15 @@ export function SiteSettingsTab({
 
         <div className="p-[18px] grid grid-cols-1 lg:grid-cols-[240px_1fr] gap-4 items-end">
           <div>
-            <Label>连续失败熔断阈值</Label>
-            <NumberInput min={1} max={20} unit="次" value={failThreshold} onValueChange={setFailThreshold} />
+            <Label htmlFor={`${formId}-fail-threshold`}>连续失败熔断阈值</Label>
+            <NumberInput
+              id={`${formId}-fail-threshold`}
+              min={1}
+              max={20}
+              unit="次"
+              value={failThreshold}
+              onValueChange={setFailThreshold}
+            />
           </div>
 
           {circuitSites.length === 0 ? (
@@ -487,16 +669,24 @@ export function SiteSettingsTab({
               {circuitSites.map(st => (
                 <div key={st.domain} className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono font-medium text-[var(--fg-primary)]">{st.domain}</span>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-mono font-medium text-[var(--fg-primary)] mp-privacy">{st.domain}</span>
                       {st.circuit_open && <Badge tone="err">熔断中</Badge>}
                       <span className="text-[var(--fg-muted)] tabular-nums">连续失败 {st.consecutive_fails ?? 0} 次</span>
                     </div>
                     {st.last_error && (
-                      <div className="mt-0.5 text-[11px] text-[var(--status-err)] truncate">{st.last_error}</div>
+                      <div className="mt-0.5 text-[11px] text-[var(--status-err)] truncate mp-privacy">
+                        {st.last_error}
+                      </div>
                     )}
                   </div>
-                  <Button size="xs" variant="secondary" onClick={() => resetCircuitMut.mutate(st.domain)}>
+                  <Button
+                    size="xs"
+                    variant="secondary"
+                    loading={resetCircuitMut.isPending && resetCircuitMut.variables === st.domain}
+                    onClick={() => resetCircuitMut.mutate(st.domain)}
+                    className="mp-touch-target shrink-0"
+                  >
                     解除
                   </Button>
                 </div>
@@ -505,10 +695,31 @@ export function SiteSettingsTab({
           )}
         </div>
       </section>
+
+      {/* 吸底未保存更改条（唯一 primary 主保存按钮） */}
+      <UnsavedChangesBar
+        visible={isDirty}
+        count={totalDirtyCount}
+        saving={savingAny}
+        onSave={() => saveAllDirtyMut.mutate()}
+        onDiscard={handleDiscardAll}
+      />
+
+      {/* 路由 / 切 Tab 未保存护栏弹窗 */}
+      {guardDialog}
+
+      {/* 「全部解除」熔断二次确认 */}
+      <ConfirmDialog
+        open={resetAllConfirmOpen}
+        onOpenChange={setResetAllConfirmOpen}
+        title="解除全部站点熔断？"
+        description={`将清空当前 ${circuitSites.length} 个异常/熔断站点的连续失败计数与熔断保护锁，站点会立即恢复参与搜索与订阅。`}
+        confirmText="确认解除"
+        cancelText="取消"
+        tone="danger"
+        loading={resetCircuitMut.isPending}
+        onConfirm={() => resetCircuitMut.mutate(undefined)}
+      />
     </div>
   )
-}
-
-function useMemoSpec<T extends { site: string }>(list: T[], key: string): T | null {
-  return list.find(s => s.site === key) || null
 }

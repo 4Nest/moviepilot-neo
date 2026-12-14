@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
-import { Film, Search, User } from 'lucide-react'
+import { AlertTriangle, ArrowLeft, Film, RefreshCw, Search, User } from 'lucide-react'
 import {
   Badge,
   Button,
@@ -11,12 +11,14 @@ import {
   ProgressiveGrid,
   QueryErrorState,
   Skeleton,
+  cn,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import { formatDepartmentLabel } from '@/lib/displayLabels'
 import { resolveMediaImageUrl } from '@/lib/mediaImage'
 import type { PersonItem, SubscribeItem } from '@/lib/api/types'
 import { SubscribeFormDialog } from '@/features/subscribe/SubscribeFormDialog'
+import { useUIStore } from '@/stores/uiStore'
 import {
   type ExtendedMediaItem,
   MediaCard,
@@ -70,6 +72,7 @@ function getBrowseItemIdentity(item: BrowseMediaItem | PersonItem, isPerson: boo
  * 1:1 复刻旧版 `PersonCard.vue` 的 2:3 肖像卡片（用于人物搜索结果页）。
  */
 function BrowsePersonCard({ person, fallbackSource }: { person: PersonItem; fallbackSource: MediaBrowseSource }) {
+  const privacyMode = useUIStore(s => s.privacyMode)
   const [imgFailed, setImgFailed] = useState(false)
   const personSource = person.source || fallbackSource
   const targetId = person.id ?? person.name ?? ''
@@ -86,28 +89,31 @@ function BrowsePersonCard({ person, fallbackSource }: { person: PersonItem; fall
         {avatarUrl && !imgFailed ? (
           <img
             src={avatarUrl}
-            alt={name}
+            alt={privacyMode ? '人物头像' : name}
             loading="lazy"
             referrerPolicy="no-referrer"
             onError={() => setImgFailed(true)}
-            className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.035]"
+            className="mp-privacy-media w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.035]"
           />
         ) : (
           <div className="flex flex-col items-center gap-1.5 text-[var(--fg-muted)]">
             <User className="h-9 w-9 opacity-50" />
-            <span className="text-xs font-semibold">{name.slice(0, 2)}</span>
+            <span className="text-xs font-semibold mp-privacy">{name.slice(0, 2)}</span>
           </div>
         )}
       </div>
       <div className="mt-2 px-0.5 text-center">
         <div
-          title={name}
-          className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate group-hover:text-[var(--accent-text)] transition-colors"
+          title={privacyMode ? undefined : name}
+          className="mp-privacy text-[13.5px] font-semibold text-[var(--fg-primary)] truncate group-hover:text-[var(--accent-text)] transition-colors"
         >
           {name}
         </div>
         {subtitle && (
-          <div title={subtitle} className="mt-0.5 text-[11.5px] text-[var(--fg-muted)] truncate">
+          <div
+            title={privacyMode ? undefined : subtitle}
+            className="mp-privacy mt-0.5 text-[11px] text-[var(--fg-muted)] truncate"
+          >
             {subtitle}
           </div>
         )}
@@ -126,6 +132,7 @@ export default function MediaBrowsePage() {
   const { '*': splat = '' } = useParams()
   const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
+  const privacyMode = useUIStore(s => s.privacyMode)
 
   const title = (searchParams.get('title') || searchParams.get('keyword') || searchParams.get('q') || '').trim()
   const searchType = normalizeBrowseType(searchParams.get('type'))
@@ -227,32 +234,54 @@ export default function MediaBrowsePage() {
 
   const headingSuffix =
     searchType === 'person' ? '人物搜索' : searchType === 'collection' ? '合集搜索' : '搜索结果'
-  const headingTitle = title ? `“${title}” · ${headingSuffix}` : '影视搜索'
+  const headingTitle = isMediaSearchRoute
+    ? title
+      ? `“${title}” · ${headingSuffix}`
+      : '影视搜索'
+    : title || '推荐榜单'
   const fallbackCardSource = source === 'themoviedb' ? 'tmdb' : source
   const loadedPageCount = listQuery.data?.pages.length || 1
   const hasMore = Boolean(listQuery.hasNextPage)
 
   return (
     <div className="space-y-4">
-      {/* 顶栏数据源 HeaderTab + 右侧「直搜站点资源」快捷按钮 */}
-      <HeaderTab
-        items={BROWSE_SOURCE_TABS}
-        value={source}
-        onChange={handleSourceChange}
-        append={
-          title ? (
-            <Button size="sm" variant="secondary" onClick={goDirectSiteSearch}>
-              <Search className="h-3.5 w-3.5" />
-              <span>直搜站点资源</span>
-            </Button>
-          ) : undefined
-        }
-      />
+      {/* 仅在搜索路由渲染数据源切换 HeaderTab；榜单「更多」路由不展示无关切源栏 */}
+      {isMediaSearchRoute && (
+        <HeaderTab
+          items={BROWSE_SOURCE_TABS}
+          value={source}
+          onChange={handleSourceChange}
+          append={
+            title ? (
+              <Button size="sm" variant="secondary" onClick={goDirectSiteSearch}>
+                <Search className="h-3.5 w-3.5" />
+                <span>直搜站点资源</span>
+              </Button>
+            ) : undefined
+          }
+        />
+      )}
 
-      {/* 简洁标题行 + 结果数徽章 */}
+      {/* 简洁标题行 + 结果数徽章（榜单路由展示榜单名与返回推荐入口） */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex items-center gap-2.5 min-w-0">
-          <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-7 truncate">
+          {!isMediaSearchRoute && (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => navigate('/recommend')}
+              className="mp-touch-target shrink-0"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>返回推荐</span>
+            </Button>
+          )}
+          <h1
+            className={cn(
+              'text-[20px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)] leading-7 truncate',
+              isMediaSearchRoute && title && 'mp-privacy',
+            )}
+          >
             {headingTitle}
           </h1>
           {!listQuery.isLoading && accumulated.length > 0 && (
@@ -279,7 +308,7 @@ export default function MediaBrowsePage() {
             <Skeleton key={idx} className="aspect-[2/3] w-full rounded-[12px]" />
           ))}
         </ProgressiveGrid>
-      ) : listQuery.isError ? (
+      ) : listQuery.isError && accumulated.length === 0 ? (
         <QueryErrorState
           title="加载影视列表失败"
           error={listQuery.error}
@@ -289,13 +318,26 @@ export default function MediaBrowsePage() {
       ) : accumulated.length === 0 ? (
         <EmptyState
           icon={isPersonMode ? <User className="h-8 w-8" /> : <Film className="h-8 w-8" />}
-          title="未找到匹配的影视条目"
-          description={`在当前数据源下暂未查到与“${title}”相关的${searchType === 'person' ? '人物' : searchType === 'collection' ? '合集' : '影视'}，可切换上方数据源或直接检索站点资源。`}
+          title={isMediaSearchRoute ? '未找到匹配的影视条目' : '该榜单暂无可展示内容'}
+          description={
+            isMediaSearchRoute
+              ? privacyMode
+                ? `在当前数据源下暂未查到相关${searchType === 'person' ? '人物' : searchType === 'collection' ? '合集' : '影视'}，可切换上方数据源或直接检索站点资源。`
+                : `在当前数据源下暂未查到与“${title}”相关的${searchType === 'person' ? '人物' : searchType === 'collection' ? '合集' : '影视'}，可切换上方数据源或直接检索站点资源。`
+              : '当前推荐榜单暂无返回条目，可返回推荐页查看其他榜单。'
+          }
           action={
-            <Button variant="primary" size="sm" onClick={goDirectSiteSearch}>
-              <Search className="h-3.5 w-3.5" />
-              直搜站点资源
-            </Button>
+            isMediaSearchRoute ? (
+              <Button variant="primary" size="sm" onClick={goDirectSiteSearch}>
+                <Search className="h-3.5 w-3.5" />
+                直搜站点资源
+              </Button>
+            ) : (
+              <Button variant="secondary" size="sm" onClick={() => navigate('/recommend')}>
+                <ArrowLeft className="h-3.5 w-3.5" />
+                返回推荐
+              </Button>
+            )
           }
         />
       ) : (
@@ -336,15 +378,39 @@ export default function MediaBrowsePage() {
                 ))}
           </ProgressiveGrid>
 
-          <InfiniteScrollSentinel
-            hasMore={hasMore}
-            isLoadingMore={listQuery.isFetchingNextPage}
-            onLoadMore={() => {
-              void listQuery.fetchNextPage()
-            }}
-            loadedCount={accumulated.length}
-            nextPageNumber={loadedPageCount + 1}
-          />
+          {listQuery.isFetchNextPageError ? (
+            <div className="mp-well px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs">
+              <span className="inline-flex items-center gap-1.5 text-[var(--status-err)] min-w-0">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">
+                  加载第 {loadedPageCount + 1} 页失败：
+                  {listQuery.error instanceof Error && listQuery.error.message
+                    ? listQuery.error.message
+                    : '网络请求异常'}
+                </span>
+              </span>
+              <Button
+                size="xs"
+                variant="secondary"
+                loading={listQuery.isFetchingNextPage}
+                onClick={() => void listQuery.fetchNextPage()}
+                className="shrink-0"
+              >
+                {!listQuery.isFetchingNextPage && <RefreshCw className="h-3 w-3" />}
+                重试翻页
+              </Button>
+            </div>
+          ) : (
+            <InfiniteScrollSentinel
+              hasMore={hasMore}
+              isLoadingMore={listQuery.isFetchingNextPage}
+              onLoadMore={() => {
+                void listQuery.fetchNextPage()
+              }}
+              loadedCount={accumulated.length}
+              nextPageNumber={loadedPageCount + 1}
+            />
+          )}
         </>
       )}
 

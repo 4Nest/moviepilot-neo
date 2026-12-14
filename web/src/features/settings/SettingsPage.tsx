@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
+import React, { Suspense, lazy, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -12,9 +12,9 @@ import {
   Bot,
   Check,
   CheckCircle2,
+  ChevronDown,
   Clock,
   Cloud,
-  Copy,
   Download,
   FileCode2,
   FolderCog,
@@ -39,17 +39,25 @@ import {
   Swords,
   Tv,
   Upload,
+  Wrench,
   X,
 } from 'lucide-react'
 import {
   Badge,
   Button,
+  ConfirmDialog,
   DangerConfirmDialog,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
   HeaderTab,
   Input,
   Label,
   NumberInput,
   ProgressiveGrid,
+  SegmentedControl,
   Select,
   StatusDot,
   Switch,
@@ -64,7 +72,6 @@ import {
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
-import { copyTextToClipboard } from '@/lib/clipboard'
 import type { StorageStat } from '@/lib/api/types'
 import {
   LEGACY_MODULE_TO_SECTION,
@@ -177,6 +184,17 @@ const VALID_TABS = new Set<string>(SETTING_TABS.map(t => t.id))
 
 function asArray<T = any>(v: unknown): T[] {
   return Array.isArray(v) ? (v as T[]) : []
+}
+
+/** 为可拖拽/可排序列表生成不依赖索引位置的稳定唯一 React key */
+function buildStableListKeys<T>(items: T[], getBase: (item: T) => string): string[] {
+  const counts = new Map<string, number>()
+  return items.map(item => {
+    const raw = getBase(item).trim() || 'item'
+    const seen = (counts.get(raw) || 0) + 1
+    counts.set(raw, seen)
+    return seen === 1 ? raw : `${raw}#${seen}`
+  })
 }
 
 const TAB_ICONS: Record<SettingTabId, React.ReactNode> = {
@@ -488,11 +506,11 @@ function OrderedRuleGroupPicker({
   const allSelected = allOptions.length > 0 && unselectedOptions.length === 0
 
   return (
-    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-recessed)]/55 overflow-hidden">
+    <div className="mp-well rounded-xl overflow-hidden">
       {/* 顶栏：标题 + 计数 + 极简批量操作 */}
-      <div className="px-3.5 py-2.5 flex items-center justify-between gap-2 border-b border-[var(--border-subtle)]">
+      <div className="px-3.5 py-2.5 flex items-center justify-between gap-2 border-b border-[var(--mp-hairline)]">
         <div className="flex items-center gap-1.5 min-w-0">
-          <Label className="mb-0 truncate">{label}</Label>
+          <div className="block text-xs font-medium text-[var(--fg-secondary)] mb-0 truncate">{label}</div>
           {help && <FieldHelpTip label={label} summary={help.summary} recommended={help.recommended} />}
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -580,7 +598,7 @@ function OrderedRuleGroupPicker({
                   {name}
                 </span>
                 {meta?.isPreFilter ? (
-                  <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-[var(--accent-soft)] text-[var(--accent-text)] shrink-0">
+                  <span className="px-1.5 py-0.5 rounded text-[11px] font-medium bg-[var(--accent-soft)] text-[var(--accent-text)] shrink-0">
                     前置
                   </span>
                 ) : meta?.scopeLabel && meta.scopeLabel !== name ? (
@@ -601,7 +619,7 @@ function OrderedRuleGroupPicker({
                         onClick={() => moveItem(idx, -1)}
                         title={`上移「${name}」优先级`}
                         aria-label={`上移 ${name}`}
-                        className="h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--bg-surface)] disabled:opacity-25 disabled:pointer-events-none cursor-pointer transition-colors"
+                        className="mp-touch-target h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--bg-surface)] disabled:opacity-25 disabled:pointer-events-none cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40"
                       >
                         <ArrowUp className="h-3 w-3" />
                       </button>
@@ -611,7 +629,7 @@ function OrderedRuleGroupPicker({
                         onClick={() => moveItem(idx, 1)}
                         title={`下移「${name}」优先级`}
                         aria-label={`下移 ${name}`}
-                        className="h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--bg-surface)] disabled:opacity-25 disabled:pointer-events-none cursor-pointer transition-colors"
+                        className="mp-touch-target h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--bg-surface)] disabled:opacity-25 disabled:pointer-events-none cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40"
                       >
                         <ArrowDown className="h-3 w-3" />
                       </button>
@@ -622,7 +640,7 @@ function OrderedRuleGroupPicker({
                     onClick={() => removeItem(name)}
                     title={`移出「${name}」`}
                     aria-label={`移出 ${name}`}
-                    className="h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--status-err)] hover:bg-[var(--bg-surface)] cursor-pointer transition-colors"
+                    className="mp-touch-target h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--status-err)] hover:bg-[var(--bg-surface)] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40"
                   >
                     <X className="h-3 w-3" />
                   </button>
@@ -637,7 +655,7 @@ function OrderedRuleGroupPicker({
 
       {/* 待添加区：仅当存在未选规则组时出现，全选时完全收起 */}
       {unselectedOptions.length > 0 && (
-        <div className="px-3 py-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)]/45">
+        <div className="px-3 py-2 border-t border-[var(--mp-hairline)] bg-[var(--bg-surface)]/45">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="text-[11px] text-[var(--fg-muted)] mr-0.5 shrink-0">添加：</span>
             {unselectedOptions.map(name => (
@@ -645,7 +663,7 @@ function OrderedRuleGroupPicker({
                 key={name}
                 type="button"
                 onClick={() => addItem(name)}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11.5px] font-medium bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] border border-[var(--border-subtle)] transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] transition-colors cursor-pointer"
               >
                 <Plus className="h-3 w-3 text-[var(--fg-muted)]" />
                 <span>{name}</span>
@@ -659,6 +677,7 @@ function OrderedRuleGroupPicker({
 }
 
 export default function SettingsPage() {
+  const idPrefix = useId()
   const queryClient = useQueryClient()
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -676,9 +695,13 @@ export default function SettingsPage() {
   // 全局配置搜索跳板状态
   const [jumpQuery, setJumpQuery] = useState('')
   const [jumpOpen, setJumpOpen] = useState(false)
+  const [jumpHighlightIdx, setJumpHighlightIdx] = useState(0)
   const [pulseSectionId, setPulseSectionId] = useState<string | null>(null)
   const pulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const searchBoxRef = useRef<HTMLDivElement | null>(null)
+  const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const jumpOptionRefs = useRef<Array<HTMLButtonElement | null>>([])
+  const [confirmRegenTokenOpen, setConfirmRegenTokenOpen] = useState(false)
 
   // 弹窗状态
   const [advancedModal, setAdvancedModal] = useState<{ open: boolean; tab: AdvancedSettingTabId }>({
@@ -814,17 +837,15 @@ export default function SettingsPage() {
 
   const handleTabChange = (nextTab: string) => {
     if (nextTab === activeTab) return
-    confirmLeave(() => {
-      resetDirtyToBaseline()
-      const tab = nextTab as SettingTabId
-      setActiveTab(tab)
-      setSearchParams({ tab }, { replace: true })
-    })
+    const tab = nextTab as SettingTabId
+    setActiveTab(tab)
+    setSearchParams({ tab }, { replace: true })
   }
 
   const handleJumpSelect = (entry: SettingJumpEntry) => {
     setJumpOpen(false)
     setJumpQuery('')
+    setJumpHighlightIdx(0)
     const executeJump = (resetDirty = false) => {
       if (resetDirty) resetDirtyToBaseline()
       if (entry.externalPath) {
@@ -856,7 +877,7 @@ export default function SettingsPage() {
       triggerScrollPulse(entry.sectionId)
     }
 
-    if (entry.externalPath || entry.id === 'sec-cloud-u115' || entry.id === 'sec-cloud-upload-policy' || entry.tab !== activeTab) {
+    if (entry.externalPath || entry.id === 'sec-cloud-u115' || entry.id === 'sec-cloud-upload-policy') {
       confirmLeave(() => executeJump(true))
       return
     }
@@ -1231,13 +1252,15 @@ export default function SettingsPage() {
   useEffect(() => {
     const env = envQ.data || {}
     const extraPatch: Record<string, any> = {}
-    if (env.APP_DOMAIN) extraPatch.app_domain = String(env.APP_DOMAIN)
-    if (env.API_TOKEN) extraPatch.api_token = String(env.API_TOKEN)
-    if (env.GITHUB_TOKEN) extraPatch.github_token = String(env.GITHUB_TOKEN)
-    if (env.SEARCH_SOURCE) extraPatch.search_source = String(env.SEARCH_SOURCE)
-    if (env.SCRAP_SOURCE) extraPatch.scrap_source = String(env.SCRAP_SOURCE)
-    if (env.SUBSCRIBE_MODE) extraPatch.subscribe_mode = String(env.SUBSCRIBE_MODE)
-    if (env.SUBSCRIBE_RSS_INTERVAL) extraPatch.subscribe_rss_interval = Number(env.SUBSCRIBE_RSS_INTERVAL)
+    if (env.APP_DOMAIN !== undefined && env.APP_DOMAIN !== null) extraPatch.app_domain = String(env.APP_DOMAIN)
+    if (env.API_TOKEN !== undefined && env.API_TOKEN !== null) extraPatch.api_token = String(env.API_TOKEN)
+    if (env.GITHUB_TOKEN !== undefined && env.GITHUB_TOKEN !== null) extraPatch.github_token = String(env.GITHUB_TOKEN)
+    if (env.SEARCH_SOURCE !== undefined && env.SEARCH_SOURCE !== null) extraPatch.search_source = String(env.SEARCH_SOURCE)
+    if (env.SCRAP_SOURCE !== undefined && env.SCRAP_SOURCE !== null) extraPatch.scrap_source = String(env.SCRAP_SOURCE)
+    if (env.SUBSCRIBE_MODE !== undefined && env.SUBSCRIBE_MODE !== null) extraPatch.subscribe_mode = String(env.SUBSCRIBE_MODE)
+    if (env.SUBSCRIBE_RSS_INTERVAL !== undefined && env.SUBSCRIBE_RSS_INTERVAL !== null && env.SUBSCRIBE_RSS_INTERVAL !== '') {
+      extraPatch.subscribe_rss_interval = Number(env.SUBSCRIBE_RSS_INTERVAL)
+    }
     if (typeof env.MESSAGER_TIME_RANGE === 'string' && env.MESSAGER_TIME_RANGE.includes('-')) {
       const [s, e] = env.MESSAGER_TIME_RANGE.split('-')
       if (s?.trim()) extraPatch.notify_start_time = s.trim()
@@ -1370,7 +1393,67 @@ export default function SettingsPage() {
     }
   }, [bundleValues, failedKeySet, hydrated.patch])
 
-  // ==================== 统一手动保存脏状态追踪 + 未保存护栏 ====================
+  // ==================== 统一手动保存脏状态追踪 + DirectoryCard 脏态汇总 + 未保存护栏 ====================
+
+  const [dirtyDirDrafts, setDirtyDirDrafts] = useState<Record<string, TransferDirectoryConf>>({})
+  const [dirResetVersion, setDirResetVersion] = useState(0)
+
+  const directoryStableKeys = useMemo(
+    () =>
+      buildStableListKeys(
+        directories,
+        d => `${d.name || 'dir'}:${d.storage || 'local'}:${d.download_path || ''}:${d.library_storage || 'local'}:${d.library_path || ''}`,
+      ),
+    [directories],
+  )
+  const downloaderStableKeys = useMemo(
+    () => buildStableListKeys(downloaders, d => `${d.type || 'dl'}:${d.name || ''}:${d.config?.host || ''}`),
+    [downloaders],
+  )
+  const mediaServerStableKeys = useMemo(
+    () => buildStableListKeys(mediaServers, m => `${m.type || 'ms'}:${m.name || ''}:${m.config?.host || ''}`),
+    [mediaServers],
+  )
+  const storageStableKeys = useMemo(
+    () =>
+      buildStableListKeys(
+        storages,
+        s => `${s.type || 'st'}:${s.name || ''}:${s.config?.path || s.config?.host || ''}`,
+      ),
+    [storages],
+  )
+  const filterProfileStableKeys = useMemo(
+    () => buildStableListKeys(filterProfiles, p => `${p.name || ''}:${p.media_type || ''}:${p.is_pre_filter ? 'pre' : 'main'}`),
+    [filterProfiles],
+  )
+  const notificationStableKeys = useMemo(
+    () => buildStableListKeys(notifications, c => `${c.type || 'notif'}:${c.name || ''}`),
+    [notifications],
+  )
+
+  useEffect(() => {
+    const validKeys = new Set(directoryStableKeys)
+    setDirtyDirDrafts(prev => {
+      const entries = Object.entries(prev).filter(([k]) => validKeys.has(k))
+      if (entries.length === Object.keys(prev).length) return prev
+      return Object.fromEntries(entries)
+    })
+  }, [directoryStableKeys])
+
+  const handleDirectoryDirtyChange = useCallback((dirKey: string, dirty: boolean, draft: TransferDirectoryConf) => {
+    setDirtyDirDrafts(prev => {
+      if (!dirty) {
+        if (!(dirKey in prev)) return prev
+        const next = { ...prev }
+        delete next[dirKey]
+        return next
+      }
+      if (prev[dirKey] && JSON.stringify(prev[dirKey]) === JSON.stringify(draft)) return prev
+      return { ...prev, [dirKey]: draft }
+    })
+  }, [])
+
+  const dirtyDirectoryCount = Object.keys(dirtyDirDrafts).length
 
   const currentSnapshot = useMemo(
     () =>
@@ -1384,7 +1467,7 @@ export default function SettingsPage() {
     [cfg, searchFilterRuleGroups, torrentPriority, subscribeFilterRuleGroups, bestVersionFilterRuleGroups],
   )
 
-  const { dirtyFlags, dirtyCount } = useMemo(() => {
+  const { dirtyFlags, sectionDirtyCounts, snapshotDirtyCount } = useMemo(() => {
     const flags: Record<keyof typeof SECTION_SNAPSHOT_KEYS, boolean> = {
       basic: false,
       tslm: false,
@@ -1394,18 +1477,42 @@ export default function SettingsPage() {
       subscribe: false,
       notifSchedule: false,
     }
-    let count = 0
+    const counts: Record<keyof typeof SECTION_SNAPSHOT_KEYS, number> = {
+      basic: 0,
+      tslm: 0,
+      mediaservers: 0,
+      organize: 0,
+      search: 0,
+      subscribe: 0,
+      notifSchedule: 0,
+    }
+    let total = 0
     ;(Object.keys(SECTION_SNAPSHOT_KEYS) as Array<keyof typeof SECTION_SNAPSHOT_KEYS>).forEach(sec => {
       for (const field of SECTION_SNAPSHOT_KEYS[sec]) {
         if (!isSnapshotFieldEqual(currentSnapshot[field], baseline[field])) {
           flags[sec] = true
-          count += 1
+          counts[sec] += 1
+          total += 1
         }
       }
     })
-    return { dirtyFlags: flags, dirtyCount: count }
+    return { dirtyFlags: flags, sectionDirtyCounts: counts, snapshotDirtyCount: total }
   }, [currentSnapshot, baseline])
 
+  const dirtyCountByTab = useMemo<Record<SettingTabId, number>>(
+    () => ({
+      system: sectionDirtyCounts.basic + sectionDirtyCounts.tslm + sectionDirtyCounts.mediaservers,
+      directory: sectionDirtyCounts.organize + dirtyDirectoryCount,
+      rule: 0,
+      search: sectionDirtyCounts.search,
+      subscribe: sectionDirtyCounts.subscribe,
+      notification: sectionDirtyCounts.notifSchedule,
+      service: 0,
+    }),
+    [sectionDirtyCounts, dirtyDirectoryCount],
+  )
+
+  const dirtyCount = snapshotDirtyCount + dirtyDirectoryCount
   const isDirty = dirtyCount > 0
   const { confirmLeave, guardDialog } = useUnsavedGuard(isDirty, { count: dirtyCount })
 
@@ -1689,6 +1796,10 @@ export default function SettingsPage() {
 
   const handleDiscardAll = () => {
     resetDirtyToBaseline()
+    if (dirtyDirectoryCount > 0) {
+      setDirtyDirDrafts({})
+      setDirResetVersion(v => v + 1)
+    }
     toast.info('已放弃未保存更改')
   }
 
@@ -1701,6 +1812,23 @@ export default function SettingsPage() {
     if (dirtyFlags.search) tasks.push(saveSearchSection(true))
     if (dirtyFlags.subscribe) tasks.push(saveSubscribeSection(true))
     if (dirtyFlags.notifSchedule) tasks.push(saveNotifScheduleSection(true))
+    if (dirtyDirectoryCount > 0) {
+      const mergedDirs = directories.map((d, i) => {
+        const key = directoryStableKeys[i]
+        const dirtyDraft = key ? dirtyDirDrafts[key] : undefined
+        return dirtyDraft ? { ...dirtyDraft, priority: i } : { ...d, priority: i }
+      })
+      tasks.push(
+        persistSettingKey('Directories', mergedDirs, '').then(ok => {
+          if (ok) {
+            setDirectories(mergedDirs)
+            setNewlyAddedDirIdx(null)
+            setDirtyDirDrafts({})
+          }
+          return ok
+        }),
+      )
+    }
     if (tasks.length === 0) return
     setSavingSection('all')
     try {
@@ -1713,7 +1841,34 @@ export default function SettingsPage() {
     }
   }
 
-  // 通用原生 HTML5 拖拽排序构建器（乐观重排 + 即时落库 + 失败自动回滚）
+  const handleSaveAllDirtyRef = useRef(handleSaveAllDirty)
+  handleSaveAllDirtyRef.current = handleSaveAllDirty
+
+  // 全局 Cmd/Ctrl+S 跨 Tab 一键保存 + `/` 呼出全局配置搜索跳板
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 's') {
+        if (!isDirty || savingSection === 'all') return
+        if (document.querySelector('[role="dialog"]')) return
+        e.preventDefault()
+        void handleSaveAllDirtyRef.current()
+        return
+      }
+      if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        const target = e.target as HTMLElement | null
+        const tag = target?.tagName?.toLowerCase()
+        if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable) return
+        if (document.querySelector('[role="dialog"]')) return
+        e.preventDefault()
+        searchInputRef.current?.focus()
+        setJumpOpen(true)
+      }
+    }
+    window.addEventListener('keydown', onGlobalKeyDown)
+    return () => window.removeEventListener('keydown', onGlobalKeyDown)
+  }, [isDirty, savingSection])
+
+  // 通用原生 HTML5 拖拽与键盘/触控上移下移排序构建器（乐观重排 + 即时落库 + 失败自动回滚）
   const buildDragProps = <T,>(
     group: string,
     index: number,
@@ -1724,8 +1879,26 @@ export default function SettingsPage() {
     transform?: (next: T[]) => T[],
   ): CardDragProps => {
     const canDrag = list.length > 1
+    const moveToIndex = (fromIdx: number, toIdx: number) => {
+      if (!canDrag || fromIdx < 0 || toIdx < 0 || toIdx >= list.length || fromIdx === toIdx) return
+      const snapshot = [...list]
+      const reordered = [...snapshot]
+      const [moved] = reordered.splice(fromIdx, 1)
+      reordered.splice(toIdx, 0, moved)
+      const finalList = transform ? transform(reordered) : reordered
+      setter(finalList)
+      void persistSettingKey(settingKey, finalList, `${label}排序已保存`).then(ok => {
+        if (!ok) {
+          setter(snapshot)
+        }
+      })
+    }
     return {
       draggable: canDrag,
+      canMoveUp: canDrag && index > 0,
+      canMoveDown: canDrag && index < list.length - 1,
+      onMoveUp: () => moveToIndex(index, index - 1),
+      onMoveDown: () => moveToIndex(index, index + 1),
       isDragging: cardDrag?.group === group && cardDrag.fromIndex === index,
       isDragOver: cardDrag?.group === group && cardDrag.overIndex === index && cardDrag.fromIndex !== index,
       onDragStart: e => {
@@ -1752,18 +1925,7 @@ export default function SettingsPage() {
         e.preventDefault()
         const fromIdx = cardDrag?.group === group ? cardDrag.fromIndex : -1
         setCardDrag(null)
-        if (!canDrag || fromIdx < 0 || fromIdx === index) return
-        const snapshot = [...list]
-        const reordered = [...snapshot]
-        const [moved] = reordered.splice(fromIdx, 1)
-        reordered.splice(index, 0, moved)
-        const finalList = transform ? transform(reordered) : reordered
-        setter(finalList)
-        void persistSettingKey(settingKey, finalList, `${label}排序已保存`).then(ok => {
-          if (!ok) {
-            setter(snapshot)
-          }
-        })
+        moveToIndex(fromIdx, index)
       },
       onDragEnd: () => {
         setCardDrag(null)
@@ -1983,15 +2145,28 @@ export default function SettingsPage() {
     })
   }
 
-  // 目录 CRUD
-  const handleSaveDirectoryAt = async (idx: number, nextDir: TransferDirectoryConf) => {
+  // 目录 CRUD（返回真实保存结果，失败保持 DirectoryCard 展开与草稿完好）
+  const handleSaveDirectoryAt = async (
+    idx: number,
+    nextDir: TransferDirectoryConf,
+    dirKey?: string,
+  ): Promise<boolean> => {
     const nextList = [...directories]
     nextList[idx] = { ...nextDir, priority: idx }
     const ok = await persistSettingKey('Directories', nextList, `已保存目录 ${nextDir.name}`, `dir-${idx}`)
     if (ok) {
       setDirectories(nextList)
       setNewlyAddedDirIdx(null)
+      if (dirKey) {
+        setDirtyDirDrafts(prev => {
+          if (!(dirKey in prev)) return prev
+          const next = { ...prev }
+          delete next[dirKey]
+          return next
+        })
+      }
     }
+    return ok
   }
 
   const handleAddDirectory = () => {
@@ -2392,18 +2567,31 @@ export default function SettingsPage() {
     toast.info('已生成新 API Token，请点击保存生效')
   }
 
-  // 搜索跳板命中结果
+  // 搜索跳板命中结果 + 高亮索引越界归零
   const jumpHits = useMemo(() => searchSettingJumpEntries(jumpQuery), [jumpQuery])
+  const showJumpList = jumpOpen && jumpQuery.trim().length > 0
+  const jumpListboxId = `${idPrefix}-jump-listbox`
 
-  // HeaderTab 7 分组配置
+  useEffect(() => {
+    setJumpHighlightIdx(0)
+  }, [jumpQuery])
+
+  useEffect(() => {
+    if (!showJumpList || jumpHits.length === 0) return
+    const el = jumpOptionRefs.current[jumpHighlightIdx]
+    el?.scrollIntoView?.({ block: 'nearest' })
+  }, [showJumpList, jumpHighlightIdx, jumpHits.length])
+
+  // HeaderTab 7 分组配置（带跨 Tab 未保存计数角标）
   const headerTabItems: HeaderTabItem[] = useMemo(
     () =>
       SETTING_TABS.map(t => ({
         value: t.id,
         label: t.label,
         icon: TAB_ICONS[t.id],
+        badge: dirtyCountByTab[t.id] > 0 ? dirtyCountByTab[t.id] : undefined,
       })),
-    [],
+    [dirtyCountByTab],
   )
 
   const ruleGroupNames = useMemo(() => filterProfiles.map(p => p.name).filter(Boolean), [filterProfiles])
@@ -2431,70 +2619,132 @@ export default function SettingsPage() {
     return map
   }, [filterProfiles])
 
-  // 全局配置搜索跳板框（挂载于 HeaderTab 右侧 append，高 32px；移动端占满整行不截断）
+  // 全局配置搜索跳板框（挂载于 HeaderTab 右侧 append，高 32px；支持 / 呼出、方向键高亮、Enter 跳转与 Esc 关闭）
+  const activeJumpOptionId =
+    showJumpList && jumpHits[jumpHighlightIdx] ? `${jumpListboxId}-opt-${jumpHits[jumpHighlightIdx].id}` : undefined
+
   const searchJumpAppend = (
     <div ref={searchBoxRef} className="relative w-full sm:w-60">
       <Search className="h-3.5 w-3.5 text-[var(--fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
       <input
+        ref={searchInputRef}
         type="text"
+        role="combobox"
+        aria-expanded={showJumpList}
+        aria-controls={jumpListboxId}
+        aria-autocomplete="list"
+        aria-activedescendant={activeJumpOptionId}
         value={jumpQuery}
         onFocus={() => setJumpOpen(true)}
         onChange={e => {
           setJumpQuery(e.target.value)
           setJumpOpen(true)
+          setJumpHighlightIdx(0)
+        }}
+        onKeyDown={e => {
+          if (e.key === 'ArrowDown') {
+            if (jumpHits.length === 0) return
+            e.preventDefault()
+            setJumpOpen(true)
+            setJumpHighlightIdx(prev => (prev + 1) % jumpHits.length)
+          } else if (e.key === 'ArrowUp') {
+            if (jumpHits.length === 0) return
+            e.preventDefault()
+            setJumpOpen(true)
+            setJumpHighlightIdx(prev => (prev - 1 + jumpHits.length) % jumpHits.length)
+          } else if (e.key === 'Enter') {
+            if (showJumpList && jumpHits[jumpHighlightIdx]) {
+              e.preventDefault()
+              handleJumpSelect(jumpHits[jumpHighlightIdx])
+            }
+          } else if (e.key === 'Escape') {
+            e.preventDefault()
+            if (jumpOpen) {
+              setJumpOpen(false)
+            } else if (jumpQuery) {
+              setJumpQuery('')
+            }
+            searchInputRef.current?.blur()
+          }
         }}
         placeholder="搜索配置项或环境变量名..."
         aria-label="全局配置搜索跳板"
-        className="h-8 w-full rounded-lg bg-[var(--surface-recessed)] hover:bg-[var(--tile-hover-bg)] focus:bg-[var(--bg-surface)] border border-transparent focus:border-[var(--accent-primary)] pl-8 pr-7 text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] outline-none transition-colors"
+        className="h-8 w-full rounded-lg bg-[var(--surface-recessed)] hover:bg-[var(--tile-hover-bg)] focus:bg-[var(--bg-surface)] border border-transparent focus:border-[var(--accent-primary)] pl-8 pr-8 text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] outline-none transition-colors"
       />
-      {jumpQuery && (
+      {jumpQuery ? (
         <button
           type="button"
           onClick={() => {
             setJumpQuery('')
             setJumpOpen(false)
+            setJumpHighlightIdx(0)
           }}
           aria-label="清空配置搜索"
-          className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
+          className="mp-touch-target absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer"
         >
           <X className="h-3.5 w-3.5" />
         </button>
+      ) : (
+        <kbd
+          aria-hidden="true"
+          className="pointer-events-none hidden sm:inline-flex items-center justify-center absolute right-2 top-1/2 -translate-y-1/2 h-5 min-w-5 px-1 rounded bg-[var(--tile-bg)] text-[11px] font-mono text-[var(--fg-muted)]"
+        >
+          /
+        </kbd>
       )}
 
-      {jumpOpen && jumpQuery.trim().length > 0 && (
-        <div className="absolute right-0 top-9.5 z-[var(--z-popover)] w-[min(92vw,380px)] rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] overflow-hidden">
+      {showJumpList && (
+        <div
+          id={jumpListboxId}
+          role="listbox"
+          aria-label="配置搜索候选列表"
+          className="absolute right-0 top-9.5 z-[var(--z-popover)] w-[min(92vw,380px)] rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] overflow-hidden"
+        >
           {jumpHits.length === 0 ? (
             <div className="px-4 py-6 text-center text-xs text-[var(--fg-muted)]">未匹配到配置项或环境变量</div>
           ) : (
             <div className="max-h-80 overflow-y-auto divide-y divide-[var(--mp-hairline)]">
-              {jumpHits.map(entry => (
-                <button
-                  key={entry.id}
-                  type="button"
-                  onClick={() => handleJumpSelect(entry)}
-                  className="w-full px-3.5 py-2.5 text-left hover:bg-[var(--tile-hover-bg)] transition-colors flex items-start justify-between gap-3 cursor-pointer"
-                >
-                  <div className="min-w-0">
-                    <div className="text-[12.5px] font-medium text-[var(--fg-primary)] truncate">{entry.title}</div>
-                    <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] truncate">{entry.subtitle}</div>
-                    {entry.envKeys.length > 0 && (
-                      <div className="mt-1 flex flex-wrap gap-1">
-                        {entry.envKeys.slice(0, 3).map(k => (
-                          <span
-                            key={k}
-                            className="px-1.5 py-0.2 rounded bg-[var(--tile-bg)] font-mono text-[11px] text-[var(--fg-secondary)]"
-                          >
-                            {k}
-                          </span>
-                        ))}
-                      </div>
+              {jumpHits.map((entry, idx) => {
+                const isActive = idx === jumpHighlightIdx
+                return (
+                  <button
+                    key={entry.id}
+                    id={`${jumpListboxId}-opt-${entry.id}`}
+                    ref={el => {
+                      jumpOptionRefs.current[idx] = el
+                    }}
+                    type="button"
+                    role="option"
+                    aria-selected={isActive}
+                    onMouseEnter={() => setJumpHighlightIdx(idx)}
+                    onClick={() => handleJumpSelect(entry)}
+                    className={cn(
+                      'w-full px-3.5 py-2.5 text-left transition-colors flex items-start justify-between gap-3 cursor-pointer',
+                      isActive ? 'bg-[var(--tile-hover-bg)]' : 'hover:bg-[var(--tile-hover-bg)]',
                     )}
-                  </div>
-                  <Badge tone={entry.advancedTab ? 'accent' : 'neutral'} className="shrink-0 mt-0.5">
-                    {entry.advancedTab ? '高级设置' : TAB_LABELS[entry.tab]}
-                  </Badge>
-                </button>
-              ))}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-medium text-[var(--fg-primary)] truncate">{entry.title}</div>
+                      <div className="mt-0.5 text-[11px] text-[var(--fg-muted)] truncate">{entry.subtitle}</div>
+                      {entry.envKeys.length > 0 && (
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {entry.envKeys.slice(0, 3).map(k => (
+                            <span
+                              key={k}
+                              className="px-1.5 py-0.2 rounded bg-[var(--tile-bg)] font-mono text-[11px] text-[var(--fg-secondary)]"
+                            >
+                              {k}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <Badge tone={entry.advancedTab ? 'accent' : 'neutral'} className="shrink-0 mt-0.5">
+                      {entry.advancedTab ? '高级设置' : TAB_LABELS[entry.tab]}
+                    </Badge>
+                  </button>
+                )
+              })}
             </div>
           )}
         </div>
@@ -2569,7 +2819,7 @@ export default function SettingsPage() {
                   </Button>
                   <Button
                     size="sm"
-                    variant="secondary"
+                    variant={dirtyFlags.basic ? 'primary' : 'secondary'}
                     disabled={!dirtyFlags.basic && savingSection !== 'sec-system-basic'}
                     loading={savingSection === 'sec-system-basic'}
                     onClick={() => void saveBasicSection()}
@@ -2604,41 +2854,31 @@ export default function SettingsPage() {
                       recommended="不少于 16 位字符，可点击右侧按钮随机生成"
                     />
                   </div>
-                  <div className="relative">
-                    <KeyRound className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--fg-muted)]" />
-                    <Input
-                      id="setting-api-token"
-                      value={cfg.api_token || ''}
-                      onChange={e => setField('api_token', e.target.value)}
-                      placeholder="不少于 16 位字符"
-                      className="pl-8 pr-16 font-mono text-xs mp-privacy"
-                    />
-                    <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
+                  <SecretInput
+                    id="setting-api-token"
+                    value={cfg.api_token || ''}
+                    onChange={v => setField('api_token', v)}
+                    placeholder="不少于 16 位字符"
+                    leadingIcon={<KeyRound />}
+                    copyLabel="复制 API Token"
+                    extraActions={
                       <button
                         type="button"
                         title="重新生成随机 Token"
                         aria-label="重新生成随机 Token"
-                        onClick={generateRandomApiToken}
-                        className="h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
+                        onClick={() => {
+                          if (String(cfg.api_token || '').trim()) {
+                            setConfirmRegenTokenOpen(true)
+                          } else {
+                            generateRandomApiToken()
+                          }
+                        }}
+                        className="h-6 w-6 mp-touch-target rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40 cursor-pointer transition-colors"
                       >
                         <RefreshCw className="h-3.5 w-3.5" />
                       </button>
-                      <button
-                        type="button"
-                        title="复制 API Token"
-                        aria-label="复制 API Token"
-                        onClick={async () => {
-                          if (!cfg.api_token) return
-                          const ok = await copyTextToClipboard(cfg.api_token)
-                          if (ok) toast.info('已复制到剪贴板')
-                          else toast.error('复制 API Token 失败，请手动选中复制')
-                        }}
-                        className="h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
-                      >
-                        <Copy className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
+                    }
+                  />
                 </div>
                 <div>
                   <div className="flex items-center gap-1 mb-1.5">
@@ -2651,32 +2891,14 @@ export default function SettingsPage() {
                       recommended="不装第三方插件可留空"
                     />
                   </div>
-                  <div className="relative">
-                    <KeyRound className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--fg-muted)]" />
-                    <Input
-                      id="setting-github-token"
-                      value={cfg.github_token || ''}
-                      onChange={e => setField('github_token', e.target.value)}
-                      placeholder="ghp_...（可选）"
-                      className="pl-8 pr-8 font-mono text-xs mp-privacy"
-                    />
-                    {cfg.github_token && (
-                      <button
-                        type="button"
-                        title="复制 GitHub Token"
-                        aria-label="复制 GitHub Token"
-                        onClick={async () => {
-                          if (!cfg.github_token) return
-                          const ok = await copyTextToClipboard(cfg.github_token)
-                          if (ok) toast.info('已复制到剪贴板')
-                          else toast.error('复制 GitHub Token 失败，请手动选中复制')
-                        }}
-                        className="absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
-                      >
-                        <Copy className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
+                  <SecretInput
+                    id="setting-github-token"
+                    value={cfg.github_token || ''}
+                    onChange={v => setField('github_token', v)}
+                    placeholder="ghp_...（可选）"
+                    leadingIcon={<KeyRound />}
+                    copyLabel="复制 GitHub Token"
+                  />
                 </div>
               </div>
             </SettingSectionCard>
@@ -2701,7 +2923,7 @@ export default function SettingsPage() {
                   </Button>
                   <Button
                     size="sm"
-                    variant="secondary"
+                    variant={dirtyFlags.tslm ? 'primary' : 'secondary'}
                     disabled={!dirtyFlags.tslm && savingSection !== 'sec-system-tslm'}
                     loading={savingSection === 'sec-system-tslm'}
                     onClick={() => void saveTslmSection()}
@@ -2720,7 +2942,7 @@ export default function SettingsPage() {
                       value={cfg.tslm_endpoint}
                       onChange={e => setField('tslm_endpoint', e.target.value)}
                       placeholder="http://127.0.0.1:8765"
-                      className="font-mono text-xs"
+                      className="font-mono text-xs mp-privacy"
                     />
                   </div>
                   <div>
@@ -2728,8 +2950,9 @@ export default function SettingsPage() {
                     <SecretInput id="setting-tslm-token" value={cfg.tslm_token} onChange={v => setField('tslm_token', v)} />
                   </div>
                   <div>
-                    <Label>协同模式</Label>
+                    <Label htmlFor={`${idPrefix}-tslm-mode`}>协同模式</Label>
                     <Select
+                      id={`${idPrefix}-tslm-mode`}
                       value={cfg.tslm_mode}
                       onValueChange={v => setField('tslm_mode', v)}
                       options={[
@@ -2803,7 +3026,7 @@ export default function SettingsPage() {
               <ProgressiveGrid minItemWidth={280} gap={12}>
                 {downloaders.map((dl, idx) => (
                   <DownloaderCard
-                    key={`${dl.name}-${idx}`}
+                    key={downloaderStableKeys[idx]}
                     downloader={dl}
                     stats={dl.default ? downloaderStatQ.data || undefined : undefined}
                     testing={testingDlName === dl.name}
@@ -2851,7 +3074,7 @@ export default function SettingsPage() {
                   )}
                   <Button
                     size="sm"
-                    variant="secondary"
+                    variant={dirtyFlags.mediaservers ? 'primary' : 'secondary'}
                     disabled={!dirtyFlags.mediaservers && savingSection !== 'sec-system-mediaservers'}
                     loading={savingSection === 'sec-system-mediaservers'}
                     onClick={() => void saveMediaServerDebounceSection()}
@@ -2865,7 +3088,7 @@ export default function SettingsPage() {
                 <ProgressiveGrid minItemWidth={232} gap={12}>
                   {mediaServers.map((ms, idx) => (
                     <MediaServerCard
-                      key={`${ms.name}-${idx}`}
+                      key={mediaServerStableKeys[idx]}
                       server={ms}
                       refreshing={refreshingMsName === ms.name}
                       dragProps={buildDragProps('mediaServers', idx, mediaServers, setMediaServers, 'MediaServers', '媒体服务器')}
@@ -2955,7 +3178,7 @@ export default function SettingsPage() {
                       : undefined
                 return (
                   <StorageCard
-                    key={`${st.name}-${idx}`}
+                    key={storageStableKeys[idx]}
                     storage={st}
                     usage={usage}
                     account={stType === 'u115' ? storageStatQ.data?.cloud115_account : undefined}
@@ -3002,6 +3225,7 @@ export default function SettingsPage() {
             tone="accent"
             title="目录整理流水线"
             count={directories.length}
+            dirty={dirtyDirectoryCount > 0}
             highlighted={pulseSectionId === 'sec-dir-list'}
             actions={
               <>
@@ -3023,27 +3247,32 @@ export default function SettingsPage() {
               </div>
             ) : (
               <div className="space-y-2.5">
-                {directories.map((dir, idx) => (
-                  <DirectoryCard
-                    key={`${dir.name || 'dir'}-${idx}`}
-                    directory={dir}
-                    index={idx}
-                    storages={storages}
-                    defaultExpanded={newlyAddedDirIdx === idx}
-                    saving={savingSection === `dir-${idx}`}
-                    dragProps={buildDragProps(
-                      'directories',
-                      idx,
-                      directories,
-                      setDirectories,
-                      'Directories',
-                      '整理目录',
-                      next => next.map((d, i) => ({ ...d, priority: i })),
-                    )}
-                    onSave={next => handleSaveDirectoryAt(idx, next)}
-                    onDelete={() => requestDeleteDirectory(idx)}
-                  />
-                ))}
+                {directories.map((dir, idx) => {
+                  const dirKey = directoryStableKeys[idx]
+                  return (
+                    <DirectoryCard
+                      key={dirKey}
+                      directory={dir}
+                      index={idx}
+                      storages={storages}
+                      defaultExpanded={newlyAddedDirIdx === idx}
+                      saving={savingSection === `dir-${idx}`}
+                      resetVersion={dirResetVersion}
+                      dragProps={buildDragProps(
+                        'directories',
+                        idx,
+                        directories,
+                        setDirectories,
+                        'Directories',
+                        '整理目录',
+                        next => next.map((d, i) => ({ ...d, priority: i })),
+                      )}
+                      onDirtyChange={(dirty, draft) => handleDirectoryDirtyChange(dirKey, dirty, draft)}
+                      onSave={next => handleSaveDirectoryAt(idx, next, dirKey)}
+                      onDelete={() => requestDeleteDirectory(idx)}
+                    />
+                  )
+                })}
               </div>
             )}
           </SettingSectionCard>
@@ -3067,7 +3296,7 @@ export default function SettingsPage() {
                 </Button>
                 <Button
                   size="sm"
-                  variant="secondary"
+                  variant={dirtyFlags.organize ? 'primary' : 'secondary'}
                   disabled={!dirtyFlags.organize && savingSection !== 'sec-dir-organize'}
                   loading={savingSection === 'sec-dir-organize'}
                   onClick={() => void saveOrganizeSection()}
@@ -3080,8 +3309,9 @@ export default function SettingsPage() {
             <div className="space-y-4">
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
                 <div>
-                  <Label>刮削数据源</Label>
+                  <Label htmlFor={`${idPrefix}-scrap-source`}>刮削数据源</Label>
                   <Select
+                    id={`${idPrefix}-scrap-source`}
                     value={cfg.scrap_source}
                     onValueChange={v => setField('scrap_source', v)}
                     options={[
@@ -3147,28 +3377,33 @@ export default function SettingsPage() {
             highlighted={pulseSectionId === 'sec-rule-groups'}
             actions={
               <>
-                <Button size="sm" variant="ghost" onClick={() => setNeolexModalOpen(true)}>
-                  <Sparkles className="h-3.5 w-3.5" /> 识别沙盒
-                </Button>
-                <Button size="sm" variant="ghost" onClick={() => setFilterPkModalOpen(true)}>
-                  <Swords className="h-3.5 w-3.5" /> PK 模拟
-                </Button>
-                <span aria-hidden="true" className="hidden sm:inline-block h-4 w-px bg-[var(--border-subtle)] mx-0.5" />
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => setRuleShareModal({ open: true, mode: 'import' })}
-                >
-                  <Upload className="h-3.5 w-3.5" /> 导入
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  disabled={filterProfiles.length === 0 && customRules.length === 0}
-                  onClick={() => setRuleShareModal({ open: true, mode: 'export' })}
-                >
-                  <Share2 className="h-3.5 w-3.5" /> 导出
-                </Button>
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button size="sm" variant="ghost">
+                      <Wrench className="h-3.5 w-3.5" />
+                      <span>工具</span>
+                      <ChevronDown className="h-3.5 w-3.5 opacity-70" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end" className="w-48">
+                    <DropdownMenuItem onSelect={() => setNeolexModalOpen(true)}>
+                      <Sparkles className="h-3.5 w-3.5" /> 识别沙盒
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onSelect={() => setFilterPkModalOpen(true)}>
+                      <Swords className="h-3.5 w-3.5" /> PK 模拟
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem onSelect={() => setRuleShareModal({ open: true, mode: 'import' })}>
+                      <Upload className="h-3.5 w-3.5" /> 导入规则
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      disabled={filterProfiles.length === 0 && customRules.length === 0}
+                      onSelect={() => setRuleShareModal({ open: true, mode: 'export' })}
+                    >
+                      <Share2 className="h-3.5 w-3.5" /> 导出规则
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
                 {filterProfiles.length > 0 && (
                   <Button
                     size="sm"
@@ -3190,7 +3425,7 @@ export default function SettingsPage() {
             <ProgressiveGrid minItemWidth={272} gap={12}>
               {filterProfiles.map((prof, idx) => (
                 <FilterRuleGroupCard
-                  key={`${prof.name}-${idx}`}
+                  key={filterProfileStableKeys[idx]}
                   profile={prof}
                   dragProps={buildDragProps(
                     'filterProfiles',
@@ -3239,7 +3474,7 @@ export default function SettingsPage() {
             actions={
               <Button
                 size="sm"
-                variant="secondary"
+                variant={dirtyFlags.search ? 'primary' : 'secondary'}
                 disabled={!dirtyFlags.search && savingSection !== 'sec-search-basic'}
                 loading={savingSection === 'sec-search-basic'}
                 onClick={() => void saveSearchSection()}
@@ -3251,7 +3486,7 @@ export default function SettingsPage() {
             <div className="space-y-4">
               {/* 多选媒体数据源芯片（含 AniList） */}
               <div className="space-y-2">
-                <Label>媒体检索数据源</Label>
+                <div className="block text-xs font-medium text-[var(--fg-secondary)] mb-1.5">媒体检索数据源</div>
                 <div className="flex flex-wrap gap-2">
                   {SEARCH_SOURCE_OPTIONS.map(opt => {
                     const idx = selectedSearchSources.indexOf(opt.value)
@@ -3362,7 +3597,7 @@ export default function SettingsPage() {
               />
 
               <div className="space-y-2">
-                <Label>种子下载优选排序</Label>
+                <div className="block text-xs font-medium text-[var(--fg-secondary)] mb-1.5">种子下载优选排序</div>
                 <div className="flex flex-wrap gap-2">
                   {TORRENT_PRIORITY_OPTIONS.map(opt => {
                     const idx = torrentPriority.indexOf(opt.value)
@@ -3489,7 +3724,7 @@ export default function SettingsPage() {
             actions={
               <Button
                 size="sm"
-                variant="secondary"
+                variant={dirtyFlags.subscribe ? 'primary' : 'secondary'}
                 disabled={!dirtyFlags.subscribe && savingSection !== 'sec-subscribe-basic'}
                 loading={savingSection === 'sec-subscribe-basic'}
                 onClick={() => void saveSubscribeSection()}
@@ -3502,8 +3737,9 @@ export default function SettingsPage() {
               {/* 2 列紧凑网格，在 7/12 宽屏列与中小屏下自然整齐对齐 */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
                 <div>
-                  <Label>订阅刷新模式</Label>
+                  <Label htmlFor={`${idPrefix}-subscribe-mode`}>订阅刷新模式</Label>
                   <Select
+                    id={`${idPrefix}-subscribe-mode`}
                     value={cfg.subscribe_mode || 'rss'}
                     onValueChange={v => setField('subscribe_mode', v)}
                     options={[
@@ -3524,8 +3760,9 @@ export default function SettingsPage() {
                   />
                 </div>
                 <div>
-                  <Label>定时补搜间隔</Label>
+                  <Label htmlFor={`${idPrefix}-subscribe-search-interval`}>定时补搜间隔</Label>
                   <Select
+                    id={`${idPrefix}-subscribe-search-interval`}
                     value={String(cfg.subscribe_search_interval ?? '24')}
                     onValueChange={v => {
                       setField('subscribe_search_interval', v)
@@ -3683,7 +3920,7 @@ export default function SettingsPage() {
               {/* 1. 分类自动填充规则列表 */}
               <div className="space-y-2.5">
                 <div className="flex items-center gap-1.5">
-                  <Label className="mb-0">分类自动填充规则</Label>
+                  <div className="block text-xs font-medium text-[var(--fg-secondary)] mb-0">分类自动填充规则</div>
                   <FieldHelpTip
                     label="分类自动填充规则"
                     summary="新增订阅命中对应二级分类时，自动套用该规则设置的分辨率、质量、特效、包含/排除、站点、过滤规则组与下载目录；仅填充空字段，同分类按顺序以靠前规则为准。"
@@ -3701,13 +3938,14 @@ export default function SettingsPage() {
                         tabIndex={0}
                         onClick={() => setSubCatModal({ open: true, index: idx, item: rule })}
                         onKeyDown={e => {
+                          if (e.target !== e.currentTarget) return
                           if (e.key === 'Enter' || e.key === ' ') {
                             e.preventDefault()
                             setSubCatModal({ open: true, index: idx, item: rule })
                           }
                         }}
                         className={cn(
-                          'mp-tile px-3.5 py-3 cursor-pointer flex flex-col gap-2 text-left transition-opacity',
+                          'mp-tile px-3.5 py-3 cursor-pointer flex flex-col gap-2 text-left transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40',
                           !rule.enabled && 'opacity-55',
                         )}
                       >
@@ -3784,7 +4022,7 @@ export default function SettingsPage() {
               <div className="pt-3 border-t border-[var(--mp-hairline)] space-y-2.5">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-1.5">
-                    <Label className="mb-0">下载后自动回填</Label>
+                    <div className="block text-xs font-medium text-[var(--fg-secondary)] mb-0">下载后自动回填</div>
                     <FieldHelpTip
                       label="下载后自动回填"
                       summary="电视剧订阅首次下载后，将资源的规格、流媒体平台、制作组或站点自动回填至订阅的空字段，使后续剧集沿用同一版本源。仅填充空字段，洗版订阅跳过回填。"
@@ -3863,7 +4101,7 @@ export default function SettingsPage() {
               <ProgressiveGrid minItemWidth={240} gap={12}>
                 {notifications.map((ch, idx) => (
                   <NotificationChannelCard
-                    key={`${ch.name}-${idx}`}
+                    key={notificationStableKeys[idx]}
                     channel={ch}
                     testing={testingNotifName === ch.name}
                     dragProps={buildDragProps(
@@ -3960,37 +4198,28 @@ export default function SettingsPage() {
                       <div className="text-[13px] font-medium text-[var(--fg-primary)]">{item.label}</div>
                       <div className="text-[11px] text-[var(--fg-muted)]">{item.desc}</div>
                     </div>
-                    <div className="mp-tab-groove inline-flex items-center gap-0.5 self-start sm:self-center shrink-0">
-                      {([
-                        { v: 'all' as const, label: '全部用户' },
-                        { v: 'admin' as const, label: '仅管理员' },
-                        { v: 'off' as const, label: '关闭' },
-                      ]).map(opt => (
-                        <button
-                          key={opt.v}
-                          type="button"
-                          onClick={() => {
-                            const next = notifSwitches.map((row, i) => (i === idx ? { ...row, action: opt.v } : row))
-                            setNotifSwitches(next)
-                            void persistSettingKey(
-                              'NotificationSwitchs',
-                              next.map(r => ({ mtype: r.mtype, action: r.action })),
-                              '',
-                            ).then(ok => {
-                              if (ok) flashInstantSaved('notif-matrix')
-                            })
-                          }}
-                          className={cn(
-                            'h-7 px-2.5 rounded-[6px] text-xs font-medium cursor-pointer border transition-colors',
-                            item.action === opt.v
-                              ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] border-[var(--mp-tab-active-border)]'
-                              : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                          )}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
+                    <SegmentedControl
+                      size="sm"
+                      ariaLabel={`${item.label}通知范围`}
+                      className="self-start sm:self-center shrink-0"
+                      value={item.action}
+                      onValueChange={nextAction => {
+                        const next = notifSwitches.map((row, i) => (i === idx ? { ...row, action: nextAction } : row))
+                        setNotifSwitches(next)
+                        void persistSettingKey(
+                          'NotificationSwitchs',
+                          next.map(r => ({ mtype: r.mtype, action: r.action })),
+                          '',
+                        ).then(ok => {
+                          if (ok) flashInstantSaved('notif-matrix')
+                        })
+                      }}
+                      options={[
+                        { value: 'all' as const, label: '全部用户' },
+                        { value: 'admin' as const, label: '仅管理员' },
+                        { value: 'off' as const, label: '关闭' },
+                      ]}
+                    />
                   </div>
                 ))}
               </div>
@@ -4007,7 +4236,7 @@ export default function SettingsPage() {
               actions={
                 <Button
                   size="sm"
-                  variant="secondary"
+                  variant={dirtyFlags.notifSchedule ? 'primary' : 'secondary'}
                   disabled={!dirtyFlags.notifSchedule && savingSection !== 'sec-notif-schedule'}
                   loading={savingSection === 'sec-notif-schedule'}
                   onClick={() => void saveNotifScheduleSection()}
@@ -4113,7 +4342,7 @@ export default function SettingsPage() {
               {(scheduleHistoryQ.data || []).length > 0 && (
                 <div className="space-y-2 pt-2 border-t border-[var(--mp-hairline)]">
                   <div className="flex items-center justify-between px-0.5">
-                    <span className="text-[11.5px] font-medium text-[var(--fg-muted)]">最近执行记录</span>
+                    <span className="text-xs font-medium text-[var(--fg-muted)]">最近执行记录</span>
                     <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">
                       最近 {(scheduleHistoryQ.data || []).length} 条
                     </span>
@@ -4133,7 +4362,7 @@ export default function SettingsPage() {
                         <div
                           key={`${row.id ?? row.job_id ?? idx}-${idx}`}
                           className={cn(
-                            'mp-well px-3 py-2 flex items-center justify-between gap-2.5 text-[11.5px] min-w-0',
+                            'mp-well px-3 py-2 flex items-center justify-between gap-2.5 text-xs min-w-0',
                             failed && 'bg-[color-mix(in_srgb,var(--status-err)_6%,transparent)]',
                           )}
                         >
@@ -4497,6 +4726,20 @@ export default function SettingsPage() {
           />
         </Suspense>
       )}
+
+      <ConfirmDialog
+        open={confirmRegenTokenOpen}
+        onOpenChange={setConfirmRegenTokenOpen}
+        title="重置 API Token？"
+        description="重新生成随机令牌后（点击保存生效），使用旧 API Token 的外部脚本、快捷指令或浏览器扩展将立即失效。"
+        confirmText="确认重置"
+        cancelText="取消"
+        tone="danger"
+        onConfirm={() => {
+          setConfirmRegenTokenOpen(false)
+          generateRandomApiToken()
+        }}
+      />
 
       <DangerConfirmDialog
         open={Boolean(pendingDelete)}

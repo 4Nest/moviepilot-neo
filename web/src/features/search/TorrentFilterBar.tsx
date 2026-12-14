@@ -147,7 +147,7 @@ export function TorrentFilterBar({
             <DropdownMenuTrigger asChild>
               <button
                 type="button"
-                className="mp-tile h-[28px] px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-xs font-medium text-[var(--fg-primary)] cursor-pointer whitespace-nowrap"
+                className="mp-tile mp-touch-target h-[28px] px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-xs font-medium text-[var(--fg-primary)] cursor-pointer whitespace-nowrap"
               >
                 <ArrowUpDown className="h-3.5 w-3.5 text-[var(--fg-muted)]" />
                 <span>{TORRENT_SORT_TITLES[sortField]}</span>
@@ -179,7 +179,7 @@ export function TorrentFilterBar({
                   type="button"
                   onClick={() => onSortOrderChange('desc')}
                   className={cn(
-                    'mp-tile h-7 rounded-md text-xs inline-flex items-center justify-center gap-1 cursor-pointer',
+                    'mp-tile mp-touch-target h-7 rounded-md text-xs inline-flex items-center justify-center gap-1 cursor-pointer',
                     sortOrder === 'desc' && 'is-selected text-[var(--accent-text)] font-medium',
                   )}
                 >
@@ -190,7 +190,7 @@ export function TorrentFilterBar({
                   type="button"
                   onClick={() => onSortOrderChange('asc')}
                   className={cn(
-                    'mp-tile h-7 rounded-md text-xs inline-flex items-center justify-center gap-1 cursor-pointer',
+                    'mp-tile mp-touch-target h-7 rounded-md text-xs inline-flex items-center justify-center gap-1 cursor-pointer',
                     sortOrder === 'asc' && 'is-selected text-[var(--accent-text)] font-medium',
                   )}
                 >
@@ -206,7 +206,7 @@ export function TorrentFilterBar({
               type="button"
               onClick={toggleQuickFree}
               className={cn(
-                'h-[28px] px-2.5 rounded-[7px] text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap',
+                'mp-touch-target h-[28px] px-2.5 rounded-[7px] text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap',
                 freeQuickActive
                   ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)] border-[var(--status-ok)]/35'
                   : 'mp-tile border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
@@ -221,97 +221,105 @@ export function TorrentFilterBar({
           )}
         </div>
 
-        {/* 右侧横向可滚 8 维级联筛选胶囊条 */}
+        {/* 右侧横向可滚 8 维级联筛选胶囊条（带右侧渐隐提示 + 固定「全部筛选」按钮不随滚动藏匿） */}
         {visibleDimensions.length > 0 && (
-          <div
-            ref={railRef}
-            onWheel={handleRailWheel}
-            className="flex items-center gap-1.5 overflow-x-auto mp-no-scrollbar min-w-0 flex-1 py-0.5"
-          >
-            {visibleDimensions.map(dim => {
-              const Icon = DIMENSION_ICONS[dim]
-              const options = filterOptions[dim] || []
-              const selected = filterForm[dim] || []
-              const hasSelection = selected.length > 0
+          <div className="flex items-center gap-1.5 min-w-0 flex-1 w-full sm:w-auto">
+            <div className="relative min-w-0 flex-1">
+              <div
+                ref={railRef}
+                onWheel={handleRailWheel}
+                className="flex items-center gap-1.5 overflow-x-auto mp-no-scrollbar min-w-0 py-0.5 pr-6"
+              >
+                {visibleDimensions.map(dim => {
+                  const Icon = DIMENSION_ICONS[dim]
+                  const options = filterOptions[dim] || []
+                  const selected = filterForm[dim] || []
+                  const hasSelection = selected.length > 0
 
-              return (
-                <Popover key={dim}>
-                  <PopoverTrigger asChild>
-                    <button
-                      type="button"
-                      className={cn(
-                        'mp-tile h-[28px] px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-xs whitespace-nowrap shrink-0 cursor-pointer',
-                        hasSelection
-                          ? 'is-selected text-[var(--accent-text)] font-medium'
-                          : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                      )}
-                    >
-                      <Icon className="h-3.5 w-3.5 shrink-0" />
-                      <span>{TORRENT_FILTER_TITLES[dim]}</span>
-                      {hasSelection && (
-                        <span className="h-[17px] min-w-[17px] px-1 rounded-[5px] bg-[var(--accent-primary)] text-[var(--accent-fg)] text-[11px] font-semibold inline-flex items-center justify-center tabular-nums">
-                          {selected.length}
-                        </span>
-                      )}
-                    </button>
-                  </PopoverTrigger>
-                  <PopoverContent align="start" className="w-[min(320px,88vw)] p-3 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[var(--border-subtle)]">
-                      <span className="text-xs font-semibold text-[var(--fg-primary)] inline-flex items-center gap-1.5">
-                        <Icon className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-                        {TORRENT_FILTER_TITLES[dim]}
-                        <span className="text-[11px] font-normal text-[var(--fg-muted)] tabular-nums">
-                          ({options.length})
-                        </span>
-                      </span>
-                      <div className="flex items-center gap-1">
-                        <Button size="xs" variant="ghost" onClick={() => onSelectAllDimension(dim)}>
-                          全选
-                        </Button>
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          disabled={!hasSelection}
-                          onClick={() => onClearDimension(dim)}
+                  return (
+                    <Popover key={dim}>
+                      <PopoverTrigger asChild>
+                        <button
+                          type="button"
+                          className={cn(
+                            'mp-tile mp-touch-target h-[28px] px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-xs whitespace-nowrap shrink-0 cursor-pointer',
+                            hasSelection
+                              ? 'is-selected text-[var(--accent-text)] font-medium'
+                              : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
+                          )}
                         >
-                          清除
-                        </Button>
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5 max-h-56 overflow-y-auto">
-                      {options.map(opt => {
-                        const active = selected.includes(opt)
-                        return (
-                          <button
-                            key={opt}
-                            type="button"
-                            onClick={() => onToggleFilterValue(dim, opt)}
-                            className={cn(
-                              'mp-tile h-7 px-2.5 rounded-[6px] text-xs inline-flex items-center gap-1 cursor-pointer tabular-nums',
-                              active && 'is-selected text-[var(--accent-text)] font-medium',
-                            )}
-                          >
-                            <Check
-                              className={cn(
-                                'h-3 w-3 shrink-0 transition-opacity',
-                                active ? 'opacity-100' : 'opacity-25',
-                              )}
-                            />
-                            <span>{opt}</span>
-                          </button>
-                        )
-                      })}
-                    </div>
-                  </PopoverContent>
-                </Popover>
-              )
-            })}
+                          <Icon className="h-3.5 w-3.5 shrink-0" />
+                          <span>{TORRENT_FILTER_TITLES[dim]}</span>
+                          {hasSelection && (
+                            <span className="h-[17px] min-w-[17px] px-1 rounded-[5px] bg-[var(--accent-primary)] text-[var(--accent-fg)] text-[11px] font-semibold inline-flex items-center justify-center tabular-nums">
+                              {selected.length}
+                            </span>
+                          )}
+                        </button>
+                      </PopoverTrigger>
+                      <PopoverContent align="start" className="w-[min(320px,88vw)] p-3 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-[var(--border-subtle)]">
+                          <span className="text-xs font-semibold text-[var(--fg-primary)] inline-flex items-center gap-1.5">
+                            <Icon className="h-3.5 w-3.5 text-[var(--accent-text)]" />
+                            {TORRENT_FILTER_TITLES[dim]}
+                            <span className="text-[11px] font-normal text-[var(--fg-muted)] tabular-nums">
+                              ({options.length})
+                            </span>
+                          </span>
+                          <div className="flex items-center gap-1">
+                            <Button size="xs" variant="ghost" onClick={() => onSelectAllDimension(dim)}>
+                              全选
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              disabled={!hasSelection}
+                              onClick={() => onClearDimension(dim)}
+                            >
+                              清除
+                            </Button>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5 max-h-56 overflow-y-auto">
+                          {options.map(opt => {
+                            const active = selected.includes(opt)
+                            return (
+                              <button
+                                key={opt}
+                                type="button"
+                                onClick={() => onToggleFilterValue(dim, opt)}
+                                className={cn(
+                                  'mp-tile mp-touch-target h-7 px-2.5 rounded-[6px] text-xs inline-flex items-center gap-1 cursor-pointer tabular-nums',
+                                  active && 'is-selected text-[var(--accent-text)] font-medium',
+                                )}
+                              >
+                                <Check
+                                  className={cn(
+                                    'h-3 w-3 shrink-0 transition-opacity',
+                                    active ? 'opacity-100' : 'opacity-25',
+                                  )}
+                                />
+                                <span className={cn(dim === 'site' && 'mp-privacy')}>{opt}</span>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </PopoverContent>
+                    </Popover>
+                  )
+                })}
+              </div>
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute right-0 top-0 bottom-0 w-7 bg-gradient-to-l from-[var(--well-bg,var(--surface-recessed))] to-transparent"
+              />
+            </div>
 
-            {/* 末置「全部筛选」按钮 */}
+            {/* 固定右侧「全部筛选」按钮（移动端不随横向滚动藏匿） */}
             <button
               type="button"
               onClick={() => setAllFiltersOpen(true)}
-              className="mp-tile h-[28px] px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-xs text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] whitespace-nowrap shrink-0 cursor-pointer"
+              className="mp-tile mp-touch-target h-[28px] px-2.5 rounded-[7px] inline-flex items-center gap-1.5 text-xs text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] whitespace-nowrap shrink-0 cursor-pointer"
             >
               <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
               <span>全部筛选</span>
@@ -333,21 +341,23 @@ export function TorrentFilterBar({
                 key={`${tag.dim}:${tag.value}`}
                 type="button"
                 onClick={() => onToggleFilterValue(tag.dim, tag.value)}
-                className="inline-flex items-center gap-1 h-[22px] px-2 rounded-[6px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11.5px] font-medium hover:opacity-85 transition-opacity cursor-pointer"
+                className="mp-touch-target inline-flex items-center gap-1 h-[22px] px-2 rounded-[6px] bg-[var(--accent-soft)] text-[var(--accent-text)] text-[11px] font-medium hover:opacity-85 transition-opacity cursor-pointer"
               >
                 <span className="opacity-75">{tag.label}:</span>
-                <span>{tag.value}</span>
+                <span className={cn(tag.dim === 'site' && 'mp-privacy')}>{tag.value}</span>
                 <X className="h-3 w-3 ml-0.5" />
               </button>
             ))}
           </div>
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="xs"
             onClick={onClearAllFilters}
-            className="text-xs font-medium text-[var(--status-err)] hover:underline shrink-0 cursor-pointer"
+            className="mp-touch-target text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] shrink-0"
           >
             清除筛选
-          </button>
+          </Button>
         </div>
       )}
 
@@ -392,7 +402,7 @@ export function TorrentFilterBar({
                           type="button"
                           onClick={() => onToggleFilterValue(dim, opt)}
                           className={cn(
-                            'mp-tile h-7 px-2.5 rounded-[6px] text-xs inline-flex items-center gap-1 cursor-pointer tabular-nums',
+                            'mp-tile mp-touch-target h-7 px-2.5 rounded-[6px] text-xs inline-flex items-center gap-1 cursor-pointer tabular-nums',
                             active && 'is-selected text-[var(--accent-text)] font-medium',
                           )}
                         >
@@ -402,7 +412,7 @@ export function TorrentFilterBar({
                               active ? 'opacity-100' : 'opacity-25',
                             )}
                           />
-                          <span>{opt}</span>
+                          <span className={cn(dim === 'site' && 'mp-privacy')}>{opt}</span>
                         </button>
                       )
                     })}
@@ -413,7 +423,7 @@ export function TorrentFilterBar({
           </DialogBody>
           <DialogFooter className="justify-between">
             <Button
-              variant="danger"
+              variant="secondary"
               size="sm"
               disabled={selectedTags.length === 0}
               onClick={onClearAllFilters}

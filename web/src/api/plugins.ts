@@ -1,4 +1,5 @@
 import { api } from '@/lib/api/client'
+import { assertApiSuccess } from '@/lib/api/assertSuccess'
 import type { WorkflowItem } from '@/lib/api/types'
 import type { PluginTrustLevel } from '@/plugin-runtime/hostBridge'
 
@@ -97,6 +98,7 @@ export interface PluginCatalogEntry {
   version: string
   icon?: string
   homepage?: string
+  author_url?: string
   registry_id: string
   registry_name: string
   trust_level: PluginTrustLevel
@@ -532,23 +534,92 @@ export async function listPluginRegistries(): Promise<PluginRegistriesPayload> {
   }
 }
 
+/**
+ * 解析并比较语义化版本号（兼容可选 `v` 前缀、2~3 段主版本号及 `-prerelease` 段）。
+ * 返回：1 表示 a > b，-1 表示 a < b，0 表示相等；任一无法解析为版本号时返回 null。
+ */
+export function compareSemver(a?: string, b?: string): number | null {
+  const parse = (raw?: string) => {
+    const cleaned = (raw || '').trim().replace(/^v/i, '').split('+')[0]
+    if (!cleaned) return null
+    const dashIdx = cleaned.indexOf('-')
+    const corePart = dashIdx >= 0 ? cleaned.slice(0, dashIdx) : cleaned
+    const prePart = dashIdx >= 0 ? cleaned.slice(dashIdx + 1) : ''
+    const coreSegs = corePart.split('.')
+    if (coreSegs.length < 1 || coreSegs.length > 4) return null
+    const nums: number[] = []
+    for (const seg of coreSegs) {
+      if (!/^\d+$/.test(seg)) return null
+      nums.push(Number(seg))
+    }
+    while (nums.length < 3) nums.push(0)
+    return { nums, pre: prePart ? prePart.split('.') : [] }
+  }
+
+  const pa = parse(a)
+  const pb = parse(b)
+  if (!pa || !pb) return null
+
+  const maxLen = Math.max(pa.nums.length, pb.nums.length)
+  for (let i = 0; i < maxLen; i += 1) {
+    const na = pa.nums[i] ?? 0
+    const nb = pb.nums[i] ?? 0
+    if (na !== nb) return na > nb ? 1 : -1
+  }
+
+  // SemVer 规范：无预发布标识 > 有预发布标识
+  if (pa.pre.length === 0 && pb.pre.length === 0) return 0
+  if (pa.pre.length === 0) return 1
+  if (pb.pre.length === 0) return -1
+
+  const preLen = Math.max(pa.pre.length, pb.pre.length)
+  for (let i = 0; i < preLen; i += 1) {
+    const sa = pa.pre[i]
+    const sb = pb.pre[i]
+    if (sa === undefined) return -1
+    if (sb === undefined) return 1
+    if (sa === sb) continue
+    const aNum = /^\d+$/.test(sa)
+    const bNum = /^\d+$/.test(sb)
+    if (aNum && bNum) {
+      return Number(sa) > Number(sb) ? 1 : -1
+    }
+    if (aNum !== bNum) return aNum ? -1 : 1
+    return sa > sb ? 1 : -1
+  }
+  return 0
+}
+
+/**
+ * 判断目标版本是否严格大于已安装版本。
+ * 仅严格大于时返回 true，防止将低版本或不同分支误导标注为「升级」。
+ */
+export function isVersionUpgrade(targetVersion?: string, installedVersion?: string): boolean {
+  if (!targetVersion || !installedVersion) return false
+  const cmp = compareSemver(targetVersion, installedVersion)
+  return cmp !== null && cmp > 0
+}
+
 export async function addPluginRegistry(payload: {
   id?: string
   name?: string
   url: string
   enabled?: boolean
 }): Promise<unknown> {
-  return api.post('plugin/registries', payload)
+  const res = await api.post('plugin/registries', payload)
+  return assertApiSuccess(res, '添加插件源失败')
 }
 
 export async function savePluginDownloadProxy(downloadProxy: string): Promise<unknown> {
-  return api.post('plugin/registries', { download_proxy: downloadProxy.trim() })
+  const res = await api.post('plugin/registries', { download_proxy: downloadProxy.trim() })
+  return assertApiSuccess(res, '保存加速前缀失败')
 }
 
 export async function deletePluginRegistry(idOrUrl: string): Promise<unknown> {
-  return api.delete('plugin/registries', {
+  const res = await api.delete('plugin/registries', {
     params: { id: idOrUrl, url: idOrUrl },
   })
+  return assertApiSuccess(res, '移除插件源失败')
 }
 
 export async function fetchPluginCatalog(opts?: { refresh?: boolean; registryId?: string }): Promise<PluginCatalogResponse> {
@@ -611,14 +682,17 @@ function normalizeCatalogEntry(rawVal: unknown): PluginCatalogEntry {
   const version = String(raw.version || '').trim()
   const installedVersion = String(raw.installed_version || raw.current_version || '').trim() || undefined
   const installed = typeof raw.installed === 'boolean' ? raw.installed : Boolean(installedVersion)
+  const semverCmp = installedVersion && version ? compareSemver(version, installedVersion) : null
   const upgradable =
-    typeof raw.upgradable === 'boolean'
-      ? raw.upgradable
-      : typeof raw.upgradeable === 'boolean'
-        ? raw.upgradeable
-        : typeof raw.has_update === 'boolean'
-          ? raw.has_update
-          : Boolean(installedVersion && version && installedVersion !== version)
+    semverCmp !== null
+      ? semverCmp > 0
+      : typeof raw.upgradable === 'boolean'
+        ? raw.upgradable
+        : typeof raw.upgradeable === 'boolean'
+          ? raw.upgradeable
+          : typeof raw.has_update === 'boolean'
+            ? raw.has_update
+            : false
 
   const requiresObj = raw.requires && typeof raw.requires === 'object' ? (raw.requires as Record<string, unknown>) : undefined
   const requiresBinaries = asStringArray(raw.requires_binaries || requiresObj?.binaries)
@@ -631,7 +705,8 @@ function normalizeCatalogEntry(rawVal: unknown): PluginCatalogEntry {
     publisher: typeof raw.publisher === 'string' && raw.publisher.trim() ? raw.publisher.trim() : undefined,
     version,
     icon: typeof raw.icon === 'string' ? raw.icon : undefined,
-    homepage: typeof raw.homepage === 'string' ? raw.homepage : typeof raw.author_url === 'string' ? raw.author_url : undefined,
+    homepage: typeof raw.homepage === 'string' && raw.homepage.trim() ? raw.homepage.trim() : undefined,
+    author_url: typeof raw.author_url === 'string' && raw.author_url.trim() ? raw.author_url.trim() : undefined,
     registry_id: String(raw.registry_id || raw.source_id || '').trim(),
     registry_name: String(raw.registry_name || raw.source_name || raw.registry_id || '插件源').trim(),
     trust_level: normalizeTrustLevel(raw.trust_level, id),
@@ -775,16 +850,18 @@ export function normalizeInspectResult(rawVal: unknown): PluginInstallInspectRes
 
 export async function inspectPluginInstall(req: PluginInstallInspectRequest): Promise<PluginInstallInspectResult> {
   const res = await api.post<unknown>('plugin/install/inspect', req)
+  assertApiSuccess(res, '插件预检失败')
   return normalizeInspectResult(res)
 }
 
 export async function installPlugin(req: PluginInstallRequest): Promise<unknown> {
   // 同时携带 confirmed_permissions（对齐 pluginhost.InstallRequest）与 granted_permissions 兼容字段
-  return api.post('plugin/install', {
+  const res = await api.post('plugin/install', {
     ...req,
     confirmed_permissions: req.confirmed_permissions,
     granted_permissions: req.granted_permissions || req.confirmed_permissions,
   })
+  return assertApiSuccess(res, '安装插件失败')
 }
 
 export async function inspectUploadedPluginArchive(file: File): Promise<PluginInstallInspectResult> {
@@ -792,6 +869,7 @@ export async function inspectUploadedPluginArchive(file: File): Promise<PluginIn
   form.append('file', file)
   form.append('inspect_only', 'true')
   const res = await api.post<unknown>('plugin/install/upload', form)
+  assertApiSuccess(res, '插件归档包预检失败')
   const normalized = normalizeInspectResult(res)
   // 本地归档信任等级强制固定为 community
   return {
@@ -805,57 +883,85 @@ export async function installUploadedPluginArchive(file: File, confirmedPermissi
   form.append('file', file)
   form.append('confirmed_permissions', JSON.stringify(confirmedPermissions))
   form.append('granted_permissions', JSON.stringify(confirmedPermissions))
-  return api.post('plugin/install/upload', form)
+  const res = await api.post('plugin/install/upload', form)
+  return assertApiSuccess(res, '安装本地插件包失败')
 }
 
 export async function updatePluginGrants(pluginId: string, grantedPermissions: string[]): Promise<unknown> {
-  return api.post(`plugin/${encodeURIComponent(pluginId)}/grants`, {
+  const res = await api.post(`plugin/${encodeURIComponent(pluginId)}/grants`, {
     granted: grantedPermissions,
     granted_permissions: grantedPermissions,
     confirmed_permissions: grantedPermissions,
   })
+  return assertApiSuccess(res, '更新插件权限授权失败')
 }
 
 export async function rollbackPlugin(pluginId: string, version?: string): Promise<unknown> {
-  return api.post(`plugin/${encodeURIComponent(pluginId)}/rollback`, version ? { version } : {})
+  const res = await api.post(`plugin/${encodeURIComponent(pluginId)}/rollback`, version ? { version } : {})
+  return assertApiSuccess(res, '回滚插件失败')
 }
 
 export async function uninstallPlugin(pluginId: string, purgeData: boolean): Promise<unknown> {
-  return api.delete(`plugin/${encodeURIComponent(pluginId)}`, {
+  const res = await api.delete(`plugin/${encodeURIComponent(pluginId)}`, {
     params: { purge_data: purgeData ? 'true' : 'false' },
   })
+  return assertApiSuccess(res, '卸载插件失败')
+}
+
+function isInvokePluginActionType(rawType: string): boolean {
+  const normalized = rawType.trim().toLowerCase().replace(/[\s_-]+/g, '')
+  return normalized === 'invokepluginaction' || normalized === 'invokeplugin'
 }
 
 /**
- * 卸载前查找引用该插件动作（plugin.<ID>.<ActionID>）的工作流节点。
- * 优先使用插件详情中后端已返回的 workflow_refs，缺失时兜底扫描 GET /api/v1/workflow/。
+ * 卸载前查找引用该插件动作（`plugin.<ID>.<ActionID>` 或标准 `InvokePluginAction`）的工作流节点。
+ * 优先使用插件详情中后端已返回的 workflow_refs，缺失时兜底扫描 GET /api/v1/workflow/；
+ * 扫描失败时向上抛错以便卸载弹窗明确告警并避免误判无引用。
  */
 export async function findPluginWorkflowReferences(plugin: InstalledPlugin): Promise<PluginWorkflowReference[]> {
   if (Array.isArray(plugin.workflow_refs)) {
     return plugin.workflow_refs
   }
-  try {
-    const res = await api.get<WorkflowItem[] | { data?: WorkflowItem[] }>('workflow/')
-    const list = Array.isArray(res) ? res : Array.isArray(res?.data) ? res.data : []
-    const prefix = `plugin.${plugin.id}.`
-    const refs: PluginWorkflowReference[] = []
-    for (const wf of list) {
-      const actions = Array.isArray(wf.actions) ? wf.actions : []
-      for (const act of actions) {
-        const typeStr = String(act?.type || act?.action || '')
-        if (typeStr.startsWith(prefix)) {
+  const res = await api.get<WorkflowItem[] | { data?: WorkflowItem[] }>('workflow/')
+  assertApiSuccess(res, '查询工作流列表失败')
+  const list = Array.isArray(res) ? res : Array.isArray(res?.data) ? res.data : []
+  const targetId = plugin.id.trim()
+  const targetIdLower = targetId.toLowerCase()
+  const prefix = `plugin.${targetId}.`
+  const prefixLower = prefix.toLowerCase()
+  const refs: PluginWorkflowReference[] = []
+  for (const wf of list) {
+    const actions = Array.isArray(wf.actions) ? wf.actions : []
+    for (const act of actions) {
+      const typeStr = String(act?.type || act?.action || '').trim()
+      if (!typeStr) continue
+
+      if (typeStr.startsWith(prefix) || typeStr.toLowerCase().startsWith(prefixLower)) {
+        refs.push({
+          workflow_id: wf.id,
+          workflow_name: wf.name || `工作流 #${wf.id}`,
+          node_id: act?.id ? String(act.id) : undefined,
+          node_name: act?.name ? String(act.name) : undefined,
+          action_type: typeStr,
+        })
+        continue
+      }
+
+      if (isInvokePluginActionType(typeStr)) {
+        const dataObj = act?.data && typeof act.data === 'object' ? (act.data as Record<string, unknown>) : undefined
+        const actPluginId = String(dataObj?.plugin_id ?? act?.plugin_id ?? '').trim()
+        if (actPluginId && actPluginId.toLowerCase() === targetIdLower) {
+          const actionId = String(dataObj?.action_id ?? act?.action_id ?? '').trim()
           refs.push({
             workflow_id: wf.id,
             workflow_name: wf.name || `工作流 #${wf.id}`,
             node_id: act?.id ? String(act.id) : undefined,
             node_name: act?.name ? String(act.name) : undefined,
-            action_type: typeStr,
+            action_type: actionId ? `InvokePluginAction (${actionId})` : typeStr,
           })
         }
       }
     }
-    return refs
-  } catch {
-    return []
   }
+  return refs
 }

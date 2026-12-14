@@ -17,6 +17,7 @@ import {
 import {
   Badge,
   Button,
+  DangerConfirmDialog,
   Dialog,
   DialogBody,
   DialogContent,
@@ -74,6 +75,37 @@ function isRuleBestVersion(rule: SubscribeVersionRule, sub: SubscribeItem | null
 
 function getRuleSavePath(rule: SubscribeVersionRule): string {
   return (rule.save_path || rule.settings?.save_path || '').trim()
+}
+
+type ExtendedVersionRule = SubscribeVersionRule & {
+  include?: string
+  exclude?: string
+  site_names?: string[]
+  settings?: SubscribeVersionRule['settings'] & {
+    include?: string
+    exclude?: string
+    site_names?: string[]
+  }
+}
+
+function getRuleInclude(rule: SubscribeVersionRule): string {
+  const ext = rule as ExtendedVersionRule
+  return (ext.include || ext.settings?.include || '').trim()
+}
+
+function getRuleExclude(rule: SubscribeVersionRule): string {
+  const ext = rule as ExtendedVersionRule
+  return (ext.exclude || ext.settings?.exclude || '').trim()
+}
+
+function getRuleSiteNames(rule: SubscribeVersionRule): string[] {
+  const ext = rule as ExtendedVersionRule
+  const raw = Array.isArray(ext.site_names)
+    ? ext.site_names
+    : Array.isArray(ext.settings?.site_names)
+      ? ext.settings.site_names
+      : []
+  return raw.map(s => String(s).trim()).filter(Boolean)
 }
 
 /**
@@ -211,35 +243,27 @@ export function SubscribeVersionsDialog({
                       : 0
                 const filterGroups = getRuleFilterGroups(rule)
                 const sites = getRuleSites(rule)
+                const siteNames = getRuleSiteNames(rule)
                 const savePath = getRuleSavePath(rule)
+                const includeRegex = getRuleInclude(rule)
+                const excludeRegex = getRuleExclude(rule)
+                const releaseGroup = rule.release_group?.trim() || ''
+                const versionName = rule.name || `版本 ${idx + 1}`
                 const bestVer = isRuleBestVersion(rule, localSub)
 
                 return (
-                  <div
+                  <article
                     key={vid}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => {
-                      if (!localSub || persistMut.isPending) return
-                      onOpenChange(false)
-                      onEditVersion(localSub, vid)
-                    }}
-                    onKeyDown={e => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault()
-                        if (!localSub || persistMut.isPending) return
-                        onOpenChange(false)
-                        onEditVersion(localSub, vid)
-                      }
-                    }}
+                    aria-label={versionName}
                     className={cn(
-                      'mp-well p-3.5 space-y-2.5 cursor-pointer transition-colors hover:bg-[var(--tile-hover-bg)]',
+                      'mp-well p-3.5 space-y-2.5',
                       !enabled && 'opacity-70',
                     )}
                   >
                     <div className="flex items-start justify-between gap-2.5">
                       <div className="flex items-start gap-2.5 min-w-0 flex-1">
                         <span
+                          aria-hidden="true"
                           className={cn(
                             'mt-0.5 shrink-0',
                             completed
@@ -261,7 +285,7 @@ export function SubscribeVersionsDialog({
                         <div className="min-w-0 flex-1 space-y-1">
                           <div className="flex items-center gap-1.5 flex-wrap">
                             <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate">
-                              {rule.name || `版本 ${idx + 1}`}
+                              {versionName}
                             </span>
                             {bestVer && (
                               <Badge tone="accent" className="gap-0.5">
@@ -279,51 +303,57 @@ export function SubscribeVersionsDialog({
                           </div>
 
                           {/* 规则摘要行 */}
-                          <div className="flex items-center gap-2 flex-wrap text-[11.5px] text-[var(--fg-muted)]">
+                          <div className="flex items-center gap-2 flex-wrap text-xs text-[var(--fg-muted)]">
                             <span className="inline-flex items-center gap-1">
                               <Users className="h-3 w-3 shrink-0" />
-                              {rule.release_group?.trim() || '不限制作组'}
+                              <span className={cn(releaseGroup && 'mp-privacy')}>
+                                {releaseGroup || '不限制作组'}
+                              </span>
                             </span>
                             {filterGroups.length > 0 && (
                               <span className="text-[var(--fg-secondary)]">
                                 规则组：{filterGroups.join(' / ')}
                               </span>
                             )}
-                            {sites.length > 0 && <span>{sites.length} 个站点</span>}
+                            {siteNames.length > 0 ? (
+                              <span className="mp-privacy truncate max-w-[180px]" title={siteNames.join(' / ')}>
+                                站点：{siteNames.join(' / ')}
+                              </span>
+                            ) : sites.length > 0 ? (
+                              <span className="mp-privacy">{sites.length} 个站点</span>
+                            ) : null}
+                            {includeRegex && (
+                              <span className="inline-flex items-center gap-1 truncate max-w-[180px]" title={includeRegex}>
+                                <span>包含：</span>
+                                <span className="mp-privacy font-mono truncate">{includeRegex}</span>
+                              </span>
+                            )}
+                            {excludeRegex && (
+                              <span className="inline-flex items-center gap-1 truncate max-w-[180px]" title={excludeRegex}>
+                                <span>排除：</span>
+                                <span className="mp-privacy font-mono truncate">{excludeRegex}</span>
+                              </span>
+                            )}
                             {savePath && (
                               <span className="inline-flex items-center gap-1 font-mono truncate max-w-[200px]" title={savePath}>
                                 <Folder className="h-3 w-3 shrink-0" />
-                                {savePath}
+                                <span className="mp-privacy truncate">{savePath}</span>
                               </span>
                             )}
                           </div>
                         </div>
                       </div>
 
-                      {/* 卡片操作按钮组 */}
-                      <div className="flex items-center gap-1 shrink-0" onClick={e => e.stopPropagation()}>
-                        {localSub && (
-                          <button
-                            type="button"
-                            title="查看决策追踪卡"
-                            aria-label="查看决策追踪卡"
-                            onClick={() => {
-                              onOpenChange(false)
-                              onOpenDecision(localSub)
-                            }}
-                            className="h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--accent-text)] cursor-pointer transition-colors"
-                          >
-                            <Activity className="h-3.5 w-3.5" />
-                          </button>
-                        )}
+                      {/* 卡片独立操作按钮组（无嵌套交互容器，2px --accent-primary 焦点环） */}
+                      <div className="flex items-center gap-1 shrink-0">
                         <button
                           type="button"
                           title={enabled ? '停用版本' : '启用版本'}
-                          aria-label={enabled ? `停用 ${rule.name}` : `启用 ${rule.name}`}
+                          aria-label={enabled ? `停用 ${versionName}` : `启用 ${versionName}`}
                           disabled={persistMut.isPending}
                           onClick={() => handleToggleEnabled(vid)}
                           className={cn(
-                            'h-7 w-7 rounded-md inline-flex items-center justify-center cursor-pointer transition-colors disabled:opacity-40',
+                            'mp-touch-target h-7 w-7 rounded-md inline-flex items-center justify-center cursor-pointer transition-colors disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--bg-surface)]',
                             enabled
                               ? 'text-[var(--status-ok)] hover:bg-[var(--bg-surface)]'
                               : 'text-[var(--fg-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--fg-primary)]',
@@ -335,13 +365,13 @@ export function SubscribeVersionsDialog({
                           <button
                             type="button"
                             title="编辑版本"
-                            aria-label={`编辑 ${rule.name}`}
+                            aria-label={`编辑 ${versionName}`}
                             disabled={persistMut.isPending}
                             onClick={() => {
                               onOpenChange(false)
                               onEditVersion(localSub, vid)
                             }}
-                            className="h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--fg-primary)] cursor-pointer transition-colors disabled:opacity-40"
+                            className="mp-touch-target h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--fg-primary)] cursor-pointer transition-colors disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--bg-surface)]"
                           >
                             <Edit3 className="h-3.5 w-3.5" />
                           </button>
@@ -349,10 +379,10 @@ export function SubscribeVersionsDialog({
                         <button
                           type="button"
                           title="删除版本"
-                          aria-label={`删除 ${rule.name}`}
+                          aria-label={`删除 ${versionName}`}
                           disabled={persistMut.isPending}
                           onClick={() => setDeleteTarget({ rule, vid })}
-                          className="h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--status-err-soft)] hover:text-[var(--status-err)] cursor-pointer transition-colors disabled:opacity-40"
+                          className="mp-touch-target h-7 w-7 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:bg-[var(--status-err-soft)] hover:text-[var(--status-err)] cursor-pointer transition-colors disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)] focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--bg-surface)]"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -375,7 +405,7 @@ export function SubscribeVersionsDialog({
                         <ProgressBar value={pct} tone={enabled ? 'ok' : 'warn'} />
                       </div>
                     )}
-                  </div>
+                  </article>
                 )
               })
             )}
@@ -418,30 +448,24 @@ export function SubscribeVersionsDialog({
         </DialogContent>
       </Dialog>
 
-      {/* 删除版本应用内二次确认弹窗 */}
-      <Dialog open={Boolean(deleteTarget)} onOpenChange={v => (!v ? setDeleteTarget(null) : undefined)}>
-        <DialogContent size="sm">
-          <DialogHeader>
-            <DialogTitle>确认删除版本</DialogTitle>
-            <DialogDescription>
-              确认从「{localSub?.name}」移除版本「{deleteTarget?.rule.name}」？此操作不会删除已下载的媒体文件。
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter>
-            <Button size="sm" variant="ghost" onClick={() => setDeleteTarget(null)}>
-              取消
-            </Button>
-            <Button
-              size="sm"
-              variant="danger"
-              loading={persistMut.isPending}
-              onClick={handleConfirmDelete}
-            >
-              删除版本
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {/* 删除版本应用内二次确认弹窗（统一 DangerConfirmDialog） */}
+      <DangerConfirmDialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={v => (!v ? setDeleteTarget(null) : undefined)}
+        title="确认删除版本"
+        description={
+          deleteTarget
+            ? `确认从「${localSub?.name || '当前订阅'}」移除版本「${deleteTarget.rule.name || '未命名版本'}」？`
+            : undefined
+        }
+        impacts={[
+          '移除该版本规则及其独立进度记录',
+          '不会影响其他版本规则或媒体库已有文件',
+        ]}
+        confirmText="删除版本"
+        loading={persistMut.isPending}
+        onConfirm={handleConfirmDelete}
+      />
     </>
   )
 }

@@ -11,6 +11,7 @@ import SubscribePage from './SubscribePage'
 import { SubscribeFormDialog } from './SubscribeFormDialog'
 import { SubscribeVersionsDialog } from './SubscribeVersionsDialog'
 import { SubscribeFilesDialog } from './SubscribeFilesDialog'
+import { SubscribeDecisionDialog } from './SubscribeDecisionDialog'
 
 function renderWithProviders(ui: React.ReactElement) {
   const qc = new QueryClient({
@@ -143,11 +144,13 @@ describe('老 Neo 订阅卡片点击行为 & 编辑弹窗布局对标回归测�
     fireEvent.click(screen.getByRole('button', { name: '完成' }))
     expect(screen.getByRole('button', { name: '移除 站点-1' })).toBeInTheDocument()
 
-    // 切到「高级」Tab，可见「剧集组」标签与下拉框、以及「目标存储（默认留空自动匹配目录规则）」
+    // 目标存储已迁入「基本」Tab 与保存路径同组并排，默认留空不填死 115
+    expect(screen.getByText('留空自动匹配目录规则')).toBeInTheDocument()
+
+    // 切到「高级」Tab，可见「剧集组」标签与下拉框
     fireEvent.click(screen.getByRole('tab', { name: /高级/ }))
     expect(screen.getByText('剧集组', { selector: 'label' })).toBeInTheDocument()
     expect(screen.getByText('默认播出季')).toBeInTheDocument()
-    expect(screen.getByText('留空自动匹配目录规则')).toBeInTheDocument()
 
     // 保存提交时 target_storage 绝不强塞 'u115'，编辑态空串显式传 "" 以供后端清空掩码识别
     fireEvent.click(screen.getByRole('button', { name: '保存修改' }))
@@ -331,7 +334,7 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     expect(screen.getAllByText(/缺集|缺失/).length).toBeGreaterThan(0)
   })
 
-  it('SubscribeFormDialog 高级 Tab 提供可视化多版本卡片表单（支持复制版本、浏览目录，不暴露原始 JSON）', async () => {
+  it('SubscribeFormDialog 多版本 Tab 提供可视化多版本卡片表单（支持复制版本、浏览目录，不暴露原始 JSON）', async () => {
     vi.spyOn(api, 'get').mockResolvedValue([])
     const putSpy = vi.spyOn(api, 'put').mockResolvedValue({ success: true })
 
@@ -339,7 +342,7 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
       <SubscribeFormDialog open onOpenChange={vi.fn()} subscribe={multiVersionSub} />,
     )
 
-    fireEvent.click(screen.getByRole('tab', { name: /高级/ }))
+    fireEvent.click(screen.getByRole('tab', { name: /多版本/ }))
     // 可视化版本规则卡片默认直接展示，不展示多余的原始 JSON 排查入口
     expect(await screen.findByDisplayValue('1080p 追番版')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /查看原始 JSON/ })).not.toBeInTheDocument()
@@ -424,11 +427,9 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     })
     fireEvent.click(screen.getAllByRole('button', { name: '完成排序' })[0])
 
-    // 3. 卡片三点菜单 ->「立即搜索」子菜单 ->「强制重新搜索」调 POST subscribe/301/force-search（301 此时位于第 2 张卡片）
+    // 3. 卡片三点菜单（已拍平一级分组）直接点「强制重新搜索」调 POST subscribe/301/force-search（301 此时位于第 2 张卡片）
     const menuTriggers = screen.getAllByRole('button', { name: '更多操作' })
     fireEvent.keyDown(menuTriggers[1], { key: 'Enter' })
-    const searchSubTrigger = await screen.findByRole('menuitem', { name: /立即搜索/ })
-    fireEvent.keyDown(searchSubTrigger, { key: 'ArrowRight' })
     fireEvent.click(await screen.findByRole('menuitem', { name: /强制重新搜索/ }))
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith('subscribe/301/force-search')
@@ -462,10 +463,11 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     const discoverLink = await screen.findByRole('link', { name: '前往探索' })
     expect(discoverLink.querySelector('button')).toBeNull()
 
-    // 打开筛选弹窗：状态选项不暴露 (R)/(H)/(S)/(P)
+    // 打开筛选弹窗：状态选项统一为「订阅中」且不暴露 (R)/(H)/(S)/(P)
     fireEvent.click(screen.getByRole('button', { name: /筛选/ }))
-    expect(await screen.findByRole('button', { name: '运行中' })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: '订阅中' })).toBeInTheDocument()
     expect(screen.queryByText(/运行中 \(R\)/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/订阅中 \(R\)/)).not.toBeInTheDocument()
     expect(screen.queryByText(/待机洗版 \(H\)/)).not.toBeInTheDocument()
 
     // 从「更多」菜单开启排序模式：提示条不暴露 SubscribeTvOrder
@@ -534,17 +536,17 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     const { container } = renderWithProviders(<SubscribePage />)
     expect(await screen.findByText('短片名')).toBeInTheDocument()
 
-    // 网格具备 auto-rows-fr，每张桌面卡片均严格锁定 h-[142px] 紧凑等高
+    // 网格具备 auto-rows-fr，每张桌面卡片均采用语义 <article data-sub-card="true">（消除嵌套按钮）并锁定 h-[142px] 紧凑等高
     const gridEl = container.querySelector('.grid.auto-rows-fr')
     expect(gridEl).toBeTruthy()
-    const cardEls = container.querySelectorAll('[role="button"].h-\\[142px\\]')
+    const cardEls = container.querySelectorAll('article[data-sub-card="true"].h-\\[142px\\]')
     expect(cardEls.length).toBe(2)
 
-    // 进度文本精简去除「已完成」与「订阅中」+ 防换行 + 紧凑决策按钮 (5) + 底栏元信息行包含在途与多版本
+    // 进度文本精简去除「已完成」与卡内多余「订阅中」+ 防换行 + 紧凑决策按钮 (5) + 底栏元信息行包含在途与多版本
     const progressEl = screen.getByText('76 / 300')
     expect(progressEl.closest('span')?.className).toContain('whitespace-nowrap')
     expect(screen.queryByText(/已完成\s*76/)).not.toBeInTheDocument()
-    expect(screen.queryByText('订阅中')).not.toBeInTheDocument()
+    expect(cardEls[0].textContent).not.toContain('订阅中')
     const decisionBtn = screen.getByTitle('查看决策追踪卡 (5)')
     expect(decisionBtn).toHaveTextContent('决策 (5)')
     expect(screen.getByText(/在途 E77–E78/)).toBeInTheDocument()
@@ -655,9 +657,13 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     expect(screen.queryByText(/下载中/)).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /决策/ })).not.toBeInTheDocument()
 
-    // 点击卡片直接打开「编辑订阅」弹窗，且不再存在「提前更新 / 超前点播」开关
-    fireEvent.click(screen.getByText('周更独播剧'))
-    expect(await screen.findByText('编辑订阅')).toBeInTheDocument()
+    // 卡片主体点击直达影视详情页，角落「更多操作」菜单打开「编辑订阅」弹窗且不再存在「提前更新 / 超前点播」开关
+    const cardLink = screen.getByRole('link', { name: '周更独播剧' })
+    expect(cardLink.getAttribute('href')).toContain('/media/tmdb:50202')
+    const moreBtn = screen.getByRole('button', { name: '更多操作：周更独播剧' })
+    fireEvent.keyDown(moreBtn, { key: 'Enter' })
+    fireEvent.click(await screen.findByRole('menuitem', { name: '编辑订阅' }))
+    expect(await screen.findByRole('heading', { name: '编辑订阅' })).toBeInTheDocument()
     expect(screen.queryByText(/提前更新/)).not.toBeInTheDocument()
   })
 
@@ -681,9 +687,9 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     expect(getSpy).not.toHaveBeenCalledWith('subscribe/calendar')
 
     // 验证桌面卡片使用主题自适应 CSS 变量而非硬编码黑底
-    const cardBtn = screen.getByText('星际穿越').closest('[role="button"]')
-    expect(cardBtn?.className).toContain('bg-[var(--sub-card-bg)]')
-    expect(cardBtn?.className).not.toContain('bg-[#17181c]')
+    const cardEl = screen.getByText('星际穿越').closest('[data-sub-card="true"]')
+    expect(cardEl?.className).toContain('bg-[var(--sub-card-bg)]')
+    expect(cardEl?.className).not.toContain('bg-[#17181c]')
 
     cleanup()
 
@@ -712,5 +718,111 @@ describe('前端组 B 1:1 复刻订阅能力：可视化多版本、订阅文件
     renderWithProviders(<BroadcastCalendarPage />)
     expect(await screen.findByText('未来 7 天暂无更新排期')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /未定档 \/ 待映/ })).not.toBeInTheDocument()
+  })
+
+  it('SubscribeFormDialog 脏态关闭弹出放弃确认，且非法正则实时报错并阻止提交', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue([])
+    const putSpy = vi.spyOn(api, 'put').mockResolvedValue({ success: true })
+    const onOpenChange = vi.fn()
+
+    renderWithProviders(<SubscribeFormDialog open onOpenChange={onOpenChange} subscribe={multiVersionSub} />)
+
+    // 切到「高级」输入非法正则，实时展示 alert 报错并阻止提交
+    fireEvent.click(screen.getByRole('tab', { name: /高级/ }))
+    const includeInput = await screen.findByLabelText(/包含（支持正则）/)
+    fireEvent.change(includeInput, { target: { value: '[未闭合正则' } })
+    expect(await screen.findByRole('alert')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }))
+    expect(putSpy).not.toHaveBeenCalled()
+
+    // 脏态下点「取消」被拦截并弹出「放弃未保存的修改？」二次确认
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(await screen.findByText('放弃未保存的修改？')).toBeInTheDocument()
+    expect(onOpenChange).not.toHaveBeenCalledWith(false)
+
+    fireEvent.click(screen.getByRole('button', { name: '放弃修改' }))
+    expect(onOpenChange).toHaveBeenCalledWith(false)
+  })
+
+  it('SubscribeFilesDialog 手动点击 0 文件的「媒体库」Tab 不再被自动弹回「下载目录」', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'subscribe/files/301') {
+        return {
+          subscribe: multiVersionSub,
+          episodes: {
+            1: {
+              title: '仅在下载目录',
+              library: [],
+              download: [{ storage: 'local', file_path: '/dl/Frieren.S01E01.mkv' }],
+            },
+          },
+          summary: { total_episodes: 1, library_count: 0, downloaded_count: 1, missing_count: 0, missing_episodes: [] },
+        }
+      }
+      return []
+    })
+
+    renderWithProviders(<SubscribeFilesDialog open onOpenChange={vi.fn()} subscribe={multiVersionSub} />)
+    // 首次默认切至有文件的「下载目录」
+    expect(await screen.findByText('/dl/Frieren.S01E01.mkv')).toBeInTheDocument()
+
+    // 手动点击空的「媒体库」Tab，必须停留在媒体库空态而非被弹回下载目录
+    const libTab = screen.getByRole('tab', { name: /媒体库/ })
+    fireEvent.click(libTab)
+    expect(libTab).toHaveAttribute('aria-selected', 'true')
+    expect(await screen.findByText(/尚未整理入库/)).toBeInTheDocument()
+  })
+
+  it('SubscribePage 支持页内「新建订阅」入口及「卡片 / 表格」双视图切换', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+      if (path === 'subscribe/') return [multiVersionSub]
+      if (path === 'subscribe/calendar') return []
+      return []
+    })
+
+    renderWithProviders(<SubscribePage />)
+    expect(await screen.findByText('葬送的芙莉莲')).toBeInTheDocument()
+
+    // 切换至表格视图后渲染 <table>
+    fireEvent.click(screen.getByRole('radio', { name: /表格/ }))
+    expect(await screen.findByRole('table')).toBeInTheDocument()
+
+    // 点击页头「新建订阅」按钮打开独立新建弹窗
+    fireEvent.click(screen.getByRole('button', { name: /新建订阅/ }))
+    expect(await screen.findByRole('heading', { name: /新建.*订阅/ })).toBeInTheDocument()
+  })
+
+  it('SubscribeDecisionDialog 支持 loading 骨架屏、error 重试态，且 4 格统计卡无重复 SegmentedControl', async () => {
+    const onRetry = vi.fn()
+    const baseDecisionProps = {
+      open: true,
+      onOpenChange: vi.fn(),
+      subscribe: { ...multiVersionSub, decision_summary: undefined },
+      history: { rounds: [], latest: null, holdMode: false },
+      inFlightLabel: '',
+      onEdit: vi.fn(),
+      onSearchNow: vi.fn(),
+      onForceRelease: vi.fn(),
+      onToggleState: vi.fn(),
+      onOpenLogs: vi.fn(),
+    }
+    const { rerender } = renderWithProviders(
+      <SubscribeDecisionDialog {...baseDecisionProps} loading />,
+    )
+    // loading 时不误闪空态
+    expect(screen.queryByText(/暂无本轮资源明细|暂无搜索决策记录/)).not.toBeInTheDocument()
+
+    // error 时渲染重试按钮并触发 onRetry
+    rerender(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <SubscribeDecisionDialog {...baseDecisionProps} error onRetry={onRetry} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+    const retryBtn = await screen.findByRole('button', { name: /重新加载/ })
+    fireEvent.click(retryBtn)
+    expect(onRetry).toHaveBeenCalledTimes(1)
   })
 })

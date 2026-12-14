@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
   CheckCircle2,
@@ -22,6 +22,7 @@ import {
   DialogHeader,
   DialogTitle,
   EmptyState,
+  SegmentedControl,
   Skeleton,
   StatusDot,
   cn,
@@ -168,15 +169,16 @@ export function SubscribeFilesDialog({ open, onOpenChange, subscribe }: Subscrib
     [filteredSlots, selectedEp],
   )
 
-  // 自动优先展示有文件的 Tab
+  const activeEpisode = activeSlot?.episode ?? null
+  const activeSlotRef = useRef<EpisodeSlot | null>(null)
+  activeSlotRef.current = activeSlot
+
+  // 仅在选中集数变化或数据首次加载时决定默认 Tab，绝不监听 fileTab 以免点进空 Tab 被弹回
   useEffect(() => {
-    if (!activeSlot) return
-    if (fileTab === 'library' && activeSlot.library.length === 0 && activeSlot.download.length > 0) {
-      setFileTab('download')
-    } else if (fileTab === 'download' && activeSlot.download.length === 0 && activeSlot.library.length > 0) {
-      setFileTab('library')
-    }
-  }, [activeSlot, fileTab])
+    const slot = activeSlotRef.current
+    if (!slot) return
+    setFileTab(slot.library.length > 0 ? 'library' : slot.download.length > 0 ? 'download' : 'library')
+  }, [open, subscribe?.id, activeEpisode])
 
   const summary = filesQuery.data?.summary
   const totalCount = summary?.total_episodes ?? episodeSlots.length
@@ -313,33 +315,22 @@ export function SubscribeFilesDialog({ open, onOpenChange, subscribe }: Subscrib
               {/* 状态筛选条 */}
               {episodeSlots.length > 0 && (
                 <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <div className="mp-tab-groove inline-flex items-center gap-0.5">
-                    {(
-                      [
-                        { id: 'all', label: `全部 (${episodeSlots.length})` },
-                        { id: 'library', label: `已入库 (${libraryCount})` },
-                        {
-                          id: 'download',
-                          label: `仅下载 (${episodeSlots.filter(s => s.status === 'download').length})`,
-                        },
-                        { id: 'missing', label: `缺失 (${missingCount})` },
-                      ] as const
-                    ).map(tab => (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        onClick={() => setEpFilter(tab.id)}
-                        className={cn(
-                          'h-7 px-2.5 rounded-[6px] text-xs font-medium cursor-pointer border transition-colors',
-                          epFilter === tab.id
-                            ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] border-[var(--mp-tab-active-border)]'
-                            : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                        )}
-                      >
-                        {tab.label}
-                      </button>
-                    ))}
-                  </div>
+                  <SegmentedControl<EpisodeFilter>
+                    size="sm"
+                    ariaLabel="按状态筛选集数"
+                    value={epFilter}
+                    onValueChange={setEpFilter}
+                    options={[
+                      { value: 'all', label: '全部', badge: episodeSlots.length },
+                      { value: 'library', label: '已入库', badge: libraryCount },
+                      {
+                        value: 'download',
+                        label: '仅下载',
+                        badge: episodeSlots.filter(s => s.status === 'download').length,
+                      },
+                      { value: 'missing', label: '缺失', badge: missingCount },
+                    ]}
+                  />
                 </div>
               )}
 
@@ -376,7 +367,7 @@ export function SubscribeFilesDialog({ open, onOpenChange, subscribe }: Subscrib
                             <span className="text-xs font-semibold tabular-nums shrink-0">{slot.label}</span>
                             <span className="text-xs truncate">{slot.title}</span>
                           </div>
-                          <span className="text-[10.5px] tabular-nums text-[var(--fg-muted)] shrink-0">
+                          <span className="text-[11px] tabular-nums text-[var(--fg-muted)] shrink-0">
                             库 {slot.library.length} · 下 {slot.download.length}
                           </span>
                         </button>
@@ -384,8 +375,8 @@ export function SubscribeFilesDialog({ open, onOpenChange, subscribe }: Subscrib
                     })}
                   </div>
 
-                  {/* 右栏：当前选中集的文件分布 */}
-                  <div className="md:col-span-8 mp-well p-3.5 flex flex-col gap-3">
+                  {/* 右栏：当前选中集的文件分布（外层平铺，单层 mp-well 列表项避免套娃） */}
+                  <div className="md:col-span-8 flex flex-col gap-3 min-w-0">
                     {activeSlot && (
                       <>
                         <div className="flex items-center justify-between gap-2 flex-wrap border-b border-[var(--mp-hairline)] pb-2.5">
@@ -398,32 +389,17 @@ export function SubscribeFilesDialog({ open, onOpenChange, subscribe }: Subscrib
                             </span>
                           </div>
 
-                          <div className="mp-tab-groove inline-flex items-center gap-0.5">
-                            <button
-                              type="button"
-                              onClick={() => setFileTab('library')}
-                              className={cn(
-                                'h-7 px-2.5 rounded-[6px] text-xs font-medium cursor-pointer border transition-colors',
-                                fileTab === 'library'
-                                  ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] border-[var(--mp-tab-active-border)]'
-                                  : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                              )}
-                            >
-                              媒体库 ({activeSlot.library.length})
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setFileTab('download')}
-                              className={cn(
-                                'h-7 px-2.5 rounded-[6px] text-xs font-medium cursor-pointer border transition-colors',
-                                fileTab === 'download'
-                                  ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] border-[var(--mp-tab-active-border)]'
-                                  : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                              )}
-                            >
-                              下载目录 ({activeSlot.download.length})
-                            </button>
-                          </div>
+                          <SegmentedControl<'library' | 'download'>
+                            size="sm"
+                            roleMode="tab"
+                            ariaLabel="切换文件来源"
+                            value={fileTab}
+                            onValueChange={setFileTab}
+                            options={[
+                              { value: 'library', label: '媒体库', badge: activeSlot.library.length },
+                              { value: 'download', label: '下载目录', badge: activeSlot.download.length },
+                            ]}
+                          />
                         </div>
 
                         <div className="flex-1 overflow-y-auto max-h-[300px] space-y-2">
@@ -438,19 +414,21 @@ export function SubscribeFilesDialog({ open, onOpenChange, subscribe }: Subscrib
                               activeSlot.library.map((lf, idx) => (
                                 <div
                                   key={`${lf.file_path || lf.itemid || idx}-${idx}`}
-                                  className="mp-well bg-[var(--bg-surface)] p-3 space-y-1.5"
+                                  className="mp-well p-3 space-y-1.5"
                                 >
                                   <div className="flex items-center justify-between gap-2">
                                     <div className="flex items-center gap-1.5 flex-wrap">
-                                      <Badge tone="ok" className="gap-1">
+                                      <Badge tone="ok" className={cn('gap-1', lf.server && 'mp-privacy')}>
                                         {lf.server ? <Server className="h-2.5 w-2.5" /> : <HardDrive className="h-2.5 w-2.5" />}
                                         {lf.server ? formatMediaServerTypeLabel(lf.server) : formatStorageLabel(lf.storage)}
                                       </Badge>
                                       {lf.server_type && (
-                                        <Badge tone="neutral">{formatMediaServerTypeLabel(lf.server_type)}</Badge>
+                                        <Badge tone="neutral" className="mp-privacy">
+                                          {formatMediaServerTypeLabel(lf.server_type)}
+                                        </Badge>
                                       )}
                                       {lf.itemid && (
-                                        <span className="text-[10.5px] font-mono text-[var(--fg-muted)]">
+                                        <span className="text-[11px] font-mono text-[var(--fg-muted)]">
                                           ID: {lf.itemid}
                                         </span>
                                       )}
@@ -466,7 +444,12 @@ export function SubscribeFilesDialog({ open, onOpenChange, subscribe }: Subscrib
                                       </Button>
                                     )}
                                   </div>
-                                  <div className="text-xs font-mono text-[var(--fg-secondary)] break-all leading-relaxed">
+                                  <div
+                                    className={cn(
+                                      'text-xs font-mono text-[var(--fg-secondary)] break-all leading-relaxed',
+                                      lf.file_path && 'mp-privacy',
+                                    )}
+                                  >
                                     {lf.file_path || '（媒体服务器未返回本地路径）'}
                                   </div>
                                 </div>
@@ -482,14 +465,18 @@ export function SubscribeFilesDialog({ open, onOpenChange, subscribe }: Subscrib
                             activeSlot.download.map((df, idx) => (
                               <div
                                 key={`${df.hash || df.file_path || idx}-${idx}`}
-                                className="mp-well bg-[var(--bg-surface)] p-3 space-y-1.5"
+                                className="mp-well p-3 space-y-1.5"
                               >
                                 <div className="flex items-center justify-between gap-2">
                                   <div className="flex items-center gap-1.5 flex-wrap">
-                                    {df.site_name && <Badge tone="accent">{df.site_name}</Badge>}
+                                    {df.site_name && (
+                                      <Badge tone="accent" className="mp-privacy">
+                                        {df.site_name}
+                                      </Badge>
+                                    )}
                                     {df.downloader && <Badge tone="neutral">{df.downloader}</Badge>}
                                     {df.hash && (
-                                      <span className="text-[10.5px] font-mono text-[var(--fg-muted)]">
+                                      <span className="text-[11px] font-mono text-[var(--fg-muted)]">
                                         {df.hash.slice(0, 10)}
                                       </span>
                                     )}
@@ -506,11 +493,16 @@ export function SubscribeFilesDialog({ open, onOpenChange, subscribe }: Subscrib
                                   )}
                                 </div>
                                 {df.torrent_title && (
-                                  <div className="text-xs font-medium text-[var(--fg-primary)] break-all">
+                                  <div className="mp-privacy text-xs font-medium text-[var(--fg-primary)] break-all">
                                     {df.torrent_title}
                                   </div>
                                 )}
-                                <div className="text-xs font-mono text-[var(--fg-secondary)] break-all leading-relaxed">
+                                <div
+                                  className={cn(
+                                    'text-xs font-mono text-[var(--fg-secondary)] break-all leading-relaxed',
+                                    df.file_path && 'mp-privacy',
+                                  )}
+                                >
                                   {df.file_path || '—'}
                                 </div>
                               </div>

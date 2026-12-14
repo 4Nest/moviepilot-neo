@@ -46,6 +46,7 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
+  SegmentedControl,
   Tooltip,
   TooltipContent,
   TooltipTrigger,
@@ -1215,38 +1216,35 @@ export function NotificationTemplateDialog({
 
         {/* 第一工具栏：普通模板 / Rich Message 切换 + 重新转译 + 语法与变量说明 */}
         <div className="template-editor-toolbar">
-          <div className="mp-segmented" role="tablist" aria-label="模板类型切换">
-            <button
-              type="button"
-              role="tab"
-              className={cn('mp-segmented__btn', activeTab === 'plain' && 'is-active', hasPlainErrors && 'has-error')}
-              aria-selected={activeTab === 'plain'}
-              onClick={() => void switchTab('plain')}
-            >
-              <span>普通模板</span>
-              {hasPlainErrors && (
-                <span className="template-error-badge" aria-hidden="true">
-                  {plainErrors.length}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className={cn('mp-segmented__btn', activeTab === 'rich' && 'is-active', hasRichErrors && 'has-error')}
-              aria-selected={activeTab === 'rich'}
-              onClick={() => void switchTab('rich')}
-            >
-              <span>富文本模板</span>
-              {hasRichErrors ? (
-                <span className="template-error-badge" aria-hidden="true">
-                  {richErrors.length}
-                </span>
-              ) : hasCustomRichTemplate ? (
-                <span className="template-rich-dot" aria-hidden="true" />
-              ) : null}
-            </button>
-          </div>
+          <SegmentedControl
+            size="sm"
+            roleMode="tab"
+            ariaLabel="模板类型切换"
+            value={activeTab}
+            onValueChange={next => void switchTab(next)}
+            options={[
+              {
+                value: 'plain' as const,
+                label: '普通模板',
+                extra: hasPlainErrors ? (
+                  <span className="template-error-badge" aria-hidden="true">
+                    {plainErrors.length}
+                  </span>
+                ) : undefined,
+              },
+              {
+                value: 'rich' as const,
+                label: '富文本模板',
+                extra: hasRichErrors ? (
+                  <span className="template-error-badge" aria-hidden="true">
+                    {richErrors.length}
+                  </span>
+                ) : hasCustomRichTemplate ? (
+                  <span className="template-rich-dot" aria-hidden="true" />
+                ) : undefined,
+              },
+            ]}
+          />
 
           <div className="template-toolbar-actions">
             {activeTab === 'rich' && (
@@ -1284,7 +1282,7 @@ export function NotificationTemplateDialog({
                       <TooltipTrigger asChild>
                         <button
                           type="button"
-                          className="template-format-btn"
+                          className="mp-touch-target template-format-btn"
                           aria-label={action.label}
                           onMouseDown={e => e.preventDefault()}
                           onClick={() => handleFormatAction(action.id)}
@@ -1303,7 +1301,7 @@ export function NotificationTemplateDialog({
                       <TooltipTrigger asChild>
                         <button
                           type="button"
-                          className="template-format-btn"
+                          className="mp-touch-target template-format-btn"
                           aria-label={action.label}
                           onMouseDown={e => e.preventDefault()}
                           onClick={() => handleFormatAction(action.id)}
@@ -1322,7 +1320,7 @@ export function NotificationTemplateDialog({
                   <button
                     key={action.id}
                     type="button"
-                    className="template-format-btn template-format-btn--labeled"
+                    className="mp-touch-target template-format-btn template-format-btn--labeled"
                     title={action.label}
                     aria-label={action.label}
                     onMouseDown={e => e.preventDefault()}
@@ -1342,7 +1340,7 @@ export function NotificationTemplateDialog({
                   <DropdownMenuTrigger asChild>
                     <button
                       type="button"
-                      className="template-format-btn template-format-btn--labeled template-format-btn--var"
+                      className="mp-touch-target template-format-btn template-format-btn--labeled template-format-btn--var"
                       aria-label="插入变量"
                       onMouseDown={e => e.preventDefault()}
                     >
@@ -1361,7 +1359,7 @@ export function NotificationTemplateDialog({
                         className="justify-between gap-3"
                         onSelect={() => handleInsertVariable(item.snippet)}
                       >
-                        <span className="text-[12.5px] text-[var(--fg-primary)]">{item.label}</span>
+                        <span className="text-[13px] text-[var(--fg-primary)]">{item.label}</span>
                         <code className="rounded bg-[var(--tile-bg)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--fg-secondary)]">
                           {item.snippet}
                         </code>
@@ -1374,34 +1372,24 @@ export function NotificationTemplateDialog({
           </div>
 
           {/* 三态视图分段切换 */}
-          <div className="mp-segmented" role="group" aria-label="视图切换">
-            <button
-              type="button"
-              className={cn('mp-segmented__btn', effectiveViewMode === 'source' && 'is-active')}
-              aria-pressed={effectiveViewMode === 'source'}
-              onClick={() => switchViewMode('source')}
-            >
-              源码
-            </button>
-            {isDesktop && (
-              <button
-                type="button"
-                className={cn('mp-segmented__btn', effectiveViewMode === 'split' && 'is-active')}
-                aria-pressed={effectiveViewMode === 'split'}
-                onClick={() => switchViewMode('split')}
-              >
-                分屏
-              </button>
-            )}
-            <button
-              type="button"
-              className={cn('mp-segmented__btn', effectiveViewMode === 'preview' && 'is-active')}
-              aria-pressed={effectiveViewMode === 'preview'}
-              onClick={() => switchViewMode('preview')}
-            >
-              预览
-            </button>
-          </div>
+          <SegmentedControl
+            size="sm"
+            ariaLabel="视图切换"
+            value={effectiveViewMode}
+            onValueChange={switchViewMode}
+            options={
+              isDesktop
+                ? [
+                    { value: 'source' as const, label: '源码' },
+                    { value: 'split' as const, label: '分屏' },
+                    { value: 'preview' as const, label: '预览' },
+                  ]
+                : [
+                    { value: 'source' as const, label: '源码' },
+                    { value: 'preview' as const, label: '预览' },
+                  ]
+            }
+          />
         </div>
 
         {/* 可折叠语法与变量说明面板 */}
@@ -1490,24 +1478,16 @@ export function NotificationTemplateDialog({
             <div className="template-preview-pane" data-testid="template-preview-pane">
               <div className="template-preview-bar">
                 <div className="template-preview-bar-left">
-                  <div className="mp-segmented" role="group" aria-label="预览样例切换">
-                    <button
-                      type="button"
-                      className={cn('mp-segmented__btn', previewMediaKind === 'movie' && 'is-active')}
-                      aria-pressed={previewMediaKind === 'movie'}
-                      onClick={() => setPreviewMediaKind('movie')}
-                    >
-                      电影
-                    </button>
-                    <button
-                      type="button"
-                      className={cn('mp-segmented__btn', previewMediaKind === 'tv' && 'is-active')}
-                      aria-pressed={previewMediaKind === 'tv'}
-                      onClick={() => setPreviewMediaKind('tv')}
-                    >
-                      剧集
-                    </button>
-                  </div>
+                  <SegmentedControl
+                    size="sm"
+                    ariaLabel="预览样例切换"
+                    value={previewMediaKind}
+                    onValueChange={setPreviewMediaKind}
+                    options={[
+                      { value: 'movie' as const, label: '电影' },
+                      { value: 'tv' as const, label: '剧集' },
+                    ]}
+                  />
                   <span className="template-preview-mode-label">
                     {activeTab === 'rich' ? 'Telegram Rich Message 预览' : '普通通知预览'}
                   </span>
@@ -1517,7 +1497,7 @@ export function NotificationTemplateDialog({
                   <TooltipTrigger asChild>
                     <button
                       type="button"
-                      className="template-format-btn"
+                      className="mp-touch-target template-format-btn"
                       aria-label="随机换图"
                       disabled={shufflingImage}
                       onClick={() => void validateTemplates({ randomizeImage: true })}

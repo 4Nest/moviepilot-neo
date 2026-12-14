@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useId, useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
@@ -10,6 +10,7 @@ import {
   FolderOpen,
   FolderPlus,
   FolderSync,
+  MoreHorizontal,
   Play,
   RefreshCw,
   Settings,
@@ -38,8 +39,11 @@ import {
   Input,
   Label,
   ProgressBar,
+  QueryErrorState,
   SearchInput,
+  SegmentedControl,
   Select,
+  Skeleton,
   StatusDot,
   formatBytes,
   formatRelativeTime,
@@ -48,6 +52,7 @@ import {
 import { api } from '@/lib/api/client'
 import { formatStrmSourceLabel } from '@/lib/displayLabels'
 import type { StrmRecordItem, StrmSubLibraryAudit } from '@/lib/api/types'
+import { useUIStore } from '@/stores/uiStore'
 import { StoragePathPickerDialog } from '@/features/files/StoragePathPickerDialog'
 
 interface ApiWriteResult {
@@ -125,6 +130,45 @@ function getBasename(p?: string): string {
   return idx >= 0 ? norm.slice(idx + 1) : norm
 }
 
+type StrmGenMode = 'incremental' | 'overwrite' | 'sync_clean'
+
+const GEN_MODE_META: Record<
+  StrmGenMode,
+  {
+    label: string
+    primaryAction: string
+    rowAction: string
+    destructive: boolean
+  }
+> = {
+  incremental: {
+    label: '增量补齐',
+    primaryAction: '扫描生成',
+    rowAction: '生成',
+    destructive: false,
+  },
+  overwrite: {
+    label: '覆写重建',
+    primaryAction: '覆写重建',
+    rowAction: '覆写重建',
+    destructive: true,
+  },
+  sync_clean: {
+    label: '同步清孤儿',
+    primaryAction: '同步清孤儿',
+    rowAction: '同步清孤儿',
+    destructive: true,
+  },
+}
+
+interface PendingGenerateRequest {
+  mappingId?: string
+  mappingName?: string
+  cloudDir?: string
+  strmDir?: string
+  mode: 'overwrite' | 'sync_clean'
+}
+
 interface StrmManagementTabProps {
   lastSyncAt?: string | null
   onOpenCleanOrphan: () => void
@@ -142,13 +186,15 @@ export function StrmManagementTab({
   onTriggerAudit,
   auditPending,
 }: StrmManagementTabProps) {
+  const idPrefix = useId()
   const navigate = useNavigate()
   const queryClient = useQueryClient()
+  const privacyMode = useUIStore(s => s.privacyMode)
   const STRM_PAGE_SIZE = 20
   const [strmSearch, setStrmSearch] = useState('')
   const [statusFilter, setStatusFilter] = useState<'all' | 'ready' | 'pending' | 'failed'>('all')
   const [strmPage, setStrmPage] = useState(0)
-  const [genMode, setGenMode] = useState<'incremental' | 'overwrite' | 'sync_clean'>('incremental')
+  const [genMode, setGenMode] = useState<StrmGenMode>('incremental')
 
   // 添加自定义监控目录弹窗
   const [addMappingOpen, setAddMappingOpen] = useState(false)
@@ -157,9 +203,10 @@ export function StrmManagementTab({
   const [newMapStrmDir, setNewMapStrmDir] = useState('')
   const [pathPickerTarget, setPathPickerTarget] = useState<'cloud' | 'local' | null>(null)
 
-  // 单条安全删除与映射移除二次确认、行级忙碌状态
+  // 单条安全删除、映射移除与破坏性生成二次确认、行级忙碌状态
   const [deleteTarget, setDeleteTarget] = useState<StrmRecordViewItem | null>(null)
   const [removeMappingTarget, setRemoveMappingTarget] = useState<StrmSyncMappingItem | null>(null)
+  const [pendingGenerate, setPendingGenerate] = useState<PendingGenerateRequest | null>(null)
   const [rowBusyKey, setRowBusyKey] = useState<string | null>(null)
   const [generatingMappingId, setGeneratingMappingId] = useState<string | null>(null)
 
@@ -215,6 +262,7 @@ export function StrmManagementTab({
         return
       }
       toast.success(res?.message || '已启动 STRM 扫描生成')
+      setPendingGenerate(null)
       void queryClient.invalidateQueries({ queryKey: ['cloud', 'strm'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '启动 STRM 生成失败'),
@@ -340,6 +388,28 @@ export function StrmManagementTab({
     saveCustomMappingsMut.mutate(customMappings.filter(m => m.id !== targetId))
   }
 
+  const genModeMeta = GEN_MODE_META[genMode]
+  const enabledMappingsCount = mappings.filter(m => m.enabled).length
+
+  const requestGenerate = (target?: StrmSyncMappingItem) => {
+    if (genMode === 'incremental') {
+      generateMut.mutate({
+        mappingId: target?.id,
+        cloudDir: target?.cloud_dir,
+        strmDir: target?.strm_dir,
+        mode: genMode,
+      })
+      return
+    }
+    setPendingGenerate({
+      mappingId: target?.id,
+      mappingName: target?.name,
+      cloudDir: target?.cloud_dir,
+      strmDir: target?.strm_dir,
+      mode: genMode,
+    })
+  }
+
   return (
     <div className="space-y-4">
       {/* 1. 顶部概览与核心操作栏 */}
@@ -358,7 +428,7 @@ export function StrmManagementTab({
                 size="sm"
                 aria-label="STRM 生成模式"
                 value={genMode}
-                onValueChange={val => setGenMode(val as 'incremental' | 'overwrite' | 'sync_clean')}
+                onValueChange={val => setGenMode(val as StrmGenMode)}
                 options={[
                   { value: 'incremental', label: '增量补齐' },
                   { value: 'overwrite', label: '覆写重建' },
@@ -367,28 +437,41 @@ export function StrmManagementTab({
               />
             </div>
             {gen?.running ? (
-              <Button size="sm" variant="danger" loading={cancelGenMut.isPending} onClick={() => cancelGenMut.mutate()}>
+              <Button
+                size="sm"
+                variant="danger"
+                className="mp-touch-target"
+                loading={cancelGenMut.isPending}
+                onClick={() => cancelGenMut.mutate()}
+              >
                 <Square className="h-3.5 w-3.5" />
                 停止扫描
               </Button>
             ) : (
               <Button
                 size="sm"
-                variant="primary"
+                variant={genModeMeta.destructive ? 'danger' : 'primary'}
+                className="mp-touch-target"
                 loading={generatingMappingId === '__all__'}
-                onClick={() => generateMut.mutate({ mode: genMode })}
+                onClick={() => requestGenerate()}
               >
                 <Play className="h-3.5 w-3.5" />
-                扫描生成
+                {genModeMeta.primaryAction}
               </Button>
             )}
-            <Button size="sm" variant="secondary" loading={lifeEventPending} onClick={onTriggerLifeEvent}>
+            <Button
+              size="sm"
+              variant="secondary"
+              className="mp-touch-target"
+              loading={lifeEventPending}
+              onClick={onTriggerLifeEvent}
+            >
               <RefreshCw className="h-3.5 w-3.5" />
               增量同步
             </Button>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
-                <Button size="sm" variant="secondary">
+                <Button size="sm" variant="secondary" className="mp-touch-target">
                   维护
                   <ChevronDown className="h-3.5 w-3.5 opacity-70" />
                 </Button>
@@ -423,62 +506,94 @@ export function StrmManagementTab({
         <div className="grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-[var(--mp-hairline)] pt-2 border-t border-[var(--mp-hairline)]">
           <div className="py-2 sm:py-0.5 sm:pr-4">
             <div className="text-[11px] text-[var(--fg-muted)]">STRM 文件总数</div>
-            <div className="mt-1 flex items-baseline justify-between gap-2">
-              <span className="text-lg font-semibold tabular-nums text-[var(--fg-primary)]">
-                {totalStrm}
-              </span>
-              <span
-                className="text-[11px] font-mono text-[var(--fg-muted)] truncate max-w-[65%] mp-privacy"
-                title={overview?.config?.strm_output_dir || '/media/strm'}
-              >
-                {overview?.config?.strm_output_dir || '/media/strm'}
-              </span>
-            </div>
+            {overviewQ.isLoading ? (
+              <div className="mt-1.5 flex items-center justify-between gap-2">
+                <Skeleton className="h-6 w-16" />
+                <Skeleton className="h-4 w-28" />
+              </div>
+            ) : (
+              <div className="mt-1 flex items-baseline justify-between gap-2">
+                <span className="text-lg font-semibold tabular-nums text-[var(--fg-primary)]">
+                  {totalStrm}
+                </span>
+                <span
+                  className="text-[11px] font-mono text-[var(--fg-muted)] truncate max-w-[65%] mp-privacy"
+                  title={privacyMode ? undefined : overview?.config?.strm_output_dir || '/media/strm'}
+                >
+                  {overview?.config?.strm_output_dir || '/media/strm'}
+                </span>
+              </div>
+            )}
           </div>
           <div className="py-2 sm:py-0.5 sm:px-4">
             <div className="text-[11px] text-[var(--fg-muted)]">MediaInfo 秒开就绪</div>
-            <div className="mt-1 flex items-center justify-between gap-2">
-              <div className="flex items-baseline gap-2">
-                <span className="text-lg font-semibold tabular-nums text-[var(--status-ok)]">
-                  {miReady}
-                </span>
-                <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">{miRate}%</span>
+            {overviewQ.isLoading ? (
+              <div className="mt-1.5 flex items-center justify-between gap-2">
+                <Skeleton className="h-6 w-20" />
+                <Skeleton className="h-4 w-20" />
               </div>
-              {miPending > 0 ? (
-                <button
-                  type="button"
-                  disabled={backfillMIMut.isPending}
-                  onClick={() => backfillMIMut.mutate()}
-                  className="text-[11px] font-medium text-[var(--status-warn)] hover:underline cursor-pointer disabled:opacity-50"
-                >
-                  待补全 {miPending} · 立即补全
-                </button>
-              ) : (
-                <span className="text-[11px] text-[var(--fg-muted)]">全部就绪</span>
-              )}
-            </div>
+            ) : (
+              <div className="mt-1 flex items-center justify-between gap-2">
+                <div className="flex items-baseline gap-2">
+                  <span className="text-lg font-semibold tabular-nums text-[var(--status-ok)]">
+                    {miReady}
+                  </span>
+                  <span className="text-[11px] tabular-nums text-[var(--fg-muted)]">{miRate}%</span>
+                </div>
+                {miPending > 0 ? (
+                  <button
+                    type="button"
+                    disabled={backfillMIMut.isPending}
+                    onClick={() => backfillMIMut.mutate()}
+                    className="mp-touch-target text-[11px] font-medium text-[var(--status-warn)] hover:underline cursor-pointer disabled:opacity-50"
+                  >
+                    待补全 {miPending} · 立即补全
+                  </button>
+                ) : (
+                  <span className="text-[11px] text-[var(--fg-muted)]">全部就绪</span>
+                )}
+              </div>
+            )}
           </div>
           <div className="py-2 sm:py-0.5 sm:pl-4">
             <div className="text-[11px] text-[var(--fg-muted)]">健康巡检（死链 / 孤立）</div>
-            <div className="mt-1 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 tabular-nums">
-                <StatusDot status={auditSummary.dead > 0 ? 'err' : auditSummary.orphaned > 0 ? 'warn' : 'ok'} />
-                <span className="text-lg font-semibold text-[var(--fg-primary)]">
-                  {auditSummary.dead} / {auditSummary.orphaned}
-                </span>
+            {auditQ.isLoading ? (
+              <div className="mt-1.5 flex items-center justify-between gap-2">
+                <Skeleton className="h-6 w-20" />
+                <Skeleton className="h-4 w-16" />
               </div>
-              {auditSummary.hasIssue ? (
+            ) : auditQ.isError ? (
+              <div className="mt-1 flex items-center justify-between gap-2">
+                <span className="text-xs text-[var(--status-err)]">巡检数据加载失败</span>
                 <button
                   type="button"
-                  onClick={onOpenCleanOrphan}
-                  className="text-[11px] font-medium text-[var(--status-err)] hover:underline cursor-pointer"
+                  onClick={() => void auditQ.refetch()}
+                  className="mp-touch-target text-[11px] font-medium text-[var(--accent-text)] hover:underline cursor-pointer"
                 >
-                  清理失效
+                  重试
                 </button>
-              ) : (
-                <span className="text-[11px] text-[var(--fg-muted)]">无异常</span>
-              )}
-            </div>
+              </div>
+            ) : (
+              <div className="mt-1 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 tabular-nums">
+                  <StatusDot status={auditSummary.dead > 0 ? 'err' : auditSummary.orphaned > 0 ? 'warn' : 'ok'} />
+                  <span className="text-lg font-semibold text-[var(--fg-primary)]">
+                    {auditSummary.dead} / {auditSummary.orphaned}
+                  </span>
+                </div>
+                {auditSummary.hasIssue ? (
+                  <button
+                    type="button"
+                    onClick={onOpenCleanOrphan}
+                    className="mp-touch-target text-[11px] font-medium text-[var(--status-err)] hover:underline cursor-pointer"
+                  >
+                    清理失效
+                  </button>
+                ) : (
+                  <span className="text-[11px] text-[var(--fg-muted)]">无异常</span>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
@@ -492,12 +607,25 @@ export function StrmManagementTab({
                   {gen.running ? '正在扫描生成' : '上次扫描完成'}
                 </span>
                 {gen.current_dir && (
-                  <span className="font-mono text-[11px] text-[var(--fg-muted)] truncate max-w-[320px]">
+                  <span
+                    className="font-mono text-[11px] text-[var(--fg-muted)] truncate max-w-[320px] mp-privacy"
+                    title={privacyMode ? undefined : gen.current_dir}
+                  >
                     {gen.current_dir}
                   </span>
                 )}
               </div>
               <div className="text-[11px] tabular-nums text-[var(--fg-secondary)] flex items-center gap-2.5 flex-wrap">
+                {gen.running && gen.mappings_total === 0 && (
+                  <span className="text-[var(--fg-muted)]">
+                    已扫描 {gen.scanned_dirs} 目录 · {gen.scanned_files} 文件
+                  </span>
+                )}
+                {gen.running && gen.mappings_total > 0 && (
+                  <span className="text-[var(--fg-muted)]">
+                    目录 {gen.mappings_done}/{gen.mappings_total}
+                  </span>
+                )}
                 <span className="text-[var(--status-ok)]">新建 {gen.created}</span>
                 <span>更新 {gen.updated}</span>
                 <span>未变 {gen.unchanged}</span>
@@ -506,12 +634,22 @@ export function StrmManagementTab({
                 {gen.errors > 0 && <span className="text-[var(--status-err)]">错误 {gen.errors}</span>}
               </div>
             </div>
-            {gen.running && (
-              <ProgressBar
-                value={gen.mappings_total > 0 ? Math.max(8, Math.round((gen.mappings_done / gen.mappings_total) * 100)) : 20}
-              />
-            )}
-            {gen.last_error && <div className="text-[11px] text-[var(--status-err)] font-mono">{gen.last_error}</div>}
+            {gen.running &&
+              (gen.mappings_total > 0 ? (
+                <ProgressBar
+                  value={Math.max(8, Math.round((gen.mappings_done / gen.mappings_total) * 100))}
+                />
+              ) : (
+                <div
+                  role="progressbar"
+                  aria-label="STRM 扫描进行中"
+                  aria-valuetext={`已扫描 ${gen.scanned_dirs} 个目录，${gen.scanned_files} 个文件`}
+                  className="h-1.5 w-full rounded-full bg-[var(--tile-hover-bg)] overflow-hidden"
+                >
+                  <div className="h-full w-full rounded-full bg-[var(--accent-primary)]/75 animate-pulse" />
+                </div>
+              ))}
+            {gen.last_error && <div className="text-[11px] text-[var(--status-err)] font-mono mp-privacy">{gen.last_error}</div>}
           </div>
         )}
       </div>
@@ -523,18 +661,47 @@ export function StrmManagementTab({
             <div className="flex items-center gap-2">
               <h3 className="text-[14px] font-semibold text-[var(--fg-primary)]">同步目录</h3>
               <Badge tone="neutral">{mappings.length}</Badge>
+              {genModeMeta.destructive && (
+                <Badge tone="err">{genModeMeta.label}模式</Badge>
+              )}
             </div>
             <div className="flex items-center gap-2">
-              <Button size="xs" variant="ghost" asChild>
+              <Button size="xs" variant="ghost" className="mp-touch-target" asChild>
                 <Link to="/settings?tab=directory">整理目录</Link>
               </Button>
-              <Button size="xs" variant="secondary" onClick={() => setAddMappingOpen(true)}>
+              <Button
+                size="xs"
+                variant="secondary"
+                className="mp-touch-target"
+                onClick={() => setAddMappingOpen(true)}
+              >
                 <FolderPlus className="h-3 w-3" />
                 添加目录
               </Button>
             </div>
           </div>
-          {mappings.length === 0 ? (
+          {overviewQ.isLoading ? (
+            <div className="p-4 space-y-3" aria-label="正在加载同步目录">
+              {[0, 1, 2].map(idx => (
+                <div key={idx} className="flex items-center justify-between gap-3">
+                  <div className="flex-1 space-y-1.5">
+                    <Skeleton className="h-4 w-32" />
+                    <Skeleton className="h-3.5 w-3/4" />
+                  </div>
+                  <Skeleton className="h-6.5 w-16 shrink-0" />
+                </div>
+              ))}
+            </div>
+          ) : overviewQ.isError ? (
+            <QueryErrorState
+              framed={false}
+              title="加载同步目录失败"
+              error={overviewQ.error}
+              retrying={overviewQ.isFetching}
+              onRetry={() => void overviewQ.refetch()}
+              className="py-6"
+            />
+          ) : mappings.length === 0 ? (
             <EmptyState title="暂无 115 同步目录" className="py-6" />
           ) : (
             <div className="divide-y divide-[var(--mp-hairline)] max-h-[540px] overflow-y-auto">
@@ -553,7 +720,7 @@ export function StrmManagementTab({
                     </div>
                     <div
                       className="font-mono text-[11px] text-[var(--fg-muted)] truncate mp-privacy"
-                      title={`${m.cloud_dir} → ${m.strm_dir}`}
+                      title={privacyMode ? undefined : `${m.cloud_dir} → ${m.strm_dir}`}
                     >
                       <span className="text-[var(--fg-secondary)]">{m.cloud_dir}</span>
                       <span className="mx-1.5 opacity-45">→</span>
@@ -563,15 +730,14 @@ export function StrmManagementTab({
                   <div className="flex items-center gap-1.5 shrink-0">
                     <Button
                       size="xs"
-                      variant="secondary"
+                      variant={genModeMeta.destructive ? 'danger' : 'secondary'}
+                      className="mp-touch-target"
                       disabled={Boolean(gen?.running) || !m.enabled}
                       loading={generatingMappingId === m.id}
-                      onClick={() =>
-                        generateMut.mutate({ mappingId: m.id, cloudDir: m.cloud_dir, strmDir: m.strm_dir, mode: genMode })
-                      }
+                      onClick={() => requestGenerate(m)}
                     >
                       <Play className="h-3 w-3" />
-                      生成
+                      {genModeMeta.rowAction}
                     </Button>
                     {m.source === 'custom' && (
                       <Button
@@ -597,32 +763,21 @@ export function StrmManagementTab({
             <div className="flex items-center gap-2.5 flex-wrap">
               <FileCode2 className="h-4 w-4 text-[var(--accent-text)]" />
               <h3 className="text-[14px] font-semibold text-[var(--fg-primary)]">STRM 索引</h3>
-              <div className="flex items-center gap-1">
-                {(
-                  [
-                    ['all', '全部'],
-                    ['ready', '就绪'],
-                    ['pending', '待探测'],
-                    ['failed', '异常'],
-                  ] as const
-                ).map(([k, label]) => (
-                  <button
-                    key={k}
-                    type="button"
-                    onClick={() => {
-                      setStatusFilter(k)
-                      setStrmPage(0)
-                    }}
-                    className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors cursor-pointer ${
-                      statusFilter === k
-                        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
-                        : 'text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)]'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
+              <SegmentedControl
+                size="sm"
+                ariaLabel="按 MediaInfo 状态筛选 STRM 索引"
+                value={statusFilter}
+                onValueChange={val => {
+                  setStatusFilter(val)
+                  setStrmPage(0)
+                }}
+                options={[
+                  { value: 'all', label: '全部' },
+                  { value: 'ready', label: '就绪' },
+                  { value: 'pending', label: '待探测' },
+                  { value: 'failed', label: '异常' },
+                ]}
+              />
             </div>
             <SearchInput
               size="sm"
@@ -636,95 +791,163 @@ export function StrmManagementTab({
               className="sm:w-60"
             />
           </div>
-          {strmItems.length === 0 ? (
+          {strmRecordsQ.isLoading ? (
+            <div className="p-4 space-y-3" aria-label="正在加载 STRM 索引">
+              {[0, 1, 2, 3, 4].map(idx => (
+                <div key={idx} className="flex items-center justify-between gap-3">
+                  <div className="flex-1 space-y-1.5">
+                    <Skeleton className="h-4 w-56" />
+                    <Skeleton className="h-3.5 w-3/4" />
+                  </div>
+                  <Skeleton className="h-6 w-20 shrink-0" />
+                </div>
+              ))}
+            </div>
+          ) : strmRecordsQ.isError ? (
+            <QueryErrorState
+              framed={false}
+              title="加载 STRM 索引失败"
+              error={strmRecordsQ.error}
+              retrying={strmRecordsQ.isFetching}
+              onRetry={() => void strmRecordsQ.refetch()}
+              className="py-10"
+            />
+          ) : strmItems.length === 0 ? (
             <EmptyState title="暂无 STRM 记录" className="py-10" />
           ) : (
             <>
               <div className="divide-y divide-[var(--mp-hairline)] max-h-[540px] overflow-y-auto">
                 {strmItems.map(rec => {
-                const miStatus = rec.mediainfo_status || 'pending'
-                const miTone: 'ok' | 'err' | 'warn' =
-                  miStatus === 'ready' ? 'ok' : miStatus === 'failed' ? 'err' : 'warn'
-                const miLabel = miStatus === 'ready' ? '秒开就绪' : miStatus === 'failed' ? '探测失败' : '待探测'
-                const busy = rowBusyKey !== null && rowBusyKey.startsWith(`${rec.id}:`)
-                return (
-                  <div
-                    key={rec.id}
-                    className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 hover:bg-[var(--tile-bg)]/35 transition-colors"
-                  >
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span
-                          className="text-xs font-medium text-[var(--fg-primary)] truncate min-w-0"
-                          title={rec.media_rel_path}
+                  const miStatus = rec.mediainfo_status || 'pending'
+                  const miTone: 'ok' | 'err' | 'warn' =
+                    miStatus === 'ready' ? 'ok' : miStatus === 'failed' ? 'err' : 'warn'
+                  const miLabel = miStatus === 'ready' ? '秒开就绪' : miStatus === 'failed' ? '探测失败' : '待探测'
+                  const busy = rowBusyKey !== null && rowBusyKey.startsWith(`${rec.id}:`)
+                  return (
+                    <div
+                      key={rec.id}
+                      className="px-4 py-2.5 flex items-center justify-between gap-2 hover:bg-[var(--tile-bg)]/35 transition-colors"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="text-xs font-medium text-[var(--fg-primary)] truncate min-w-0 mp-privacy"
+                            title={privacyMode ? undefined : rec.media_rel_path}
+                          >
+                            {getBasename(rec.media_rel_path) || rec.media_rel_path}
+                          </span>
+                          <Badge tone={miTone} className="shrink-0">
+                            {miLabel}
+                          </Badge>
+                        </div>
+                        <div
+                          className="flex items-center gap-2 text-[11px] text-[var(--fg-muted)] min-w-0"
+                          title={privacyMode ? undefined : rec.cloud_path}
                         >
-                          {getBasename(rec.media_rel_path) || rec.media_rel_path}
+                          <span className="shrink-0 text-[var(--fg-secondary)]">{formatStrmSourceLabel(rec.source)}</span>
+                          <span className="opacity-40 shrink-0">·</span>
+                          <span className="font-mono truncate mp-privacy">{rec.cloud_path}</span>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="text-[11px] tabular-nums text-[var(--fg-secondary)] mr-1">
+                          {formatBytes(rec.file_size)}
                         </span>
-                        <Badge tone={miTone} className="shrink-0">
-                          {miLabel}
-                        </Badge>
-                      </div>
-                      <div
-                        className="flex items-center gap-2 text-[11px] text-[var(--fg-muted)] min-w-0"
-                        title={rec.cloud_path}
-                      >
-                        <span className="shrink-0 text-[var(--fg-secondary)]">{formatStrmSourceLabel(rec.source)}</span>
-                        <span className="opacity-40 shrink-0">·</span>
-                        <span className="font-mono truncate mp-privacy">{rec.cloud_path}</span>
+                        {/* 桌面端直接展示行级图标按钮 */}
+                        <div className="hidden sm:flex items-center gap-1">
+                          {miStatus !== 'ready' && (
+                            <Button
+                              size="icon-sm"
+                              variant="ghost"
+                              title="探测 MediaInfo"
+                              aria-label="探测 MediaInfo"
+                              disabled={busy}
+                              loading={rowBusyKey === `${rec.id}:probe`}
+                              onClick={() => recordActionMut.mutate({ id: rec.id, action: 'probe' })}
+                            >
+                              <Sparkles className="h-3.5 w-3.5" />
+                            </Button>
+                          )}
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            title="核验云端并重建本地 STRM"
+                            aria-label="重建本地 STRM"
+                            disabled={busy}
+                            loading={rowBusyKey === `${rec.id}:heal`}
+                            onClick={() => recordActionMut.mutate({ id: rec.id, action: 'heal' })}
+                          >
+                            <Wrench className="h-3.5 w-3.5" />
+                          </Button>
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            title="仅删除本地 STRM（保留字幕与云端文件）"
+                            aria-label="删除本地 STRM"
+                            disabled={busy}
+                            loading={rowBusyKey === `${rec.id}:delete`}
+                            onClick={() => setDeleteTarget(rec)}
+                          >
+                            <Trash2 className="h-3.5 w-3.5 text-[var(--status-err)]" />
+                          </Button>
+                        </div>
+                        {/* 移动端收敛为带中文标签的下拉菜单，避免三个纯图标误触 */}
+                        <div className="sm:hidden">
+                          <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <Button
+                                size="icon-sm"
+                                variant="ghost"
+                                aria-label="更多 STRM 操作"
+                                disabled={busy}
+                                loading={busy}
+                              >
+                                <MoreHorizontal className="h-4 w-4" />
+                              </Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end">
+                              {miStatus !== 'ready' && (
+                                <DropdownMenuItem
+                                  disabled={busy}
+                                  onSelect={() => recordActionMut.mutate({ id: rec.id, action: 'probe' })}
+                                >
+                                  <Sparkles />
+                                  <span>探测 MediaInfo</span>
+                                </DropdownMenuItem>
+                              )}
+                              <DropdownMenuItem
+                                disabled={busy}
+                                onSelect={() => recordActionMut.mutate({ id: rec.id, action: 'heal' })}
+                              >
+                                <Wrench />
+                                <span>重建本地 STRM</span>
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                danger
+                                disabled={busy}
+                                onSelect={() => setDeleteTarget(rec)}
+                              >
+                                <Trash2 />
+                                <span>删除本地 STRM</span>
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        </div>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <span className="text-[11px] tabular-nums text-[var(--fg-secondary)] mr-1">
-                        {formatBytes(rec.file_size)}
-                      </span>
-                      {miStatus !== 'ready' && (
-                        <Button
-                          size="icon-sm"
-                          variant="ghost"
-                          title="探测 MediaInfo"
-                          aria-label="探测 MediaInfo"
-                          disabled={busy}
-                          loading={rowBusyKey === `${rec.id}:probe`}
-                          onClick={() => recordActionMut.mutate({ id: rec.id, action: 'probe' })}
-                        >
-                          <Sparkles className="h-3.5 w-3.5" />
-                        </Button>
-                      )}
-                      <Button
-                        size="icon-sm"
-                        variant="ghost"
-                        title="核验云端并重建本地 STRM"
-                        aria-label="重建本地 STRM"
-                        disabled={busy}
-                        loading={rowBusyKey === `${rec.id}:heal`}
-                        onClick={() => recordActionMut.mutate({ id: rec.id, action: 'heal' })}
-                      >
-                        <Wrench className="h-3.5 w-3.5" />
-                      </Button>
-                      <Button
-                        size="icon-sm"
-                        variant="ghost"
-                        title="仅删除本地 STRM（保留字幕与云端文件）"
-                        aria-label="删除本地 STRM"
-                        disabled={busy}
-                        loading={rowBusyKey === `${rec.id}:delete`}
-                        onClick={() => setDeleteTarget(rec)}
-                      >
-                        <Trash2 className="h-3.5 w-3.5 text-[var(--status-err)]" />
-                      </Button>
-                    </div>
-                  </div>
-                )
-              })}
+                  )
+                })}
               </div>
               <div className="px-4 py-2.5 border-t border-[var(--mp-hairline)] bg-[var(--surface-recessed)]/45 flex items-center justify-between gap-2 text-xs">
-                <span className="text-[11.5px] text-[var(--fg-muted)] tabular-nums">
+                <span className="text-xs text-[var(--fg-muted)] tabular-nums">
                   第 {strmPage + 1} 页 · 本页 {strmItems.length} 条{totalStrm > 0 && !strmSearch.trim() && statusFilter === 'all' ? ` / 共 ${totalStrm} 条` : ''}
                 </span>
                 <div className="flex items-center gap-1.5">
                   <Button
                     size="xs"
                     variant="secondary"
+                    className="mp-touch-target"
                     disabled={strmPage === 0 || strmRecordsQ.isFetching}
                     onClick={() => setStrmPage(p => Math.max(0, p - 1))}
                   >
@@ -734,6 +957,7 @@ export function StrmManagementTab({
                   <Button
                     size="xs"
                     variant="secondary"
+                    className="mp-touch-target"
                     disabled={!strmHasMore || strmRecordsQ.isFetching}
                     onClick={() => setStrmPage(p => p + 1)}
                   >
@@ -756,17 +980,18 @@ export function StrmManagementTab({
           </DialogHeader>
           <DialogBody className="space-y-3.5">
             <div>
-              <Label>名称（可选）</Label>
-              <Input value={newMapName} onChange={e => setNewMapName(e.target.value)} placeholder="例如 4K 电影库" />
+              <Label htmlFor={`${idPrefix}-map-name`}>名称（可选）</Label>
+              <Input id={`${idPrefix}-map-name`} value={newMapName} onChange={e => setNewMapName(e.target.value)} placeholder="例如 4K 电影库" />
             </div>
             <div>
-              <Label>115 云盘目录</Label>
+              <Label htmlFor={`${idPrefix}-map-cloud-dir`}>115 云盘目录</Label>
               <div className="flex items-center gap-1.5">
                 <Input
+                  id={`${idPrefix}-map-cloud-dir`}
                   value={newMapCloudDir}
                   onChange={e => setNewMapCloudDir(e.target.value)}
                   placeholder="/media/Movie"
-                  className="font-mono text-xs flex-1 min-w-0"
+                  className="font-mono text-xs flex-1 min-w-0 mp-privacy"
                 />
                 <Button
                   type="button"
@@ -782,13 +1007,14 @@ export function StrmManagementTab({
               </div>
             </div>
             <div>
-              <Label>本地 STRM 输出目录（留空自动镜像）</Label>
+              <Label htmlFor={`${idPrefix}-map-strm-dir`}>本地 STRM 输出目录（留空自动镜像）</Label>
               <div className="flex items-center gap-1.5">
                 <Input
+                  id={`${idPrefix}-map-strm-dir`}
                   value={newMapStrmDir}
                   onChange={e => setNewMapStrmDir(e.target.value)}
                   placeholder={overview?.config?.strm_output_dir || '/media/strm'}
-                  className="font-mono text-xs flex-1 min-w-0"
+                  className="font-mono text-xs flex-1 min-w-0 mp-privacy"
                 />
                 <Button
                   type="button"
@@ -847,6 +1073,54 @@ export function StrmManagementTab({
         }}
       />
 
+      {/* 覆写重建 / 同步清孤儿 高危生成模式二次确认 */}
+      <DangerConfirmDialog
+        open={Boolean(pendingGenerate)}
+        onOpenChange={open => (!open ? setPendingGenerate(null) : undefined)}
+        title={
+          pendingGenerate?.mode === 'sync_clean'
+            ? '确认执行「同步清孤儿」？'
+            : '确认执行「覆写重建」？'
+        }
+        description={
+          pendingGenerate
+            ? pendingGenerate.mappingName
+              ? `即将以「${GEN_MODE_META[pendingGenerate.mode].label}」模式扫描目录「${pendingGenerate.mappingName}」。`
+              : `即将以「${GEN_MODE_META[pendingGenerate.mode].label}」模式扫描全部已启用同步目录（共 ${enabledMappingsCount} 个）。`
+            : undefined
+        }
+        impacts={
+          pendingGenerate
+            ? [
+                pendingGenerate.cloudDir ? (
+                  <span className="mp-privacy">
+                    {`目标目录：${pendingGenerate.cloudDir} → ${pendingGenerate.strmDir || overview?.config?.strm_output_dir || '/media/strm'}`}
+                  </span>
+                ) : (
+                  <span className="mp-privacy">
+                    {`目标范围：全部已启用目录（${enabledMappingsCount} 个）· 本地根目录 ${overview?.config?.strm_output_dir || '/media/strm'}`}
+                  </span>
+                ),
+                pendingGenerate.mode === 'sync_clean'
+                  ? '对比云盘目录后，将直接删除本地多余或云端已不存在的孤立 .strm 文件（外挂字幕与云端源文件保留）'
+                  : '将强制重新生成并覆写目标目录内所有已存在的 .strm 文件',
+                '扫描运行期间可随时点击「停止扫描」中止后续目录处理',
+              ]
+            : undefined
+        }
+        confirmText={pendingGenerate?.mode === 'sync_clean' ? '确认同步清孤儿' : '确认覆写重建'}
+        loading={generateMut.isPending}
+        onConfirm={() => {
+          if (!pendingGenerate) return
+          generateMut.mutate({
+            mappingId: pendingGenerate.mappingId,
+            cloudDir: pendingGenerate.cloudDir,
+            strmDir: pendingGenerate.strmDir,
+            mode: pendingGenerate.mode,
+          })
+        }}
+      />
+
       {/* 移除自定义 STRM 同步映射二次确认 */}
       <DangerConfirmDialog
         open={Boolean(removeMappingTarget)}
@@ -858,8 +1132,10 @@ export function StrmManagementTab({
         impacts={
           removeMappingTarget
             ? [
-                `云盘路径：${removeMappingTarget.cloud_dir}`,
-                `本地镜像路径：${removeMappingTarget.strm_dir || overview?.config?.strm_output_dir || '默认镜像根目录'}`,
+                <span className="mp-privacy">{`云盘路径：${removeMappingTarget.cloud_dir}`}</span>,
+                <span className="mp-privacy">
+                  {`本地镜像路径：${removeMappingTarget.strm_dir || overview?.config?.strm_output_dir || '默认镜像根目录'}`}
+                </span>,
                 '将停止自动同步该目录，已生成的本地 .strm 文件不会被自动删除',
               ]
             : undefined
@@ -879,11 +1155,20 @@ export function StrmManagementTab({
         onOpenChange={open => (!open ? setDeleteTarget(null) : undefined)}
         title="删除本地 STRM？"
         description={
-          deleteTarget
-            ? `确定移除「${getBasename(deleteTarget.media_rel_path)}」的本地 .strm 索引？`
-            : undefined
+          deleteTarget ? (
+            <span className="mp-privacy">
+              {`确定移除「${getBasename(deleteTarget.media_rel_path)}」的本地 .strm 索引？`}
+            </span>
+          ) : undefined
         }
-        impacts={['仅删除本地 .strm 文件，同目录外挂字幕与 115 云端源文件均保留']}
+        impacts={
+          deleteTarget
+            ? [
+                <span className="mp-privacy">{`本地路径：${deleteTarget.media_rel_path}`}</span>,
+                '仅删除本地 .strm 文件，同目录外挂字幕与 115 云端源文件均保留',
+              ]
+            : ['仅删除本地 .strm 文件，同目录外挂字幕与 115 云端源文件均保留']
+        }
         confirmText="确认删除"
         loading={Boolean(deleteTarget && rowBusyKey === `${deleteTarget.id}:delete`)}
         onConfirm={() => {

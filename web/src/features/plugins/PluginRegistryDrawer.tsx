@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  ArrowLeftRight,
   ArrowUpCircle,
   CheckCircle2,
   Download,
+  ExternalLink,
   FileArchive,
   Globe,
   Plus,
@@ -15,6 +17,7 @@ import {
 import {
   Badge,
   Button,
+  ConfirmDialog,
   Drawer,
   EmptyState,
   InlineNote,
@@ -29,6 +32,7 @@ import {
 } from '@/design-system'
 import {
   addPluginRegistry,
+  compareSemver,
   deletePluginRegistry,
   fetchPluginCatalog,
   inspectUploadedPluginArchive,
@@ -38,12 +42,45 @@ import {
   type PluginCatalogEntry,
   type PluginInstallInspectRequest,
   type PluginInstallInspectResult,
+  type PluginRegistrySource,
 } from '@/api/plugins'
 import type { PluginTrustLevel } from '@/plugin-runtime/hostBridge'
 import { PluginPermissionDialog } from './PluginPermissionDialog'
 import { PluginTrustBadge } from './PluginTrustBadge'
 
 type DrawerTab = 'catalog' | 'sources' | 'upload'
+type VersionRelation = 'install' | 'upgrade' | 'same' | 'switch'
+
+function resolveSafeExternalUrl(raw?: string): string | undefined {
+  const trimmed = (raw || '').trim()
+  if (!trimmed) return undefined
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.href
+    }
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+function classifyVersionRelation(installed: boolean, targetVersion?: string, installedVersion?: string): VersionRelation {
+  if (!installed) return 'install'
+  const target = (targetVersion || '').trim()
+  const current = (installedVersion || '').trim()
+  if (!target || !current) return 'same'
+
+  const cmp = compareSemver(target, current)
+  if (cmp !== null) {
+    if (cmp > 0) return 'upgrade'
+    if (cmp === 0) return 'same'
+    return 'switch'
+  }
+  const normTarget = target.replace(/^v/i, '')
+  const normCurrent = current.replace(/^v/i, '')
+  return normTarget === normCurrent ? 'same' : 'switch'
+}
 
 export interface PluginRegistryDrawerProps {
   open: boolean
@@ -72,6 +109,10 @@ export function PluginRegistryDrawer({
 
   // 本地归档上传
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
+  const [isDraggingFile, setIsDraggingFile] = useState(false)
+
+  // 移除自定义源二次确认
+  const [deleteSourceTarget, setDeleteSourceTarget] = useState<PluginRegistrySource | null>(null)
 
   // 权限审批弹窗状态
   const [permDialogOpen, setPermDialogOpen] = useState(false)
@@ -111,13 +152,19 @@ export function PluginRegistryDrawer({
       const local = installedById.get(item.id)
       const installed = item.installed || Boolean(local)
       const installedVersion = item.installed_version || local?.version
-      const upgradable =
-        item.upgradable || Boolean(installedVersion && item.version && installedVersion !== item.version)
+      const versionRelation = classifyVersionRelation(installed, item.version, installedVersion)
+      const upgradable = versionRelation === 'upgrade'
+      const sourceLink =
+        resolveSafeExternalUrl(item.homepage) ||
+        resolveSafeExternalUrl(item.author_url) ||
+        resolveSafeExternalUrl(local?.author_url)
       return {
         ...item,
         installed,
         installed_version: installedVersion,
         upgradable,
+        versionRelation,
+        sourceLink,
       }
     })
   }, [catalogQ.data, installedById])
@@ -153,6 +200,7 @@ export function PluginRegistryDrawer({
     mutationFn: (idOrUrl: string) => deletePluginRegistry(idOrUrl),
     onSuccess: () => {
       toast.success('已移除插件源')
+      setDeleteSourceTarget(null)
       void queryClient.invalidateQueries({ queryKey: ['plugin', 'registries'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '移除插件源失败'),
@@ -269,7 +317,7 @@ export function PluginRegistryDrawer({
                     type="button"
                     onClick={() => setTrustFilter(item.id)}
                     className={cn(
-                      'h-6.5 px-2.5 rounded-md text-xs font-medium transition-colors cursor-pointer',
+                      'mp-touch-target h-6.5 px-2.5 rounded-md text-xs font-medium transition-colors cursor-pointer',
                       trustFilter === item.id
                         ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
                         : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
@@ -343,6 +391,21 @@ export function PluginRegistryDrawer({
                                 <span>{entry.author}</span>
                               </>
                             )}
+                            {entry.sourceLink && (
+                              <>
+                                <span>·</span>
+                                <a
+                                  href={entry.sourceLink}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-0.5 text-[var(--accent-text)] hover:underline"
+                                  title={`核验来源：${entry.sourceLink}`}
+                                >
+                                  <span>核验来源</span>
+                                  <ExternalLink className="h-2.5 w-2.5 shrink-0" />
+                                </a>
+                              </>
+                            )}
                           </div>
                         </div>
 
@@ -351,10 +414,15 @@ export function PluginRegistryDrawer({
                             <Button size="xs" variant="secondary" disabled>
                               {!entry.platform_supported ? '架构不符' : '不兼容'}
                             </Button>
-                          ) : entry.upgradable ? (
+                          ) : entry.versionRelation === 'upgrade' ? (
                             <Button size="xs" variant="primary" onClick={() => openCatalogInstall(entry)}>
                               <ArrowUpCircle className="h-3.5 w-3.5" />
                               升级
+                            </Button>
+                          ) : entry.versionRelation === 'switch' ? (
+                            <Button size="xs" variant="secondary" onClick={() => openCatalogInstall(entry)}>
+                              <ArrowLeftRight className="h-3.5 w-3.5" />
+                              切换版本
                             </Button>
                           ) : entry.installed ? (
                             <Button size="xs" variant="outline" onClick={() => openCatalogInstall(entry)}>
@@ -376,12 +444,17 @@ export function PluginRegistryDrawer({
                       )}
 
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        {entry.upgradable && entry.installed_version && (
+                        {entry.versionRelation === 'upgrade' && entry.installed_version && (
                           <Badge tone="accent">
                             可升级 v{entry.installed_version} → v{entry.version}
                           </Badge>
                         )}
-                        {entry.installed && !entry.upgradable && (
+                        {entry.versionRelation === 'switch' && entry.installed_version && (
+                          <Badge tone="warn">
+                            已装 v{entry.installed_version} · 目标 v{entry.version}
+                          </Badge>
+                        )}
+                        {entry.versionRelation === 'same' && (
                           <Badge tone="ok">
                             <CheckCircle2 className="h-3 w-3" />
                             已安装
@@ -514,7 +587,7 @@ export function PluginRegistryDrawer({
                               title="移除该插件源"
                               aria-label={`移除插件源 ${source.name || source.id || source.url}`}
                               disabled={deleteSourceMut.isPending}
-                              onClick={() => deleteSourceMut.mutate(source.id || source.url)}
+                              onClick={() => setDeleteSourceTarget(source)}
                               className="text-[var(--fg-muted)] hover:text-[var(--status-err)] shrink-0"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
@@ -537,7 +610,31 @@ export function PluginRegistryDrawer({
                 <strong>「社区来源」（未经过官方签名认证）</strong>。上传后先做清单与二进制架构安全预检，确认权限审批后才会安装，前端将在无同源沙箱 iframe 中隔离运行。
               </InlineNote>
 
-              <Well padding="md" className="space-y-3 text-center">
+              <Well
+                padding="md"
+                data-testid="plugin-archive-dropzone"
+                onDragOver={e => {
+                  e.preventDefault()
+                  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy'
+                  if (!isDraggingFile) setIsDraggingFile(true)
+                }}
+                onDragLeave={e => {
+                  if (e.currentTarget.contains(e.relatedTarget as Node | null)) return
+                  setIsDraggingFile(false)
+                }}
+                onDrop={e => {
+                  e.preventDefault()
+                  setIsDraggingFile(false)
+                  const droppedFile = e.dataTransfer?.files?.[0] || null
+                  if (droppedFile) handleFileChange(droppedFile)
+                }}
+                className={cn(
+                  'space-y-3 text-center border border-dashed transition-colors',
+                  isDraggingFile
+                    ? 'border-[var(--accent-primary)] bg-[var(--accent-soft)]/50'
+                    : 'border-[var(--border-hairline)]',
+                )}
+              >
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -551,12 +648,16 @@ export function PluginRegistryDrawer({
                 </div>
                 <div className="space-y-1">
                   <p className="text-[13px] font-medium text-[var(--fg-primary)]">
-                    {selectedFile ? selectedFile.name : '选择本地插件压缩包'}
+                    {selectedFile
+                      ? selectedFile.name
+                      : isDraggingFile
+                        ? '松开鼠标以导入该归档包'
+                        : '拖拽或选择本地插件压缩包'}
                   </p>
                   <p className="text-xs text-[var(--fg-muted)]">
                     {selectedFile
                       ? `${(selectedFile.size / 1024 / 1024).toFixed(2)} MB · 将先进行安全解压与清单预检`
-                      : '支持 .tar.gz / .tgz / .zip，拒绝符号链接、路径穿越与不匹配的架构二进制'}
+                      : '支持将 .tar.gz / .tgz / .zip 拖入此处，拒绝符号链接、路径穿越与不匹配的架构二进制'}
                   </p>
                 </div>
                 <div className="flex items-center justify-center gap-2 pt-1">
@@ -579,6 +680,27 @@ export function PluginRegistryDrawer({
           )}
         </div>
       </Drawer>
+
+      <ConfirmDialog
+        open={Boolean(deleteSourceTarget)}
+        onOpenChange={nextOpen => {
+          if (!nextOpen && !deleteSourceMut.isPending) setDeleteSourceTarget(null)
+        }}
+        title="移除自定义插件源？"
+        description={
+          deleteSourceTarget
+            ? `确认移除插件源「${deleteSourceTarget.name || deleteSourceTarget.id}」（${deleteSourceTarget.url}）？已安装的插件不会受影响，但目录将不再从此源拉取更新。`
+            : undefined
+        }
+        confirmText="确认移除"
+        tone="danger"
+        loading={deleteSourceMut.isPending}
+        onConfirm={() => {
+          if (deleteSourceTarget) {
+            deleteSourceMut.mutate(deleteSourceTarget.id || deleteSourceTarget.url)
+          }
+        }}
+      />
 
       <PluginPermissionDialog
         open={permDialogOpen}

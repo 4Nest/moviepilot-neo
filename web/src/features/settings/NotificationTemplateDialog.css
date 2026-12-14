@@ -36,60 +36,6 @@
   flex: 1 1 auto;
 }
 
-/* Antigravity 标准凹槽分段胶囊（外高 32px / 激活片 26px） */
-.notification-template-editor-dialog .mp-segmented {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  padding: 3px;
-  border: none;
-  border-radius: 8px;
-  background-color: var(--mp-tab-groove-bg);
-  gap: 2px;
-}
-
-.notification-template-editor-dialog .mp-segmented__btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0 11px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
-  block-size: 26px;
-  color: var(--fg-secondary);
-  cursor: pointer;
-  font-size: 12.5px;
-  font-weight: 500;
-  gap: 5px;
-  line-height: 1;
-  white-space: nowrap;
-  transition:
-    background-color 0.14s ease,
-    border-color 0.14s ease,
-    color 0.14s ease;
-}
-
-.notification-template-editor-dialog .mp-segmented__btn:hover:not(.is-active):not(:disabled) {
-  color: var(--fg-primary);
-}
-
-.notification-template-editor-dialog .mp-segmented__btn.is-active {
-  border-color: var(--mp-tab-active-border);
-  background-color: var(--mp-tab-active-bg);
-  box-shadow: var(--mp-tab-active-shadow);
-  color: var(--fg-primary);
-}
-
-.notification-template-editor-dialog .mp-segmented__btn.has-error:not(.is-active) {
-  color: var(--status-err);
-}
-
-.notification-template-editor-dialog .mp-segmented__btn:disabled {
-  cursor: not-allowed;
-  opacity: 0.45;
-}
-
 .template-editor-toolbar {
   display: flex;
   flex: 0 0 auto;
@@ -127,8 +73,8 @@
   border-radius: 999px;
   background: var(--status-err);
   block-size: 16px;
-  color: #ffffff;
-  font-size: 10.5px;
+  color: var(--accent-fg);
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   font-weight: 700;
   line-height: 1;
@@ -350,7 +296,7 @@
   padding-inline: 6px 10px;
   color: var(--fg-muted);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   line-height: 22px;
 }
@@ -585,7 +531,7 @@
   background: var(--accent-soft);
   border-block-start: 1px solid var(--border-subtle);
   color: var(--accent-text);
-  font-size: 11.5px;
+  font-size: 12px;
   gap: 6px;
   padding-block: 5px;
   padding-inline: 14px;
@@ -603,7 +549,7 @@
   border: none;
   background: var(--surface-recessed);
   color: var(--fg-secondary);
-  font-size: 12.5px;
+  font-size: 13px;
   gap: 8px;
   inline-size: 100%;
   line-height: 1.4;
@@ -654,7 +600,7 @@
 }
 
 .template-diagnostic-jump {
-  font-size: 11.5px;
+  font-size: 11px;
   opacity: 0.78;
 }
 
@@ -748,7 +694,7 @@
   background: var(--tile-hover-bg);
   color: inherit;
   font-family: var(--font-mono);
-  font-size: 12.2px;
+  font-size: 12px;
   padding-block: 1px;
   padding-inline: 4px;
 }
@@ -784,7 +730,7 @@
   overflow: hidden;
   border-radius: 8px;
   border-collapse: collapse;
-  font-size: 12.8px;
+  font-size: 13px;
   inline-size: 100%;
   margin-block: 8px;
 }
@@ -895,7 +841,7 @@
 
   .template-editor-actions {
     justify-content: space-between;
-    padding-block-end: max(0.875rem, calc(env(safe-area-inset-bottom) + 0.75rem));
+    padding-block-end: max(0.875rem, calc(var(--safe-bottom) + 0.75rem));
     padding-inline: 14px;
   }
 

@@ -531,10 +531,26 @@ export function QrCodeSvg({
     return (
       <div
         className={className}
-        style={{ width: size, height: size }}
+        style={{
+          width: size,
+          height: size,
+          border: '1px dashed var(--border-strong)',
+          borderRadius: 8,
+          background: 'var(--surface-recessed)',
+          color: 'var(--fg-muted)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: 12,
+          textAlign: 'center',
+          fontSize: 12,
+          lineHeight: 1.5,
+        }}
         role="img"
-        aria-label="二维码生成失败"
-      />
+        aria-label="二维码生成失败，请使用下方手动密钥录入"
+      >
+        <span>二维码生成失败，请使用下方手动密钥录入</span>
+      </div>
     )
   }
 

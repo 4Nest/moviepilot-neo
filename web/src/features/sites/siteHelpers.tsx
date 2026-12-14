@@ -61,6 +61,54 @@ export const SITE_STATUS_FILTER_OPTIONS: Array<{ value: SiteStatusFilter; label:
   { value: 'unknown', label: '状态未知' },
 ]
 
+export function getConnectionStatusLabel(status: 'connected' | 'slow' | 'failed' | 'unknown'): string {
+  switch (status) {
+    case 'connected':
+      return '正常'
+    case 'slow':
+      return '较慢'
+    case 'failed':
+      return '失败'
+    default:
+      return '未测'
+  }
+}
+
+/**
+ * 脱敏导出时清洗 RSS 地址：剥离查询参数（含 passkey/key/token）、用户信息与 hash；
+ * 若路径段中内嵌疑似 passkey/token 凭据或无法解析为合法 URL，则直接置空防泄。
+ */
+export function sanitizeRssUrlForExport(raw?: string): string {
+  const trimmed = (raw || '').trim()
+  if (!trimmed) return ''
+  try {
+    const u = new URL(trimmed)
+    const segments = u.pathname.split('/').filter(Boolean)
+    const hasSecretSegment = segments.some(
+      seg =>
+        /^(?:passkey|secret|token|apikey|api_key)$/i.test(seg) ||
+        /^[0-9a-f]{24,}$/i.test(seg) ||
+        /^[A-Za-z0-9_-]{32,}$/.test(seg),
+    )
+    if (hasSecretSegment) return ''
+    u.username = ''
+    u.password = ''
+    u.search = ''
+    u.hash = ''
+    return u.toString()
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 单站资源列表稳定内容指纹：替代易随筛选/排序漂移的数组下标。
+ */
+export function getSiteResourceItemKey(ctx: SearchResultContext): string {
+  const t = ctx.torrent_info
+  return t.enclosure || t.page_url || `${t.title || ''}::${t.size ?? 0}::${t.pubdate || ''}`
+}
+
 export function extractAuthParams(rawParams: unknown): NormalizedAuthParamSpec[] {
   if (Array.isArray(rawParams)) {
     return rawParams

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import {
   ArrowDown,
   ArrowUp,
@@ -28,6 +28,7 @@ import {
   Input,
   Label,
   NumberInput,
+  SegmentedControl,
   Select,
   Switch,
   cn,
@@ -153,6 +154,7 @@ export function FilterRuleGroupModal({
   onOpenChange: (open: boolean) => void
   onSave: (next: StructuredFilterProfile) => void
 }) {
+  const uid = useId()
   const [draft, setDraft] = useState<StructuredFilterProfile | null>(null)
   const [baselineJson, setBaselineJson] = useState<string>('')
   const [layerTab, setLayerTab] = useState<'l1' | 'l2' | 'l3'>('l1')
@@ -445,8 +447,9 @@ export function FilterRuleGroupModal({
               />
             </div>
             <div>
-              <Label>适用媒体</Label>
+              <Label htmlFor={`${uid}-media-type`}>适用媒体</Label>
               <Select
+                id={`${uid}-media-type`}
                 value={draft.media_type || ''}
                 onValueChange={v =>
                   setDraft(prev =>
@@ -511,7 +514,9 @@ export function FilterRuleGroupModal({
             {!draft.is_pre_filter && (draft.media_type === '电影' || draft.media_type === '电视剧') && (
               <div className="pt-2 border-t border-[var(--mp-hairline)] space-y-2">
                 <div className="flex items-center justify-between gap-2">
-                  <Label className="mb-0">适用二级分类（多选自动路由，留空匹配该媒体全部）</Label>
+                  <div className="block text-xs font-medium text-[var(--fg-secondary)] mb-0">
+                    适用二级分类（多选自动路由，留空匹配该媒体全部）
+                  </div>
                   {draft.category && (
                     <button
                       type="button"
@@ -536,38 +541,33 @@ export function FilterRuleGroupModal({
 
           {/* 三层导航栏 + 紧凑启用开关 */}
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="mp-tab-groove inline-flex items-center gap-0.5">
-              {(draft.is_pre_filter
-                ? [{ id: 'l1' as const, label: '前置硬门槛 (L1)' }]
-                : [
-                    { id: 'l1' as const, label: '硬门槛 (L1)' },
-                    { id: 'l2' as const, label: `品质分档 (L2 · ${draft.l2_tiers.length})` },
-                    { id: 'l3' as const, label: `特征加权 (L3 · ${draft.l3_weights.length})` },
-                  ]
-              ).map(t => (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setLayerTab(t.id)}
-                  className={cn(
-                    'h-7 px-3 rounded-[6px] text-xs font-medium transition-all cursor-pointer border',
-                    layerTab === t.id
-                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
-                      : 'bg-transparent text-[var(--fg-secondary)] border-transparent hover:text-[var(--fg-primary)]',
-                  )}
-                >
-                  {t.label}
-                </button>
-              ))}
-            </div>
+            <SegmentedControl
+              size="sm"
+              roleMode="tab"
+              ariaLabel="过滤规则层级"
+              value={layerTab}
+              onValueChange={setLayerTab}
+              options={
+                draft.is_pre_filter
+                  ? [{ value: 'l1' as const, label: '前置硬门槛 (L1)' }]
+                  : [
+                      { value: 'l1' as const, label: '硬门槛 (L1)' },
+                      { value: 'l2' as const, label: `品质分档 (L2 · ${draft.l2_tiers.length})` },
+                      { value: 'l3' as const, label: `特征加权 (L3 · ${draft.l3_weights.length})` },
+                    ]
+              }
+            />
 
-            <label className="inline-flex items-center gap-2 text-xs text-[var(--fg-secondary)] cursor-pointer select-none px-1">
-              <span>启用规则组</span>
+            <div className="inline-flex items-center gap-2 text-xs text-[var(--fg-secondary)] select-none px-1">
+              <Label htmlFor={`${uid}-enable-profile`} className="mb-0 cursor-pointer">
+                启用规则组
+              </Label>
               <Switch
+                id={`${uid}-enable-profile`}
                 checked={draft.enabled !== false}
                 onCheckedChange={v => setDraft(prev => (prev ? { ...prev, enabled: v } : prev))}
               />
-            </label>
+            </div>
           </div>
 
           {/* 固定最小高度内容区，切换 Tab 零跳动 */}
@@ -578,7 +578,7 @@ export function FilterRuleGroupModal({
                 <div className="mp-well p-3.5 space-y-3">
                   <div>
                     <div className="flex items-center justify-between mb-1.5">
-                      <Label className="mb-0">排除分辨率</Label>
+                      <div className="block text-xs font-medium text-[var(--fg-secondary)] mb-0">排除分辨率</div>
                       <span className="text-[11px] text-[var(--fg-muted)]">点选命中即淘汰，不选不限</span>
                     </div>
                     <MultiChipToggle
@@ -589,7 +589,7 @@ export function FilterRuleGroupModal({
                     />
                   </div>
                   <div>
-                    <Label className="mb-1.5">排除来源</Label>
+                    <div className="block text-xs font-medium text-[var(--fg-secondary)] mb-1.5">排除来源</div>
                     <MultiChipToggle
                       options={SOURCE_OPTION_ITEMS}
                       selected={draft.l1.blocked_sources || []}
@@ -720,7 +720,7 @@ export function FilterRuleGroupModal({
                           type="button"
                           aria-label={`移除必含规则 ${id}`}
                           onClick={() => removeLegacyL1Rule('include_rule_ids', id)}
-                          className="hover:opacity-75 cursor-pointer"
+                          className="mp-touch-target hover:opacity-75 cursor-pointer"
                         >
                           <X className="h-2.5 w-2.5" />
                         </button>
@@ -736,7 +736,7 @@ export function FilterRuleGroupModal({
                           type="button"
                           aria-label={`移除排除规则 ${id}`}
                           onClick={() => removeLegacyL1Rule('exclude_rule_ids', id)}
-                          className="hover:opacity-75 cursor-pointer"
+                          className="mp-touch-target hover:opacity-75 cursor-pointer"
                         >
                           <X className="h-2.5 w-2.5" />
                         </button>
@@ -822,7 +822,7 @@ export function FilterRuleGroupModal({
                               <Button
                                 size="icon"
                                 variant="ghost"
-                                className="h-7 w-7"
+                                className="mp-touch-target h-7 w-7"
                                 title="上移提升优先级"
                                 aria-label="上移提升优先级"
                                 disabled={idx === 0}
@@ -836,7 +836,7 @@ export function FilterRuleGroupModal({
                               <Button
                                 size="icon"
                                 variant="ghost"
-                                className="h-7 w-7"
+                                className="mp-touch-target h-7 w-7"
                                 title="下移降低优先级"
                                 aria-label="下移降低优先级"
                                 disabled={idx === draft.l2_tiers.length - 1}
@@ -850,7 +850,7 @@ export function FilterRuleGroupModal({
                               <Button
                                 size="icon"
                                 variant="ghost"
-                                className="h-7 w-7"
+                                className="mp-touch-target h-7 w-7"
                                 title="删除该档位"
                                 aria-label="删除该档位"
                                 onClick={() => removeTier(idx)}
@@ -887,7 +887,7 @@ export function FilterRuleGroupModal({
 
                               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                                 <div>
-                                  <Label className="text-[11px]">分辨率</Label>
+                                  <div className="block text-[11px] font-medium text-[var(--fg-secondary)] mb-1.5">分辨率</div>
                                   <MultiChipToggle
                                     options={RESOLUTION_OPTIONS}
                                     selected={tier.resolutions || []}
@@ -895,7 +895,7 @@ export function FilterRuleGroupModal({
                                   />
                                 </div>
                                 <div>
-                                  <Label className="text-[11px]">来源</Label>
+                                  <div className="block text-[11px] font-medium text-[var(--fg-secondary)] mb-1.5">来源</div>
                                   <MultiChipToggle
                                     options={SOURCE_OPTION_ITEMS}
                                     selected={tier.sources || []}
@@ -903,7 +903,7 @@ export function FilterRuleGroupModal({
                                   />
                                 </div>
                                 <div>
-                                  <Label className="text-[11px]">视频编码</Label>
+                                  <div className="block text-[11px] font-medium text-[var(--fg-secondary)] mb-1.5">视频编码</div>
                                   <MultiChipToggle
                                     options={CODEC_OPTIONS}
                                     selected={tier.video_codecs || []}
@@ -911,7 +911,7 @@ export function FilterRuleGroupModal({
                                   />
                                 </div>
                                 <div>
-                                  <Label className="text-[11px]">动态范围</Label>
+                                  <div className="block text-[11px] font-medium text-[var(--fg-secondary)] mb-1.5">动态范围</div>
                                   <MultiChipToggle
                                     options={DYNAMIC_OPTION_ITEMS}
                                     selected={(tier.dynamic_ranges || []).map(normalizeDynamicRangeValue)}
@@ -943,7 +943,7 @@ export function FilterRuleGroupModal({
                           key={meta.value}
                           type="button"
                           onClick={() => addWeightFeature(meta.value)}
-                          className="h-7 px-2.5 rounded-md text-[11.5px] bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer transition-colors"
+                          className="h-7 px-2.5 rounded-md text-xs bg-[var(--tile-bg)] hover:bg-[var(--tile-hover-bg)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer transition-colors"
                         >
                           + {meta.shortLabel}
                         </button>
@@ -1002,6 +1002,7 @@ export function FilterRuleGroupModal({
                         >
                           {/* 1. 类型 */}
                           <Select
+                            aria-label={`加权项 ${idx + 1} 类型`}
                             size="sm"
                             value={detected.kind}
                             onValueChange={nextKindRaw => {
@@ -1021,6 +1022,7 @@ export function FilterRuleGroupModal({
                           {/* 2. 匹配条件 */}
                           {detected.kind === 'feature' ? (
                             <Select
+                              aria-label={`加权项 ${idx + 1} 特征`}
                               size="sm"
                               value={
                                 L3_FEATURE_CATALOG.some(f => f.value === detected.value)
@@ -1036,6 +1038,7 @@ export function FilterRuleGroupModal({
                           ) : detected.kind === 'rule' ? (
                             customRuleSelectOptions.length > 0 ? (
                               <Select
+                                aria-label={`加权项 ${idx + 1} 引用规则`}
                                 size="sm"
                                 value={detected.value || customRuleSelectOptions[0].value}
                                 onValueChange={rid => {
@@ -1095,7 +1098,7 @@ export function FilterRuleGroupModal({
                             size="icon"
                             variant="ghost"
                             aria-label="删除加权项"
-                            className="h-7 w-7 justify-self-end"
+                            className="mp-touch-target h-7 w-7 justify-self-end"
                             onClick={() => removeWeight(idx)}
                           >
                             <Trash2 className="h-3.5 w-3.5 text-[var(--status-err)]" />

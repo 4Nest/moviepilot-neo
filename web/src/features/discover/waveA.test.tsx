@@ -561,10 +561,10 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
         </MemoryRouter>,
       )
 
-      // CPU 1m / 5m / 15m 均值
-      expect(screen.getByText('1m')).toBeInTheDocument()
-      expect(screen.getByText('5m')).toBeInTheDocument()
-      expect(screen.getByText('15m')).toBeInTheDocument()
+      // CPU 滑动采样窗口均值（近 12s / 近 40s / 近 2m）
+      expect(screen.getByText('近 12s')).toBeInTheDocument()
+      expect(screen.getByText('近 40s')).toBeInTheDocument()
+      expect(screen.getByText('近 2m')).toBeInTheDocument()
 
       // LibraryCard 4 图拼贴 + 右上角 45° 斜角数量折角
       expect(screen.getByText('动画番剧')).toBeInTheDocument()
@@ -808,7 +808,20 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
 
     // 5. LoginPage: Radix Checkbox、分隔线「或」、保持登录生效
     const origPKC = (window as unknown as Record<string, unknown>).PublicKeyCredential
+    const origCreds = navigator.credentials
+    const origSecure = window.isSecureContext
     Object.defineProperty(window, 'PublicKeyCredential', { configurable: true, value: function MockPKC() {} })
+    Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true })
+    Object.defineProperty(navigator, 'credentials', {
+      configurable: true,
+      value: { get: vi.fn(), create: vi.fn() },
+    })
+    mockedGet.mockImplementation(async (path: string) => {
+      if (path === 'auth/providers') {
+        return [{ type: 'system', method: 'passkey', enabled: true }]
+      }
+      return []
+    })
     const mockedPostForm = vi.mocked(api.postForm)
     mockedPostForm.mockResolvedValue({ access_token: 'tok-1', user_id: 1, user_name: 'nest', super_user: true })
     try {
@@ -824,7 +837,7 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
       )
       const rememberBox = screen.getByRole('checkbox')
       expect(rememberBox.tagName).toBe('BUTTON')
-      expect(screen.getByText('或')).toBeInTheDocument()
+      expect(await screen.findByText('或')).toBeInTheDocument()
       expect(screen.queryByText('OR')).not.toBeInTheDocument()
 
       // 1) 默认勾选「保持登录」登录时，记住用户名且在重新进入登录页时自动回填
@@ -857,9 +870,17 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
       rLogin2.unmount()
     } finally {
       Object.defineProperty(window, 'PublicKeyCredential', { configurable: true, value: origPKC })
+      Object.defineProperty(window, 'isSecureContext', { configurable: true, value: origSecure })
+      Object.defineProperty(navigator, 'credentials', { configurable: true, value: origCreds })
     }
 
     // 6. SetupWizardPage: 保存异常与 { success: false } 时均不跳转首页并展示错误提示
+    mockedGet.mockImplementation(async (path: string) => {
+      if (path === 'system/setup-wizard') {
+        return { success: true, data: { completed: false, auto_detected: false, summary: {} } }
+      }
+      return []
+    })
     mockedPost.mockRejectedValueOnce(new Error('后端写入失败'))
     mockedPost.mockResolvedValueOnce({ success: false, message: '配置校验不通过' })
     const rWizard = render(
@@ -870,8 +891,8 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
         </Routes>
       </MemoryRouter>,
     )
-    fireEvent.click(screen.getByText('规则与完成'))
-    fireEvent.click(screen.getByRole('button', { name: '完成并进入系统' }))
+    fireEvent.click(await screen.findByText('规则与完成'))
+    fireEvent.click(await screen.findByRole('button', { name: '完成并进入系统' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('后端写入失败')
     expect(screen.queryByText('首页已跳转')).not.toBeInTheDocument()
 
@@ -947,7 +968,6 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
     expect(await screen.findByText('已识别存量配置')).toBeInTheDocument()
     const proxyInput = screen.getByLabelText('HTTP / SOCKS 代理地址') as HTMLInputElement
     expect(proxyInput.value).toBe('http://10.0.0.2:7890')
-    expect(proxyInput.className).toContain('mp-privacy')
     expect(screen.getByText(/已接入 5 个站点/)).toBeInTheDocument()
     expect(screen.getByText('tk******88')).toBeInTheDocument()
 
@@ -962,10 +982,11 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
     expect(screen.queryByText('Emby 删片二次确认')).not.toBeInTheDocument()
     expect((screen.getByLabelText('反代监听端口') as HTMLInputElement).value).toBe('8197')
 
-    // 点击「跳过引导，直接进入」调用 POST system/setup-wizard { skip: true }
+    // 点击「跳过引导，直接进入」→ 弹出确认框点击「确认跳过」→ 调用 POST system/setup-wizard { skip: true }
     mockedPost.mockResolvedValueOnce({ success: true })
     const skipButtons = screen.getAllByRole('button', { name: /跳过引导，直接进入/ })
     fireEvent.click(skipButtons[0])
+    fireEvent.click(await screen.findByRole('button', { name: '确认跳过' }))
     await waitFor(() => {
       expect(mockedPost).toHaveBeenCalledWith('system/setup-wizard', { skip: true })
     })
@@ -1006,10 +1027,10 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
       </MemoryRouter>,
     )
 
+    expect(await screen.findByLabelText('HTTP / SOCKS 代理地址')).toBeInTheDocument()
     fireEvent.click(screen.getByText('下载器与目录'))
     const dlHostInput = await screen.findByLabelText('访问地址') as HTMLInputElement
     expect(dlHostInput.value).toBe('')
-    expect(dlHostInput.className).toContain('mp-privacy')
     fireEvent.change(dlHostInput, { target: { value: 'http://192.168.50.10:8080' } })
     const dlApiKeyInput = screen.getByLabelText(/qBittorrent 5\.x API Key/) as HTMLInputElement
     expect(dlApiKeyInput.className).toContain('mp-privacy')
@@ -1114,5 +1135,100 @@ describe('Wave A 壳层、外观抽屉、登录页与媒体卡片复刻验证', 
     } finally {
       spyErr.mockRestore()
     }
+  })
+
+  it('Discover 模块 P0/P1/P2 修复回归：退订二次确认与报错不伪造、榜单路由纠偏、单行榜单报错重试、AniList 亮色图标、筛选 URL 持久化', async () => {
+    // 1. MediaSourceBadge 亮色 AniList 使用 var(--fg-primary) 而非白字隐身
+    const rAni = render(<MediaSourceBadge source="anilist" lightSurface />)
+    const firstPath = rAni.container.querySelector('svg path')
+    expect(firstPath).toHaveAttribute('fill', 'var(--fg-primary)')
+    rAni.unmount()
+
+    // 2. MediaBrowsePage 榜单「更多」路由不渲染数据源 HeaderTab、不拼接「搜索结果」，提供返回推荐
+    mockedGet.mockResolvedValue([
+      { source: 'tmdb', type: '电影', title: '沙丘 2', year: '2024', tmdb_id: 693134 },
+    ])
+    const rList = render(
+      <QueryClientProvider client={createClient()}>
+        <MemoryRouter initialEntries={['/browse/recommend/tmdb_trending?title=%E6%B5%81%E8%A1%8C%E8%B6%8B%E5%8A%BF']}>
+          <Routes>
+            <Route path="/browse/*" element={<MediaBrowsePage />} />
+            <Route path="/recommend" element={<div>推荐首页</div>} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+    expect(await screen.findByRole('heading', { level: 1, name: '流行趋势' })).toBeInTheDocument()
+    expect(screen.queryByRole('tablist')).not.toBeInTheDocument()
+    expect(screen.queryByText(/搜索结果/)).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /返回推荐/ }))
+    expect(await screen.findByText('推荐首页')).toBeInTheDocument()
+    rList.unmount()
+
+    // 3. RecommendPage 单条榜单失败展示紧凑行内错误条+重试按钮而非静默消失
+    mockedGet.mockImplementation(async (path: string) => {
+      if (path === 'user/config/Recommend') return { success: true, data: { value: null } }
+      if (path === 'recommend/source') return []
+      if (path === 'subscribe/') return []
+      if (path === 'recommend/tmdb_trending') throw new Error('TMDB 限流')
+      return [{ source: 'douban', type: '电影', title: '霸王别姬', year: '1993', douban_id: '1291546' }]
+    })
+    const rRec = render(
+      <QueryClientProvider client={createClient()}>
+        <MemoryRouter initialEntries={['/recommend']}>
+          <RecommendPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+    expect(await screen.findByText(/加载失败：TMDB 限流/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /重试/ })).toBeInTheDocument()
+    rRec.unmount()
+
+    // 4. SubscribeSeasonDialog：取消勾选已订阅季弹 DangerConfirmDialog 二次确认 + 接口失败不伪造假第 1 季
+    const { SubscribeSeasonDialog } = await import('./SubscribeSeasonDialog')
+    mockedGet.mockImplementation(async (path: string) => {
+      if (path.startsWith('media/tmdb%3A99999') || path === 'tmdb/seasons/99999') {
+        throw new Error('TMDB 分季超时')
+      }
+      return []
+    })
+    const rFailSeason = render(
+      <QueryClientProvider client={createClient()}>
+        <SubscribeSeasonDialog
+          open
+          onOpenChange={vi.fn()}
+          media={{ title: '测试剧集', type: '电视剧', tmdb_id: 99999 }}
+          subscribes={[]}
+        />
+      </QueryClientProvider>,
+    )
+    expect(await screen.findByText('加载分季信息失败')).toBeInTheDocument()
+    expect(screen.queryByText('第 1 季')).not.toBeInTheDocument()
+    rFailSeason.unmount()
+
+    mockedGet.mockResolvedValue([])
+    mockedPost.mockResolvedValue([])
+    const rSub = render(
+      <QueryClientProvider client={createClient()}>
+        <SubscribeSeasonDialog
+          open
+          onOpenChange={vi.fn()}
+          media={{
+            title: '葬送的芙莉莲',
+            type: '电视剧',
+            tmdb_id: 209867,
+            season_info: [{ season_number: 1, name: '第 1 季', episode_count: 28 }],
+          }}
+          subscribes={[{ id: 10, name: '葬送的芙莉莲', year: '2023', tmdbid: 209867, type: '电视剧', season: 1, state: 'R' }]}
+        />
+      </QueryClientProvider>,
+    )
+    const subBadge = await screen.findByText('已订阅')
+    expect(subBadge.className).toContain('status-ok')
+    fireEvent.click(screen.getByRole('switch', { name: '选择第 1 季' }))
+    expect(screen.getByText('将取消 1 季订阅')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '确认订阅' }))
+    expect(await screen.findByText('确认取消 1 季订阅？')).toBeInTheDocument()
+    rSub.unmount()
   })
 })

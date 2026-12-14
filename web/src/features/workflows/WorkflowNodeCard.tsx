@@ -157,12 +157,12 @@ export function WorkflowActionNode({ data, selected }: NodeProps<Node<WorkflowNo
         style={{ backgroundColor: accentBarColor }}
       />
 
-      {/* 左侧输入连接端口（固定规范 id="in"） */}
+      {/* 左侧输入连接端口（固定规范 id="in"；通过伪元素扩大触控热区提升移动端/指针拖拽命中率） */}
       <Handle
         id={WORKFLOW_HANDLE_IN}
         type="target"
         position={Position.Left}
-        className="!-left-[6px] !h-3 !w-3 !rounded-full !border-2 !border-[var(--bg-surface)] !bg-[var(--fg-muted)] group-hover:!bg-[var(--accent-primary)] hover:!ring-4 hover:!ring-[var(--accent-primary)]/25 !transition-all"
+        className="!-left-[6px] !h-3 !w-3 !rounded-full !border-2 !border-[var(--bg-surface)] !bg-[var(--fg-muted)] group-hover:!bg-[var(--accent-primary)] hover:!ring-4 hover:!ring-[var(--accent-primary)]/25 !transition-all before:content-[''] before:absolute before:-inset-3 before:rounded-full"
       />
 
       <div className="pl-3.5 pr-3 py-2.5 space-y-2">
@@ -179,7 +179,7 @@ export function WorkflowActionNode({ data, selected }: NodeProps<Node<WorkflowNo
 
           <div className="min-w-0 flex-1">
             <div className="flex items-center justify-between gap-1.5">
-              <span className="text-[12.5px] font-semibold text-[var(--fg-primary)] truncate leading-tight">
+              <span className="text-[13px] font-semibold text-[var(--fg-primary)] truncate leading-tight">
                 {data.label || catalog?.name || data.actionType}
               </span>
 
@@ -278,12 +278,12 @@ export function WorkflowActionNode({ data, selected }: NodeProps<Node<WorkflowNo
         )}
       </div>
 
-      {/* 右侧输出连接端口（固定规范 id="out"） */}
+      {/* 右侧输出连接端口（固定规范 id="out"；通过伪元素扩大触控热区提升移动端/指针拖拽命中率） */}
       <Handle
         id={WORKFLOW_HANDLE_OUT}
         type="source"
         position={Position.Right}
-        className="!-right-[6px] !h-3 !w-3 !rounded-full !border-2 !border-[var(--bg-surface)] !bg-[var(--fg-muted)] group-hover:!bg-[var(--accent-primary)] hover:!ring-4 hover:!ring-[var(--accent-primary)]/25 !transition-all"
+        className="!-right-[6px] !h-3 !w-3 !rounded-full !border-2 !border-[var(--bg-surface)] !bg-[var(--fg-muted)] group-hover:!bg-[var(--accent-primary)] hover:!ring-4 hover:!ring-[var(--accent-primary)]/25 !transition-all before:content-[''] before:absolute before:-inset-3 before:rounded-full"
       />
     </div>
   )
@@ -323,11 +323,11 @@ export function WorkflowNodePalette({ onAddNode, onClose }: WorkflowNodePaletteP
   }
 
   return (
-    <aside className="w-[228px] shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--mp-hairline)] flex flex-col min-h-0 overflow-hidden max-lg:absolute max-lg:inset-y-0 max-lg:left-0 max-lg:z-20 max-lg:shadow-xl">
+    <aside className="w-[228px] shrink-0 bg-[var(--bg-sidebar)] border-r border-[var(--mp-hairline)] flex flex-col min-h-0 overflow-hidden max-lg:absolute max-lg:inset-y-0 max-lg:left-0 max-lg:z-[var(--z-drawer)] max-lg:[box-shadow:var(--overlay-shadow)]">
       {/* 面板顶栏 + 搜索框 */}
       <div className="p-2.5 border-b border-[var(--mp-hairline)] space-y-2 shrink-0">
         <div className="flex items-center justify-between px-0.5">
-          <span className="text-[11.5px] font-semibold text-[var(--fg-primary)] tracking-tight">节点库</span>
+          <span className="text-xs font-semibold text-[var(--fg-primary)] tracking-tight">节点库</span>
           <div className="flex items-center gap-1.5">
             <span className="text-[11px] text-[var(--fg-muted)] tabular-nums">{WORKFLOW_ACTION_CATALOG.length}</span>
             {onClose && (
@@ -336,7 +336,7 @@ export function WorkflowNodePalette({ onAddNode, onClose }: WorkflowNodePaletteP
                 onClick={onClose}
                 title="收起节点库"
                 aria-label="收起节点库"
-                className="h-10 w-10 sm:h-5 sm:w-5 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer"
+                className="mp-touch-target h-10 w-10 sm:h-5 sm:w-5 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer"
               >
                 <X className="h-3 w-3" />
               </button>

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useId, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
   ArrowRight,
@@ -30,9 +30,11 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  InlineNote,
   Input,
   Label,
   NumberInput,
+  SegmentedControl,
   Select,
   Textarea,
   cn,
@@ -95,6 +97,7 @@ export function DownloaderModal({
   onOpenChange: (open: boolean) => void
   onSave: (next: DownloaderConf) => void
 }) {
+  const idPrefix = useId()
   const [draft, setDraft] = useState<DownloaderConf | null>(null)
   const [mappingText, setMappingText] = useState('')
   const [baselineJson, setBaselineJson] = useState('')
@@ -147,8 +150,9 @@ export function DownloaderModal({
         <DialogBody className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div>
-              <Label>下载器类型</Label>
+              <Label htmlFor={`${idPrefix}-type`}>下载器类型</Label>
               <Select
+                id={`${idPrefix}-type`}
                 value={String(draft.type || 'qbittorrent')}
                 onValueChange={v => setDraft(prev => (prev ? { ...prev, type: v } : prev))}
                 options={[
@@ -174,12 +178,18 @@ export function DownloaderModal({
                 value={draft.config?.host || ''}
                 onChange={e => updateCfg('host', e.target.value)}
                 placeholder="http://192.168.1.10:8080"
-                className="font-mono text-xs"
+                className="font-mono text-xs mp-privacy"
               />
             </div>
             <div>
               <Label htmlFor="dl-modal-user">用户名</Label>
-              <Input id="dl-modal-user" value={draft.config?.username || ''} onChange={e => updateCfg('username', e.target.value)} placeholder="admin" />
+              <Input
+                id="dl-modal-user"
+                value={draft.config?.username || ''}
+                onChange={e => updateCfg('username', e.target.value)}
+                placeholder="admin"
+                className="mp-privacy"
+              />
             </div>
             <div>
               <Label htmlFor="dl-modal-pass">密码</Label>
@@ -317,12 +327,14 @@ export function MediaServerModal({
   onSave: (next: MediaServerConf, extra?: MediaServerSaveExtra) => void
   onNavigateSyncDelete?: () => void
 }) {
+  const idPrefix = useId()
   const [draft, setDraft] = useState<MediaServerConf | null>(null)
   const [baselineJson, setBaselineJson] = useState('')
   const [syncDeleteEnabled, setSyncDeleteEnabled] = useState(true)
   const [syncDeleteMode, setSyncDeleteMode] = useState<MediaServerSyncDeleteMode>('confirm')
   const [syncDeleteHydrated, setSyncDeleteHydrated] = useState(false)
   const [syncDeleteDirty, setSyncDeleteDirty] = useState(false)
+  const [autoBothConfirmed, setAutoBothConfirmed] = useState(false)
   const [plexPartialRefresh, setPlexPartialRefresh] = useState(true)
   const [plexRefreshDirty, setPlexRefreshDirty] = useState(false)
 
@@ -346,6 +358,7 @@ export function MediaServerModal({
       setBaselineJson(JSON.stringify(cloned))
       setSyncDeleteHydrated(false)
       setSyncDeleteDirty(false)
+      setAutoBothConfirmed(false)
       setPlexRefreshDirty(false)
       setPlexPartialRefresh(
         typeof cloned.config.partial_refresh === 'boolean' ? cloned.config.partial_refresh : plexLocalRefresh !== false,
@@ -372,9 +385,15 @@ export function MediaServerModal({
   const updateCfg = (key: string, val: any) =>
     setDraft(prev => (prev ? { ...prev, config: { ...(prev.config || {}), [key]: val } } : prev))
 
+  const needsAutoBothConfirm = typeKey === 'emby' && syncDeleteDirty && syncDeleteEnabled && syncDeleteMode === 'auto_both'
+
   const handleSubmit = () => {
     if (!draft.name.trim()) {
       toast.error('请填写媒体服务器名称')
+      return
+    }
+    if (needsAutoBothConfirm && !autoBothConfirmed) {
+      toast.warning('请先勾选确认「自动同步删 STRM 与云端」高危风险')
       return
     }
     const nextConfig: Record<string, any> = {
@@ -416,8 +435,9 @@ export function MediaServerModal({
         <DialogBody className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div>
-              <Label>服务器类型</Label>
+              <Label htmlFor={`${idPrefix}-type`}>服务器类型</Label>
               <Select
+                id={`${idPrefix}-type`}
                 value={typeKey}
                 onValueChange={v => setDraft(prev => (prev ? { ...prev, type: v } : prev))}
                 options={[
@@ -443,7 +463,7 @@ export function MediaServerModal({
                 value={draft.config?.host || ''}
                 onChange={e => updateCfg('host', e.target.value)}
                 placeholder="http://192.168.1.10:8096"
-                className="font-mono text-xs"
+                className="font-mono text-xs mp-privacy"
               />
             </div>
             <div className="sm:col-span-2">
@@ -453,7 +473,7 @@ export function MediaServerModal({
                 value={draft.config?.play_host || ''}
                 onChange={e => updateCfg('play_host', e.target.value)}
                 placeholder="https://emby.example.com"
-                className="font-mono text-xs"
+                className="font-mono text-xs mp-privacy"
               />
             </div>
             <div>
@@ -466,7 +486,13 @@ export function MediaServerModal({
             </div>
             <div>
               <Label htmlFor="ms-modal-user">管理员用户名（可选）</Label>
-              <Input id="ms-modal-user" value={draft.config?.username || ''} onChange={e => updateCfg('username', e.target.value)} placeholder="admin" />
+              <Input
+                id="ms-modal-user"
+                value={draft.config?.username || ''}
+                onChange={e => updateCfg('username', e.target.value)}
+                placeholder="admin"
+                className="mp-privacy"
+              />
             </div>
           </div>
 
@@ -479,7 +505,7 @@ export function MediaServerModal({
           {typeKey === 'emby' && (
             <div className="mp-well p-3.5 space-y-3">
               <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="text-[12.5px] font-semibold text-[var(--fg-primary)]">Emby 同步删除联动</span>
+                <span className="text-[13px] font-semibold text-[var(--fg-primary)]">Emby 同步删除联动</span>
                 {onNavigateSyncDelete ? (
                   <button
                     type="button"
@@ -505,7 +531,7 @@ export function MediaServerModal({
               />
 
               <div className={cn('space-y-1.5 transition-opacity', !syncDeleteEnabled && 'opacity-50 pointer-events-none')}>
-                <Label className="mb-0">删片处理策略</Label>
+                <div className="block text-xs font-medium text-[var(--fg-secondary)] mb-0">删片处理策略</div>
                 <div className="grid grid-cols-1 gap-1.5">
                   {SYNC_DELETE_MODE_OPTIONS.map(opt => {
                     const active = syncDeleteMode === opt.value
@@ -517,6 +543,7 @@ export function MediaServerModal({
                         onClick={() => {
                           setSyncDeleteMode(opt.value)
                           setSyncDeleteDirty(true)
+                          if (opt.value !== 'auto_both') setAutoBothConfirmed(false)
                         }}
                         className={cn(
                           'rounded-lg px-3 py-2 text-left transition-colors cursor-pointer border',
@@ -549,6 +576,30 @@ export function MediaServerModal({
                 </div>
               </div>
 
+              {needsAutoBothConfirm && (
+                <InlineNote tone="err" role="alert">
+                  <div className="space-y-2">
+                    <div className="font-medium">
+                      高危操作提示：开启「自动同步删 STRM 与云端」后，Emby 删片将直接删除 115 云端原片且不可撤销。
+                    </div>
+                    <div className="flex items-start gap-2">
+                      <Checkbox
+                        id={`${idPrefix}-auto-both-confirm`}
+                        checked={autoBothConfirmed}
+                        onCheckedChange={v => setAutoBothConfirmed(Boolean(v))}
+                        className="mt-0.5"
+                      />
+                      <Label
+                        htmlFor={`${idPrefix}-auto-both-confirm`}
+                        className="mb-0 text-xs font-medium text-[var(--status-err)] cursor-pointer leading-4"
+                      >
+                        我已了解风险，确认允许自动同步删除 115 云端原片
+                      </Label>
+                    </div>
+                  </div>
+                </InlineNote>
+              )}
+
               <p className="text-[11px] text-[var(--fg-muted)] leading-4">
                 与「STRM → 同步删除」共用同一份配置；Scripter-X 安装与待确认列表请前往该页面管理。
               </p>
@@ -574,7 +625,13 @@ export function MediaServerModal({
           <Button variant="ghost" size="sm" onClick={() => confirmLeave(() => onOpenChange(false))}>
             取消
           </Button>
-          <Button variant="primary" size="sm" loading={saving} onClick={handleSubmit}>
+          <Button
+            variant="primary"
+            size="sm"
+            loading={saving}
+            disabled={needsAutoBothConfirm && !autoBothConfirmed}
+            onClick={handleSubmit}
+          >
             <Save className="h-3.5 w-3.5" /> 保存媒体服务器
           </Button>
         </DialogFooter>
@@ -604,6 +661,7 @@ export function StorageModal({
   onSave: (next: StorageConf) => void
   onCloudAuthorized?: () => void
 }) {
+  const idPrefix = useId()
   const [draft, setDraft] = useState<StorageConf | null>(null)
   const [baselineJson, setBaselineJson] = useState('')
   const [cloudAuthedHint, setCloudAuthedHint] = useState<string | null>(null)
@@ -681,8 +739,9 @@ export function StorageModal({
         <DialogBody className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div>
-              <Label>存储类型</Label>
+              <Label htmlFor={`${idPrefix}-type`}>存储类型</Label>
               <Select
+                id={`${idPrefix}-type`}
                 value={typeKey}
                 disabled={!isNew && typeKey === 'local'}
                 onValueChange={v => setDraft(prev => (prev ? { ...prev, type: v } : prev))}
@@ -742,7 +801,7 @@ export function StorageModal({
                         )}
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="text-[13px] font-semibold text-[var(--fg-primary)] truncate">
+                            <span className="text-[13px] font-semibold text-[var(--fg-primary)] truncate mp-privacy">
                               {u115Info.user_name || '115 账号已连接'}
                             </span>
                             {u115Info.vip_level && <Badge tone="info">{u115Info.vip_level}</Badge>}
@@ -755,7 +814,7 @@ export function StorageModal({
                             </Badge>
                           </div>
                           <div className="text-[11px] text-[var(--fg-muted)] tabular-nums mt-0.5 flex items-center gap-2 flex-wrap">
-                            {u115Info.user_id && <span>UID: {u115Info.user_id}</span>}
+                            {u115Info.user_id && <span className="mp-privacy">UID: {u115Info.user_id}</span>}
                             {u115ExpireDate && <span>VIP 到期：{u115ExpireDate}</span>}
                           </div>
                         </div>
@@ -787,14 +846,30 @@ export function StorageModal({
                   defaultMode="oauth"
                   compact
                   onAuthorized={({ mode: authedMode, app }) => {
+                    const syncPersistedCfgPatch = (patch: Record<string, string>) => {
+                      if (Object.keys(patch).length === 0) return
+                      setDraft(prev => (prev ? { ...prev, config: { ...(prev.config || {}), ...patch } } : prev))
+                      setBaselineJson(prevBase => {
+                        if (!prevBase) return prevBase
+                        try {
+                          const parsed = JSON.parse(prevBase) as StorageConf
+                          parsed.config = { ...(parsed.config || {}), ...patch }
+                          return JSON.stringify(parsed)
+                        } catch {
+                          return prevBase
+                        }
+                      })
+                    }
                     if (authedMode === 'cookie') {
-                      if (app) updateCfg('cookie_app', app)
-                      setCloudAuthedHint(`115 多端 Cookie (${app || 'web'}) 已授权并自动落库，点击下方「保存存储」即可完成。`)
+                      if (app) syncPersistedCfgPatch({ cookie_app: app })
+                      setCloudAuthedHint(
+                        `115 多端 Cookie (${app || 'web'}) 凭证已自动落库并热生效，可直接关闭弹窗；如修改了显示名称等配置，请点击下方「保存存储」。`,
+                      )
                     } else {
                       setCloudAuthedHint(
                         authedMode === 'oauth'
-                          ? '115 Open 官方令牌已授权并自动落库，点击下方「保存存储」即可完成。'
-                          : '115 自建应用（PKCE）令牌已授权并自动落库，点击下方「保存存储」即可完成。',
+                          ? '115 Open 官方令牌已自动落库并热生效，可直接关闭弹窗；如修改了显示名称等配置，请点击下方「保存存储」。'
+                          : '115 自建应用（PKCE）令牌已自动落库并热生效，可直接关闭弹窗；如修改了显示名称等配置，请点击下方「保存存储」。',
                       )
                     }
                     void api
@@ -810,8 +885,10 @@ export function StorageModal({
                           ) || list.find((it: any) => String(it?.type || '').toLowerCase() === 'u115')
                         const latestCfg = matched?.config
                         if (latestCfg && typeof latestCfg === 'object') {
-                          if (latestCfg.cookie) updateCfg('cookie', String(latestCfg.cookie))
-                          if (latestCfg.access_token) updateCfg('access_token', String(latestCfg.access_token))
+                          const patch: Record<string, string> = {}
+                          if (latestCfg.cookie) patch.cookie = String(latestCfg.cookie)
+                          if (latestCfg.access_token) patch.access_token = String(latestCfg.access_token)
+                          syncPersistedCfgPatch(patch)
                         }
                       })
                       .catch(() => undefined)
@@ -861,12 +938,17 @@ export function StorageModal({
                     value={draft.config?.host || ''}
                     onChange={e => updateCfg('host', e.target.value)}
                     placeholder={typeKey === 'smb' ? '192.168.1.10' : 'http://192.168.1.10:5244'}
-                    className="font-mono text-xs"
+                    className="font-mono text-xs mp-privacy"
                   />
                 </div>
                 <div>
                   <Label htmlFor="storage-modal-user">用户名</Label>
-                  <Input id="storage-modal-user" value={draft.config?.username || ''} onChange={e => updateCfg('username', e.target.value)} />
+                  <Input
+                    id="storage-modal-user"
+                    value={draft.config?.username || ''}
+                    onChange={e => updateCfg('username', e.target.value)}
+                    className="mp-privacy"
+                  />
                 </div>
                 <div>
                   <Label htmlFor="storage-modal-pass">密码 / Token</Label>
@@ -883,7 +965,7 @@ export function StorageModal({
                   value={draft.config?.remote || ''}
                   onChange={e => updateCfg('remote', e.target.value)}
                   placeholder="gdrive:/media"
-                  className="font-mono text-xs"
+                  className="font-mono text-xs mp-privacy"
                 />
               </div>
             )}
@@ -930,6 +1012,7 @@ export function NotificationChannelModal({
   onSave: (next: NotificationConf) => void
   onTest: (channel: NotificationConf) => Promise<void>
 }) {
+  const idPrefix = useId()
   const [draft, setDraft] = useState<NotificationConf | null>(null)
   const [baselineJson, setBaselineJson] = useState('')
   const [testing, setTesting] = useState(false)
@@ -997,8 +1080,9 @@ export function NotificationChannelModal({
         <DialogBody className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div>
-              <Label>渠道类型</Label>
+              <Label htmlFor={`${idPrefix}-type`}>渠道类型</Label>
               <Select
+                id={`${idPrefix}-type`}
                 value={typeKey}
                 onValueChange={v => setDraft(prev => (prev ? { ...prev, type: v } : prev))}
                 options={[
@@ -1037,7 +1121,7 @@ export function NotificationChannelModal({
                     value={draft.config?.TELEGRAM_CHAT_ID || ''}
                     onChange={e => updateCfg('TELEGRAM_CHAT_ID', e.target.value)}
                     placeholder="10086"
-                    className="font-mono text-xs"
+                    className="font-mono text-xs mp-privacy"
                   />
                 </div>
                 <div>
@@ -1047,7 +1131,7 @@ export function NotificationChannelModal({
                     value={draft.config?.TELEGRAM_ADMINS || ''}
                     onChange={e => updateCfg('TELEGRAM_ADMINS', e.target.value)}
                     placeholder="可选"
-                    className="font-mono text-xs"
+                    className="font-mono text-xs mp-privacy"
                   />
                 </div>
                 <div className="sm:col-span-2">
@@ -1057,7 +1141,7 @@ export function NotificationChannelModal({
                     value={draft.config?.TELEGRAM_API_URL ?? draft.config?.API_URL ?? draft.config?.api_url ?? ''}
                     onChange={e => updateCfg('TELEGRAM_API_URL', e.target.value)}
                     placeholder="https://api.telegram.org（留空使用官方地址）"
-                    className="font-mono text-xs"
+                    className="font-mono text-xs mp-privacy"
                   />
                 </div>
                 <div className="sm:col-span-2">
@@ -1073,20 +1157,40 @@ export function NotificationChannelModal({
             {typeKey === 'wechat' && (
               <>
                 <div>
-                  <Label>企业 ID (CorpID)</Label>
-                  <Input value={draft.config?.WECHAT_CORPID || ''} onChange={e => updateCfg('WECHAT_CORPID', e.target.value)} className="font-mono text-xs" />
+                  <Label htmlFor={`${idPrefix}-wechat-corpid`}>企业 ID (CorpID)</Label>
+                  <Input
+                    id={`${idPrefix}-wechat-corpid`}
+                    value={draft.config?.WECHAT_CORPID || ''}
+                    onChange={e => updateCfg('WECHAT_CORPID', e.target.value)}
+                    className="font-mono text-xs mp-privacy"
+                  />
                 </div>
                 <div>
-                  <Label>应用 AgentID</Label>
-                  <Input value={draft.config?.WECHAT_APP_ID || ''} onChange={e => updateCfg('WECHAT_APP_ID', e.target.value)} className="font-mono text-xs" />
+                  <Label htmlFor={`${idPrefix}-wechat-appid`}>应用 AgentID</Label>
+                  <Input
+                    id={`${idPrefix}-wechat-appid`}
+                    value={draft.config?.WECHAT_APP_ID || ''}
+                    onChange={e => updateCfg('WECHAT_APP_ID', e.target.value)}
+                    className="font-mono text-xs mp-privacy"
+                  />
                 </div>
                 <div className="sm:col-span-2">
-                  <Label>应用 Secret</Label>
-                  <SecretInput value={draft.config?.WECHAT_APP_SECRET || ''} onChange={v => updateCfg('WECHAT_APP_SECRET', v)} />
+                  <Label htmlFor={`${idPrefix}-wechat-secret`}>应用 Secret</Label>
+                  <SecretInput
+                    id={`${idPrefix}-wechat-secret`}
+                    value={draft.config?.WECHAT_APP_SECRET || ''}
+                    onChange={v => updateCfg('WECHAT_APP_SECRET', v)}
+                  />
                 </div>
                 <div className="sm:col-span-2">
-                  <Label>反代地址（可选）</Label>
-                  <Input value={draft.config?.WECHAT_PROXY || ''} onChange={e => updateCfg('WECHAT_PROXY', e.target.value)} placeholder="https://qyapi.weixin.qq.com" className="font-mono text-xs" />
+                  <Label htmlFor={`${idPrefix}-wechat-proxy`}>反代地址（可选）</Label>
+                  <Input
+                    id={`${idPrefix}-wechat-proxy`}
+                    value={draft.config?.WECHAT_PROXY || ''}
+                    onChange={e => updateCfg('WECHAT_PROXY', e.target.value)}
+                    placeholder="https://qyapi.weixin.qq.com"
+                    className="font-mono text-xs mp-privacy"
+                  />
                 </div>
               </>
             )}
@@ -1094,17 +1198,19 @@ export function NotificationChannelModal({
             {typeKey === 'webhook' && (
               <>
                 <div className="sm:col-span-2">
-                  <Label>Webhook URL</Label>
+                  <Label htmlFor={`${idPrefix}-webhook-url`}>Webhook URL</Label>
                   <Input
+                    id={`${idPrefix}-webhook-url`}
                     value={draft.config?.WEBHOOK_URL || ''}
                     onChange={e => updateCfg('WEBHOOK_URL', e.target.value)}
                     placeholder="https://hooks.example.com/notify"
-                    className="font-mono text-xs"
+                    className="font-mono text-xs mp-privacy"
                   />
                 </div>
-                <div>
-                  <Label>请求方法</Label>
+                <div className="sm:col-span-2">
+                  <Label htmlFor={`${idPrefix}-webhook-method`}>请求方法</Label>
                   <Select
+                    id={`${idPrefix}-webhook-method`}
                     value={draft.config?.WEBHOOK_METHOD || 'POST'}
                     onValueChange={v => updateCfg('WEBHOOK_METHOD', v)}
                     options={[
@@ -1113,13 +1219,15 @@ export function NotificationChannelModal({
                     ]}
                   />
                 </div>
-                <div>
-                  <Label>自定义 Header（可选）</Label>
-                  <Input
+                <div className="sm:col-span-2">
+                  <Label htmlFor={`${idPrefix}-webhook-headers`}>自定义 Header（可选，每行一条）</Label>
+                  <SecretInput
+                    id={`${idPrefix}-webhook-headers`}
+                    multiline
+                    rows={3}
                     value={draft.config?.WEBHOOK_HEADERS || ''}
-                    onChange={e => updateCfg('WEBHOOK_HEADERS', e.target.value)}
+                    onChange={v => updateCfg('WEBHOOK_HEADERS', v)}
                     placeholder="Authorization: Bearer ..."
-                    className="font-mono text-xs"
                   />
                 </div>
               </>
@@ -1128,12 +1236,21 @@ export function NotificationChannelModal({
             {typeKey === 'apppush' && (
               <>
                 <div className="sm:col-span-2">
-                  <Label>中继推送地址</Label>
-                  <Input value={draft.config?.PUSH_RELAY_URL || ''} onChange={e => updateCfg('PUSH_RELAY_URL', e.target.value)} className="font-mono text-xs" />
+                  <Label htmlFor={`${idPrefix}-push-relay-url`}>中继推送地址</Label>
+                  <Input
+                    id={`${idPrefix}-push-relay-url`}
+                    value={draft.config?.PUSH_RELAY_URL || ''}
+                    onChange={e => updateCfg('PUSH_RELAY_URL', e.target.value)}
+                    className="font-mono text-xs mp-privacy"
+                  />
                 </div>
                 <div className="sm:col-span-2">
-                  <Label>推送密钥</Label>
-                  <SecretInput value={draft.config?.PUSH_RELAY_KEY || ''} onChange={v => updateCfg('PUSH_RELAY_KEY', v)} />
+                  <Label htmlFor={`${idPrefix}-push-relay-key`}>推送密钥</Label>
+                  <SecretInput
+                    id={`${idPrefix}-push-relay-key`}
+                    value={draft.config?.PUSH_RELAY_KEY || ''}
+                    onChange={v => updateCfg('PUSH_RELAY_KEY', v)}
+                  />
                 </div>
               </>
             )}
@@ -1206,6 +1323,7 @@ export function AdvancedSettingsModal({
   onOpenChange: (open: boolean) => void
   onSave: (envPatch: Record<string, any>, scrapingPolicies: Record<string, ScrapingPolicyValue>) => void
 }) {
+  const idPrefix = useId()
   const density = useUIStore(s => s.density)
   const setDensity = useUIStore(s => s.setDensity)
 
@@ -1351,8 +1469,9 @@ export function AdvancedSettingsModal({
                 <>
                   <div className="mp-well p-4 grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                     <div>
-                      <Label>主识别数据源</Label>
+                      <Label htmlFor={`${idPrefix}-recognize-source`}>主识别数据源</Label>
                       <Select
+                        id={`${idPrefix}-recognize-source`}
                         value={form.RECOGNIZE_SOURCE || 'themoviedb'}
                         onValueChange={v => setField('RECOGNIZE_SOURCE', v)}
                         options={[
@@ -1362,8 +1481,9 @@ export function AdvancedSettingsModal({
                       />
                     </div>
                     <div>
-                      <Label>刮削语言</Label>
+                      <Label htmlFor={`${idPrefix}-tmdb-locale`}>刮削语言</Label>
                       <Select
+                        id={`${idPrefix}-tmdb-locale`}
                         value={form.TMDB_LOCALE || 'zh-CN'}
                         onValueChange={v => setField('TMDB_LOCALE', v)}
                         options={[
@@ -1374,20 +1494,35 @@ export function AdvancedSettingsModal({
                       />
                     </div>
                     <div>
-                      <Label>TMDB API 域名</Label>
-                      <Input value={form.TMDB_API_DOMAIN || ''} onChange={e => setField('TMDB_API_DOMAIN', e.target.value)} className="font-mono text-xs" />
+                      <Label htmlFor={`${idPrefix}-tmdb-api-domain`}>TMDB API 域名</Label>
+                      <Input
+                        id={`${idPrefix}-tmdb-api-domain`}
+                        value={form.TMDB_API_DOMAIN || ''}
+                        onChange={e => setField('TMDB_API_DOMAIN', e.target.value)}
+                        className="font-mono text-xs"
+                      />
                     </div>
                     <div>
-                      <Label>TMDB 图片域名</Label>
-                      <Input value={form.TMDB_IMAGE_DOMAIN || ''} onChange={e => setField('TMDB_IMAGE_DOMAIN', e.target.value)} className="font-mono text-xs" />
+                      <Label htmlFor={`${idPrefix}-tmdb-image-domain`}>TMDB 图片域名</Label>
+                      <Input
+                        id={`${idPrefix}-tmdb-image-domain`}
+                        value={form.TMDB_IMAGE_DOMAIN || ''}
+                        onChange={e => setField('TMDB_IMAGE_DOMAIN', e.target.value)}
+                        className="font-mono text-xs"
+                      />
                     </div>
                     <div>
-                      <Label>TMDB API Key（可选覆写）</Label>
-                      <SecretInput value={form.TMDB_API_KEY || ''} onChange={v => setField('TMDB_API_KEY', v)} />
+                      <Label htmlFor={`${idPrefix}-tmdb-api-key`}>TMDB API Key（可选覆写）</Label>
+                      <SecretInput
+                        id={`${idPrefix}-tmdb-api-key`}
+                        value={form.TMDB_API_KEY || ''}
+                        onChange={v => setField('TMDB_API_KEY', v)}
+                      />
                     </div>
                     <div>
-                      <Label>元数据缓存</Label>
+                      <Label htmlFor={`${idPrefix}-meta-cache-expire`}>元数据缓存</Label>
                       <NumberInput
+                        id={`${idPrefix}-meta-cache-expire`}
                         min={0}
                         unit="天"
                         value={form.META_CACHE_EXPIRE ?? 7}
@@ -1405,27 +1540,17 @@ export function AdvancedSettingsModal({
                           {sec.items.map(it => (
                             <div key={it.key} className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg-surface)]/70">
                               <span className="text-xs text-[var(--fg-secondary)]">{it.label}</span>
-                              <div className="mp-tab-groove inline-flex items-center gap-0.5">
-                                {([
-                                  { v: 'skip', label: '跳过' },
-                                  { v: 'missingOnly', label: '仅缺失' },
-                                  { v: 'overwrite', label: '覆盖' },
-                                ] as const).map(opt => (
-                                  <button
-                                    key={opt.v}
-                                    type="button"
-                                    onClick={() => setScraping(prev => ({ ...prev, [it.key]: opt.v }))}
-                                    className={cn(
-                                      'px-2 h-6 rounded-[5px] text-[11px] font-medium cursor-pointer transition-colors',
-                                      scraping[it.key] === opt.v
-                                        ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)]'
-                                        : 'text-[var(--fg-muted)] hover:text-[var(--fg-primary)]',
-                                    )}
-                                  >
-                                    {opt.label}
-                                  </button>
-                                ))}
-                              </div>
+                              <SegmentedControl
+                                size="sm"
+                                ariaLabel={`${it.label}刮削策略`}
+                                value={scraping[it.key] || 'missingOnly'}
+                                onValueChange={v => setScraping(prev => ({ ...prev, [it.key]: v }))}
+                                options={[
+                                  { value: 'skip' as const, label: '跳过' },
+                                  { value: 'missingOnly' as const, label: '仅缺失' },
+                                  { value: 'overwrite' as const, label: '覆盖' },
+                                ]}
+                              />
                             </div>
                           ))}
                         </div>
@@ -1439,8 +1564,9 @@ export function AdvancedSettingsModal({
                 <div className="space-y-3.5">
                   <div className="mp-well p-4 grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                     <div className="sm:col-span-2">
-                      <Label>全局网络代理</Label>
+                      <Label htmlFor={`${idPrefix}-proxy-host`}>全局网络代理</Label>
                       <Input
+                        id={`${idPrefix}-proxy-host`}
                         value={form.PROXY_HOST || ''}
                         onChange={e => setField('PROXY_HOST', e.target.value)}
                         placeholder="http://127.0.0.1:7890"
@@ -1448,12 +1574,24 @@ export function AdvancedSettingsModal({
                       />
                     </div>
                     <div className="sm:col-span-2">
-                      <Label>GitHub 加速前缀</Label>
-                      <Input value={form.GITHUB_PROXY || ''} onChange={e => setField('GITHUB_PROXY', e.target.value)} placeholder="https://ghproxy.net/" className="font-mono text-xs" />
+                      <Label htmlFor={`${idPrefix}-github-proxy`}>GitHub 加速前缀</Label>
+                      <Input
+                        id={`${idPrefix}-github-proxy`}
+                        value={form.GITHUB_PROXY || ''}
+                        onChange={e => setField('GITHUB_PROXY', e.target.value)}
+                        placeholder="https://ghproxy.net/"
+                        className="font-mono text-xs"
+                      />
                     </div>
                     <div className="sm:col-span-2">
-                      <Label>安全图片白名单域名（逗号分隔，留空不限域名）</Label>
-                      <Input value={form.SECURITY_IMAGE_DOMAINS || ''} onChange={e => setField('SECURITY_IMAGE_DOMAINS', e.target.value)} placeholder="image.tmdb.org,img1.doubanio.com" className="font-mono text-xs" />
+                      <Label htmlFor={`${idPrefix}-security-image-domains`}>安全图片白名单域名（逗号分隔，留空不限域名）</Label>
+                      <Input
+                        id={`${idPrefix}-security-image-domains`}
+                        value={form.SECURITY_IMAGE_DOMAINS || ''}
+                        onChange={e => setField('SECURITY_IMAGE_DOMAINS', e.target.value)}
+                        placeholder="image.tmdb.org,img1.doubanio.com"
+                        className="font-mono text-xs"
+                      />
                     </div>
                   </div>
                 </div>
@@ -1468,8 +1606,9 @@ export function AdvancedSettingsModal({
                   />
                   <div className="mp-well p-4 grid grid-cols-1 sm:grid-cols-3 gap-3.5">
                     <div>
-                      <Label>消息记录保留</Label>
+                      <Label htmlFor={`${idPrefix}-cleanup-msg-days`}>消息记录保留</Label>
                       <NumberInput
+                        id={`${idPrefix}-cleanup-msg-days`}
                         min={1}
                         unit="天"
                         value={form.DATA_CLEANUP_MESSAGE_DAYS ?? 90}
@@ -1477,8 +1616,9 @@ export function AdvancedSettingsModal({
                       />
                     </div>
                     <div>
-                      <Label>下载历史保留</Label>
+                      <Label htmlFor={`${idPrefix}-cleanup-dl-days`}>下载历史保留</Label>
                       <NumberInput
+                        id={`${idPrefix}-cleanup-dl-days`}
                         min={1}
                         unit="天"
                         value={form.DATA_CLEANUP_DOWNLOAD_HISTORY_DAYS ?? 180}
@@ -1486,8 +1626,9 @@ export function AdvancedSettingsModal({
                       />
                     </div>
                     <div>
-                      <Label>整理历史保留</Label>
+                      <Label htmlFor={`${idPrefix}-cleanup-tf-days`}>整理历史保留</Label>
                       <NumberInput
+                        id={`${idPrefix}-cleanup-tf-days`}
                         min={1}
                         unit="天"
                         value={form.DATA_CLEANUP_TRANSFER_HISTORY_DAYS ?? 1095}
@@ -1502,8 +1643,9 @@ export function AdvancedSettingsModal({
                 <div className="space-y-3.5">
                   <div className="mp-well p-4 grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                     <div>
-                      <Label>全局日志级别</Label>
+                      <Label htmlFor={`${idPrefix}-log-level`}>全局日志级别</Label>
                       <Select
+                        id={`${idPrefix}-log-level`}
                         value={form.LOG_LEVEL || 'INFO'}
                         onValueChange={v => setField('LOG_LEVEL', v)}
                         options={[
@@ -1515,8 +1657,9 @@ export function AdvancedSettingsModal({
                       />
                     </div>
                     <div>
-                      <Label>单文件滚动上限</Label>
+                      <Label htmlFor={`${idPrefix}-log-max-size`}>单文件滚动上限</Label>
                       <NumberInput
+                        id={`${idPrefix}-log-max-size`}
                         min={1}
                         max={200}
                         unit="MB"
@@ -1531,21 +1674,24 @@ export function AdvancedSettingsModal({
               {tab === 'lab' && (
                 <div className="space-y-3.5">
                   <div className="mp-switch-card flex items-center justify-between gap-3 px-3.5 py-2.5">
-                    <span className="text-[12.5px] font-medium text-[var(--fg-primary)]">信息密度</span>
-                    <div className="flex items-center gap-1">
-                      <Button size="xs" variant={density === 'default' ? 'primary' : 'ghost'} onClick={() => setDensity('default')}>
-                        标准
-                      </Button>
-                      <Button size="xs" variant={density === 'compact' ? 'primary' : 'ghost'} onClick={() => setDensity('compact')}>
-                        紧凑
-                      </Button>
-                    </div>
+                    <span className="text-[13px] font-medium text-[var(--fg-primary)]">信息密度</span>
+                    <SegmentedControl
+                      size="sm"
+                      ariaLabel="界面信息密度"
+                      value={density}
+                      onValueChange={setDensity}
+                      options={[
+                        { value: 'default' as const, label: '标准' },
+                        { value: 'compact' as const, label: '紧凑' },
+                      ]}
+                    />
                   </div>
 
                   <div className="mp-well p-4 grid grid-cols-1 sm:grid-cols-2 gap-3.5 items-end">
                     <div>
-                      <Label>并发整理协程数</Label>
+                      <Label htmlFor={`${idPrefix}-transfer-threads`}>并发整理协程数</Label>
                       <NumberInput
+                        id={`${idPrefix}-transfer-threads`}
                         min={1}
                         max={16}
                         value={form.TRANSFER_THREADS ?? 2}
@@ -1820,32 +1966,17 @@ export function RuleShareModal({
 
         <DialogBody className="space-y-3.5">
           <div className="flex items-center justify-between gap-2 flex-wrap">
-            <div className="mp-tab-groove inline-flex items-center gap-0.5">
-              <button
-                type="button"
-                onClick={() => setActiveMode('export')}
-                className={cn(
-                  'h-[26px] px-3 rounded-[6px] text-xs font-medium transition-all cursor-pointer border',
-                  activeMode === 'export'
-                    ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
-                    : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                )}
-              >
-                导出分享码
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveMode('import')}
-                className={cn(
-                  'h-[26px] px-3 rounded-[6px] text-xs font-medium transition-all cursor-pointer border',
-                  activeMode === 'import'
-                    ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
-                    : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                )}
-              >
-                导入分享码
-              </button>
-            </div>
+            <SegmentedControl
+              size="sm"
+              roleMode="tab"
+              ariaLabel="分享码模式"
+              value={activeMode}
+              onValueChange={setActiveMode}
+              options={[
+                { value: 'export' as const, label: '导出分享码' },
+                { value: 'import' as const, label: '导入分享码' },
+              ]}
+            />
 
             {activeMode === 'export' && (
               <div className="flex items-center gap-2">
@@ -1880,7 +2011,7 @@ export function RuleShareModal({
                 rows={10}
                 readOnly
                 value={exportText}
-                className="font-mono text-[11.5px] break-all"
+                className="font-mono text-xs break-all"
               />
             </div>
           ) : (
@@ -1892,7 +2023,7 @@ export function RuleShareModal({
                 value={inputText}
                 onChange={e => setInputText(e.target.value)}
                 placeholder="粘贴 MP-RULE:eyJ... 分享码或 JSON 文本..."
-                className="font-mono text-[11.5px]"
+                className="font-mono text-xs"
               />
               {parsedImport?.error ? (
                 <div className="text-xs text-[var(--status-err)]">{parsedImport.error}</div>

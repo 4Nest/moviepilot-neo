@@ -64,6 +64,7 @@ export type BentoWidgetId =
   | 'mediaStatistic'
   | 'mediaRecommend'
   | 'recentImports'
+  | 'airingToday'
   | 'speed'
   | 'scheduler'
   | 'neowarp'
@@ -86,18 +87,19 @@ export interface BentoWidgetPref {
   visible: boolean
 }
 
-// 默认开启高频核心卡（含 115 网盘与 Neo-Warp 直链反代，每行严密对齐 12 列网格），其余卡片在编辑模式一键加入
+// 默认首屏收敛为 6 张高信噪比核心卡（4+8 / 4+8 / 6+6 严密对齐 12 列网格），其余卡片在编辑模式或预设中一键加入
 export const DEFAULT_BENTO_WIDGETS: BentoWidgetPref[] = [
   { id: 'storage', label: '存储空间', visible: true },
   { id: 'mediaStatistic', label: '媒体统计', visible: true },
-  { id: 'mediaRecommend', label: '推荐媒体', visible: true },
-  { id: 'recentImports', label: '近期入库', visible: true },
   { id: 'cloud115', label: '115 网盘', visible: true },
   { id: 'neowarp', label: '302 直链反代', visible: true },
-  { id: 'speed', label: '实时速率', visible: true },
-  { id: 'scheduler', label: '后台任务', visible: true },
-  { id: 'library', label: '媒体库', visible: true },
-  { id: 'latest', label: '最近入库海报', visible: true },
+  { id: 'recentImports', label: '整理入库记录', visible: true },
+  { id: 'airingToday', label: '今日播出 / 追更', visible: true },
+  { id: 'scheduler', label: '后台任务', visible: false },
+  { id: 'speed', label: '实时速率', visible: false },
+  { id: 'mediaRecommend', label: '推荐媒体', visible: false },
+  { id: 'library', label: '媒体库', visible: false },
+  { id: 'latest', label: '媒体库最近新增', visible: false },
   { id: 'playing', label: '继续观看', visible: false },
   { id: 'weeklyOverview', label: '近 7 天入库', visible: false },
   { id: 'cpu', label: 'CPU 占用', visible: false },

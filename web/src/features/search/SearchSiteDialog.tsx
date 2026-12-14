@@ -293,7 +293,7 @@ export function SearchSiteDialog({
                         )}
                         <span
                           className={cn(
-                            'text-[13px] truncate',
+                            'text-[13px] truncate mp-privacy',
                             checked ? 'font-medium text-[var(--fg-primary)]' : 'text-[var(--fg-secondary)]',
                           )}
                         >
@@ -307,34 +307,19 @@ export function SearchSiteDialog({
             )
           ) : (
             <div className="space-y-4 min-h-[164px]">
-              {/* 三态过滤模式切换 */}
-              <div className="mp-tab-groove inline-grid grid-cols-3 gap-0.5" role="radiogroup" aria-label="过滤规则模式">
-                {(
-                  [
-                    { key: 'default', label: '默认规则' },
-                    { key: 'custom', label: '自定义规则组' },
-                    { key: 'none', label: '不过滤' },
-                  ] as const
-                ).map(item => {
-                  const active = ruleMode === item.key
-                  return (
-                    <button
-                      key={item.key}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => setRuleMode(item.key)}
-                      className={cn(
-                        'h-[28px] px-3 rounded-[6px] text-[12px] whitespace-nowrap transition-all cursor-pointer border',
-                        active
-                          ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-semibold border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
-                          : 'border-transparent text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                      )}
-                    >
-                      {item.label}
-                    </button>
-                  )
-                })}
-              </div>
+              {/* 三态过滤模式切换（标准 SegmentedControl radiogroup + radio + aria-checked） */}
+              <SegmentedControl<SearchRuleMode>
+                size="sm"
+                roleMode="radio"
+                ariaLabel="过滤规则模式"
+                value={ruleMode}
+                onValueChange={setRuleMode}
+                options={[
+                  { value: 'default', label: '默认规则' },
+                  { value: 'custom', label: '自定义规则组' },
+                  { value: 'none', label: '不过滤' },
+                ]}
+              />
 
               {ruleMode === 'default' && (
                 <div className="mp-well p-4 space-y-1.5">

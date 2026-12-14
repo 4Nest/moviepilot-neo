@@ -34,6 +34,7 @@ import {
   EmptyState,
   ProgressBar,
   ProgressiveGrid,
+  QueryErrorState,
   SearchInput,
   Skeleton,
   StatusDot,
@@ -45,6 +46,7 @@ import {
 import { api } from '@/lib/api/client'
 import { createFetchSSE, type FetchSSEHandle } from '@/lib/api/sse'
 import type { SearchResultContext } from '@/lib/api/types'
+import { useUIStore } from '@/stores/uiStore'
 import {
   normalizeSearchContext,
   normalizeSearchProgress,
@@ -222,6 +224,7 @@ function isRejectedByL1(ctx: SearchResultContext): boolean {
 export default function SearchPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
+  const privacyMode = useUIStore(s => s.privacyMode)
 
   const searchQueryKey = searchParams.toString()
   const urlParams = useMemo(() => parseResourceSearchParams(new URLSearchParams(searchQueryKey)), [searchQueryKey])
@@ -237,6 +240,7 @@ export default function SearchPage() {
   // SSE 流式搜索状态
   const [searching, setSearching] = useState(false)
   const [cacheLoading, setCacheLoading] = useState(!hasUrlTarget)
+  const [searchError, setSearchError] = useState<string | null>(null)
   const [progress, setProgress] = useState<SearchProgressState>({ percent: 0, text: '', sites: [] })
   const [results, setResults] = useState<SearchResultContext[]>([])
 
@@ -347,6 +351,7 @@ export default function SearchPage() {
       saveStoredResourceParams(target)
       setFilterForm(EMPTY_TORRENT_FILTER)
       setResults([])
+      setSearchError(null)
       setExpandedTraces({})
       setSelectedKeys([])
       setShowRejected(false)
@@ -402,8 +407,10 @@ export default function SearchPage() {
               setSearching(false)
               sseRef.current?.close()
             } else if (evType === 'error') {
+              const msg = payload?.message || '搜索出现异常'
+              setSearchError(msg)
               setSearching(false)
-              toast.error(payload.message || '搜索出现异常')
+              toast.error(msg)
               sseRef.current?.close()
             }
           } catch {
@@ -411,8 +418,10 @@ export default function SearchPage() {
           }
         },
         onError: err => {
+          const msg = err.message || '搜索连接中断'
+          setSearchError(msg)
           setSearching(false)
-          toast.error(err.message || '搜索连接中断')
+          toast.error(msg)
         },
         onClose: () => setSearching(false),
       })
@@ -432,6 +441,7 @@ export default function SearchPage() {
     setLastParams(prev => prev ?? loadStoredResourceParams())
     let cancelled = false
     setCacheLoading(true)
+    setSearchError(null)
     api
       .get<any[]>('search/last')
       .then(data => {
@@ -442,8 +452,11 @@ export default function SearchPage() {
           setResults([])
         }
       })
-      .catch(() => {
-        if (!cancelled) setResults([])
+      .catch(err => {
+        if (!cancelled) {
+          setResults([])
+          setSearchError(err instanceof Error && err.message.trim() ? err.message.trim() : '加载上次搜索缓存失败')
+        }
       })
       .finally(() => {
         if (!cancelled) setCacheLoading(false)
@@ -495,6 +508,18 @@ export default function SearchPage() {
       return
     }
     if (!hasUrlTarget) {
+      setSearchParams(buildResourceUrlParams(activeParams))
+      return
+    }
+    setRefreshNonce(n => n + 1)
+  }
+
+  const handleRetrySearch = () => {
+    if (hasUrlTarget) {
+      setRefreshNonce(n => n + 1)
+      return
+    }
+    if (activeParams && hasSearchTarget(activeParams)) {
       setSearchParams(buildResourceUrlParams(activeParams))
       return
     }
@@ -675,7 +700,11 @@ export default function SearchPage() {
           </h1>
 
           {contextLabel && (
-            <Badge tone="accent" className="max-w-[240px] truncate text-[12px] px-2 py-0.5">
+            <Badge
+              tone="accent"
+              title={privacyMode ? undefined : contextLabel}
+              className="max-w-[240px] truncate text-[12px] px-2 py-0.5 mp-privacy"
+            >
               {contextLabel}
             </Badge>
           )}
@@ -718,7 +747,7 @@ export default function SearchPage() {
                   type="button"
                   aria-label="查看搜索诊断"
                   onClick={() => setDiagExpanded(true)}
-                  className="inline-flex items-center gap-0.5 h-[22px] px-1.5 rounded-[6px] mp-touch-target text-[11.5px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-0.5 h-[22px] px-1.5 rounded-[6px] mp-touch-target text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-bg)] transition-colors cursor-pointer"
                 >
                   <span>诊断</span>
                   <ChevronRight className="h-3 w-3" />
@@ -925,7 +954,7 @@ export default function SearchPage() {
                 <button
                   type="button"
                   onClick={() => setProgressSitesOpen(v => !v)}
-                  className="inline-flex items-center gap-0.5 text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer shrink-0 tabular-nums"
+                  className="mp-touch-target inline-flex items-center gap-0.5 text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer shrink-0 tabular-nums"
                 >
                   <span>
                     {progress.sites.filter(s => s.status === 'done' || s.status === 'error').length}/{progress.sites.length} 站
@@ -961,7 +990,8 @@ export default function SearchPage() {
                         : 'bg-[var(--tile-bg)] text-[var(--fg-muted)]',
                   )}
                 >
-                  {st.site_name} · {st.count}
+                  <span className="mp-privacy">{st.site_name}</span>
+                  <span>· {st.count}</span>
                 </span>
               ))}
             </div>
@@ -1001,6 +1031,12 @@ export default function SearchPage() {
             ))}
           </div>
         )
+      ) : searchError && results.length === 0 ? (
+        <QueryErrorState
+          title={hasUrlTarget ? '资源搜索失败' : '加载上次搜索缓存失败'}
+          error={searchError}
+          onRetry={handleRetrySearch}
+        />
       ) : filteredSorted.length === 0 ? (
         <Surface>
           <EmptyState
@@ -1287,7 +1323,7 @@ export default function SearchPage() {
                       key={site}
                       className="inline-flex items-center gap-1.5 h-6 px-2 rounded-[6px] bg-[var(--tile-bg)] text-[var(--fg-secondary)] tabular-nums"
                     >
-                      <span className="font-medium text-[var(--fg-primary)]">{site}</span>
+                      <span className="font-medium text-[var(--fg-primary)] mp-privacy">{site}</span>
                       <span className="text-[11px] text-[var(--fg-muted)]">{count}</span>
                     </span>
                   ))}

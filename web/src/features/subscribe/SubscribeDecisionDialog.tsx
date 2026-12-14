@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Download,
   Edit3,
+  ExternalLink,
   Filter,
   Info,
   Pause,
@@ -26,7 +27,8 @@ import {
   DialogTitle,
   EmptyState,
   InlineNote,
-  SegmentedControl,
+  QueryErrorState,
+  Skeleton,
   cn,
   formatBytes,
   formatRelativeTime,
@@ -258,6 +260,9 @@ export interface SubscribeDecisionDialogProps {
   subscribe: SubscribeItem | null
   history: NormalizedDecisionHistory
   inFlightLabel: string
+  loading?: boolean
+  error?: boolean
+  onRetry?: () => void
   searchPending?: boolean
   togglePending?: boolean
   forceReleasePending?: boolean
@@ -279,6 +284,9 @@ export function SubscribeDecisionDialog({
   subscribe,
   history,
   inFlightLabel,
+  loading = false,
+  error = false,
+  onRetry,
   searchPending = false,
   togglePending = false,
   forceReleasePending = false,
@@ -322,14 +330,6 @@ export function SubscribeDecisionDialog({
       return (b.l3_score ?? 0) - (a.l3_score ?? 0)
     })
   }, [currentRound])
-
-  const bucketCounts = useMemo(() => {
-    const counts = { selected: 0, rejected: 0, skipped: 0 }
-    for (const c of sortedCandidates) {
-      counts[classifyOutcomeBucket(c.outcome)] += 1
-    }
-    return counts
-  }, [sortedCandidates])
 
   const visibleCandidates = useMemo(() => {
     if (filterTab === 'all') return sortedCandidates
@@ -451,314 +451,382 @@ export function SubscribeDecisionDialog({
               )}
             </div>
 
-            {/* 2. 轮次时间线（多轮时清晰切换，带命中绿点） */}
-            {history.rounds.length > 1 && (
-              <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 mp-no-scrollbar">
-                {history.rounds.map((r, idx) => {
-                  const active = idx === currentRoundIndex
-                  const hasHit = r.selected_count > 0
-                  const roundNo = history.rounds.length - idx
-                  return (
-                    <button
-                      key={r.round_id}
-                      type="button"
-                      onClick={() => {
-                        setSelectedRoundIdx(idx)
-                        setFilterTab('all')
-                        setExpandedTraceKeys({})
-                      }}
-                      className={cn(
-                        'shrink-0 h-7 px-2.5 rounded-lg text-xs inline-flex items-center gap-1.5 cursor-pointer tabular-nums transition-colors',
-                        active
-                          ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
-                          : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
-                      )}
-                    >
-                      <span
-                        className={cn(
-                          'h-1.5 w-1.5 rounded-full shrink-0',
-                          hasHit
-                            ? 'bg-[var(--status-ok)]'
-                            : r.skip_reason
-                              ? 'bg-[var(--accent-primary)]'
-                              : 'bg-[var(--fg-muted)]/60',
-                        )}
-                      />
-                      <span>
-                        {idx === 0 ? '最新' : `#${roundNo}`} · {getTriggerLabel(r.trigger)}
-                      </span>
-                      {r.timestamp && (
-                        <span className="text-[11px] opacity-70">{formatRelativeTime(r.timestamp)}</span>
-                      )}
-                    </button>
-                  )
-                })}
+            {error && history.rounds.length === 0 ? (
+              <QueryErrorState
+                framed={false}
+                title="加载决策记录失败"
+                onRetry={onRetry}
+                retrying={loading}
+                className="py-8"
+              />
+            ) : loading && history.rounds.length === 0 ? (
+              <div className="space-y-3" aria-busy="true" aria-label="正在加载决策记录">
+                <Skeleton className="h-16 rounded-xl" />
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <Skeleton className="h-16 rounded-xl" />
+                  <Skeleton className="h-16 rounded-xl" />
+                  <Skeleton className="h-16 rounded-xl" />
+                  <Skeleton className="h-16 rounded-xl" />
+                </div>
+                <div className="space-y-2">
+                  <Skeleton className="h-20 rounded-xl" />
+                  <Skeleton className="h-20 rounded-xl" />
+                </div>
               </div>
-            )}
-
-            {/* 3. 一句话大白话结论横幅 */}
-            <InlineNote
-              tone={verdict.tone}
-              icon={
-                verdict.tone === 'ok' ? (
-                  <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
-                ) : verdict.tone === 'warn' ? (
-                  <Filter className="h-4 w-4 shrink-0 mt-0.5" />
-                ) : (
-                  <Info className="h-4 w-4 shrink-0 mt-0.5" />
-                )
-              }
-              className="px-3.5 py-2.5"
-            >
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="font-semibold text-[13px]">{verdict.title}</span>
-                {currentRound && (
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    {currentRound.season_pack_used && <Badge tone="accent">已优先采用全季包</Badge>}
-                    {history.holdMode && <Badge tone="warn">完结洗版待机</Badge>}
-                    {currentRound.timestamp && (
-                      <span className="text-[11px] opacity-75 tabular-nums">
-                        {formatRelativeTime(currentRound.timestamp)}
-                      </span>
-                    )}
-                  </div>
-                )}
-              </div>
-              <p className="mt-0.5 text-xs opacity-90 leading-5">{verdict.detail}</p>
-            </InlineNote>
-
-            {/* 正在下载防重复提示 */}
-            {inFlightLabel && (
-              <div className="mp-well px-3 py-2 flex items-center justify-between gap-2 text-xs">
-                <span className="inline-flex items-center gap-1.5 text-[var(--fg-secondary)]">
-                  <Download className="h-3.5 w-3.5 text-[var(--status-info)] shrink-0" />
-                  <span>以下集数正在下载中，完成入库前不会重复推送</span>
-                </span>
-                <Badge tone="info" className="tabular-nums shrink-0">
-                  {inFlightLabel}
-                </Badge>
-              </div>
-            )}
-
-            {/* 4. 4 格可点击统计概览（点击即筛选下方明细） */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              {(
-                [
-                  {
-                    key: 'all' as const,
-                    label: '搜到资源',
-                    value: stats.totalFound,
-                    colorClass: 'text-[var(--fg-primary)]',
-                  },
-                  {
-                    key: 'selected' as const,
-                    label: '已推送下载',
-                    value: stats.selectedCount,
-                    colorClass: 'text-[var(--status-ok)]',
-                  },
-                  {
-                    key: 'rejected' as const,
-                    label: '规则未通过',
-                    value: stats.rejectedCount,
-                    colorClass: 'text-[var(--status-err)]',
-                  },
-                  {
-                    key: 'skipped' as const,
-                    label: '无需重复',
-                    value: stats.skippedCount,
-                    colorClass: 'text-[var(--status-warn)]',
-                  },
-                ] as const
-              ).map(box => {
-                const active = filterTab === box.key
-                return (
-                  <button
-                    key={box.key}
-                    type="button"
-                    onClick={() => setFilterTab(box.key)}
-                    className={cn(
-                      'mp-tile p-2.5 text-left transition-all cursor-pointer',
-                      active && 'is-selected',
-                    )}
-                  >
-                    <div className="text-[11px] text-[var(--fg-muted)]">{box.label}</div>
-                    <div className={cn('mt-0.5 text-lg font-semibold tabular-nums leading-6', box.colorClass)}>
-                      {box.value}
-                    </div>
-                  </button>
-                )
-              })}
-            </div>
-
-            {/* 5. 候选种子明细（清晰分组 + 人话原因 + 可展开评分依据） */}
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="text-xs font-semibold text-[var(--fg-primary)]">资源评估明细</span>
-                {sortedCandidates.length > 0 && (
-                  <SegmentedControl<CandidateFilterTab>
-                    size="sm"
-                    value={filterTab}
-                    onValueChange={setFilterTab}
-                    options={[
-                      { value: 'all', label: '全部', badge: sortedCandidates.length },
-                      { value: 'selected', label: '已推送', badge: bucketCounts.selected },
-                      { value: 'rejected', label: '未通过', badge: bucketCounts.rejected },
-                      { value: 'skipped', label: '已跳过', badge: bucketCounts.skipped },
-                    ]}
+            ) : (
+              <>
+                {error && (
+                  <QueryErrorState
+                    framed={false}
+                    title="刷新决策记录失败"
+                    onRetry={onRetry}
+                    retrying={loading}
+                    className="py-4"
                   />
                 )}
-              </div>
 
-              {!currentRound || sortedCandidates.length === 0 ? (
-                <EmptyState
-                  title={currentRound?.skip_reason ? '本轮已跳过站点搜索' : '暂无本轮资源明细'}
-                  description={
-                    currentRound?.skip_reason
-                      ? `${currentRound.skip_reason}；需要现在测试可点上方「立即搜索」。`
-                      : '点击上方「立即搜索」或等待定时巡检，系统将保留最近 20 轮的选种与过滤明细。'
-                  }
-                  className="py-8"
-                />
-              ) : visibleCandidates.length === 0 ? (
-                <div className="mp-well py-6 text-center text-xs text-[var(--fg-muted)]">
-                  当前分类下没有资源，可切换到「全部」查看本轮完整列表。
-                </div>
-              ) : (
-                <div key={`cand-list-${currentRound.round_id}-${filterTab}`} className="space-y-2 mp-anim-tab-in">
-                  {visibleCandidates.map((cand, idx) => {
-                    const meta = getFriendlyOutcomeMeta(cand.outcome)
-                    const epLabel = formatEpisodesLabel(cand.episodes)
-                    const traceKey = `${currentRound.round_id}-${cand.candidate_id}-${idx}`
-                    const tracesExpanded = Boolean(expandedTraceKeys[traceKey])
-                    const isSelected = cand.outcome === 'selected'
-
-                    return (
-                      <div
-                        key={traceKey}
-                        className={cn(
-                          'mp-well p-3 space-y-2 transition-colors',
-                          isSelected && 'bg-[var(--status-ok-soft)]/55',
-                        )}
-                      >
-                        {/* 顶行：状态结果 + 核心标签 + 体积/做种 */}
-                        <div className="flex items-center justify-between gap-2 flex-wrap">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <Badge tone={meta.tone}>
-                              {meta.tone === 'ok' ? (
-                                <CheckCircle2 className="h-3 w-3" />
-                              ) : meta.tone === 'err' ? (
-                                <XCircle className="h-3 w-3" />
-                              ) : (
-                                <SkipForward className="h-3 w-3" />
-                              )}
-                              {meta.label}
-                            </Badge>
-                            {cand.site_name && <Badge tone="neutral">{cand.site_name}</Badge>}
-                            {epLabel && <Badge tone="neutral">{epLabel}</Badge>}
-                            {cand.is_season_pack && (
-                              <Badge tone="accent">
-                                <Sparkles className="h-2.5 w-2.5" />
-                                全季包
-                              </Badge>
-                            )}
-                            {cand.tier_name && <Badge tone="accent">{cand.tier_name}</Badge>}
-                            {cand.l3_score !== undefined && (
-                              <Badge tone="neutral">综合 {cand.l3_score} 分</Badge>
-                            )}
-                          </div>
-                          <span className="text-[11.5px] tabular-nums text-[var(--fg-muted)] shrink-0">
-                            {cand.size && cand.size > 1 ? formatBytes(cand.size) : '未知体积'} · {cand.seeders} 做种
-                          </span>
-                        </div>
-
-                        {/* 种子标题 */}
-                        <div className="text-[13px] font-medium text-[var(--fg-primary)] leading-snug break-all">
-                          {cand.title}
-                        </div>
-
-                        {/* 人话结论 + 强制下载 */}
-                        <div className="flex items-center justify-between gap-3 flex-wrap">
-                          <span className="text-xs text-[var(--fg-secondary)] leading-5">
-                            {cand.reason || meta.defaultExplanation}
-                          </span>
-                          {meta.canForceRelease && (
-                            <Button
-                              size="xs"
-                              variant="tonal"
-                              loading={forceReleasePending && releasingCandId === cand.candidate_id}
-                              disabled={forceReleasePending && releasingCandId !== cand.candidate_id}
-                              onClick={() => onForceRelease(subscribe.id, cand)}
-                            >
-                              <Download className="h-3 w-3" />
-                              强制下载
-                            </Button>
+                {/* 2. 轮次时间线（多轮时清晰切换，带命中绿点与屏幕阅读器状态文案） */}
+                {history.rounds.length > 1 && (
+                  <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 mp-no-scrollbar">
+                    {history.rounds.map((r, idx) => {
+                      const active = idx === currentRoundIndex
+                      const hasHit = r.selected_count > 0
+                      const roundNo = history.rounds.length - idx
+                      const roundStatusText = hasHit ? '有命中推送' : r.skip_reason ? '已跳过搜索' : '未命中'
+                      return (
+                        <button
+                          key={r.round_id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => {
+                            setSelectedRoundIdx(idx)
+                            setFilterTab('all')
+                            setExpandedTraceKeys({})
+                          }}
+                          className={cn(
+                            'shrink-0 h-7 px-2.5 rounded-lg text-xs inline-flex items-center gap-1.5 cursor-pointer tabular-nums transition-colors',
+                            active
+                              ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-semibold'
+                              : 'bg-[var(--tile-bg)] text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)]',
                           )}
-                        </div>
-
-                        {/* 按需展开的通俗评分与过滤依据 */}
-                        {cand.traces.length > 0 && (
-                          <div className="border-t border-[var(--mp-hairline)] pt-2">
-                            <button
-                              type="button"
-                              onClick={() => toggleTrace(traceKey)}
-                              className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer"
-                            >
-                              {tracesExpanded ? (
-                                <ChevronDown className="h-3.5 w-3.5" />
-                              ) : (
-                                <ChevronRight className="h-3.5 w-3.5" />
-                              )}
-                              查看评分与过滤依据（{cand.traces.length} 项）
-                            </button>
-                            {tracesExpanded && (
-                              <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-1.5">
-                                {cand.traces.map((tr, tIdx) => {
-                                  const st = getFriendlyStageMeta(tr.stage, tr.passed)
-                                  return (
-                                    <div
-                                      key={tIdx}
-                                      className="rounded-lg bg-[var(--tile-bg)] px-2.5 py-1.5 flex items-start justify-between gap-2 text-[11.5px]"
-                                    >
-                                      <div className="min-w-0 space-y-0.5">
-                                        <div className="flex items-center gap-1.5 flex-wrap">
-                                          <Badge tone={st.tone} className="text-[10px] px-1 py-0">
-                                            {st.label}
-                                          </Badge>
-                                          <span className="font-medium text-[var(--fg-primary)]">{tr.rule}</span>
-                                        </div>
-                                        {tr.reason && (
-                                          <div className="text-[11px] text-[var(--fg-muted)] leading-4">
-                                            {tr.reason}
-                                          </div>
-                                        )}
-                                      </div>
-                                      {tr.delta !== undefined && tr.delta !== 0 ? (
-                                        <span
-                                          className={cn(
-                                            'tabular-nums font-semibold shrink-0',
-                                            tr.delta > 0 ? 'text-[var(--status-ok)]' : 'text-[var(--status-err)]',
-                                          )}
-                                        >
-                                          {tr.delta > 0 ? `+${tr.delta}` : tr.delta}
-                                        </span>
-                                      ) : tr.passed === false ? (
-                                        <span className="text-[11px] font-medium text-[var(--status-err)] shrink-0">
-                                          未通过
-                                        </span>
-                                      ) : null}
-                                    </div>
-                                  )
-                                })}
-                              </div>
+                        >
+                          <span
+                            aria-hidden="true"
+                            className={cn(
+                              'h-1.5 w-1.5 rounded-full shrink-0',
+                              hasHit
+                                ? 'bg-[var(--status-ok)]'
+                                : r.skip_reason
+                                  ? 'bg-[var(--accent-primary)]'
+                                  : 'bg-[var(--fg-muted)]/60',
                             )}
-                          </div>
+                          />
+                          <span className="sr-only">{roundStatusText}</span>
+                          <span>
+                            {idx === 0 ? '最新' : `#${roundNo}`} · {getTriggerLabel(r.trigger)}
+                          </span>
+                          {r.timestamp && (
+                            <span className="text-[11px] opacity-70">{formatRelativeTime(r.timestamp)}</span>
+                          )}
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+
+                {/* 3. 一句话大白话结论横幅 */}
+                <InlineNote
+                  tone={verdict.tone}
+                  icon={
+                    verdict.tone === 'ok' ? (
+                      <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
+                    ) : verdict.tone === 'warn' ? (
+                      <Filter className="h-4 w-4 shrink-0 mt-0.5" />
+                    ) : (
+                      <Info className="h-4 w-4 shrink-0 mt-0.5" />
+                    )
+                  }
+                  className="px-3.5 py-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="font-semibold text-[13px]">{verdict.title}</span>
+                    {currentRound && (
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        {currentRound.season_pack_used && <Badge tone="accent">已优先采用全季包</Badge>}
+                        {history.holdMode && <Badge tone="warn">完结洗版待机</Badge>}
+                        {currentRound.timestamp && (
+                          <span className="text-[11px] opacity-75 tabular-nums">
+                            {formatRelativeTime(currentRound.timestamp)}
+                          </span>
                         )}
                       </div>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-xs opacity-90 leading-5">{verdict.detail}</p>
+                </InlineNote>
+
+                {/* 正在下载防重复提示 */}
+                {inFlightLabel && (
+                  <div className="mp-well px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                    <span className="inline-flex items-center gap-1.5 text-[var(--fg-secondary)]">
+                      <Download className="h-3.5 w-3.5 text-[var(--status-info)] shrink-0" />
+                      <span>以下集数正在下载中，完成入库前不会重复推送</span>
+                    </span>
+                    <Badge tone="info" className="tabular-nums shrink-0">
+                      {inFlightLabel}
+                    </Badge>
+                  </div>
+                )}
+
+                {/* 4. 4 格可点击统计概览（唯一分组筛选器） */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2" role="group" aria-label="按决策结果筛选候选资源">
+                  {(
+                    [
+                      {
+                        key: 'all' as const,
+                        label: '全部',
+                        value: stats.totalFound,
+                        colorClass: 'text-[var(--fg-primary)]',
+                      },
+                      {
+                        key: 'selected' as const,
+                        label: '已推送',
+                        value: stats.selectedCount,
+                        colorClass: 'text-[var(--status-ok)]',
+                      },
+                      {
+                        key: 'rejected' as const,
+                        label: '规则未通过',
+                        value: stats.rejectedCount,
+                        colorClass: 'text-[var(--status-err)]',
+                      },
+                      {
+                        key: 'skipped' as const,
+                        label: '已跳过',
+                        value: stats.skippedCount,
+                        colorClass: 'text-[var(--status-warn)]',
+                      },
+                    ] as const
+                  ).map(box => {
+                    const active = filterTab === box.key
+                    return (
+                      <button
+                        key={box.key}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setFilterTab(box.key)}
+                        className={cn(
+                          'mp-tile p-2.5 text-left transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]',
+                          active && 'is-selected ring-1 ring-[var(--accent-primary)]/45',
+                        )}
+                      >
+                        <div className={cn('text-[11px]', active ? 'text-[var(--fg-primary)] font-medium' : 'text-[var(--fg-muted)]')}>
+                          {box.label}
+                        </div>
+                        <div className={cn('mt-0.5 text-lg font-semibold tabular-nums leading-6', box.colorClass)}>
+                          {box.value}
+                        </div>
+                      </button>
                     )
                   })}
                 </div>
-              )}
-            </div>
+
+                {/* 5. 候选种子明细（清晰分组 + 人话原因 + 可展开评分依据） */}
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-xs font-semibold text-[var(--fg-primary)]">资源评估明细</span>
+                    {sortedCandidates.length > 0 && (
+                      <span className="text-xs tabular-nums text-[var(--fg-muted)]">
+                        显示 {visibleCandidates.length} / {sortedCandidates.length} 项
+                      </span>
+                    )}
+                  </div>
+
+                  {loading && (!currentRound || sortedCandidates.length === 0) ? (
+                    <div className="space-y-2" aria-busy="true" aria-label="正在加载本轮资源明细">
+                      <Skeleton className="h-20 rounded-xl" />
+                      <Skeleton className="h-20 rounded-xl" />
+                    </div>
+                  ) : !currentRound || sortedCandidates.length === 0 ? (
+                    error ? null : (
+                      <EmptyState
+                        title={currentRound?.skip_reason ? '本轮已跳过站点搜索' : '暂无本轮资源明细'}
+                        description={
+                          currentRound?.skip_reason
+                            ? `${currentRound.skip_reason}；需要现在测试可点上方「立即搜索」。`
+                            : '点击上方「立即搜索」或等待定时巡检，系统将保留最近 20 轮的选种与过滤明细。'
+                        }
+                        className="py-8"
+                      />
+                    )
+                  ) : visibleCandidates.length === 0 ? (
+                    <div className="mp-well py-6 text-center text-xs text-[var(--fg-muted)]">
+                      当前分类下没有资源，可切换到「全部」查看本轮完整列表。
+                    </div>
+                  ) : (
+                    <div key={`cand-list-${currentRound.round_id}-${filterTab}`} className="space-y-2 mp-anim-tab-in">
+                      {visibleCandidates.map((cand, idx) => {
+                        const meta = getFriendlyOutcomeMeta(cand.outcome)
+                        const epLabel = formatEpisodesLabel(cand.episodes)
+                        const traceKey = `${currentRound.round_id}-${cand.candidate_id}-${idx}`
+                        const tracesExpanded = Boolean(expandedTraceKeys[traceKey])
+                        const isSelected = cand.outcome === 'selected'
+
+                        return (
+                          <div
+                            key={traceKey}
+                            className={cn(
+                              'mp-well p-3 space-y-2 transition-colors',
+                              isSelected && 'bg-[var(--status-ok-soft)]/55',
+                            )}
+                          >
+                            {/* 顶行：状态结果 + 核心标签 + 体积/做种 */}
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <Badge tone={meta.tone}>
+                                  {meta.tone === 'ok' ? (
+                                    <CheckCircle2 className="h-3 w-3" />
+                                  ) : meta.tone === 'err' ? (
+                                    <XCircle className="h-3 w-3" />
+                                  ) : (
+                                    <SkipForward className="h-3 w-3" />
+                                  )}
+                                  {meta.label}
+                                </Badge>
+                                {cand.site_name && (
+                                  <Badge tone="neutral" className="mp-privacy">
+                                    {cand.site_name}
+                                  </Badge>
+                                )}
+                                {epLabel && <Badge tone="neutral">{epLabel}</Badge>}
+                                {cand.is_season_pack && (
+                                  <Badge tone="accent">
+                                    <Sparkles className="h-2.5 w-2.5" />
+                                    全季包
+                                  </Badge>
+                                )}
+                                {cand.tier_name && <Badge tone="accent">{cand.tier_name}</Badge>}
+                                {cand.l3_score !== undefined && (
+                                  <Badge tone="neutral">综合 {cand.l3_score} 分</Badge>
+                                )}
+                              </div>
+                              <span className="text-xs tabular-nums text-[var(--fg-muted)] shrink-0">
+                                {cand.size && cand.size > 1 ? formatBytes(cand.size) : '未知体积'} · {cand.seeders} 做种
+                              </span>
+                            </div>
+
+                            {/* 种子标题与副标题 */}
+                            <div className="space-y-0.5">
+                              <div className="mp-privacy text-[13px] font-medium text-[var(--fg-primary)] leading-snug break-all">
+                                {cand.title}
+                              </div>
+                              {cand.description && (
+                                <div className="mp-privacy text-xs text-[var(--fg-muted)] leading-snug break-words">
+                                  {cand.description}
+                                </div>
+                              )}
+                            </div>
+
+                            {/* 人话结论 + 原站外链 + 强制下载 */}
+                            <div className="flex items-center justify-between gap-3 flex-wrap">
+                              <span className="text-xs text-[var(--fg-secondary)] leading-5">
+                                {cand.reason || meta.defaultExplanation}
+                              </span>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {cand.page_url && (
+                                  <a
+                                    href={cand.page_url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    title="打开原站种子页"
+                                    aria-label={`打开原站种子页：${cand.title}`}
+                                    className="mp-touch-target inline-flex h-6 items-center gap-1 rounded-md px-2 text-xs font-medium text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]"
+                                  >
+                                    <ExternalLink className="h-3 w-3 shrink-0" />
+                                    <span>原站</span>
+                                  </a>
+                                )}
+                                {meta.canForceRelease && (
+                                  <Button
+                                    size="xs"
+                                    variant="tonal"
+                                    loading={forceReleasePending && releasingCandId === cand.candidate_id}
+                                    disabled={forceReleasePending && releasingCandId !== cand.candidate_id}
+                                    onClick={() => onForceRelease(subscribe.id, cand)}
+                                  >
+                                    <Download className="h-3 w-3" />
+                                    强制下载
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+
+                            {/* 按需展开的通俗评分与过滤依据 */}
+                            {cand.traces.length > 0 && (
+                              <div className="border-t border-[var(--mp-hairline)] pt-2">
+                                <button
+                                  type="button"
+                                  onClick={() => toggleTrace(traceKey)}
+                                  className="inline-flex items-center gap-1 text-xs font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer"
+                                >
+                                  {tracesExpanded ? (
+                                    <ChevronDown className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <ChevronRight className="h-3.5 w-3.5" />
+                                  )}
+                                  查看评分与过滤依据（{cand.traces.length} 项）
+                                </button>
+                                {tracesExpanded && (
+                                  <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                    {cand.traces.map((tr, tIdx) => {
+                                      const st = getFriendlyStageMeta(tr.stage, tr.passed)
+                                      return (
+                                        <div
+                                          key={tIdx}
+                                          className="rounded-lg bg-[var(--tile-bg)] px-2.5 py-1.5 flex items-start justify-between gap-2 text-xs"
+                                        >
+                                          <div className="min-w-0 space-y-0.5">
+                                            <div className="flex items-center gap-1.5 flex-wrap">
+                                              <Badge tone={st.tone} className="px-1 py-0">
+                                                {st.label}
+                                              </Badge>
+                                              <span className="font-medium text-[var(--fg-primary)]">{tr.rule}</span>
+                                            </div>
+                                            {tr.reason && (
+                                              <div className="text-[11px] text-[var(--fg-muted)] leading-4">
+                                                {tr.reason}
+                                              </div>
+                                            )}
+                                          </div>
+                                          {tr.delta !== undefined && tr.delta !== 0 ? (
+                                            <span
+                                              className={cn(
+                                                'tabular-nums font-semibold shrink-0',
+                                                tr.delta > 0 ? 'text-[var(--status-ok)]' : 'text-[var(--status-err)]',
+                                              )}
+                                            >
+                                              {tr.delta > 0 ? `+${tr.delta}` : tr.delta}
+                                            </span>
+                                          ) : tr.passed === false ? (
+                                            <span className="text-[11px] font-medium text-[var(--status-err)] shrink-0">
+                                              未通过
+                                            </span>
+                                          ) : null}
+                                        </div>
+                                      )
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
           </DialogBody>
         )}
       </DialogContent>

@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { toast } from '@/design-system'
 import { api } from '@/lib/api/client'
+import { useUIStore } from '@/stores/uiStore'
 import MediaDetailPage from './MediaDetailPage'
 import PersonDetailPage from './PersonDetailPage'
 
@@ -361,5 +362,75 @@ describe('MediaDetailPage & PersonDetailPage 真实数据接通验证', () => {
     expect(await screen.findByText('演员')).toBeInTheDocument()
     expect(screen.queryByText('Acting')).not.toBeInTheDocument()
     expect(screen.getByAltText('种崎敦美')).toHaveAttribute('referrerpolicy', 'no-referrer')
+  })
+
+  it('Media 模块 P0/P1/P2 回归：隐私态屏蔽磁盘路径、无图播放按钮高对比、Hero 管理订阅文案、分季搜种与单集报错重试、Person credits 报错态', async () => {
+    useUIStore.setState({ privacyMode: true })
+    try {
+      vi.spyOn(api, 'get').mockImplementation(async (path: string) => {
+        if (path.startsWith('media/tmdb%3A209867')) {
+          return {
+            source: 'tmdb',
+            type: '电视剧',
+            title: '葬送的芙莉莲',
+            year: '2023',
+            tmdb_id: 209867,
+            season_info: [{ season_number: 1, name: '第 1 季', episode_count: 28 }],
+            extra: {
+              actors: [{ id: 'bgm-person-9', name: '种崎敦美', known_for_department: 'Acting' }],
+              recommendations: [],
+              similar: [],
+            },
+          }
+        }
+        if (path === 'mediaserver/exists') {
+          return { item: { id: 'emby-1', server: 'Emby-Private', path: '/secret/media/Frieren' } }
+        }
+        if (path === 'subscribe/') {
+          return [{ id: 11, name: '葬送的芙莉莲', tmdbid: 209867, type: '电视剧', season: 1, state: 'R', episode_group: '' }]
+        }
+        if (path === 'tmdb/209867/1') {
+          throw new Error('单集接口超时')
+        }
+        if (path === 'tmdb/person/bgm-person-9') {
+          return { id: 'bgm-person-9', name: '种崎敦美', known_for_department: 'Acting' }
+        }
+        if (path === 'tmdb/person/credits/bgm-person-9') {
+          throw new Error('作品列表拉取失败')
+        }
+        return []
+      })
+      vi.spyOn(api, 'post').mockResolvedValue([])
+      const infoSpy = vi.spyOn(toast, 'info')
+
+      renderWithRouter(<MediaDetailPage />, '/media/tmdb%3A209867?type=%E7%94%B5%E8%A7%86%E5%89%A7')
+
+      // 1. 隐私态无 play_url 不暴露 /secret/media/Frieren，且无背景图时在线播放按钮不含 text-white
+      const playBtn = await screen.findByRole('button', { name: '在线播放' })
+      expect(playBtn.className).not.toContain('text-white')
+      expect(playBtn.className).toContain('text-[var(--accent-text)]')
+      fireEvent.click(playBtn)
+      expect(infoSpy).toHaveBeenCalledWith('未配置外链播放地址，请前往系统设置检查媒体服务器访问地址')
+
+      // 2. Hero 已订阅按钮 hover 显示「管理订阅」而非「取消订阅」
+      const heroSubBtn = screen.getByRole('button', { name: /已订阅，点击管理订阅/ })
+      fireEvent.mouseEnter(heroSubBtn)
+      expect(heroSubBtn).toHaveTextContent('管理订阅')
+
+      // 3. 分季手风琴带 aria-expanded，展开报错展示行内错误与重试按钮，右侧提供「搜种」按钮
+      const seasonToggle = screen.getByRole('button', { name: /S01.*第 1 季/ })
+      expect(seasonToggle).toHaveAttribute('aria-expanded', 'false')
+      fireEvent.click(seasonToggle)
+      expect(seasonToggle).toHaveAttribute('aria-expanded', 'true')
+      expect(await screen.findByText('单集接口超时')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: '搜索 第 1 季 资源' })).toBeInTheDocument()
+
+      // 4. 放宽人物 ID 校验允许非纯数字 ID（bgm-person-9）跳转，且 PersonDetailPage credits 报错渲染 QueryErrorState
+      fireEvent.click(screen.getByText('种崎敦美'))
+      expect(await screen.findByText('加载参演作品失败')).toBeInTheDocument()
+      expect(screen.queryByText('暂无关联作品记录')).not.toBeInTheDocument()
+    } finally {
+      useUIStore.setState({ privacyMode: false })
+    }
   })
 })

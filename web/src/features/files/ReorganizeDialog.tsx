@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowDown,
@@ -34,8 +34,11 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  InlineNote,
   Input,
   Label,
+  NumberInput,
+  SegmentedControl,
   Select,
   Switch,
   cn,
@@ -44,6 +47,7 @@ import {
 import { api } from '@/lib/api/client'
 import { copyTextToClipboard } from '@/lib/clipboard'
 import type { EpisodeGroup, MediaItem, ParsedMetaInfo } from '@/lib/api/types'
+import { useUIStore } from '@/stores/uiStore'
 import {
   MEDIA_SOURCE_OPTIONS,
   MediaIdField,
@@ -343,13 +347,15 @@ export function ReorganizeDialog({
   onOpenChange,
   items = EMPTY_SOURCE_ITEMS,
   historyItems = EMPTY_HISTORY_ITEMS,
-  defaultStorage = 'u115',
+  defaultStorage = '',
   defaultTargetPath = '',
   defaultTmdbId = '',
   defaultMediaType = '',
   onSuccess,
 }: ReorganizeDialogProps) {
+  const idPrefix = useId()
   const queryClient = useQueryClient()
+  const privacyMode = useUIStore(s => s.privacyMode)
   const isFromHistory = historyItems.length > 0
 
   const baseEntries = useMemo<Array<{ item: ReorganizeSourceItem; logid?: number }>>(() => {
@@ -396,12 +402,13 @@ export function ReorganizeDialog({
   const firstHistory = historyItems[0]
   const isBatchHistory = isFromHistory && historyItems.length > 1
 
-  // 表单字段
+  // 表单字段（默认「自动（按系统目录规则）」，避免硬编码移动或特定云盘导致保种误删）
   const [targetStorage, setTargetStorage] = useState('')
   const [targetPath, setTargetPath] = useState('')
   const [pathPickerOpen, setPathPickerOpen] = useState(false)
   const [dirSuggestOpen, setDirSuggestOpen] = useState(false)
-  const [transferType, setTransferType] = useState('move')
+  const [activeSuggestIdx, setActiveSuggestIdx] = useState(-1)
+  const [transferType, setTransferType] = useState('')
   const [nonRapidStrategy, setNonRapidStrategy] = useState<'' | 'direct' | 'delay_then_upload' | 'rapid_only'>('')
   const [mediaType, setMediaType] = useState<'' | '电影' | '电视剧'>('')
   const [mediaSource, setMediaSource] = useState<MediaDataSource>('themoviedb')
@@ -456,6 +463,7 @@ export function ReorganizeDialog({
     if (!open) return
     setPathPickerOpen(false)
     setDirSuggestOpen(false)
+    setActiveSuggestIdx(-1)
     setDryRunList(null)
     setDryRunOnlyFailed(false)
     setPosterBroken(false)
@@ -509,7 +517,7 @@ export function ReorganizeDialog({
     } else {
       setTargetStorage(defaultStorage)
       setTargetPath(defaultTargetPath)
-      setTransferType('move')
+      setTransferType('')
       setMediaType(normalizeMediaTypeValue(defaultMediaType))
       setMediaSource('themoviedb')
       setMediaId(defaultTmdbId || '')
@@ -591,6 +599,10 @@ export function ReorganizeDialog({
     if (!q) return byStorage
     return byStorage.filter(d => d.value.toLowerCase().includes(q) || d.label.toLowerCase().includes(q))
   }, [directories, targetPath, targetStorage])
+
+  useEffect(() => {
+    setActiveSuggestIdx(prev => (prev >= filteredDirs.length ? -1 : prev))
+  }, [filteredDirs.length])
 
   // 当选择 TMDB 且非电影时自动加载剧集组
   const validTmdbIdNum = useMemo(() => {
@@ -712,6 +724,7 @@ export function ReorganizeDialog({
     if (typeof dir.libraryCategoryFolder === 'boolean') setLibraryCategoryFolder(dir.libraryCategoryFolder)
     setFolderFlagsTouched(false)
     setDirSuggestOpen(false)
+    setActiveSuggestIdx(-1)
   }
 
   const transferMut = useMutation({
@@ -934,7 +947,12 @@ export function ReorganizeDialog({
               </span>
               <div className="min-w-0">
                 <DialogTitle>手动整理</DialogTitle>
-                <DialogDescription className="font-mono truncate">{subtitleText}</DialogDescription>
+                <DialogDescription
+                  className={cn('font-mono truncate', effectiveItems.length <= 1 && 'mp-privacy')}
+                  title={privacyMode || effectiveItems.length > 1 ? undefined : subtitleText}
+                >
+                  {subtitleText}
+                </DialogDescription>
               </div>
             </div>
           </DialogHeader>
@@ -946,44 +964,99 @@ export function ReorganizeDialog({
                 {/* 组 1：目标存储 / 整理方式 / 目标目录 / 115 策略 */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-3.5 gap-y-3">
                   <div>
-                    <Label>目标存储</Label>
+                    <Label htmlFor={`${idPrefix}-target-storage`}>目标存储</Label>
                     <Select
+                      id={`${idPrefix}-target-storage`}
                       value={targetStorage}
                       onValueChange={v => {
                         setTargetStorage(v)
-                        // 切换到 115 等云存储时，若原方式是本地专属硬/软链接则平滑切回移动，避免非法组合
+                        // 切换到 115 等云存储时，若原方式是本地专属硬/软链接则平滑切回自动规则，避免非法组合或误删源文件
                         if (v === 'u115' && (transferType === 'link' || transferType === 'softlink')) {
-                          setTransferType('move')
+                          setTransferType('')
                         }
                       }}
                       options={storageSelectOptions}
                     />
                   </div>
                   <div>
-                    <Label>整理方式</Label>
+                    <Label htmlFor={`${idPrefix}-transfer-type`}>整理方式</Label>
                     <Select
+                      id={`${idPrefix}-transfer-type`}
                       value={transferType}
                       onValueChange={setTransferType}
                       options={TRANSFER_TYPE_OPTIONS}
                     />
                   </div>
 
+                  {transferType === 'move' && (
+                    <div className="sm:col-span-2">
+                      <InlineNote tone="warn">
+                        移动模式将在整理成功后删除源文件，保种目录请谨慎选择
+                      </InlineNote>
+                    </div>
+                  )}
+
                   <div className="sm:col-span-2 relative">
-                    <Label>目标目录</Label>
+                    <Label htmlFor={`${idPrefix}-target-path`}>目标目录</Label>
                     <div className="flex items-center gap-1.5">
                       <div className="relative flex-1 min-w-0">
                         <Input
+                          id={`${idPrefix}-target-path`}
+                          role="combobox"
+                          aria-autocomplete="list"
+                          aria-expanded={dirSuggestOpen && filteredDirs.length > 0}
+                          aria-controls={`${idPrefix}-dir-listbox`}
+                          aria-activedescendant={
+                            dirSuggestOpen && activeSuggestIdx >= 0
+                              ? `${idPrefix}-dir-opt-${activeSuggestIdx}`
+                              : undefined
+                          }
                           value={targetPath}
                           onFocus={() => {
                             if (filteredDirs.length > 0) setDirSuggestOpen(true)
                           }}
-                          onBlur={() => window.setTimeout(() => setDirSuggestOpen(false), 150)}
+                          onBlur={() =>
+                            window.setTimeout(() => {
+                              setDirSuggestOpen(false)
+                              setActiveSuggestIdx(-1)
+                            }, 150)
+                          }
                           onChange={e => {
                             setTargetPath(e.target.value)
+                            setActiveSuggestIdx(-1)
                             if (filteredDirs.length > 0) setDirSuggestOpen(true)
                           }}
+                          onKeyDown={e => {
+                            if (filteredDirs.length === 0) return
+                            if (e.key === 'ArrowDown') {
+                              e.preventDefault()
+                              if (!dirSuggestOpen) {
+                                setDirSuggestOpen(true)
+                                setActiveSuggestIdx(0)
+                              } else {
+                                setActiveSuggestIdx(prev => (prev + 1) % filteredDirs.length)
+                              }
+                            } else if (e.key === 'ArrowUp') {
+                              e.preventDefault()
+                              if (!dirSuggestOpen) {
+                                setDirSuggestOpen(true)
+                                setActiveSuggestIdx(filteredDirs.length - 1)
+                              } else {
+                                setActiveSuggestIdx(prev => (prev <= 0 ? filteredDirs.length - 1 : prev - 1))
+                              }
+                            } else if (e.key === 'Enter' && dirSuggestOpen && activeSuggestIdx >= 0) {
+                              e.preventDefault()
+                              const picked = filteredDirs[activeSuggestIdx]
+                              if (picked) applyDirectoryPreset(picked)
+                            } else if (e.key === 'Escape' && dirSuggestOpen) {
+                              e.preventDefault()
+                              e.stopPropagation()
+                              setDirSuggestOpen(false)
+                              setActiveSuggestIdx(-1)
+                            }
+                          }}
                           placeholder="留空按系统目录规则自动匹配，如 /media"
-                          className="font-mono text-xs pr-7"
+                          className="font-mono text-xs pr-7 mp-privacy"
                         />
                         {targetPath && (
                           <button
@@ -991,32 +1064,48 @@ export function ReorganizeDialog({
                             aria-label="清空目标目录"
                             title="清空目标目录"
                             onClick={() => setTargetPath('')}
-                            className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
+                            className="mp-touch-target absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer"
                           >
                             <X className="h-3.5 w-3.5" />
                           </button>
                         )}
                         {dirSuggestOpen && filteredDirs.length > 0 && (
-                          <div className="absolute left-0 right-0 top-full mt-1 z-30 rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] p-1 max-h-44 overflow-y-auto">
-                            {filteredDirs.map(dir => (
-                              <button
-                                key={dir.value}
-                                type="button"
-                                onMouseDown={e => {
-                                  e.preventDefault()
-                                  applyDirectoryPreset(dir)
-                                }}
-                                className={cn(
-                                  'w-full px-2 py-1.5 rounded-md text-xs text-left truncate cursor-pointer transition-colors',
-                                  targetPath === dir.value
-                                    ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
-                                    : 'text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)]',
-                                )}
-                                title={dir.label}
-                              >
-                                {dir.label}
-                              </button>
-                            ))}
+                          <div
+                            id={`${idPrefix}-dir-listbox`}
+                            role="listbox"
+                            aria-label="配置目录联想"
+                            className="absolute left-0 right-0 top-full mt-1 z-[var(--z-popover)] rounded-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] [box-shadow:var(--menu-shadow)] p-1 max-h-44 overflow-y-auto"
+                          >
+                            {filteredDirs.map((dir, idx) => {
+                              const isHighlighted = idx === activeSuggestIdx
+                              const isCurrent = targetPath === dir.value
+                              return (
+                                <button
+                                  key={dir.value}
+                                  id={`${idPrefix}-dir-opt-${idx}`}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={isHighlighted || isCurrent}
+                                  onMouseEnter={() => setActiveSuggestIdx(idx)}
+                                  onMouseDown={e => {
+                                    e.preventDefault()
+                                    applyDirectoryPreset(dir)
+                                  }}
+                                  onClick={() => applyDirectoryPreset(dir)}
+                                  className={cn(
+                                    'w-full px-2 py-1.5 rounded-md text-xs text-left truncate cursor-pointer transition-colors mp-privacy',
+                                    isHighlighted
+                                      ? 'bg-[var(--tile-hover-bg)] text-[var(--fg-primary)]'
+                                      : isCurrent
+                                        ? 'bg-[var(--accent-soft)] text-[var(--accent-text)] font-medium'
+                                        : 'text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)]',
+                                  )}
+                                  title={privacyMode ? undefined : dir.label}
+                                >
+                                  {dir.label}
+                                </button>
+                              )
+                            })}
                           </div>
                         )}
                       </div>
@@ -1036,8 +1125,9 @@ export function ReorganizeDialog({
 
                   {targetStorage === 'u115' && (firstItem?.storage || 'local') !== 'u115' && (
                     <div className="sm:col-span-2">
-                      <Label>115 秒传未命中方案</Label>
+                      <Label htmlFor={`${idPrefix}-non-rapid`}>115 秒传未命中方案</Label>
                       <Select
+                        id={`${idPrefix}-non-rapid`}
                         value={nonRapidStrategy}
                         onValueChange={v =>
                           setNonRapidStrategy(v as '' | 'direct' | 'delay_then_upload' | 'rapid_only')
@@ -1056,8 +1146,9 @@ export function ReorganizeDialog({
                 {/* 组 2：媒体识别绑定与季集定位（全 2 列轴线齐平） */}
                 <div className="pt-3.5 border-t border-[var(--mp-hairline)] grid grid-cols-1 sm:grid-cols-2 gap-x-3.5 gap-y-3">
                   <div>
-                    <Label>媒体类型</Label>
+                    <Label htmlFor={`${idPrefix}-media-type`}>媒体类型</Label>
                     <Select
+                      id={`${idPrefix}-media-type`}
                       value={mediaType}
                       onValueChange={v => setMediaType(v as '' | '电影' | '电视剧')}
                       options={[
@@ -1068,8 +1159,9 @@ export function ReorganizeDialog({
                     />
                   </div>
                   <div>
-                    <Label>识别数据源</Label>
+                    <Label htmlFor={`${idPrefix}-media-source`}>识别数据源</Label>
                     <Select
+                      id={`${idPrefix}-media-source`}
                       value={mediaSource}
                       onValueChange={v => {
                         setMediaSource(v as MediaDataSource)
@@ -1081,7 +1173,9 @@ export function ReorganizeDialog({
                   </div>
 
                   <div>
-                    <Label>{getMediaIdLabel(mediaSource)}</Label>
+                    <div className="block text-xs font-medium text-[var(--fg-secondary)] mb-1.5">
+                      {getMediaIdLabel(mediaSource)}
+                    </div>
                     <MediaIdField
                       source={mediaSource}
                       value={mediaId}
@@ -1098,19 +1192,21 @@ export function ReorganizeDialog({
                   {mediaType !== '电影' && (
                     <div>
                       <div className="flex items-center justify-between mb-1.5">
-                        <Label className="mb-0">剧集组</Label>
+                        <Label htmlFor={`${idPrefix}-episode-group`} className="mb-0">剧集组</Label>
                         {episodeGroupsQ.isFetching && (
                           <span className="text-[11px] text-[var(--fg-muted)]">加载中...</span>
                         )}
                       </div>
                       {episodeGroupOptions.length > 1 ? (
                         <Select
+                          id={`${idPrefix}-episode-group`}
                           value={episodeGroup}
                           onValueChange={setEpisodeGroup}
                           options={episodeGroupOptions}
                         />
                       ) : (
                         <Input
+                          id={`${idPrefix}-episode-group`}
                           value={episodeGroup}
                           onChange={e => setEpisodeGroup(e.target.value)}
                           placeholder={
@@ -1127,20 +1223,22 @@ export function ReorganizeDialog({
                   {mediaType !== '电影' && (
                     <>
                       <div>
-                        <Label>季号</Label>
-                        <Input
-                          type="number"
+                        <Label htmlFor={`${idPrefix}-season`}>季号</Label>
+                        <NumberInput
+                          id={`${idPrefix}-season`}
                           min={0}
                           max={100}
+                          allowEmpty
                           value={season}
-                          onChange={e => setSeason(e.target.value)}
+                          onValueChange={n => setSeason(String(n))}
+                          onEmpty={() => setSeason('')}
                           placeholder="自动"
-                          className="tabular-nums text-xs"
                         />
                       </div>
                       <div>
-                        <Label>指定集数</Label>
+                        <Label htmlFor={`${idPrefix}-episode-detail`}>指定集数</Label>
                         <Input
+                          id={`${idPrefix}-episode-detail`}
                           value={episodeDetail}
                           onChange={e => setEpisodeDetail(e.target.value)}
                           placeholder="如 1-12 或 1,3,5"
@@ -1206,7 +1304,7 @@ export function ReorganizeDialog({
                         {mediaType !== '电影' ? '集数偏移 · 格式 · 分卷 · 最小体积' : '分卷标识 · 最小体积'}
                       </span>
                       {advancedFilledCount > 0 && (
-                        <Badge tone="accent" className="text-[10.5px] py-0 tabular-nums">
+                        <Badge tone="accent" className="py-0 tabular-nums">
                           已填 {advancedFilledCount}
                         </Badge>
                       )}
@@ -1223,8 +1321,9 @@ export function ReorganizeDialog({
                       {mediaType !== '电影' && (
                         <>
                           <div>
-                            <Label>集数偏移</Label>
+                            <Label htmlFor={`${idPrefix}-episode-offset`}>集数偏移</Label>
                             <Input
+                              id={`${idPrefix}-episode-offset`}
                               value={episodeOffset}
                               onChange={e => setEpisodeOffset(e.target.value)}
                               placeholder="如 EP-12 / EP+1"
@@ -1232,8 +1331,9 @@ export function ReorganizeDialog({
                             />
                           </div>
                           <div>
-                            <Label>集数格式</Label>
+                            <Label htmlFor={`${idPrefix}-episode-format`}>集数格式</Label>
                             <Input
+                              id={`${idPrefix}-episode-format`}
                               value={episodeFormat}
                               onChange={e => setEpisodeFormat(e.target.value)}
                               placeholder="如 [{ep}]"
@@ -1243,8 +1343,9 @@ export function ReorganizeDialog({
                         </>
                       )}
                       <div>
-                        <Label>分卷标识（Part）</Label>
+                        <Label htmlFor={`${idPrefix}-part`}>分卷标识（Part）</Label>
                         <Input
+                          id={`${idPrefix}-part`}
                           value={part}
                           onChange={e => setPart(e.target.value)}
                           placeholder="如 CD1 / Part1"
@@ -1252,14 +1353,15 @@ export function ReorganizeDialog({
                         />
                       </div>
                       <div>
-                        <Label>最小文件体积 (MB)</Label>
-                        <Input
-                          type="number"
+                        <Label htmlFor={`${idPrefix}-min-file-size`}>最小文件体积 (MB)</Label>
+                        <NumberInput
+                          id={`${idPrefix}-min-file-size`}
                           min={0}
+                          allowEmpty
                           value={minFileSize}
-                          onChange={e => setMinFileSize(e.target.value)}
+                          onValueChange={n => setMinFileSize(String(n))}
+                          onEmpty={() => setMinFileSize('')}
                           placeholder="0 表示不限制"
-                          className="tabular-nums text-xs"
                         />
                       </div>
                     </div>
@@ -1290,57 +1392,37 @@ export function ReorganizeDialog({
                     </>
                   ) : effectiveItems.length > 1 ? (
                     <>
-                      <div
-                        role="tablist"
-                        aria-label="右侧预览视图切换"
-                        className="inline-flex items-center rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] p-0.5 gap-0.5"
-                      >
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={rightTab === 'preview'}
-                          onClick={() => setRightTab('preview')}
-                          className={cn(
-                            'px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer inline-flex items-center gap-1.5',
-                            rightTab === 'preview'
-                              ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
-                              : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                          )}
-                        >
-                          <Eye className="h-3 w-3" />
-                          实时预览
-                        </button>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={rightTab === 'queue'}
-                          onClick={() => setRightTab('queue')}
-                          className={cn(
-                            'px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer inline-flex items-center gap-1.5 tabular-nums',
-                            rightTab === 'queue'
-                              ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
-                              : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                          )}
-                        >
-                          <ListOrdered className="h-3 w-3" />
-                          待整理 ({effectiveItems.length})
-                        </button>
-                      </div>
+                      <SegmentedControl<'preview' | 'queue'>
+                        roleMode="tab"
+                        ariaLabel="右侧预览视图切换"
+                        size="sm"
+                        value={rightTab}
+                        onValueChange={setRightTab}
+                        options={[
+                          { value: 'preview', label: '实时预览', icon: <Eye className="h-3 w-3" /> },
+                          {
+                            value: 'queue',
+                            label: '待整理',
+                            icon: <ListOrdered className="h-3 w-3" />,
+                            badge: effectiveItems.length,
+                          },
+                        ]}
+                      />
                       {rightTab === 'preview' && (
                         <div className="inline-flex items-center gap-1 shrink-0">
                           {livePreview.loading && (
                             <Loader2 className="h-3 w-3 animate-spin text-[var(--fg-muted)] mr-0.5" />
                           )}
-                          <div className="inline-flex items-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] h-6 px-1 gap-0.5 text-[11px] text-[var(--fg-secondary)] tabular-nums">
+                          <div className="inline-flex items-center rounded-md bg-[var(--bg-surface)] h-7 px-0.5 gap-0.5 text-[11px] text-[var(--fg-secondary)] tabular-nums">
                             <button
                               type="button"
                               aria-label="上一个预览样本"
                               title="上一个预览样本"
                               disabled={safeSampleIndex <= 0}
                               onClick={() => setSampleIndex(i => Math.max(0, i - 1))}
-                              className="h-4.5 w-4.5 rounded inline-flex items-center justify-center hover:bg-[var(--tile-hover-bg)] disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
+                              className="mp-touch-target h-6 w-6 rounded inline-flex items-center justify-center hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
                             >
-                              <ChevronLeft className="h-3 w-3" />
+                              <ChevronLeft className="h-3.5 w-3.5" />
                             </button>
                             <span className="px-1">
                               {safeSampleIndex + 1}/{effectiveItems.length}
@@ -1351,22 +1433,22 @@ export function ReorganizeDialog({
                               title="下一个预览样本"
                               disabled={safeSampleIndex >= effectiveItems.length - 1}
                               onClick={() => setSampleIndex(i => Math.min(effectiveItems.length - 1, i + 1))}
-                              className="h-4.5 w-4.5 rounded inline-flex items-center justify-center hover:bg-[var(--tile-hover-bg)] disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
+                              className="mp-touch-target h-6 w-6 rounded inline-flex items-center justify-center hover:bg-[var(--tile-hover-bg)] hover:text-[var(--fg-primary)] disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
                             >
-                              <ChevronRight className="h-3 w-3" />
+                              <ChevronRight className="h-3.5 w-3.5" />
                             </button>
                           </div>
                           {fullLiveTargetPreview && (
                             <Button
                               type="button"
-                              size="icon"
+                              size="icon-sm"
                               variant="ghost"
                               title="复制目标路径"
                               aria-label="复制目标路径"
-                              className="h-6 w-6 text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                              className="mp-touch-target text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
                               onClick={() => void handleCopyPreview()}
                             >
-                              <Copy className="h-3 w-3" />
+                              <Copy className="h-3.5 w-3.5" />
                             </Button>
                           )}
                         </div>
@@ -1395,7 +1477,7 @@ export function ReorganizeDialog({
                           type="button"
                           size="xs"
                           variant="ghost"
-                          className="h-6 px-2 text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                          className="mp-touch-target h-6 px-2 text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
                           onClick={() => void handleCopyPreview()}
                         >
                           <Copy className="h-3 w-3" />
@@ -1412,7 +1494,7 @@ export function ReorganizeDialog({
                 {dryRunList ? (
                   <div className="flex-1 flex flex-col min-h-0 space-y-2.5">
                     <div className="flex items-center justify-between gap-2 text-xs shrink-0">
-                      <span className="text-[11.5px] text-[var(--fg-muted)] tabular-nums">
+                      <span className="text-xs text-[var(--fg-muted)] tabular-nums">
                         成功 {dryRunStats?.ok ?? 0} 项
                         {(dryRunStats?.fail ?? 0) > 0 ? ` · 失败 ${dryRunStats?.fail} 项` : ''}
                       </span>
@@ -1438,7 +1520,7 @@ export function ReorganizeDialog({
                         return (
                           <div
                             key={i}
-                            className="rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] px-3 py-2 text-[11.5px] space-y-1"
+                            className="mp-well bg-[var(--bg-surface)] px-3 py-2 text-xs space-y-1"
                           >
                             <div className="flex items-center gap-1.5 text-[var(--fg-muted)]">
                               {p.success === false ? (
@@ -1446,7 +1528,10 @@ export function ReorganizeDialog({
                               ) : (
                                 <CheckCircle2 className="h-3.5 w-3.5 text-[var(--fg-muted)] shrink-0" />
                               )}
-                              <span className="font-mono truncate" title={p.source || p.src || ''}>
+                              <span
+                                className="font-mono truncate mp-privacy"
+                                title={privacyMode ? undefined : p.source || p.src || ''}
+                              >
                                 {srcName || p.source || p.src || '—'}
                               </span>
                             </div>
@@ -1457,11 +1542,14 @@ export function ReorganizeDialog({
                             ) : (
                               <div className="pl-5 space-y-0.5 font-mono">
                                 {dstParts.dir && (
-                                  <div className="text-[11px] text-[var(--fg-muted)] truncate" title={dstParts.dir}>
+                                  <div
+                                    className="text-[11px] text-[var(--fg-muted)] truncate mp-privacy"
+                                    title={privacyMode ? undefined : dstParts.dir}
+                                  >
                                     {dstParts.dir}
                                   </div>
                                 )}
-                                <div className="text-[var(--fg-primary)] font-medium break-words [overflow-wrap:anywhere]">
+                                <div className="text-[var(--fg-primary)] font-medium break-words [overflow-wrap:anywhere] mp-privacy">
                                   {dstParts.name || p.target || p.target_path || '待确认'}
                                 </div>
                               </div>
@@ -1488,7 +1576,7 @@ export function ReorganizeDialog({
                             type="button"
                             aria-label="清空筛选"
                             onClick={() => setQueueFilter('')}
-                            className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
+                            className="mp-touch-target absolute right-1.5 top-1/2 -translate-y-1/2 h-6 w-6 rounded inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer"
                           >
                             <X className="h-3.5 w-3.5" />
                           </button>
@@ -1511,10 +1599,8 @@ export function ReorganizeDialog({
                           <div
                             key={`${entry.item.path}-${entry.origIdx}`}
                             className={cn(
-                              'group rounded-lg border px-2.5 py-2 flex items-start gap-2 transition-colors',
-                              isSample
-                                ? 'bg-[var(--accent-soft)]/55 border-[var(--accent-primary)]/35'
-                                : 'bg-[var(--bg-surface)] border-[var(--border-hairline)] hover:border-[var(--border-strong)]',
+                              'group mp-tile px-2.5 py-2 flex items-start gap-2 transition-colors',
+                              isSample ? 'is-selected' : 'bg-[var(--bg-surface)]',
                             )}
                           >
                             <button
@@ -1524,17 +1610,17 @@ export function ReorganizeDialog({
                                 setRightTab('preview')
                               }}
                               className="flex-1 min-w-0 text-left flex items-start gap-2 cursor-pointer"
-                              title={`预览 ${displayName}`}
+                              title={privacyMode ? undefined : `预览 ${displayName}`}
                             >
                               <span className="text-[11px] text-[var(--fg-muted)] tabular-nums w-5 shrink-0 pt-[1px]">
                                 {entry.listIdx + 1}.
                               </span>
                               <div className="min-w-0 flex-1 space-y-0.5">
-                                <div className="text-[11.5px] font-mono text-[var(--fg-primary)] truncate">
+                                <div className="text-xs font-mono text-[var(--fg-primary)] truncate mp-privacy">
                                   {displayName}
                                 </div>
                                 {parts.dir && (
-                                  <div className="text-[10.5px] font-mono text-[var(--fg-muted)] truncate">
+                                  <div className="text-[11px] font-mono text-[var(--fg-muted)] truncate mp-privacy">
                                     {parts.dir}
                                   </div>
                                 )}
@@ -1551,7 +1637,7 @@ export function ReorganizeDialog({
                                     setSampleIndex(prev => Math.max(0, prev - 1))
                                   }
                                 }}
-                                className="p-1 rounded text-[var(--fg-muted)] hover:text-[var(--status-err)] hover:bg-[var(--status-err-soft)] transition-colors shrink-0 cursor-pointer"
+                                className="mp-touch-target p-1 rounded text-[var(--fg-muted)] hover:text-[var(--status-err)] hover:bg-[var(--status-err-soft)] transition-colors shrink-0 cursor-pointer"
                               >
                                 <X className="h-3.5 w-3.5" />
                               </button>
@@ -1561,7 +1647,7 @@ export function ReorganizeDialog({
                       })}
                       {filteredQueueEntries.length === 0 && (
                         <div className="py-8 text-center text-xs text-[var(--fg-muted)]">
-                          没有匹配「{queueFilter}」的待整理项目
+                          没有匹配「<span className="mp-privacy">{queueFilter}</span>」的待整理项目
                         </div>
                       )}
                     </div>
@@ -1572,23 +1658,25 @@ export function ReorganizeDialog({
                     {(displayTitle || livePreview.parsed) && (
                       <div className="flex items-start gap-3">
                         {posterUrl ? (
-                          <img
-                            src={posterUrl}
-                            alt={displayTitle || '媒体海报'}
-                            loading="lazy"
-                            decoding="async"
-                            referrerPolicy="no-referrer"
-                            onError={() => setPosterBroken(true)}
-                            className="w-10 h-[56px] rounded-md object-cover shrink-0 bg-[var(--bg-surface)] ring-1 ring-[var(--border-hairline)]"
-                          />
+                          <div className="w-10 h-[56px] rounded-md overflow-hidden shrink-0 bg-[var(--bg-surface)]">
+                            <img
+                              src={posterUrl}
+                              alt={displayTitle || '媒体海报'}
+                              loading="lazy"
+                              decoding="async"
+                              referrerPolicy="no-referrer"
+                              onError={() => setPosterBroken(true)}
+                              className="w-full h-full object-cover mp-privacy-media"
+                            />
+                          </div>
                         ) : (
-                          <div className="w-10 h-10 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-[var(--fg-secondary)] flex items-center justify-center shrink-0">
+                          <div className="w-10 h-10 rounded-lg bg-[var(--tile-bg)] text-[var(--fg-secondary)] flex items-center justify-center shrink-0">
                             {isMovieDisplay ? <Film className="h-4 w-4" /> : <Tv className="h-4 w-4" />}
                           </div>
                         )}
                         <div className="min-w-0 flex-1 space-y-1.5">
                           <div className="flex items-baseline gap-1.5 flex-wrap">
-                            <span className="text-[14px] font-semibold text-[var(--fg-primary)] leading-snug">
+                            <span className="text-[14px] font-semibold text-[var(--fg-primary)] leading-snug mp-privacy">
                               {displayTitle || '待识别媒体'}
                             </span>
                             {displayYear && (
@@ -1621,7 +1709,7 @@ export function ReorganizeDialog({
                               {techBadges.map(tag => (
                                 <span
                                   key={tag}
-                                  className="px-1.5 py-[1px] rounded border border-[var(--border-hairline)] bg-[var(--bg-surface)]/60 text-[11px] tabular-nums text-[var(--fg-muted)]"
+                                  className="px-1.5 py-[1px] rounded bg-[var(--tile-bg)] text-[11px] tabular-nums text-[var(--fg-muted)]"
                                 >
                                   {tag}
                                 </span>
@@ -1632,10 +1720,10 @@ export function ReorganizeDialog({
                       </div>
                     )}
 
-                    {/* 区块 2：一体化「源文件 → 整理流向 → 目标路径」单容器对比卡 */}
+                    {/* 区块 2：一体化「源文件 → 整理流向 → 目标路径」无框色阶分层容器 */}
                     <div
                       data-testid="reorganize-path-card"
-                      className="rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] overflow-hidden divide-y divide-[var(--border-hairline)] text-xs"
+                      className="mp-well bg-[var(--bg-surface)] overflow-hidden divide-y divide-[var(--mp-hairline)] text-xs"
                     >
                       {/* 上段：源文件 */}
                       <div className="px-3.5 py-3 space-y-1.5">
@@ -1656,15 +1744,15 @@ export function ReorganizeDialog({
                         <div className="space-y-0.5">
                           {sourceParts.dir && (
                             <div
-                              className="text-[11px] font-mono text-[var(--fg-muted)] truncate"
-                              title={sourceParts.dir}
+                              className="text-[11px] font-mono text-[var(--fg-muted)] truncate mp-privacy"
+                              title={privacyMode ? undefined : sourceParts.dir}
                             >
                               {sourceParts.dir}
                             </div>
                           )}
                           <div
-                            className="text-[12px] font-mono text-[var(--fg-secondary)] leading-relaxed break-words [overflow-wrap:anywhere]"
-                            title={sampleFileName}
+                            className="text-[12px] font-mono text-[var(--fg-secondary)] leading-relaxed break-words [overflow-wrap:anywhere] mp-privacy"
+                            title={privacyMode ? undefined : sampleFileName}
                           >
                             {sourceParts.name || sampleFileName || '未选中文件'}
                           </div>
@@ -1697,7 +1785,7 @@ export function ReorganizeDialog({
                         </span>
                       </div>
 
-                      {/* 下段：目标路径（无绿竖条、中性层级链 + 高对比规范文件名） */}
+                      {/* 下段：目标路径（无绿竖条、无嵌套实线描边、中性层级链 + 柔和凹槽规范文件名） */}
                       <div className="px-3.5 py-3 space-y-2.5">
                         <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--fg-secondary)]">
                           <span className="inline-flex items-center gap-1.5 font-medium">
@@ -1707,7 +1795,7 @@ export function ReorganizeDialog({
                         </div>
 
                         {livePreview.error ? (
-                          <div className="rounded-lg bg-[var(--status-err-soft)] px-3 py-2 text-[11.5px] text-[var(--status-err)]">
+                          <div className="rounded-lg bg-[var(--status-err-soft)] px-3 py-2 text-xs text-[var(--status-err)]">
                             {livePreview.error}
                           </div>
                         ) : fullLiveTargetPreview ? (
@@ -1726,13 +1814,14 @@ export function ReorganizeDialog({
                                     <span
                                       className={cn(
                                         'truncate max-w-[240px]',
+                                        !seg.isAuto && 'mp-privacy',
                                         seg.isRoot
                                           ? 'text-[var(--accent-text)] font-medium'
                                           : seg.isAuto
                                             ? 'text-[var(--fg-muted)] italic'
                                             : 'text-[var(--fg-secondary)]',
                                       )}
-                                      title={seg.label}
+                                      title={privacyMode || seg.isAuto ? undefined : seg.label}
                                     >
                                       {seg.label}
                                     </span>
@@ -1741,17 +1830,17 @@ export function ReorganizeDialog({
                               </div>
                             )}
 
-                            {/* 规范文件名（柔和凹槽 + 高对比主文字色） */}
+                            {/* 规范文件名（无框柔和凹槽 + 高对比主文字色） */}
                             <div
                               data-testid="reorganize-target-filename"
-                              className="rounded-lg bg-[var(--surface-recessed)]/75 border border-[var(--border-hairline)]/80 px-3 py-2 text-[12.5px] font-mono font-medium text-[var(--fg-primary)] leading-[1.6] break-words [overflow-wrap:anywhere]"
-                              title={targetParts.name || fullLiveTargetPreview}
+                              className="mp-well px-3 py-2 text-[13px] font-mono font-medium text-[var(--fg-primary)] leading-[1.6] break-words [overflow-wrap:anywhere] mp-privacy"
+                              title={privacyMode ? undefined : targetParts.name || fullLiveTargetPreview}
                             >
                               {targetParts.name || fullLiveTargetPreview}
                             </div>
                           </div>
                         ) : (
-                          <div className="rounded-lg bg-[var(--surface-recessed)]/50 px-3 py-2.5 text-[11.5px] text-[var(--fg-muted)]">
+                          <div className="mp-well px-3 py-2.5 text-xs text-[var(--fg-muted)]">
                             {livePreview.loading
                               ? '正在通过 NeoLex 引擎解析重命名路径...'
                               : '调整左侧参数可实时预览整理后的路径与文件名'}
@@ -1863,7 +1952,7 @@ export function ReorganizeDialog({
           if (pickedStorage) {
             setTargetStorage(pickedStorage)
             if (pickedStorage === 'u115' && (transferType === 'link' || transferType === 'softlink')) {
-              setTransferType('move')
+              setTransferType('')
             }
           }
         }}

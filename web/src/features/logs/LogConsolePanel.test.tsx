@@ -104,8 +104,9 @@ describe('LogConsolePanel 防眼花日志主干、字段开关与重复折叠', 
     // 折叠态尚未渲染完整 JSON 独有字段
     expect(screen.queryByText(/full-json-marker-xyz/)).toBeNull()
 
-    // 点击工具栏「字段」开关开启行内字段标签
-    const fieldToggleBtn = screen.getByRole('button', { name: /字段/ })
+    // 点击「视图选项」Popover 中的「行内字段」开关开启行内字段标签
+    fireEvent.click(screen.getByRole('button', { name: '视图选项' }))
+    const fieldToggleBtn = await screen.findByRole('button', { name: /行内字段/ })
     expect(fieldToggleBtn.getAttribute('aria-pressed')).toBe('false')
     fireEvent.click(fieldToggleBtn)
 
@@ -131,7 +132,8 @@ describe('LogConsolePanel 防眼花日志主干、字段开关与重复折叠', 
       expect(screen.queryByTestId('log-field-pills')).toBeNull()
     })
 
-    // 任何模式下点击日志行均可平滑展开完整 JSON 与可点击 trace_id
+    // 关闭视图 Popover，再点击日志行主干平滑展开完整 JSON 与可点击 trace_id
+    fireEvent.click(screen.getByRole('button', { name: '视图选项' }))
     fireEvent.click(screen.getByText('多站聚合搜索完成：保留 12 条'))
     await waitFor(() => {
       expect(screen.getByText(/full-json-marker-xyz/)).toBeTruthy()
@@ -245,8 +247,10 @@ describe('LogConsolePanel 防眼花日志主干、字段开关与重复折叠', 
     expect(rows[0].className).not.toContain('border-l-[2px]')
     expect(rows[0].className).toContain('bg-[color-mix(in_srgb,var(--status-err)_3.5%,transparent)]')
 
-    // 点击折叠行展开：默认展示最新一条 (#405) 详情，并列出同组折叠记录与排障引导
-    fireEvent.click(rows[0].firstElementChild as HTMLElement)
+    // 点击折叠行主干独立 <button aria-expanded> 展开（无嵌套子 button）
+    const primaryToggle = within(rows[0] as HTMLElement).getByRole('button', { expanded: false })
+    expect(primaryToggle.querySelector('button')).toBeNull()
+    fireEvent.click(primaryToggle)
     await waitFor(() => {
       expect(screen.getByText(/dial tcp timeout #3/)).toBeTruthy()
       expect(screen.getByTestId('log-repeat-group-list')).toBeTruthy()
@@ -261,8 +265,9 @@ describe('LogConsolePanel 防眼花日志主干、字段开关与重复折叠', 
       expect(screen.getByText(/dial tcp timeout #2/)).toBeTruthy()
     })
 
-    // 点击关闭顶部「折叠」开关后恢复展开全部 5 行
-    const collapseToggle = screen.getByRole('button', { name: /折叠/ })
+    // 打开「视图选项」Popover 关闭「折叠重复」后恢复展开全部 5 行
+    fireEvent.click(screen.getByRole('button', { name: '视图选项' }))
+    const collapseToggle = await screen.findByRole('button', { name: /折叠重复/ })
     expect(collapseToggle.getAttribute('aria-pressed')).toBe('true')
     fireEvent.click(collapseToggle)
     await waitFor(() => {
@@ -379,8 +384,9 @@ describe('LogConsolePanel 防眼花日志主干、字段开关与重复折叠', 
     expect(rows[1]).toContain('较新历史日志')
     expect(rows[2]).toContain('较早历史日志')
 
-    // 点击排序切换按钮后变为最早在前（升序）
-    fireEvent.click(screen.getByTitle(/当前最新在前/))
+    // 打开「视图选项」Popover 点击排序切换按钮后变为最早在前（升序）
+    fireEvent.click(screen.getByRole('button', { name: '视图选项' }))
+    fireEvent.click(await screen.findByTitle(/当前最新在前/))
     await waitFor(() => {
       const ascRows = getRowTexts()
       expect(ascRows[0]).toContain('较早历史日志')
@@ -582,5 +588,135 @@ describe('LogConsolePanel 防眼花日志主干、字段开关与重复折叠', 
     expect(
       resolveLogTroubleshootingHint({ seq: 3, ts_ms: 1760000000000, level: 'ERROR', scope: 'transfer', msg: '识别失败' })?.to,
     ).toBe('/history')
+    expect(
+      resolveLogTroubleshootingHint({ seq: 4, ts_ms: 1760000000000, level: 'ERROR', scope: 'workflow', msg: '节点失败' })?.to,
+    ).toBe('/workflows')
+  })
+
+  it('展开 JSON 递归脱敏敏感凭据、支持一键复制脱敏日志，并响应 SSE 永久断连单次点击重连与滚动阅读防顶飞', async () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextMock },
+      configurable: true,
+    })
+
+    const sseCalls: Array<Parameters<typeof sseModule.createFetchSSE>[1]> = []
+    vi.spyOn(sseModule, 'createFetchSSE').mockImplementation((_endpoint, opts) => {
+      sseCalls.push(opts)
+      return {
+        close: vi.fn(),
+        getLastEventId: vi.fn(() => '701'),
+      }
+    })
+
+    vi.spyOn(api, 'get').mockImplementation(async (endpoint: string) => {
+      if (endpoint === 'system/logging/scopes') {
+        return {
+          scopes: [{ scope: 'all', label: '全局摘要', level: 'INFO', error_count_1h: 0, warning_count_1h: 0, file_size: 1024 }],
+          total_bytes: 1024,
+          quota_mb: 200,
+        }
+      }
+      if (endpoint === 'system/logging/query') {
+        return {
+          items: [
+            {
+              seq: 701,
+              ts_ms: 1760000001000,
+              level: 'INFO',
+              scope: 'cloud115',
+              msg: '115 登录态校验完成',
+              fields: {
+                cookie: 'UID=secret_u; CID=secret_c',
+                nested: { token: 'secret_tok_999', safe_field: 'visible_ok' },
+              },
+            },
+          ],
+        }
+      }
+      return { items: [] }
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <LogConsolePanel initialScope="all" />
+      </QueryClientProvider>,
+    )
+
+    const msgEl = await screen.findByText('115 登录态校验完成')
+    expect(msgEl.className).toContain('mp-privacy')
+
+    // 展开日志：敏感凭据全部脱敏为 [REDACTED]，安全字段正常保留
+    fireEvent.click(msgEl)
+    await waitFor(() => {
+      expect(screen.getByText(/visible_ok/)).toBeTruthy()
+      expect(screen.getByText(/\[REDACTED\]/)).toBeTruthy()
+      expect(screen.queryByText(/secret_tok_999/)).toBeNull()
+      expect(screen.queryByText(/UID=secret_u/)).toBeNull()
+    })
+
+    // 一键复制日志应写入脱敏后内容
+    fireEvent.click(screen.getByRole('button', { name: /复制日志/ }))
+    expect(writeTextMock).toHaveBeenCalledTimes(1)
+    expect(writeTextMock.mock.calls[0][0]).toContain('[REDACTED]')
+    expect(writeTextMock.mock.calls[0][0]).not.toContain('secret_tok_999')
+
+    // 模拟用户滚离顶部阅读历史日志，SSE 新到达日志应暂存至 pendingBuffer 不顶飞列表
+    const viewport = screen.getByTestId('log-stream-viewport')
+    Object.defineProperty(viewport, 'scrollTop', { value: 120, writable: true, configurable: true })
+    fireEvent.scroll(viewport)
+
+    act(() => {
+      sseCalls[0]?.onEvent?.({
+        event: 'batch',
+        id: '702',
+        data: JSON.stringify([{ seq: 702, ts_ms: 1760000002000, level: 'INFO', scope: 'cloud115', msg: '暂存的新实时日志' }]),
+      })
+    })
+
+    expect(await screen.findByTestId('log-pending-banner')).toBeTruthy()
+    expect(screen.queryByText('暂存的新实时日志')).toBeNull()
+
+    // 点击「有 1 条新日志 · 点击回到最新」后合并展示
+    fireEvent.click(screen.getByTestId('log-pending-banner'))
+    expect(await screen.findByText('暂存的新实时日志')).toBeTruthy()
+
+    // 模拟 SSE 永久断连（onClose）：单次点击状态灯即携带 lastEventId 重新建立连接
+    act(() => {
+      sseCalls[0]?.onClose?.()
+    })
+    const statusBtn = await screen.findByTestId('log-sse-status-btn')
+    expect(statusBtn.textContent).toContain('已断开 · 点击重连')
+
+    const callCountBefore = sseCalls.length
+    fireEvent.click(statusBtn)
+    await waitFor(() => {
+      expect(sseCalls.length).toBeGreaterThan(callCountBefore)
+      expect(sseCalls[sseCalls.length - 1]?.lastEventId).toBe('702')
+    })
+  })
+
+  it('historyQuery 失败时渲染 QueryErrorState 而非谎报暂无日志，scopesQuery 失败展示弱提示条', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (endpoint: string) => {
+      if (endpoint === 'system/logging/scopes') {
+        throw new Error('scopes 不可用')
+      }
+      if (endpoint === 'system/logging/query') {
+        throw new Error('日志服务超时')
+      }
+      return { items: [] }
+    })
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <LogConsolePanel initialScope="all" />
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByText('加载日志记录失败')).toBeTruthy()
+    expect(screen.getByTestId('log-scopes-error')).toBeTruthy()
+    expect(screen.queryByText('暂无匹配日志记录')).toBeNull()
   })
 })

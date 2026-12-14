@@ -372,10 +372,13 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     expect(renameTextareas[0].value).toContain('{{releaseGroup}}')
     expect(await screen.findByText('有 1 项未保存更改')).toBeTruthy()
 
-    // 未保存时切换 Tab 应弹出确认拦截，确认放弃后恢复基线并进入订阅 Tab
+    // 跨 Tab 切换不再弹出放弃确认，而是完整保留草稿并在原 Tab 展示未保存计数角标，底部吸底条统一汇总
     fireEvent.click(screen.getByRole('tab', { name: '订阅' }))
-    expect(await screen.findByText('放弃未保存的更改？')).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: '放弃更改' }))
+    expect(screen.queryByText('放弃未保存的更改？')).toBeNull()
+    expect(screen.getByRole('tab', { name: /存储 & 目录/ }).textContent).toContain('1')
+    expect(screen.getByText('有 1 项未保存更改')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '放弃' }))
+    await waitFor(() => expect(screen.queryByText(/项未保存更改/)).toBeNull())
 
     // 2. 订阅 Tab：默认刷新模式为 RSS，定时补搜支持「关闭」且无重复的「启用定时补搜缺集」开关
     expect(await screen.findByText('订阅刷新模式')).toBeTruthy()
@@ -504,9 +507,13 @@ describe('SettingsPage 1:1 复刻交互与数据无损保存验证', () => {
     expect(screen.getByRole('button', { name: /前往 STRM → 同步删除/ })).toBeTruthy()
     expect(screen.queryByText('Plex 精准局部刷新')).toBeNull()
 
-    // 切换策略为自动同步删 STRM 与云端 (auto_both) 并保存
+    // 切换策略为自动同步删 STRM 与云端 (auto_both)：未勾选高危确认前禁点保存，勾选后正常保存
     fireEvent.click(screen.getByRole('button', { name: /自动同步删 STRM 与云端/ }))
-    fireEvent.click(screen.getByRole('button', { name: /保存媒体服务器/ }))
+    const saveMsBtn = screen.getByRole('button', { name: /保存媒体服务器/ })
+    expect(saveMsBtn).toBeDisabled()
+    fireEvent.click(screen.getByLabelText(/我已了解风险，确认允许自动同步删除 115 云端原片/))
+    expect(saveMsBtn).not.toBeDisabled()
+    fireEvent.click(saveMsBtn)
 
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith(
@@ -760,18 +767,19 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
 
     await screen.findByText('保种删种管家')
     expect(screen.getByText('Emby 用户管理')).toBeTruthy()
-    expect(screen.getByText('1/2 运行中')).toBeTruthy()
+    expect(screen.getByRole('tab', { name: /运行中.*1/ })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: /全部.*2/ })).toBeTruthy()
     // 确认插件市场 Tab 和冗杂文件夹入口均已彻底移除
     expect(screen.queryByRole('tab', { name: '插件市场' })).toBeNull()
     expect(screen.queryByRole('button', { name: /新建文件夹/ })).toBeNull()
 
     // 切换状态筛选到「已停用」
-    fireEvent.click(screen.getByRole('button', { name: '已停用' }))
+    fireEvent.click(screen.getByRole('tab', { name: /已停用/ }))
     expect(screen.queryByText('保种删种管家')).toBeNull()
     expect(screen.getByText('Emby 用户管理')).toBeTruthy()
 
     // 切回「全部」并通过卡片右上角 Switch 停用运行中的插件
-    fireEvent.click(screen.getByRole('button', { name: '全部' }))
+    fireEvent.click(screen.getByRole('tab', { name: /全部/ }))
     fireEvent.click(screen.getByRole('switch', { name: '切换 保种删种管家 启用状态' }))
 
     await waitFor(() => {
@@ -882,14 +890,14 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
     expect(screen.getByText('已选 0 / 2 季')).toBeTruthy()
     expect(screen.getAllByRole('button', { name: '普通订阅' }).length).toBe(2)
 
-    // 勾选第 2 季开关后，模式栏按钮数量不变
+    // 勾选第 2 季开关后，模式栏按钮数量不变，底部展示精准变更摘要
     fireEvent.click(sw2)
     expect(screen.getAllByRole('button', { name: '普通订阅' }).length).toBe(2)
-    expect(screen.getByText('已选 1 / 2 季')).toBeTruthy()
+    expect(screen.getByText('新增 1 季')).toBeTruthy()
 
     // 直接点击未选中季（第 1 季）的「全季洗版」按钮，自动勾选该季
     fireEvent.click(screen.getAllByRole('button', { name: '全季洗版' })[0])
-    expect(screen.getByText('已选 2 / 2 季')).toBeTruthy()
+    expect(screen.getByText('新增 2 季')).toBeTruthy()
   })
 
   it('FilesPage 点击目录整行空白位置即可进入文件夹', async () => {
@@ -961,7 +969,7 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
     fireEvent.change(excInput, { target: { value: '枪版|删减' } })
 
     // 切到 L3：不再有「账单显示名称」文案，添加制作组时默认值为空（绝不预填 FRDS|ADWeb）
-    fireEvent.click(screen.getByRole('button', { name: /特征加权 \(L3/ }))
+    fireEvent.click(screen.getByRole('tab', { name: /特征加权 \(L3/ }))
     expect(screen.queryByText('账单显示名称')).toBeNull()
     expect(screen.getByText('规则名称')).toBeTruthy()
 
@@ -1009,14 +1017,21 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
     expect(onValueChange).toHaveBeenLastCalledWith(20)
   })
 
-  it('SettingsPage 规则 Tab 已整合收口独立「自定义规则」区块并将识别沙盒归入顶栏', async () => {
+  it('SettingsPage 规则 Tab 已整合收口独立「自定义规则」区块并将低频工具收纳进「工具」下拉菜单', async () => {
     mockSettingsApi()
     renderSettings('/settings?tab=rule')
 
     expect(await screen.findByText('过滤规则组')).toBeTruthy()
     expect(await screen.findByText('默认 4K 洗版')).toBeTruthy()
-    expect(screen.getByRole('button', { name: /识别沙盒/ })).toBeTruthy()
-    expect(screen.getByRole('button', { name: /PK 模拟/ })).toBeTruthy()
+    // 顶栏已收敛：不再平铺 4 个低频按钮，而是收纳进「工具」下拉菜单
+    expect(screen.queryByRole('button', { name: /识别沙盒/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: /PK 模拟/ })).toBeNull()
+    const toolsBtn = screen.getByRole('button', { name: /工具/ })
+    fireEvent.keyDown(toolsBtn, { key: 'Enter' })
+    expect(await screen.findByText('识别沙盒')).toBeTruthy()
+    expect(screen.getByText('PK 模拟')).toBeTruthy()
+    expect(screen.getByText('导入规则')).toBeTruthy()
+    expect(screen.getByText('导出规则')).toBeTruthy()
     // 不再渲染冗余的独立自定义规则大卡片
     expect(screen.queryByText('自定义规则')).toBeNull()
   })
@@ -1445,8 +1460,10 @@ describe('前端组 C 核心模块跨页冒烟回归（SitesPage / workflowAdapt
       expect(postSpy).toHaveBeenCalledWith('transfer/queue/force-upload', { key: 'TV/Signal/S02E04.mkv' })
     })
 
-    // 点击「取消」调用 transfer/queue/cancel
+    // 点击「取消」后通过确认弹窗调用 transfer/queue/cancel
     fireEvent.click(screen.getByLabelText('取消 信号 S02E03'))
+    const confirmCancelBtn = await screen.findByRole('button', { name: '确认取消' })
+    fireEvent.click(confirmCancelBtn)
     await waitFor(() => {
       expect(postSpy).toHaveBeenCalledWith('transfer/queue/cancel', { key: 'TV/Signal/S02E03.mkv' })
     })
@@ -1756,14 +1773,14 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
     fireEvent.change(voteSlider, { target: { value: '50' } })
     expect(voteInput.value).toBe('50')
 
-    // 2. 切到豆瓣，风格与地区筛选标签容器使用 flex-wrap 自然换行
+    // 2. 切到豆瓣，风格与地区筛选标签容器在桌面端使用 sm:flex-wrap 自然换行
     fireEvent.click(screen.getByRole('tab', { name: '豆瓣' }))
     const genreLabel = await screen.findByText('风格')
-    const genreContainer = genreLabel.nextElementSibling
-    expect(genreContainer?.className).toContain('flex-wrap')
+    const genreList = genreLabel.nextElementSibling?.firstElementChild
+    expect(genreList?.className).toContain('flex-wrap')
     const zoneLabel = screen.getByText('地区')
-    const zoneContainer = zoneLabel.nextElementSibling
-    expect(zoneContainer?.className).toContain('flex-wrap')
+    const zoneList = zoneLabel.nextElementSibling?.firstElementChild
+    expect(zoneList?.className).toContain('flex-wrap')
     unmount()
 
     // 3. MediaCard 加载中与加载失败均展示柔和图标兜底占位，图片 onLoad 后平滑显现
@@ -2134,5 +2151,77 @@ describe('实盘浏览器走查 P0/P1 UI 排版与交互 Bug 回归验证', () =
       expect(items.some(i => i.tone === 'err' && i.title.includes('定时任务已在执行中'))).toBe(true)
       expect(items.some(i => i.tone === 'ok' && i.title.includes('已触发定时任务'))).toBe(false)
     })
+  })
+
+  it('DirectoryCard 异步保存失败保持展开与草稿、实时展示路径预警并计入跨 Tab 脏态与 Cmd/Ctrl+S 统一保存', async () => {
+    const { postSpy } = mockSettingsApi()
+    postSpy.mockImplementationOnce(async () => ({ success: false, message: '目录持久化失败' }) as any)
+
+    renderSettings('/settings?tab=directory')
+
+    const dirTitle = await screen.findByText('电影自动硬链')
+    fireEvent.click(dirTitle)
+
+    // 修改源目录路径为与目标目录一致，触发实时内联预警与全局脏态计数
+    const srcPathInput = (await screen.findByLabelText('源目录路径')) as HTMLInputElement
+    fireEvent.change(srcPathInput, { target: { value: '/media/movie' } })
+    expect(screen.getByText(/源目录路径与目标媒体库路径相同/)).toBeTruthy()
+    expect(screen.getByText('有 1 项未保存更改')).toBeTruthy()
+    expect(screen.getByRole('tab', { name: /存储 & 目录/ }).textContent).toContain('1')
+
+    // 首次点击「保存目录」返回失败：卡片保持展开且草稿不丢失
+    fireEvent.click(screen.getByRole('button', { name: /保存目录/ }))
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('system/setting/Directories', expect.any(Array))
+    })
+    expect((screen.getByLabelText('源目录路径') as HTMLInputElement).value).toBe('/media/movie')
+
+    // 第二次通过 Cmd/Ctrl+S 触发全局统一保存成功并清零脏态
+    fireEvent.change(srcPathInput, { target: { value: '/downloads/movie-v2' } })
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true })
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenLastCalledWith(
+        'system/setting/Directories',
+        expect.arrayContaining([expect.objectContaining({ download_path: '/downloads/movie-v2' })]),
+      )
+    })
+    await waitFor(() => expect(screen.queryByText(/项未保存更改/)).toBeNull())
+  })
+
+  it('配置搜索跳板支持 / 呼出、方向键高亮、Enter 跳转 sec-notif-templates 与 Esc 关闭；重置已有 API_TOKEN 需二次确认；卡片内部按键不冒泡误触编辑窗', async () => {
+    mockSettingsApi()
+    renderSettings('/settings?tab=system')
+
+    await screen.findByDisplayValue('mp******99')
+    // 1. 重置已有 API_TOKEN 触发 ConfirmDialog 确认
+    fireEvent.click(screen.getByRole('button', { name: '重新生成随机 Token' }))
+    expect(await screen.findByText('重置 API Token？')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '确认重置' }))
+    await waitFor(() => {
+      const apiTokenInput = screen.getByLabelText('API Token') as HTMLInputElement
+      expect(apiTokenInput.value).not.toBe('mp******99')
+      expect(apiTokenInput.value.length).toBeGreaterThanOrEqual(16)
+    })
+
+    // 2. 在卡片内部删除按钮上按 Enter 不得冒泡触发外层编辑弹窗
+    const delDlBtn = screen.getByLabelText('删除下载器')
+    fireEvent.keyDown(delDlBtn, { key: 'Enter' })
+    expect(screen.queryByText(/编辑下载器/)).toBeNull()
+
+    // 3. 全局按 / 聚焦配置搜索跳板，输入「通知消息模板」后按 ArrowDown + Enter 跳转至通知 Tab
+    fireEvent.keyDown(window, { key: '/' })
+    const searchInput = screen.getByRole('combobox', { name: '全局配置搜索跳板' })
+    expect(document.activeElement).toBe(searchInput)
+    fireEvent.change(searchInput, { target: { value: '通知消息模板' } })
+    expect(await screen.findByRole('listbox')).toBeTruthy()
+    expect(screen.getByRole('option', { name: /通知消息模板/ })).toBeTruthy()
+    fireEvent.keyDown(searchInput, { key: 'Enter' })
+    expect(await screen.findByText('TG 主通道')).toBeTruthy()
+
+    // 4. Esc 关闭候选框
+    fireEvent.change(searchInput, { target: { value: 'BACKUP_SCHEDULE' } })
+    expect(await screen.findByRole('listbox')).toBeTruthy()
+    fireEvent.keyDown(searchInput, { key: 'Escape' })
+    expect(screen.queryByRole('listbox')).toBeNull()
   })
 })

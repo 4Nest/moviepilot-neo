@@ -113,7 +113,7 @@ export function resolveLogTroubleshootingHint(rec: NeoLogRecord): LogActionHint 
     return {
       title: '工作流节点执行异常，建议检查流程编排与节点参数。',
       actionLabel: '打开工作流',
-      to: '/workflow',
+      to: '/workflows',
     }
   }
 

@@ -2,10 +2,13 @@ import { useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  AlertTriangle,
   ArrowLeft,
   History,
   MoreHorizontal,
+  Play,
   RefreshCw,
+  RotateCcw,
   RotateCw,
   ScrollText,
   ShieldAlert,
@@ -15,6 +18,7 @@ import {
 import {
   Button,
   ConfirmDialog,
+  DangerConfirmDialog,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -48,6 +52,7 @@ export default function PluginDetailPage() {
 
   const [grantDialogOpen, setGrantDialogOpen] = useState(false)
   const [rollbackOpen, setRollbackOpen] = useState(false)
+  const [resetOpen, setResetOpen] = useState(false)
   const [uninstallOpen, setUninstallOpen] = useState(false)
 
   const metaQ = useQuery({
@@ -104,6 +109,19 @@ export default function PluginDetailPage() {
       void queryClient.invalidateQueries({ queryKey: ['plugin'] })
     },
     onError: err => toast.error(err instanceof Error ? err.message : '回滚失败'),
+  })
+
+  const resetMut = useMutation({
+    mutationFn: async () => {
+      const res = await api.post(`plugin/${encodeURIComponent(pluginId)}/reset`)
+      return assertApiSuccess(res, '重置插件状态失败，请稍后重试')
+    },
+    onSuccess: () => {
+      toast.success(`已重置 ${plugin?.name || pluginId}`)
+      setResetOpen(false)
+      void queryClient.invalidateQueries({ queryKey: ['plugin'] })
+    },
+    onError: err => toast.error(err instanceof Error ? err.message : '重置插件状态失败，请稍后重试'),
   })
 
   const plugin = metaQ.data
@@ -196,7 +214,7 @@ export default function PluginDetailPage() {
               {plugin && (
                 <DropdownMenuItem onSelect={() => setGrantDialogOpen(true)}>
                   <ShieldAlert className="h-3.5 w-3.5" />
-                  {pendingGrant ? '待授权：审批权限' : '查看与管理权限'}
+                  {pendingGrant ? '待授权：审批权限' : '已授权限审计'}
                 </DropdownMenuItem>
               )}
               <DropdownMenuItem
@@ -223,6 +241,10 @@ export default function PluginDetailPage() {
                 <History className="h-3.5 w-3.5" />
                 回滚上一版本
               </DropdownMenuItem>
+              <DropdownMenuItem disabled={!plugin} onSelect={() => setResetOpen(true)}>
+                <RotateCcw className="h-3.5 w-3.5" />
+                重置状态
+              </DropdownMenuItem>
               <DropdownMenuItem danger disabled={!plugin} onSelect={() => setUninstallOpen(true)}>
                 <Trash2 className="h-3.5 w-3.5" />
                 卸载插件
@@ -232,7 +254,53 @@ export default function PluginDetailPage() {
         </div>
       </div>
 
-      {/* 待授权 / 依赖缺失横幅提醒 */}
+      {/* 熔断 / 降级 / 待授权 / 依赖缺失诊断横幅 */}
+      {plugin && (plugin.health === 'circuit_open' || plugin.health === 'degraded') && (
+        <InlineNote
+          tone={plugin.health === 'circuit_open' ? 'err' : 'warn'}
+          icon={<AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />}
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3 w-full">
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-semibold">
+                  {plugin.health === 'circuit_open'
+                    ? '插件已熔断，宿主已暂停自动拉起以保护系统稳定性'
+                    : '插件当前处于降级状态，部分功能可能受限'}
+                </span>
+                {typeof plugin.consecutive_crashes === 'number' && plugin.consecutive_crashes > 0 && (
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--tile-bg)] font-mono text-[11px] tabular-nums">
+                    连续崩溃 {plugin.consecutive_crashes} 次
+                  </span>
+                )}
+              </div>
+              {plugin.last_error && (
+                <p className="text-xs font-mono opacity-90 break-all">{plugin.last_error}</p>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <Button
+                size="xs"
+                variant="primary"
+                loading={reloadMut.isPending}
+                onClick={() => reloadMut.mutate()}
+              >
+                <RotateCw className="h-3 w-3" />
+                热重载恢复
+              </Button>
+              <Button
+                size="xs"
+                variant="secondary"
+                onClick={() => openLogModal({ scope: `plugin:${pluginId}` })}
+              >
+                <ScrollText className="h-3 w-3" />
+                查看插件日志
+              </Button>
+            </div>
+          </div>
+        </InlineNote>
+      )}
+
       {pendingGrant && plugin && (
         <InlineNote tone="warn" icon={<ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />}>
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -287,7 +355,42 @@ export default function PluginDetailPage() {
           <DeclarativeRenderer pluginId={pluginId} schema={schema} onRefresh={() => void pageSchemaQ.refetch()} />
         ) : (
           <div className="mp-card">
-            <EmptyState title="暂无可用界面" description="请确认插件已启用并完成初始化" />
+            {plugin && !isActive ? (
+              <EmptyState
+                title="插件已停用"
+                description="启用插件后即可初始化并加载其专属管理面板与功能"
+                action={
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    loading={toggleMut.isPending}
+                    onClick={() => toggleMut.mutate(false)}
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    启用插件
+                  </Button>
+                }
+              />
+            ) : (
+              <EmptyState
+                title="暂无可用界面"
+                description="请确认插件已完成初始化，或尝试刷新界面"
+                action={
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    loading={metaQ.isFetching || pageSchemaQ.isFetching}
+                    onClick={() => {
+                      void metaQ.refetch()
+                      void pageSchemaQ.refetch()
+                    }}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    刷新界面
+                  </Button>
+                }
+              />
+            )}
           </div>
         )}
       </div>
@@ -312,6 +415,19 @@ export default function PluginDetailPage() {
         tone="primary"
         loading={rollbackMut.isPending}
         onConfirm={() => rollbackMut.mutate()}
+      />
+
+      <DangerConfirmDialog
+        open={resetOpen}
+        onOpenChange={setResetOpen}
+        title="重置插件状态？"
+        description={
+          plugin ? `确认重置「${plugin.name || plugin.id}」？此操作不可撤销。` : undefined
+        }
+        impacts={['停止当前运行中的插件子进程', '清空该插件的全部配置与 KV 存储数据', '使用默认初始状态重新启动插件']}
+        confirmText="重置插件状态"
+        loading={resetMut.isPending}
+        onConfirm={() => resetMut.mutate()}
       />
 
       <PluginUninstallDialog

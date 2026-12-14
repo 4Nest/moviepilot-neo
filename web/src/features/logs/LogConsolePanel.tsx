@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useInRouterContext, useNavigate } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useVirtualizer } from '@tanstack/react-virtual'
@@ -6,12 +6,14 @@ import {
   AlertCircle,
   ArrowDownUp,
   ArrowRight,
+  ArrowUp,
   Bell,
   Bug,
   CheckCheck,
   ChevronDown,
   ChevronRight,
   Cloud,
+  Copy,
   Cpu,
   Download,
   FileArchive,
@@ -46,11 +48,14 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
   EmptyState,
-  Input,
+  InlineNote,
   Popover,
   PopoverContent,
   PopoverTrigger,
+  QueryErrorState,
+  SearchInput,
   Select,
+  Skeleton,
   cn,
   formatBytes,
   formatTimeMs,
@@ -59,6 +64,7 @@ import {
 import { api, apiRequest } from '@/lib/api/client'
 import { assertApiSuccess } from '@/lib/api/assertSuccess'
 import { createFetchSSE } from '@/lib/api/sse'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import type { NeoLogRecord, NeoLogScopeInfo } from '@/lib/api/types'
 import { useUIStore } from '@/stores/uiStore'
 import {
@@ -67,7 +73,11 @@ import {
   normalizeLogScopesResponse,
   type RawLogScopesPayload,
 } from './logScopes'
-import { extractHighValueFieldPills, type LogFieldPillTone } from './logFieldSummary'
+import {
+  extractHighValueFieldPills,
+  sanitizeLogFields,
+  type LogFieldPillTone,
+} from './logFieldSummary'
 import { resolveLogTroubleshootingHint } from './logTroubleshooting'
 
 export { STANDARD_LOG_SCOPES }
@@ -130,6 +140,8 @@ function InnerRouterActionButton({
 }
 
 const LEVEL_SEGMENTS = ['ALL', 'DEBUG', 'INFO', 'WARN', 'ERROR'] as const
+
+type LogSseState = 'connecting' | 'live' | 'paused' | 'error' | 'disconnected'
 
 function normalizeLevelKey(level: string): 'DEBUG' | 'INFO' | 'WARN' | 'ERROR' {
   const up = (level || 'INFO').toUpperCase()
@@ -238,6 +250,24 @@ function normalizeRecordsAsc(items: NeoLogRecord[]): NeoLogRecord[] {
   return sorted.length > 5000 ? sorted.slice(sorted.length - 5000) : sorted
 }
 
+function mergeLogBatchAsc(prev: NeoLogRecord[], batch: NeoLogRecord[]): NeoLogRecord[] {
+  if (batch.length === 0) return prev
+  const seen = new Set(prev.map(r => r.seq))
+  const merged = [...prev]
+  let needsSort = false
+  let lastSeq = merged.length > 0 ? merged[merged.length - 1].seq : -Infinity
+  for (const item of batch) {
+    if (!seen.has(item.seq)) {
+      if (item.seq < lastSeq) needsSort = true
+      else lastSeq = item.seq
+      merged.push(item)
+      seen.add(item.seq)
+    }
+  }
+  if (needsSort) merged.sort(compareLogRecAsc)
+  return merged.length > 5000 ? merged.slice(merged.length - 5000) : merged
+}
+
 function formatCompactLogTs(rec: NeoLogRecord): { short: string; full: string } {
   if (typeof rec.ts_ms === 'number' && Number.isFinite(rec.ts_ms)) {
     const d = new Date(rec.ts_ms)
@@ -254,6 +284,28 @@ function formatCompactLogTs(rec: NeoLogRecord): { short: string; full: string } 
   }
   const raw = rec.timestamp || '—'
   return { short: raw.length > 14 ? raw.slice(5, 19) : raw, full: raw }
+}
+
+function formatSanitizedFieldsJson(fields?: Record<string, unknown>): string {
+  const sanitized = sanitizeLogFields(fields)
+  if (!sanitized) return '{}'
+  return JSON.stringify(sanitized, null, 2)
+}
+
+function buildCopyableLogText(rec: NeoLogRecord, scopeLabel: string): string {
+  const ts = formatCompactLogTs(rec)
+  const header = `[${ts.full}] [${normalizeLevelKey(rec.level)}] [${scopeLabel}] #${rec.seq}`
+  const msg = rec.msg || rec.message || ''
+  const metaParts: string[] = []
+  if (rec.source) metaParts.push(`来源: ${rec.source}`)
+  if (rec.trace_id) metaParts.push(`链路: ${rec.trace_id}`)
+  if (rec.span_ms !== undefined && rec.span_ms !== null) metaParts.push(`耗时: ${formatTimeMs(rec.span_ms)}`)
+  const lines = [header, msg]
+  if (metaParts.length > 0) lines.push(metaParts.join(' · '))
+  if (rec.fields && Object.keys(rec.fields).length > 0) {
+    lines.push(formatSanitizedFieldsJson(rec.fields))
+  }
+  return lines.join('\n')
 }
 
 function scopeIcon(id: string) {
@@ -290,6 +342,9 @@ export function LogConsolePanel({
   hideSidebar = false,
 }: LogConsolePanelProps) {
   const queryClient = useQueryClient()
+  const privacyMode = useUIStore(s => s.privacyMode)
+  const safeTitle = (val?: string | null) => (privacyMode || !val ? undefined : val)
+
   const [scope, setScope] = useState<string>(initialScope || 'all')
   const [levelFilter, setLevelFilter] = useState<string>('ALL')
   const [search, setSearch] = useState<string>(initialSearch || '')
@@ -299,10 +354,10 @@ export function LogConsolePanel({
   const [showFieldPills, setShowFieldPills] = useState<boolean>(false)
   const [collapseRepeats, setCollapseRepeats] = useState<boolean>(true)
   const [streaming, setStreaming] = useState<boolean>(!initialTraceId)
-  const [sseState, setSseState] = useState<'connecting' | 'live' | 'paused' | 'error'>(
-    initialTraceId ? 'paused' : 'connecting',
-  )
+  const [sseState, setSseState] = useState<LogSseState>(initialTraceId ? 'paused' : 'connecting')
+  const [sseReconnectNonce, setSseReconnectNonce] = useState<number>(0)
   const [records, setRecords] = useState<NeoLogRecord[]>([])
+  const [pendingBuffer, setPendingBuffer] = useState<NeoLogRecord[]>([])
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({})
   const [selectedGroupSeqs, setSelectedGroupSeqs] = useState<Record<string, number>>({})
   const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({})
@@ -311,6 +366,17 @@ export function LogConsolePanel({
   const [clearBusy, setClearBusy] = useState(false)
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false)
   const [exportBusy, setExportBusy] = useState(false)
+
+  const listParentRef = useRef<HTMLDivElement>(null)
+  const lastEventIdRef = useRef<string | undefined>(undefined)
+  const isReadingHistoryRef = useRef<boolean>(false)
+  const reverseOrderRef = useRef<boolean>(reverseOrder)
+  const viewModeRef = useRef<'stream' | 'trace'>(viewMode)
+  const pendingBufferRef = useRef<NeoLogRecord[]>(pendingBuffer)
+
+  reverseOrderRef.current = reverseOrder
+  viewModeRef.current = viewMode
+  pendingBufferRef.current = pendingBuffer
 
   useEffect(() => {
     if (initialScope) setScope(initialScope)
@@ -329,6 +395,16 @@ export function LogConsolePanel({
   useEffect(() => {
     if (initialSearch !== undefined) setSearch(initialSearch)
   }, [initialSearch])
+
+  // 切换板块或链路筛选时复位续传游标与未读暂存区，防止跨板块串日志
+  useEffect(() => {
+    lastEventIdRef.current = undefined
+    isReadingHistoryRef.current = false
+    setPendingBuffer([])
+    setRecords([])
+    setExpandedRows({})
+    setSelectedGroupSeqs({})
+  }, [scope, traceIdFilter])
 
   const scopesQuery = useQuery({
     queryKey: ['logging', 'scopes'],
@@ -373,13 +449,16 @@ export function LogConsolePanel({
     for (const s of mergedScopes) map.set(s.id, s.name)
     return map
   }, [mergedScopes])
-  const resolveScopeLabel = (scopeId?: string) => {
-    if (!scopeId) return '全局摘要'
-    const found = scopeLabelMap.get(scopeId)
-    if (found) return found
-    if (scopeId.startsWith('plugin:')) return scopeId.slice('plugin:'.length) || '插件宿主'
-    return scopeId
-  }
+  const resolveScopeLabel = useCallback(
+    (scopeId?: string) => {
+      if (!scopeId) return '全局摘要'
+      const found = scopeLabelMap.get(scopeId)
+      if (found) return found
+      if (scopeId.startsWith('plugin:')) return scopeId.slice('plugin:'.length) || '插件宿主'
+      return scopeId
+    },
+    [scopeLabelMap],
+  )
   const debugRemaining = formatDebugRemaining(activeScopeMeta.debug_ttl_until)
 
   const activeErrCount = scope === 'all' ? globalUnreadErrCount : (activeScopeMeta.error_count_1h || 0)
@@ -406,22 +485,34 @@ export function LogConsolePanel({
 
   useEffect(() => {
     if (historyQuery.data) {
-      setRecords(normalizeRecordsAsc(historyQuery.data))
+      const normalized = normalizeRecordsAsc(historyQuery.data)
+      setRecords(normalized)
+      const latest = normalized[normalized.length - 1]
+      if (latest && lastEventIdRef.current === undefined) {
+        lastEventIdRef.current = String(latest.seq)
+      }
     }
   }, [historyQuery.data])
 
-  // 实时日志流
+  // 实时日志流（监听 onClose 区分永久断连，重连时自动携带 lastEventId）
   useEffect(() => {
     if (!streaming || traceIdFilter.trim()) {
       setSseState('paused')
       return
     }
+    let effectClosed = false
     setSseState('connecting')
     const handle = createFetchSSE('system/logging/stream', {
       params: { scope },
+      lastEventId: lastEventIdRef.current,
       reconnect: true,
-      onOpen: () => setSseState('live'),
+      onOpen: () => {
+        if (!effectClosed) setSseState('live')
+      },
       onEvent: evt => {
+        if (evt.id !== undefined) {
+          lastEventIdRef.current = evt.id
+        }
         try {
           const parsed = JSON.parse(evt.data)
           const batch: NeoLogRecord[] = Array.isArray(parsed)
@@ -432,30 +523,90 @@ export function LogConsolePanel({
                 ? [parsed]
                 : []
           if (batch.length === 0) return
-          setRecords(prev => {
-            const seen = new Set(prev.map(r => r.seq))
-            const merged = [...prev]
-            let needsSort = false
-            let lastSeq = merged.length > 0 ? merged[merged.length - 1].seq : -Infinity
-            for (const item of batch) {
-              if (!seen.has(item.seq)) {
-                if (item.seq < lastSeq) needsSort = true
-                else lastSeq = item.seq
-                merged.push(item)
-                seen.add(item.seq)
-              }
-            }
-            if (needsSort) merged.sort(compareLogRecAsc)
-            return merged.length > 5000 ? merged.slice(merged.length - 5000) : merged
-          })
+          const maxBatchSeq = batch.reduce((max, item) => Math.max(max, item.seq ?? -Infinity), -Infinity)
+          if (Number.isFinite(maxBatchSeq) && evt.id === undefined) {
+            lastEventIdRef.current = String(maxBatchSeq)
+          }
+
+          if (viewModeRef.current === 'stream' && isReadingHistoryRef.current) {
+            setPendingBuffer(prev => mergeLogBatchAsc(prev, batch))
+          } else {
+            setRecords(prev => mergeLogBatchAsc(prev, batch))
+          }
         } catch {
           // 忽略心跳事件
         }
       },
-      onError: () => setSseState('error'),
+      onError: () => {
+        if (!effectClosed) setSseState('error')
+      },
+      onClose: () => {
+        if (!effectClosed) setSseState('disconnected')
+      },
     })
-    return () => handle.close()
-  }, [scope, streaming, traceIdFilter])
+    return () => {
+      effectClosed = true
+      const lastId = handle.getLastEventId()
+      if (lastId) {
+        const curNum = Number(lastEventIdRef.current)
+        const nextNum = Number(lastId)
+        if (!lastEventIdRef.current || (Number.isFinite(nextNum) && (!Number.isFinite(curNum) || nextNum > curNum))) {
+          lastEventIdRef.current = lastId
+        }
+      }
+      handle.close()
+    }
+  }, [scope, streaming, traceIdFilter, sseReconnectNonce])
+
+  const handleLiveBadgeClick = () => {
+    if (traceIdFilter.trim()) return
+    // 断连或重连异常态：单次点击立即携带 lastEventId 重连
+    if (sseState === 'disconnected' || sseState === 'error') {
+      setStreaming(true)
+      setSseReconnectNonce(n => n + 1)
+      return
+    }
+    setStreaming(s => !s)
+  }
+
+  const flushPendingLogs = useCallback(() => {
+    const queued = pendingBufferRef.current
+    if (queued.length > 0) {
+      setRecords(prev => mergeLogBatchAsc(prev, queued))
+      setPendingBuffer([])
+    }
+    isReadingHistoryRef.current = false
+  }, [])
+
+  const scrollToLatestAndFlush = useCallback(() => {
+    flushPendingLogs()
+    const el = listParentRef.current
+    if (!el) return
+    if (reverseOrderRef.current) {
+      el.scrollTop = 0
+    } else {
+      el.scrollTop = el.scrollHeight
+    }
+  }, [flushPendingLogs])
+
+  const handleStreamScroll = useCallback(() => {
+    const el = listParentRef.current
+    if (!el) return
+    const away = reverseOrderRef.current
+      ? el.scrollTop > 40
+      : el.scrollHeight - el.scrollTop - el.clientHeight > 40
+    isReadingHistoryRef.current = away
+    if (!away && pendingBufferRef.current.length > 0) {
+      flushPendingLogs()
+    }
+  }, [flushPendingLogs])
+
+  // 切回链路树或修改排序方向时，若暂存区有新日志则合并以免遗漏
+  useEffect(() => {
+    if (viewMode === 'trace' && pendingBufferRef.current.length > 0) {
+      flushPendingLogs()
+    }
+  }, [viewMode, flushPendingLogs])
 
   const filteredRecords = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -464,7 +615,7 @@ export function LogConsolePanel({
       if (levelFilter !== 'ALL' && normalizeLevelKey(rec.level) !== levelFilter) return false
       if (tid && !(rec.trace_id || '').toLowerCase().includes(tid)) return false
       if (!q) return true
-      const text = `${rec.msg || rec.message || ''} ${rec.scope} ${rec.source || ''} ${rec.trace_id || ''} ${JSON.stringify(rec.fields || {})}`.toLowerCase()
+      const text = `${rec.msg || rec.message || ''} ${rec.scope} ${rec.source || ''} ${rec.trace_id || ''} ${JSON.stringify(sanitizeLogFields(rec.fields) || {})}`.toLowerCase()
       return text.includes(q)
     })
     return reverseOrder ? [...list].reverse() : list
@@ -517,7 +668,6 @@ export function LogConsolePanel({
   }, [filteredRecords])
 
   // 虚拟滚动（固定行高 34px，展开自适应）
-  const listParentRef = useRef<HTMLDivElement>(null)
   const rowVirtualizer = useVirtualizer({
     count: displayRows.length,
     getScrollElement: () => listParentRef.current,
@@ -584,6 +734,9 @@ export function LogConsolePanel({
         toast.error(res.message || '清空日志失败')
         return
       }
+      lastEventIdRef.current = undefined
+      isReadingHistoryRef.current = false
+      setPendingBuffer([])
       setRecords([])
       setExpandedRows({})
       setSelectedGroupSeqs({})
@@ -630,6 +783,17 @@ export function LogConsolePanel({
     }
   }
 
+  const handleCopyLogRecord = (rec: NeoLogRecord) => {
+    const text = buildCopyableLogText(rec, resolveScopeLabel(rec.scope))
+    void copyTextToClipboard(text).then(ok => {
+      if (ok) {
+        toast.success('已复制日志内容')
+      } else {
+        toast.error('复制日志失败，请手动复制')
+      }
+    })
+  }
+
   const quotaBytes = Math.max(1, totalQuotaMb) * 1024 * 1024
   const quotaPct = Math.min(100, Math.round((totalSize / quotaBytes) * 100))
   const quotaBarColor =
@@ -640,11 +804,39 @@ export function LogConsolePanel({
         : 'bg-[var(--accent-primary)]'
 
   const liveBadgeMeta = {
-    live: { label: '实时', dot: 'bg-[var(--status-ok)] mp-dot-pulse', box: 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]' },
-    paused: { label: '暂停', dot: 'bg-[var(--fg-muted)]', box: 'bg-[var(--tile-bg)] text-[var(--fg-muted)]' },
-    connecting: { label: '同步', dot: 'bg-[var(--status-warn)] mp-dot-pulse', box: 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]' },
-    error: { label: '重连', dot: 'bg-[var(--status-err)]', box: 'bg-[var(--status-err-soft)] text-[var(--status-err)]' },
+    live: {
+      label: '实时',
+      dot: 'bg-[var(--status-ok)] mp-dot-pulse',
+      box: 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]',
+      actionHint: '点击暂停实时推送',
+    },
+    paused: {
+      label: '暂停',
+      dot: 'bg-[var(--fg-muted)]',
+      box: 'bg-[var(--tile-bg)] text-[var(--fg-muted)]',
+      actionHint: '点击恢复实时推送',
+    },
+    connecting: {
+      label: '同步',
+      dot: 'bg-[var(--status-warn)] mp-dot-pulse',
+      box: 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
+      actionHint: '点击暂停实时推送',
+    },
+    error: {
+      label: '重连中',
+      dot: 'bg-[var(--status-err)] mp-dot-pulse',
+      box: 'bg-[var(--status-err-soft)] text-[var(--status-err)]',
+      actionHint: '点击立即重新连接',
+    },
+    disconnected: {
+      label: '已断开 · 点击重连',
+      dot: 'bg-[var(--status-err)]',
+      box: 'bg-[var(--status-err-soft)] text-[var(--status-err)]',
+      actionHint: '日志流已断开，点击立即重连',
+    },
   }[sseState]
+
+  const viewOptionsActive = showFieldPills || !collapseRepeats || !reverseOrder
 
   return (
     <div
@@ -654,7 +846,10 @@ export function LogConsolePanel({
         !hideSidebar
           ? 'grid-rows-[auto_minmax(0,1fr)] lg:grid-rows-1 lg:grid-cols-[220px_1fr]'
           : 'grid-rows-1',
-        !embedded && (compact ? 'h-full min-h-[460px]' : 'h-[calc(100dvh-116px-var(--safe-top)-var(--safe-bottom))] min-h-[560px]'),
+        !embedded &&
+          (compact
+            ? 'h-full min-h-[420px]'
+            : 'h-[calc(100dvh-176px-var(--safe-top)-var(--safe-bottom))] min-h-[380px] lg:h-[calc(100dvh-116px-var(--safe-top)-var(--safe-bottom))] lg:min-h-[540px]'),
       )}
     >
       {/* ==================== 左侧 220px 板块侧栏（含 1h 错误徽标与底部磁盘配额条） ==================== */}
@@ -670,7 +865,7 @@ export function LogConsolePanel({
                   onClick={() => void handleAckLogs('all')}
                   title="全部标为已读（消除全部红点，日志全文仍保留）"
                   aria-label="全部标为已读"
-                  className="h-6 px-1.5 rounded-md inline-flex items-center gap-1 text-[11px] font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors disabled:opacity-50"
+                  className="mp-touch-target h-6 px-1.5 rounded-md inline-flex items-center gap-1 text-[11px] font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors disabled:opacity-50"
                 >
                   <CheckCheck className="h-3 w-3 text-[var(--accent-text)]" />
                   <span>全已读</span>
@@ -681,14 +876,14 @@ export function LogConsolePanel({
                 onClick={() => void scopesQuery.refetch()}
                 title="刷新板块统计"
                 aria-label="刷新板块统计"
-                className="h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
+                className="mp-touch-target h-6 w-6 rounded-md inline-flex items-center justify-center text-[var(--fg-muted)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
               >
                 <RefreshCw className={cn('h-3 w-3', scopesQuery.isFetching && 'animate-spin')} />
               </button>
             </div>
           </div>
 
-          {/* 桌面端分组列表 / 移动端横向可滑药丸条（克制遥测圆点，告别大红实底胶囊爆炸） */}
+          {/* 桌面端分组列表 / 移动端横向可滑药丸条 */}
           <div className="flex lg:flex-col overflow-x-auto lg:overflow-y-auto p-2 gap-1 lg:gap-3 lg:flex-1 min-w-0 w-full mp-no-scrollbar [contain:layout]">
             {groupedScopes.map(group => (
               <div key={group.key} className="flex lg:flex-col gap-0.5 shrink-0">
@@ -709,7 +904,7 @@ export function LogConsolePanel({
                       }}
                       title={item.description || item.name}
                       className={cn(
-                        'mp-tile rounded-[7px] px-2.5 py-1.5 flex items-center justify-between gap-2 text-left text-xs shrink-0 cursor-pointer transition-colors',
+                        'mp-touch-target mp-tile rounded-[7px] px-2.5 py-1.5 flex items-center justify-between gap-2 text-left text-xs shrink-0 cursor-pointer transition-colors',
                         active
                           ? 'is-selected text-[var(--fg-primary)] font-medium'
                           : 'bg-transparent text-[var(--fg-secondary)] hover:bg-[var(--tile-hover-bg)]/60',
@@ -724,7 +919,7 @@ export function LogConsolePanel({
 
                       <div className="flex items-center gap-1.5 shrink-0 tabular-nums">
                         {item.level === 'DEBUG' && (
-                          <span className="rounded bg-[var(--accent-soft)] px-1 text-[10.5px] font-mono text-[var(--accent-text)]">
+                          <span className="rounded bg-[var(--accent-soft)] px-1 text-[11px] font-mono text-[var(--accent-text)]">
                             DBG
                           </span>
                         )}
@@ -763,14 +958,17 @@ export function LogConsolePanel({
 
           {/* 底部固定磁盘配额区 */}
           <div className="hidden lg:block px-3.5 py-2.5 border-t border-[var(--mp-hairline)] space-y-1.5 shrink-0">
-            <div className="flex items-center justify-between text-[11.5px] tabular-nums">
+            <div className="flex items-center justify-between text-xs tabular-nums">
               <span className="text-[var(--fg-muted)]">日志配额</span>
               <span className="text-[var(--fg-secondary)]">
                 {formatBytes(totalSize, 1)} / {totalQuotaMb} MB
               </span>
             </div>
             <div className="h-1 w-full rounded-full bg-[var(--tile-hover-bg)] overflow-hidden">
-              <div className={cn('h-full rounded-full transition-all', quotaBarColor)} style={{ width: `${Math.max(totalSize > 0 ? 3 : 0, quotaPct)}%` }} />
+              <div
+                className={cn('h-full rounded-full transition-all', quotaBarColor)}
+                style={{ width: `${Math.max(totalSize > 0 ? 3 : 0, quotaPct)}%` }}
+              />
             </div>
           </div>
         </aside>
@@ -778,17 +976,18 @@ export function LogConsolePanel({
 
       {/* ==================== 右侧主日志区 ==================== */}
       <div className="flex flex-col min-w-0 w-full overflow-hidden bg-[var(--bg-surface)]">
-        {/* 顶部 48px 紧凑单行工具栏（与左侧板块头部 hairline 水平对齐） */}
+        {/* 顶部 48px 紧凑单行工具栏（≤7 组，保证搜索框充裕宽度） */}
         <div className="px-3 min-h-[48px] py-1.5 border-b border-[var(--mp-hairline)] flex flex-wrap items-center gap-1.5 shrink-0">
-          {/* LIVE 状态灯胶囊（唯一的暂停/恢复入口） */}
+          {/* 1. LIVE 状态灯胶囊（暂停 / 恢复 / 断连一键重连） */}
           <button
             type="button"
-            onClick={() => setStreaming(s => !s)}
-            aria-pressed={streaming}
-            aria-label={streaming ? `${liveBadgeMeta.label}，点击暂停实时推送` : `${liveBadgeMeta.label}，点击恢复实时推送`}
-            title={streaming ? '点击暂停实时推送' : '点击恢复实时推送'}
+            onClick={handleLiveBadgeClick}
+            aria-pressed={streaming && sseState !== 'disconnected'}
+            aria-label={`${liveBadgeMeta.label}，${liveBadgeMeta.actionHint}`}
+            title={liveBadgeMeta.actionHint}
+            data-testid="log-sse-status-btn"
             className={cn(
-              'mp-touch-target h-7 px-2 rounded-md inline-flex items-center gap-1.5 text-[11.5px] font-semibold cursor-pointer shrink-0 transition-opacity hover:opacity-90',
+              'mp-touch-target h-7 px-2 rounded-md inline-flex items-center gap-1.5 text-[11px] font-semibold cursor-pointer shrink-0 transition-opacity hover:opacity-90',
               liveBadgeMeta.box,
             )}
           >
@@ -796,7 +995,7 @@ export function LogConsolePanel({
             {liveBadgeMeta.label}
           </button>
 
-          {/* 桌面端分段级别按钮（ALL / DEBUG / INFO / WARN / ERROR） */}
+          {/* 2. 桌面端分段级别按钮 / 移动端级别下拉 */}
           <div
             role="group"
             aria-label="筛选日志级别"
@@ -822,7 +1021,7 @@ export function LogConsolePanel({
                   title={lvl === 'ALL' ? '筛选级别：显示全部日志' : `筛选级别：仅显示 ${lvl} 日志`}
                   onClick={() => setLevelFilter(lvl)}
                   className={cn(
-                    'mp-touch-target h-[26px] px-2 rounded-[5px] text-[11.5px] font-semibold cursor-pointer transition-all border',
+                    'mp-touch-target h-[26px] px-2 rounded-[5px] text-[11px] font-semibold cursor-pointer transition-all border',
                     active
                       ? 'bg-[var(--mp-tab-active-bg)] border-[var(--mp-tab-active-border)] [box-shadow:var(--mp-tab-active-shadow)]'
                       : 'border-transparent opacity-75 hover:opacity-100',
@@ -835,35 +1034,33 @@ export function LogConsolePanel({
             })}
           </div>
 
-          {/* 移动端级别下拉 */}
           <div className="md:hidden w-[82px] shrink-0">
             <Select
               value={levelFilter}
               onValueChange={setLevelFilter}
               options={LEVEL_SEGMENTS.map(l => ({ value: l, label: l === 'ALL' ? '全部' : l }))}
+              aria-label="筛选日志级别"
               className="h-7 text-xs"
             />
           </div>
 
-          {/* 搜索框 */}
-          <div className="relative flex-1 min-w-[110px]">
-            <Search className="h-3.5 w-3.5 text-[var(--fg-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <Input
-              value={search}
-              onChange={e => setSearch(e.target.value)}
-              aria-label="搜索日志"
-              placeholder="搜索日志内容、字段..."
-              className="pl-7 h-7 text-xs"
-            />
-          </div>
+          {/* 3. 设计系统 SearchInput 搜索框 */}
+          <SearchInput
+            size="sm"
+            value={search}
+            onValueChange={setSearch}
+            aria-label="搜索日志"
+            placeholder="搜索日志内容、字段..."
+            className="flex-1 min-w-[140px]"
+          />
 
-          {/* 桌面端视图切换（实时流 / 链路树） */}
+          {/* 4. 桌面端视图切换（日志流 / 链路） */}
           <div className="hidden md:inline-flex mp-tab-groove items-center gap-0.5 shrink-0">
             <button
               type="button"
               onClick={() => setViewMode('stream')}
               className={cn(
-                'mp-touch-target h-[26px] px-2 rounded-[5px] text-[11.5px] cursor-pointer border whitespace-nowrap',
+                'mp-touch-target h-[26px] px-2 rounded-[5px] text-[11px] cursor-pointer border whitespace-nowrap',
                 viewMode === 'stream'
                   ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-medium border-[var(--mp-tab-active-border)]'
                   : 'border-transparent text-[var(--fg-muted)]',
@@ -875,7 +1072,7 @@ export function LogConsolePanel({
               type="button"
               onClick={() => setViewMode('trace')}
               className={cn(
-                'mp-touch-target h-[26px] px-2 rounded-[5px] text-[11.5px] inline-flex items-center gap-1 cursor-pointer border whitespace-nowrap',
+                'mp-touch-target h-[26px] px-2 rounded-[5px] text-[11px] inline-flex items-center gap-1 cursor-pointer border whitespace-nowrap',
                 viewMode === 'trace'
                   ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-medium border-[var(--mp-tab-active-border)]'
                   : 'border-transparent text-[var(--fg-muted)]',
@@ -886,167 +1083,140 @@ export function LogConsolePanel({
             </button>
           </div>
 
-          {/* 桌面端显示降噪开关（字段标签 / 相邻折叠）+ 后端调试采集 + 排序；移动端收进「视图」Popover，低频操作收进「更多」 */}
+          {/* 5/6/7. 视图选项 Popover（字段/折叠/排序统一收拢）+ 桌面调试采集 + 更多操作 */}
           <div className="flex items-center gap-1 shrink-0">
-            <div className="hidden md:flex items-center gap-1">
-              <Button
-                size="xs"
-                variant={showFieldPills ? 'tonal' : 'ghost'}
-                aria-pressed={showFieldPills}
-                onClick={() => setShowFieldPills(v => !v)}
-                title={showFieldPills ? '隐藏行内字段标签，保持极简主干' : '显示行内结构化字段标签'}
-              >
-                <Tags className="h-3 w-3" />
-                <span>字段</span>
-              </Button>
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button
+                  size="xs"
+                  variant={
+                    viewOptionsActive ||
+                    activeScopeMeta.level === 'DEBUG' ||
+                    viewMode === 'trace'
+                      ? 'tonal'
+                      : 'secondary'
+                  }
+                  className="mp-touch-target"
+                  aria-label="视图选项"
+                  title="视图选项：行内字段、折叠重复与排序"
+                >
+                  <SlidersHorizontal className="h-3 w-3" />
+                  <span>视图</span>
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent align="end" className="w-60 p-3 space-y-2.5">
+                {/* 移动端展示模式切换 */}
+                <div className="md:hidden space-y-1.5 pb-2 border-b border-[var(--mp-hairline)]">
+                  <div className="text-[11px] font-medium text-[var(--fg-muted)]">展示模式</div>
+                  <div className="mp-tab-groove grid grid-cols-2 gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('stream')}
+                      className={cn(
+                        'mp-touch-target h-7 rounded-[5px] text-xs cursor-pointer border',
+                        viewMode === 'stream'
+                          ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-medium border-[var(--mp-tab-active-border)]'
+                          : 'border-transparent text-[var(--fg-muted)]',
+                      )}
+                    >
+                      日志流
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('trace')}
+                      className={cn(
+                        'mp-touch-target h-7 rounded-[5px] text-xs inline-flex items-center justify-center gap-1 cursor-pointer border',
+                        viewMode === 'trace'
+                          ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-medium border-[var(--mp-tab-active-border)]'
+                          : 'border-transparent text-[var(--fg-muted)]',
+                      )}
+                    >
+                      <GitBranch className="h-3 w-3" />
+                      链路
+                    </button>
+                  </div>
+                </div>
 
-              <Button
-                size="xs"
-                variant={collapseRepeats ? 'tonal' : 'ghost'}
-                aria-pressed={collapseRepeats}
-                onClick={() => setCollapseRepeats(v => !v)}
-                title={collapseRepeats ? '已开启相邻同类日志折叠，点击展开全部' : '点击开启相邻同类日志自动折叠'}
-              >
-                <Layers className="h-3 w-3" />
-                <span>折叠</span>
-              </Button>
-
-              <Button
-                size="xs"
-                variant={activeScopeMeta.level === 'DEBUG' ? 'primary' : 'secondary'}
-                aria-pressed={activeScopeMeta.level === 'DEBUG'}
-                loading={debugBusy}
-                onClick={() => void toggleTempDebug()}
-                title="开启/关闭当前板块 30 分钟后端 DEBUG 调试日志采集（仅控制服务端记录深度，不影响左侧级别筛选）"
-              >
-                <Bug className="h-3 w-3" />
-                <span>
-                  {activeScopeMeta.level === 'DEBUG'
-                    ? `调试采集${debugRemaining ? ` ${debugRemaining}` : ''}`
-                    : '调试采集'}
-                </span>
-              </Button>
-
-              <Button
-                size="xs"
-                variant="ghost"
-                className="px-1.5"
-                onClick={() => setReverseOrder(r => !r)}
-                aria-label={reverseOrder ? '排序：最新在前，切换为最早在前' : '排序：最早在前，切换为最新在前'}
-                title={reverseOrder ? '当前最新在前，点击切正序' : '当前最早在前，点击切倒序'}
-              >
-                <ArrowDownUp className="h-3.5 w-3.5" />
-              </Button>
-
-              <span aria-hidden className="mx-0.5 h-4 w-px bg-[var(--mp-hairline)]" />
-            </div>
-
-            {/* 移动端收拢视图与调试开关进 Popover，保持工具栏 ≤2 行 */}
-            <div className="md:hidden">
-              <Popover>
-                <PopoverTrigger asChild>
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-medium text-[var(--fg-muted)]">阅读与排序</div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <Button
+                      size="xs"
+                      variant={showFieldPills ? 'tonal' : 'secondary'}
+                      className="mp-touch-target"
+                      aria-pressed={showFieldPills}
+                      onClick={() => setShowFieldPills(v => !v)}
+                    >
+                      <Tags className="h-3 w-3" />
+                      行内字段
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant={collapseRepeats ? 'tonal' : 'secondary'}
+                      className="mp-touch-target"
+                      aria-pressed={collapseRepeats}
+                      onClick={() => setCollapseRepeats(v => !v)}
+                    >
+                      <Layers className="h-3 w-3" />
+                      折叠重复
+                    </Button>
+                  </div>
                   <Button
                     size="xs"
-                    variant={
-                      viewMode === 'trace' || showFieldPills || !collapseRepeats || activeScopeMeta.level === 'DEBUG'
-                        ? 'tonal'
-                        : 'secondary'
-                    }
-                    aria-label="视图与调试选项"
-                    title="视图、字段、折叠、排序与调试采集"
+                    variant="secondary"
+                    className="mp-touch-target w-full justify-between"
+                    title={reverseOrder ? '当前最新在前，点击切正序' : '当前最早在前，点击切倒序'}
+                    onClick={() => setReverseOrder(r => !r)}
                   >
-                    <SlidersHorizontal className="h-3 w-3" />
-                    <span>视图</span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <ArrowDownUp className="h-3 w-3" />
+                      时间排序
+                    </span>
+                    <span className="text-[11px] text-[var(--fg-muted)]">
+                      {reverseOrder ? '最新在前' : '最早在前'}
+                    </span>
                   </Button>
-                </PopoverTrigger>
-                <PopoverContent align="end" className="w-60 p-3 space-y-2.5">
-                  <div className="space-y-1.5">
-                    <div className="text-[11px] font-medium text-[var(--fg-muted)]">展示模式</div>
-                    <div className="mp-tab-groove grid grid-cols-2 gap-0.5">
-                      <button
-                        type="button"
-                        onClick={() => setViewMode('stream')}
-                        className={cn(
-                          'h-7 rounded-[5px] text-xs cursor-pointer border',
-                          viewMode === 'stream'
-                            ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-medium border-[var(--mp-tab-active-border)]'
-                            : 'border-transparent text-[var(--fg-muted)]',
-                        )}
-                      >
-                        日志流
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setViewMode('trace')}
-                        className={cn(
-                          'h-7 rounded-[5px] text-xs inline-flex items-center justify-center gap-1 cursor-pointer border',
-                          viewMode === 'trace'
-                            ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] font-medium border-[var(--mp-tab-active-border)]'
-                            : 'border-transparent text-[var(--fg-muted)]',
-                        )}
-                      >
-                        <GitBranch className="h-3 w-3" />
-                        链路
-                      </button>
-                    </div>
-                  </div>
-                  <div className="space-y-1.5 pt-2 border-t border-[var(--mp-hairline)]">
-                    <div className="text-[11px] font-medium text-[var(--fg-muted)]">阅读与排序</div>
-                    <div className="grid grid-cols-2 gap-1.5">
-                      <Button
-                        size="xs"
-                        variant={showFieldPills ? 'tonal' : 'secondary'}
-                        aria-pressed={showFieldPills}
-                        onClick={() => setShowFieldPills(v => !v)}
-                      >
-                        <Tags className="h-3 w-3" />
-                        行内字段
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant={collapseRepeats ? 'tonal' : 'secondary'}
-                        aria-pressed={collapseRepeats}
-                        onClick={() => setCollapseRepeats(v => !v)}
-                      >
-                        <Layers className="h-3 w-3" />
-                        折叠重复
-                      </Button>
-                    </div>
-                    <Button
-                      size="xs"
-                      variant="secondary"
-                      className="w-full justify-between"
-                      onClick={() => setReverseOrder(r => !r)}
-                    >
-                      <span className="inline-flex items-center gap-1.5">
-                        <ArrowDownUp className="h-3 w-3" />
-                        时间排序
-                      </span>
-                      <span className="text-[11px] text-[var(--fg-muted)]">{reverseOrder ? '最新在前' : '最早在前'}</span>
-                    </Button>
-                  </div>
-                  <div className="space-y-1.5 pt-2 border-t border-[var(--mp-hairline)]">
-                    <div className="text-[11px] font-medium text-[var(--fg-muted)]">服务端采集深度</div>
-                    <Button
-                      size="xs"
-                      variant={activeScopeMeta.level === 'DEBUG' ? 'primary' : 'secondary'}
-                      aria-pressed={activeScopeMeta.level === 'DEBUG'}
-                      loading={debugBusy}
-                      className="w-full justify-between"
-                      onClick={() => void toggleTempDebug()}
-                    >
-                      <span className="inline-flex items-center gap-1.5">
-                        <Bug className="h-3 w-3" />
-                        调试采集（30分钟）
-                      </span>
-                      <span className="text-[11px] tabular-nums">
-                        {activeScopeMeta.level === 'DEBUG' ? debugRemaining || '已开启' : '关闭'}
-                      </span>
-                    </Button>
-                  </div>
-                </PopoverContent>
-              </Popover>
-            </div>
+                </div>
+
+                {/* 移动端服务端采集深度开关 */}
+                <div className="md:hidden space-y-1.5 pt-2 border-t border-[var(--mp-hairline)]">
+                  <div className="text-[11px] font-medium text-[var(--fg-muted)]">服务端采集深度</div>
+                  <Button
+                    size="xs"
+                    variant={activeScopeMeta.level === 'DEBUG' ? 'primary' : 'secondary'}
+                    className="mp-touch-target w-full justify-between"
+                    aria-pressed={activeScopeMeta.level === 'DEBUG'}
+                    loading={debugBusy}
+                    onClick={() => void toggleTempDebug()}
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <Bug className="h-3 w-3" />
+                      调试采集（30分钟）
+                    </span>
+                    <span className="text-[11px] tabular-nums">
+                      {activeScopeMeta.level === 'DEBUG' ? debugRemaining || '已开启' : '关闭'}
+                    </span>
+                  </Button>
+                </div>
+              </PopoverContent>
+            </Popover>
+
+            <Button
+              size="xs"
+              variant={activeScopeMeta.level === 'DEBUG' ? 'primary' : 'secondary'}
+              className="hidden md:inline-flex mp-touch-target"
+              aria-pressed={activeScopeMeta.level === 'DEBUG'}
+              loading={debugBusy}
+              onClick={() => void toggleTempDebug()}
+              title="开启/关闭当前板块 30 分钟后端 DEBUG 调试日志采集（仅控制服务端记录深度，不影响左侧级别筛选）"
+            >
+              <Bug className="h-3 w-3" />
+              <span className="tabular-nums">
+                {activeScopeMeta.level === 'DEBUG'
+                  ? `调试采集${debugRemaining ? ` ${debugRemaining}` : ''}`
+                  : '调试采集'}
+              </span>
+            </Button>
 
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
@@ -1082,6 +1252,51 @@ export function LogConsolePanel({
             </DropdownMenu>
           </div>
         </div>
+
+        {/* 板块统计拉取失败轻量提示条 */}
+        {scopesQuery.isError && (
+          <div className="px-3 py-1.5 border-b border-[var(--mp-hairline)] shrink-0">
+            <InlineNote tone="warn" data-testid="log-scopes-error" className="py-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>板块统计同步失败，当前展示本地默认板块列表。</span>
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  className="mp-touch-target shrink-0"
+                  loading={scopesQuery.isFetching}
+                  onClick={() => void scopesQuery.refetch()}
+                >
+                  重试
+                </Button>
+              </div>
+            </InlineNote>
+          </div>
+        )}
+
+        {/* 历史查询失败但已有实时/缓存日志时的顶部降级提示条 */}
+        {historyQuery.isError && records.length > 0 && (
+          <div className="px-3 py-1.5 border-b border-[var(--mp-hairline)] shrink-0">
+            <InlineNote tone="warn" data-testid="log-history-error" className="py-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  历史日志刷新失败：
+                  {historyQuery.error instanceof Error && historyQuery.error.message
+                    ? historyQuery.error.message
+                    : '请检查服务连接'}
+                </span>
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  className="mp-touch-target shrink-0"
+                  loading={historyQuery.isFetching}
+                  onClick={() => void historyQuery.refetch()}
+                >
+                  重试
+                </Button>
+              </div>
+            </InlineNote>
+          </div>
+        )}
 
         {/* 待关注异常协同条：可一键过滤仅看报错，或标为已读消除红点而不删除排查日志 */}
         {hasActiveAlerts && !traceIdFilter.trim() && (
@@ -1120,6 +1335,7 @@ export function LogConsolePanel({
                 <Button
                   size="xs"
                   variant={levelFilter === 'ERROR' ? 'tonal' : 'ghost'}
+                  className="mp-touch-target"
                   onClick={() => setLevelFilter(prev => (prev === 'ERROR' ? 'ALL' : 'ERROR'))}
                 >
                   <Filter className="h-3 w-3" />
@@ -1129,6 +1345,7 @@ export function LogConsolePanel({
               <Button
                 size="xs"
                 variant="secondary"
+                className="mp-touch-target"
                 data-testid="log-ack-btn"
                 loading={ackBusy}
                 onClick={() => void handleAckLogs(scope)}
@@ -1146,12 +1363,12 @@ export function LogConsolePanel({
           <div className="px-3.5 py-1.5 bg-[var(--accent-soft)] border-b border-[var(--mp-hairline)] flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
             <div className="flex items-center gap-2 min-w-0">
               <span className="inline-flex items-center gap-1 rounded-md bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--accent-text)]">
-                trace:{traceIdFilter.trim()}
+                链路：{traceIdFilter.trim()}
                 <button
                   type="button"
                   onClick={() => setTraceIdFilter('')}
                   aria-label="移除链路筛选"
-                  className="ml-0.5 text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
+                  className="mp-touch-target ml-0.5 text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
                 >
                   <X className="h-3 w-3" />
                 </button>
@@ -1160,7 +1377,7 @@ export function LogConsolePanel({
                 <button
                   type="button"
                   onClick={() => setScope('all')}
-                  className="text-[11px] text-[var(--accent-text)] hover:underline cursor-pointer"
+                  className="mp-touch-target text-[11px] text-[var(--accent-text)] hover:underline cursor-pointer"
                 >
                   切到全部板块查看完整链路
                 </button>
@@ -1169,7 +1386,7 @@ export function LogConsolePanel({
             <button
               type="button"
               onClick={() => setTraceIdFilter('')}
-              className="text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer"
+              className="mp-touch-target text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer"
             >
               清除筛选
             </button>
@@ -1177,8 +1394,45 @@ export function LogConsolePanel({
         )}
 
         {/* 日志内容主体（.mp-well 视口） */}
-        <div className="flex-1 min-h-0 flex flex-col bg-[var(--bg-canvas)] overflow-hidden">
-          {filteredRecords.length === 0 ? (
+        <div className="relative flex-1 min-h-0 flex flex-col bg-[var(--bg-canvas)] overflow-hidden">
+          {/* 滚动阅读历史时暂停顶移的新日志提醒浮条 */}
+          {pendingBuffer.length > 0 && viewMode === 'stream' && (
+            <div className="absolute top-2.5 left-1/2 -translate-x-1/2 z-20 pointer-events-auto">
+              <Button
+                size="xs"
+                variant="primary"
+                data-testid="log-pending-banner"
+                onClick={scrollToLatestAndFlush}
+                className="mp-touch-target rounded-full px-3 shadow-md tabular-nums"
+              >
+                <ArrowUp className={cn('h-3 w-3', !reverseOrder && 'rotate-180')} />
+                有 {pendingBuffer.length} 条新日志 · 点击回到最新
+              </Button>
+            </div>
+          )}
+
+          {historyQuery.isLoading && records.length === 0 ? (
+            <div data-testid="log-loading-skeleton" className="flex-1 p-3 space-y-2 bg-[var(--bg-surface)] overflow-hidden">
+              {Array.from({ length: 10 }).map((_, idx) => (
+                <div key={idx} className="flex items-center gap-2.5 h-7">
+                  <Skeleton className="h-3.5 w-24 shrink-0" />
+                  <Skeleton className="h-3.5 w-12 shrink-0" />
+                  <Skeleton className="h-3.5 flex-1" />
+                  <Skeleton className="h-4 w-16 shrink-0 hidden sm:block" />
+                </div>
+              ))}
+            </div>
+          ) : historyQuery.isError && records.length === 0 ? (
+            <div className="flex-1 flex items-center justify-center bg-[var(--bg-surface)]">
+              <QueryErrorState
+                framed={false}
+                title="加载日志记录失败"
+                error={historyQuery.error}
+                onRetry={() => void historyQuery.refetch()}
+                retrying={historyQuery.isFetching}
+              />
+            </div>
+          ) : filteredRecords.length === 0 ? (
             <div className="flex-1 flex items-center justify-center">
               <EmptyState title="暂无匹配日志记录" description={activeScopeMeta.description} />
             </div>
@@ -1187,11 +1441,12 @@ export function LogConsolePanel({
               {traceGroups.map(group => {
                 const isOpen = expandedTraces[group.traceId] ?? Boolean(traceIdFilter)
                 return (
-                  <div key={group.traceId} className="mp-well overflow-hidden bg-[var(--bg-surface)] border border-[var(--mp-hairline)]">
+                  <div key={group.traceId} className="mp-well overflow-hidden">
                     <button
                       type="button"
+                      aria-expanded={isOpen}
                       onClick={() => setExpandedTraces(prev => ({ ...prev, [group.traceId]: !isOpen }))}
-                      className="w-full px-3.5 py-2 flex items-center justify-between gap-2 hover:bg-[var(--tile-bg)] text-left cursor-pointer transition-colors"
+                      className="w-full px-3.5 py-2 flex items-center justify-between gap-2 hover:bg-[var(--tile-hover-bg)]/55 text-left cursor-pointer transition-colors"
                     >
                       <div className="flex items-center gap-2 min-w-0">
                         {isOpen ? (
@@ -1225,7 +1480,7 @@ export function LogConsolePanel({
                           const msgText = rec.msg || rec.message || ''
                           const tracePills = extractHighValueFieldPills(rec.fields, msgText, 4)
                           return (
-                            <div key={rec.seq} className="px-3.5 py-2 text-[12.5px] font-mono space-y-1.5">
+                            <div key={rec.seq} className="px-3.5 py-2 text-xs font-mono space-y-1.5">
                               <div className="flex items-start gap-2 flex-wrap">
                                 <span className="text-[var(--fg-muted)] tabular-nums shrink-0" title={ts.full}>
                                   {ts.short}
@@ -1237,11 +1492,11 @@ export function LogConsolePanel({
                                   type="button"
                                   onClick={() => setScope(rec.scope)}
                                   title={`切换到 ${resolveScopeLabel(rec.scope)} 板块`}
-                                  className="px-1.5 rounded bg-[var(--tile-bg)] text-[11px] font-sans text-[var(--fg-secondary)] hover:text-[var(--accent-text)] shrink-0 cursor-pointer"
+                                  className="mp-touch-target px-1.5 rounded bg-[var(--tile-bg)] text-[11px] font-sans text-[var(--fg-secondary)] hover:text-[var(--accent-text)] shrink-0 cursor-pointer"
                                 >
                                   {resolveScopeLabel(rec.scope)}
                                 </button>
-                                <span className="text-[var(--fg-primary)] break-all flex-1 min-w-[160px]">
+                                <span className="text-[var(--fg-primary)] break-all flex-1 min-w-[160px] mp-privacy">
                                   {msgText}
                                 </span>
                                 {showFieldPills && tracePills.length > 0 && (
@@ -1249,9 +1504,9 @@ export function LogConsolePanel({
                                     {tracePills.map(pill => (
                                       <span
                                         key={pill.key}
-                                        title={`${pill.key}=${pill.fullValue}`}
+                                        title={safeTitle(`${pill.key}=${pill.fullValue}`)}
                                         className={cn(
-                                          'px-1.5 h-[19px] rounded border inline-flex items-center gap-0.5 text-[11px] font-mono tabular-nums max-w-[180px] truncate',
+                                          'px-1.5 h-[19px] rounded border inline-flex items-center gap-0.5 text-[11px] font-mono tabular-nums max-w-[180px] truncate mp-privacy',
                                           fieldPillToneClass(pill.tone),
                                         )}
                                       >
@@ -1268,8 +1523,8 @@ export function LogConsolePanel({
                                 )}
                               </div>
                               {rec.fields && Object.keys(rec.fields).length > 0 && (
-                                <CodeBlock className="py-1.5 px-2.5 text-[11px]">
-                                  {JSON.stringify(rec.fields, null, 2)}
+                                <CodeBlock className="py-1.5 px-2.5 text-[11px] mp-privacy-block">
+                                  {formatSanitizedFieldsJson(rec.fields)}
                                 </CodeBlock>
                               )}
                             </div>
@@ -1282,7 +1537,12 @@ export function LogConsolePanel({
               })}
             </div>
           ) : (
-            <div ref={listParentRef} className="flex-1 overflow-y-auto font-mono text-[12.5px] bg-[var(--bg-surface)]">
+            <div
+              ref={listParentRef}
+              onScroll={handleStreamScroll}
+              data-testid="log-stream-viewport"
+              className="flex-1 overflow-y-auto font-mono text-xs bg-[var(--bg-surface)]"
+            >
               <div style={{ height: `${rowVirtualizer.getTotalSize()}px`, width: '100%', position: 'relative' }}>
                 {rowVirtualizer.getVirtualItems().map(vRow => {
                   const row = displayRows[vRow.index]
@@ -1304,7 +1564,7 @@ export function LogConsolePanel({
                   const orderedGroupItems =
                     row.count > 1 ? [...row.items].sort((a, b) => compareLogRecAsc(b, a)) : row.items
 
-                  // 按 Impeccable craft-floor 规范移除单侧硬竖条，改用极克制整行微染 + 等级微圆点对齐
+                  // 克制整行微染 + 等级微圆点对齐（无硬竖条）
                   const rowToneClass =
                     lvlKey === 'ERROR'
                       ? 'bg-[color-mix(in_srgb,var(--status-err)_3.5%,transparent)] hover:bg-[color-mix(in_srgb,var(--status-err)_6%,transparent)]'
@@ -1329,112 +1589,103 @@ export function LogConsolePanel({
                         width: '100%',
                         transform: `translateY(${vRow.start}px)`,
                       }}
-                      className={cn(
-                        'group border-b border-[var(--mp-hairline)] transition-colors',
-                        rowToneClass,
-                      )}
+                      className={cn('group border-b border-[var(--mp-hairline)] transition-colors', rowToneClass)}
                     >
-                      <div
-                        role="button"
-                        tabIndex={0}
-                        aria-expanded={isExpanded}
-                        onClick={() => setExpandedRows(prev => ({ ...prev, [row.key]: !isExpanded }))}
-                        onKeyDown={e => {
-                          if (e.target !== e.currentTarget) return
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault()
-                            setExpandedRows(prev => ({ ...prev, [row.key]: !isExpanded }))
-                          }
-                        }}
-                        className="min-h-[34px] px-3 py-1.5 flex flex-wrap sm:flex-nowrap items-center gap-x-2.5 gap-y-1 cursor-pointer select-text focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent-primary)]/45"
-                      >
-                        <span
-                          title={ts.full}
-                          className="w-auto sm:w-[108px] text-[11.5px] text-[var(--fg-muted)] tabular-nums shrink-0"
+                      {/* 扁平兄弟节点布局：独立主干 <button aria-expanded> 与板块/trace 同级并排，杜绝嵌套交互 */}
+                      <div className="min-h-[34px] px-3 py-1 flex flex-wrap sm:flex-nowrap items-center gap-x-2 gap-y-1">
+                        <button
+                          type="button"
+                          aria-expanded={isExpanded}
+                          onClick={() => setExpandedRows(prev => ({ ...prev, [row.key]: !isExpanded }))}
+                          className="flex-1 min-w-0 py-0.5 flex flex-wrap sm:flex-nowrap items-center gap-x-2.5 gap-y-1 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent-primary)]/45 rounded"
                         >
-                          {ts.short}
-                        </span>
+                          <span
+                            title={ts.full}
+                            className="w-auto sm:w-[108px] text-[11px] text-[var(--fg-muted)] tabular-nums shrink-0"
+                          >
+                            {ts.short}
+                          </span>
 
-                        <span className={cn('w-auto sm:w-[58px] text-[11px] font-bold inline-flex items-center gap-1.5 shrink-0', levelTextColor(rec.level))}>
-                          <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', levelDotColor(rec.level))} />
-                          {lvlKey}
-                        </span>
+                          <span
+                            className={cn(
+                              'w-auto sm:w-[58px] text-[11px] font-bold inline-flex items-center gap-1.5 shrink-0',
+                              levelTextColor(rec.level),
+                            )}
+                          >
+                            <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', levelDotColor(rec.level))} />
+                            {lvlKey}
+                          </span>
+
+                          <span
+                            className="order-last sm:order-none basis-full sm:basis-auto text-[var(--fg-primary)] break-words sm:truncate flex-1 min-w-0 leading-snug mp-privacy"
+                            title={safeTitle(msgText)}
+                          >
+                            {msgText}
+                          </span>
+
+                          {showFieldPills && fieldPills.length > 0 && (
+                            <div
+                              data-testid="log-field-pills"
+                              className="hidden md:flex items-center gap-1 shrink-0 max-w-[38%] overflow-hidden"
+                            >
+                              {fieldPills.map(pill => (
+                                <span
+                                  key={pill.key}
+                                  title={safeTitle(`${pill.key}=${pill.fullValue}`)}
+                                  className={cn(
+                                    'px-1.5 h-[19px] rounded border inline-flex items-center gap-0.5 text-[11px] font-mono tabular-nums max-w-[160px] truncate shrink-0 mp-privacy',
+                                    fieldPillToneClass(pill.tone),
+                                  )}
+                                >
+                                  <span className="opacity-65 shrink-0">{pill.label}:</span>
+                                  <span className="truncate">{pill.value}</span>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+
+                          {row.count > 1 && (
+                            <span
+                              data-testid="log-repeat-badge"
+                              title={`已自动折叠 ${row.count} 条相邻同类日志，点击展开查看详情与历史时间`}
+                              className="px-1.5 h-[19px] rounded-full bg-[var(--tile-bg)] border border-[var(--mp-hairline)] text-[11px] font-mono font-medium text-[var(--fg-secondary)] tabular-nums inline-flex items-center shrink-0"
+                            >
+                              ×{row.count}
+                            </span>
+                          )}
+
+                          {rec.suppressed_count && rec.suppressed_count > 0 ? (
+                            <span
+                              title={`后端抑制 ${rec.suppressed_count} 条高频日志`}
+                              className="px-1.5 h-[19px] rounded bg-[var(--tile-bg)] text-[11px] font-mono text-[var(--fg-muted)] tabular-nums inline-flex items-center shrink-0"
+                            >
+                              +{rec.suppressed_count}
+                            </span>
+                          ) : null}
+
+                          {rec.span_ms !== undefined && rec.span_ms !== null && rec.span_ms > 0 && (
+                            <span className="text-[11px] text-[var(--fg-muted)] tabular-nums shrink-0">
+                              {formatTimeMs(rec.span_ms)}
+                            </span>
+                          )}
+                        </button>
 
                         <button
                           type="button"
-                          onClick={e => {
-                            e.stopPropagation()
-                            setScope(rec.scope)
-                          }}
+                          onClick={() => setScope(rec.scope)}
                           title={`切换到 ${resolveScopeLabel(rec.scope)} 板块`}
-                          className="max-w-[96px] sm:w-[76px] truncate text-center px-1.5 h-[20px] rounded bg-[var(--tile-bg)]/75 hover:bg-[var(--tile-hover-bg)] text-[11px] font-sans text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] shrink-0 cursor-pointer transition-colors"
+                          className="mp-touch-target max-w-[96px] sm:w-[76px] truncate text-center px-1.5 h-[20px] rounded bg-[var(--tile-bg)]/75 hover:bg-[var(--tile-hover-bg)] text-[11px] font-sans text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] shrink-0 cursor-pointer transition-colors"
                         >
                           {resolveScopeLabel(rec.scope)}
                         </button>
 
-                        <span
-                          className="order-last sm:order-none basis-full sm:basis-auto text-[var(--fg-primary)] break-words sm:truncate flex-1 min-w-0 leading-snug"
-                          title={msgText}
-                        >
-                          {msgText}
-                        </span>
-
-                        {showFieldPills && fieldPills.length > 0 && (
-                          <div
-                            data-testid="log-field-pills"
-                            className="hidden md:flex items-center gap-1 shrink-0 max-w-[38%] overflow-hidden"
-                          >
-                            {fieldPills.map(pill => (
-                              <span
-                                key={pill.key}
-                                title={`${pill.key}=${pill.fullValue}`}
-                                className={cn(
-                                  'px-1.5 h-[19px] rounded border inline-flex items-center gap-0.5 text-[11px] font-mono tabular-nums max-w-[160px] truncate shrink-0',
-                                  fieldPillToneClass(pill.tone),
-                                )}
-                              >
-                                <span className="opacity-65 shrink-0">{pill.label}:</span>
-                                <span className="truncate">{pill.value}</span>
-                              </span>
-                            ))}
-                          </div>
-                        )}
-
-                        {row.count > 1 && (
-                          <span
-                            data-testid="log-repeat-badge"
-                            title={`已自动折叠 ${row.count} 条相邻同类日志，点击展开查看详情与历史时间`}
-                            className="px-1.5 h-[19px] rounded-full bg-[var(--tile-bg)] border border-[var(--mp-hairline)] text-[11px] font-mono font-medium text-[var(--fg-secondary)] tabular-nums inline-flex items-center shrink-0"
-                          >
-                            ×{row.count}
-                          </span>
-                        )}
-
-                        {rec.suppressed_count && rec.suppressed_count > 0 ? (
-                          <span
-                            title={`后端抑制 ${rec.suppressed_count} 条高频日志`}
-                            className="px-1.5 h-[19px] rounded bg-[var(--tile-bg)] text-[11px] font-mono text-[var(--fg-muted)] tabular-nums inline-flex items-center shrink-0"
-                          >
-                            +{rec.suppressed_count}
-                          </span>
-                        ) : null}
-
-                        {rec.span_ms !== undefined && rec.span_ms !== null && rec.span_ms > 0 && (
-                          <span className="text-[11px] text-[var(--fg-muted)] tabular-nums shrink-0">
-                            {formatTimeMs(rec.span_ms)}
-                          </span>
-                        )}
-
                         {rec.trace_id && (
                           <button
                             type="button"
-                            onClick={e => {
-                              e.stopPropagation()
-                              setTraceIdFilter(rec.trace_id || '')
-                            }}
+                            onClick={() => setTraceIdFilter(rec.trace_id || '')}
                             title={`按 trace:${rec.trace_id} 筛选完整链路`}
                             className={cn(
-                              'hidden sm:inline-flex items-center px-1.5 h-[20px] rounded font-mono text-[11px] text-[var(--fg-muted)] hover:text-[var(--accent-text)] hover:bg-[var(--tile-hover-bg)] shrink-0 cursor-pointer transition-opacity',
+                              'mp-touch-target hidden sm:inline-flex items-center px-1.5 h-[20px] rounded font-mono text-[11px] text-[var(--fg-muted)] hover:text-[var(--accent-text)] hover:bg-[var(--tile-hover-bg)] shrink-0 cursor-pointer transition-opacity',
                               isExpanded || Boolean(traceIdFilter.trim())
                                 ? 'opacity-100'
                                 : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100',
@@ -1448,66 +1699,71 @@ export function LogConsolePanel({
                       {isExpanded && (
                         <div className="px-4 pb-3 pt-2.5 border-t border-[var(--mp-hairline)] bg-[var(--surface-recessed)] space-y-2.5">
                           {actionHint && (
-                            <div
-                              data-testid="log-action-hint"
-                              className="rounded-lg border border-[var(--mp-hairline)] bg-[var(--bg-surface)] px-3 py-2 flex flex-wrap items-center justify-between gap-2 font-sans"
-                            >
-                              <div className="flex items-center gap-2 min-w-0">
-                                <AlertCircle className="h-3.5 w-3.5 text-[var(--status-warn)] shrink-0" />
-                                <span className="text-[12px] text-[var(--fg-secondary)]">{actionHint.title}</span>
+                            <InlineNote tone="warn" data-testid="log-action-hint" className="font-sans">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-[12px] text-[var(--fg-primary)]">{actionHint.title}</span>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  {(activeErrCount > 0 || activeWarnCount > 0) && (
+                                    <Button
+                                      size="xs"
+                                      variant="secondary"
+                                      className="mp-touch-target"
+                                      onClick={() => void handleAckLogs(activeRec.scope || scope)}
+                                    >
+                                      标为已读
+                                    </Button>
+                                  )}
+                                  <RouterActionButton
+                                    to={actionHint.to}
+                                    label={actionHint.actionLabel}
+                                    className="mp-touch-target h-7 px-2.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)] hover:opacity-90 text-xs font-medium inline-flex items-center gap-1 cursor-pointer transition-opacity"
+                                  />
+                                </div>
                               </div>
-                              <div className="flex items-center gap-2 shrink-0">
-                                {(activeErrCount > 0 || activeWarnCount > 0) && (
-                                  <button
-                                    type="button"
-                                    onClick={e => {
-                                      e.stopPropagation()
-                                      void handleAckLogs(activeRec.scope || scope)
-                                    }}
-                                    className="mp-touch-target h-7 px-2.5 rounded-md border border-[var(--mp-hairline)] text-[11.5px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--tile-hover-bg)] cursor-pointer transition-colors"
-                                  >
-                                    标为已读
-                                  </button>
-                                )}
-                                <RouterActionButton
-                                  to={actionHint.to}
-                                  label={actionHint.actionLabel}
-                                  className="mp-touch-target h-7 px-2.5 rounded-md bg-[var(--accent-soft)] text-[var(--accent-text)] hover:opacity-90 text-[11.5px] font-medium inline-flex items-center gap-1 cursor-pointer transition-opacity"
-                                />
-                              </div>
-                            </div>
+                            </InlineNote>
                           )}
-                          <div className="text-[12px] text-[var(--fg-primary)] whitespace-pre-wrap break-all">
+
+                          <div className="text-[12px] text-[var(--fg-primary)] whitespace-pre-wrap break-all mp-privacy">
                             {activeRec.msg || activeRec.message}
                           </div>
-                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-[var(--fg-muted)]">
-                            <span>seq: #{activeRec.seq}</span>
-                            <span>time: {activeTs.full}</span>
-                            {activeRec.source && <span>source: {activeRec.source}</span>}
-                            {activeRec.trace_id && (
-                              <button
-                                type="button"
-                                onClick={e => {
-                                  e.stopPropagation()
-                                  setTraceIdFilter(activeRec.trace_id || '')
-                                }}
-                                title={`按 trace:${activeRec.trace_id} 筛选完整链路`}
-                                className="inline-flex items-center gap-1 text-[var(--fg-secondary)] hover:text-[var(--accent-text)] hover:underline cursor-pointer"
-                              >
-                                trace_id: {activeRec.trace_id}
-                              </button>
-                            )}
-                            {activeRec.span_ms !== undefined && activeRec.span_ms !== null && (
-                              <span>耗时: {formatTimeMs(activeRec.span_ms)}</span>
-                            )}
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--fg-muted)] tabular-nums">
+                            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                              <span>序号：#{activeRec.seq}</span>
+                              <span>时间：{activeTs.full}</span>
+                              {activeRec.source && <span>来源：{activeRec.source}</span>}
+                              {activeRec.trace_id && (
+                                <button
+                                  type="button"
+                                  onClick={() => setTraceIdFilter(activeRec.trace_id || '')}
+                                  title={`按 trace:${activeRec.trace_id} 筛选完整链路`}
+                                  className="mp-touch-target inline-flex items-center gap-1 text-[var(--fg-secondary)] hover:text-[var(--accent-text)] hover:underline cursor-pointer"
+                                >
+                                  链路：{activeRec.trace_id}
+                                </button>
+                              )}
+                              {activeRec.span_ms !== undefined && activeRec.span_ms !== null && (
+                                <span>耗时：{formatTimeMs(activeRec.span_ms)}</span>
+                              )}
+                            </div>
+
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              className="mp-touch-target font-sans shrink-0"
+                              onClick={() => handleCopyLogRecord(activeRec)}
+                            >
+                              <Copy className="h-3 w-3" />
+                              复制日志
+                            </Button>
                           </div>
 
                           {row.count > 1 && (
                             <div
                               data-testid="log-repeat-group-list"
-                              className="rounded-lg border border-[var(--mp-hairline)] bg-[var(--bg-surface)] px-2.5 py-1.5 space-y-1"
+                              className="mp-well px-2.5 py-2 space-y-1.5"
                             >
-                              <div className="flex items-center justify-between text-[11px] font-sans text-[var(--fg-muted)]">
+                              <div className="flex items-center justify-between text-[11px] font-sans text-[var(--fg-muted)] tabular-nums">
                                 <span>同组折叠记录（共 {row.count} 条，点击切换详情）</span>
                                 {orderedGroupItems.length > 20 && <span>仅展示最近 20 条</span>}
                               </div>
@@ -1519,19 +1775,18 @@ export function LogConsolePanel({
                                     <div
                                       key={item.seq}
                                       className={cn(
-                                        'inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] font-mono tabular-nums transition-colors',
+                                        'mp-tile inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-mono tabular-nums transition-colors',
                                         isCurrent
-                                          ? 'border-[var(--accent-primary)]/45 bg-[var(--tile-bg)] text-[var(--fg-primary)]'
-                                          : 'border-[var(--mp-hairline)] bg-transparent text-[var(--fg-secondary)] hover:bg-[var(--tile-bg)]/60',
+                                          ? 'is-selected text-[var(--fg-primary)]'
+                                          : 'text-[var(--fg-secondary)]',
                                       )}
                                     >
                                       <button
                                         type="button"
-                                        onClick={e => {
-                                          e.stopPropagation()
+                                        onClick={() =>
                                           setSelectedGroupSeqs(prev => ({ ...prev, [row.key]: item.seq }))
-                                        }}
-                                        className="inline-flex items-center gap-1 cursor-pointer"
+                                        }
+                                        className="mp-touch-target inline-flex items-center gap-1 cursor-pointer"
                                       >
                                         <span>{itemTs.short}</span>
                                         <span className="text-[var(--fg-muted)]">#{item.seq}</span>
@@ -1542,12 +1797,9 @@ export function LogConsolePanel({
                                       {item.trace_id && (
                                         <button
                                           type="button"
-                                          onClick={e => {
-                                            e.stopPropagation()
-                                            setTraceIdFilter(item.trace_id || '')
-                                          }}
+                                          onClick={() => setTraceIdFilter(item.trace_id || '')}
                                           title={`按 trace:${item.trace_id} 筛选完整链路`}
-                                          className="ml-0.5 pl-1 border-l border-[var(--mp-hairline)] text-[var(--fg-muted)] hover:text-[var(--accent-text)] cursor-pointer"
+                                          className="mp-touch-target ml-0.5 pl-1 border-l border-[var(--mp-hairline)] text-[var(--fg-muted)] hover:text-[var(--accent-text)] cursor-pointer"
                                         >
                                           {item.trace_id.slice(0, 8)}
                                         </button>
@@ -1560,8 +1812,8 @@ export function LogConsolePanel({
                           )}
 
                           {activeRec.fields && Object.keys(activeRec.fields).length > 0 && (
-                            <CodeBlock className="py-1.5 px-2.5 text-[11px]">
-                              {JSON.stringify(activeRec.fields, null, 2)}
+                            <CodeBlock className="py-1.5 px-2.5 text-[11px] mp-privacy-block">
+                              {formatSanitizedFieldsJson(activeRec.fields)}
                             </CodeBlock>
                           )}
                         </div>
@@ -1574,7 +1826,7 @@ export function LogConsolePanel({
           )}
 
           {/* 底部轻量状态条 */}
-          <div className="px-3.5 h-7 border-t border-[var(--mp-hairline)] bg-[var(--bg-surface)] flex items-center justify-between text-[11.5px] text-[var(--fg-muted)] shrink-0">
+          <div className="px-3.5 h-7 border-t border-[var(--mp-hairline)] bg-[var(--bg-surface)] flex items-center justify-between text-xs text-[var(--fg-muted)] shrink-0">
             <span className="truncate">
               当前板块：<strong className="text-[var(--fg-secondary)] font-medium">{activeScopeMeta.name}</strong>
               {activeScopeMeta.description ? ` · ${activeScopeMeta.description}` : ''}

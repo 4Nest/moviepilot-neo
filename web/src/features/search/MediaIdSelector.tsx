@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Film, Loader2, Search, X } from 'lucide-react'
 import {
   Badge,
@@ -11,10 +11,12 @@ import {
   DialogTitle,
   EmptyState,
   Input,
+  QueryErrorState,
   cn,
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import type { MediaItem } from '@/lib/api/types'
+import { useUIStore } from '@/stores/uiStore'
 
 export type MediaDataSource = 'themoviedb' | 'douban' | 'bangumi' | 'anilist'
 
@@ -91,25 +93,36 @@ export function MediaIdSelectorDialog({
   initialKeyword = '',
   onSelect,
 }: MediaIdSelectorDialogProps) {
+  const privacyMode = useUIStore(s => s.privacyMode)
   const [keyword, setKeyword] = useState(initialKeyword)
   const [loading, setLoading] = useState(false)
   const [searched, setSearched] = useState(false)
+  const [searchError, setSearchError] = useState<string | null>(null)
   const [items, setItems] = useState<MediaSelectorResult[]>([])
   const [failedPosters, setFailedPosters] = useState<Record<string, boolean>>({})
+  const reqSeqRef = useRef(0)
 
   useEffect(() => {
-    if (!open) return
+    reqSeqRef.current += 1
+    if (!open) {
+      setLoading(false)
+      return
+    }
     setKeyword(initialKeyword)
     setItems([])
     setSearched(false)
+    setSearchError(null)
+    setLoading(false)
     setFailedPosters({})
   }, [open, source, initialKeyword])
 
   const handleSearch = async () => {
     const q = keyword.trim()
-    if (!q || loading) return
+    if (!q) return
+    const seq = ++reqSeqRef.current
     setLoading(true)
     setSearched(true)
+    setSearchError(null)
     try {
       const res = await api.get<MediaItem[] | { data?: MediaItem[] }>('media/search', {
         title: q,
@@ -117,6 +130,7 @@ export function MediaIdSelectorDialog({
         count: 20,
         source,
       })
+      if (seq !== reqSeqRef.current) return
       const list = Array.isArray(res) ? res : Array.isArray(res?.data) ? res.data : []
       const mapped: MediaSelectorResult[] = []
       const seen = new Set<string>()
@@ -140,10 +154,14 @@ export function MediaIdSelectorDialog({
       }
       setItems(mapped)
       setFailedPosters({})
-    } catch {
+    } catch (err) {
+      if (seq !== reqSeqRef.current) return
       setItems([])
+      setSearchError(err instanceof Error && err.message.trim() ? err.message.trim() : `从 ${sourceLabel} 检索媒体失败，请稍后重试`)
     } finally {
-      setLoading(false)
+      if (seq === reqSeqRef.current) {
+        setLoading(false)
+      }
     }
   }
 
@@ -188,6 +206,14 @@ export function MediaIdSelectorDialog({
               <Loader2 className="h-4 w-4 animate-spin" />
               正在从 {sourceLabel} 检索媒体...
             </div>
+          ) : searchError ? (
+            <QueryErrorState
+              framed={false}
+              title={`检索 ${sourceLabel} 失败`}
+              error={searchError}
+              onRetry={() => void handleSearch()}
+              className="py-10"
+            />
           ) : items.length === 0 ? (
             <EmptyState
               icon={<Film className="h-7 w-7" />}
@@ -214,10 +240,10 @@ export function MediaIdSelectorDialog({
                       {showPoster ? (
                         <img
                           src={item.poster}
-                          alt={item.title}
+                          alt={privacyMode ? '媒体海报' : item.title}
                           loading="lazy"
                           onError={() => setFailedPosters(prev => ({ ...prev, [key]: true }))}
-                          className="h-full w-full object-cover"
+                          className="h-full w-full object-cover mp-privacy-media"
                         />
                       ) : (
                         <Film className="h-4 w-4 text-[var(--fg-muted)]" />
@@ -225,14 +251,18 @@ export function MediaIdSelectorDialog({
                     </div>
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="text-[13.5px] font-semibold text-[var(--fg-primary)]">{item.title}</span>
+                        <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] mp-privacy">
+                          {item.title}
+                        </span>
                         {item.type && <Badge tone="accent">{item.type}</Badge>}
                         <Badge tone="neutral" className="font-mono">
                           #{item.id}
                         </Badge>
                       </div>
                       {item.overview ? (
-                        <p className="text-xs text-[var(--fg-muted)] line-clamp-2 leading-5">{item.overview}</p>
+                        <p className="text-xs text-[var(--fg-muted)] line-clamp-2 leading-5 mp-privacy">
+                          {item.overview}
+                        </p>
                       ) : (
                         <p className="text-xs text-[var(--fg-muted)]">点击绑定该媒体编号</p>
                       )}
@@ -249,6 +279,7 @@ export function MediaIdSelectorDialog({
 }
 
 export interface MediaIdFieldProps {
+  id?: string
   source: MediaDataSource
   value: string
   onChange: (value: string) => void
@@ -263,6 +294,7 @@ export interface MediaIdFieldProps {
  * 复用型媒体 ID 输入 + 实时搜索绑定组合控件。
  */
 export function MediaIdField({
+  id,
   source,
   value,
   onChange,
@@ -279,6 +311,7 @@ export function MediaIdField({
       <div className={cn('flex items-center gap-1.5', className)}>
         <div className="relative flex-1 min-w-0">
           <Input
+            id={id}
             value={value}
             onChange={e => onChange(e.target.value)}
             disabled={disabled}
@@ -292,7 +325,7 @@ export function MediaIdField({
               aria-label="清空媒体 ID"
               title="清空媒体 ID"
               onClick={() => onChange('')}
-              className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
+              className="mp-touch-target absolute right-2 top-1/2 -translate-y-1/2 text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
             >
               <X className="h-3.5 w-3.5" />
             </button>

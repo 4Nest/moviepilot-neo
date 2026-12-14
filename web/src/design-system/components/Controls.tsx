@@ -60,6 +60,8 @@ export function Select({
   size = 'md',
   className,
   disabled,
+  id,
+  'aria-label': ariaLabel,
 }: {
   value?: string
   onValueChange: (val: string) => void
@@ -68,6 +70,8 @@ export function Select({
   size?: 'sm' | 'md'
   className?: string
   disabled?: boolean
+  id?: string
+  'aria-label'?: string
 }) {
   // Radix Select 不允许空字符串作为 SelectItem.value：仅当 options 显式包含空值项时启用哨兵值，
   // 否则将 "" 归一化为 undefined，避免屏蔽 placeholder 或造成触发器渲染空白。
@@ -81,6 +85,8 @@ export function Select({
       disabled={disabled}
     >
       <SelectPrimitive.Trigger
+        id={id}
+        aria-label={ariaLabel}
         className={cn(
           'group flex w-full items-center justify-between gap-2 rounded-lg bg-[var(--field-bg)] hover:bg-[var(--field-hover-bg)] [box-shadow:var(--field-inset-shadow)] px-2.5 text-[var(--fg-primary)] border border-[var(--border-subtle)] hover:border-[var(--border-hairline)] focus:border-[var(--accent-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/30 transition-[background-color,border-color,box-shadow] duration-150 disabled:opacity-50 cursor-pointer',
           size === 'sm' ? 'h-8 text-xs' : 'h-8.5 text-[13px]',
@@ -464,6 +470,9 @@ export interface NumberInputProps {
   controls?: 'stacked' | 'stepper' | 'none'
   /** 非聚焦态为正数前置 + 号（适合加扣分场景） */
   showSign?: boolean
+  /** 允许清空表示“不限 / 自动 / 默认”，清空后触发 onEmpty 而不回填 0 */
+  allowEmpty?: boolean
+  onEmpty?: () => void
   disabled?: boolean
   className?: string
   inputClassName?: string
@@ -488,6 +497,8 @@ export function NumberInput({
   size = 'md',
   controls = 'stacked',
   showSign = false,
+  allowEmpty = false,
+  onEmpty,
   disabled = false,
   className,
   inputClassName,
@@ -527,6 +538,10 @@ export function NumberInput({
   const commitDraft = () => {
     const trimmed = draft.trim()
     if (trimmed === '' || trimmed === '-' || trimmed === '+' || trimmed === '.' || trimmed === '-.') {
+      if (allowEmpty) {
+        onEmpty?.()
+        return
+      }
       const fallback = typeof min === 'number' ? Math.max(0, min) : 0
       onValueChange(clampAndRound(fallback))
       return
@@ -592,7 +607,11 @@ export function NumberInput({
               : /^\+?\d*$/
           if (!pattern.test(raw)) return
           setDraft(raw)
-          if (raw === '' || raw === '-' || raw === '+' || raw === '.' || raw === '-.') return
+          if (raw === '') {
+            if (allowEmpty) onEmpty?.()
+            return
+          }
+          if (raw === '-' || raw === '+' || raw === '.' || raw === '-.') return
           const parsed = Number(raw)
           if (Number.isFinite(parsed)) onValueChange(parsed)
         }}

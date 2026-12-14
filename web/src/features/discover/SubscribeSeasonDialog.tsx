@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Calendar, Check, Film, Layers, ListVideo, Sparkles, Star } from 'lucide-react'
 import {
   Badge,
   Button,
+  DangerConfirmDialog,
   Dialog,
   DialogBody,
   DialogContent,
@@ -11,6 +12,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  QueryErrorState,
   Skeleton,
   Switch,
   cn,
@@ -18,6 +20,7 @@ import {
 } from '@/design-system'
 import { api } from '@/lib/api/client'
 import type { EpisodeGroup, MediaItem, MediaSeason, SubscribeItem } from '@/lib/api/types'
+import { useUIStore } from '@/stores/uiStore'
 
 export type SeasonSubscribeMode = 'normal' | 'best_version' | 'best_version_full'
 
@@ -136,14 +139,19 @@ export function SubscribeSeasonDialog({
   onCompleted,
 }: SubscribeSeasonDialogProps) {
   const queryClient = useQueryClient()
+  const privacyMode = useUIStore(s => s.privacyMode)
+  const idPrefix = useId()
   const [episodeGroup, setEpisodeGroup] = useState(initialEpisodeGroup)
   const [seasons, setSeasons] = useState<SeasonEntry[]>([])
   const [seasonsLoading, setSeasonsLoading] = useState(false)
+  const [seasonsError, setSeasonsError] = useState<string | null>(null)
+  const [reloadNonce, setReloadNonce] = useState(0)
   const [notExistsMap, setNotExistsMap] = useState<Record<number, NotExistMediaInfo>>({})
   const [notExistsState, setNotExistsState] = useState<'loading' | 'ready' | 'error'>('loading')
   const [selectedSeasons, setSelectedSeasons] = useState<number[]>([])
   const [seasonModes, setSeasonModes] = useState<Record<number, SeasonSubscribeMode>>({})
   const [submitting, setSubmitting] = useState(false)
+  const [unsubscribeConfirmOpen, setUnsubscribeConfirmOpen] = useState(false)
 
   const seasonReqSeq = useRef(0)
   const notExistReqSeq = useRef(0)
@@ -210,100 +218,117 @@ export function SubscribeSeasonDialog({
     }
   }, [open, initialEpisodeGroup, media?.episode_group])
 
-  // 加载分季与缺集状态
+  // 加载分季与缺集状态（接口报错不再静默伪造假「第 1 季」，展示报错与重试入口）
   useEffect(() => {
     if (!open || !media) return
     const sSeq = ++seasonReqSeq.current
     const nSeq = ++notExistReqSeq.current
 
     setSeasonsLoading(true)
+    setSeasonsError(null)
     setNotExistsState('loading')
     setNotExistsMap({})
 
     const loadSeasons = async (): Promise<SeasonEntry[]> => {
-      try {
-        if (episodeGroup) {
-          const res = await api.get<MediaSeason[]>(`media/group/seasons/${encodeURIComponent(episodeGroup)}`, {
-            tmdbid: media.tmdb_id,
-          })
-          return normalizeSeasonList(res)
-        }
-        if (Array.isArray(media.season_info) && media.season_info.length > 0) {
-          return normalizeSeasonList(media.season_info)
-        }
-        if (media.tmdb_id) {
-          const detail = await api.get<MediaItem & { seasons?: Record<string, number[]> }>(
-            `media/${encodeURIComponent(`tmdb:${media.tmdb_id}`)}`,
-            { type_name: '电视剧' },
-          )
-          const fromInfo = normalizeSeasonList(detail?.season_info)
-          if (fromInfo.length > 0) return fromInfo
-          const fromMap = normalizeSeasonList(detail?.seasons)
-          if (fromMap.length > 0) return fromMap
-          const rawMap = await api.get<Record<string, number[]>>(`tmdb/seasons/${media.tmdb_id}`)
-          return normalizeSeasonList(rawMap)
-        }
-        if (media.douban_id || media.bangumi_id) {
-          const routeId = media.douban_id ? `douban:${media.douban_id}` : `bangumi:${media.bangumi_id}`
-          const detail = await api.get<MediaItem & { seasons?: Record<string, number[]> }>(
-            `media/${encodeURIComponent(routeId)}`,
-            { type_name: '电视剧' },
-          )
-          const fromInfo = normalizeSeasonList(detail?.season_info)
-          if (fromInfo.length > 0) return fromInfo
-          const fromMap = normalizeSeasonList(detail?.seasons)
-          if (fromMap.length > 0) return fromMap
-        }
-      } catch {
-        // 降级兜底构造第 1 季
+      if (episodeGroup) {
+        const res = await api.get<MediaSeason[]>(`media/group/seasons/${encodeURIComponent(episodeGroup)}`, {
+          tmdbid: media.tmdb_id,
+        })
+        return normalizeSeasonList(res)
       }
-      const fallbackCount = media.number_of_seasons && media.number_of_seasons > 0 ? media.number_of_seasons : 1
-      return Array.from({ length: fallbackCount }, (_, idx) => ({
-        season_number: idx + 1,
-        name: `第 ${idx + 1} 季`,
-        episode_count: 0,
-      }))
+      if (Array.isArray(media.season_info) && media.season_info.length > 0) {
+        return normalizeSeasonList(media.season_info)
+      }
+      if (media.tmdb_id) {
+        const detail = await api.get<MediaItem & { seasons?: Record<string, number[]> }>(
+          `media/${encodeURIComponent(`tmdb:${media.tmdb_id}`)}`,
+          { type_name: '电视剧' },
+        )
+        const fromInfo = normalizeSeasonList(detail?.season_info)
+        if (fromInfo.length > 0) return fromInfo
+        const fromMap = normalizeSeasonList(detail?.seasons)
+        if (fromMap.length > 0) return fromMap
+        const rawMap = await api.get<Record<string, number[]>>(`tmdb/seasons/${media.tmdb_id}`)
+        const normalized = normalizeSeasonList(rawMap)
+        if (normalized.length > 0) return normalized
+      }
+      if (media.douban_id || media.bangumi_id) {
+        const routeId = media.douban_id ? `douban:${media.douban_id}` : `bangumi:${media.bangumi_id}`
+        const detail = await api.get<MediaItem & { seasons?: Record<string, number[]> }>(
+          `media/${encodeURIComponent(routeId)}`,
+          { type_name: '电视剧' },
+        )
+        const fromInfo = normalizeSeasonList(detail?.season_info)
+        if (fromInfo.length > 0) return fromInfo
+        const fromMap = normalizeSeasonList(detail?.seasons)
+        if (fromMap.length > 0) return fromMap
+      }
+      if (media.number_of_seasons && media.number_of_seasons > 0) {
+        return Array.from({ length: media.number_of_seasons }, (_, idx) => ({
+          season_number: idx + 1,
+          name: `第 ${idx + 1} 季`,
+          episode_count: 0,
+        }))
+      }
+      return []
     }
 
-    void loadSeasons().then(loaded => {
-      if (sSeq !== seasonReqSeq.current) return
-      setSeasons(loaded)
-      setSeasonsLoading(false)
+    void loadSeasons()
+      .then(loaded => {
+        if (sSeq !== seasonReqSeq.current) return
+        setSeasons(loaded)
+        setSeasonsLoading(false)
 
-      // 联查缺集状态
-      const seasonsPayload = loaded.map(s => ({
-        season_number: s.season_number,
-        episode_count: s.episode_count || 0,
-      }))
-      void api
-        .post<NotExistMediaInfo[]>('mediaserver/notexists', {
-          tmdbid: media.tmdb_id,
-          imdbid: media.imdb_id,
-          title: media.title,
-          year: media.year,
-          type: '电视剧',
-          episode_group: episodeGroup || '',
-          seasons: seasonsPayload,
-        })
-        .then(res => {
-          if (nSeq !== notExistReqSeq.current) return
-          const map: Record<number, NotExistMediaInfo> = {}
-          if (Array.isArray(res)) {
-            for (const item of res) {
-              if (item && typeof item.season === 'number') {
-                map[item.season] = item
+        if (loaded.length === 0) {
+          setNotExistsState('ready')
+          return
+        }
+
+        // 联查缺集状态
+        const seasonsPayload = loaded.map(s => ({
+          season_number: s.season_number,
+          episode_count: s.episode_count || 0,
+        }))
+        void api
+          .post<NotExistMediaInfo[]>('mediaserver/notexists', {
+            tmdbid: media.tmdb_id,
+            imdbid: media.imdb_id,
+            title: media.title,
+            year: media.year,
+            type: '电视剧',
+            episode_group: episodeGroup || '',
+            seasons: seasonsPayload,
+          })
+          .then(res => {
+            if (nSeq !== notExistReqSeq.current) return
+            const map: Record<number, NotExistMediaInfo> = {}
+            if (Array.isArray(res)) {
+              for (const item of res) {
+                if (item && typeof item.season === 'number') {
+                  map[item.season] = item
+                }
               }
             }
-          }
-          setNotExistsMap(map)
-          setNotExistsState('ready')
-        })
-        .catch(() => {
-          if (nSeq !== notExistReqSeq.current) return
-          setNotExistsState('error')
-        })
-    })
-  }, [open, media, episodeGroup])
+            setNotExistsMap(map)
+            setNotExistsState('ready')
+          })
+          .catch(() => {
+            if (nSeq !== notExistReqSeq.current) return
+            setNotExistsState('error')
+          })
+      })
+      .catch(err => {
+        if (sSeq !== seasonReqSeq.current) return
+        setSeasons([])
+        setSeasonsLoading(false)
+        setNotExistsState('error')
+        setSeasonsError(
+          err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : '获取分季列表失败，请检查网络连接后重试',
+        )
+      })
+  }, [open, media, episodeGroup, reloadNonce])
 
   // 初始化勾选季与模式
   useEffect(() => {
@@ -366,7 +391,28 @@ export function SubscribeSeasonDialog({
     })
   }
 
-  const handleSubmit = async () => {
+  const changeSummary = useMemo(() => {
+    const selectedSet = new Set(selectedSeasons)
+    let added = 0
+    let updated = 0
+    const removedSeasons: SeasonEntry[] = []
+    for (const season of seasons) {
+      const sn = season.season_number
+      const existing = matchedSubBySeason.get(sn)
+      const wantSelected = selectedSet.has(sn)
+      const mode = seasonModes[sn] || 'normal'
+      if (wantSelected && !existing) {
+        added += 1
+      } else if (!wantSelected && existing) {
+        removedSeasons.push(season)
+      } else if (wantSelected && existing && getSubscribeMode(existing) !== mode) {
+        updated += 1
+      }
+    }
+    return { added, updated, removedSeasons }
+  }, [seasons, selectedSeasons, seasonModes, matchedSubBySeason])
+
+  const executeSubmit = async () => {
     if (!media || submitting) return
     setSubmitting(true)
     try {
@@ -439,212 +485,272 @@ export function SubscribeSeasonDialog({
     }
   }
 
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent size="lg">
-        <DialogHeader>
-          <DialogTitle className="flex items-center gap-2">
-            <ListVideo className="h-4 w-4 text-[var(--accent-text)]" />
-            选择订阅季
-          </DialogTitle>
-          <DialogDescription>
-            {media?.title || '电视剧'}
-            {media?.year ? ` (${media.year})` : ''} · 支持多选季与洗版模式
-          </DialogDescription>
-        </DialogHeader>
+  const handleSubmitClick = () => {
+    if (!media || submitting || seasonsError || seasons.length === 0) return
+    if (changeSummary.removedSeasons.length > 0) {
+      setUnsubscribeConfirmOpen(true)
+      return
+    }
+    void executeSubmit()
+  }
 
-        <DialogBody className="space-y-4 max-h-[66vh]">
-          {/* 剧集组横滑切换 */}
-          {episodeGroups.length > 0 && (
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--fg-muted)]">
-                <Layers className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-                <span>剧集组</span>
-              </div>
-              <div className="flex gap-2 overflow-x-auto mp-no-scrollbar pb-1">
-                <button
-                  type="button"
-                  onClick={() => setEpisodeGroup('')}
-                  className={cn(
-                    'mp-tile px-3 py-2 text-left shrink-0 min-w-[130px] cursor-pointer',
-                    episodeGroup === '' && 'is-selected',
-                  )}
-                >
-                  <div className="text-xs font-semibold text-[var(--fg-primary)]">默认播出季</div>
-                  <div className="text-[11px] text-[var(--fg-muted)] tabular-nums">TMDB 标准分季</div>
-                </button>
-                {episodeGroups.map(grp => (
+  return (
+    <>
+      <Dialog open={open} onOpenChange={onOpenChange}>
+        <DialogContent size="lg">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <ListVideo className="h-4 w-4 text-[var(--accent-text)]" />
+              选择订阅季
+            </DialogTitle>
+            <DialogDescription>
+              <span className="mp-privacy">
+                {media?.title || '电视剧'}
+                {media?.year ? ` (${media.year})` : ''}
+              </span>
+              {' · 支持多选季与洗版模式'}
+            </DialogDescription>
+          </DialogHeader>
+
+          <DialogBody className="space-y-4 max-h-[66vh]">
+            {/* 剧集组横滑切换 */}
+            {episodeGroups.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--fg-muted)]">
+                  <Layers className="h-3.5 w-3.5 text-[var(--accent-text)]" />
+                  <span>剧集组</span>
+                </div>
+                <div className="flex gap-2 overflow-x-auto mp-no-scrollbar pb-1">
                   <button
-                    key={grp.id}
                     type="button"
-                    onClick={() => setEpisodeGroup(grp.id)}
+                    onClick={() => setEpisodeGroup('')}
                     className={cn(
-                      'mp-tile px-3 py-2 text-left shrink-0 min-w-[140px] max-w-[200px] cursor-pointer',
-                      episodeGroup === grp.id && 'is-selected',
+                      'mp-tile px-3 py-2 text-left shrink-0 min-w-[130px] cursor-pointer',
+                      episodeGroup === '' && 'is-selected',
                     )}
                   >
-                    <div className="text-xs font-semibold text-[var(--fg-primary)] truncate">{grp.name}</div>
-                    <div className="text-[11px] text-[var(--fg-muted)] tabular-nums">
-                      {grp.group_count} 组 · {grp.episode_count} 集
-                    </div>
+                    <div className="text-xs font-semibold text-[var(--fg-primary)]">默认播出季</div>
+                    <div className="text-[11px] text-[var(--fg-muted)] tabular-nums">TMDB 标准分季</div>
                   </button>
+                  {episodeGroups.map(grp => (
+                    <button
+                      key={grp.id}
+                      type="button"
+                      onClick={() => setEpisodeGroup(grp.id)}
+                      className={cn(
+                        'mp-tile px-3 py-2 text-left shrink-0 min-w-[140px] max-w-[200px] cursor-pointer',
+                        episodeGroup === grp.id && 'is-selected',
+                      )}
+                    >
+                      <div className="text-xs font-semibold text-[var(--fg-primary)] truncate">{grp.name}</div>
+                      <div className="text-[11px] text-[var(--fg-muted)] tabular-nums">
+                        {grp.group_count} 组 · {grp.episode_count} 集
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* 分季列表 */}
+            {seasonsLoading ? (
+              <div className="space-y-2.5">
+                {Array.from({ length: 3 }).map((_, idx) => (
+                  <Skeleton key={idx} className="h-24 w-full rounded-[10px]" />
                 ))}
               </div>
-            </div>
-          )}
+            ) : seasonsError ? (
+              <QueryErrorState
+                framed={false}
+                title="加载分季信息失败"
+                error={seasonsError}
+                onRetry={() => setReloadNonce(n => n + 1)}
+              />
+            ) : seasons.length === 0 ? (
+              <div className="py-10 text-center text-xs text-[var(--fg-muted)]">暂无可订阅的分季信息</div>
+            ) : (
+              <div className="space-y-2">
+                {seasons.map(season => {
+                  const checked = selectedSeasons.includes(season.season_number)
+                  const isSub = matchedSubBySeason.has(season.season_number)
+                  const status = getSeasonStatus(season)
+                  const poster = resolvePoster(season.poster_path, media?.poster_path)
+                  const mode = seasonModes[season.season_number] || 'normal'
+                  const switchId = `${idPrefix}-season-${season.season_number}`
 
-          {/* 分季列表 */}
-          {seasonsLoading ? (
-            <div className="space-y-2.5">
-              {Array.from({ length: 3 }).map((_, idx) => (
-                <Skeleton key={idx} className="h-24 w-full rounded-[10px]" />
-              ))}
-            </div>
-          ) : seasons.length === 0 ? (
-            <div className="py-10 text-center text-xs text-[var(--fg-muted)]">暂无可订阅的分季信息</div>
-          ) : (
-            <div className="space-y-2">
-              {seasons.map(season => {
-                const checked = selectedSeasons.includes(season.season_number)
-                const isSub = matchedSubBySeason.has(season.season_number)
-                const status = getSeasonStatus(season)
-                const poster = resolvePoster(season.poster_path, media?.poster_path)
-                const mode = seasonModes[season.season_number] || 'normal'
-
-                return (
-                  <div
-                    key={season.season_number}
-                    role="button"
-                    tabIndex={0}
-                    aria-pressed={checked}
-                    aria-label={`切换订阅 ${season.name || `第 ${season.season_number} 季`}`}
-                    onClick={() => toggleSeason(season.season_number)}
-                    onKeyDown={e => {
-                      if (e.key !== 'Enter' && e.key !== ' ') return
-                      if (
-                        e.target !== e.currentTarget &&
-                        e.target instanceof HTMLElement &&
-                        e.target.closest('button, a, input, select, textarea, [role="button"], [role="switch"]')
-                      ) {
-                        return
-                      }
-                      e.preventDefault()
-                      toggleSeason(season.season_number)
-                    }}
-                    className={cn(
-                      'rounded-[10px] p-3 border transition-colors cursor-pointer flex items-start gap-3 focus-visible:outline-2 focus-visible:outline-[var(--focus-ring,var(--accent-primary))] focus-visible:outline-offset-2',
-                      checked
-                        ? 'bg-[color-mix(in_srgb,var(--accent-primary)_8%,var(--surface-recessed))] border-[color-mix(in_srgb,var(--accent-primary)_42%,transparent)]'
-                        : 'bg-[var(--surface-recessed)] border-[var(--border-subtle)] hover:border-[var(--border-strong)]',
-                    )}
-                  >
-                    {/* 季海报 */}
-                    <div className="w-[54px] h-[80px] rounded-[7px] overflow-hidden bg-[var(--bg-elevated)] border border-[var(--border-hairline)] shrink-0 flex items-center justify-center">
-                      {poster ? (
-                        <img src={poster} alt={season.name || ''} loading="lazy" className="w-full h-full object-cover" />
-                      ) : (
-                        <Film className="h-5 w-5 text-[var(--fg-muted)]" />
+                  return (
+                    <div
+                      key={season.season_number}
+                      className={cn(
+                        'rounded-[10px] p-3 border transition-colors flex items-start gap-3',
+                        checked
+                          ? 'bg-[color-mix(in_srgb,var(--accent-primary)_8%,var(--surface-recessed))] border-[color-mix(in_srgb,var(--accent-primary)_42%,transparent)]'
+                          : 'bg-[var(--surface-recessed)] border-[var(--border-subtle)] hover:border-[var(--border-strong)]',
                       )}
-                    </div>
-
-                    {/* 季元信息与状态 */}
-                    <div className="min-w-0 flex-1 space-y-1.5">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="text-xs font-semibold tabular-nums text-[var(--accent-text)]">
-                          S{String(season.season_number).padStart(2, '0')}
-                        </span>
-                        <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate">
-                          {season.name}
-                        </span>
-                        <span title={status.hint}>
-                          <Badge tone={status.tone}>{status.label}</Badge>
-                        </span>
-                        {isSub && <Badge tone="err">已订阅</Badge>}
-                      </div>
-
-                      <div className="flex items-center gap-3 text-[11.5px] text-[var(--fg-muted)] tabular-nums flex-wrap">
-                        {typeof season.vote_average === 'number' && season.vote_average > 0 && (
-                          <span className="inline-flex items-center gap-1 text-[var(--status-warn)] font-medium">
-                            <Star className="h-3 w-3 fill-current" />
-                            {season.vote_average.toFixed(1)}
-                          </span>
-                        )}
-                        {season.air_date && (
-                          <span className="inline-flex items-center gap-1">
-                            <Calendar className="h-3 w-3" />
-                            {season.air_date}
-                          </span>
-                        )}
-                        {typeof season.episode_count === 'number' && season.episode_count > 0 && (
-                          <span>共 {season.episode_count} 集</span>
-                        )}
-                      </div>
-
-                      {/* 固定常驻三态模式槽位（选中与未选中保持严格等高，点击任意模式同时选中该季） */}
-                      <div
-                        className={cn(
-                          'pt-1 flex items-center gap-1.5 flex-wrap transition-opacity',
-                          checked ? 'opacity-100' : 'opacity-45 hover:opacity-80',
-                        )}
-                        onClick={e => e.stopPropagation()}
+                    >
+                      {/* 季海报（点击同步切换订阅勾选） */}
+                      <label
+                        htmlFor={switchId}
+                        className="w-[54px] h-[80px] rounded-[7px] overflow-hidden bg-[var(--bg-elevated)] border border-[var(--border-hairline)] shrink-0 flex items-center justify-center cursor-pointer"
                       >
-                        <Sparkles className="h-3 w-3 text-[var(--fg-muted)] shrink-0" />
-                        <div className="mp-tab-groove inline-flex items-center gap-0.5 p-[2px]">
-                          {MODE_OPTIONS.map(opt => {
-                            const activeMode = checked && mode === opt.value
-                            return (
-                              <button
-                                key={opt.value}
-                                type="button"
-                                onClick={() => {
-                                  if (!checked) toggleSeason(season.season_number, true)
-                                  setSeasonModes(prev => ({ ...prev, [season.season_number]: opt.value }))
-                                }}
-                                className={cn(
-                                  'h-[22px] px-2 rounded-[5px] text-[11px] cursor-pointer transition-all',
-                                  activeMode
-                                    ? 'bg-[var(--mp-tab-active-bg)] text-[var(--accent-text)] font-semibold'
-                                    : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                                )}
-                              >
-                                {opt.label}
-                              </button>
-                            )
-                          })}
+                        {poster ? (
+                          <img
+                            src={poster}
+                            alt={privacyMode ? '分季海报' : season.name || ''}
+                            loading="lazy"
+                            className="mp-privacy-media w-full h-full object-cover"
+                          />
+                        ) : (
+                          <Film className="h-5 w-5 text-[var(--fg-muted)]" />
+                        )}
+                      </label>
+
+                      {/* 季元信息与模式槽（label 绑定开关 + 兄弟模式按钮，彻底无嵌套交互） */}
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <label htmlFor={switchId} className="block space-y-1.5 cursor-pointer select-none">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-xs font-semibold tabular-nums text-[var(--accent-text)]">
+                              S{String(season.season_number).padStart(2, '0')}
+                            </span>
+                            <span className="text-[13.5px] font-semibold text-[var(--fg-primary)] truncate mp-privacy">
+                              {season.name}
+                            </span>
+                            <span title={status.hint}>
+                              <Badge tone={status.tone}>{status.label}</Badge>
+                            </span>
+                            {isSub && <Badge tone="ok">已订阅</Badge>}
+                          </div>
+
+                          <div className="flex items-center gap-3 text-[11px] text-[var(--fg-muted)] tabular-nums flex-wrap">
+                            {typeof season.vote_average === 'number' && season.vote_average > 0 && (
+                              <span className="inline-flex items-center gap-1 text-[var(--status-warn)] font-medium">
+                                <Star className="h-3 w-3 fill-current" />
+                                {season.vote_average.toFixed(1)}
+                              </span>
+                            )}
+                            {season.air_date && (
+                              <span className="inline-flex items-center gap-1">
+                                <Calendar className="h-3 w-3" />
+                                {season.air_date}
+                              </span>
+                            )}
+                            {typeof season.episode_count === 'number' && season.episode_count > 0 && (
+                              <span>共 {season.episode_count} 集</span>
+                            )}
+                          </div>
+                        </label>
+
+                        {/* 固定常驻三态模式槽位（选中与未选中保持严格等高与达标对比度，点击任意模式同时选中该季） */}
+                        <div
+                          className={cn(
+                            'pt-1 flex items-center gap-1.5 flex-wrap transition-opacity',
+                            checked ? 'opacity-100' : 'opacity-80 hover:opacity-100',
+                          )}
+                        >
+                          <Sparkles className="h-3 w-3 text-[var(--fg-muted)] shrink-0" />
+                          <div className="mp-tab-groove inline-flex items-center gap-0.5 p-[2px]">
+                            {MODE_OPTIONS.map(opt => {
+                              const activeMode = checked && mode === opt.value
+                              return (
+                                <button
+                                  key={opt.value}
+                                  type="button"
+                                  aria-pressed={activeMode}
+                                  onClick={() => {
+                                    if (!checked) toggleSeason(season.season_number, true)
+                                    setSeasonModes(prev => ({ ...prev, [season.season_number]: opt.value }))
+                                  }}
+                                  className={cn(
+                                    'mp-touch-target h-[22px] px-2 rounded-[5px] text-[11px] cursor-pointer transition-all',
+                                    activeMode
+                                      ? 'bg-[var(--mp-tab-active-bg)] text-[var(--accent-text)] font-semibold'
+                                      : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
+                                  )}
+                                >
+                                  {opt.label}
+                                </button>
+                              )
+                            })}
+                          </div>
                         </div>
                       </div>
-                    </div>
 
-                    {/* 右侧开关 */}
-                    <div className="shrink-0 pt-1" onClick={e => e.stopPropagation()}>
-                      <Switch
-                        checked={checked}
-                        onCheckedChange={val => toggleSeason(season.season_number, val)}
-                        aria-label={`选择第 ${season.season_number} 季`}
-                      />
+                      {/* 右侧开关 */}
+                      <div className="shrink-0 pt-1">
+                        <Switch
+                          id={switchId}
+                          checked={checked}
+                          onCheckedChange={val => toggleSeason(season.season_number, val)}
+                          aria-label={`选择第 ${season.season_number} 季`}
+                        />
+                      </div>
                     </div>
-                  </div>
-                )
-              })}
+                  )
+                })}
+              </div>
+            )}
+          </DialogBody>
+
+          <DialogFooter className="justify-between gap-2 flex-wrap">
+            <span className="text-xs text-[var(--fg-muted)] tabular-nums">
+              {changeSummary.added > 0 || changeSummary.updated > 0 || changeSummary.removedSeasons.length > 0 ? (
+                <span className="inline-flex items-center gap-1.5 flex-wrap">
+                  {changeSummary.added > 0 && (
+                    <span className="text-[var(--accent-text)] font-medium">新增 {changeSummary.added} 季</span>
+                  )}
+                  {changeSummary.updated > 0 && (
+                    <span className="text-[var(--fg-primary)] font-medium">更新 {changeSummary.updated} 季</span>
+                  )}
+                  {changeSummary.removedSeasons.length > 0 && (
+                    <span className="text-[var(--status-err)] font-medium">
+                      将取消 {changeSummary.removedSeasons.length} 季订阅
+                    </span>
+                  )}
+                </span>
+              ) : (
+                <>已选 {selectedSeasons.length} / {seasons.length} 季</>
+              )}
+            </span>
+            <div className="flex items-center gap-2">
+              <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)} disabled={submitting}>
+                取消
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                loading={submitting}
+                disabled={seasonsLoading || Boolean(seasonsError) || seasons.length === 0}
+                onClick={handleSubmitClick}
+              >
+                <Check className="h-3.5 w-3.5" />
+                确认订阅
+              </Button>
             </div>
-          )}
-        </DialogBody>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
-        <DialogFooter className="justify-between">
-          <span className="text-xs text-[var(--fg-muted)] tabular-nums">
-            已选 {selectedSeasons.length} / {seasons.length} 季
-          </span>
-          <div className="flex items-center gap-2">
-            <Button variant="ghost" size="sm" onClick={() => onOpenChange(false)}>
-              取消
-            </Button>
-            <Button variant="primary" size="sm" loading={submitting} onClick={() => void handleSubmit()}>
-              <Check className="h-3.5 w-3.5" />
-              确认订阅
-            </Button>
-          </div>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+      {/* 取消勾选已订阅季时的二次危险确认 */}
+      <DangerConfirmDialog
+        open={unsubscribeConfirmOpen}
+        onOpenChange={setUnsubscribeConfirmOpen}
+        title={`确认取消 ${changeSummary.removedSeasons.length} 季订阅？`}
+        description="取消勾选的已订阅分季将被永久删除，对应的自定义过滤规则、洗版设置与站点绑定也会一并清除。"
+        impacts={[
+          ...changeSummary.removedSeasons.map(
+            s => `永久删除 S${String(s.season_number).padStart(2, '0')}（${s.name || `第 ${s.season_number} 季`}）订阅及过滤配置`,
+          ),
+          ...(changeSummary.added > 0 ? [`同时新增 ${changeSummary.added} 季订阅`] : []),
+          ...(changeSummary.updated > 0 ? [`同时更新 ${changeSummary.updated} 季洗版模式`] : []),
+        ]}
+        confirmText="确认取消并提交"
+        cancelText="返回检查"
+        loading={submitting}
+        onConfirm={async () => {
+          setUnsubscribeConfirmOpen(false)
+          await executeSubmit()
+        }}
+      />
+    </>
   )
 }

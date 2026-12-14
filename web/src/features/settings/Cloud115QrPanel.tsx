@@ -25,6 +25,7 @@ import {
   DialogHeader,
   DialogTitle,
   Input,
+  SegmentedControl,
   Select,
   cn,
   toast,
@@ -628,7 +629,7 @@ export function Cloud115QrPanel({
         <div className="flex items-center gap-2 flex-wrap">
           <span
             className={cn(
-              'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium leading-5',
+              'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium leading-5',
               effectiveStatus.hasOpenAPI
                 ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
                 : 'bg-[var(--tile-bg)] text-[var(--fg-muted)]',
@@ -657,7 +658,7 @@ export function Cloud115QrPanel({
 
           <span
             className={cn(
-              'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium leading-5',
+              'inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium leading-5',
               effectiveStatus.hasCookie
                 ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
                 : 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]',
@@ -688,41 +689,56 @@ export function Cloud115QrPanel({
       {/* 通道切换控制行：三通道 Tab 自带翠绿已登录状态点 */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 flex-wrap">
-          <div className="mp-tab-groove inline-flex items-center gap-0.5 p-[2px]">
-            {(
-              [
-                { id: 'oauth', label: '115 Open 授权', authed: effectiveStatus.hasOpenAPI },
-                { id: 'cookie', label: 'Cookie 扫码', authed: effectiveStatus.hasCookie },
-                { id: 'pkce', label: '自建应用扫码（PKCE）', authed: effectiveStatus.hasOpenAPI },
-              ] as const
-            ).map(tab => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => switchMode(tab.id)}
-                className={cn(
-                  'h-[26px] px-2.5 rounded-[6px] text-[11.5px] font-medium cursor-pointer transition-colors inline-flex items-center gap-1.5',
-                  mode === tab.id
-                    ? 'bg-[var(--mp-tab-active-bg)] text-[var(--fg-primary)] [box-shadow:var(--mp-tab-active-shadow)]'
-                    : 'text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]',
-                )}
-              >
-                <span>{tab.label}</span>
-                {tab.authed && (
+          <SegmentedControl
+            size="sm"
+            roleMode="tab"
+            ariaLabel="115 授权方式"
+            value={mode}
+            onValueChange={switchMode}
+            options={[
+              {
+                value: 'oauth' as const,
+                label: '115 Open 授权',
+                extra: effectiveStatus.hasOpenAPI ? (
                   <span
                     className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-full bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
                     title="该通道已登录"
                   >
                     <Check className="h-2.5 w-2.5 stroke-[3]" />
                   </span>
-                )}
-              </button>
-            ))}
-          </div>
+                ) : undefined,
+              },
+              {
+                value: 'cookie' as const,
+                label: 'Cookie 扫码',
+                extra: effectiveStatus.hasCookie ? (
+                  <span
+                    className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-full bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
+                    title="该通道已登录"
+                  >
+                    <Check className="h-2.5 w-2.5 stroke-[3]" />
+                  </span>
+                ) : undefined,
+              },
+              {
+                value: 'pkce' as const,
+                label: '自建应用扫码（PKCE）',
+                extra: effectiveStatus.hasOpenAPI ? (
+                  <span
+                    className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-full bg-[var(--status-ok-soft)] text-[var(--status-ok)]"
+                    title="该通道已登录"
+                  >
+                    <Check className="h-2.5 w-2.5 stroke-[3]" />
+                  </span>
+                ) : undefined,
+              },
+            ]}
+          />
 
           {mode === 'cookie' && (
             <div className="w-[144px]">
               <Select
+                aria-label="115 Cookie 终端类型"
                 value={cookieApp}
                 onValueChange={v => {
                   const nextApp = v as Cloud115CookieApp
@@ -743,7 +759,7 @@ export function Cloud115QrPanel({
                 onChange={e => setCustomAppId(e.target.value)}
                 placeholder="AppID（默认公用）"
                 aria-label="115 自建应用 AppID"
-                className="h-[28px] text-[11.5px] font-mono"
+                className="h-[28px] text-xs font-mono"
               />
             </div>
           )}
@@ -758,23 +774,23 @@ export function Cloud115QrPanel({
         )}
       </div>
 
-      {/* 授权舞台：固定最小高度避免模式切换抖动，未扫码前使用炭黑内凹虚线框 */}
-      <div className="rounded-xl bg-[var(--bg-surface)] border border-[var(--mp-hairline)] p-3.5 flex flex-col sm:flex-row items-center gap-4 min-h-[192px]">
+      {/* 授权舞台：无框凹槽容器，固定最小高度避免模式切换抖动 */}
+      <div className="mp-well rounded-xl p-3.5 flex flex-col sm:flex-row items-center gap-4 min-h-[192px]">
         {loading ? (
           <div
             className={cn(
               qrBoxSize,
-              'rounded-xl border border-dashed border-[var(--border-hairline)] bg-[var(--surface-recessed)] flex flex-col items-center justify-center gap-2 shrink-0 text-[var(--fg-muted)]',
+              'rounded-xl border border-dashed border-[var(--border-hairline)] bg-[var(--bg-surface)] flex flex-col items-center justify-center gap-2 shrink-0 text-[var(--fg-muted)]',
             )}
           >
             <Loader2 className="h-6 w-6 animate-spin text-[var(--accent-text)]" />
-            <span className="text-[11.5px]">{mode === 'oauth' ? '正在准备授权...' : '正在生成二维码...'}</span>
+            <span className="text-xs">{mode === 'oauth' ? '正在准备授权...' : '正在生成二维码...'}</span>
           </div>
         ) : session?.dataUrl ? (
           <div
             className={cn(
               qrBoxSize,
-              'rounded-xl bg-white p-2 border border-[var(--border-subtle)] shadow-sm flex items-center justify-center shrink-0 overflow-hidden relative mp-anim-fade-in',
+              'rounded-xl bg-white p-2 flex items-center justify-center shrink-0 overflow-hidden relative mp-anim-fade-in',
             )}
           >
             <img
@@ -799,7 +815,7 @@ export function Cloud115QrPanel({
                 className="absolute inset-0 flex flex-col items-center justify-center bg-white/90 text-slate-700 hover:text-slate-950 gap-1.5 cursor-pointer"
               >
                 <RefreshCw className="h-6 w-6" />
-                <span className="text-[11.5px] font-medium">
+                <span className="text-xs font-medium">
                   {session.status === 'error' ? '点此重试' : '已过期，点此刷新'}
                 </span>
               </button>
@@ -840,7 +856,7 @@ export function Cloud115QrPanel({
           </div>
 
           {errorMsg ? (
-            <div className="flex items-start gap-1.5 text-[var(--status-err)] text-[11.5px] leading-5">
+            <div className="flex items-start gap-1.5 text-[var(--status-err)] text-xs leading-5">
               <XCircle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
               <span>{errorMsg}</span>
             </div>
@@ -885,8 +901,8 @@ export function Cloud115QrPanel({
               <Smartphone className="h-3.5 w-3.5 shrink-0" />
               <span>
                 {mode === 'oauth'
-                  ? '完成官方页授权或手机扫码后，凭证自动保存并热生效'
-                  : '115 手机客户端扫一扫确认登录，页面自动检测并生效'}
+                  ? '完成官方页授权或手机扫码后，凭证将自动落库并热生效，无需额外点击保存'
+                  : '115 手机客户端扫一扫确认登录，凭证将自动落库并热生效，无需额外点击保存'}
               </span>
             </div>
           )}
